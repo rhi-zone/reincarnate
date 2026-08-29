@@ -4549,3 +4549,65 @@ All items verified empirically or by direct code reading. Ordered by severity.
    interfaces + a build-failing bypass lint FIRST, then purge DOM types from signatures, then
    migrate graphics.
 
+## Adversarial audit findings (2026-07-03) — follow-up
+
+Three audits (backend rewrite layer, Flash arithmetic, runtime/generator). No monkeypatches
+found in any of the three; findings are drift-prone seams and untracked gaps. Fix directions
+are by-construction (fewest decision points), not guards policing two things that can drift.
+
+**Backend rewrite layer (`crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs`)
+— consolidating, no monkeypatches, but drift-prone seams:**
+
+1. HIGH — `try_rewrite_system_call`'s match table can silently drift from
+   `module.runtime_registry`: an unmatched dotted stateful op falls through to broken
+   `_rt["System.method"]` bracket dispatch (the exact TS7053 class just fixed in `b59144c0`).
+   Fix: each stateful runtime registration carries its own native-lowering descriptor — the
+   parallel match table stops existing; no exhaustiveness check needed because there's
+   nothing left to drift.
+2. MED — `stateful_dotted_system_method` recovers `(system, method)` by sniffing "field
+   string contains a dot," sound only by unenforced convention with `lower_call`/
+   `build_dotted_path`. Fix: `lower_call` emits a typed marker node for stateful dotted
+   calls; delete the sniff.
+3. MED — `event_name: Option<&str>` does double duty (in-class receiver flag via
+   `.is_some()` + literal event name for `event_inherited()` rewriting). Fix: split into
+   `in_class: bool` + `enclosing_event: Option<&str>`.
+4. LOW — `rewrite_introduced_calls*` hardcoded to `&[]`, manually synced with the rewrites'
+   actual import behavior. Fix: derive from the lowering definitions (subsumed by item 1's
+   descriptor).
+5. LOW — `("SugarCube.Engine","closure")` system-call encoding is emitted by the GameMaker
+   frontend for with-body closures — an engine-named encoding used cross-engine (Law 2
+   naming defect). Fix: rename to an engine-neutral closure encoding.
+
+**Flash arithmetic (`026b362f` audit — no monkeypatches):**
+
+6. Track: revert the duplicated-concat-arm CFG shape in `add_any` (and the GML `_any`
+   bodies using the same single-predecessor contortion) to the natural shared-block form
+   once the structurizer shared-forward-true-target defect (already tracked above) is
+   fixed — otherwise the workaround calcifies as house style.
+7. Pre-existing, untracked: the `*I` integer opcodes use `fb.cast` (`CastKind::NullableCoerce`
+   — AS3 `as`-cast semantics) for ToInt32 arithmetic coercion; should be a real numeric
+   coercion kind.
+8. Pre-existing, untracked, Law 3: `Op::Equals` and `Op::StrictEquals` both lower to
+   `CmpKind::Eq`, collapsing AVM2 `==` (coercing) vs `===` (non-coercing).
+
+**Runtime (`4e5505a0` audit — all getters verified backed by real runtime state):**
+
+9. `view_camera` setter is inert (nothing in the render path reads the array;
+   `view_set_camera` is a no-op) — assignment type-checks and silently does nothing. Either
+   drop the setter until camera retargeting exists or note the no-op inline. (Camera system
+   already tracked separately.)
+10. `async_load` doc comment says "DS Map handle" but buffer-async stores a request counter
+    — pre-existing imprecision, correct the comment when touched.
+11. Stale entry at TODO.md line 1843 (TS2339 Bucket B, "GM built-in instance fields
+    missing from GMLObject base") marked "Blocked — runtime `object.ts` slated for
+    IR-generation deletion (`06cc501`)": the fields landed in `4e5505a0`, past that blocker.
+    Reconcile: mark done; note the handwritten fields are a stopgap against the
+    IR-generation direction, if that's still the plan.
+
+**Tooling:**
+
+12. Replace `scripts/check-corpora.sh`'s awk parse of `check` stdout with structured
+    output — add `--json` (or similar) to `reincarnate-cli check` and have the script
+    consume it; delete the awk parser AND its sum-consistency assertion (the assertion is a
+    stopgap guarding a parse that shouldn't exist).
+
