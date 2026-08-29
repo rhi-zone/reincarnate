@@ -143,7 +143,7 @@ read whose container is not otherwise pinned extracts to `Unresolved`/RC0006.** 
 the third-largest bucket in the target workload (7,446 cells, §0; 525 globals, §9.4) and had
 no expansion at all.
 
-Remaining unspecified and needing resolution in Phase 3: call **arity** — `FunctionSig` carries
+Remaining unspecified and needing resolution in Phase 4: call **arity** — `FunctionSig` carries
 `has_rest_param` and `defaults` (`ir/ty.rs:96-99`) and GML permits calls with fewer arguments
 than parameters, so `Sub(arg_i, param_i)` is not 1:1; and `SystemCall`, `Yield`,
 `CoroutineCreate`/`Resume`, and `Spread`.
@@ -539,7 +539,7 @@ underspecified without them:
   and mutually-recursive function would systematically top out, which on a game corpus (state
   machines, tree walks, `with` recursion) is a large and unmeasured population. Simple-sub
   handles this with a recursive-binding rule that closes the cycle at a fixed point rather
-  than aborting it; this document does not specify one, and it must before Phase 3. Naming
+  than aborting it; this document does not specify one, and it must before Phase 4. Naming
   the gap rather than leaving the cycle stack to silently absorb it: the structural-recursion
   case (`v := Array(v)`) is genuinely rare and topping out is fine; the function case is
   common and topping out is not.
@@ -868,14 +868,22 @@ being retrofitted:
   538–1,474 lower bounds. Dropping any bound that is a subtype of another already present
   keeps the set an antichain, which is the same invariant §1.3 requires of the join
   accumulator, and avoids re-walking identical ancestor chains at extraction.
-- **Measure the density in Phase 0, not Phase 3.** GML dataflow is mostly local, so the sparse
-  regime is the plausible one — but "plausible" is not measured, and this is the single number
-  that decides whether the engine is faster or slower than the one it replaces. An earlier
-  draft deferred it to Phase 3's dark run, which spends 5–8 days of greenfield work *before*
-  learning whether the approach is viable. It is measurable now, by the same kind of probe
-  §9.3 already ran: the current collector emits the var→var population (M3's `lower_bound_vars`,
-  `solve.rs:484, 552-556, 1317-1322`, and phi's `Equal(var, var)` at `collect.rs:1122`), so
-  counting distinct edges and their degree distribution is an afternoon.
+- **Measure the density at the end of Phase 2 — after items 7/8, before the engine is built.**
+  GML dataflow is mostly local, so the sparse regime is the plausible one, but "plausible" is
+  not measured and this is the single number that decides whether the engine is faster or
+  slower than the one it replaces. It must not be deferred to the engine's own dark run, which
+  would spend 5–8 days of greenfield work before learning whether the approach is viable; and
+  it must not be taken before items 7/8, because those exist precisely to turn erased
+  references into resolved call edges, and every newly-resolved call adds `Sub(arg_i, param_i)`
+  — which *is* a var→var edge. A pre-Phase-2 measurement would systematically understate the
+  density the engine actually faces.
+
+  It is cheap either way, by the same kind of probe §9.3 already ran: the current collector
+  emits the var→var population (M3's `lower_bound_vars`, `solve.rs:484, 552-556, 1317-1322`,
+  and phi's `Equal(var, var)` at `collect.rs:1122`), so counting distinct edges and their
+  degree distribution is an afternoon. Taking it **twice** — once in Phase 0 and once at the
+  end of Phase 2 — costs almost nothing extra and yields the delta, which is itself the
+  clearest available measure of how much items 7/8 densified the graph.
 
 Read together with the 74% of current solver time that remains unattributed (§9.6), the
 honest position is: **this document does not claim the new engine will be faster.** It claims
@@ -920,7 +928,7 @@ Where carrying state is not possible — `mem2reg` rewrites the values the state
 the fallback is that write-back must record provenance alongside the type, so run 2 can seed
 declared types as floors and re-infer everything else. **This is unresolved and it is the
 largest specification gap remaining in this document.** It is not a fork, because there is no
-menu of defensible options yet; it is work that must happen early in Phase 3.
+menu of defensible options yet; it is work that must happen early in Phase 4.
 
 ## 2. Where `Type::Value` comes from, exhaustively
 
@@ -972,7 +980,7 @@ a guard* is called out.
 | M2 | `ParamEvidence` lower-bound accumulation (`:475-566`, call sites `:953, :1017, :1042, :1109`) | **absorbed** | *Is* `lower[v]`. Direct port into the variable's own state; the `BTreeMap<TypeVarId, ParamEvidence>` side table disappears. |
 | M3 | `lower_bound_vars` deferred var→var edges (`:484, :552-556, :1317-1322`) | **absorbed** | *Is* `Sub(Var(a), Var(b))`. Exists today only because `unify` makes the edge symmetric and leaks the callee's type back into the caller; a directional relation has no such problem. |
 | M4 | completeness / `incomplete` gate (`:479, :526, :535, :563, :1149-1177`) | **absorbed** | Becomes `Sub(Value, param)` (§1.5). Not a flag consulted by other mechanisms — a bound like any other. |
-| M5 | address-taken / opaque-indirect analysis (`:598-670`) | **survives unchanged** | Call-graph construction, not typing — it is the *producer* of M4's top bounds, and no guard is involved. But it currently *lives inside* `constraint_solve_hm.rs`, the file Phase 5 deletes, so "outside the solver" is a statement about its role, not its location. **Where it moves to, and whether it re-runs on both solver invocations (§1.10) or is computed once and shared, is unstated in this document and must be settled in Phase 3.** |
+| M5 | address-taken / opaque-indirect analysis (`:598-670`) | **survives unchanged** | Call-graph construction, not typing — it is the *producer* of M4's top bounds, and no guard is involved. But it currently *lives inside* `constraint_solve_hm.rs`, the file Phase 6 deletes, so "outside the solver" is a statement about its role, not its location. **Where it moves to, and whether it re-runs on both solver invocations (§1.10) or is computed once and shared, is unstated in this document and must be settled in Phase 4.** |
 | M6 | post-fixpoint join drain, Step 4.4 (`:1287-1354`) | **deleted** | Solving is incremental; there is no phase in which a variable holds one candidate and needs draining. Takes `MAX_JOIN_PASSES` and its release `assert!` with it. |
 | M7 | join-precedence gate `join_param_vars` (`:1222-1226`, checked `:274-281, :1389-1391`) | **deleted** | Exists only to arbitrate between two mechanisms racing to bind one variable. Bounds compose; there is nothing to arbitrate. **This is the audit item 3 defect: the gate encodes "the join will handle this", not "we have sound evidence", so `incomplete` params — excluded from `join_param_vars` by construction — pass a guard designed to stop them.** A textbook guard-that-drifted-from-its-invariant; the fix is the deletion. |
 | M8 | HasField single-owner narrowing (`:288-309`) | **deleted** — small, measured capability loss | Backward inference: infers a receiver from its fields. The demand survives as an upper bound `Sub(recv, Record{f: α})` which is *checked*; it no longer *decides*. **Loses:** receivers whose only evidence is a uniquely-owned field name. **Measured (§9.3): ≤241 receivers on Dead Estate, from 12,853 scan evaluations — a 1.9% success rate.** The loss is real but bounded and small against a 4,935-diagnostic RC0006 baseline. |
@@ -1030,12 +1038,16 @@ Scope on Dead Estate, from `TODO.md`:
 - **Prerequisite (must land before the new engine's numbers mean anything):**
   `parse_type_notation` named-type resolution (§2) — otherwise manufactured tops swamp real
   ones. Cheap.
-- **Co-requisite (independent work; the engine is correct without it, just less precise):**
-  items 7 and 8. They should *not* be bundled into this migration — they change the call
-  graph, and doing both at once makes the gate uninterpretable. Land the engine at parity,
-  then land 7/8 and measure the precision gain separately.
+- **Prerequisite, by owner resolution (§7 F1): items 7 and 8 land first, as Phase 2.** They
+  are not bundled *into* the engine migration — they are a distinct phase, measured against
+  the old solver, completing before the engine is built. Two earlier drafts got this wrong in
+  opposite directions: the first called them a co-requisite to be done afterwards ("land the
+  engine at parity, then land 7/8 and measure the precision gain separately"), which the
+  owner's tiebreaker overrode; the correction is not that the engine is incorrect without
+  them, but that shipping an engine whose degraded output cannot be attributed contaminates
+  every session that touches it during the window.
 
-  **The record argues the opposite and deserves a direct answer.** The strongest recorded
+  **The record independently argues for this ordering.** The strongest recorded
   caution about a bounds-native solver is a sequencing one:
 
   > "even a biunification solver with native lower/upper bounds would still produce unsound
@@ -1062,22 +1074,22 @@ Scope on Dead Estate, from `TODO.md`:
     what let the GameMaker frontend issue certificates for the ~343 script functions
     (~87% of the un-called ones) reached only through erased channels.
   - So items 7/8 are **not** load-bearing for correctness, and **are** load-bearing for the
-    migration producing better numbers than the engine it replaces. Landing the engine first
-    and 7/8 second is still the right order for interpretability of the gate — but §5 must
-    then expect the intermediate state to look like a precision regression, because it is one.
+    engine landing at a precision anyone can interpret. Under the resolved ordering (§7 F1)
+    this is no longer a state the project passes through: 7/8 complete in Phase 2, and the
+    engine is built against a call graph that can certify.
 
-  **What the engine is worth before items 7/8 land**, since open-by-default means it will not
-  be worth resolved-type count. The trade is precision for soundness, and the project has
-  already decided that trade in the abstract — "this project treats honest narrowing-less as
-  strictly better than unsound narrowing-more; do NOT gate on the total improving" (§9.5).
-  What lands independently of call-graph completeness: 12,970 silent variable poisonings
+  **What the engine is worth independently of call-graph completeness** — still worth stating,
+  because it is the part of the case that does not depend on Phase 2 succeeding, and because
+  the trade is one the project has already decided in the abstract ("this project treats
+  honest narrowing-less as strictly better than unsound narrowing-more; do NOT gate on the
+  total improving", §9.5): 12,970 silent variable poisonings
   become reported conflicts; unions survive instead of collapsing on contact; phi merges join
   instead of poisoning; the release `assert!` and the out-of-arena panic class stop existing;
   extraction becomes order-insensitive; twelve mechanisms and ~1,900 lines collapse to one
   relation and one extraction rule. Those are the case for the migration. Precision is the
   case for items 7/8, and conflating the two is how this document would oversell itself.
 
-  The exit criterion for Phase 3 is correspondingly restated as something actually checkable:
+  The exit criterion for Phase 4 is correspondingly restated as something actually checkable:
   **no parameter may extract to a concrete type unless a frontend certificate closed its
   caller set.** That is a property of the code path, verifiable by construction and by test,
   rather than a property of a population the pipeline cannot enumerate.
@@ -1149,7 +1161,7 @@ quantities are calibration for the GameMaker corpora and the *directions* only e
   functions on Dead Estate alone against a current total of just 361 `sig.params` escapes;
   (iii) values with no producer rule, e.g. every array element if `SetIndex` is missing (§1.1);
   (iv) `RC-CYCLE` and depth exhaustion. **Aggregate RC0006 is expected to rise substantially
-  and is not bounded by any number in this document** until Phase 3's dark run measures it.
+  and is not bounded by any number in this document** until Phase 4's dark run measures it.
   Stating that in advance is the point — a large RC0006 rise is the designed consequence of
   refusing to guess, and it must not be renegotiated into a regression after the fact.
 - **Up, by an unknown and potentially large amount:** diagnostics from the 12,970 `unify`
@@ -1172,20 +1184,47 @@ renegotiated after the numbers land.
 
 Each is independently committable and independently reverts.
 
+**Call-graph completeness comes first** (§7 F1, resolved). The ordering below reflects that,
+and it is a change from an earlier draft that put items 7/8 last.
+
 | # | phase | lands |
 |---|---|---|
-| 0 | **Prerequisites.** **Re-run one corpus 5× to confirm or refute the ~1% run-to-run variance (§1.7) — do this first; if it reproduces, nothing downstream can be measured until it is fixed.** **Measure var→var edge density and degree distribution (§1.9) — this decides whether the engine is viable and must precede Phase 3.** `parse_type_notation` named-type resolution (§2). Sort diagnostics before emission. `--json` output on `check`, replacing the gate's awk parse and its sum-consistency stopgap (`TODO.md` item 12). (The gate itself landed in `f67991f2`/`d7275d55`.) | Gate trustworthy, machine-readable, and demonstrably repeatable. No solver change. |
-| 1 | **Hygiene, no behaviour change.** Delete the dead `ConstraintCollect` `Transform`. Downgrade `MAX_JOIN_PASSES`'s `assert!` to a diagnostic + fallback. (Measured max pass count is **1** of 3 — §9.3 — so this is a latent input-dependent risk, not an active one, and it does not need to jump the queue.) | Baseline unchanged. The instrumentation this phase originally existed to carry has already been run (§9.3); what remains is the deletion. |
-| 2 | **Minimal representation fix only** (§7 D1, first half): `Type::InferVar(TypeVarId)` → payload-less `Type::Infer`. Kills the fake-id-0 aliasing by construction; leaves the arena's read path, `unify`, and the serialized shape intact. | Cheap, genuinely behaviour-neutral, genuinely revertible. Validator and Step 6.5 stay. |
-| 3 | **New engine, dark.** `SType`, bound sets, `constrain`, set-at-a-time `join`, extraction, discharge. Behind `--solver=bounds`, default off. Old engine still the default and untouched. | Nothing changes for users. Corpus runs under both, diffed per code. |
-| 4 | **Union support.** Delete the `(Union, _) => Value` arm; canonical union ordering; `GetField` on a union resolves per member and joins (`TODO.md:3352-3357`). | Only meaningful under the new engine; measure it separately from the engine itself. |
-| 5 | **Cutover.** Flip the default; delete `constraint_solve_hm.rs`'s M1–M12 and the old `unify`. | Old engine gone. |
-| 5b | **Full two-universe representation** (§7 D1, second half), *after* cutover: `Type` loses `Infer` entirely; `value_types`, `sig.params`, `sig.return_ty`, `TypeDecl::Object.fields`, `module.globals` and entry-block params move to `Option<Type>`. | Only safe once the old engine — which is built around `InferVar` as a `Type` value — no longer exists. The reduced validator (§1.2) remains for nested positions. |
-| 6 | **Precision, separately measured.** Items 7 and 8 (constructor references and closure `FuncId`s in IR). | The RC0006 population from §0 is the target. |
+| 0 | **Prerequisites.** **Re-run one corpus 5× to confirm or refute the ~1% run-to-run variance (§1.7) — do this first; if it reproduces, nothing downstream can be measured until it is fixed.** `parse_type_notation` named-type resolution (§2). Sort diagnostics before emission. `--json` output on `check`, replacing the gate's awk parse and its sum-consistency stopgap (`TODO.md` item 12). (The gate itself landed in `f67991f2`/`d7275d55`.) | Gate trustworthy, machine-readable, and demonstrably repeatable. No solver change. |
+| 1 | **Hygiene, no behaviour change.** Delete the dead `ConstraintCollect` `Transform`. Downgrade `MAX_JOIN_PASSES`'s `assert!` to a diagnostic + fallback. (Measured max pass count is **1** of 3 — §9.3 — so this is a latent input-dependent risk, not an active one.) | Baseline unchanged. |
+| 2 | **Call-graph completeness.** Items 7 and 8: constructor references and closure `FuncId`s carried in IR. Measured against the **old** solver. Ends with the var→var density measurement (see below). | The call graph is real, so §1.5's frontend certificates become issuable and the new engine can land at full precision. Expect a regression here — see the warning below. |
+| 3 | **Minimal representation fix only** (§7 D1, first half): `Type::InferVar(TypeVarId)` → payload-less `Type::Infer`. Kills the fake-id-0 aliasing by construction; leaves the arena's read path, `unify`, and the serialized shape intact. | Cheap, genuinely behaviour-neutral, genuinely revertible. Validator and Step 6.5 stay. |
+| 4 | **New engine, dark.** `SType`, bound sets, `constrain`, set-at-a-time `join`, extraction, discharge. Behind `--solver=bounds`, default off. Old engine still the default and untouched. | Nothing changes for users. Corpus runs under both, diffed per value (§8). |
+| 5 | **Union support.** Delete the `(Union, _) => Value` arm; canonical union ordering; `GetField` on a union resolves per member and joins (`TODO.md:3352-3357`). | Only meaningful under the new engine; measure it separately from the engine itself. |
+| 6 | **Cutover.** Flip the default; delete `constraint_solve_hm.rs`'s M1–M12 and the old `unify`. | Old engine gone. |
+| 7 | **Full two-universe representation** (§7 D1, second half), *after* cutover: `Type` loses `Infer` entirely; `value_types`, `sig.params`, `sig.return_ty`, `TypeDecl::Object.fields`, `module.globals` and entry-block params move to `Option<Type>`. | Only safe once the old engine — which is built around `InferVar` as a `Type` value — no longer exists. The reduced validator (§1.2) remains for nested positions. |
 
-The flag exists for phases 3–4 only and is deleted in 5. It is not a permanent configuration
+The flag exists for phases 4–5 only and is deleted in 6. It is not a permanent configuration
 surface — a permanent flag would be two engines co-evolving, which is the thing this document
 is against.
+
+**Two things the reordering forces, both consequences of moving items 7/8 to Phase 2:**
+
+**The var→var density measurement moves with them, to the end of Phase 2.** It cannot
+usefully be taken in Phase 0 any more. Items 7/8 exist precisely to turn erased references
+into resolved call edges, and every newly-resolved call contributes `Sub(arg_i, param_i)`
+edges — which *are* var→var edges. A density measured before Phase 2 would systematically
+understate the density the new engine actually faces, on the one number that decides whether
+the engine is viable (§1.9: sparse `n^1.2`, dense `n^2.6`). It still precedes the engine
+build, so it still gates viability; it just has to be taken against the completed call graph.
+Taking it in Phase 0 as well is cheap and gives the delta, which is itself informative about
+how much items 7/8 densified the graph.
+
+**Phase 2 should be expected to regress the corpus, and that must be attributed before it is
+measured, not after.** Items 7/8 hand the *old* equality solver more interprocedural edges,
+and the record is unambiguous about what that does: "every attempt to link more values through
+`Equal` constraints causes transitive poisoning" (§9.5), with F4/F5 measuring Bounty 0→3,965
+and 10SecNinjaX 3→3,370 from exactly this. A regression in Phase 2 is therefore the *expected*
+signature of the old solver mishandling new edges, not evidence that items 7/8 are wrong — and
+it is the strongest possible motivation for the engine that follows. Two consequences: the
+per-code buckets must be inspected for the poisoning signature (`TS2571`/`TS18046` rising as
+`Value` propagates) rather than the aggregate being read as a verdict; and Phase 2 must not be
+gated on the corpus total improving, which is standing posture anyway ("TS error counts are not
+a goal"; do not gate on the total improving).
 
 ---
 
@@ -1197,27 +1236,36 @@ prototype (§9.3.1) validated the algorithm but not the integration.
 | phase | scope | estimate |
 |---|---|---|
 | 0 | prerequisites — `parse_type_notation` interning is the only non-trivial one | 1–2 days |
-| 1 | hygiene + instrumentation | 1 day |
-| 2 | **representation change across 3 frontends, 2 backends, core** | 4–8 days |
-| 3 | new engine proper: ~800–1200 lines, greenfield, prototype-validated | 5–8 days |
-| — | test suite (§8): lattice property tests, scenario tests, differential harness | 2–3 days, overlapping phase 3 |
-| 4 | union support | 2–3 days |
-| 5 | cutover + deletion of ~1900 lines | 1–2 days |
-| 6 | items 7/8 (co-requisite, separately scheduled) | not estimated here |
+| 1 | hygiene | 1 day |
+| 2 | **items 7/8: constructor references and closure `FuncId`s in IR** | **not estimated here** |
+| 3 | minimal representation fix (`Type::Infer`) | 1–2 days |
+| 4 | new engine proper: ~800–1200 lines, greenfield, prototype-validated | 5–8 days |
+| — | test suite (§8): lattice property tests, scenario tests, differential harness | 2–3 days, overlapping phase 4 |
+| 5 | union support | 2–3 days |
+| 6 | cutover + deletion of ~1900 lines | 1–2 days |
+| 7 | full two-universe representation across 3 frontends, 2 backends, core | 4–8 days |
 
-Phases 0–5 including the test suite: **17–29 working days.** The dominant risk is not phase 3
-— that is the part the prototype de-risked — it is phase 2's breadth and phase 5's corpus
-interpretation.
+**Phases 3–7 including the test suite: 15–26 working days, plus Phase 2, which this document
+does not estimate.** That omission is now load-bearing in a way it was not when items 7/8 sat
+at the end: Phase 2 is on the critical path, and the total for this work is unknown until it
+is scoped. Items 7 and 8 are IR and frontend changes (carrying a constructor `FuncId` that is
+currently not modelled at all; carrying the `CallV`→`call_indirect` callee connection through
+lowering) and their cost should be estimated separately before anyone commits to a date for
+the engine.
 
-Two things this estimate explicitly does not cover, so it is not read as covering them: the
-`Type::Intersection` work (§7 D6), which is blocked on Flash preserving interfaces, and items 7/8, which
-are separately scheduled co-requisites (§4). It also assumes the §1.7 determinism variance
-does not reproduce; if it does, Phase 0 grows by however long that takes to fix, and nothing
-downstream can be measured until it does.
+The dominant risk is no longer Phase 4 — the prototype de-risked that — nor Phase 7's breadth.
+It is **Phase 2 being measured against a solver that is known to mishandle exactly the edges
+Phase 2 adds** (§5), which makes its corpus signal hard to read even though the work itself is
+correct.
+
+This estimate does not cover the `Type::Intersection` work (§7 D6), which is blocked on Flash
+preserving interfaces. It assumes the §1.7 determinism variance does not reproduce; if it does,
+Phase 0 grows by however long that takes to fix, and nothing downstream can be measured until
+it does.
 
 ---
 
-## 7. Decisions, and the one open fork
+## 7. Decisions, and the resolved fork
 
 An earlier draft of this section listed nine forks. That count was itself a finding: it meant
 decisions had been deferred that the laws, the evidence, or standing owner posture already
@@ -1238,7 +1286,7 @@ it is a roadmap tradeoff with a real cost either way.
 
 **D1 — representation during migration: weak variant first, full variant after cutover.**
 *(Designer's call, owned here.)* `Type::InferVar(TypeVarId)` becomes payload-less
-`Type::Infer` in Phase 2; the full `Option<Type>` two-universe change lands as Phase 5b. This
+`Type::Infer` in Phase 3; the full `Option<Type>` two-universe change lands as Phase 7. This
 is migration mechanics, not a value question: the old solver is built around `InferVar` as a
 `Type` value, so removing the variant while it is still in charge means rewriting the engine
 being replaced, and the serialized-format change makes Phase 2 un-revertible with three phases
@@ -1258,7 +1306,7 @@ weakens the posture. Delete it. Cost is bounded at ≤241 receivers on Dead Esta
 frontend discipline and making it structural. The F1 correction already took the structural
 option: open-by-default with a frontend-issued certificate is now load-bearing for soundness,
 not an optional hardening. What remains — the certificate's exact IR representation — is
-design work for Phase 3, not a decision awaiting sign-off. The `TODO.md` entry recording the
+design work for Phase 4, not a decision awaiting sign-off. The `TODO.md` entry recording the
 unenforced assumption should be updated to say it is now enforced by construction.
 
 **D4 — stay monomorphic; record the ceiling.** *(Answered by scope precedent.)*
@@ -1312,7 +1360,7 @@ it replaces fires 0 times on Dead Estate (§9.3) and the prototype confirms the 
 terminates with an honest diagnostic — so a depth budget is proportionate and adding μ-types
 is not warranted. Function-level recursion is common and topping out is *not* acceptable
 (§1.6), so it requires a Simple-sub recursive-binding rule. That is specified work for
-Phase 3, not a choice.
+Phase 4, not a choice.
 
 **D9 — `param_lower_bounds` is seeded by the frontend as an ordinary caller-side bound; the
 draft is revised.** *(Self-answering.)* The earlier fork's own statement was that promoting it
@@ -1324,27 +1372,43 @@ that, the fallback is to keep today's semantics (consulted only when the lower-b
 otherwise empty) — also not an owner question. The mechanism has exactly one producer, so
 either path is cheap.
 
-### The open fork
+### The one fork, and its resolution
 
 **F1 — whether to land the engine before items 7/8, accepting a visibly degraded corpus in the
 interim, or to sequence call-graph completeness first.**
 
-*Provenance — why the problem contains this branch, and why the call is the owner's:* the §4
+*Provenance — why the problem contains this branch, and why the call was the owner's:* the §4
 concession established that open-by-default keeps the engine **sound** without items 7/8 but
 costs substantial **precision** until frontends can certify caller sets. Both orderings are
 technically honest and neither is derivable. Engine-first keeps the gate interpretable — one
-variable changes at a time, which is the whole reason §5 recommends a parallel solver — but
-parks the corpus in a state with materially more `unknown` and more RC0006 for however long
-items 7/8 take. Completeness-first shortens or removes the degraded window but means
-adjudicating a solver rewrite against a call graph that changed underneath it.
+variable changes at a time — but parks the corpus in a degraded state for however long items
+7/8 take. Completeness-first removes that window but adjudicates a solver rewrite against a
+call graph that changed underneath it. Standing posture settles that the degraded state is
+*acceptable* ("honest narrowing-less is strictly better than unsound narrowing-more"; "TS
+error counts are not a goal") but not whether it is *preferred*, because that turns on
+appetite for its duration — a roadmap question, not a technical one.
 
-Standing posture settles that the degraded state is *acceptable* ("honest narrowing-less is
-strictly better than unsound narrowing-more"; "TS error counts are not a goal"). It does not
-settle whether it is *preferred* to the alternative, because that turns on how long the
-project is willing to sit in it — a roadmap and appetite question, which is the owner's and
-not the designer's. This document recommends **engine-first**, on gate interpretability, and
-flags that the recommendation is weak: if items 7/8 are near-term anyway, doing them first
-costs little and removes the awkward interval entirely.
+**Resolved by the owner: call-graph-first.** The tiebreaker, stated as the owner's and not
+derived from anything in this document:
+
+> **Minimize the time the codebase spends poisoning itself.** Engine-first creates an interim
+> window in which the new solver runs on a known-incomplete call graph — sound, but every
+> session touching it during that window reasons from degraded-but-truthful numbers without
+> knowing which parts are call-graph artifacts and which are solver behaviour. That is
+> contaminated context waiting to happen. Call-graph-first has no such window: items 7/8 are
+> measured against the old solver, which is already understood and already correctly
+> mistrusted, and the new engine lands once at real precision with nothing to caveat.
+
+This document's own recommendation had been engine-first, on gate interpretability, and was
+flagged as weak. The tiebreaker is about a cost the design analysis did not price at all —
+contamination of *future sessions'* reasoning, as distinct from contamination of the
+measurement — and it dominates. §5's phase order is rewritten accordingly.
+
+One thing the resolution makes more coherent than the alternative, noted without claiming it
+as a derivation: §7 D3 makes closedness a frontend-issued certificate, and items 7/8 are what
+make certificates issuable at all. Under engine-first the certificate mechanism would have
+shipped with almost nothing able to use it. Under call-graph-first it ships into a call graph
+that can exercise it.
 
 ---
 
@@ -1373,7 +1437,7 @@ must terminate on `v := Array(v)`; a declared lower bound with zero call sites m
 the declared type; a union must survive discharge against a wider union.
 
 **Differential — old versus new.** This is the one that actually adjudicates the migration,
-and it is why Phase 3 runs dark rather than cutting over. For every value in every function on
+and it is why Phase 4 runs dark rather than cutting over. For every value in every function on
 all five gated corpora, record `(old_type, new_type)` and bucket the disagreements:
 old-concrete → new-top (precision loss — must be explained by an openness bound, and each
 explanation is checkable); old-top → new-concrete (precision gain); old-concrete →
@@ -1392,7 +1456,7 @@ out of scope for this migration — but its absence is why the differential harn
 load-bearing rather than nice-to-have, and it should be recorded in `TODO.md` as the gap that
 makes every corpus number a proxy.
 
-**Exit criterion for Phase 3**, stated so it cannot be renegotiated later: **no parameter may
+**Exit criterion for Phase 4**, stated so it cannot be renegotiated later: **no parameter may
 extract to a concrete type unless a frontend certificate closed its caller set** (§1.5). An
 earlier draft phrased this as "no variable whose caller set is incomplete may narrow", which
 is vacuous — incompleteness the pipeline can detect is exactly the case that already emits
@@ -1423,7 +1487,7 @@ mining. Each claim in the body that rests on a measurement cites here.)*
 ### 9.2 Constraint-environment facts, measured by grep at HEAD
 
 - `fresh_var()` **call sites** (invocations only), by crate: Twine 174, GameMaker 94, Flash
-  49, core 5 — **322 total**. This is the denominator for §7 D1's Phase 5b cost. A bare
+  49, core 5 — **322 total**. This is the denominator for §7 D1's Phase 7 cost. A bare
   `grep -c "fresh_var()"` returns **329** (Twine 175, GameMaker 96, Flash 49, core 9); the
   difference is 6 comment mentions and the `Type::fresh_var()` declaration at `ir/ty.rs:73`.
   The three `&mut self` wrappers (`ir/builder.rs:894`, `:1067`, `ir/module.rs:1358`) do not
