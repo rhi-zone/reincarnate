@@ -83,6 +83,36 @@ Do NOT suppress these diagnostics, disable the pass, or widen a type to silence 
 Each fired diagnostic is a defect report: investigate the inference bug that allowed the
 `InferVar` to escape, and fix the upstream solve or write-back.
 
+## Two newly-diagnosed RC0006 root causes: builtin signature gaps (undertale), broad per-function gap (bounty) (2026-08-29)
+
+Investigated why the asset-name-reference fix (commit `64b60f10`, `Type::Int(32)` for
+asset-name constants) had zero effect on the bounty and undertale corpora's RC0006 counts.
+Confirmed via disassembly that neither corpus contains the GMS2.3+ `0xFFF5` pushref opcode
+at all — both are pre-2.3 bytecode (version < 17), and pre-2.3 compilers bake asset-name
+constants into plain integer literals at compile time instead of using a pushref opcode.
+`64b60f10` only touches the `0xFFF5` path, so its zero effect on these two corpora is
+expected, not a missed case. But it means their RC0006 counts are two separate,
+still-unaddressed problems:
+
+1. **undertale (9,667 RC0006s):** filtered `check` output shows the overwhelming majority
+   are `InferVar escaped inference in <builtin> sig.params`/`sig.return_ty` for standard
+   GML builtin functions — `shader_set_uniform_f`, `struct_get`, `tilemap_set`,
+   `variable_instance_get`, `zip_create`, and others. These are a builtin function
+   signature table gap (missing/incomplete param or return types for known builtins), not
+   a per-game inference failure. Fix belongs in the builtin signature generator/table, not
+   in per-game inference.
+
+2. **bounty (779 RC0006s):** filtered `check` output shows `InferVar escaped inference in
+   <ClassName>::<method> value_types: type variable was not resolved` across nearly every
+   method in the game (`AdvReader::step`, `ButtonBase::create`, `Bounty::draw`, etc.).
+   Structurally different from #1 — not tied to specific builtin names, and pervasive
+   rather than localized. **Root cause not yet understood; do not guess.** Needs dedicated
+   investigation to find the actual common mechanism before any fix is proposed.
+
+Verification method: disassembly (confirmed absence of `0xFFF5` in both corpora) plus
+`cargo run -p reincarnate-cli -- check --manifest ... --filter-code RC0006 --examples -1`
+against both manifests.
+
 ## Instance-reference builtin params/returns now `Value` — narrowing opportunity (2026-06-12)
 
 Fixed a Law-4 leak: GML builtins typed their *instance* parameters/returns
