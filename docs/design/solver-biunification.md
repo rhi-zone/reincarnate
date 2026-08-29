@@ -32,9 +32,17 @@ prototyped, and then subjected to a hostile review that produced four fatal and 
 findings. Where a claim was retracted, the retraction is left in the text rather than edited
 out — §1.3 (the pairwise-fold claim, refuted by proof), §1.6 (openness as an extraction-time
 gate, which is the exact defect that killed LCA attempt #3), §4 (the sequencing objection,
-largely conceded), §1.2 ("unrepresentable", overclaimed), and §7 Fork 1 (a migration ordering
+largely conceded), §1.2 ("unrepresentable", overclaimed), and §7 D1 (a migration ordering
 that was not revertible). A reader should be able to see what the design got wrong and why,
 because several of those errors are attractive enough to be made again.
+
+A later pass applied a second discriminator, on owner pushback: **a fork is legitimate only if
+the problem contains the branch and the call is genuinely the owner's — a value, scope or
+posture tradeoff, not something the laws, the evidence, or standing precedent already
+determine.** Nine listed forks collapsed to eight decisions and one genuine fork (§7). The
+count had itself been a finding: it meant settled questions were being re-polled. The largest
+consequence is §7 D5, which Law 4 determines and which in turn makes §1.6's Law 4 argument
+unconditional and removes discharge violations from §2's inventory of top.
 
 ## 0. Corrections to the received framing
 
@@ -245,7 +253,7 @@ Cost: **322 `fresh_var()` call sites** — Twine 174, GameMaker 94, Flash 49, co
 invocations only, with comment mentions and the `fresh_var` definitions themselves excluded
 (§9.2) — plus every `FunctionSig` construction, including `builtins_generated.rs`
 (2,285 `param_lower_bounds` occurrences — regenerated, not hand-edited). This is the single
-largest mechanical change in the plan and it is priced in §6 as its own phase. See §7 Fork 1:
+largest mechanical change in the plan and it is priced in §6 as its own phase. See §7 D1:
 the mandate says "the validator stays", which is satisfied by a weaker variant, and the
 owner should choose.
 
@@ -321,7 +329,7 @@ obligations, not a disjunction of alternatives.
 it needs an `Intersection` variant in the IR (and a TS backend lowering, which is direct —
 `A & B`). This document's earlier "one-function swap" claim was too strong. What the set-based
 extraction buys is that the *algorithm* does not change; the *type grammar* still has to grow
-one variant. That is honest scoping for the AS3 work, and it is recorded in Fork 6 rather than
+one variant. That is honest scoping for the AS3 work, and it is recorded as §7 D6 rather than
 being smuggled in as free.
 
 The current `join`/`join_all` (`constraint_solve_hm.rs:180-204`) is a pairwise fold, and its
@@ -411,7 +419,7 @@ structural decomposition that emits a diagnostic and degrades to top on exhausti
 guard, and per the fewest-decision-points constraint it is justified explicitly: it does not
 keep two artifacts in sync, it marks a genuine expressiveness limit of the IR's type grammar.
 The by-construction alternative — adding recursive types to the IR — is out of scope and
-recorded as Fork 8. **See §9.3.1: the prototype confirmed the budget terminates cleanly with
+recorded as §7 D8. **See §9.3.1: the prototype confirmed the budget terminates cleanly with
 an honest diagnostic, and §9.3 measured the occurs-check arm firing 0 times on Dead Estate,
 which is the only evidence available on whether this case occurs in practice.**
 
@@ -493,14 +501,18 @@ engine fixes (§4).
 
 ### 1.6 Extraction — and how Law 4 becomes structural
 
-> **A variable's extracted type is the join of its lower bounds. Upper bounds can invalidate
-> that answer but can never produce it.**
+> **A variable's extracted type is the join of its lower bounds, and nothing else. Upper
+> bounds are checked and reported; they never alter the answer.**
 
-That is the defensible form. An earlier draft said "extraction never reads the upper-bound
-set", which is falsified by the pseudocode four lines below it — the discharge loop reads
-`upper[v]`, and under Fork 5(a) the returned value depends on what it finds. The weaker
-statement is the one the design actually supports, and the distinction matters because the
-strong version was doing load-bearing work in the Law 4 argument below.
+That is the form the design settled on, and it took two corrections to reach. An earlier draft
+claimed "extraction never reads the upper-bound set", which is falsified by the discharge loop
+below — it plainly reads `upper[v]`. A second draft weakened the claim to "upper bounds can
+invalidate the answer but never produce it", which was honest but left the emitted type
+dependent on downstream demands whenever a violation fired.
+
+§7 D5 closes that: a discharge violation reports and does **not** degrade the type. So the
+strong form is restored, on a different footing than the first draft assumed — not because
+extraction cannot see upper bounds, but because what it sees cannot change what it returns.
 
 ```
 extract(v, in_progress):
@@ -508,9 +520,9 @@ extract(v, in_progress):
   if lower[v] is empty:         return Unresolved       # -> RC0006, LOUD. Never silently Value.
   t = join(concrete lower bounds of v, expanding vars nested in constructors)
   if t is Value:                return Value            # open/top: discharge is vacuous, SKIP it
-  for u in upper[v]:                                    # discharge, do not read
-      if not (t <: u): diagnose_once(v, t, u); t = Value; break
-  return t
+  for u in upper[v]:                                    # discharge: report, never rewrite t
+      if not (t <: u): diagnose_once(v, t, u)
+  return t                                              # t is a function of lower[v] ALONE
 ```
 
 Four details in that sketch are there because the prototype (§9.3.1) found the design
@@ -604,15 +616,17 @@ must be whichever type declares `hp`" — is M8, and §3 deletes it precisely be
 violates this property. **The rule table in §1.4 is small and closed, so this is checkable by
 inspection; that is the honest strength of the claim, not by-construction impossibility.**
 
-Two conditions on which even this weaker claim rests, both currently unresolved:
+The second half of the argument — that extraction itself introduces no dependence on
+downstream use — **was conditional in an earlier draft and is now settled by §7 D5.** Had a
+discharge violation degraded the type to top, the emitted type would have been a function of
+downstream demands: same value, same producers, different consumers, different output. Law 4
+cannot be held as an invariant while the thing that violates it is left to preference, so D5
+resolves it in the only direction the law permits — the violation is reported and the type is
+untouched. Extraction is therefore a pure function of `lower[v]`.
 
-1. **Fork 5 must resolve to (b).** Under 5(a) — degrade to top on a discharge violation — the
-   emitted type is a function of downstream demands: the same value with the same producers
-   emits differently depending on its consumers. Whether that is Law 4 backward propagation is
-   a real question, and this document does not get to answer "Law 4 holds" while leaving it
-   open. Under 5(b) the extracted type is purely a function of lower bounds and the violation
-   is reported without altering it, which is unambiguously clean.
-2. **The rule table must stay closed.** Every future decomposition rule needs the check above
+One condition remains, and it is a review obligation rather than a construction:
+
+- **The rule table must stay closed.** Every future decomposition rule needs the check above
    applied before it is added. That is a review obligation, not a construction — which is
    exactly the kind of thing this document's own preamble is suspicious of, and it is recorded
    as such rather than dressed up.
@@ -637,7 +651,7 @@ Two conditions on which even this weaker claim rests, both currently unresolved:
   (`ir/ty.rs:100-105`) is defaulting an ownerless GML script's `self` to `GMLObject` — the
   root. As a declared floor that participates in every join, a `GMLObject` lower bound plus any
   concrete caller yields a root LCA and, under this rule, top: the mechanism's one job,
-  cancelled. §7 Fork 9 records the resulting decision.
+  cancelled. §7 D9 revises this: the frontend seeds the bound as an ordinary caller-side lower bound, so M10 disappears rather than being absorbed.
 
   An earlier draft also asserted here that "narrowing must only ever produce leaf types". That
   is a rule for *backward* inference — M8/M9's "which type owns field `f`", where binding a
@@ -693,15 +707,21 @@ this document takes it — is that a meet landing on `Bot` is a **conflict**: di
 degrade the whole function type to top, rather than emitting a function nothing can call.
 This is the one place where the lattice's incompleteness is visible, and it should be loud.
 
-The degradation on a discharge violation deserves a word, because it is the design's harshest
-edge. Scenario: three callers pass `Zombie`, `Skeleton`, `Player`; the LCA is `Entity`; the
-body reads `.hp`, which `Enemy` declares and `Entity` does not. The result is a diagnostic and
-top — an honest report that inference produced a type the body cannot use, pointing at a real
-modelling gap (`Player` should be an `Enemy`, or `hp` should be on `Entity`, or a caller is
-mis-typed). Today this silently becomes `unknown`. The new behaviour is louder and will
-surface real defects that are currently masked; §5's migration gate must expect the
-per-code histogram to move in both directions and §9.3.1 records what the prototype measured
-for this exact case.
+Discharge violations deserve a word, because the earlier draft treated them as the design's
+harshest edge and §7 D5 blunted that edge deliberately. Scenario: three callers pass `Zombie`,
+`Skeleton`, `Player`; the LCA is `Entity`; the body reads `.hp`, which `Enemy` declares and
+`Entity` does not. The result is **`Entity` plus a diagnostic** — the honest joined type, kept,
+alongside a loud report that the body demands something it does not provide. That points at a
+real modelling gap (`Player` should be an `Enemy`, or `hp` should be on `Entity`, or a caller
+is mis-typed) without manufacturing an `unknown` where a determinate type was available.
+
+The `.hp` access will then fail against `Entity` in the emitted TypeScript — a second,
+downstream error at a site that is not the root cause. That is the accepted cost of D5, and it
+is the right trade on this project's terms: the emitted code is the artifact, `Entity` is
+closer to what a human porter would write than `unknown`, and the RC diagnostic already
+carries the loudness. Today the whole situation silently becomes `unknown`; the new behaviour
+is louder and keeps more type information. §5's gate must expect the per-code histogram to
+move in both directions, and §9.3.1 records what the prototype measured for this exact case.
 
 ### 1.7 Determinism
 
@@ -755,7 +775,7 @@ No panic is reachable in release. Concretely, per failure class:
 | double bind | `assert!` (`collect.rs:95-99`) | no `bind` operation exists; bounds accumulate |
 | join non-convergence | `assert!` (`solve.rs:1348`), release panic | no pass loop exists (§1.4) |
 | `join_all` on empty | `.expect` (`solve.rs:202`) | empty lower set is the `Unresolved` case, RC0006 |
-| concrete mismatch | silent `force_rebind(Value)`, no diagnostic (`collect.rs:432-440`) | diagnostic + top at extraction |
+| concrete mismatch | silent `force_rebind(Value)`, no diagnostic (`collect.rs:432-440`) | diagnostic at the conflict site; the irreconcilable join then yields top (§1.6). Distinct from a discharge violation, which does NOT top (§7 D5). |
 | occurs-check failure | silently binds `Value` (`collect.rs:313-316`) — `TODO.md:4468` flags this as a loud-posture violation | no occurs check; cycles handled by memo cache + depth budget, both diagnosed |
 | unknown field on `Instance` | silently skipped (`solve.rs:262`) | discharge violation → diagnostic |
 | `Callable` on non-function | dropped (`solve.rs:339`) | `Con <: Fn` head mismatch → CONFLICT diagnostic |
@@ -880,9 +900,11 @@ Run 1 writes extracted types into `func.value_types`, `sig.params`, `sig.return_
 `module.globals` and `module.types` (`solve.rs:1554, 1570, 1575, 1583, 1600, 1664`). Run 2
 reads them back. Three failures follow if nothing is done:
 
-- A run-1 discharge violation degrades to `Value` (under Fork 5a) and writes it. Run 2 cannot
-  distinguish that from an honest dynamic value (§2 source 1), so a *failure* becomes a
-  permanent top lower bound that propagates further on the second pass.
+- ~~A run-1 discharge violation degrades to `Value` and writes it, indistinguishable in run 2
+  from an honest dynamic value.~~ **Removed by §7 D5**: a violation no longer alters the type,
+  so run 1 writes the joined type and the failure lives only in the diagnostic. This is a
+  second, independent reason D5 is the right call — it also removes a corruption channel
+  between the two solver invocations.
 - A run-1 LCA becomes a hard floor in run 2, so run 2 can never produce a narrower answer than
   run 1 — monotone hardening, exactly as the record describes.
 - `Option<Type>` makes this worse rather than better: after run 1 nothing is `None`, so run 2
@@ -923,12 +945,18 @@ The complete legitimate inventory of top after that fix:
 1. A frontend-declared genuinely-dynamic source value (AS3 `*`/`Object`, untyped GML
    variable, `runtime.json` `"any"`/`"dynamic"`). Honest.
 2. An open caller set (§1.5). Honest.
-3. An irreconcilable join (§1.6). Honest, with a diagnostic.
-4. A discharge violation (§1.6). Honest, with a diagnostic.
+3. An irreconcilable join (§1.6) — lower bounds that genuinely cannot be reconciled, e.g.
+   `Instance` with `String`. Honest, with a diagnostic.
+4. A join whose members are two or more distinct instances with a root LCA (§1.6), or a
+   function meet landing on bottom (§1.6). Honest; the lattice has no informative answer.
+5. Extraction hitting a cycle, or the structural depth budget (§1.4). Honest, with a
+   diagnostic, and a known expressiveness limit rather than an inference failure.
 
 Nothing else. In particular, *not* occurs-check failure, *not* union contact, *not* concrete
 mismatch during unification — the three silent routes the current engine uses
-(`collect.rs:313-316`, `:358-361`, `:432-440`).
+(`collect.rs:313-316`, `:358-361`, `:432-440`). And, since §7 D5, **not a discharge
+violation**: an earlier draft listed that as a fourth source of top, and it no longer produces
+one. A violated upper bound is reported and the joined type is kept.
 
 ---
 
@@ -1060,7 +1088,7 @@ Scope on Dead Estate, from `TODO.md`:
   produce a confidently wrong narrow type. This is the one place where the design's soundness
   rests on frontend discipline rather than on construction, and it should be recorded as such
   in `TODO.md`. Making it structural would mean the IR distinguishing "call I have enumerated"
-  from "call I believe is total", which is a larger change — Fork 3.
+  from "call I believe is total", which §7 D3 settles: the certificate is structural, and §1.5 already requires it.
 
 ---
 
@@ -1148,11 +1176,11 @@ Each is independently committable and independently reverts.
 |---|---|---|
 | 0 | **Prerequisites.** **Re-run one corpus 5× to confirm or refute the ~1% run-to-run variance (§1.7) — do this first; if it reproduces, nothing downstream can be measured until it is fixed.** **Measure var→var edge density and degree distribution (§1.9) — this decides whether the engine is viable and must precede Phase 3.** `parse_type_notation` named-type resolution (§2). Sort diagnostics before emission. `--json` output on `check`, replacing the gate's awk parse and its sum-consistency stopgap (`TODO.md` item 12). (The gate itself landed in `f67991f2`/`d7275d55`.) | Gate trustworthy, machine-readable, and demonstrably repeatable. No solver change. |
 | 1 | **Hygiene, no behaviour change.** Delete the dead `ConstraintCollect` `Transform`. Downgrade `MAX_JOIN_PASSES`'s `assert!` to a diagnostic + fallback. (Measured max pass count is **1** of 3 — §9.3 — so this is a latent input-dependent risk, not an active one, and it does not need to jump the queue.) | Baseline unchanged. The instrumentation this phase originally existed to carry has already been run (§9.3); what remains is the deletion. |
-| 2 | **Minimal representation fix only** (Fork 1b): `Type::InferVar(TypeVarId)` → payload-less `Type::Infer`. Kills the fake-id-0 aliasing by construction; leaves the arena's read path, `unify`, and the serialized shape intact. | Cheap, genuinely behaviour-neutral, genuinely revertible. Validator and Step 6.5 stay. |
+| 2 | **Minimal representation fix only** (§7 D1, first half): `Type::InferVar(TypeVarId)` → payload-less `Type::Infer`. Kills the fake-id-0 aliasing by construction; leaves the arena's read path, `unify`, and the serialized shape intact. | Cheap, genuinely behaviour-neutral, genuinely revertible. Validator and Step 6.5 stay. |
 | 3 | **New engine, dark.** `SType`, bound sets, `constrain`, set-at-a-time `join`, extraction, discharge. Behind `--solver=bounds`, default off. Old engine still the default and untouched. | Nothing changes for users. Corpus runs under both, diffed per code. |
 | 4 | **Union support.** Delete the `(Union, _) => Value` arm; canonical union ordering; `GetField` on a union resolves per member and joins (`TODO.md:3352-3357`). | Only meaningful under the new engine; measure it separately from the engine itself. |
 | 5 | **Cutover.** Flip the default; delete `constraint_solve_hm.rs`'s M1–M12 and the old `unify`. | Old engine gone. |
-| 5b | **Full two-universe representation** (Fork 1a), *after* cutover: `Type` loses `Infer` entirely; `value_types`, `sig.params`, `sig.return_ty`, `TypeDecl::Object.fields`, `module.globals` and entry-block params move to `Option<Type>`. | Only safe once the old engine — which is built around `InferVar` as a `Type` value — no longer exists. The reduced validator (§1.2) remains for nested positions. |
+| 5b | **Full two-universe representation** (§7 D1, second half), *after* cutover: `Type` loses `Infer` entirely; `value_types`, `sig.params`, `sig.return_ty`, `TypeDecl::Object.fields`, `module.globals` and entry-block params move to `Option<Type>`. | Only safe once the old engine — which is built around `InferVar` as a `Type` value — no longer exists. The reduced validator (§1.2) remains for nested positions. |
 | 6 | **Precision, separately measured.** Items 7 and 8 (constructor references and closure `FuncId`s in IR). | The RC0006 population from §0 is the target. |
 
 The flag exists for phases 3–4 only and is deleted in 5. It is not a permanent configuration
@@ -1182,156 +1210,141 @@ Phases 0–5 including the test suite: **17–29 working days.** The dominant ri
 interpretation.
 
 Two things this estimate explicitly does not cover, so it is not read as covering them: the
-`Type::Intersection` work if Fork 6 is taken now rather than deferred, and items 7/8, which
+`Type::Intersection` work (§7 D6), which is blocked on Flash preserving interfaces, and items 7/8, which
 are separately scheduled co-requisites (§4). It also assumes the §1.7 determinism variance
 does not reproduce; if it does, Phase 0 grows by however long that takes to fix, and nothing
 downstream can be measured until it does.
 
 ---
 
-## 7. Forks — owner decisions
+## 7. Decisions, and the one open fork
 
-Everything study or experiment could settle has been settled above. These nine are genuinely
-open. They are listed in ascending numeric order; the numbers are
-identification order (see the note at the end of this section) and 4 is unused.
+An earlier draft of this section listed nine forks. That count was itself a finding: it meant
+decisions had been deferred that the laws, the evidence, or standing owner posture already
+settle. Re-derived against a single discriminator —
 
-**Fork 1 — how far to take the two-universe representation.** The mandate says
-"`Type::InferVar` never persists (validator stays)", which is satisfied by a weaker variant
-than §1.2 recommends.
+> **A fork is legitimate only if the problem itself contains the branch AND the call is
+> genuinely the owner's: a value, scope, or posture tradeoff that is not derivable from the
+> laws, the precedents, or the evidence already in hand.**
 
-- *(a) Full: remove `InferVar` from `Type`; `Option<Type>` for "not yet inferred".*
-  Escape becomes unrepresentable; validator, `fresh_var`, Step 6.5 and the backend laundering
-  arm all delete. Cost: 322 `fresh_var()` call sites + every `FunctionSig` construction +
-  regeneration of `builtins_generated.rs`; serialized IR format changes.
-- *(b) Weak: keep a payload-less `Type::Infer` variant.* Kills audit item 2's aliasing (no
-  fake id 0 to dereference) at a fraction of the cost. But escape stays representable, so the
-  validator stays, Step 6.5 stays, and `types.rs:156` stays — three artifacts still policing
-  one invariant.
-- **Recommendation: (b) during the migration, (a) immediately after cutover.** This reverses
-  an earlier draft, which put (a) in Phase 2 and called it behaviour-neutral. It is not:
-  the old solver is *built around* `InferVar` as a `Type` value — `TypeVarArena.bindings:
-  Vec<Option<Type>>` (`collect.rs:33-38`), `resolve` walking `InferVar` chains at read time
-  (`:138-180`), `force_rebind` (`:432-440`) — so removing the variant while the old engine is
-  still in charge means rewriting the engine being replaced. It also changes the serialized IR
-  format, which makes Phase 2 un-revertible once Phases 3–4 stack on it, contradicting the
-  table's own "independently reverts" claim.
+— eight collapsed into decisions, recorded below with what settled them. What resists
+collapsing because *evidence* is missing is not a fork either; it is a Phase 0 measurement,
+and §5 carries it.
 
-  (b) is cheap, is genuinely neutral, and kills the fake-id-0 aliasing immediately. (a) then
-  lands as Phase 5b against a codebase where nothing depends on the variant. The end state is
-  identical; only the ordering changes, and the ordering is what makes each step revertible.
+The one surviving fork was not among the original nine. It emerged from the §4 concession, and
+it is a roadmap tradeoff with a real cost either way.
 
-**Fork 2 — what to do about M8's lost capability.** *(Measurement has narrowed this fork
-considerably since it was first drafted: M9 binds nothing at all, so it is not part of the
-question. M8 rescues at most 241 receivers against a 4,935 RC0006 baseline — §9.3, measured
-on Dead Estate only, so the recommendation below rests on one corpus.)*
+### Decisions
 
-- *(a) Delete outright.* Honest; RC0006 rises by at most ~241 (~5%); the real fix is items
-  7/8 restoring genuine call-site evidence.
-- *(b) Keep as a diagnostic-only suggestion:* report "this receiver is unresolved; exactly one
-  type declares field `f`" without binding. Preserves the information for a human without
-  letting a guess into emitted code.
-- **Recommendation: (b)**, but weakly, and (a) is entirely defensible now that the cost is
-  measured. (b) costs little over (a) and turns a capability loss into actionable output; (a)
-  is one fewer thing in the engine. This is a genuine preference call, not a technical one.
+**D1 — representation during migration: weak variant first, full variant after cutover.**
+*(Designer's call, owned here.)* `Type::InferVar(TypeVarId)` becomes payload-less
+`Type::Infer` in Phase 2; the full `Option<Type>` two-universe change lands as Phase 5b. This
+is migration mechanics, not a value question: the old solver is built around `InferVar` as a
+`Type` value, so removing the variant while it is still in charge means rewriting the engine
+being replaced, and the serialized-format change makes Phase 2 un-revertible with three phases
+stacked on it. The end state is identical either way; only the ordering differs, and the
+ordering is what keeps each step revertible.
 
-**Fork 3 — enforcing the frontend closed-world discipline (§4).** Nothing in core stops a
-frontend from emitting name-based dispatch as a direct call and thereby claiming a closed
-caller set that is not closed. Options: leave it as documented discipline (cheap, and the
-status quo); or have the IR distinguish an enumerated call from an assumed-total one (sound,
-but a call-representation change touching every frontend). **Recommendation: document now,
-revisit when the second engine populates the machinery** — but it must go into `TODO.md`
-either way, because right now it is an unwritten assumption.
+**D2 — M8's field-based narrowing is deleted outright, with no advisory diagnostic.**
+*(Settled by standing posture.)* The earlier draft preferred keeping it as a diagnostic-only
+suggestion ("exactly one type declares field `f`"). That is precisely the soft, filtered,
+informational inference-gap diagnostic `CLAUDE.md` rejects — "soft, filtered inference-gap
+diagnostics permit sloppiness; here inference completeness is enforced." RC0006 already
+reports the unresolved variable loudly; a second advisory channel adds a decision point and
+weakens the posture. Delete it. Cost is bounded at ≤241 receivers on Dead Estate (§9.3).
 
-**Fork 4 — let-polymorphism, and the precision ceiling on widely-called functions.** §0 notes
-there is no generalisation in the current engine, so none is needed for parity. That is true
-and it is also the wrong ground on which to dismiss the question, because the `Equal`→`Sub`
-switch changes the *shape* of the monomorphism loss rather than removing it. Under `Equal`, a
-utility called with `Int` and `String` poisons to `Value` — a uniform, recognisable failure.
-Under `Sub`, its parameter's lower-bound set joins at the definition site to a union or to top,
-and the functions with the most callers are precisely the ones most likely to hit it. §1.1
-presents phi-join and LCA as precision wins without noting this ceiling.
+**D3 — closedness is certified in the IR by frontends; core may only refine it downward.**
+*(Overtaken by the §1.5 revision.)* This was framed as a choice between documenting the
+frontend discipline and making it structural. The F1 correction already took the structural
+option: open-by-default with a frontend-issued certificate is now load-bearing for soundness,
+not an optional hardening. What remains — the certificate's exact IR representation — is
+design work for Phase 3, not a decision awaiting sign-off. The `TODO.md` entry recording the
+unenforced assumption should be updated to say it is now enforced by construction.
 
-- *(a) Stay monomorphic.* Parity with today, no new machinery. The ceiling stands, and it binds
-  hardest on the most-used functions.
-- *(b) Per-call-site instantiation* (the Crescent approach floated in March 2026 and never
-  built — §9.5). Fresh variables per call site, with the callee's parameters as the join of
-  the instantiations. This is the standard answer and it is orthogonal to the `Equal`→`Sub`
-  change: an earlier draft dismissed it as "subsumed because a directional `Sub` never creates
-  the bidirectional alias that instantiation exists to avoid", which answers *aliasing*, not
-  *polymorphism*. Non-sequitur, withdrawn.
-- *(c) `Type::Template(u32)`*, designed in this project (2026-06-05, §9.5) for `add_any` and
-  `array_get`, never built.
-- **Recommendation: (a) for the migration, and track (b) as the follow-on** — it is not a
-  regression against today, so it should not gate a replacement whose case rests on soundness
-  and simplicity. But it should be recorded as the known precision ceiling rather than left
-  implicit, because "why is this widely-called helper still `unknown`" will otherwise be
-  re-diagnosed from scratch later.
+**D4 — stay monomorphic; record the ceiling.** *(Answered by scope precedent.)*
+Per-call-site instantiation and `Type::Template` both remain unbuilt. There is no
+generalisation in the current engine, so monomorphism is not a regression, and expanding
+scope beyond parity during a replacement is against standing practice. The ceiling is real —
+under `Sub`, a widely-called helper's parameter joins to a union or top at the definition
+site, and the most-used functions are the most exposed — so it goes into `TODO.md` as a named
+precision ceiling rather than being rediscovered later.
 
-**Fork 5 — what a discharge violation should emit.** The prototype pressed on this and it is
-a real decision the design must state rather than inherit. Three callers give LCA `Entity`;
-the body reads `.hp`, which `Entity` lacks. Options:
+**D5 — a discharge violation emits the extracted type plus the diagnostic. It does NOT
+degrade to top.** *(Determined by Law 4, and independently by the emit-quality rule.)* This is
+the most consequential collapse, and the earlier draft was wrong to leave it open. Two
+independent derivations force the same answer:
 
-- *(a) Degrade to top (this document's assumption).* Emits `unknown`, localising blame to the
-  variable. Cost: the emitted code is *worse* than it needed to be — `Entity` was a perfectly
-  good honest answer, and `unknown` is the worst type in the system, so a diagnostic that is
-  already loud also degrades the artifact.
-- *(b) Emit the extracted type anyway, plus the diagnostic.* Emits `Entity`, which is honest
-  and useful; the `.hp` access then produces a second, downstream TS error at a site that is
-  not the root cause.
-- **Recommendation: (b)**, on the project's own terms — the emitted code is the artifact, and
-  `Entity` is strictly closer to what a human porter would write than `unknown`. The RC
-  diagnostic already carries the loudness; degrading the type buys nothing the diagnostic
-  does not already provide. But (a) localises blame better in a large corpus and this is a
-  legitimate taste call. Whichever is chosen must be *stated*, because the two produce very
-  different corpus histograms and the gate will be read against it.
+- **Law 4.** Under the degrade-to-top option, the emitted type is a function of downstream
+  demands: the same value, with the same producers, emits differently depending on its
+  consumers. §1.6 already identified that this makes the Law 4 argument conditional. A design
+  cannot hold Law 4 as an invariant and leave the thing that violates it to a preference.
+- **Emit quality.** `CLAUDE.md`: "emitting `Value`/`unknown` where the source value has a
+  determinate type that better inference would recover is a defect." In the motivating
+  scenario the join yields `Entity` — a determinate, honest type — and degrading it to
+  `unknown` manufactures exactly that defect at the moment a diagnostic is already being
+  raised.
 
-**Fork 6 — `Type::Intersection` for multi-parent hierarchies.** §1.3: a set of minimal common
-ancestors is an intersection, and encoding it as a union produces false-positive discharge
-violations. AS3 interfaces therefore need an `Intersection` variant in `Type` plus a TS
-lowering (`A & B`, direct). Options: add it now, so the AS3 generalisation is a pure
-extraction-function swap; or defer it and accept that the multi-parent work reopens the type
-grammar. **Recommendation: defer** — it is dead weight until a frontend actually preserves
-interfaces, and the Flash frontend currently discards them. But this document's earlier claim
-that multi-parent support is a one-function swap was wrong, and the correction should be
-recorded in `TODO.md` alongside the existing note that `parent: Option<TypeId>` is already
-false for AS3.
+The LOUD-over-soft precedent does not discriminate here, because both options emit the
+diagnostic; loudness lives in the diagnostic, not in the degradation. **Consequence: §1.6's
+Law 4 argument is now unconditional, and the extraction function no longer alters `t` on a
+violation.**
 
-**Fork 7 — array variance.** §1.4 specifies `Array` as invariant, which is sound for a
-mutable array and is what the current `unify` effectively does. TypeScript is covariant here
-and pragmatic ports usually follow it. Under Law 3 (behavioural equivalence) invariance is the
-defensible default, but it will reject programs the source engine accepted. **Recommendation:
-invariant**, revisit if it produces false conflicts at volume in Phase 3's dark run.
+**D6 — `Type::Intersection` is required, and blocked on Flash preserving interfaces.**
+*(Determined by Law 2.)* Law 2 requires every IR decision to hold for all planned engines;
+AS3 is planned and has multiple interface inheritance; a set of minimal common ancestors is a
+conjunction (§1.3). So the capability is not optional and "defer it as dead weight" was the
+wrong framing. The sequencing is not a real call either: it cannot be built usefully until a
+frontend preserves interfaces, and the Flash frontend currently discards them — which
+`TODO.md` already records as "Law 2 satisfied by dropping source information, not by modelling
+it". Correct entry: intersection support is a required capability, blocked on Flash interface
+preservation, tracked with that dependency stated.
 
-**Fork 8 — recursive types.** §1.4 carries a depth budget because the IR has no μ-type. The
-by-construction alternative is to add one. **Recommendation: depth budget** — the prototype
-confirmed the budget terminates cleanly and produces an honest `RC-CYCLE` diagnostic
-(§9.3.1), and the occurs-check arm it replaces fires **0 times** on Dead Estate (§9.3). Both
-data points are one-corpus-wide — Dead Estate only — and a corpus with genuinely recursive
-data structures could reopen this.
+**D7 — arrays are invariant.** *(Determined by Laws 3 and 4.)* A mutable array is invariant;
+covariant mutable arrays are a known unsoundness. Law 4 prohibits type escape of any kind and
+Law 3 requires behavioural equivalence. That TypeScript is covariant here is target-language
+knowledge and cannot enter core (Law 2). No owner input is needed; if it produces false
+conflicts at volume, that is evidence to re-examine the *rule*, not a preference to re-poll.
 
-**Fork 9 — whether `param_lower_bounds` should become a hard floor at all.** §1.2 and M10
-promote it from a post-fixpoint fallback (consulted only when narrowing fails, Step 4.6
-`:1458-1477`) to a declared lower bound participating in every join. Review found that this is
-a semantic change presented as an absorption, and that it collides with §1.6's root-LCA rule:
-its one producer supplies `GMLObject`, the root, so a `self` param with a declared floor and
-any concrete caller joins to a root LCA and tops out — cancelling the mechanism.
+**D8 — structural recursion gets a depth budget; function-level recursion needs a
+recursive-binding rule.** *(The fork rested on incomplete analysis.)* Splitting the two cases
+dissolves it. Structural recursion (`v := Array(v)`) is genuinely rare — the occurs-check arm
+it replaces fires 0 times on Dead Estate (§9.3) and the prototype confirms the budget
+terminates with an honest diagnostic — so a depth budget is proportionate and adding μ-types
+is not warranted. Function-level recursion is common and topping out is *not* acceptable
+(§1.6), so it requires a Simple-sub recursive-binding rule. That is specified work for
+Phase 3, not a choice.
 
-- *(a) Hard floor (as drafted).* Uniform; one concept; but needs the root-LCA rule to exempt
-  declared floors, which is a special case of exactly the kind this document argues against.
-- *(b) Keep it a fallback:* consulted only when the lower-bound set is otherwise empty. Less
-  uniform, but it preserves today's behaviour exactly and keeps the root-LCA rule clean.
-- *(c) Have the frontend seed `GMLObject` as an ordinary caller-side bound* on ownerless
-  scripts, so it is not a special mechanism at all.
-- **Recommendation: (c) if the GameMaker frontend can express it, else (b).** (a) as drafted is
-  wrong, and this is the one place where the draft's "absorb everything into bounds" instinct
-  produced a regression rather than a simplification. Worth noting the mechanism has exactly
-  one producer, so whatever is chosen is cheap to change.
+**D9 — `param_lower_bounds` is seeded by the frontend as an ordinary caller-side bound; the
+draft is revised.** *(Self-answering.)* The earlier fork's own statement was that promoting it
+to a hard floor "is a regression as drafted" — which is a defect report, not a branch. The
+resolution is to fix the draft: the GameMaker frontend seeds `GMLObject` on ownerless scripts
+as a normal lower bound, so there is no special mechanism, no interaction with §1.6's root-LCA
+rule, and M10 disappears entirely rather than being absorbed. If the frontend cannot express
+that, the fallback is to keep today's semantics (consulted only when the lower-bound set is
+otherwise empty) — also not an owner question. The mechanism has exactly one producer, so
+either path is cheap.
 
-*(Forks are numbered in the order they were identified, not by priority. Forks 1, 5, 6 and 9
-change the shape of the work — 5 because the Law 4 argument in §1.6 is conditional on it, and
-9 because the drafted answer is a regression. Forks 2, 7 and 8 are calibration calls. Fork 4
-is a recorded ceiling rather than a decision needed now. Fork 3 is a documentation
-obligation.)*
+### The open fork
+
+**F1 — whether to land the engine before items 7/8, accepting a visibly degraded corpus in the
+interim, or to sequence call-graph completeness first.**
+
+*Provenance — why the problem contains this branch, and why the call is the owner's:* the §4
+concession established that open-by-default keeps the engine **sound** without items 7/8 but
+costs substantial **precision** until frontends can certify caller sets. Both orderings are
+technically honest and neither is derivable. Engine-first keeps the gate interpretable — one
+variable changes at a time, which is the whole reason §5 recommends a parallel solver — but
+parks the corpus in a state with materially more `unknown` and more RC0006 for however long
+items 7/8 take. Completeness-first shortens or removes the degraded window but means
+adjudicating a solver rewrite against a call graph that changed underneath it.
+
+Standing posture settles that the degraded state is *acceptable* ("honest narrowing-less is
+strictly better than unsound narrowing-more"; "TS error counts are not a goal"). It does not
+settle whether it is *preferred* to the alternative, because that turns on how long the
+project is willing to sit in it — a roadmap and appetite question, which is the owner's and
+not the designer's. This document recommends **engine-first**, on gate interpretability, and
+flags that the recommendation is weak: if items 7/8 are near-term anyway, doing them first
+costs little and removes the awkward interval entirely.
 
 ---
 
@@ -1410,7 +1423,7 @@ mining. Each claim in the body that rests on a measurement cites here.)*
 ### 9.2 Constraint-environment facts, measured by grep at HEAD
 
 - `fresh_var()` **call sites** (invocations only), by crate: Twine 174, GameMaker 94, Flash
-  49, core 5 — **322 total**. This is the denominator for Fork 1(a)'s cost. A bare
+  49, core 5 — **322 total**. This is the denominator for §7 D1's Phase 5b cost. A bare
   `grep -c "fresh_var()"` returns **329** (Twine 175, GameMaker 96, Flash 49, core 9); the
   difference is 6 comment mentions and the `Type::fresh_var()` declaration at `ir/ty.rs:73`.
   The three `&mut self` wrappers (`ir/builder.rs:894`, `:1067`, `ir/module.rs:1358`) do not
@@ -1463,7 +1476,7 @@ What this settles, and what it changes in this document:
   exactly**, and refined: all of it comes from `Op::Call`; the `Op::MethodCall` twin
   (`collect.rs:944-961`) never fires on this corpus.
 - **M9 is not a trade-off, it is dead weight** — 1,202 variables considered, zero binds, ~1 s.
-  This narrowed Fork 2 to M8 alone.
+  This reduced §7 D2 to M8 alone.
 - **M8's rescue is small and now bounded**: ≤241 distinct receivers (the counter is an
   evaluation count, so 241 is an upper bound), at a 1.9% success rate on the scan path. That
   is ~5% of the RC0006 baseline, which makes the deletion far less risky than the earlier
@@ -1514,14 +1527,14 @@ order-sensitive, which is the real hazard.
 
 **Spec holes found — eight, all now closed in §1.3–§1.7 except where noted:** the missing meet
 operation; the union-vs-intersection encoding of a multi-element ancestor set (the most
-concrete correctness hole — Fork 6); discharge on open variables producing unconditional
+concrete correctness hole — §7 D6); discharge on open variables producing unconditional
 violation noise; extraction lacking its own occurs check; var-valued lower bounds at
 extraction; `open` propagation across var→var edges being order-dependent *when modelled as a
 contagious flag* (the prototype implemented it that way and hit the hazard — §1.5's
 bound-based formulation `Sub(Value, v)` avoids it entirely, because a bound propagates through
 the ordinary machinery regardless of the order in which openness is discovered; this is
 independent support for the §1.6 correction); discharge of a record bound against composite
-types; and array variance (Fork 7).
+types; and array variance (§7 D7).
 
 **Capability loss, measured and narrower than feared.** The reverse-index claim in §1.9 is
 **confirmed for soundness and refuted for completeness**: the algorithm is well-defined and
@@ -1712,7 +1725,7 @@ problem by freshening variables per call. An earlier draft called it "subsumed h
 directional `Sub` never creates the bidirectional alias that instantiation exists to avoid" —
 that answers *aliasing*, not *polymorphism*, and is withdrawn. What is true is that the
 aliasing motivation for it disappears; the polymorphism motivation does not, and it is the
-precision ceiling recorded as Fork 4.
+precision ceiling recorded as §7 D4.
 
 **Biunification specifically: nothing in the record argues against it.** "it was never tried
 … the record's two cautions are both sequencing, not substance". No performance concern about
@@ -1766,7 +1779,7 @@ the earlier "nothing measured" caveat no longer applies. What remains genuinely 
   an already-small number.
 - **Whether the occurs-check arm firing 0 times generalizes.** Dead Estate has no recursive
   structure that reaches it; a corpus with recursive data might. This is the evidence base for
-  Fork 8's depth budget and it is one corpus wide.
+  §7 D8's depth budget and it is one corpus wide.
 - **Everything above is GameMaker-only.** No probe was run on the Twine or Flash corpora,
   which are the `TS2571`-dominated profiles (§9.4) and the real test of Law 2 neutrality. The
   mechanism counts in §9.3 should not be assumed to transfer.
