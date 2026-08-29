@@ -1325,7 +1325,7 @@ fn translate_break_op(
                         .map(Type::ClassRef)
                         .unwrap_or_else(|| fb.fresh_var())
                 } else {
-                    fb.fresh_var()
+                    Type::Int(32)
                 };
                 let val = fb.global_ref(&func_name, ref_ty);
                 gml_sizes.insert(val, 4); // Variable (16 bytes)
