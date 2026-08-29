@@ -61,6 +61,8 @@ cargo clippy --all-targets --all-features -- -D warnings && cargo test -q -- --i
 ```
 Always pass `--include-ignored`. Edit all files first, then build once.
 
+**Cross-corpus gate:** run `scripts/check-corpora.sh` after any change that can affect emit or inference. A per-code increase on any corpus must be explained or fixed before commit — update baselines (`--update`) only with an explicit rationale in the commit message.
+
 **Complexity ratchet:** after any change to `reincarnate-core/src/transforms/`, run `normalize ratchet check` to verify no file's cyclomatic complexity increased. A complexity increase means a monkeypatch was added — real fixes simplify the model.
 
 `cargo run -p reincarnate-cli -- check --manifest <path>` is the replacement for `tsc`. Flags: `--filter-code TS2345`, `--filter-file foo.ts`, `--filter-message "..."`, `--examples -1`. Stdout = diagnostics; stderr = progress. Never `2>&1`.
