@@ -25,6 +25,7 @@ pub fn translate_objects(
     mb: &mut ModuleBuilder,
     obj_names: &[String],
     script_names: &HashSet<String>,
+    gms23_constructor_names: &HashSet<String>,
     bc_version: datawin::BytecodeVersion,
     registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
@@ -153,6 +154,7 @@ pub fn translate_objects(
                         user_func_names,
                         rt_ty: rt_ty.clone(),
                         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,
+                        gms23_constructor_names,
                     };
 
                     match translate::translate_code_entry(bytecode, &func_name, &ctx) {

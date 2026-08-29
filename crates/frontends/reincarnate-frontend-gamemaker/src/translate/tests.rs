@@ -22,6 +22,9 @@ static EMPTY_REGISTRY: std::sync::LazyLock<HashMap<String, FuncId>> =
 static EMPTY_USER_FUNC_NAMES: std::sync::LazyLock<HashSet<String>> =
     std::sync::LazyLock::new(HashSet::new);
 
+static EMPTY_GMS23_CONSTRUCTOR_NAMES: std::sync::LazyLock<HashSet<String>> =
+    std::sync::LazyLock::new(HashSet::new);
+
 /// A module with core builtins only (from `Module::new()`).
 ///
 /// Provides the `runtime_registry` for tests that use arithmetic builtins
@@ -102,6 +105,7 @@ fn make_ctx<'a>(
         // signature construction and will not be validated against a real module.
         rt_ty: reincarnate_core::ir::ty::Type::Instance(TypeId::new(0)),
         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,
+        gms23_constructor_names: &EMPTY_GMS23_CONSTRUCTOR_NAMES,
     }
 }
 

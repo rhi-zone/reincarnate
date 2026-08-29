@@ -111,6 +111,8 @@ pub(super) fn translate_instruction(
         Opcode::Call | Opcode::CallV => {
             translate_call_op(
                 inst,
+                instructions,
+                inst_idx,
                 fb,
                 stack,
                 locals,
@@ -729,6 +731,8 @@ fn translate_stack_op(
 #[allow(clippy::too_many_arguments)]
 fn translate_call_op(
     inst: &Instruction,
+    instructions: &[Instruction],
+    inst_idx: usize,
     fb: &mut FunctionBuilder,
     stack: &mut Vec<ValueId>,
     locals: &HashMap<String, ValueId>,
@@ -860,6 +864,115 @@ fn translate_call_op(
                     gml_sizes.insert(result, 4);
                     stack.push(result);
                     return Ok(());
+                }
+
+                // @@NewGMLObject@@(ctor_ref, args...) — GMS2.3+ `new Ctor(args)`.
+                //
+                // The compiler pushes the constructor's function reference as the
+                // LAST value before the call (so it is the first value popped
+                // here), immediately preceded (modulo an intervening `Conv`) by a
+                // literal `Push` instruction whose absolute address is itself an
+                // occurrence in the target function's FUNC-chunk occurrence chain
+                // — the exact same address-based resolution `func_ref_map` already
+                // provides for `Call`/`pushref` targets elsewhere in this file.
+                // Verified against Dead Estate disassembly: every `new ColorSwap(...)`
+                // call site shows `Push <raw> ; Conv ; Call @@NewGMLObject@@`, where
+                // `<raw>` decodes as data-plane garbage (GMS2.3+ overwrites the
+                // operand bits with linked-list offsets) but `func_ref_map` resolves
+                // the Push instruction's own address to `gml_Script_ColorSwap`.
+                //
+                // This narrow shape check (`Push; [Conv]; Call`) intentionally does
+                // NOT match the GMS2.3 anonymous-struct-literal idiom, where the
+                // value feeding `@@NewGMLObject@@` is the result of a `method(...)`
+                // call (a bound-closure value), not a bare preceding literal push.
+                // Threading that case through requires the closure/method-var
+                // FuncId-resolution machinery tracked separately (TODO.md item 8)
+                // — out of scope here. Unresolved sites keep today's behavior
+                // (no constructor reference; backend falls back to `GMLObject`).
+                if func_name == "@@NewGMLObject@@" {
+                    let mut probe = inst_idx;
+                    let mut push_inst = None;
+                    while probe > 0 {
+                        probe -= 1;
+                        let candidate = &instructions[probe];
+                        if candidate.opcode == Opcode::Conv {
+                            continue;
+                        }
+                        // Require a bare integer-literal push (`Operand::Int16`/
+                        // `Int32`) — the exact shape a GMS2.3+ constructor
+                        // reference takes (verified against Dead Estate
+                        // disassembly). A `Push` of a `Variable` (e.g.
+                        // `static.argumentN`, a cached closure re-load) is NOT
+                        // this idiom: its address is not itself a FUNC-chunk
+                        // occurrence, and even where `func_ref_map` happens to
+                        // return a hit for that address it is not the
+                        // constructor being invoked here — false positives
+                        // observed in Dead Estate (`anon@6405@TextPiece@scrStrings`,
+                        // a struct field initialized from `static.argument0`,
+                        // wrongly resolved to an unrelated script name before
+                        // this check was added).
+                        if matches!(
+                            candidate.opcode,
+                            Opcode::Push
+                                | Opcode::PushI
+                                | Opcode::PushLoc
+                                | Opcode::PushGlb
+                                | Opcode::PushBltn
+                        ) && matches!(candidate.operand, Operand::Int16(_) | Operand::Int32(_))
+                        {
+                            push_inst = Some(candidate);
+                        }
+                        break;
+                    }
+                    let ctor_name = push_inst.and_then(|push_inst| {
+                        let abs_addr = ctx.bytecode_offset + push_inst.offset;
+                        ctx.func_ref_map
+                            .get(&abs_addr)
+                            .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
+                    });
+                    // Only treat the resolved name as a constructor reference
+                    // when the compiler's own GMS2.3+ constructor bit is set
+                    // on that SCPT entry (`ctx.gms23_constructor_names`).
+                    // GameMaker also permits `new` on an ordinary function
+                    // lacking the `constructor` keyword — it runs the body
+                    // with `self` bound to a fresh struct — but such a
+                    // function is emitted as a plain TS function, not a
+                    // class, so resolving it here would thread through a name
+                    // TypeScript cannot `new`. Verified in Dead Estate: `new
+                    // TEButton()`/`new TCRed()` (single-color text-effect
+                    // helper scripts, never declared `constructor`) resolve
+                    // via the exact same bytecode shape as `new ColorSwap(...)`
+                    // but must fall back to `GMLObject` like today.
+                    let ctor_name = ctor_name
+                        .filter(|name| ctx.gms23_constructor_names.contains(name.as_str()));
+                    if let Some(ctor_name) = ctor_name {
+                        // Popped in stack order (no reversal), matching the
+                        // existing generic-call convention used elsewhere in this
+                        // function: the ctor-ref value (pushed last) pops first,
+                        // landing at popped[0]; the remaining positions are
+                        // identical to what the generic path would have produced
+                        // for argc-1 args, preserving today's established
+                        // arg-to-param positional mapping for the constructor's
+                        // own parameters.
+                        let popped: Vec<ValueId> = (0..argc)
+                            .map(|_| pop(stack, inst))
+                            .collect::<Result<_, _>>()?;
+                        // popped[0] is the stale placeholder value the generic
+                        // Push translation already created for the ctor-ref
+                        // literal — it decoded GMS2.3+ linked-list garbage as a
+                        // float constant and carries no usable information.
+                        let ctor_args = &popped[1..];
+                        let closure_ty = fb.fresh_var();
+                        let ctor_ref = fb.make_closure(ctor_name.as_str(), &[], closure_ty);
+                        let mut args = Vec::with_capacity(ctor_args.len() + 1);
+                        args.push(ctor_ref);
+                        args.extend_from_slice(ctor_args);
+                        let ret_ty = fb.fresh_var();
+                        let result = fb.call_named("@@NewGMLObject@@", &args, ret_ty);
+                        gml_sizes.insert(result, 4);
+                        stack.push(result);
+                        return Ok(());
+                    }
                 }
 
                 let mut args = Vec::with_capacity(argc as usize + 1);

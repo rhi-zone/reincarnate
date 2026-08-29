@@ -128,6 +128,23 @@ pub struct TranslateCtx<'a> {
     /// `_rt: GameRuntime`.  The call translator prepends `_rt_val` as the
     /// first argument when a `Call` instruction names one of these.
     pub stateful_runtime_names: &'a std::collections::HashSet<&'static str>,
+    /// Clean (stripped) names of GMS2.3+ SCPT entries whose `code_id` has the
+    /// constructor bit set (`code_id & 0x8000_0000 != 0`) — the compiler's own
+    /// ground-truth signal for "this function was declared with the
+    /// `constructor` keyword", independent of how or whether it is ever
+    /// invoked with `new`. Built once, up front, from the full SCPT chunk
+    /// (see `translate_scripts`'s pre-pass) so it is complete regardless of
+    /// SCPT iteration order relative to call sites.
+    ///
+    /// Used to bound the `@@NewGMLObject@@` constructor-reference resolution
+    /// (ops.rs) to genuine GMS2.3+ constructors: GameMaker also allows `new`
+    /// on an ordinary, non-`constructor`-flagged script function (it runs the
+    /// function body with `self` bound to a fresh struct), but such a
+    /// function is emitted as a plain TS function, not a class — resolving
+    /// its reference the same way as a real constructor would produce a
+    /// `new <function>(...)` TypeScript can't type-check. Names not in this
+    /// set keep the existing `new GMLObject()` fallback.
+    pub gms23_constructor_names: &'a HashSet<String>,
 }
 
 /// Translate a single code entry's bytecode into an IR Function.

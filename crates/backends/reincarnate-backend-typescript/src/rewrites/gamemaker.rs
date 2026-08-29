@@ -854,11 +854,59 @@ fn rewrite_expr(
                     *expr = JsExpr::ArrayInit(std::mem::take(args));
                     return;
                 }
+                // @@NewGMLObject@@(ctor_ref, args...) → new <Ctor>(args...)
                 // @@NewGMLObject@@() → new GMLObject()
-                // Anonymous GML structs (GMS2.3+) are GMLObject instances — not room
-                // instances, but the same base type. `new GMLObject()` gives the correct
-                // TypeScript type and satisfies GMLObject | typeof GMLObject parameters.
+                //
+                // The GML frontend resolves the GMS2.3+ constructor reference
+                // (see ops.rs's `@@NewGMLObject@@` handling) for named-constructor
+                // call sites only, threading it through as a leading
+                // `MakeClosure(ctor_name, [])` operand — lowered here (per
+                // lower.rs) to a `SugarCube.Engine.closure(ctor_name)` syscall
+                // with no capture args. When present, emit a direct `new
+                // <Ctor>(args...)` using the resolved name. Anonymous GMS2.3+
+                // struct literals (`___struct___...`) are not resolved by the
+                // frontend (they route the constructor reference through a
+                // `method()`-bound closure value, not a bare literal — see
+                // TODO.md item 8) and fall back to the pre-existing behavior:
+                // `new GMLObject()`, the correct base type for an unresolved
+                // GMS2.3+ struct/object literal.
                 "@@NewGMLObject@@" => {
+                    if let [JsExpr::SystemCall {
+                        system,
+                        method,
+                        args: closure_args,
+                    }, ctor_args @ ..] = args.as_mut_slice()
+                    {
+                        if system == "SugarCube.Engine" && method == "closure" {
+                            if let Some(JsExpr::Literal(Constant::String(ctor_name))) =
+                                closure_args.first()
+                            {
+                                let class_name = name_map
+                                    .get(ctor_name.as_str())
+                                    .cloned()
+                                    .unwrap_or_else(|| ctor_name.clone());
+                                let mut new_args = ctor_args.to_vec();
+                                for arg in new_args.iter_mut() {
+                                    rewrite_expr(
+                                        arg,
+                                        sprite_names,
+                                        object_names,
+                                        closure_bodies,
+                                        event_name,
+                                        name_map,
+                                        global_state_type_id,
+                                    );
+                                }
+                                *expr = JsExpr::New {
+                                    callee: Box::new(JsExpr::Var(class_name)),
+                                    args: new_args,
+                                };
+                                return;
+                            }
+                        }
+                    }
+                    // Unresolved constructor reference (e.g. an anonymous
+                    // GMS2.3+ struct literal) — same honest fallback as before.
                     *expr = JsExpr::New {
                         callee: Box::new(JsExpr::Var("GMLObject".into())),
                         args: vec![],

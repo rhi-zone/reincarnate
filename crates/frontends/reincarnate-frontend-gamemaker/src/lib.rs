@@ -96,6 +96,27 @@ impl Frontend for GameMakerFrontend {
             })
             .collect();
 
+        // Build set of clean names for GMS2.3+ SCPT entries with the compiler's
+        // own constructor bit set (`code_id & 0x8000_0000 != 0`). Computed once,
+        // up front, over the full SCPT chunk — independent of translation
+        // order — so `@@NewGMLObject@@` constructor-reference resolution
+        // (translate/ops.rs) can check it for ANY referenced function
+        // regardless of whether that function's own SCPT entry has been
+        // translated yet. See `TranslateCtx::gms23_constructor_names` for why
+        // this is a distinct, narrower set than `script_names`: GameMaker
+        // permits `new` on a plain (non-`constructor`-flagged) function too,
+        // but such a function is emitted as a plain TS function, not a class.
+        let gms23_constructor_names: HashSet<String> = scpt
+            .scripts
+            .iter()
+            .filter(|s| s.code_id & 0x8000_0000 != 0)
+            .filter_map(|s| {
+                dw.resolve_string(s.name)
+                    .ok()
+                    .map(|n| strip_script_prefix(&n).to_string())
+            })
+            .collect();
+
         // Pre-resolve string table once — passed to all translators instead of &DataWin.
         let string_table = resolve_string_table(&dw);
 
@@ -251,6 +272,7 @@ impl Frontend for GameMakerFrontend {
             &input,
             &obj_names,
             &script_names,
+            &gms23_constructor_names,
             bc_version,
             &combined_registry,
             &user_func_registry,
@@ -273,6 +295,7 @@ impl Frontend for GameMakerFrontend {
             &mut mb,
             &obj_names,
             &script_names,
+            &gms23_constructor_names,
             bc_version,
             &combined_registry,
             &user_func_names,
@@ -301,6 +324,7 @@ impl Frontend for GameMakerFrontend {
             &mut mb,
             &obj_names,
             &script_names,
+            &gms23_constructor_names,
             bc_version,
             &combined_registry,
             &user_func_registry,
@@ -325,6 +349,7 @@ impl Frontend for GameMakerFrontend {
             &mut mb,
             &obj_names,
             &script_names,
+            &gms23_constructor_names,
             bc_version,
             &combined_registry,
             &user_func_registry,
@@ -433,6 +458,7 @@ impl Frontend for GameMakerFrontend {
                     user_func_names: &user_func_names,
                     rt_ty: rt_ty.clone(),
                     stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
+                    gms23_constructor_names: &gms23_constructor_names,
                 };
 
                 match translate::translate_code_entry(bytecode, func_name, &ctx) {
@@ -806,6 +832,7 @@ fn translate_scripts(
     input: &FrontendInput,
     obj_names: &[String],
     script_names: &HashSet<String>,
+    gms23_constructor_names: &HashSet<String>,
     bc_version: datawin::BytecodeVersion,
     registry: &HashMap<String, FuncId>,
     user_func_registry: &HashMap<String, FuncId>,
@@ -952,6 +979,7 @@ fn translate_scripts(
             self_object_index: None,
             ancestor_indices: HashSet::new(),
             script_names,
+            gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
             with_body_has_return: false,
@@ -1013,6 +1041,7 @@ fn translate_global_inits(
     mb: &mut ModuleBuilder,
     obj_names: &[String],
     script_names: &HashSet<String>,
+    gms23_constructor_names: &HashSet<String>,
     bc_version: datawin::BytecodeVersion,
     registry: &HashMap<String, FuncId>,
     user_func_registry: &HashMap<String, FuncId>,
@@ -1079,6 +1108,7 @@ fn translate_global_inits(
             self_object_index: None,
             ancestor_indices: HashSet::new(),
             script_names,
+            gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
             with_body_has_return: false,
@@ -1126,6 +1156,7 @@ fn translate_room_creation(
     mb: &mut ModuleBuilder,
     obj_names: &[String],
     script_names: &HashSet<String>,
+    gms23_constructor_names: &HashSet<String>,
     bc_version: datawin::BytecodeVersion,
     registry: &HashMap<String, FuncId>,
     user_func_registry: &HashMap<String, FuncId>,
@@ -1198,6 +1229,7 @@ fn translate_room_creation(
             self_object_index: None,
             ancestor_indices: HashSet::new(),
             script_names,
+            gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
             with_body_has_return: false,

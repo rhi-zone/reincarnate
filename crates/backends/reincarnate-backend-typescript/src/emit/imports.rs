@@ -325,6 +325,18 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                         }
                     }
                 }
+                // A closure reference used as a value (e.g. a GMS2.3+
+                // constructor reference threaded through `@@NewGMLObject@@` —
+                // see translate/ops.rs) lowers to a bare identifier at the
+                // callee position of a `new <name>(...)` expression, exactly
+                // like `GlobalRef` above. It needs the same import treatment.
+                // With-body closures also use `MakeClosure`, but their `func`
+                // is a synthesized inner-function name that matches no free
+                // function, runtime module, or class name below — inserting
+                // it here is a harmless no-op for that case.
+                Op::MakeClosure { func, .. } => {
+                    used.insert(sanitize_ident(func));
+                }
                 // Coerce casts emit bare function calls: int(x), uint(x).
                 Op::Cast(_, Type::Int(32), CastKind::Coerce) => {
                     used.insert("int".to_string());
@@ -343,7 +355,6 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 | Op::SetField { .. }
                 | Op::GetIndex { .. }
                 | Op::SetIndex { .. }
-                | Op::MakeClosure { .. }
                 | Op::CallIndirect { .. }
                 | Op::SystemCall { .. }
                 | Op::MethodCall { .. }
