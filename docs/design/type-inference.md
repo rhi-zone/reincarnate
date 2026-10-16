@@ -108,10 +108,18 @@ following.
 2. **Producer facts as the source runtime defines them.** Each constant and each
    primitive result carries its runtime kind for that engine version.
    - In GM8, `true` *is* a real (OpenGMK `gml/value.rs`) [source].
-   - From GMS 2.3.7, booleans exist as a kind but are recorded only in
-     instruction type tags (UndertaleModTool `UsingTypedBooleans` is
-     `IsVersionAtLeast(2,3,7)`) [source]. The GML frontend currently discards
-     those tags.
+   - From GMS 2.3.7, the bytecode records booleans in instruction type tags
+     [source: UndertaleModTool `UndertaleModLib/Decompiler/GlobalDecompileContext.cs`,
+     `UsingTypedBooleans => Data?.IsVersionAtLeast(2, 3, 7)`]. When the runtime
+     gained a distinct boolean kind is [unverified]: a 2018 GMS2 manual
+     documents `is_bool`, while the same manual's Data Types page says GameMaker
+     "does not support 'true' boolean values".
+   - The GML frontend drops the Bool source tag where booleans are produced:
+     `conv.b.v` passes the value through without its tag
+     (`translate/ops.rs`, `translate_conv_op`), and per TODO.md `pushi.e`
+     becomes a float constant. Bool tags are used elsewhere (`datatype_to_ir_type`
+     maps `DataType::Bool` to `Bool`; `and`/`or` check `type1 == Bool`;
+     `conv.v.b` becomes a coerce to `Bool`).
 3. **No invented types.**
    - A location the source does not type is left untyped (`InferVar` with a
      unique id).
@@ -123,7 +131,9 @@ following.
    - AS3 `coerce_s` and `convert_s` differ on null and undefined, so they are
      two different ops [source: Ruffle `activation.rs`].
    - The coercion the AVM2 performs when storing into a typed slot is an op on
-     that store [source: Ruffle `object.rs`].
+     that store [source: Ruffle `core/src/avm2/property.rs`,
+     `PropertyClass::coerce`, reached from `object.rs` `set_slot` via
+     `vtable.rs` `coerce_trait_value`].
 5. **Declarations as evidence attached to locations, never as their type.**
    - Sources include AS3 annotations, Java `Signature`/`LocalVariableTypeTable`
      and nullness annotations, Harlowe `-type`, and C# nullable metadata.
@@ -146,18 +156,25 @@ following.
      `writeObject`, `SharedObject`, save files). Any of these observes the kind
      of every field it can reach.
 7. **Conversions.** These are unary engine functions between kinds, such as GML
-   truthiness `number → bool` (the manual defines it as `> 0.5` [source: GM
-   manual, Data Types]) and `bool → number`.
+   truthiness `number → bool` and `bool → number`. The truthiness threshold
+   depends on the version [source]: GM8 uses `>= 0.5` (OpenGMK
+   `gm8emulator/src/gml/value.rs`, `is_truthy`), as does a 2018 GMS2 manual
+   ("equal to (or greater than) 0.5 … true"); the current manual says `> 0.5`
+   ("equal to or below 0.5 as a false value", manual.gamemaker.io, Data
+   Types). Which version changed it is [unverified].
    - Each conversion declares its left inverse, if it has one, and whether that
      inverse is exact on the whole domain.
    - Conversions that core must evaluate on constants need IR bodies. A
      backend-primitive conversion cannot be folded, so core never treats it as
      free (§5.3).
 8. **Encodings.** These are the engine's own definitional equalities between a
-   value of one kind and a value of another. GML defines `true` as `1`, `false`
+   value of one kind and a value of another. GM8 defines `true` as `1`, `false`
    as `0`, and `noone` as `-4`; these are the constants' definitions, not
-   conversions [source: OpenGMK `gml/mappings.rs` for `true`/`false`; `noone`
-   = `-4` comes from earlier repo analysis, [unverified] here]. Where an engine
+   conversions [source: OpenGMK `gm8emulator/src/gml/mappings.rs`,
+   `TRUE: f64 = 1.0`, `FALSE: f64 = 0.0`, `NOONE: f64 = -4.0`]. Whether GMS
+   versions keep these as encodings is [unverified]: from 2.3.7 booleans are
+   tagged in bytecode (item 2), and `0 == false` there is open (§10, item 1).
+   No source for `noone`'s value in GMS was found. Where an engine
    version represents instances or assets by numeric id, the id is an encoding
    of the instance or asset. Which versions do this is engine-declared and
    [unverified].
@@ -179,7 +196,12 @@ The IR type language is:
     Examples are VB6 Currency, decimals, and fixed-point numbers.
 - **Unit kinds:** `Null` and `Undefined`. `Option(T)` abbreviates `T ∪ Null`.
   - Several planned sources have both and can tell them apart: JS-family Twine
-    formats, AS3, GMS 2.3+ (`===`, `typeof`, the `coerce_s`/`convert_s` split).
+    formats (`===`, `typeof`) and AS3 (the `coerce_s`/`convert_s` split, §3.4).
+  - GMS 2.3+ `typeof` returns distinct `"undefined"` and `"null"` (manual,
+    `typeof`), but GML has no `===` (manual, Expressions and Operators), no
+    documented `null` literal, and the Data Types page calls `undefined` "also
+    known as a "null" value". Whether a distinct GML null is reachable is
+    [unverified].
   - Backends present both idiomatically. TypeScript has both natively. Other
     targets use an enum, or merge them only where no consumer distinguishes
     them [derived].
