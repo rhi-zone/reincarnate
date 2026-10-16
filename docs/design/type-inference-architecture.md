@@ -77,7 +77,24 @@ effect from the rest.
 
    §8 has the details and what has to land first.
 
-The real branch points are the user's and are listed in §10.
+6. **Does it work for every IR construct and every planned engine and backend?** Only the
+   lattice core holds universally: producer sets, a join inside the analysis, and the call graph
+   inside the fixpoint. Around that core, the design as first written **breaks** in these places:
+   - **Unknown code.** `eval`, `do`, `execute_string`, plugins, runtime-loaded assemblies.
+   - **Dynamic delegation and runtime class creation.**
+   - **Flat-memory VMs** (Inform).
+   - **Exceptions.** There is no IR representation.
+   - **mem2reg.** Its typed sentinel falsifies R11.
+   - **Unspecified IR constructs.** `SystemCall`, the three meanings of `GlobalRef`, `Spread`,
+     and the coroutine ops.
+   - **Extraction.** One `Type` per location can't serve Rust, Kotlin or GDScript.
+
+   It also **needs** several things it doesn't yet have: method tables as cells, several
+   supertypes, by-ref parameters, value types, user-level generics, exception flow and more
+   scalar kinds. §12 has the per-construct, per-engine and per-backend verdicts, separated into
+   what was checked and what was reasoned.
+
+The real branch points are the user's and are listed in §10 and §12.5.
 
 ---
 
@@ -563,7 +580,9 @@ Each requirement below is derived from §1 and tied to evidence in §2.
   InstanceTypeFlow and BuiltinOverloadSelect's post-pass. Operator specialisation becomes the
   transfer function of `add_any` and friends over operand sets.
 
-**R7 — Openness is declared by producers, not guessed by gates.**
+**R7 — Openness is declared by producers, not guessed by gates.** *(Incomplete as written: R7
+covers an unknown callee and dynamic values. It does not cover unknown **code**, which can write
+any global or field and define classes. §12.2 adds the boundary that requires.)*
 - *Why:* some producers are genuinely dynamic: AS3 `Object` (`*` is §10 O4),
   `variable_instance_get` with a non-constant name, `json_parse`, SugarCube state written by
   `Engine.eval`. They produce `Value`.
@@ -648,8 +667,14 @@ Each requirement below is derived from §1 and tied to evidence in §2.
 - *Why:* §2.2's ordering problem. Passes that establish types must either be producers' transfer
   functions, run before inference, or be removed.
 - *Rules:*
-  - mem2reg needs no types under this design, because phi types are inference's output. So it
-    can run before inference, and the second solve disappears.
+  - **mem2reg reads types today**, so it cannot simply move before inference. It picks the
+    "uninitialised" sentinel by type: `Float(0.0)` for Float/Value/InferVar, `Null` otherwise
+    (`mem2reg.rs:492-502`). Run before inference, that sentinel becomes a real `Const` producer.
+    It would join `Float` or `Null` into every variable that has an unassigned path, e.g. a
+    `string` loop variable becomes `String ∪ Float`.
+  - Required change: an explicit **uninitialised marker** that contributes nothing to the join,
+    with its emission decided per backend. Then mem2reg is type-free, it can run before
+    inference, and the second solve disappears.
   - Passes after inference may read types but may not invent them.
   - Overload selection, constant folding and inlining *read* the solution.
 
@@ -729,6 +754,10 @@ no `Equal`.
   terminates.
 
 ### 4.5 Extraction to IR types
+
+*(Revised by §12.3. One extracted IR `Type` per location is enough for TypeScript and Lua, but
+not for Rust, Kotlin or GDScript. The IR must also carry per-location site sets and per-class
+cells, and extraction policy is per backend.)*
 
 After the fixpoint, each location's abstract value maps to an IR `Type`:
 
@@ -1177,3 +1206,206 @@ SugarCube computed keys).
 - The exact mechanism that makes `i`/`yy` in Bounty `Stats::draw` `Value` after inlining.
 - The formal equivalence of Simple-sub with 0CFA (informal only, Chen–Parreaux).
 - Whether `--fixpoint`'s extra resolution comes from the frontend passes.
+
+---
+
+## 12. Coverage: every IR construct, every planned engine, every planned backend
+
+Added in answer to the question "does this work for every type of IR ever". Three read-only
+agents checked the design against:
+- every `Op`, terminator and `Type` variant in core (`ir/inst.rs`, `ir/ty.rs`, `ir/module.rs`);
+- every engine in `docs/targets/`;
+- the planned backends (TypeScript, Love2D/Lua, Bevy/Rust, Godot/GDScript, Android/Kotlin).
+
+**CHECKED** means read in code (file:line) or stated in a target doc. **REASONED** means the
+agents' knowledge of the engine or language, with no source read: treat it as unverified. Only
+the TypeScript backend exists; the others are names in `TODO.md:2822-2828, 4280-4283`.
+
+### 12.1 IR constructs
+
+| Construct | Verdict | Reason | Basis |
+|---|---|---|---|
+| `Const` | **Breaks as written** | `Constant::Null.ty()` is `Option(Value)` (`value.rs:44`), so deriving Null's producer from `ty()` makes `Value` absorb every nullable location. Rule: Null is the `Null` scalar; Int width fixed as in §2.2. | CHECKED |
+| mem2reg sentinel `Const` | **Breaks R11** | Fixed in R11 above: needs a non-producing uninitialised marker. | CHECKED `mem2reg.rs:482-513` |
+| `Alloc` / `Load` / `Store` | **Missing from §4.2** | Escaping allocs survive mem2reg: closure captures and taken addresses (`mem2reg.rs:82-106, 297-333`). Needs pointer values carrying sets of one-cell sites. `Store` adds to the cells, `Load` reads them. This also covers ByRef captures and by-ref parameters. | CHECKED |
+| `GetField` / `SetField` | Holds for plain fields; **needs** more | Needs: dispatch to getter/setter cells when the class defines accessors (AS3 getters lower to `GetField`); per-class *static* cells for `ClassRef` receivers; mixed class/struct-site receivers. | CHECKED inst.rs:83; rest REASONED |
+| `GetIndex` / `SetIndex` | Holds for containers; **breaks** for computed property names | Flash lowers a runtime multiname to `GetIndex` on an *instance* (flash `translate.rs:519-557`). O10 covers writes only; reads and calls by computed name are unspecified. | CHECKED |
+| `Call` | Holds positionally; **needs** more | Rest params are `Array(Value)` (a solvable thing spelled `Value`; gamemaker `translate/mod.rs:188-194`). Missing-arg/default producers are unstated. Keyword, `**kwargs`, `ParamArray` and `Optional` binding (Python, VB6) are unstated. | CHECKED / REASONED |
+| `MakeClosure` | **Needs** | Callee is named by String (`inst.rs:107-110`). Capture flow into `capture_params` is unstated. `CaptureMode::ByRef` needs the Alloc cells. Flash builds closures with `SystemCall newFunction`, not `MakeClosure`. | CHECKED |
+| `CallIndirect` | Holds (R4) | Except with spread args. | REASONED |
+| `MethodCall` | Holds in principle; **needs** more | Dispatch is by method-name String (`inst.rs:120-124`), so it needs name → FuncId per class, including interfaces (`ClassDef.interfaces: Vec<String>`). See also method tables as cells (§12.2). | CHECKED |
+| `SystemCall` | **Missing from §4.2 entirely** | It is the main semantic channel: ~48 Flash sites, ~220 Twine sites. It hides `new`, object literals, closures, class creation, generic instantiation, iteration, by-name scope lookup, `throw`, arithmetic, passage navigation, `eval` and key deletion. Its only typing is the arg-index-keyed `SystemCallTypeRule` (`module.rs:414-441`), the `args[1]` bug class. Each `(system, method)` needs an R6 signature, plus a **by-name-key role** for constant strings selecting a global, slot, class or function. Or the frontend lowers it to a `Call`. | CHECKED |
+| `Cast` | **Needs** | `NullableCoerce` (AS3 `as`) is typed `T` but yields `T ∪ Null` (`builder.rs:798-800`). | CHECKED |
+| `TypeCheck` | Holds (§4.2 → Bool) | Narrowing for non-TS backends needs refinement nodes (§7). | CHECKED |
+| `StructInit` / `ArrayInit` | Holds; **breaks** on spread | SugarCube encodes `{...x}` as a field named `"__spread__"` (sugarcube `translate.rs:477-480`), and array spread likewise (`:455-458`). | CHECKED |
+| `Spread` | **Breaks** | It is a value whose type is the operand's type (`builder.rs:877-879`), but it only means something by position, and it destroys positional argument mapping. It should be an attribute of the containing init or call, with cell-to-cell flow rules. | CHECKED |
+| `TupleInit` / `Tuple` | **Not designed** | Needs per-position cells. Unused today (0 uses). Also needed for multiple returns. | CHECKED |
+| `Yield` / `CoroutineCreate` / `CoroutineResume` / `Coroutine` | **Not designed, and the IR is inconsistent** | `Yield` returns a resume value, but `CoroutineResume` has no operand to send one (`inst.rs:149`), so `Yield`'s result has no producer. Every VN/IF engine (NScripter, Suika2, Ren'Py, Ink waits) and Python generators need this. | CHECKED |
+| `GlobalRef` | **Breaks: several meanings** | It is used as a value read (Flash `GetGlobalSlot`), an address for `Store` (Flash), an asset/class reference by name (GML), and a function reference (Twine). Split it into global-address and named-reference forms. | CHECKED flash `translate.rs:1197-1208`, gml `ops.rs:1321-1330`, sugarcube `translate.rs:1594` |
+| Block params, `Br`, `BrIf`, `Switch` | Hold | No edge narrowing (§7). | CHECKED |
+| `Return` | **Needs** | `Return(None)` under `Module.implicit_return_value` (GML returns 0) is not a producer. The frontend must emit an explicit one. | CHECKED module.rs:576 |
+| Throw / try-catch | **Breaks** | There is no throw terminator; throw is a Void `SystemCall`, so control falls through. Flash handler blocks get a `fresh_var` param that no edge supplies (`translate.rs:63-81, 178-187`), so they are RC0006 by construction. The try range and catch type are never read. Needs exceptional edges carrying the thrown-value set with a catch-type filter, and a per-function "throws" cell. Affects AS3, Java, C#, GMS2.3, TJS2, Python, Ruby and VB6 `On Error`. | CHECKED |
+| Entry points | **IR too weak** | `Module.entry_point` is a single `Option<EntryPoint>` (`module.rs:21-28, 465`). §4.4 needs a list, by FuncId, with invoker-supplied argument types: events, room code, passages, callbacks, `StaticInit`, async events. | CHECKED |
+| `Instance` over `TypeDecl::Enum` | **Not designed** | Enum variants have payloads (`module.rs:298-302`), but no op constructs or matches them. Needed for sum types in statically typed sources. | CHECKED |
+| `Option` | **Not designed** | Extraction of `{Null, X}` is a target choice: TS `T \| null`, Rust `Option<T>`, Kotlin `T?`. | CHECKED |
+| Declared `Union` input | **Needs** | Must be read as the set of its members. | REASONED |
+| async/await, computed goto, prototype mutation, multiple returns, integer overflow | Async needs coroutine or callback roles. Computed goto lowers to `Switch` when its target set is finite. Prototype mutation is §12.2 runtime class creation. Multiple returns need `Tuple`. Overflow is per-builtin semantics, and the lattice keeps `Int(w)`/`UInt(w)` distinct. | | REASONED |
+
+### 12.2 Planned source engines
+
+| Engine | Verdict | What it breaks or needs | Basis |
+|---|---|---|---|
+| GameMaker GMS1/2 (active) | **Holds**, with §6 plus exception flow (GMS2.3 `try`/`catch`) and async events as entry points | | CHECKED design §2; try/catch REASONED |
+| GameMaker 5–8 | **Breaks** at unknown code and runtime class creation | `execute_string`/`execute_file`, `object_add`/`object_event_add`, `variable_local_set`. No type tags ("no typed stack"). The GM8 doc may describe the wrong artifact: GML may be stored as source text, and the Hotline Miami `.wad` may not be GM8 data. | Doc CHECKED; rest REASONED |
+| Flash / AS3 (active) | **Needs** | Interface links. The discarded `is_sealed` flag (it distinguishes a legitimate dynamic-field write from a defect, O10). Declared `Array` with an undeclared element (a partial declaration). Declared-type nullability. Exception flow. String-keyed listener registries. Bound methods. Openness through `Loader` and `getDefinitionByName` (both exist in `runtime/flash/ts/flash/system.ts`). | CHECKED / REASONED |
+| Java applets | **Needs a lot; R9 alone does not suffice** | Erased generics leave `Object` plus `checkcast`, so user-level type parameters must come from `Signature`. Declared-type nullability. Java's target-typed inference (diamond, generic methods): reconstructing it collides with L4a as written. Boolean/char/short locals are erased to `int` without `LocalVariableTable`. Exception edges. Reflective reachability (`Class.forName`) needs keep-rule declarations, or reflectively reached code looks dead (a Law 3 break). JRE classes belong in the class universe for interface cones. FuncId identity must include the descriptor (overloads). | Doc CHECKED; rest REASONED |
+| Silverlight | **R9 covers the types but the IR can't express them** | User generics (reified: `typeof(T)`, `new T()` need witnesses on erased backends). Value types. `ref`/`out`. Interface lists. Char and Decimal. Implicit nullability. Exceptions. Data-binding by property name. Runtime-loaded assemblies (so O8 cone expansion is unsound there). R9's text must say "anything declared", since IL locals are declared. | Doc CHECKED; rest REASONED |
+| VB6 | **Holds with additions** | ByRef is the default, so callee writes need a producer edge back to the caller's location. `Variant` is a declared dynamic (the O4 question). Late-bound `Object` gives honest `Value`. Currency, Date and `True = -1`. UDTs are value types. `Implements`. `Optional`/`ParamArray`. `CallByName`. `On Error`. | Doc CHECKED (it doesn't mention Variant, ByRef or UDTs); semantics REASONED |
+| Director (Lingo) | **Breaks** | `do`/`value()` run code from strings. Delegation goes through a runtime `ancestor` property, so the parent chain is dynamic. Score and cast data are producers. The program spans several movies and casts with shared globals, and Xtras are native. Dispatch is by message symbol with fall-through. | Doc CHECKED (Xtras, linked casts, `go to movie`); rest REASONED |
+| HyperCard / ToolBook | **Breaks** | `do`/`value` and self-modifying `set the script of`. The message path depends on runtime state (`start using`). Field contents are producers. Several stacks. Everything is a string, so whether the lattice does anything for scalars is a frontend representation question. | Doc CHECKED (send, hierarchy, XCMDs); rest REASONED |
+| Inform (Z-machine/Glulx) | **Breaks without a memory model** | The world is closed, but values are untyped words over flat memory with address arithmetic. Needs abstract static regions with offsets (pointer analysis), plus recovery of reference kinds from words. The object and property tables are static producers. The Inform 7 heap allocator collapses every allocation under monovariance, so it needs allocator recognition or O2 polyvariance. | Doc CHECKED (VM, opcodes); rest REASONED |
+| Ink | **Holds with additions** | `VAR` initialisers are producers. Divert targets are function values. `ref` params need references to global cells. LIST values are a new scalar kind. `EXTERNAL` functions and host writes need a declared host boundary. | Doc CHECKED; rest REASONED |
+| KiriKiri (KAG/TJS2) | **Holds** for KAG with constant names; **breaks** at `eval`/`Scripts.execStorage` | The macro registry is keyed by name and filled by execution. Storages are loaded by computed name. `incontextof` rebinds closures. If a game modifies the KAG system scripts, lifting them is required for a closed world. | Doc CHECKED; rest REASONED |
+| Construct 2/3 | **Holds**, with additions | Declared instance variables (R9). Families are cones (O8). Picking means receivers are class cones. Function-plugin calls by string (R4). JS addons need signatures. Layout instance values are producers. The doc may describe the project format rather than the shipped export. | Doc CHECKED; rest REASONED |
+| Narrat | **Holds** | Config-declared state is a producer; plugin commands are R6 builtins. | Doc CHECKED; rest REASONED |
+| Artemis | **Can't assess** | The script format is undocumented. If it is Lua (reasoned, uncertain), it needs metatable delegation, unknown code and computed globals. | Doc CHECKED |
+| NScripter | **Holds** | The variable-bank sigil fixes each global's type. Waits are `Yield`, so it needs the coroutine element. Computed indices, if any, need §12.4 #6. | Banks CHECKED; rest REASONED |
+| PuzzleScript | **Holds** (nearly vacuous) | The frontend constructs every type. | CHECKED |
+| QSP | **Holds for scalars** (sigil-typed); **needs** more for the call graph | Code in strings (`setact`, and `DYNAMIC`). Location references from strings. `args[]` index cells. Unknown arity means R7 flows to every location. | `setact` CHECKED; rest REASONED |
+| RAGS | **Holds** | Object references by name need a reference kind. The doc's "or directly to TypeScript" (`rags.md:40`) bypasses the IR (Law 1). | CHECKED / REASONED |
+| Ren'Py | **Holds in principle; needs many additions** | Python: monkey-patchable classes, multiple inheritance and MRO, keyword/`*args`/`**kwargs`, generators, exceptions, bigint, dunder operator dispatch over class sets, dict-as-record per-key cells, `exec`/`eval`, stdlib signatures, and runtime classes subclassed by game code. | Doc CHECKED; rest REASONED |
+| RPG Maker VX Ace (Ruby) | **Needs** | Reopened classes and `alias` chains, so method tables must be cells. Mixins and MRO. `send`/`method_missing`/`instance_variable_get` are computed-name reads and calls. Symbol and bigint. Exceptions. Script commands as Ruby strings. | Doc CHECKED; rest REASONED |
+| RPG Maker MV/MZ | **Breaks the closed world as planned** | The doc's patch-in-place strategy and "plugin compatibility shim" (`rpgmaker.md:68-75, 90`) leave the JS engine and plugins unlifted, and they can write any variable. Needs either a JS lifter or the external-code boundary. Numbered variable banks with indirection need computed addressing. | Strategy CHECKED; rest REASONED |
+| SRPG Studio | **Not reached** on the planned path ("No IR pass is needed … JS can run directly", `srpg-studio.md:43`). That path ships the original JS, which conflicts with CLAUDE.md's no-bundling goal. If lifted, it needs a JS frontend with prototype method tables. | | CHECKED / REASONED |
+| SugarCube (active) | **Holds partially; needs** the external-code boundary | Which cells eval'd JS and `Macro.add` bodies may write. Widget `_args` cells. `setup.*` filled from JS. | CHECKED |
+| Harlowe (active) | **Holds with additions** | Collections copy on assignment, so each copy is a new site (value semantics). Typed variables and macro parameters are declared producers. Colours, changers and hooks are opaque kinds. | Doc CHECKED; copy semantics REASONED |
+| Suika2 | **Holds** | Coercion is a forward `Cast`. The doc contradicts itself about variable types (`suika2.md:50` vs `:79`). | CHECKED |
+| TyranoBuilder | **Needs** | JS lifter for `exp=` (the doc lists it). Computed label targets. External-code boundary for `[iscript]` and plugins. | `exp=` CHECKED; rest REASONED |
+| Wolf RPG | **Holds** for declared database cells; **needs** computed addressing | Variable references are integers that can be computed. | Typed cells CHECKED; indirection REASONED |
+
+### 12.3 Planned backends
+
+| Backend | Verdict | What extraction needs | Basis |
+|---|---|---|---|
+| TypeScript | **Holds** (the design was tuned on it) | — | REASONED |
+| Love2D (Lua) | **Holds**; type extraction is irrelevant | Operation lowering reads operand producer sets: string `+` must become `..`; `0` is truthy, so numeric conditions need explicit compares; `nil` deletes table entries; arrays are 1-based. `Bool \| Float` operands need runtime helpers, which are legitimate backend primitives. | REASONED |
+| Bevy (Rust) | **Needs a lot** | Each distinct union needs a *named* sum type (the §8/O1c naming question). Inheritance has to be lowered. `Value` becomes a runtime enum. Function-set signatures need adapters. Mutable aliasing needs `Rc<RefCell<…>>`, and choosing ownership needs site sets and escape information that a single extracted `Type` discards. Monovariant union parameters (O2) cost a wrap and a match at every call. | REASONED |
+| Godot (GDScript) | **Breaks honest extraction** | No unions, no interfaces, `Callable` is unsigned, primitive `int` is non-nullable. Most multi-producer locations can only be `Variant`, which looks like L4c widening yet is what a human GDScript port writes. | REASONED (Godot 4.x versions unverified) |
+| Android (Kotlin/Java) | **Needs** | Scalar unions need sealed wrappers (`Any` would be widening). Synthesised interfaces have to be added to each class. Declared-type nullability decides between `Foo?` everywhere and dishonesty. Smart casts need refinement nodes. | REASONED |
+
+**Where the design assumed TypeScript (L2):**
+- §4.5's single extracted `Type` per location.
+- O1's options, phrased as one global choice.
+- R5 and O10's garbage-collected aliasing.
+- O10's "index signature".
+
+The lattice core itself is neutral.
+
+### 12.4 Design changes this requires
+
+The R11, R7 and §4.5 fixes are made inline above. The remaining changes are listed here. They are
+not designed yet, and each needs design work before implementation. The items marked *open*
+have more than one workable answer and are listed in §12.5.
+
+1. **§4.2 rows** for `Alloc`/`Load`/`Store`, with pointer values that carry sets of one-cell
+   sites. These also serve ByRef captures and by-ref parameters (VB6 default, C# `ref`/`out`).
+   Add a by-ref flag on `FunctionSig` and a reference `Type`.
+2. **`Const` rule:** Null is the `Null` scalar, never `Constant::ty()`.
+3. **`SystemCall` eliminated as an untyped channel.** Every `(system, method)` gets an R6
+   signature, or the frontend lowers it to `Call`. Add a by-name-key role. Delete
+   `SystemCallTypeRule`.
+4. **Split `GlobalRef`** into global-address and named-reference forms.
+5. **Exception flow:** a throw terminator, exceptional edges carrying thrown-value sets with
+   catch-type filters, and a per-function throws cell.
+6. **`Spread`** becomes an attribute of init and call operands, with cell-to-cell rules. Remove
+   the `"__spread__"` encoding.
+7. **Calls:**
+   - rest-param sites (per call site or per callee: *open*);
+   - default and missing-arg producers;
+   - keyword, `**kwargs`, `ParamArray` and `Optional` binding declared per frontend.
+8. **Accessor dispatch, static cells, computed-name reads and calls.** O10 is extended to reads
+   and calls.
+9. **Entry points as a list** by FuncId, with invoker argument types. Function and class
+   references by ID, not String: `MakeClosure`, `CoroutineCreate`, `super_class`, `interfaces`,
+   `MethodCall` resolution.
+10. **Lattice elements:**
+    - `Option` (extraction per backend);
+    - `Tuple` (per-position cells, multiple returns);
+    - `Coroutine`, after fixing `CoroutineResume` to carry the sent value;
+    - enum variants, with construct, discriminant and payload ops;
+    - bound methods;
+    - declared `Union` inputs read as member sets.
+11. **Method tables as cells.** A per-class method slot holds a set of function values. This
+    covers monkey-patching (Ruby, JS prototypes, Python) and GML method variables.
+12. **Several supertypes:**
+    - interface lists (AS3, C#, VB6, Java);
+    - a linearised MRO for mixins and multiple inheritance (Ruby, Python);
+    - `TypeDecl.parent` becomes an ordered ancestor list plus interfaces;
+    - runtime/library classes join the class universe.
+13. **Value semantics:** a value-type flag on `TypeDecl`, where each copy is a new site
+    (C# structs, VB6 UDTs, Harlowe collections).
+14. **User-level generics in the IR,** with constraints and a reified-generic representation for
+    erased backends. This also serves O2's collapse to generics.
+15. **More scalar kinds:** bigint, Char, Decimal, Currency, Date, Symbol, ink LIST. Either
+    frontend-declared opaque kinds or new IR variants (*open*).
+16. **The external-code boundary.** This is the main *break*. The frontend declares:
+    - (a) functions callable from unlifted or eval'd code, as entry points;
+    - (b) globals and fields that such code may write, with a declared type or `Value`;
+    - (c) whether such code may define classes or handlers.
+
+    Under (c), cone expansion (O8) is unsound. Policy is *open*.
+17. **Dynamic delegation:** a lookup through a runtime-valued parent (Lingo `ancestor`,
+    HyperCard message path, TJS `incontextof`, Lua metatables). It is a conditional constraint
+    on the parent field's producer set. §4.3's static parent chain does not cover it.
+18. **Static data as producers:** room and layout instances, Score and casts, Inform object and
+    property tables, HyperCard fields, ink `VAR` initialisers, config files. §4.4 lists only
+    entry *code*.
+19. **Multi-file program units:** movies and casts, stacks, SWFs, jars, assemblies, storages.
+    Declared in the manifest; missing parts become declared boundaries.
+20. **Computed addresses:** numbered variable banks with indirection, and argument arrays.
+    Either frontend resolution of constant indices or a value-aware index abstraction (*open*).
+21. **Flat-memory VMs** (Inform): abstract static regions with offsets, plus recovery of
+    reference kinds from words. This is pointer analysis, a separate sub-design.
+22. **Per-backend extraction.** The IR carries per-location site sets and per-class cells. O1,
+    O9 and scalar-union lowering become per-backend. Operation lowering (Lua) reads operand
+    sets.
+23. **Rewrite R9** for statically typed sources: "anything declared" includes declared locals.
+    The nullability of declared reference types and refinability are *open*.
+24. **Doc-level conflicts with the closed-world premise** (not inference issues; for the
+    user):
+    - MV/MZ plugin shim (`rpgmaker.md:90`);
+    - SRPG "no IR pass" (`srpg-studio.md:43`);
+    - RAGS "directly to TypeScript" (`rags.md:40`);
+    - possible wrong artifacts in `artemis.md`, `gamemaker8.md` and `construct.md`.
+
+### 12.5 New open decisions
+
+**O12 — Policy for unknown code** (eval, `do`, `execute_string`, plugins, runtime-loaded code).
+
+| Option | Cost |
+|---|---|
+| Require the frontend to resolve the code (constant strings compiled statically), with a hard diagnostic otherwise | Precise. Blocks games that really compute code. |
+| A havoc effect | Sound. Writes `Value` into every name-addressable global and field and makes every function an entry with `Value` arguments, which destroys precision for the whole program. |
+| A manifest-declared bound on what the code touches | Precise and sound if the bound is right. Relies on a human or frontend declaration being correct. |
+
+**O13 — A target that cannot represent an extracted type** (GDScript unions, Kotlin scalar
+unions, Rust).
+- Lowering to the target's top looks like L4c widening, but it is what a human port writes in
+  GDScript.
+- Synthesising wrappers or sum types is honest but un-idiomatic in some targets.
+- This needs a ruling on what L4c means per target.
+
+**O14 — Declared types in statically typed sources** (AS3, Java, C#, VB6).
+- Is a declared reference type nullable?
+- Is a declaration a fixed producer (R9 as written), or a bound that producer sets may refine?
+- Kotlin and Rust output quality depends on this.
+
+**O15 — Java-specific reconstruction.**
+- Is recovering javac's target-typed inference (diamond, generic methods) a source-semantics
+  fact the frontend may use, or banned backward propagation?
+- Are boolean/char locals with no `LocalVariableTable` emitted as `Int(32)`?
+
+**O16 — Small representation choices noted in §12.4:**
+- rest-param site granularity (#7);
+- scalar-kind extension mechanism (#15);
+- computed-address resolution versus index abstraction (#20).
