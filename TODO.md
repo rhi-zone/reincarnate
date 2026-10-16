@@ -12,9 +12,9 @@ The design replaces the equality-unification solver. Older inference entries bel
 - Flash: named class types erased to `Value` (`multiname.rs:269`, since `adb11ae8`); `coerce_s`/`convert_s` and `coerce_o`/`convert_o` merged (`translate.rs:952-997`); `*_i` arithmetic tagged `NullableCoerce` instead of a ToInt32 conversion; implicit typed-slot coercion on `setproperty`/`setslot` not represented as an op.
 - GML: script args/returns pre-bound `Value` (`translate/mod.rs:304,350,360`); `with(expr)` `_self: Value` and unmatched `PushEnv` running the body on self only (`with_body.rs:340-349`, `ops.rs:1097-1113`); GMS ≥ 2.3.7 boolean type tags discarded (`pushi.e` → `const_float`, `conv.b.v` dropped); constant-name `variable_instance_get` not lowered to field access; `visible` declared three conflicting ways (struct `Bool`, runtime.json `unknown`, nullary builtin).
 - datawin: GMS2.3+ code entry length cut at the next child's offset (`chunks/code.rs:113-135`) — parent code after the first child silently dropped (effect unverified on a real data.win).
-- Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`); conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
+- Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`) — this includes every `Type::Value` slot of the GML builtin table, which `freshen_unknown_types_in_sig` (gamemaker `lib.rs:149`, `1319-1327`) rewrites to `fresh_var()` at registration, so all such builtin args/returns share `InferVar(0)`; conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
 
-**Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; exact-solver budget at corpus scale — measure once on one corpus when the solver exists.
+**Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; integer recovery for engines whose numbers are doubles (§10.3 — needs a candidate source and a range/integrality analysis; until then such locations stay `Float`); exact-solver budget at corpus scale — measure once on one corpus when the solver exists; function duplication (§10.5 — whether per-type copies are ever more idiomatic; undecided, inference does not duplicate). §10.6 (code outside the analysed program) is out of scope.
 
 **IR changes the design needs:** `Instance(TypeId, args)`; persisted inferred type parameters (supersedes ADR 004's never-persisted rule for inferred parameters); frontend-declared conversion functions with inverse/injectivity metadata; consumer contracts stating what they observe.
 
@@ -83,15 +83,24 @@ granularity to a specific `ValueId` or block location requires mapping from `Val
 to a source span — work that is separate from the pass itself and not yet done.
 
 When the IR gains stable value-to-source-span tracking, revisit this pass to emit precise
-locations.  Until then, the function/type name is sufficient to identify the inference bug's
-location.
+locations.
+
+Related gaps in the same diagnostic (whether they are tracked here or as a separate entry
+is open):
+- The message names only the function plus `value_types`/`params`/`return`
+  (`validate_no_escaped_type_vars.rs:118-185`); it does not name the `ValueId` or why the
+  location is unresolved (which producer is missing or undeclared), which CLAUDE.md requires
+  of unresolved-inference diagnostics.
+- The pass `break`s after the first hit per function (`validate_no_escaped_type_vars.rs:132`,
+  `:150`), so RC0006 counts are per-function, not per-location.
 
 ## Adjacent finding: `ValidateNoEscapedTypeVars` closes a previously-unenforced invariant
 
 The `InferVar` invariant (no `Type::InferVar` after inference) was true-by-construction
-but never actively enforced until `ValidateNoEscapedTypeVars` was added.  If this pass
-surfaces actual `EscapedTypeVar` diagnostics on real game input, each one is a signal of a
-**real inference bug** — a value that the solver failed to resolve.
+but never actively enforced until `ValidateNoEscapedTypeVars` was added.  The pass does
+surface `EscapedTypeVar` (RC0006) diagnostics on real game input — see the undertale and
+bounty counts in the next entry. Each one is a signal of a **real inference bug** — a value
+that the solver failed to resolve.
 
 Do NOT suppress these diagnostics, disable the pass, or widen a type to silence them.
 Each fired diagnostic is a defect report: investigate the inference bug that allowed the
@@ -111,10 +120,27 @@ still-unaddressed problems:
 1. **undertale (9,667 RC0006s):** filtered `check` output shows the overwhelming majority
    are `InferVar escaped inference in <builtin> sig.params`/`sig.return_ty` for standard
    GML builtin functions — `shader_set_uniform_f`, `struct_get`, `tilemap_set`,
-   `variable_instance_get`, `zip_create`, and others. These are a builtin function
-   signature table gap (missing/incomplete param or return types for known builtins), not
-   a per-game inference failure. Fix belongs in the builtin signature generator/table, not
-   in per-game inference.
+   `variable_instance_get`, `zip_create`, and others. The earlier diagnosis here ("builtin
+   signature table gap; fix in the generator") was wrong. The table entries are written
+   with `Type::Value` slots (e.g. `struct_get` at `builtins_generated.rs:28624`, `zip_create`
+   at `:32626`); the generator emits `Value` deliberately for instance/object-asset refs
+   (`tools/gen-gml-builtins/src/main.rs:96-109`). At registration,
+   `freshen_unknown_types_in_sig` (gamemaker `lib.rs:149`, `1319-1327`) rewrites every
+   `Value` param/return to `module.fresh_var()` — always `InferVar(0)` (`ir/ty.rs:73-76`) —
+   and nothing resolves signature types, so the validator reports them. The comment at
+   `lib.rs:140-147` ("`Value` in the generated table means the generator didn't have enough
+   information") is contradicted by the generator's deliberate `Value` mapping.
+   [unverified, suspected] Several named builtins (`struct_get`, `tilemap_set`,
+   `zip_create`) are GMS2-era and likely never called by undertale's pre-2.3 bytecode,
+   which fits signature-level reports on uncalled builtins — NEEDS-RUN:
+   `check --manifest <undertale> --filter-code RC0006 --filter-message "sig." --examples -1`.
+
+   **Open question:** is an unannotated slot in the GML builtin table a contract-level
+   `Value` (engine contract per design §3.6) or a solvable placeholder (design §3.3)? If a
+   placeholder, each needs a unique id plus a resolve-or-report path for builtins nothing
+   calls. Either way, the shared id 0 (see "Core" in the redesign entry above) also ties
+   together the args of every call to such a builtin (`constraint_collect.rs:866-870`,
+   `948-951`). A fix touches gamemaker `lib.rs` and changes inference/emit.
 
 2. **bounty (779 RC0006s):** filtered `check` output shows `InferVar escaped inference in
    <ClassName>::<method> value_types: type variable was not resolved` across nearly every
@@ -137,12 +163,22 @@ instance reference of unknown concrete object type"). This eliminated the
 `Equal(self, Int(32))` constraint that bound ownerless scripts' `self` to `number`
 (`hurt`, `sayOtherExt`, etc. now narrow `self` to their caller-LCA instance type).
 
-**Follow-up (emit quality, not correctness):** an instance-creating builtin like
-`instance_create_depth` now returns `Type::Value` rather than a concrete instance type.
-A human port would type the result as the created object's type. Recovering that requires
-flowing the object-asset argument's classref into the return type (frontend-local, GML
-`instance_create_*` family). Tracked here; not yet done. Until then the return is honestly
-`Value`, not a guessed concrete type.
+**Follow-up — instance-creating builtin return types.** The generated table types
+`instance_create_depth`'s return as `Type::Value` (`builtins_generated.rs:15689`), but in
+the IR it is not `Value`: registration freshens it to `InferVar(0)` (see the undertale
+entry above). Flowing the object-asset argument's class into the return type already
+exists as `GmlInstanceTypeFlow` Step B (`instance_type_flow.rs:138-170`, registered at
+gamemaker `lib.rs:552`), covering `instance_create`/`_depth`/`_layer`, `instance_find`,
+`instance_nearest`, `instance_furthest`. Problems with it:
+- It overwrites `func.value_types` after inference (module doc: "Must be run after
+  TypeInference", `instance_type_flow.rs:29`) — a type fixup outside the solver (Law 4).
+- It only fires when the result is exactly `Type::Value` (`instance_type_flow.rs:164`).
+- It narrows `instance_find`/`instance_nearest`/`instance_furthest` to plain
+  `Instance(T)`. [unverified] Per the GML manual these return `noone` when no instance
+  exists.
+
+**Open question:** is Step B replaced by an argument-dependent return contract in the new
+design (`docs/design/type-inference.md`), and is the `noone` case `Option`?
 
 ## `Type::Value` split — five-role overload finding and phased plan (2026-06-12)
 
