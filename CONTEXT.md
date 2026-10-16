@@ -9,14 +9,14 @@ _Avoid:_ AST, syntax tree
 
 SSA-like, block-argument format that is the sole channel between pipeline stages. Blocks carry typed parameters instead of phi nodes; branches pass arguments explicitly. The IR is what the pipeline stages read and write — it is not an AST and carries no source-language or target-language syntax.
 
-Confused with "AST": the linear emitter produces an AST as an internal step inside the backend, after structurization. That AST is backend-private and never crosses a pipeline boundary.
+Confused with "AST": the AST type (`reincarnate-core/src/ir/ast.rs`) and the linear emitter that produces it (`lower_function_linear`, `ir/linear/mod.rs`) live in core, but they are invoked by the backend after structurization. The AST is a step inside the backend stage and never crosses a pipeline boundary.
 
 ---
 
 ## Frontend
 _Avoid:_ parser, decompiler, extractor
 
-A pipeline stage that parses engine-specific binary or script formats and emits untyped IR plus a list of `PureIrPass` instances (`frontend_passes`). Knows the source engine; must not know any target language. The `Frontend` trait is the formal boundary.
+A pipeline stage that parses engine-specific binary or script formats and emits IR — concrete types where the frontend knows them (including `Type::Value` for genuinely dynamic values), `Type::InferVar` placeholders elsewhere — plus a list of `PureIrPass` instances (`frontend_passes`). Knows the source engine; must not know any target language. The `Frontend` trait is the formal boundary.
 
 Confused with "parser": a frontend does more than parse — it allocates `FuncId`s, registers runtime stubs, and seeds the type graph — but its output is always IR, never structured source text.
 
@@ -25,7 +25,7 @@ Confused with "parser": a frontend does more than parse — it allocates `FuncId
 ## Backend
 _Avoid:_ emitter, compiler
 
-A pipeline stage that consumes fully typed, optimized IR and emits target-language code (currently TypeScript). Knows the target language; must not know any source engine. The `Backend` trait is the formal boundary.
+A pipeline stage that consumes fully typed, optimized IR and emits target-language code (TypeScript is the only implemented backend; Love2D/Lua, Bevy/Rust, Godot and Android are planned). Knows the target language; must not know any source engine. The `Backend` trait is the formal boundary.
 
 Confused with "emitter": the emitter is a sub-step inside the backend (the code that walks IR and writes strings). "Backend" is the full stage from typed IR to output files, including structurization and scaffolding.
 
@@ -61,14 +61,14 @@ Confused with "variable promotion" in a general sense: Mem2Reg specifically elim
 
 ---
 
-## TypeVar / Type::Var
-_Avoid:_ `Type::Unknown`, inference variable, placeholder
+## InferVar / Value
+_Avoid:_ `Type::Unknown`, `Type::Var` (retired names — renamed to `Value` in 7bd1b624 and `InferVar` in 0bb06399), "unknown type" for either
 
-`Type::Var(TypeVarId)` is an unresolved type variable allocated during constraint collection and resolved by the HM solver. It is a pre-inference placeholder — normal and expected in IR before `constraint-solve-hm` runs.
+`Type::InferVar(TypeVarId)` is the solvable inference variable: a placeholder frontends spell via `Type::fresh_var` and the HM solver resolves. It must never persist past inference; an unresolved `InferVar` is left in place by the solver and reported by `ValidateNoEscapedTypeVars` as RC0006 (`ir/ty.rs`, `transforms/validate_no_escaped_type_vars.rs`).
 
-`Type::Unknown` is a post-inference signal that the solver could not determine the type. It represents an inference gap and is emitted as `unknown` in TypeScript. Every `Unknown` in output IR is a defect — inference was not good enough. Any pre-inference occurrence (e.g. in `Constant::Null`) is also a defect — it should be `Type::Var`.
+`Type::Value` is the concrete, honest type of a genuinely dynamic value (e.g. the result of JSON parsing or a dynamic-name lookup). Each backend presents it idiomatically (TypeScript: `unknown`). `Value` is not an inference failure in itself.
 
-Confusing them causes wrong fixes: suppressing `Unknown` at emit time or widening types to avoid it are monkeypatches. The correct fix is improving inference so the `TypeVar` resolves to a concrete type.
+Confusing them causes wrong fixes: lowering an unresolved `InferVar` to `Value`, suppressing either at emit time, or widening types are monkeypatches. Emitting `Value` where the source value has a determinate type that better inference would recover is a defect — the fix is improving inference.
 
 ---
 
@@ -77,7 +77,9 @@ _Avoid:_ type inference pass, type propagation
 
 The `ConstraintSolveHM` pass implements Hindley-Milner constraint solving. It allocates one `TypeVarId` per value, emits `TypeConstraint` (Equal, Subtype, HasField, Callable, HasIndex), and resolves them in a worklist fixpoint loop. Operates interprocedurally — constraints cross function boundaries via caller/callee linking.
 
-Confused with "type propagation": backward type propagation (inferring a value's type from how it is used downstream) is explicitly forbidden. The solver propagates constraints forward from definitions, not backward from uses.
+Unification is symmetric: `Equal` constraints link caller argument/result vars with callee parameter/return vars in both directions (`constraint_solve_hm.rs` module doc; `constraint_collect.rs` "bidirectional return-type propagation"). The solver is not a forward-only propagator.
+
+**Open policy question (not settled):** whether use-site (consumer) evidence may determine a value's type. CLAUDE.md (as of 5b8628e2) says inference solves from all program evidence, producers and consumers; earlier text in this file and in the Law 2 entry below forbade "backward inference". Tracked in TODO.md.
 
 ---
 
@@ -95,7 +97,7 @@ _Avoid:_ correctness, fidelity, compatibility
 
 The core output invariant (Law 3): emitted code produces identical observable output to the source for any input, including preserving source-language bugs. "Identical" means same external behavior — not same internal structure.
 
-Confused with "correctness": correct TypeScript that produces different output from the source game is a violation. A bug faithfully reproduced is a success. Fixing game bugs during translation is out of scope.
+Confused with "correctness": correct target code that produces different output from the source game is a violation. A bug faithfully reproduced is a success. Fixing game bugs during translation is out of scope.
 
 ---
 
@@ -111,9 +113,9 @@ Confused with full emulation: HLE does not emulate — it replaces. The original
 ## Module
 _Avoid:_ file, namespace, package
 
-The compilation unit: a `Module` holds `functions`, `types` (the live type graph), `structs` (the frozen snapshot), `runtime_registry`, global variables, and the entry point. One `Module` per source file or logical translation unit. The pipeline operates on `Vec<Module>` for multi-file projects; the linker resolves cross-module references.
+The compilation unit: a `Module` holds `functions`, `types` (`PrimaryMap<TypeId, TypeDecl>`, the single authoritative type representation), `type_names`, `classes`, `globals`, `runtime_registry`, and the entry point (`ir/module.rs`). A frontend returns `Vec<Module>`; the linker resolves cross-module references.
 
-Confused with "file": a module is a typed IR artifact, not a source file. A single source `.swf` may produce one module; a GameMaker project may produce several.
+Confused with "file": a module is a typed IR artifact, not a source file. The Flash frontend produces one module per DoAbc/DoAbc2 tag in a `.swf` (`frontend-flash/src/lib.rs`); the GameMaker and Twine frontends each produce exactly one module per project.
 
 ---
 
@@ -126,12 +128,12 @@ Confused with "stdlib": the registry is a mechanism, not a specific set of funct
 
 ---
 
-## StructDef / `module.structs`
-_Avoid:_ type declaration, TypeDecl
+## StructDef
+_Avoid:_ `module.structs` (removed in 8d0df4ea), type declaration
 
-The frozen, backend-facing snapshot of struct shapes as declared by the frontend. Written by `ModuleBuilder`, read by the backend emitter for type declarations. Never mutated by core passes after construction.
+A frontend-convenience parameter type for `ModuleBuilder::add_struct()`, which interns the name and writes namespace, visibility and fields into `module.types` as a `TypeDecl::Object`. `StructDef` is not stored on `Module`.
 
-Confused with `TypeDecl` / `module.types`: `module.types` is the live inference-time type graph, enriched by passes (e.g. `ConstructorStructInfer` adds fields, `GmlConstructorParent` sets `parent`). The two must agree on struct names. Until the planned migration is complete, new fields go on `TypeDecl::Object` — never on `StructDef`.
+Confused with `TypeDecl` / `module.types`: `module.types` is the only stored type representation, read by passes and backends and enriched by passes (e.g. `ConstructorStructInfer` adds `inferred` entries, `GmlConstructorParent` sets `parent`).
 
 ---
 
@@ -147,6 +149,6 @@ Confused with "lowering" or "codegen": structurization is purely control-flow an
 ## Law 2 (Engine Specificity at Boundaries)
 _Avoid:_ "keep it generic", "no hardcoding"
 
-The invariant that frontends know the source engine, backends know the target language, and `reincarnate-core` knows neither. Violations include: named engine functions hardcoded in transforms, `BinOp`/`UnaryOp` enums in core (operator semantics differ per backend), IR fields carrying emit hints or calling conventions, and backward inference that compensates for engine-specific gaps. Arithmetic and bitwise operations are `Op::Call` to builtin `FuncId`s; backends dispatch on the function name to emit native operator syntax.
+The invariant that frontends know the source engine, backends know the target language, and `reincarnate-core` knows neither. Violations include: named engine functions hardcoded in transforms, `BinOp`/`UnaryOp` enums in core (operator semantics differ per backend), IR fields carrying emit hints or calling conventions, and inference logic that compensates for engine-specific gaps. (Whether use-site evidence is permitted in inference generally is an open policy question — see the Constraint Solving entry.) Arithmetic and bitwise operations are `Op::Call` to builtin `FuncId`s; backends dispatch on the function name to emit native operator syntax.
 
 Confused with "avoid magic strings": the constraint is structural, not stylistic. Even a well-named constant for a GML function name in a core transform violates Law 2.
