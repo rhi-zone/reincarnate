@@ -353,6 +353,13 @@ fn process_constraint(
                     // Int width should be assumed in core).
                     let _ = index_ty;
                 }
+                Type::Map(_, value_type_box) => {
+                    deferred.push(TypeConstraint::Equal(elem_ty, *value_type_box));
+                    // index_ty is left unconstrained, as for Array: whether an
+                    // index must equal the key type or is coerced to it is
+                    // source-engine semantics (e.g. AS3 Object/Dictionary keys).
+                    let _ = index_ty;
+                }
                 Type::InferVar(_) => {
                     // Container type not yet resolved — re-defer.
                     deferred.push(TypeConstraint::HasIndex {
@@ -362,7 +369,7 @@ fn process_constraint(
                     });
                 }
                 _ => {
-                    // Value or another non-Array type — no constraint emitted.
+                    // Value or another non-Array/Map type — no constraint emitted.
                 }
             }
         }
@@ -2014,6 +2021,31 @@ mod tests {
         assert!(
             matches!(&field_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::InferVar(_)))),
             "unresolved InferVar variant must be kept, got {field_ty:?}"
+        );
+    }
+
+    /// Indexing a `Map(K, V)` types the element as `V`.
+    #[test]
+    fn map_index_types_element_as_value_type() {
+        let sig = FunctionSig {
+            params: vec![
+                Type::Map(Box::new(Type::String), Box::new(Type::Float(64))),
+                Type::String,
+            ],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("m", sig, Visibility::Public);
+        let map = fb.param(0);
+        let key = fb.param(1);
+        let elem = fb.get_index(map, key, Type::fresh_var());
+        fb.ret(None);
+        let mut mb = ModuleBuilder::new("test");
+        let fid = mb.add_function(fb.build());
+        let result = ConstraintSolveHM.apply(mb.build(), None).unwrap();
+        assert_eq!(
+            result.module.functions[fid].value_types[elem],
+            Type::Float(64)
         );
     }
 }
