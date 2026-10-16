@@ -32,20 +32,28 @@ Frontends parse engine-specific formats and emit IR plus a list of engine-specif
 
 The pipeline is **declarative**: passes declare `requires()` and `invalidates()` dependencies; the pipeline topo-sorts them and inserts re-runs automatically when a pass invalidates an earlier one. The current standard passes in registration order (actual execution order is determined by dependency sort):
 
-| Pass | Description | Flags |
-|------|-------------|-------|
-| `constructor-struct-infer` | Infers struct shapes from constructor `SetField` patterns | — |
-| `constraint-solve-hm` | HM unifier — resolves `TypeVar`s from constraints; runs twice (before and after `mem2reg` via invalidation) | — |
-| `builtin-overload-select` | Post-HM: resolves typed builtin variants (e.g. `add_f64` vs `add_str`) | `run_once` |
-| `inline` | Inlines functions with `InlineHint::Always` (stdlib bodies) | `run_once` |
-| `constant-folding` | Algebraic simplification; runs twice (before and after `mem2reg`) | — |
-| `cfg-simplify` | Removes unreachable blocks | — |
-| `coroutine-lowering` | Lowers async/yield to state machines | — |
-| `mem2reg` | Promotes `Alloc`/`Store`/`Load` chains to SSA values | `invalidates: constraint-solve-hm, constant-folding` |
-| `redundant-cast-elimination` | Removes identity and nested casts | — |
-| `dead-code-elimination` | Removes dead instructions and unreachable blocks | — |
+Source: `all_passes()` in `crates/reincarnate-core/src/transforms/mod.rs` and each pass's `requires()` / `invalidates()` / `run_once()`.
 
-After the standard pipeline, `frontend_passes` run in order. These are engine-specific IR normalizations (e.g. GML logical-op pattern restoration) provided by the frontend as `PureIrPass` instances.
+| Pass | Description | Requires | Flags |
+|------|-------------|----------|-------|
+| `constructor-struct-infer` | Infers struct fields from `SetField` on the self param in constructors, instance methods, and closures whose param0 is `Type::Instance` | — | `run_once` |
+| `constraint-solve-hm` | HM unifier — resolves `Type::InferVar`s from constraints; runs twice (before and after `mem2reg` via invalidation) | — | — |
+| `builtin-overload-select` | Post-HM: rewrites `xxx_any` builtins to typed variants (`_f64`/`_f32`/`_i32`/`_i64`, or `concat_str` for string `add`) | `constraint-solve-hm` | `run_once` |
+| `inline` | Inlines functions with `InlineHint::Always` (runtime-library IR bodies) | `builtin-overload-select` | `run_once` |
+| `constant-folding` | Evaluates operations whose operands are all constants, replacing them with `Op::Const`; runs twice (before and after `mem2reg`) | `constraint-solve-hm` | — |
+| `cfg-simplify` | Forwards empty blocks, merges single-predecessor blocks, removes trivial block params, clears unreachable blocks | — | `run_once` |
+| `coroutine-lowering` | Lowers `CoroutineCreate`/`CoroutineResume`/`Yield` to state machines | `constraint-solve-hm` | — |
+| `mem2reg` | Promotes `Alloc`/`Store`/`Load` chains to SSA values | `coroutine-lowering` | `run_once`; invalidates `constraint-solve-hm`, `constant-folding` |
+| `redundant-cast-elimination` | Removes identity and nested casts | `constraint-solve-hm`, `mem2reg`, `constant-folding` | — |
+| `dead-code-elimination` | Removes dead instructions and unreachable blocks | `redundant-cast-elimination` | `run_once` |
+| `validate-called-stubs` | Diagnoses surviving calls to `_any` stubs that `builtin-overload-select` could not resolve to a typed variant | `builtin-overload-select`, `dead-code-elimination` | `run_once` |
+| `validate-no-escaped-type-vars` | Reports every `Type::InferVar` left after inference as an error-severity RC0006 diagnostic (it does not currently stop emit — see the pass's module doc) | `constraint-solve-hm`, `dead-code-elimination` | `run_once` |
+
+`run_once` only matters when fixpoint iteration is enabled: the pipeline then skips that pass on iterations after the first (`pipeline/transform.rs`). Fixpoint iteration is off by default (`PassConfig::fixpoint`, `pipeline/config.rs`).
+
+After the standard pipeline, `frontend_passes` run in order. The CLI appends them with `TransformPipeline::add_pure` after `build_pipeline`, so they run after `validate-no-escaped-type-vars` (`reincarnate-cli/src/main.rs`). They are provided by the frontend as `PureIrPass` instances. Some are IR normalizations (e.g. GML logical-op pattern restoration), but several rewrite `value_types` after the solver: GameMaker's `GmlInstanceTypeFlow` narrows `Type::Value` to `Type::Instance` (`instance_type_flow.rs`), and core's `IntToBoolPromotion` (registered by the GameMaker frontend) sets `Type::Bool` (`transforms/int_to_bool.rs`).
+
+> **Open question (see TODO: "Frontend passes that rewrite types after the solver"):** Law 4 forbids type fixups applied after or outside the solver. Whether these type-changing passes move into the solver as evidence/contracts, or remain frontend passes, is undecided.
 
 ### RuntimeRegistry
 
@@ -151,17 +159,21 @@ class that does the right thing. The replacement runtime IS the optimization.
 
 The frontend is responsible for identifying library boundaries. For Flash,
 the `flash.*::` namespace cleanly separates stdlib from user code. The
-frontend marks these references in the IR so downstream passes know which
-calls cross the boundary.
+frontend records these references at module level so downstream stages know
+which names cross the boundary.
 
-What the frontend produces:
+What the frontend produces is a module-level map, not per-instruction metadata:
+`Module::external_imports: BTreeMap<String, ExternalImport>`, keyed by qualified
+name, where `ExternalImport { short_name, module_path }` (`ir/module.rs`). The
+Flash frontend fills it in `populate_external_imports`
+(`reincarnate-frontend-flash/src/class.rs`):
 
 ```
-IR instruction:   GetField "flash.text::TextFormatAlign"
-IR metadata:      external_lib = "flash.text", short_name = "TextFormatAlign"
+external_imports["flash.text::TextFormatAlign"]
+    = ExternalImport { short_name: "TextFormatAlign", module_path: "flash/text" }
 ```
 
-The backend consumes the metadata to emit imports. It never parses namespace
+The backend consumes this map to emit imports. It never parses namespace
 strings — that's the frontend's domain knowledge.
 
 ### Three-layer runtime architecture
@@ -311,7 +323,7 @@ Source binary
      │
      ▼
 ┌──────────┐
-│ Transforms│ → optimized IR (user logic only; library calls untouched)
+│ Transforms│ → optimized IR (library calls with IR bodies inlined; others stay calls)
 └────┬─────┘
      │
      ▼
@@ -341,10 +353,10 @@ The design is `docs/design/type-inference.md`: whole-program inference of each l
 
 Key properties (current implementation):
 - **Constraint-based**: unification over type variables via an HM solver (`ConstraintSolveHM`)
-- **Struct inference**: `ConstructorStructInfer` recovers object shapes from constructor `SetField` patterns
-- **Builtin overloads**: `BuiltinOverloadSelect` resolves typed arithmetic variants post-HM (e.g. `add_f64` vs `add_str`)
+- **Struct inference**: `ConstructorStructInfer` recovers object shapes from `SetField` on the self param in constructors, instance methods, and closures whose param0 is `Type::Instance`
+- **Builtin overloads**: `BuiltinOverloadSelect` resolves typed arithmetic variants post-HM (e.g. `add_any` → `add_f64` / `concat_str`)
 - **Inlining**: stdlib functions with attached IR bodies are inlined at call sites (`InlineHint::Always`)
-- **Per-function**: inference runs per function, cross-function via signatures
+- **Whole-module**: one shared `TypeVarArena` holds every function's variables; interprocedural `Equal` constraints link call arguments/results to callee params/returns (`constraint_solve_hm.rs` module doc)
 
 ## Platform Interface
 
@@ -916,29 +928,29 @@ block1(v2: i32):
 
 ### Operations
 
-The `Op` enum covers:
-- **Constants**: integers, floats, strings, booleans, null
-- **Arithmetic/logic**: standard ALU operations
-- **Control flow**: branch, conditional branch, switch, return
-- **Memory**: load, store, alloc, field access
-- **Calls**: direct call, indirect call, system call
-- **Type operations**: cast, type check, dynamic dispatch
-- **Coroutines**: yield, create, resume
-- **Aggregates**: struct/array/tuple construction and access
+The `Op` enum (`ir/inst.rs`) has these variants:
+- **Constants**: `Const`
+- **Memory**: `Alloc`, `Load`, `Store`, `GetField`, `SetField`, `GetIndex`, `SetIndex`, `GlobalRef`
+- **Calls**: `Call`, `MakeClosure`, `CallIndirect`, `SystemCall`, `MethodCall`
+- **Type operations**: `Cast`, `TypeCheck`
+- **Aggregates**: `StructInit`, `ArrayInit`, `TupleInit`, `Spread`
+- **Coroutines**: `Yield`, `CoroutineCreate`, `CoroutineResume`
+
+There are no arithmetic/logic ops: arithmetic, comparison and bitwise operations are `Op::Call` to core builtin `FuncId`s (removed as Op variants in 05897df8), and each backend emits its own operator syntax. Control flow is not an `Op` either: each block ends in a `Terminator` (`Br`, `BrIf`, `Switch`, `Return`; `ir/inst.rs`, stored on `Block.terminator`), extracted in 26ebc15b.
 
 ### SystemCall
 
 ```
-SystemCall { system: "Graphics", method: "draw_image", args: [v0, v1, v2] }
+SystemCall { system: "Flash.Scope", method: "getOuterScope", args: [...] }
 ```
 
-String-based at IR level, resolved to concrete trait method calls at codegen. Keeps the `Op` enum from exploding with per-engine operations.
+String-based at IR level. The `system` names frontends actually emit are engine runtime namespaces (`SugarCube.Engine`, `Harlowe.Engine`, `Harlowe.H`, `Flash.Scope`, `Flash.Memory`, …), not platform concerns. Each backend resolves them: the TypeScript backend lowers them to `JsExpr::SystemCall` (`lower.rs`) and engine-specific rewrites (`rewrites/{flash,twine,gamemaker}`) turn them into native code or runtime calls. The core `system/` traits are not involved (see "Relationship to current system traits" below). Keeps the `Op` enum from exploding with per-engine operations.
 
 ### Coroutines as First-Class
 
-`Yield`, `CoroutineCreate`, `CoroutineResume` are IR operations. A transform pass lowers them to state machines before codegen. Different backends may lower differently:
-- Rust: state machine enum or async/await
-- TypeScript: generator functions
+`Yield`, `CoroutineCreate`, `CoroutineResume` are IR operations. The core `coroutine-lowering` pass (enabled by default, `PassConfig::coroutine_lowering`; the CLI never disables it) lowers every coroutine to a state machine before any backend sees it — backends do not choose a lowering. No current frontend produces coroutine ops (no `Yield`/`CoroutineCreate` in `crates/frontends`).
+
+> **Open question (see TODO: "Coroutine lowering: core pass vs per-backend choice"):** whether coroutine lowering should stay a core pass for every backend, or be selectable per backend (e.g. native generators where a target has them).
 
 ### Module Scope
 
@@ -954,11 +966,21 @@ Each backend defines its own AST types (e.g. `JsStmt`/`JsExpr` for TypeScript) s
 
 **Why not a builder trait?** If the linearizer constructed through `trait AstSink`, it could produce backend AST directly — no intermediate core AST. But the AST normalization passes (forward substitution, ternary rewrite, constant folding, etc.) need to pattern-match and transform a concrete tree. The builder is write-only. Since the core AST is needed for the passes regardless, the builder can't eliminate it.
 
-**Current design:** IR → core AST → normalization passes → mechanical lowering → backend AST → engine-specific rewrites → printer. The mechanical lowering (`lower.rs`) is a boring O(n) tree copy — the cost of having two type hierarchies. Engine-specific rewrites (e.g. Flash) operate on the backend AST (`JsExpr` → `JsExpr`), keeping them decoupled from both the core types and the printer.
+**Current design:** IR → core AST (core linear emitter, called by the backend) → core normalization passes → mechanical lowering → backend AST → backend-AST passes → engine-specific rewrites → more backend-AST passes → printer. The mechanical lowering (`lower.rs`) is a boring O(n) tree copy — the cost of having two type hierarchies. Engine-specific rewrites (e.g. Flash) operate on the backend AST (`JsExpr` → `JsExpr`), keeping them decoupled from both the core types and the printer.
 
-## AST Normalization Passes
+In the TypeScript backend (`reincarnate-backend-typescript/src/emit/class.rs`), the backend-AST passes are:
+- **Before engine rewrites:** `rewrite_compound_assign`, `rewrite_post_increment`, `promote_while_to_for` (run first "so patterns are still intact").
+- **After engine rewrites:** `coerce_bool_args` (GameMaker only), `rewrite_global_assignments`, `dedup_object_keys`, `recover_switch_statements`, `strip_redundant_casts`, `coalesce_text_calls`, `coalesce_array_strings`, `simplify_boolean_returns`, `hoist_else_after_terminal`, `strip_void_returns` (void functions only).
 
-After the backend lowers IR to an AST (`Vec<Stmt>`), a pipeline of rewrite passes normalizes the output for readability. Passes run in a fixed order; some are in a fixpoint loop that iterates until no further changes occur.
+## AST Normalization Passes (core)
+
+After the core linear emitter produces an AST (`Vec<Stmt>`), a pipeline of rewrite passes normalizes it for readability. The driver is `lower_function_linear` in `crates/reincarnate-core/src/ir/linear/mod.rs`. Passes run in a fixed order; some are in a fixpoint loop that iterates until no further changes occur. Some are gated by `LoweringConfig` fields.
+
+### Pre-pass
+
+| Pass | Effect |
+|------|--------|
+| **lower_output_nodes** | Only when `LoweringConfig::output_node_system` is set: lowers the engine's output-node SystemCalls to MethodCall nodes |
 
 ### Cleanup Phase (one-shot, before fixpoint)
 
@@ -969,8 +991,10 @@ After the backend lowers IR to an AST (`Vec<Stmt>`), a pipeline of rewrite passe
 | **eliminate_forwarding_stubs** | Remove uninit phi + immediate read into another phi |
 | **invert_empty_then** | `if (x) {} else { B }` → `if (!x) { B }` |
 | **eliminate_unreachable_after_exit** | Truncate dead code after return/break/continue or if-else where both branches exit |
-| **rewrite_ternary** | `if (c) { x = a } else { x = b }` → `x = c ? a : b` |
-| **rewrite_minmax** | `(a >= b) ? a : b` → `Math.max(a, b)` |
+| **rewrite_ternary** | Only if `config.ternary`: `if (c) { x = a } else { x = b }` → `x = c ? a : b` |
+| **rewrite_minmax** | Only if `config.minmax` (on in the optimized preset, off in the literal preset): `(a >= b) ? a : b` → a call named `Math.max` (see note below) |
+
+**`rewrite_minmax` is not a pure normalization.** The core pass emits the JavaScript names `"Math.max"` / `"Math.min"` (`ir/ast_passes/control_flow.rs`), which is target-language knowledge in core (Law 2). It also changes observable results (Law 3): with `a = NaN`, `(a >= b) ? a : b` yields `b` but `Math.max(NaN, b)` yields `NaN`; with `a = -0, b = +0` the ternary yields `-0` but `Math.max` yields `+0`. Open — see TODO: "rewrite_minmax: JS names in core and NaN/±0 semantics".
 
 ### Fixpoint Phase
 
@@ -979,9 +1003,10 @@ Runs in a loop until statement count stabilizes:
 | Pass | Effect |
 |------|--------|
 | **forward_substitute** | Inline single-use adjacent assignments |
-| **rewrite_ternary** | (re-run to catch newly exposed patterns) |
+| **rewrite_ternary** | Only if `config.ternary` (re-run to catch newly exposed patterns) |
 | **simplify_ternary_to_logical** | `c ? x : c` → `c && x`, `c ? c : x` → `c \|\| x` |
 | **absorb_phi_condition** | Merge split-path phi booleans into their assigning branch |
+| **fold_identical_branch_assigns** | Fold assignments that are identical in both branches |
 | **narrow_var_scope** | Push uninit `let` into the single child scope where all refs live |
 | **merge_decl_init** | `let x; ... x = v` → `let x = v` |
 | **fold_single_use_consts** | Inline single-use const/let declarations |
@@ -990,8 +1015,11 @@ Runs in a loop until statement count stabilizes:
 
 | Pass | Effect |
 |------|--------|
-| **rewrite_compound_assign** | `x = x + 1` → `x += 1` |
-| **rewrite_post_increment** | Read-modify-write → `x++` |
+| **inline_ordered_single_use** | Substitute single-use vars at their use sites in declaration order, only into unconditional positions |
+| **rewrite_foreach_loops** | Only when `LoweringConfig::foreach_iterator_system` is set; followed by `narrow_var_scope`, `merge_decl_init`, `fold_single_use_consts` to clean up |
+| **rewrite_loop_to_while** | Loop-shape normalization |
+
+`rewrite_compound_assign` and `rewrite_post_increment` are no longer core passes: they moved to the TypeScript backend in 9301bbc1 and run on `JsStmt` (see the backend-AST pass list above).
 
 ## Multi-Platform Strategy
 
@@ -1029,6 +1057,9 @@ See [Persistence & Saving](persistence.md) for the full design. Key points:
 See [adr/](adr/) for design decisions:
 
 - [ADR 001: Harlowe Content Emission via `h` Parameter](adr/001-harlowe-h-parameter.md)
+- [ADR 002: TypeScript Strict Configuration for Generated Projects](adr/002-typescript-strict-config.md)
+- [ADR 003: Project Identity and Mod Surface](adr/003-project-identity-and-mod-surface.md)
+- [ADR 004: `Type::Template` Encoding and Class-Scope Deferral](adr/004-type-template-encoding.md)
 
 ## Dependencies
 
