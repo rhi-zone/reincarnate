@@ -1914,4 +1914,51 @@ mod tests {
             "a CallIndirect whose callee is a GlobalRef to a known function is resolvable, not opaque"
         );
     }
+
+    /// A callee param spelled with the `fresh_var()` placeholder must not
+    /// alias arena var 0. The solver allocates globals first, so var 0 is the
+    /// first global's var: a call `f("x")` must not type the unrelated global
+    /// `g` as `String`.
+    #[test]
+    fn placeholder_param_does_not_alias_first_global() {
+        use crate::ir::module::Global;
+
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_global(Global {
+            name: "g".into(),
+            ty: Type::fresh_var(),
+            visibility: Visibility::Public,
+            mutable: true,
+            init: None,
+        });
+
+        let fsig = FunctionSig {
+            params: vec![Type::fresh_var()],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", fsig, Visibility::Public);
+        let _ = fb.param(0);
+        fb.ret(None);
+        let f_id = mb.add_function(fb.build());
+
+        let csig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut cb = FunctionBuilder::new("caller", csig, Visibility::Public);
+        let s = cb.const_string("x");
+        let _ = cb.call(f_id, &[s], Type::Void);
+        cb.ret(None);
+        mb.add_function(cb.build());
+
+        let result = ConstraintSolveHM.apply(mb.build(), None).unwrap();
+        let g = &result.module.globals[0];
+        assert!(
+            matches!(g.ty, Type::InferVar(_)),
+            "global `g` has no producers and must stay unresolved, got {:?}",
+            g.ty
+        );
+    }
 }

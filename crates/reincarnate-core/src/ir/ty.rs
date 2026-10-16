@@ -66,9 +66,13 @@ impl Type {
     /// Returns a solvable inference placeholder: [`Type::InferVar`] with a fixed
     /// id (`0`).
     ///
-    /// The id is never dereferenced — the constraint collector matches the
-    /// *variant* (`is_concrete(InferVar) == false`) to keep the value free, then
-    /// allocates a fresh arena var keyed by `ValueId`. This is the single
+    /// The id is not an arena variable. For a value's type, the constraint
+    /// collector matches the *variant* (`is_concrete(InferVar) == false`),
+    /// leaves the value free, and allocates a fresh arena var keyed by
+    /// `ValueId`. A placeholder pushed raw into the shared arena instead resolves
+    /// as arena var 0 (the first global's var, since the solver allocates globals
+    /// first). Placeholders in persisted field, global and `Function` types still
+    /// reach the arena that way (see TODO.md). This is the single
     /// canonical producer of the frontend-side placeholder; [`ModuleBuilder`] and
     /// [`FunctionBuilder`] `fresh_var()` and frontend signature construction all
     /// route through it. Distinct from [`Type::Value`], the honest, concrete type

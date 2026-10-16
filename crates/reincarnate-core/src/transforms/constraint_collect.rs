@@ -866,13 +866,12 @@ pub fn collect_function(
                         for (i, &arg) in args.iter().enumerate() {
                             if i < sig.params.len() {
                                 let param_ty = &sig.params[i];
-                                if let Type::InferVar(_) = param_ty {
-                                    if let Some(arg_var) = var_for(arg, &value_vars) {
-                                        constraints
-                                            .push(TypeConstraint::Equal(arg_var, param_ty.clone()));
-                                    }
-                                } else if is_concrete(param_ty) && !matches!(param_ty, Type::Value)
-                                {
+                                // A non-concrete param type (a `fresh_var()`
+                                // placeholder) is not an arena var — pushing it
+                                // raw would alias arena var 0. The solver links
+                                // args to the callee's entry-param value vars
+                                // (ConstraintSolveHM Step 3).
+                                if is_concrete(param_ty) && !matches!(param_ty, Type::Value) {
                                     if let Some(arg_var) = var_for(arg, &value_vars) {
                                         constraints
                                             .push(TypeConstraint::Equal(arg_var, param_ty.clone()));
@@ -939,22 +938,14 @@ pub fn collect_function(
                                 }
                             }
                         }
-                        // Args → callee params[1..].
-                        // When param_ty is a Var, emit Equal(arg_var, param_ty) so
-                        // that intra-procedural arg type info flows into the callee
-                        // param Var (mirrors the fix in Op::Call above).
+                        // Args → callee params[1..]. Non-concrete param types are
+                        // linked by the solver, as in Op::Call above.
                         // `Value` params are skipped (no constraint) — see the return-type note above.
                         for (i, &arg) in args.iter().enumerate() {
                             let param_idx = i + 1;
                             if param_idx < sig.params.len() {
                                 let param_ty = &sig.params[param_idx];
-                                if let Type::InferVar(_) = param_ty {
-                                    if let Some(arg_var) = var_for(arg, &value_vars) {
-                                        constraints
-                                            .push(TypeConstraint::Equal(arg_var, param_ty.clone()));
-                                    }
-                                } else if is_concrete(param_ty) && !matches!(param_ty, Type::Value)
-                                {
+                                if is_concrete(param_ty) && !matches!(param_ty, Type::Value) {
                                     if let Some(arg_var) = var_for(arg, &value_vars) {
                                         constraints
                                             .push(TypeConstraint::Equal(arg_var, param_ty.clone()));
