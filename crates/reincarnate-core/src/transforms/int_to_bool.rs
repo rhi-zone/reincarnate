@@ -500,10 +500,9 @@ impl Transform for IntToBoolPromotion {
         }
 
         // Build internal function sig param types map.
-        // Use value_types[entry_param.value] instead of sig.params — sig.params
-        // may still be Unknown even after CallSiteTypeFlow/ConstraintSolve
-        // narrowed the entry block params (those passes update entry.params.ty
-        // and value_types but not sig.params).
+        // Read value_types[entry_param.value] — ConstraintSolveHM's write-back
+        // target (its Step 6 then syncs sig.params from it, except where the
+        // value is still an unresolved `InferVar`).
         let internal_sigs: HashMap<String, Vec<Type>> = module
             .functions
             .keys()

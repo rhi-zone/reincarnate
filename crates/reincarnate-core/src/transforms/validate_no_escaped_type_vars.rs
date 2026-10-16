@@ -5,10 +5,13 @@
 //! `TypeDecl::Object` field type in `module.types` after inference completes.
 //!
 //! An `InferVar` surviving past the inference phase means the solver failed to
-//! resolve a type variable to a concrete type or `Unknown` — it is an inference
-//! bug, not a legitimate type.  This pass surfaces those bugs as hard-error
-//! diagnostics so they are visible and actionable rather than silently emitting
-//! `unknown` in the TypeScript backend.
+//! resolve a type variable — it is an inference gap, not a legitimate type.
+//! This pass reports each such location as an error-severity diagnostic
+//! (RC0006). It does not stop emit: the CLI emit path does not inspect
+//! diagnostic severity, and the TypeScript backend still lowers a residual
+//! `InferVar` to `unknown` (`backend-typescript/src/types.rs`). `check` counts
+//! RC0006 as an error. Whether RC0006 should block emit is an open decision
+//! (see TODO.md).
 //!
 //! This pass runs after all inference and dead-code-elimination passes.
 //! Running after DCE avoids flagging dead values that were never emitted.
@@ -220,8 +223,8 @@ mod tests {
     /// (1) A Module with an InferVar left in value_types → Error diagnostic produced.
     #[test]
     fn infervar_in_value_types_produces_diagnostic() {
-        // Build a function with an Unknown return type so we can manually
-        // inject an InferVar into value_types after the fact.
+        // Build a fully-typed function, then manually inject an InferVar into
+        // value_types after the fact.
         let sig = FunctionSig {
             params: vec![Type::Float(64)],
             return_ty: Type::Float(64),

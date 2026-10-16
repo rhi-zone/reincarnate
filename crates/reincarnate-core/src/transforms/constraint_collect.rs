@@ -337,9 +337,12 @@ pub fn bind_var(id: TypeVarId, ty: Type, arena: &mut TypeVarArena) -> Result<(),
 /// conflict is the conservative fallback.
 ///
 /// TypeVar poisoning: when `a` or `b` is a bound TypeVar that resolves to a
-/// conflicting concrete type, that TypeVar is force-rebound to `Unknown` so
-/// that later reads of the same TypeVar see `Unknown` rather than the stale
-/// first-bound concrete type.
+/// conflicting concrete type, that TypeVar is force-rebound to `Value` so
+/// that later reads of the same TypeVar see `Value` rather than the stale
+/// first-bound concrete type. No diagnostic is emitted for the conflict.
+///
+/// A `Value` operand is matched before the `InferVar` arms, so unifying a
+/// free var with `Value` returns `Value` without binding the var.
 pub fn unify(a: Type, b: Type, arena: &mut TypeVarArena) -> Result<Type, UnifyError> {
     let a_var = if let Type::InferVar(id) = &a {
         Some(*id)
@@ -427,8 +430,8 @@ pub fn unify(a: Type, b: Type, arena: &mut TypeVarArena) -> Result<Type, UnifyEr
             })
         }
 
-        // Concrete-type mismatch — fall back to Unknown.
-        // Poison bound TypeVars so they return Unknown on future resolve().
+        // Concrete-type mismatch — fall back to Value.
+        // Poison bound TypeVars so they return Value on future resolve().
         (_a, _b) => {
             if let Some(id) = a_var {
                 arena.force_rebind(id, Type::Value);
@@ -460,7 +463,7 @@ pub struct ConstraintSet {
     /// TypeVarId allocated for the function's return type.
     ///
     /// Linked to return values via `Return` terminator constraints.  Exposed
-    /// so that interprocedural call-site linking (Step 2b in ConstraintSolve2)
+    /// so that interprocedural call-site linking (Step 3 in ConstraintSolveHM)
     /// can unify a caller's result type var with the callee's return type var,
     /// enabling bidirectional return-type propagation even when the callee's
     /// `sig.return_ty` is not yet concrete.
@@ -590,8 +593,8 @@ fn emit_type_rule_constraints(
 /// lifetime; [`ConstraintSet`] does not own it.
 ///
 /// `global_name_vars` maps global variable names to their [`TypeVarId`]s in
-/// `arena`.  Reserved for future cross-function global constraint emission;
-/// not yet used (see TODO.md — pipeline ordering for global HM inference).
+/// `arena`. `Op::GlobalRef` results and the `GlobalStore` /
+/// `ResolveGlobalType` type rules are linked to these vars.
 pub fn collect_function(
     func: &Function,
     module: &Module,
@@ -845,10 +848,10 @@ pub fn collect_function(
                     if let Some(callee) = module.functions.get(*callee_fid) {
                         let sig = &callee.sig;
                         // Result ← callee return type.
-                        // Unknown return types are wildcards — they carry no type
-                        // information and must not constrain the result, since
-                        // Equal(rv, Unknown) would poison the result to Unknown
-                        // and prevent downstream inference.
+                        // A `Value` return type is skipped: no constraint is emitted,
+                        // so the result is typed by its other evidence. This drops a
+                        // dynamic producer from the evidence; how `Value` should
+                        // participate is an open decision (see TODO.md).
                         // The return-type constraint is always emitted regardless of
                         // any per-arg conflicts below.
                         if let Some(rv) = result_var.as_ref() {
@@ -859,7 +862,7 @@ pub fn collect_function(
                             }
                         }
                         // Args → callee param types.
-                        // Unknown params are wildcards — skip to avoid poisoning.
+                        // `Value` params are skipped (no constraint) — see the return-type note above.
                         for (i, &arg) in args.iter().enumerate() {
                             if i < sig.params.len() {
                                 let param_ty = &sig.params[i];
@@ -891,7 +894,7 @@ pub fn collect_function(
                         );
                     }
                     // select(cond, on_true, on_false) — result matches both branches.
-                    // The signature uses Unknown for args/return, so we emit the
+                    // The signature uses Value for args/return, so we emit the
                     // branch-equality constraints here instead of relying on param types.
                     if module
                         .lookup_runtime("select")
@@ -918,7 +921,7 @@ pub fn collect_function(
                 } => {
                     if let Some(sig) = func_sigs.get(method.as_str()) {
                         // Result ← callee return type.
-                        // Unknown return types are wildcards — see Op::Call comment above.
+                        // `Value` return types are skipped — see the Op::Call comment above.
                         if let Some(rv) = result_var.as_ref() {
                             if is_concrete(&sig.return_ty) && !matches!(sig.return_ty, Type::Value)
                             {
@@ -940,7 +943,7 @@ pub fn collect_function(
                         // When param_ty is a Var, emit Equal(arg_var, param_ty) so
                         // that intra-procedural arg type info flows into the callee
                         // param Var (mirrors the fix in Op::Call above).
-                        // Unknown params are wildcards — skip to avoid poisoning.
+                        // `Value` params are skipped (no constraint) — see the return-type note above.
                         for (i, &arg) in args.iter().enumerate() {
                             let param_idx = i + 1;
                             if param_idx < sig.params.len() {
@@ -1244,9 +1247,9 @@ mod tests {
             );
         }
 
-        // The Return op emits one Equal constraint: return_value_var == return_type_var.
-        // Op::Add does NOT emit Equal constraints (string-concat overload); other
-        // arithmetic ops do, but that is a separate concern tested elsewhere.
+        // The Return terminator emits Equal(return_value_var, return_type_var);
+        // `fb.add` lowers to an `Op::Call` to the `add_f64` builtin, whose
+        // concrete signature emits Equal constraints for its args and result.
         assert!(
             !set.constraints.is_empty(),
             "expected at least one constraint from Return op"
@@ -1295,7 +1298,7 @@ mod tests {
         );
         assert!(
             is_concrete(&Type::Array(Box::new(Type::Value))),
-            "Array(Unknown) must be concrete"
+            "Array(Value) must be concrete"
         );
     }
 }

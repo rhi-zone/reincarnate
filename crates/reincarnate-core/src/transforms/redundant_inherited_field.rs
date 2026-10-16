@@ -27,7 +27,7 @@ use crate::ir::Module;
 use crate::pipeline::{PureIrPass, Transform, TransformResult};
 
 /// Frontend pass: drops child fields that are already declared by an ancestor
-/// when the child's type is `Unknown`/`InferVar` (abstention) or structurally
+/// when the child's type is `Value`/`InferVar` (abstention) or structurally
 /// equal to the nearest ancestor's type (redundant re-declaration).
 ///
 /// Keeps genuine narrowing (concrete and differs from nearest ancestor's type)
@@ -99,7 +99,7 @@ impl Transform for RedundantInheritedFieldPrune {
         // either brand-new (no ancestor declares the name) or genuine narrowing
         // (concrete type that differs from the nearest ancestor's type for that
         // name).  Drop when an ancestor declares the same name AND the child's
-        // type is Unknown/InferVar OR structurally equal to the ancestor's type.
+        // type is Value/InferVar OR structurally equal to the ancestor's type.
         let mut changed = false;
 
         for &child in &type_ids {
@@ -130,7 +130,7 @@ impl Transform for RedundantInheritedFieldPrune {
                     // Ancestor declares it: drop when child abstains or matches.
                     Some(ancestor_ty) => {
                         if is_unresolved(&f.ty) {
-                            // Child type is Unknown/InferVar — abstention; drop.
+                            // Child type is Value/InferVar — abstention; drop.
                             false
                         } else {
                             // Keep only genuine narrowing (differs from ancestor).
@@ -189,7 +189,7 @@ mod tests {
         (mb.build(), parent_id, child_id)
     }
 
-    /// (i) Drop a child field whose type is Unknown when the parent declares the
+    /// (i) Drop a child field whose type is Value when the parent declares the
     /// same name.
     #[test]
     fn drops_unresolved_inherited_field() {
@@ -211,7 +211,7 @@ mod tests {
         let fields = result.module.types[cid].fields().to_vec();
         assert!(
             fields.iter().all(|f| f.name != "x"),
-            "Unknown inherited field 'x' should have been pruned"
+            "Value inherited field 'x' should have been pruned"
         );
     }
 

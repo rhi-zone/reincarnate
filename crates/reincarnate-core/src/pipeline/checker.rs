@@ -42,23 +42,30 @@ pub enum RcDiagnostic {
     MissingFunctionSignature,
     /// Global variable has conflicting concrete write-site types.
     ///
-    /// Fired when write-site type inference observes two or more distinct
-    /// concrete types being stored into the same variable (e.g. both
-    /// `Array(Unknown)` and `String`).  This is a game-author bug: the
-    /// same variable is used to hold values of incompatible types.
+    /// Currently never emitted: the write-site inference that produced it was
+    /// replaced by the HM solver in 485325d5, which does not report conflicts
+    /// (it silently rebinds the conflicting var to `Type::Value`; see TODO.md).
     WriteConflict,
 
     // -- Inference failure diagnostics (RC1xxx) --------------------------------
-    /// A type variable was allocated but never constrained by any instruction.
+    /// A `Type::Value` value whose arena var was never bound. Currently
+    /// unreachable: `collect_function` pre-binds every `Value`-typed value's var
+    /// to `Value`, so the solver's Step 8 never sees an unbound one.
     InferenceNoConstraints,
     /// Two or more concrete types were unified and conflicted.
+    ///
+    /// Currently never emitted (emission removed in 7d2ea71f); `unify`
+    /// rebinds conflicts to `Type::Value` without a diagnostic.
     InferenceConflict,
     /// A HasField or Callable constraint couldn't resolve because the
-    /// object/callee type never became concrete.
+    /// object/callee type never became concrete. Currently never emitted.
     InferenceUnresolvedDeferred,
     /// A function parameter has no call sites providing type info.
+    /// Currently never emitted.
     InferenceNoCallers,
-    /// The value was constrained as Equal to another value that is itself Unknown.
+    /// Emitted by the solver's Step 8 for every value whose type is
+    /// `Type::Value` after solving (excluding Alloc/Load results), which
+    /// includes values the frontend declared `Value` (genuinely dynamic).
     InferenceInheritedUnknown,
 
     /// A call to a stub function survived all transforms — the stub's argument
@@ -68,8 +75,7 @@ pub enum RcDiagnostic {
     /// A `Type::InferVar` (HM solver unification variable) was found in
     /// `func.value_types`, `func.sig`, or `module.types` after inference
     /// completed. InferVars must never persist past the inference phase —
-    /// their presence indicates an inference bug (a value was not resolved
-    /// to a concrete type or `Unknown`).
+    /// their presence means inference could not resolve that location.
     EscapedTypeVar,
 }
 

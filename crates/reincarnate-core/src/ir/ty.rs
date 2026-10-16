@@ -47,15 +47,18 @@ pub enum Type {
     },
     /// Inference-internal unification variable, owned by the HM solver's `TypeVarArena`.
     ///
-    /// INVARIANT: never persisted. This must not appear in `module.types`, nor in
-    /// `func.value_types` after inference completes. "Unresolved inference target" in
-    /// persisted IR is spelled `Type::Value`, not `InferVar`. The arena is the sole
-    /// allocator (`TypeVarArena::fresh`); frontends emit `Value` for genuinely-dynamic values.
+    /// INVARIANT: never persisted past inference. It must not remain in `module.types`
+    /// or `func.value_types` after inference completes. The solver's write-back leaves
+    /// an unresolved `InferVar` in place (it is never lowered to `Type::Value`) so that
+    /// `ValidateNoEscapedTypeVars` reports it as RC0006. Before inference, frontends
+    /// spell solvable placeholders as `InferVar` via [`Type::fresh_var`] and
+    /// genuinely-dynamic values as `Value`.
     InferVar(TypeVarId),
     /// Union of distinct concrete types.
     Union(Vec<Type>),
     /// The honest type of a genuinely-dynamic value whose source-language type cannot
-    /// be statically determined. Lowers to TypeScript `unknown`.
+    /// be statically determined. Each backend presents it idiomatically (the
+    /// TypeScript backend emits `unknown`).
     Value,
 }
 

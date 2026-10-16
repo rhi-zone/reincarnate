@@ -20,8 +20,9 @@
 //!    `HasField` and `Callable` constraints until the object/callee type is
 //!    resolved.
 //! 5. **Write-back**: resolve every value's TypeVar and write the result back
-//!    into `func.value_types`. Unresolved vars are left unchanged in the IR;
-//!    only the emit step converts residual `Type::InferVar` to `unknown`.
+//!    into `func.value_types`. Unresolved vars are left as `Type::InferVar`
+//!    (never lowered to `Type::Value`) so `ValidateNoEscapedTypeVars` reports
+//!    them as RC0006.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -259,7 +260,7 @@ fn process_constraint(
                             }
                         }
                     }
-                    // Unknown field — skip; don't invent a type.
+                    // Field not declared on this type — skip; don't invent a type.
                 }
                 Type::InferVar(var_id) => {
                     // Join precedence: if this var is a param with COMPLETE call-site
@@ -317,7 +318,7 @@ fn process_constraint(
                     }
                 }
                 _ => {
-                    // Unknown or other — no useful info.
+                    // Value or other — no constraint emitted.
                 }
             }
         }
@@ -361,7 +362,7 @@ fn process_constraint(
                     });
                 }
                 _ => {
-                    // Unknown or other concrete type — no useful info.
+                    // Value or another non-Array type — no constraint emitted.
                 }
             }
         }
@@ -1479,10 +1480,9 @@ impl Transform for ConstraintSolveHM {
         // -----------------------------------------------------------------------
         // Step 5: collect per-function value-type updates.
         //
-        // For every value that was an inference target (Unknown or Var), resolve
-        // its TypeVar and collect the result. If still unresolved (Var), leave
-        // the existing type unchanged — the emit step converts residual Var to
-        // `unknown`. Only write back concrete resolved types.
+        // For every value whose type is `Value` or `InferVar`, resolve its
+        // TypeVar and collect the result. If still unresolved (`InferVar`),
+        // leave the existing type unchanged so it surfaces as RC0006.
         // -----------------------------------------------------------------------
         struct FuncUpdate {
             updates: Vec<(usize, Type)>,
@@ -1671,8 +1671,8 @@ impl Transform for ConstraintSolveHM {
         }
 
         // -----------------------------------------------------------------------
-        // Step 8: emit inference failure diagnostics for values that remain
-        // Unknown after solving.
+        // Step 8: emit RC1xxx diagnostics for values whose type is `Value` after
+        // solving (frontend-declared `Value` or solver-resolved `Value`).
         // -----------------------------------------------------------------------
         {
             let mut step8_diagnostics: Vec<Diagnostic> = Vec::new();
@@ -1705,7 +1705,7 @@ impl Transform for ConstraintSolveHM {
                         (
                             DiagnosticCode::Rc(RcDiagnostic::InferenceNoConstraints),
                             format!(
-                                "value {:?} remains Unknown: no constraints (produced by Op::{})",
+                                "value {:?} has type Value and an unbound var (produced by Op::{})",
                                 vid, op_name
                             ),
                         )
@@ -1713,7 +1713,7 @@ impl Transform for ConstraintSolveHM {
                         (
                             DiagnosticCode::Rc(RcDiagnostic::InferenceInheritedUnknown),
                             format!(
-                                "value {:?} remains Unknown: all constraints resolved to Unknown (produced by Op::{})",
+                                "value {:?} has type Value after solving (produced by Op::{})",
                                 vid, op_name
                             ),
                         )

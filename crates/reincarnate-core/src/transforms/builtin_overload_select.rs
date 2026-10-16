@@ -9,16 +9,17 @@
 //!
 //! GML bytecode uses `DataType::Variable` for most arithmetic, so the frontend
 //! emits `Op::Call { func: "add_any", … }`.  The `_any` variants
-//! declare no concrete return type (returns `Unknown`), so even
-//! `add_any(Float64, Float64)` produces `Unknown`.  This pass replaces those
+//! declare no concrete return type (returns `Type::Value`), so even
+//! `add_any(Float64, Float64)` produces `Value`.  This pass replaces those
 //! calls once operand types are known from HM inference.
 //!
 //! # Mechanism
 //!
-//! Each `_any` stub registered by `Module::register_arithmetic_any_builtins` carries
-//! a `specializations` table mapping concrete argument-type signatures to the
-//! `FuncId` of the typed variant.  This pass looks up the callee by name in
-//! `module.runtime_registry`, checks whether its `specializations` is non-empty,
+//! Each `_any` stub (registered by the frontend, e.g. the GameMaker frontend's
+//! `register_arithmetic_any_builtins`) carries a `specializations` table mapping
+//! concrete argument-type signatures to the `FuncId` of the typed variant.  This
+//! pass reads `module.functions[callee].specializations` by `FuncId`, checks
+//! whether it is non-empty,
 //! collects the live argument types, and — if a match exists — rewrites the
 //! call site to the typed variant and updates the result type.
 //!
@@ -35,9 +36,6 @@ use crate::pipeline::{Transform, TransformResult};
 pub struct BuiltinOverloadSelect;
 
 /// Try to select a typed overload for one instruction in `func`.
-///
-/// `name_to_fid` is a pre-built map from function name to `FuncId` derived from
-/// `module.runtime_registry`.
 ///
 /// Returns `true` if the instruction was rewritten.
 fn try_select(func: &mut Function, inst_id: crate::ir::InstId, module: &Module) -> bool {
@@ -189,7 +187,7 @@ mod tests {
             specializations.insert(key, typed_fid);
         }
 
-        // Register the `_any` stub with Unknown sig.
+        // Register the `_any` stub with a `Value` sig.
         let func_name = format!("{op_name}_any");
         let any_sig = FunctionSig {
             params: if is_binary {

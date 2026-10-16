@@ -9,8 +9,8 @@ use crate::pipeline::{Transform, TransformResult};
 ///
 /// Scans constructor functions (`MethodKind::Constructor`) and instance methods
 /// (`MethodKind::Instance`) for `SetField { object: self_param, field, value }` ops
-/// and synthesizes or augments a `StructDef` entry in `module.structs`.  Runs before
-/// `TypeInference` so that field types are available to the solver.
+/// and synthesizes or augments the corresponding `TypeDecl::Object` entry in
+/// `module.types`.  Runs before `ConstraintSolveHM`, which reads these field types.
 ///
 /// Rules:
 /// - Functions with `method_kind == MethodKind::Constructor` or `MethodKind::Instance`
@@ -37,9 +37,10 @@ fn is_unresolved(ty: &Type) -> bool {
 
 /// Merge two field types seen at different `SetField` sites.
 ///
-/// If one side is `Unknown` and the other is concrete, prefer the concrete
-/// type (unknown-unknown → unknown; concrete-concrete equal → keep; different
-/// concrete types → `Union`).
+/// If one side is `Value` or `InferVar` and the other is concrete, prefer the concrete
+/// type (neither concrete → the new side; equal → keep; different concrete
+/// types → `Union`). Note this treats a genuinely-dynamic `Value` the same as an
+/// unresolved `InferVar` (see TODO.md).
 fn merge_field_type(existing: Type, new_ty: Type) -> Type {
     if existing == new_ty {
         return existing;
@@ -129,7 +130,7 @@ impl Transform for ConstructorStructInfer {
             let entry_block = &func.blocks[func.entry];
             let is_constructor = func.method_kind == MethodKind::Constructor;
             let is_instance = func.method_kind == MethodKind::Instance;
-            // Gate on Instance self type for closures; Var/Unknown means unresolved target.
+            // Gate on Instance self type for closures; InferVar/Value means unresolved target.
             let with_closure_type_id = if func.method_kind == MethodKind::Closure {
                 match entry_block.params.first().map(|p| &p.ty) {
                     Some(Type::Instance(id)) => Some(*id),
@@ -260,14 +261,10 @@ impl Transform for ConstructorStructInfer {
 
             if known_struct_names.contains(&inf.name) {
                 // Struct was declared by the frontend (e.g. a GML object with
-                // built-in OBJT properties).  We must NOT replace the existing
-                // fields in module.types here: the backend uses struct fields to
-                // emit TypeScript class properties, and adding create-event fields
-                // there would cause TS2564 (no initializer) and TS2416 (conflict
-                // with inherited).
-                //
-                // Instead, merge the inferred fields into module.types so
-                // TypeInference can resolve field types for getField calls.
+                // built-in OBJT properties). Merge the inferred fields into the
+                // single `module.types` entry (fields of the same name are merged
+                // with `merge_field_type`), then mark the entry `inferred`.
+                // ConstraintSolveHM and the backends read these merged fields.
                 let existing_fields: Vec<FieldDef> = module.types[type_id].fields().to_vec();
                 let mut merged = existing_fields;
                 for new_field in &inf.fields {
