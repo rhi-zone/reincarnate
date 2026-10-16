@@ -6,7 +6,7 @@
 
 Macromedia/Adobe Director uses several file formats:
 - `.dir` — editable Director project (unprotected)
-- `.dxr` — protected Director project (Lingo scripts encrypted)
+- `.dxr` — protected Director project (Lingo source text stripped, bytecode kept — moderate confidence, see Known Challenges)
 - `.dcr` — Shockwave compressed file (for web delivery, zlib-compressed `.dxr`)
 - `.cst` — external cast library (assets and scripts)
 - `.cxt` — protected cast library
@@ -85,7 +85,7 @@ Key APIs needed:
 - [ ] `the key`, `the keyCode`, `the shiftDown`, `the commandDown`, `the optionDown`
 - [ ] String functions: `length(str)`, `char N of str`, `word N of str`, `line N of str`, `offset(substr, str)`, `chars(str, from, to)`
 - [ ] List functions: `list()`, `propList()`, `add()`, `addProp()`, `getAt()`, `getProp()`, `count()`, `sort()`
-- [ ] Math: `random(n)`, `sqrt()`, `pi`, trig functions (degree-based like GML)
+- [ ] Math: `random(n)`, `sqrt()`, `pi`, trig functions (radians — ScummVM `lingo/lingo-builtins.cpp` `b_sin`/`b_cos`/`b_atan` pass the argument straight to C `sin`/`cos`/`atan`)
 - [ ] File I/O (via Xtra): basic read/write for save files
 
 **Xtra plugins**: Many Director movies depend on Xtra plugins for:
@@ -98,10 +98,10 @@ Xtras that are simple wrappers (INetURL for HTTP, FileIO for file access) can be
 
 ## Known Challenges
 
-- **Protected files (`.dxr`/`.dcr`)**: Lingo scripts are XOR-obfuscated. ProjectorRays handles this by brute-forcing the key from known patterns.
+- **Protected files (`.dxr`/`.dcr`)**: Lingo source text is stripped; only the compiled bytecode remains. ProjectorRays reconstructs Lingo from that bytecode (moderate confidence — not verified against ProjectorRays source; the earlier claim that scripts are XOR-obfuscated and the key is brute-forced has no supporting source).
 - **Cast member encryption**: Some older versions encrypted cast data independently
 - **Linked casts**: External `.cst` files may be on CD-ROM paths not present in digital copies
-- **Director 4 and earlier**: Pre-bytecode Lingo stored source text directly; these versions need a text parser, not a bytecode decoder
+- **Director 3 and earlier**: Pre-bytecode Lingo stored source text directly in `STXT` resources; these versions need a text parser, not a bytecode decoder. Director 4+ files carry compiled `Lctx`/`Lscr` bytecode (ScummVM `engines/director/cast.cpp`, `_version < kFileVer400` → `loadScriptV2` on `STXT`; `>= kFileVer400` → `Lctx`).
 - **Score complexity**: Complex interactive scores with multiple simultaneous channels and behaviors interleave script execution with rendering in ways that are non-trivial to model statically
 
 ## References

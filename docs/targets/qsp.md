@@ -8,10 +8,10 @@ QSP is a Russian interactive fiction engine widely used for text adventures and 
 
 ## Format
 
-- **`.qsp`** — compiled binary format. Essentially the source text XOR-scrambled with a key, stored in a simple binary envelope with per-location headers. Not true bytecode — the runtime parses text at load time.
+- **`.qsp`** — compiled binary format. Essentially the source text obfuscated by per-character subtraction of the constant `QSP_CODREMOV` (libqsp `qsp/coding.c`; a character equal to `QSP_CODREMOV` is stored as its negation, NUL is left as-is), stored in a simple binary envelope with per-location headers. Not true bytecode — the runtime parses text at load time.
 - **`.qsps`** — plain text format (UTF-8). Functionally identical to `.qsp` but unobfuscated. Development files are typically `.qsps`; distributed games are usually `.qsp`.
 
-Both formats contain **locations** — named blocks analogous to rooms/passages in other IF engines. Each location has optional `act` (action) blocks and an `onuse` (default action) block.
+Both formats contain **locations** — named blocks analogous to rooms/passages in other IF engines. Each location has a name, a base description, on-visit code, and a list of base actions (each with an image, a description and code) (libqsp `qsp/locations.h`, `QSPLocation`/`QSPLocAct`).
 
 The `@qsp/converters` npm package provides documented read/write functions for both formats. The text format is fully documented in the QSP documentation.
 
@@ -21,15 +21,16 @@ Games may embed images, sounds, and HTML in the location text.
 
 BASIC-like scripting language with:
 - Variables (strings and numbers — no type declarations; `$varname` for string, `varname` for numeric)
-- `IF ... THEN ... ELSEIF ... ELSE ... END` / `act 'text': ...`
+- `IF cond: ... ELSEIF cond: ... ELSE ... END` (condition terminated by `:`, not `THEN`) / `act 'text': ...`
 - `goto 'location'` / `gosub 'location'` / `xgoto 'location'` (inter-location navigation)
-- `msg 'text'` / `p 'text'` / `pl 'text'` — text output
-- `*pl` / `*p` — clear output / append to output
+- `msg 'text'` — message display
+- `*p 'text'` / `*pl 'text'` / `*nl` — write to the main description window; `p` / `pl` / `nl` — write to the additional description window
+- `*clr` / `*clear` — clear the main window; `clr` / `clear` — clear the additional window; `cls` — clear all
 - `addobj 'name'` / `delobj 'name'` / `killobj` — inventory management
-- `setact 'text', 'code'` — add action button
-- `menu 'title'` — display menu
+- `act` / `delact` / `cla` — add an action / delete an action / clear all actions (there is no `setact`)
+- `menu` — display a menu; takes a variable reference plus up to two numbers (libqsp `qsp/statements.c`), not a title
 - `play 'file'` — audio playback
-- `showimage 'file'` — display image
+- `view 'file'` — display image
 - `copyarr` / `sortarr` — array operations
 - `input 'prompt'` — text input
 
@@ -37,7 +38,7 @@ BASIC-like scripting language with:
 
 Full recompilation (Tier 2). The goal is emitted code per location, in whichever backend is selected — not bundling the libqsp interpreter.
 
-1. Decode the `.qsp` binary (XOR key is known; `@qsp/converters` handles this) or read `.qsps` directly
+1. Decode the `.qsp` binary (fixed `QSP_CODREMOV` offset; `@qsp/converters` handles this) or read `.qsps` directly
 2. Parse QSP-lang source text per location
 3. Emit IR — each location is a function, `goto` becomes a call/jump, `act` becomes a choice registration
 4. Run the standard transform pipeline
@@ -50,10 +51,10 @@ Full recompilation (Tier 2). The goal is emitted code per location, in whichever
 
 ### Format Parser (new crate: `reincarnate-frontend-qsp`)
 
-- [ ] `.qsp` decoder — XOR descramble + binary envelope parser (reference: `@qsp/converters`)
+- [ ] `.qsp` decoder — `QSP_CODREMOV` de-obfuscation + binary envelope parser (reference: `@qsp/converters`)
 - [ ] QSP-lang text parser:
   - Location declarations
-  - Statement list: `IF`, `act`, `goto`/`gosub`/`xgoto`, output (`msg`, `p`, `pl`, `*pl`, `*p`), `addobj`/`delobj`, `setact`, `play`, `showimage`, `input`, `menu`
+  - Statement list: `IF`, `act`, `goto`/`gosub`/`xgoto`, output (`msg`, `p`, `pl`, `nl`, `*p`, `*pl`, `*nl`), clear (`clr`/`clear`, `*clr`/`*clear`, `cls`), `addobj`/`delobj`, `act`/`delact`/`cla`, `play`, `view`, `input`, `menu`
   - Expressions: arithmetic, string concatenation (`&`), comparison, `and`/`or`/`no`
   - Built-in functions: `len($str)`, `mid($str, pos, len)`, `ucase($str)`, `lcase($str)`, `str(num)`, `val($str)`, `rand(min, max)`, `max(a, b)`, `min(a, b)`, `arrsize(arr)`, `loc($name)`, etc.
 
@@ -67,7 +68,7 @@ Engine operations lower to `Op::Call` to FuncIds the frontend registers as QSP e
 - `act 'text': code end` → `Op::Call` to a register-action runtime function, passing the text and the action body
 - `msg 'text'` → `Op::Call` to a message runtime function + implicit yield
 - `addobj / delobj` → `Op::Call` to inventory runtime functions
-- `showimage 'file'` → `Op::Call` to an image-display runtime function
+- `view 'file'` → `Op::Call` to an image-display runtime function
 - `input 'prompt'` → `Op::Call` to a text-input runtime function + `Yield`
 
 ### Replacement Runtime (`runtime/qsp/ts/`)

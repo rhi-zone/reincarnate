@@ -8,17 +8,22 @@ HyperCard (Apple, 1987–2004) is one of the earliest interactive multimedia pla
 
 ### Format
 
-HyperCard stacks are single binary files in Apple's proprietary format:
-- **Stack block** — master block with version info, window size, card count, background count
-- **Background (BKGD) blocks** — shared visual layers for groups of cards
-- **Card (CARD) blocks** — individual card data with button/field positions and text
+HyperCard stacks are single binary files in Apple's proprietary format. Block types (HyperCardPreview `StackFormat.md`): Stack, Master, List, Page, Card, Background, Bitmap, Style, Font, Print Setting, Page Set-Up, Report Template, Free, Tail. The ones that carry content:
+- **Stack block** — global stack parameters (version info, window size, card count, background count); the stack script is stored at its end
+- **Master block** — index of all blocks in the file
+- **List / Page blocks** — the ordered card list
+- **Background (BKGD) blocks** — shared visual layers for groups of cards; the background script follows the background content
+- **Card (CARD) blocks** — individual card data with button/field (part) entries and text; the card script follows the card content
 - **Bitmap (BMAP) blocks** — 1-bit B&W bitmap graphics for each card/background layer
-- **Script block** — HyperTalk script source text (stored as plain text, not bytecode!)
-- **Resource fork** — icons, sounds, external commands (XCMDs/XFCNs)
+- **Style / Font blocks** — text style and font name tables
+
+There is no separate script block: HyperTalk source text (plain text, not bytecode) is stored inside the stack, card and background blocks, and button/field scripts inside their part entries.
+
+The stack file's **resource fork** holds icons, sounds and external commands (XCMDs/XFCNs).
 
 Notably, HyperCard stores scripts as **source text**, not bytecode. There is nothing to decompile — the source code is present verbatim.
 
-The format has been reverse-engineered by the community. StackReader and similar tools can extract cards, bitmaps, and scripts. The [HyperCard format specification](https://github.com/nicklockwood/HyperCardPreview) is documented in open-source implementations.
+The format has been reverse-engineered by the community. StackReader and similar tools can extract cards, bitmaps, and scripts. The [HyperCard format specification](https://github.com/PierreLorenzi/HyperCardPreview) is documented in open-source implementations.
 
 ### HyperTalk
 
@@ -126,6 +131,6 @@ Key differences from HyperTalk:
 
 ## References
 
-- [HyperCardPreview (format documentation)](https://github.com/nicklockwood/HyperCardPreview)
+- [HyperCardPreview (format documentation)](https://github.com/PierreLorenzi/HyperCardPreview)
 - [HyperCard format research (various)](https://hypercard.org/)
 - [HyperTalk Reference (Apple documentation, archived)](https://archive.org/details/hypertalk-reference)

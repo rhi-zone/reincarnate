@@ -19,8 +19,11 @@ black
 
 Player
 black red
-.0...
-.1...
+.000.
+.111.
+.111.
+.111.
+.1.1.
 
 LEGEND
 P = Player
@@ -34,7 +37,7 @@ Background
 Player
 
 RULES
-[ Player | ... ] -> [ | Player ... ]
+[ Player | ... | Player ] -> [ Player | ... | ]
 
 WIN CONDITIONS
 No Player
@@ -70,10 +73,13 @@ PuzzleScript games are compiled to JavaScript at load time. The compiler (`compi
 
 The compiled output feeds into `engine.js` — a turn-based engine that:
 1. Receives a player input (move direction or action)
-2. Applies all `late` rules first, then `realtime` rules, then regular rules
-3. Iterates rule application until fixpoint (no further rules fire in a pass)
-4. Checks win conditions
-5. Renders the board state
+2. Applies the regular rules, each as often as it can (to fixpoint)
+3. Resolves movement
+4. Applies `late` rules
+5. Checks win conditions
+6. Renders the board state
+
+(PuzzleScript documentation, "Rules 101" / execution order.) There are no "realtime rules": `realtime_interval` is a prelude setting that makes the engine run a turn with no player input at a fixed interval (Documentation/realtime.html, prelude.html).
 
 Rule matching uses bitmask operations for O(1) per-cell checking.
 

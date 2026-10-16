@@ -33,12 +33,12 @@ This produces maintainable, backend-agnostic output. It also enables cross-engin
 
 ### Extraction
 
-Many commercial games bundle ink `.json` files in their data directory (Unity games: `Assets/` or `StreamingAssets/`). The extraction path:
+Many commercial games bundle ink `.json` files in their data directory (Unity games: `Assets/` or `StreamingAssets/` — unverified for shipped builds). The extraction path:
 1. Locate `.json` ink files in the game package
 2. Parse the container format
 3. Emit IR → run transforms → emit via the selected backend
 
-For games that compile ink into a native C# runtime (no `.json` files present), binary extraction is required — the ink runtime is embedded in the Unity IL2CPP build.
+Unity builds ship the compiled story JSON as a `TextAsset` (ink `Documentation/RunningYourInk.md`); only the ink engine itself is C#. When no loose `.json` files are present, extraction reads the story JSON out of Unity's serialized asset files — the story is not compiled into the IL2CPP/managed code.
 
 ## What Needs Building
 
