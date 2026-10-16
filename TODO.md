@@ -277,357 +277,156 @@ Until `Op::SystemCall` is gone from all frontends, the IR carries engine-specifi
 ## Inference Improvement Loop (ACTIVE)
 
 **Workflow:** diagnose with `--dump-inference-failures` → identify next fix → implement → measure → repeat.
+[unverified] RC1001 ("No constraints") may now be unreachable: Step 8 reports only values
+whose type is `Value` with an unbound arena var (`constraint_solve_hm.rs:1690-1704`), but
+every `Value`-typed value is pre-bound (`constraint_collect.rs:612-616`) and unresolved
+`InferVar`s stay `InferVar`. NEEDS-RUN: `cargo run -p reincarnate-cli -- emit --manifest
+~/reincarnate/gamemaker/deadestate/reincarnate.json --no-emit --dump-inference-failures`
+and check whether the RC1001 count is 0.
 
-### Design goal: `Unknown` should be rare and `is_concrete(Unknown) = true`
+Historical error counts and win logs that used to live here (March–April 2026, pre-HM
+and pre-split) were removed; current per-code counts are in `scripts/corpus-baselines.txt`
+and the history is in git.
 
-`Type::Unknown` is a concrete, final type meaning "inference verified this is genuinely
-unknown." `Type::Var(_)` (unbound) means "free, not yet constrained." These have
-fundamentally different semantics, but `is_concrete` currently returns `false` for both —
-causing Unknown and Var to be treated identically throughout the solver.
+**BuiltinOverloadSelect is devirtualization, not inference.** It replaces `add_any(a, b)` —
+a real runtime dispatch — with the typed variant (e.g. `add_f64`) when static arg types
+match an entry of `Function::specializations`. The typed variants exist for performance (no
+runtime type check), not correctness. The pass (`transforms/builtin_overload_select.rs`)
+stays in core — its logic is engine-agnostic; the data is frontend-supplied
+(`register_arithmetic_any_builtins` in the GML frontend, Flash `runtime_bodies.rs`). Pass in
+core, data in frontend — no Law 2 violation.
 
-**Why `is_concrete(Unknown) = true` is correct:**
-- Unknown is not a "try again" signal — it's a real type in our system
-- Treating it as non-concrete causes the solver to create TypeVars for Unknown values
-  and attempt to improve them, which is wasteful and semantically wrong
-- An unbound TypeVar is open/polymorphic; Unknown is decided/final
+**Builtins are plain functions with FuncIds** (no `builtin.` prefix; `Op::Call { func:
+FuncId }`, `330bed70`). Typed arithmetic variants have no IR bodies on purpose: `add_i32`
+is `(a + b) | 0` in TS but `a.wrapping_add(b)` in Rust — the backend owns the
+target-language emit form.
 
-**Why we can't flip this yet:** TypeInference currently writes `Unknown` for almost
-everything it doesn't immediately know. If `is_concrete(Unknown) = true`, ConstraintSolve
-stops improving Unknown values (they'd be treated as already concrete). We need TypeInference
-to write concrete types for all deterministic ops first — then Unknown becomes truly rare,
-meaning "we couldn't infer this after exhausting all analysis."
+**Open — comparison negation in core (Law 3 / Law 2).** Core flips comparison kinds when
+negating: `negate_expr` (`ir/ast_passes/mod.rs:148-153`, `kind.inverse()`) and
+`negate_cond` (`ir/linear/emit.rs:890ff`, e.g. `cmp_lt` → `cmp_ge`). `!(a < b)` and
+`a >= b` differ for IEEE floats with NaN (and for any type without a total order), so the
+flip can change observable behaviour, and whether a type is totally ordered is
+source-language knowledge. (The earlier text here claimed negation never flips and that
+`Op::Cmp` was still a direct IR op; `Op::Cmp` became builtin calls in `75badde0`.)
+`rewrite_minmax` also inspects `CmpKind` structurally. **Open question:** should core always
+emit `Not(cmp)`, or should ordering totality be carried in the IR so core can flip only
+where it is valid? Either fix changes emit.
 
-**Rename note (commit `0bb06399`):** `Type::Var` was renamed to `Type::InferVar` to clarify that it is a solver-internal inference variable, not a user-visible type parameter. All existing mentions of `Type::Var` in this file refer to the same concept under its old name.
+**Open — `bitand_bool_*` encoding in core.** `build_builtin_expr` re-encodes Bool-operand
+bitwise ops as `bitand_bool_i32` etc. for TS2447; the code carries `TODO(Law 2):
+bitand_bool_i32 re-encoding is TS2447-specific — move to TS backend`
+(`ir/linear/emit.rs:852`). It was listed as part of the completed core-AST migration
+(`acc44f07`, `fb400e99`) but is still target knowledge in core.
 
-**Path:**
-1. Fix TypeInference to write concrete types for all deterministic ops (Cmp→Bool, Not→Bool,
-   BoolAnd/BoolOr→Bool, MakeClosure→Function, Select→branch type, etc.) ← IN PROGRESS
-2. Fix Step 2b to link caller results to callee's `return_var` (TypeVar) unconditionally —
-   currently gated on `is_concrete(sig.return_ty)` which blocks the interprocedural bridge
-   when callee return type is Unknown (even if `return_var` would resolve to concrete)
-3. Make `is_concrete(Unknown) = true` — then Unknown in output means "confirmed failure"
-4. Retire `CallSiteTypeFlow` and `CallSiteTypeWiden` — subsumed by the unified solver ← DONE (Phase 7)
+**Open — type fixups outside the solver (Law 4).** Two mechanisms earlier logged as "wins"
+are post-solver or emit-time type fixups:
+- `mem2reg` `promote_multi_store` alloc refinement (`transforms/mem2reg.rs:398-434`): drops
+  `Value`/`InferVar` stores as "abstentions" (dropping evidence), merges mixed
+  `Int`/`UInt`/`Float` stores to `Float(64)` in core (a target/number-model assumption,
+  Law 2), and writes `Type::Value` when no concrete store exists (an unresolved alloc
+  becomes `Value`).
+- `number | boolean` override widening (`13374cb5`;
+  `backend-typescript/src/emit/class.rs:523-535`): overwrites the field type with
+  `"number | boolean"` at emit time for `visible`/`persistent`/`solid`. The honest type of
+  those fields is the modelling decision recorded under "Risk 2" (deferred debt) above.
 
-**Interprocedural bridge gap (Step 2b):** Currently, call result types are only linked to
-callee return types when `sig.return_ty` is concrete. But `sig.return_ty` is TypeInference's
-snapshot (stale), while the callee's `return_var` TypeVarId is the live HM arena node.
-If we link via `return_var` unconditionally, the joint solver propagates concrete types
-from inside callee bodies to callers — even when TypeInference wrote Unknown for the
-callee's return type. This fix is blocked behind the TypeInference deterministic-ops fix
-(step 1 above), since linking via return_var when callee body is all-Unknown is a no-op.
+**Open question:** should alloc/phi types come only from the solver, and what replaces each
+mechanism? Any change affects inference and emit.
 
-**sig.return_ty writeback — done (2026-03-20, commit d293e66):** Structurally correct;
-writes inferred return types back to sig. Measured impact unclear — emit cache was stale
-across agent measurements. True ground truth: **13,496 TS errors** (measured via
-fresh emit after all commits through d72672d, consistent across all checkpoint checks).
+**`DataType::Variable`** is the GML VM's variant (RValue) slot tag (`translate/ops.rs:250`:
+"Variable reads → RValue"). It is not type evidence either way; `datatype_to_ir_type` maps
+it to `fb.fresh_var()` (`3bfddab9`) and arithmetic on it dispatches via `_any`
+(`translate/ops.rs:355`, `9ba8b1e3`). An earlier claim here that "almost all
+`Variable`-typed values are numbers" had no cited evidence.
+[unverified] The `_any` dispatch bodies match only same-type operand pairs and end in
+`ret(None)` ("unreachable in practice", gamemaker `lib.rs` `build_binary_any_dispatch`);
+mixed pairs (e.g. `Float(64)` + `Int(64)`) or Bool operands would return nothing rather
+than follow GML coercion/error behaviour — not checked against GML runtime semantics.
 
-**Step 7 inference diagnostics — done (2026-03-20, commits e8e80b0, d72672d+):**
-RC1001/RC1005 emission in ConstraintSolve2. MakeClosure→Function(sig) in TypeInference.
-Return_var interprocedural bridge (Step 2b) — structurally correct, no measurable effect
-yet (callee bodies lack enough constraints for information to flow).
+**Parametric FunctionSig `(T, T) → T` for `_any` builtins.**
+`add_any`'s FunctionSig should be `(Type::Template(0), Type::Template(0)) → Type::Template(0)`.
+The constraint collector instantiates fresh TypeVarIds per call site for each template index
+and emits `Equal(arg_var, T)` / `Equal(result_var, T)`. Requires `Type::Template(u32)` (see
+the `Type::Template` entry above, ADR 004); template types must never appear in
+`value_types`. Also needed for array element types (`array_get(arr: Array<T>, i: Int) → T`).
+The earlier note "Unknown inputs *conflict* with T" predates the split: `Value` is now
+absorbing in `unify` (`constraint_collect.rs:362`), so a `Value` argument makes `T` `Value`
+rather than conflicting. **Open:** the `Type::Template` entry says this entry is
+complementary and must be kept; whether it should instead be merged into that entry is
+undecided.
 
-Dead Estate breakdown (13,496 TS errors, all inference improvements through Step 2b):
-- Total remaining Unknown: 56,387
-- RC1001 No constraints: 54,354 — by Op: Cast(17,862), Call(13,771), GetField(10,664),
-  GlobalRef(3,804), MakeClosure(2,293→0 after d72672d), CallIndirect(2,281),
-  SystemCall(1,922), GetIndex(1,025), Arithmetic(~732)
-- RC1005 Inherited Unknown: 2,033
+**TS2571 root cause** (as of 2026-04, not re-measured): `getInstanceField` on an unresolved
+receiver → unresolved field type. NEEDS-RUN: `cargo run -p reincarnate-cli -- check
+--manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --filter-code TS2571
+--examples 30`.
 
-Note: Cast RC1001s are largely false positives (Phase 1 binds cast targets directly,
-not via arena constraints). Real gaps: Call, GetField, GlobalRef, CallIndirect.
+**`getInstanceField`/`getAllField` return `unknown`** (`77b5782d`): `any` was removed from
+those two return types only — `runtime/gamemaker/ts/gamemaker/runtime.ts` still has other
+type-level `any`. The emitter injects `as number/boolean/string` (scalar) and `as TypeName`
+(struct) casts at call sites where inference narrowed the field type via
+`ResolveInstanceField` (`emit/mod.rs`, `cast_narrowed_syscall_results_for` /
+`cast_struct_syscall_results_for`).
 
-**Error progression (Dead Estate TS errors):**
-- 13,496 → baseline (Phase 7 HM solver)
-- 7,531 → after GML stdlib register_runtime fix (extern_sigs was dead) + arithmetic builtins
-- 6,965 → after Int32/Int16 constants → Float(64) (−566)
-- 5,959 → after Float(64) arithmetic builtins in core (−1,006)
-- 4,588 → after HM Alloc handler TypeVar aliasing fix in constraint_collect.rs (−1,371,
-  commit 2026-03-29): Alloc reused frontend-local TypeVarIds as global arena indices,
-  aliasing unrelated values and corrupting Store/Load inference across all functions
-- 2,859 → after mem2reg Var(_) refinement fix (−1,729, commit 2026-03-29): promote_multi_store
-  only triggered effective-type refinement on Type::Unknown, not Type::Var(_), leaving
-  multi-store allocas with Var-typed cells that emitted as `unknown` even when all stored
-  values were Float(64)
+**GML constructor function struct types.** Structs like `Button`, `Menu`, `Section` are GML
+2.3+ constructor functions, emitted as `export function Button(...)` plus
+`export interface Button extends GMLObject {}` (`backend-typescript/src/emit/mod.rs`, "Structs → interfaces"). Status:
+- Call sites: resolved named-constructor sites already lower `@@NewGMLObject@@` to
+  `new <Ctor>(…)` (`13ba7f4a`). Because constructors are still interface + function, `new X()`
+  lacks a construct signature (+266 TS7009, +108 TS2554 per `13ba7f4a`). Anonymous
+  `___struct___` constructors still fall back to `new GMLObject()`.
+- Field lookup through the parent chain is done: `HasField` on `Instance(id)` resolves via
+  `build_all_fields`, which walks `TypeDecl::Object.parent` (`21ce264e`, `8d0df4ea`).
+- All fields are emitted, including `unknown`-typed ones — TS2430 where a child field is
+  `unknown` but the parent's is concrete is a correct inference-failure signal.
 
-**Current breakdown (2,170 errors, 2026-04-10):**
-- TS18046 (1066): variable of unknown type — unresolved local vars, argument params, instance fields
-- TS2345 (477): unknown arg to typed param — function parameters typed unknown + local var cascade
-- TS2571 (187): property access on unknown — GetField/HasField inference gap
-- TS2304 (128): cannot find name — missing runtime sigs (gpu_set_colourwriteenable etc.)
-- TS2322 (122): type mismatches — unknowns assigned to typed positions
-- TS2307 (58): cannot find module — `../../_runtime` import path (58 files)
-- TS2339 (36): property doesn't exist — field access on void/number typed values
-- TS7053 (32): can't index type — float-typed results used as object index
-- TS2362 (19): arithmetic LHS not numeric — remaining void/unknown in arithmetic
-- TS2365 (14): arithmetic comparisons with void — residual game stubs
-- TS2749 (10): value used as type — GML constructor function structs emitted as functions
-- TS2538 (9): unknown as index — loop counters with unresolved types
-- TS2363 (5): arithmetic RHS not numeric
-- TS2678 (4): comparison involves void
-- TS2355 (2): function must return a value
-- TS2740 (1): type missing properties
+**Remaining fix:** emit GML constructor functions as classes. [unverified] The premise that
+they should extend `GMLObject` (as `GmlConstructorParent` makes them do,
+`gml_constructor_parent.rs`) may be wrong: GMLObject carries instance built-ins
+(`x`, `sprite_index`, …) that GML constructor structs probably don't have — not checked
+against the GML manual.
 
-**Baseline (1,482 errors, 2026-03-30):** Pre-FuncId-migration baseline; current 2,170 reflects:
-- Remaining ~1,250 unknown-typed variable errors (TS18046) from unresolved inference
-- ~500 unknown-arg errors (TS2345) cascading from unknown locals/params
-- ~130 missing runtime signatures (TS2304) for GML functions not yet in runtime.json
+**Remaining known gaps** (Dead Estate per-code baselines in `scripts/corpus-baselines.txt`):
 
-**Recent wins (2026-04-10):**
-- user_func_registry filter: FUNC chunk entries for runtime builtins (string, max, min, etc.)
-  no longer create void stubs that shadow runtime signatures; 5,875 → 2,170 (−3,705)
-- DataType::Variable → Type::Var(fresh) (3bfddab): untyped GML vars now constrainable by solver
-- Op::Call { func: FuncId } migration (330bed7): string-based dispatch eliminated
-- gml_syscall removed from core (fd100d5): Law 2 fix
-- register_arithmetic_any_builtins moved to GML frontend (b3bba3f): Law 2 fix
-- arrayLocalSet → Op::SetIndex (4d53495): eliminates fake "arrayLocalSet" runtime call
-- color_/colour_ aliases via register_alias (4593c27): correct multi-name registry, no hacks
-- func_names from all functions in class/free-func emit (35aa68f, fd4d16b): fixed TS2304
-  regression (23,566 → 3); game-defined names now shadow runtime names correctly
-
-**Recent wins (2026-03-30):**
-- GMLObject StructDef + parent-chain inference (21ce264): enabled field type resolution
-  across the GMLObject hierarchy, major reduction in TS2345/TS18046/TS2571
-- super() in derived constructors (5045503): fixed TS17009 (16,161 → 0)
-- strip_void_returns in class methods (72497fc): fixed TS2322 void-return subset (536 → 0)
-- any[] → unknown[] in ast_printer.rs (e603681): Law 4 fix, surfaces hidden inference gaps
-- number|boolean override widening (class.rs, 13374cb): fixed TS2322 for persistent/visible/solid
-- is_array/is_string/is_real etc. → type predicates (1a15f78): Law 4 fix, TS2339: 9→7
-- Variable-typed bitwise ops → fresh_var result (87be90e): 1,085 → 1,016
-- `add_str` renamed to `concat_str`; Unknown params skip constraint emission in constraint_collect
-
-**Root cause of remaining ~1,017 TS errors — architectural plan (2026-03-30):**
-
-`datatype_to_ir_type(DataType::Variable)` in `translate/mod.rs` has a catch-all `_ => Type::Unknown`
-that maps GML's "compiler didn't track the type" tag to `Type::Unknown` (final, solver gives up).
-It should map to `Type::Var(fresh_id)` (unbound, solver can constrain from call sites and typed
-arithmetic). This is the dominant source of unknown-cascade errors.
-
-**What `DataType::Variable` means:** NOT semantically dynamic. It is the GML bytecode compiler
-failing to annotate the type. In practice, almost all `Variable`-typed values are numbers (floats).
-
-**The fix — remaining changes:**
-
-1. **`datatype_to_ir_type(DataType::Variable) → Type::Var(fresh_id)`** in `translate/mod.rs`.
-   Requires passing `FunctionBuilder` or a `TypeVarAllocator` down to this call site so fresh IDs
-   can be minted per-value. **Blocked on refactor: `datatype_to_ir_type` is a free fn without
-   access to `FunctionBuilder`. Needs signature change or a separate helper.**
-
-2. **~~`_any` builtins need real IR bodies, not stubs.~~** Done — `register_arithmetic_any_builtins()`
-   now builds TypeCheck+Coerce dispatch chains. `Variable => "any"` still needed:
-   `type_suffix_for(DataType::Variable)` must return `"any"` — the current
-   `"f64"` is only load-bearing because there is no `add_any` body to call through to.
-   `Variable => "f64"` was attempted as a long-term fix but is wrong: it hardcodes a GML
-   assumption and poisons String-typed args to Unknown on conflict.
-
-   **BuiltinOverloadSelect is devirtualization, not inference.** It replaces `add_any(a, b)` —
-   a real runtime dispatch — with the inlined operator form (`a + b` via `add_f64`) when static
-   types are known. The dedicated typed variants exist for performance (no runtime type check),
-   not correctness. BuiltinOverloadSelect stays in core — the pass logic (replace calls to
-   functions with a `specializations` table once arg types are concrete) is engine-agnostic.
-   The GML-specific part is the data: `register_arithmetic_any_builtins` populates
-   `Function::specializations` in the GML frontend. Pass in core, data in frontend — no Law 2 violation.
-
-   **Core AST → backend AST migration: DONE.** (2026-04-01) Complete migration:
-   1. Moved `rewrite_compound_assign`, `rewrite_post_increment`, `promote_while_to_for` to
-      TS backend `ast_passes.rs` (operate on `JsStmt`/`JsExpr` after core→JS lowering).
-   2. Collapsed `build_builtin_expr` to emit `Expr::Call { func: "builtin.{op_name}", args }`
-      for all builtins. TS backend `lower.rs` expands via `lower_builtin()` match table.
-      Bool-operand bitwise ops encoded in name (`bitand_bool_i32`) since backend lacks IR access.
-   3. Promoted `BoolAnd`/`BoolOr` from `BinOp` to `Expr::LogicalAnd`/`Expr::LogicalOr`.
-   4. Moved `BinOp`, `UnaryOp` to `js_ast.rs`; removed `Expr::Binary`, `Expr::Unary`,
-      `Stmt::CompoundAssign` from core AST.
-
-   **Three operations stay in the core AST:**
-   - `Expr::Not` — boolean negation, produced by `negate_expr` during control flow reconstruction
-   - `Expr::LogicalAnd`/`Expr::LogicalOr` — short-circuit `&&`/`||`, recovered by the
-     structurizer from branch patterns and emitted directly by `build_builtin_expr` for
-     `and_bool`/`or_bool`.
-   - `Expr::Cmp` — comparisons, produced from `Op::Cmp` (still a direct IR op, not a builtin).
-     Negation uses `Expr::Not(Cmp(...))`, not CmpKind-flipping — `!(a < b)` and `a >= b` are
-     only equivalent for types with total ordering. Whether a type has total ordering depends
-     on the source language (floats with NaN, string collation, object comparison semantics),
-     so flipping is engine-specific knowledge that doesn't belong in core. Core passes
-     (`rewrite_minmax`) also structurally inspect `CmpKind`, which is why `Cmp` can't become
-     an opaque builtin call.
-
-   **Why not Op variants?** Adding `Op::IAdd32`, `Op::FAdd64`, etc. to the IR enum is expensive:
-   every pass, transform, and typechecker arm must handle each new variant. The `builtin.*`
-   named-function approach is correct — builtins are functions.
-
-   **Why not IR bodies for typed variants?** `add_i32`'s body in TS would be `(a + b) | 0`,
-   but the same body in Rust would be `a.wrapping_add(b)`. IR bodies encode source-language
-   semantics, not target-language syntax — a body can't be both. The backend is the right place
-   for target-language-specific emit forms.
-
-   **~~Hard error for called stubs.~~** Done — `validate-called-stubs` pass (RC0005, `Severity::Error`)
-   runs after all transforms and flags any `Op::Call` to an unresolved `_any` stub.
-
-   **~~Specializations table → TS overload declarations.~~** Done — `print_function()` emits
-   overload signatures from `JsFunction::overloads`, populated from the specializations table.
-   Runtime functions with real bodies are no longer filtered from emission.
-
-   **`Op::Call { func: FuncId }` — NEXT.** `Op::Call` currently carries a `String` function name.
-   Nothing validates that the name corresponds to a registered function. This caused
-   `builtin.add_str` (nonexistent) to flow through the entire pipeline undetected until TS
-   emitted broken code. `FunctionBuilder::builtin_type_suffix` composed invalid names from
-   type suffixes (`String → "str"` → `builtin.add_str`); the frontend's `arith_callee` had the
-   same bug. Both were patched (2026-04-01), but the root cause is string-based dispatch.
-   Fix: `Op::Call { func: FuncId, args }`. Construction requires a valid FuncId from the
-   module — nonexistent functions are impossible. This is the minimal slice of Phase 9 that
-   eliminates the entire class of "call to nonexistent function" bugs.
-
-   **Design (2026-04-04, from failed attempt):** Store registry in `FunctionBuilder` at
-   construction time — `registry: HashMap<String, FuncId>` field, set once in `new()`.
-   Arithmetic helpers (`add`, `sub`, etc.) use `self.registry` internally; signatures unchanged.
-   Add `call_named(&str)` convenience that resolves via `self.registry`. Do NOT pass registry
-   as a parameter to every method — that was attempted and cascaded into 45 files of wrong
-   plumbing.
-
-   **Prerequisites found during failed attempt:**
-   - **Remove `gml_syscall` from core `FunctionBuilder`** — Law 2 violation added in commit
-     4f0b416 (Phase 3a). GML frontend should call `fb.call_named("system.method")` or
-     `fb.call(func_id)` directly.
-   - **Move `register_arithmetic_any_builtins` out of core** — `_any` overloading is
-     GML-specific (the comment says so), but the function and its dispatch body builders
-     (`build_binary_any_dispatch`, `build_unary_any_dispatch`) live in `module.rs`.
-   - **Fix `builtin_type_suffix` catch-all** — returns `"any"` for all non-scalar types
-     (Bool, String, Unknown, Var, structs), composing names like `"builtin.add_any"` that
-     don't exist in core. The `_ => "any"` arm assumes GML's `_any` builtins exist.
-   - **Registration ordering** — GML builtins, intrinsics, and `_any` stubs must be
-     registered BEFORE translation, not after `ModuleBuilder::build()`. Currently registered
-     on `Module` at lines 234-262 of `lib.rs`, after `mb.build()`. User function names also
-     need pre-registration as stubs so FuncIds exist during translation.
-   - **`_any` naming convention** — `_any` variants registered as `"add_any"` (no `builtin.`
-     prefix), but `builtin_type_suffix` would compose `"builtin.add_any"`. The GML frontend's
-     `arith_callee` handles this correctly; core's builder doesn't.
-
-3. **Parametric FunctionSig `(T, T) → T` for `_any` builtins.**
-   `add_any`'s FunctionSig should be `(Type::Template(0), Type::Template(0)) → Type::Template(0)`.
-   The constraint collector instantiates fresh TypeVarIds per call site for each template index,
-   emits `Equal(arg_var, T)` / `Equal(result_var, T)` unconditionally (bypassing the `is_concrete`
-   guard), and allows HM to propagate the type through. Unknown inputs *conflict* with T (correctly)
-   rather than silently propagating — the call-site TypeVars are freshly allocated with no
-   pre-bindings. Requires `Type::Template(u32)` variant in the Type enum; template types must
-   never appear in `value_types` (hard error if they do). Also needed for array element type
-   inference (`array_get(arr: Array<T>, i: Int) → T`).
-
-   **`Op::Add` and the constraint_collect exclusion:** `Op::Add` is already removed from the IR as
-   of Phase 9 arithmetic slice (2026-03-28). `constraint_collect.rs` still has the exclusion comment
-   referencing it (lines 243-245) — clean it up when BuiltinOverloadSelect moves.
-
-**TS2571 root cause:** `getInstanceField` on Unknown receiver → field type Unknown.
-Fix: HasField reverse-index (TODO below) or better ConstructorStructInfer coverage.
-
-**`getInstanceField`/`getAllField` → `unknown` with scalar + struct casts (2026-04-12):**
-`any` removed from runtime.ts. The emitter injects `as number/boolean/string` casts (scalar)
-and `as TypeName` casts (struct) at call sites where inference narrowed the field type via
-`ResolveInstanceField` constraints. Both scalar and struct casts are enabled.
-
-Dead Estate: 0 → 2062 errors (all genuine inference gaps from unresolved receiver types).
-
-**HasField narrowing made conservative (2026-04-12):** The single-candidate narrowing in
-`process_constraint` (constraint_solve_hm.rs) was over-triggering: when a leaf type redefines
-a common field ("x", "y", "z") that a non-leaf ancestor also defines, the leaf was the sole
-candidate and narrowing fired incorrectly. Fixed by adding a `field_in_non_leaf` guard — if
-any non-leaf type defines the field in its own `own_fields`, narrowing is skipped. Both
-step-4 (single-field) and step-4.5 (multi-field) paths carry this guard.
-
-**`build_own_fields` enriched with `module.types` (2026-04-12):** `build_own_fields` in
-`constraint_solve_hm.rs` was only reading from `module.structs` (frozen frontend snapshot),
-missing fields injected by `ConstructorStructInfer` into `module.types`. Now prefers
-`module.types[id].fields()` when non-empty; also includes types only in `module.types`.
-
-Dead Estate: 2062 → 2043 errors after HasField narrowing fix + build_own_fields enrichment.
-
-**GML constructor function struct types (TS2749/TS2430/class emit):** Structs like `Button`,
-`Menu`, `Section`, `TextPiece`, `Challenge` are GML 2.3+ constructor functions. Current emit:
-`export function Button(...)` (free function) + `export interface Button extends GMLObject {}`.
-This works for type annotations but is wrong in two ways:
-
-1. **Constructor calls should use `new`** — call sites emit `Button(rt, self, ...)` but should
-   emit `new Button(rt, self, ...)`. Requires constructor functions to be emitted as classes.
-
-2. **GetField doesn't traverse the TypeDecl parent chain** — when `section.x` is accessed,
-   the type system returns `unknown` instead of `number` (inherited from GMLObject). Fix:
-   `GetField` inference must walk `TypeDecl::Object { parent, .. }` to find fields declared
-   on ancestor types. Child fields don't need to re-declare parent fields in the interface —
-   they inherit them — but inference must follow the chain to resolve them.
-   All fields are emitted (including `unknown`-typed ones) — TS2430 errors where a child
-   field is `unknown` but the parent has a concrete type are correct inference failure
-   signals, not bugs to suppress.
-
-**Correct long-term fix:** emit GML constructor functions as TypeScript classes that extend
-GMLObject. Then call sites use `new`, the type system is coherent, and TypeDecl fields emit
-as class fields.
-
-**Dead Estate error history:**
-- 2026-03-31: 1,017 errors after `DataType::Variable → "any"` fix
-- 2026-04-12: 0 errors after three fixes:
-  (scalar casts only, struct casts blocked by HasField narrowing bug)
-- 2026-04-12: 2062 errors after enabling scalar casts (genuine inference gaps)
-- 2026-04-12: 2043 errors after HasField narrowing conservative fix + build_own_fields
-  enrichment + struct/scalar casts both enabled. Breakdown:
-  - TS2345 (831): unknown assignability (347 unknown→GMLObject instance args)
-  - TS2571 (498): property access on unknown receiver (self: GMLObject in event handlers)
-  - TS2769 (259): no overload matches (unknown args to overloaded runtime fns)
-  - TS2322 (183): type mismatch (includes ~184 number→string in closure params)
-  - TS18046 (172): unknown variables (argument0 41, a 27, _bulletDamage 17, argument1 10)
-- 2026-04-19: 1869 errors after MakeClosure capture param offset fix (2043 → 1869).
-  captures[i] now maps to entry_params[sig.params.len() + i], not entry_params[i].
-  The `_self` regular param was consuming captures[0], leaving all capture tvars
-  unresolved → unknown. Breakdown:
-  - TS2345 (739): unknown assignability
-  - TS2571 (497): property access on unknown receiver
-  - TS2769 (205): no overload matches
-  - TS2322 (177): type mismatch
-  - TS18046 (151): unknown variables
-  NOTE: check cache returned a false "0 errors" (stale entry from pre-fix state);
-  confirmed 1869 via direct tsgo run after clearing ~/.cache/reincarnate/check-*.json.
-- 2026-04-19: 51,705 errors after removing `[key: string]: any` from GMLObject.
-  The index signature was silencing all TS2339 ("Property X does not exist on GMLObject")
-  errors. Now ~50K of these surface as expected: every field access on a GMLObject
-  subclass where we haven't emitted a field declaration. This is the correct state —
-  the errors reflect a real inference gap, not a regression.
-
-**Remaining known gaps (Dead Estate 51,705 baseline):**
-
-- **GMLObject missing field declarations.** Every SetField op across all GML events must be
-  collected per object type and emitted as TypeScript class field declarations. Currently
-  ConstructorStructInfer only collects fields from `create` events. Fix: extend to all events.
-  Until fixed, all instance field accesses produce TS2339. This is ~50K of the 51,705 errors.
-
-- **Parametric array types.** All arrays are `Array(Unknown)` — element type is not
-  inferred. `[1.0, 4.0, 7.0]` produces `unknown[]`; indexing yields `unknown`. No TS errors
-  because getters return `any`. Fix: `HasElement` constraint to link array element type to
-  push/get operations. Blocked on extending IR and solver.
+- **Array element types.** `HasIndex { container, index_ty, elem_ty }` exists (`d4b0dc36`;
+  emitted for GetIndex/SetIndex in `constraint_collect.rs`, solved in
+  `constraint_solve_hm.rs:342-366`). Remaining gap: when the container is an `InferVar` the
+  constraint is only re-deferred and never builds `Array(elem)`; for any non-`Array`
+  container type it is dropped. Whether arrays still end up `Array(Value)` needs a run
+  (`--dump-function` on a function with an array literal).
 
 ### After inference is solid
 
 - [ ] **Phase 8 — Core AST + reconstruction.** Structurizer → Core AST; forward
   substitution; `ForEach` lifting. Gate: emitted code measurably cleaner.
-- [ ] **Phase 9 — Runtime as IR.** GML runtime as IR functions; `RuntimeRegistry`;
-  arithmetic ops as builtin calls (unblocks Phase 3). Gate: same output, M+N architecture.
-- [ ] **Phase 3 — Ban `SystemCall` + `GlobalRef`.** Blocked on Phase 9.
-- [ ] **Phase 5b/5c — `NameInterner` + extend `NameTable`.**
+- [ ] **Phase 9 — Runtime as IR.** `RuntimeRegistry` (`4ce837b2`) and arithmetic ops as
+  builtin calls (`05897df8`) are done; remaining: GML runtime functions as IR bodies (see
+  "Incremental Rewrite Plan" → stdlib items).
+- [ ] **Phase 3 — Ban `SystemCall` + `GlobalRef` + `MethodCall` (non-virtual).** No longer
+  blocked on a registry; see "`Op::SystemCall` full elimination" and the Incremental Rewrite
+  Plan's Phase 3.
+- [ ] **Phase 5c — extend `NameTable`.** (5b `NameInterner` is done, `fdc4d1f3`.)
 - [ ] **Row variables** (`Type::Row(RowVarId)`) for anonymous struct inference (GML
   `ds_map`, SugarCube state vars). High impact, high effort.
-- [ ] **Union on conflict** — replace `force_rebind(Unknown)` with `Union(t1, t2)`.
-  Prerequisite for safely relaxing interprocedural constraint guards.
+- [ ] **Conflict resolution rule.** `unify` currently `force_rebind`s conflicting vars to
+  `Value` (`constraint_collect.rs:430-440`). "Union on conflict" (`Union(t1, t2)`) was the
+  candidate recorded here; CLAUDE.md Law 4's rule (contracts win, otherwise the source
+  runtime's kind with explicit conversions and check ops) is a different one. Which is
+  adopted is undecided — see "Open questions left by the `Type::Value` split" (J1).
 - [ ] **Constructor struct inference two-phase ordering** — attempted 2026-03-27,
-  reverted (commits adc64a1 + cf22f72). The two-phase ordering (CSI
-  requires+invalidates type-inference) causes a 4-error regression on Dead Estate
-  (1601→1605, verified with full clean build). Root cause not yet identified — need to
-  find which 4 errors are new before re-attempting. The companion numeric-compatibility
-  fix in `CallSiteTypeWiden` was also reverted: treating Int/Float as mutually compatible
-  is target-language knowledge (TypeScript `number`) baked into core — Law 2 violation.
-- [ ] **HasField reverse-index (last resort).** After the fixpoint loop exhausts all
-  `Equal` and `HasField` constraints, any `HasField { ty: Var(v), field: "x" }` where
-  `v` is still unbound means no other constraint resolved `v`'s struct type. At that
-  point, look up which structs in the module have field `"x"` and narrow accordingly:
-  exactly one match → bind `v = Struct(name)`; multiple → `v = Union([...])` and result
-  = union of field types; zero → RC diagnostic (unknown field on unknown type). This is
-  genuinely a last resort — the fixpoint should resolve the vast majority of cases first
-  via call-site type flow and argument propagation.
+  reverted (`adc64a1f` + `cf22f722`) after a 4-error regression on Dead Estate (1601→1605).
+  That measurement predates Phase 7 (`485325d5` deleted `TypeInference` and
+  `CallSiteTypeWiden`), and CSI today declares no `requires`/`invalidates`. **Open
+  question:** is the two-phase ordering still wanted in the HM pipeline? If so it needs a
+  fresh measurement. (The companion Int/Float "numeric-compatibility" change was a Law 2
+  violation — target-language knowledge in core — and stays rejected.)
+- [ ] **HasField receiver binding by field name.** The solver already binds an unresolved
+  receiver when exactly one leaf type declares the field and no non-leaf type does
+  (`constraint_solve_hm.rs:282-303`, multi-field path at `:1407-1413`; guard from
+  `f1b87c33`). [unverified] Since `508f6715` CSI scans all events, so non-leaf types may own
+  more fields and the guard may block more cases than when it was added. **Open
+  questions:** is binding a receiver's type from a field-name match legitimate evidence
+  under Law 4, or resolution from partial evidence? Should the multiple-match (union) and
+  zero-match (diagnostic) cases proposed earlier be implemented?
 
 ## Incremental Rewrite Plan (ACTIVE)
 
