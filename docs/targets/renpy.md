@@ -64,7 +64,7 @@ The key complexity is Ren'Py's **rollback system** — the engine can roll back 
 - [ ] Dialogue box: name + text rendering with text tags (`{b}`, `{color=}`, `{i}`, etc.)
 - [ ] Choice menu: list of options → player selects → callback
 - [ ] Audio: background music (loop, fade), sound effects, voice
-- [ ] Transitions: fade, dissolve, pixellate, slide, wipe, etc. (CSS animations or Canvas)
+- [ ] Transitions: fade, dissolve, pixellate, slide, wipe, etc. (via the platform interface's 2D graphics and timing)
 - [ ] ATL transforms: position, rotation, scale, alpha, animation timeline
 - [ ] Rollback: history stack of yields, undo/redo navigation
 - [ ] Save/load: serialize current yield point + all `store.*` variables
@@ -77,7 +77,7 @@ The key complexity is Ren'Py's **rollback system** — the engine can roll back 
 ### Python Integration
 
 **Primary approach (reincarnate): transpile**
-Unpack `.rpa`, decompile `.rpyc` with `unrpyc` to recover `.rpy` source, then lower the Ren'Py AST to IR. Each `label` becomes a function; `scene`/`show`/`play`/`menu` become SystemCalls; rollback points become `Yield` ops. The existing transform pipeline and TypeScript backend produce clean emitted code — analysable, optimisable, and eventually targetable to Rust.
+Unpack `.rpa`, decompile `.rpyc` with `unrpyc` to recover `.rpy` source, then lower the Ren'Py AST to IR. Each `label` becomes a function; `scene`/`show`/`play`/`menu` become SystemCalls; rollback points become `Yield` ops. The existing transform pipeline and the selected backend produce clean emitted code — analysable, optimisable, and targetable to every backend.
 
 **Note: WASM/interpreter alternatives exist**
 [renpyweb](https://github.com/renpy/renpyweb) (official, as of Ren'Py 7.4+) ships the full CPython engine as WASM. [Pyodide](https://pyodide.org/) is a heavier alternative. Both run the original interpreter loop — output is not emitted code, can't target Rust, and is opaque to analysis. These are fine for quick one-off deployment but are not the reincarnate approach.
@@ -85,9 +85,9 @@ Unpack `.rpa`, decompile `.rpyc` with `unrpyc` to recover `.rpy` source, then lo
 ## Known Challenges
 
 - **ATL (Animation and Transformation Language)** — complex timeline/transform DSL; requires its own parser and animation system
-- **Python interop** — `init python:` blocks and `$` statements may contain arbitrary Python; full fidelity requires Pyodide or a Python→TS transpiler
+- **Python interop** — `init python:` blocks and `$` statements may contain arbitrary Python; full fidelity requires Python as a source language (a Python frontend lowering to IR). Embedding Pyodide or any Python interpreter is not an option. Whether a Python frontend is built, and its scope, is an open question recorded in TODO.md
 - **Persistent variables** — `persistent.*` variables survive across game sessions and may differ from `store.*` save variables
-- **Custom displayables** — games can define `renpy.Displayable` subclasses in Python; these require Python execution
+- **Custom displayables** — games can define `renpy.Displayable` subclasses in Python; these require Python lowered to IR (same open question as Python interop)
 - **Screens language** — the `screen` statement (UI screens) is a separate DSL for constructing UI from widgets; complex to model
 
 ## References

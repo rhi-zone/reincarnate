@@ -1248,7 +1248,7 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 | [Director/Shockwave](docs/targets/director.md) | Format parsing (RIFX/Lingo bytecode) — ProjectorRays and ScummVM are references |
 | [Ren'Py](docs/targets/renpy.md) | `.rpa` extractor → `.rpyc` decompile (unrpyc) → Ren'Py AST → IR |
 | [RPG Maker VX Ace](docs/targets/rpgmaker.md) | `Scripts.rvdata2` extractor (Ruby Marshal) → Ruby AST → IR |
-| [RPG Maker MV/MZ](docs/targets/rpgmaker.md) | JSON event command compiler → IR |
+| [RPG Maker MV/MZ](docs/targets/rpgmaker.md) | JSON event command compiler → IR; engine/plugin JS route is an open question (below) |
 | [Inform (Z-machine/Glulx)](docs/targets/inform.md) | Story file parser → bytecode decoder → IR; well-documented specs |
 | [Ink by Inkle](docs/targets/ink.md) | `.json` container reader → IR (knots/stitches → functions, choices → Yield) |
 | [Visual Basic 6](docs/targets/vb6.md) | PE/VB6 header parser → P-Code decoder → IR |
@@ -1256,10 +1256,23 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 | [Silverlight](docs/targets/silverlight.md) | XAP extractor → PE/CLI parser → IL decoder → IR + XAML parser |
 | [HyperCard](docs/targets/hypercard.md) | Stack binary parser → HyperTalk text parser → IR (scripts are source, not bytecode) |
 | [WolfRPG](docs/targets/wolfrpg.md) | `.wolf` decryption → event command compiler; `wolfrpg-map-parser` Rust crate exists |
-| [SRPG Studio](docs/targets/srpg-studio.md) | `data.dts` decryption → NW.js API shim (engine is already JS) |
+| [SRPG Studio](docs/targets/srpg-studio.md) | `data.dts` decryption → game data + script extraction → IR; engine JS route (JS frontend vs reimplemented runtime) is an open question (below) |
 | [RAGS](docs/targets/rags.md) | NRBF/SDF decryption → game data extractor; `rags2html` is the reference impl |
 | [QSP](docs/targets/qsp.md) | `.qsp` decoder → QSP-lang parser → IR; open-source `libqsp` is reference |
 | [PuzzleScript](docs/targets/puzzlescript.md) | Source parser → rule compiler → IR (rule semantics are formally specified) |
+
+
+### Planned-engine lifting strategies: open design questions (2026-10-17)
+
+Found while auditing `docs/targets/` for strategies that only make sense if TypeScript is the only backend (IR bypass, bundling/patching/shimming the original engine, web-specific assumptions). The strategies were rewritten to frontend → IR → any backend; the points below need a design decision that the repo does not settle. Nothing here is decided; each is recorded in the relevant doc.
+
+- [ ] **JavaScript as a source language** ([rpgmaker.md](docs/targets/rpgmaker.md) MV/MZ, [srpg-studio.md](docs/targets/srpg-studio.md), Snowman in [index.md](docs/targets/index.md)). Route A: a JS frontend lowers engine JS and plugin/game JS to IR (one frontend, untyped dynamic input). Route B: reimplement the engine's behavior as IR runtime bodies plus backend primitives and lower only events/plugins (engine surface recovered by hand from obfuscated source). Plugin handling depends on the answer (MV/MZ plugins commonly wrap engine methods; unverified here). TyranoScript `exp=` already needs a JS expression lifter, which is a partial instance of route A. Also relevant: the RPG Maker VX Ace "default scripts replaced with reimplementations" item is the Ruby counterpart.
+- [ ] **Static aggregate data in IR** ([rags.md](docs/targets/rags.md); also Inform object tree, RPG Maker/WolfRPG databases). `ir::Constant` and `Global.init` are scalar-only. Options not yet weighed: frontend-emitted init functions building objects with IR ops, versus an aggregate constant in core.
+- [ ] **Python as a source language** ([renpy.md](docs/targets/renpy.md)). `$` / `python:` blocks and custom `renpy.Displayable` subclasses need Python lowered to IR; embedding Pyodide or any interpreter is excluded. Scope of a Python frontend is undecided.
+- [ ] **Threading model for JVM sources** ([java-applets.md](docs/targets/java-applets.md)). Mapping `Thread`/`synchronized` onto the IR coroutine model vs a per-backend parallelism capability is not designed.
+- [ ] **Reified generics** ([silverlight.md](docs/targets/silverlight.md); JVM generics are erased at runtime so only .NET is affected). How the IR carries reified generics for backends that can use them is not designed; a `Dynamic` fallback is excluded by Law 4.
+- [ ] **Capabilities with no portable platform-interface equivalent**: `Shell`, `Printer` ([vb6.md](docs/targets/vb6.md)), `HtmlPage` JS interop ([silverlight.md](docs/targets/silverlight.md)), NW.js window/OS facilities ([srpg-studio.md](docs/targets/srpg-studio.md)). Each needs an explicit per-backend decision (implement, stub with a loud diagnostic, or reject); not decided.
+- [ ] **Docs outside `docs/targets/` still describe per-engine, per-target-language runtimes**: `docs/architecture.md` ("Three-layer runtime architecture", "Runtime ownership") and the README "Runtimes" section assume `runtime/<engine>/ts|rs` API-shim layers. These conflict with the `attach_runtime_body` convention but are sequenced behind the M+N item in the cross-engine generalization debts (later in this file), so `docs/targets/index.md` ("Engine runtimes") only states the intended shape and points here. `docs/introduction.md` "Tier 1: Native Patching" was left unchanged and should be reviewed against the same rules.
 
 ---
 

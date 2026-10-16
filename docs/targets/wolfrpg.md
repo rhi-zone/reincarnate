@@ -78,7 +78,7 @@ Map each Wolf command ID to an IR operation:
 
 ### Replacement Runtime (`runtime/wolfrpg/ts/`)
 
-- [ ] Tile map renderer (Canvas 2D, multi-layer: lower/event/upper)
+- [ ] Tile map renderer (platform 2D graphics, multi-layer: lower/event/upper)
 - [ ] Event system (touch events, auto-run events, parallel events)
 - [ ] Dialogue box (character name, message text, next-page advancement)
 - [ ] Choice menu
@@ -91,7 +91,7 @@ Map each Wolf command ID to an IR operation:
 
 ## Known Challenges
 
-- **DxLib graphics** — The original engine uses DxLib for hardware-accelerated 2D rendering. Canvas 2D approximation is fine for most games; pixel-perfect matching for games with complex shader effects may not be achievable.
+- **DxLib graphics** — The original engine uses DxLib for hardware-accelerated 2D rendering. A platform-interface 2D renderer is fine for most games; pixel-perfect matching for games with complex shader effects may not be achievable.
 - **Battle system** — WolfRPG's configurable battle system is defined in `SysDatabase`. Games can heavily customize it; faithfully reimplementing all possible configurations is complex.
 - **Image format** — WolfRPG uses standard Windows BMP/PNG/JPEG for tiles and sprites; no special format conversion needed.
 - **`.wolf` encryption variants** — Different versions of the editor use different encryption. WolfDec supports multiple versions; the reincarnate parser should handle the same range.

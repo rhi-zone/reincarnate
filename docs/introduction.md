@@ -23,19 +23,19 @@ For targets you *can't* fully lift (obscure compiled binaries):
 - Font texture replacement
 - Limited by original rendering constraints
 
-### Tier 2: Runtime Replacement
+### Tier 2: Full Recompilation
 
-For engines you *can* shim (Ren'Py, RPG Maker, Flash, GMS):
-1. Hook the internal `draw_text()` function
-2. Cancel the original draw call
-3. Emit to a modern HTML/CSS overlay
-4. Render with real typography, flexbox layout, accessibility
+For engines whose logic can be extracted (Ren'Py, RPG Maker, Flash, GMS):
+1. A frontend extracts the bytecode or script and lowers it to the IR
+2. Transform passes recover types and optimize
+3. A backend emits code in the target language
+4. The engine's behavior is provided as a replacement runtime; the original engine is never kept, hooked or patched
 
 ## Components
 
 - **Frontends**: Engine-specific extractors that parse bytecode, decompile scripts, and dump assets into a common IR
 - **Transform pipeline**: Type inference, optimization passes (constant folding, Mem2Reg, DCE), coroutine lowering, and engine-specific IR normalization
-- **Backends**: Code generators targeting TypeScript (active) and Rust (planned)
+- **Backends**: Code generators for target languages — TypeScript (active); Love2D/Lua, Bevy/Rust, Godot and Android/Kotlin (planned)
 - **Replacement runtime**: Modern reimplementation of the original engine's API surface (Flash, GameMaker, Twine)
 
 ## What Reincarnate Is Not

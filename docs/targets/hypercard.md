@@ -70,14 +70,14 @@ Since scripts are source text, we need a HyperTalk parser:
 #### Replacement Runtime (`runtime/hypercard/ts/`)
 
 - [ ] Card navigation system (go to, push, pop card)
-- [ ] Visual effects (CSS transitions approximating dissolve, wipe, zoom, iris)
-- [ ] Card/background rendering (canvas or DOM with absolutely positioned elements)
+- [ ] Visual effects (dissolve, wipe, zoom, iris approximated through the platform interface's graphics and timing)
+- [ ] Card/background rendering (platform 2D graphics)
 - [ ] Button rendering and click handling
 - [ ] Field rendering (text display and input)
 - [ ] Message hierarchy (card → background → stack → global)
 - [ ] `answer` / `ask` dialogs
 - [ ] Sound playback (HyperCard sounds are 8-bit µ-law or SND resources)
-- [ ] Painted graphics (1-bit bitmaps rendered to canvas or converted to PNG)
+- [ ] Painted graphics (1-bit bitmaps rendered via platform 2D graphics or converted to PNG)
 
 ---
 

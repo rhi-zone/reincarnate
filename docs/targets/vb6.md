@@ -25,7 +25,7 @@ Full recompilation for P-Code (Tier 2). Native-code VB6 requires native decompil
 3. Decode P-Code bytecode per procedure
 4. Identify VB6 runtime boundaries (`MSVBVM60.DLL` function imports)
 
-VB6 is event-driven: forms have event handlers (`Form_Load`, `Button1_Click`, etc.) and properties. The object model maps cleanly to TypeScript classes.
+VB6 is event-driven: forms have event handlers (`Form_Load`, `Button1_Click`, etc.) and properties. The object model maps cleanly to IR type declarations (and from there to each backend's class model).
 
 ## What Needs Building
 
@@ -78,20 +78,20 @@ VB6's object model is COM-based. The replacement runtime needs to model:
 - [ ] `Timer` control — recurring interval events
 - [ ] `CommonDialog` — file open/save dialog
 - [ ] `MsgBox` / `InputBox` — modal dialog functions
-- [ ] `Printer` object — print output (→ browser print API)
+- [ ] `Printer` object — print output (platform printing, if the platform interface gains one)
 - [ ] File I/O (`Open`, `Close`, `Print #`, `Input #`, `Line Input #`, `Get`, `Put`)
-- [ ] Registry access (`GetSetting`, `SaveSetting`) → localStorage
-- [ ] Clipboard (`Clipboard.GetText`, `Clipboard.SetText`) → navigator.clipboard
+- [ ] Registry access (`GetSetting`, `SaveSetting`) → platform persistence
+- [ ] Clipboard (`Clipboard.GetText`, `Clipboard.SetText`) → platform clipboard
 - [ ] `Date` / `Time` / `Now` functions
-- [ ] `Shell` function — launch external program (→ web Worker or stub)
+- [ ] `Shell` function — launch external program (no portable equivalent; needs an explicit per-backend decision)
 
 ## Known Challenges
 
 - **Native code VB6** — If compiled with `/native`, the bytecode is x86. This is outside the Tier 2 scope; it would require a native decompiler (Ghidra, IDA). Much rarer in practice than P-Code.
 - **COM controls** — VB6 apps heavily use ActiveX controls (MSCOMCTL.OCX, Sheridan, Infragistics, etc.). The commonly used controls can be shimmed; obscure third-party ActiveX controls may be impossible to replicate.
-- **Database access** — Many VB6 apps use ADO/DAO for database access. These would map to IndexedDB or a backend API.
-- **MDI forms** — Multiple Document Interface forms (parent + child windows) have no direct web equivalent; need a window manager shim.
-- **VB6 string type** — VB6 `String` is a BSTR (COM string, length-prefixed, Unicode). Arithmetic on strings follows VB coercion rules, not JavaScript rules.
+- **Database access** — Many VB6 apps use ADO/DAO for database access. These would map to the platform interface's persistence or network concerns; the mapping is not designed.
+- **MDI forms** — Multiple Document Interface forms (parent + child windows) have no portable equivalent; they need a window manager in the engine runtime.
+- **VB6 string type** — VB6 `String` is a BSTR (COM string, length-prefixed, Unicode). Arithmetic on strings follows VB coercion rules, not the target language's rules.
 
 ## References
 

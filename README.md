@@ -33,7 +33,7 @@ Reincarnate extracts and transforms applications from obsolete runtimes into mod
 
 ### Approach
 
-Reincarnate lifts legacy application logic by decompiling bytecode or scripts to an intermediate representation (IR), running transformation passes, then re-emitting the logic in a modern target language alongside a replacement runtime. The emitted code is compiled TypeScript (or Rust) — not an interpreter bundle. The original runtime is fully replaced.
+Reincarnate lifts legacy application logic by decompiling bytecode or scripts to an intermediate representation (IR), running transformation passes, then re-emitting the logic in a modern target language alongside a replacement runtime. The emitted code is compiled output in the selected backend's language (TypeScript is the active backend; Love2D/Lua, Bevy/Rust, Godot and Android are planned) — not an interpreter bundle. The original runtime is fully replaced.
 
 ## Architecture
 

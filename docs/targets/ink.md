@@ -22,21 +22,21 @@ Control commands manipulate the stack. Diverts implement function calls, tunnels
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). The goal is emitted TypeScript (or Rust) per knot/stitch — not bundling an interpreter.
+Full recompilation (Tier 2). The goal is emitted code per knot/stitch, in whichever backend is selected — not bundling an interpreter.
 
 1. Parse the `.json` container format (or `.ink` source if available)
 2. Emit IR — each knot/stitch becomes a function; diverts become branches/calls; choice points become `Yield` ops
 3. The existing transform pipeline (constant folding, DCE, etc.) runs over the IR
-4. The TypeScript backend emits clean per-function code
+4. The selected backend emits clean per-function code
 
-This produces maintainable, backend-agnostic output. It also enables future Rust codegen and cross-engine integration (e.g., an ink story embedded in a lifted GameMaker or Flash game).
+This produces maintainable, backend-agnostic output. It also enables cross-engine integration (e.g., an ink story embedded in a lifted GameMaker or Flash game).
 
 ### Extraction
 
 Many commercial games bundle ink `.json` files in their data directory (Unity games: `Assets/` or `StreamingAssets/`). The extraction path:
 1. Locate `.json` ink files in the game package
 2. Parse the container format
-3. Emit IR → run transforms → emit TypeScript
+3. Emit IR → run transforms → emit via the selected backend
 
 For games that compile ink into a native C# runtime (no `.json` files present), binary extraction is required — the ink runtime is embedded in the Unity IL2CPP build.
 

@@ -40,14 +40,14 @@ Glulx is documented in the [Glulx specification](https://eblong.com/zarf/glulx/g
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). The goal is emitted TypeScript (or Rust) per routine — not bundling an interpreter.
+Full recompilation (Tier 2). The goal is emitted code per routine, in whichever backend is selected — not bundling an interpreter.
 
 The Z-machine and Glulx are well-specified VMs with manageable opcode sets. Lifting means:
 1. Parse the story file header to identify VM type, version, and entry points
 2. Decode bytecode in reachable routines (Z-machine: variable-length instructions with 1-4 operands; Glulx: similar)
 3. Recover the object tree and property tables (Z-machine stores the world model as a tree structure with 31/255 attributes and properties per object)
 4. Emit IR per routine
-5. Replace Glk I/O calls with web UI equivalents
+5. Lower Glk I/O calls to calls into the engine runtime, with window, file and sound operations going through the platform interface
 
 ### Z-machine Specifics
 
@@ -65,11 +65,11 @@ Key opcodes to model:
 
 ### Glulx Specifics
 
-Glulx uses a simpler, more regular instruction set. The main complexity is Glk — the I/O abstraction layer. Glk provides windows (text, graphics, pair), streams, and file references. The web implementation maps:
-- Text window → `<div>` with scrollable text
-- Status window → fixed-height header
-- Graphics window → `<canvas>`
-- File I/O → localStorage or IndexedDB
+Glulx uses a simpler, more regular instruction set. The main complexity is Glk — the I/O abstraction layer. Glk provides windows (text, graphics, pair), streams, and file references. The runtime maps Glk concepts onto the platform interface, not onto browser elements:
+- Text window → scrollable text region
+- Status window → fixed-height header region
+- Graphics window → 2D graphics surface
+- File I/O → platform persistence
 
 ## What Needs Building
 
@@ -88,7 +88,7 @@ Glulx uses a simpler, more regular instruction set. The main complexity is Glk �
 - Z-machine routine → IR function
 - Local variables → IR function parameters + temporaries
 - Global variables → module-level state
-- Object tree → structured data (options: static JS object map, or dynamic object with attribute/property arrays)
+- Object tree → structured data (options: static object map, or dynamic object with attribute/property arrays; representation of static aggregate data in IR is an open design question, see TODO.md)
 - `print` calls → `SystemCall("Inform.Print", text)`
 - `read` / `aread` → `SystemCall("Inform.ReadLine")` + `Yield` (coroutine)
 - `save_undo` / `restore_undo` → `SystemCall("Inform.SaveUndo")` / `SystemCall("Inform.RestoreUndo")`
@@ -103,7 +103,7 @@ Glulx uses a simpler, more regular instruction set. The main complexity is Glk �
 - [ ] Undo stack
 - [ ] Sound playback (Blorb sound resources)
 - [ ] Image display (Blorb image resources)
-- [ ] File I/O (Glk streams → localStorage / File API)
+- [ ] File I/O (Glk streams → platform persistence)
 - [ ] Unicode support (Z-machine v5+ `@print_unicode`)
 - [ ] Z-machine-specific: object tree operations (insert_obj, remove_obj, move), property get/set
 
@@ -120,7 +120,7 @@ If the game's `.inform` project directory is available (not just the compiled st
 
 ## Note: Existing Interpreters
 
-[Parchment](https://github.com/curiousdannii/parchment) (Z-machine + Glulx via WASM) and [Quixe](https://github.com/erkyrath/quixe) (pure-JS Glulx) exist and work well for rapid deployment. But they ship an interpreter loop — the output is not emitted code, it's not analysable, and it can't target Rust. The reincarnate approach compiles routines to functions.
+[Parchment](https://github.com/curiousdannii/parchment) (Z-machine + Glulx via WASM) and [Quixe](https://github.com/erkyrath/quixe) (pure-JS Glulx) exist and work well for rapid deployment. But they ship an interpreter loop — the output is not emitted code, it's not analysable, and it can't target any other backend. The reincarnate approach compiles routines to functions.
 
 ## References
 

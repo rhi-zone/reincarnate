@@ -17,7 +17,7 @@ Full recompilation (Tier 2).
 
 Java bytecode → IR is highly practical:
 - JVM bytecode has a clean type system (all types annotated in the constant pool and descriptors)
-- The class hierarchy maps directly to TypeScript/Rust class hierarchies
+- The class hierarchy maps directly to IR type declarations with parents (and from there to each backend's class or struct model)
 - Generics information is available in class signatures (Java 5+)
 - Method signatures are fully typed
 
@@ -60,7 +60,7 @@ Java bytecode → IR is highly practical:
 - `invokevirtual` → IR `Call` on `self` with virtual dispatch
 - `invokestatic` → IR direct `Call`
 - `invokedynamic` → IR indirect call (lambda desugaring — Java 8+)
-- `synchronized` → no-op in single-threaded web environment
+- `synchronized` / `monitorenter` / `monitorexit` → depends on the threading model (see Known Challenges); a no-op is only correct where execution is single-threaded
 
 ### Replacement Runtime (`runtime/java-applets/ts/`)
 
@@ -82,18 +82,18 @@ Java Applets target `java.applet.Applet` which is a subclass of `java.awt.Panel`
 - [ ] `JPanel`, `JLabel`, `JButton`, `JTextField`, `JTextArea`, `JComboBox`, `JList`
 - [ ] `JScrollPane`, `JTabbedPane`, `JSplitPane`
 - [ ] `JDialog`, `JOptionPane`
-- [ ] `SwingUtilities.invokeLater` → `setTimeout(fn, 0)`
-- [ ] Swing look-and-feel (Metal L&F is default; approximate with CSS)
+- [ ] `SwingUtilities.invokeLater` → deferred call on the platform interface's event loop
+- [ ] Swing look-and-feel (Metal L&F is default; approximate through the platform interface's 2D graphics)
 
 **Java standard library stubs:**
 - [ ] `java.lang` — String, StringBuilder, Math, Integer, Double, etc.
 - [ ] `java.util` — ArrayList, HashMap, Collections, Arrays, Random, Date, Calendar
-- [ ] `java.io` — streams, readers, writers (mapped to fetch/Blob/ArrayBuffer)
-- [ ] `java.net.URL` — `openStream()` → fetch
+- [ ] `java.io` — streams, readers, writers (over platform persistence and network)
+- [ ] `java.net.URL` — `openStream()` → platform network
 
 ## Known Challenges
 
-- **Threading** — Java applets often use threads (`Thread`, `Runnable`, `synchronized`). JavaScript is single-threaded. Lightweight threading (cooperative coroutines via state machines) can handle simple cases; heavy multi-threading requires Web Workers.
+- **Threading** — Java applets often use threads (`Thread`, `Runnable`, `synchronized`). The IR has a coroutine model (`Yield`/`CoroutineCreate`/`CoroutineResume`), which can cover cooperative cases; true parallelism is a per-backend capability and the mapping of `Thread`/`synchronized` onto it is not designed yet. Recorded in TODO.md.
 - **AWT/Swing size** — The full AWT+Swing API is enormous. Most applets use a small subset; coverage can grow organically from test cases.
 - **`invokedynamic` (Java 8+)** — Lambda expressions and method references use invokedynamic with BootstrapMethods. These need special handling to recover the original lambda.
 - **Reflection** — `Class.forName()`, `getDeclaredMethod()`, etc. break static analysis.

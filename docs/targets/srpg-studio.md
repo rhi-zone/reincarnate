@@ -1,6 +1,6 @@
 # SRPG Studio
 
-**Status: Planned** — No implementation started. Already JavaScript-based; web lift is relatively straightforward.
+**Status: Planned** — No implementation started. Engine and game logic are JavaScript, so the frontend question is how JS reaches the IR (open question below).
 
 ## Background
 
@@ -23,24 +23,24 @@ The archive format is proprietary and undocumented, but has been reverse-enginee
 
 **SRPG Studio runs on NW.js (Node.js + Chromium) as a desktop application.** The engine code is JavaScript. Game logic is written in JavaScript and executed in NW.js. The engine exposes a plugin API — developers extend behavior by writing `.js` plugin files. The base engine code is bundled JS (obfuscated in most distributions but not compiled to native code).
 
-This makes SRPG Studio the most favorable engine on this list for a web lift: the engine is already JavaScript.
+The engine being JavaScript does not change the strategy: reincarnate targets several backends (TypeScript, Love2D/Lua, Bevy/Rust, Godot, Android/Kotlin), so JavaScript source is lifted into the IR like any other source language, not carried over as-is. What it changes is the frontend's input: the engine's behavior and the game's plugin logic exist as JavaScript rather than bytecode.
 
 ## Lifting Strategy
 
-Tier 2 — strip NW.js-specific APIs, serve as a static web bundle.
+Full recompilation (Tier 2): frontend → IR → any backend. The original engine JS is neither bundled, patched, nor run behind an API shim.
 
-1. Unpack `data.dts` (SRPG-ToolBox)
-2. Extract engine JS and game JS/data
-3. Replace NW.js-specific APIs with browser equivalents:
-   - `nw.App.*` → stub or no-op
-   - `nw.Window.*` → `window.*`
-   - `fs.*` (Node file system) → fetch + IndexedDB
-   - `path.*` → URL manipulation
-   - `process.*` → stub
-4. Bundle engine + game data as a static web app
-5. Optionally: deobfuscate and annotate the engine JS for better maintainability
+1. Unpack `data.dts` (SRPG-ToolBox) and `runtime.rts`
+2. Extract game data (maps, units, classes, items, events) and the game's script/plugin JS
+3. Lower game data and game logic to IR through the frontend
+4. Provide the engine's behavior (the surface that plugin and game scripts call into) as engine runtime following the convention in [index.md](./index.md#engine-runtimes)
+5. NW.js / Node.js facilities the engine and plugins use (`nw.App`, `nw.Window`, `fs`, `path`, `process`, `require`) are not stubbed with browser equivalents. Window management, persistence and file access are platform-interface concerns each backend implements natively; how `require()` of plugin modules is handled is part of the open question.
 
-No IR pass is needed for a basic lift — the JS can run directly in a browser after API shim replacement.
+**Open question — how the engine's JS reaches the IR.** Two routes are visible and the repo does not settle between them:
+
+- **A. A JavaScript frontend** lowers the engine JS and the game/plugin JS to IR. One frontend could also serve other JS-sourced material (RPG Maker MV/MZ engine and plugins, TyranoScript `exp=` expressions, Snowman passages). Cost: JS is highly dynamic (prototype mutation, `eval`) and the engine source is obfuscated; inference over untyped JS must recover concrete types for the emitted code to be acceptable.
+- **B. Reimplement the engine's behavior** as IR runtime bodies (and backend primitives for platform-facing operations), and lower only the game's own scripts/plugins. Cost: the engine surface must be recovered by hand from obfuscated source, and plugins that reach into engine internals depend on how complete that surface is.
+
+Recorded in TODO.md ("Planned-engine lifting strategies: open design questions"). Nothing below depends on the answer except the "Engine behavior" item.
 
 ## What Needs Building
 
@@ -49,32 +49,28 @@ No IR pass is needed for a basic lift — the JS can run directly in a browser a
 - [ ] `data.dts` decryption and extraction (adapt from SRPG-ToolBox)
 - [ ] `runtime.rts` extraction (unencrypted, simpler)
 - [ ] Asset catalog (images, audio, fonts referenced in engine data)
+- [ ] Game data model: maps, units, classes, items, events, custom scripts
 
-### NW.js → Browser Shim
+### Frontend
 
-- [ ] `nw.App` stub (application lifecycle, command line args)
-- [ ] `nw.Window` stub (window management — not applicable in browser)
-- [ ] Node.js `fs` → fetch/IndexedDB adapter
-- [ ] Node.js `path` → URL helper stubs
-- [ ] `process.platform` / `process.env` stubs
-- [ ] `require()` shim (NW.js allows CommonJS require; browser needs bundling)
+- [ ] Game script/plugin lowering to IR (route depends on the open question above)
+- [ ] Engine behavior: JS frontend input (route A) or IR runtime bodies (route B)
+
+### Platform Interface
+
+- [ ] Window, file and persistence needs identified in engine/plugin code (`nw.App`, `nw.Window`, `fs`, `path`, `process`) mapped onto the platform interface, not onto browser shims
+- [ ] `require()` handling for plugin modules (depends on the open question above)
 
 ### Save / Load
 
-SRPG Studio likely uses Node.js file I/O for save files. The shim maps:
-- `fs.writeFileSync(savePath, data)` → `localStorage.setItem(key, data)` or IndexedDB
-- `fs.readFileSync(savePath)` → `localStorage.getItem(key)` or IndexedDB
-
-### Optional: Full Decompilation
-
-For games where the plugin JS is complex, a full reincarnate pipeline could decompile the obfuscated game JS using an existing deobfuscator, then emit clean TypeScript. This is optional complexity for cases where simple API shimming is insufficient.
+SRPG Studio likely uses Node.js file I/O for save files (unverified). Save I/O goes through the platform interface's persistence concern; each backend implements it natively (browser storage, filesystem, etc.).
 
 ## Known Challenges
 
 - **`data.dts` encryption versions** — SRPG-ToolBox supports up to v1.317; newer versions may use updated encryption
-- **Obfuscation** — The base engine JS is obfuscated, making it harder to read and modify
-- **NW.js privilege model** — Some features (e.g., local file dialogs, OS integration) have no browser equivalent; these need stubs or feature removal
-- **WebGL vs Canvas** — SRPG Studio may use WebGL for rendering; this should already work in the browser but needs testing
+- **Obfuscation** — The base engine JS is obfuscated, making it harder to recover engine semantics (either route)
+- **NW.js privilege model** — Some features (e.g., local file dialogs, OS integration) have no equivalent on every backend; each needs an explicit platform-interface decision rather than a silent stub
+- **Rendering API** — SRPG Studio may use WebGL for rendering; the rendering surface must be expressed through the platform interface's 2D graphics concern so non-browser backends can implement it (needs investigation of what the engine actually calls)
 
 ## References
 

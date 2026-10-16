@@ -79,11 +79,11 @@ Rule matching uses bitmask operations for O(1) per-cell checking.
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). Parse the PuzzleScript source, compile rules to IR functions, and emit clean TypeScript — not bundling the original compiler + engine.
+Full recompilation (Tier 2). Parse the PuzzleScript source, compile rules to IR functions, and emit clean code through the selected backend — not bundling the original compiler + engine.
 
 1. Parse the source text (section-based format)
 2. Compile rules to IR — each rule is a function that pattern-matches cell bitmasks and applies replacements; the fixpoint loop is an IR loop
-3. Emit TypeScript: compact, fast rule functions + a thin runtime (renderer, input handler, level loader)
+3. Emit compact, fast rule functions through the selected backend, plus a thin runtime (renderer, input handler, level loader) built on the platform interface
 
 The rule matching semantics are formally specified and deterministic, making exact translation straightforward. The compiled output will be faster than the original engine's interpreted rule loop.
 
@@ -97,7 +97,7 @@ The original PuzzleScript engine already runs in any browser. For one-off archiv
 - [ ] Rule compiler → IR (bitmask pattern-matching functions + fixpoint loop)
 - [ ] Level data extractor → asset catalog
 - [ ] Replacement runtime (`runtime/puzzlescript/ts/`):
-  - [ ] Grid renderer (5×5 sprite tiles on canvas)
+  - [ ] Grid renderer (5×5 sprite tiles via the platform's 2D graphics)
   - [ ] Input handler (arrow keys / WASD / action key)
   - [ ] Level progression and win condition checking
   - [ ] Sound (bfxr seed → generated audio)

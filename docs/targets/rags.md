@@ -37,10 +37,12 @@ This is the definitive reference for the format. The reincarnate approach would 
 Data-driven extraction (Tier 2). Since game logic is stored as structured predicates rather than code:
 1. Decrypt the `.rags` file (keys are known from rags2html)
 2. Deserialize the NRBF or SDF structure
-3. Translate room/item/character/event data to IR or directly to TypeScript
-4. Emit a replacement runtime for the "Regalia" engine UI (text display, inventory, images, choices)
+3. Lower room/item/character/event data to IR: conditions become IR comparisons and branches over game-state fields, actions become IR functions, timers and triggered events become IR functions invoked by the engine loop. Nothing is emitted except through the IR and the backend.
+4. Provide the "Regalia" engine semantics (text display, inventory, images, choices, timers) as the engine runtime, following the runtime convention in [index.md](./index.md#engine-runtimes)
 
 The absence of a scripting language makes this one of the simpler engines to lift — the entire game state machine is in the data, not code.
+
+**Open question — static content in IR.** `Constant` and `Global.init` in `reincarnate-core` are scalar-only, so rooms, items and characters (aggregate, mostly-static data) have no direct constant form. Whether the frontend emits an init function that builds the objects with IR ops, or core gains an aggregate constant, is a design decision not settled in the repo. Recorded in TODO.md ("Planned-engine lifting strategies: open design questions").
 
 ## What Needs Building
 
@@ -53,11 +55,11 @@ The absence of a scripting language makes this one of the simpler engines to lif
 
 ### IR / Code Generation
 
-Since the game logic is data-driven (not a scripting language), the "IR" is more of a data model translation:
-- [ ] Rooms → TypeScript objects with text, image, exit list, item list
-- [ ] Conditions → TypeScript boolean expressions over game state
-- [ ] Actions → TypeScript functions (set variable, move item, print text, play audio, etc.)
-- [ ] Event system → triggered actions on condition match
+The game logic is data-driven, but it is still lowered through the IR like every other frontend's output; the backend decides how it is spelled in the target language:
+- [ ] Rooms, items, characters → IR struct types with text, image, exit and item fields (population of instances: see the open question above)
+- [ ] Conditions → IR comparison/boolean ops and branches over game-state fields
+- [ ] Actions → IR functions (set variable, move item, print text, play audio, etc.)
+- [ ] Event system → triggered actions on condition match, as IR functions
 
 ### Replacement Runtime (`runtime/rags/ts/`)
 

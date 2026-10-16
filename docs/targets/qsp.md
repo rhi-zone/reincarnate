@@ -35,13 +35,13 @@ BASIC-like scripting language with:
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). The goal is emitted TypeScript (or Rust) per location — not bundling the libqsp interpreter.
+Full recompilation (Tier 2). The goal is emitted code per location, in whichever backend is selected — not bundling the libqsp interpreter.
 
 1. Decode the `.qsp` binary (XOR key is known; `@qsp/converters` handles this) or read `.qsps` directly
 2. Parse QSP-lang source text per location
 3. Emit IR — each location is a function, `goto` becomes a call/jump, `act` becomes a choice registration
 4. Run the standard transform pipeline
-5. Emit TypeScript with a thin QSP runtime shim
+5. Emit via the selected backend against the QSP engine runtime
 
 **Note: WASM alternative exists**
 `libqsp` (GPLv2 C engine) can be compiled to WASM via Emscripten. This works for quick deployment but ships an interpreter loop — not emitted code, not backend-agnostic, opaque to analysis.

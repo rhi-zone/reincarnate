@@ -96,16 +96,16 @@ Silverlight's primary value proposition was its XAML UI framework and media play
 - [ ] WCF client proxies (require server-side WCF endpoint to be present or mocked)
 
 **Other:**
-- [ ] `IsolatedStorage` — client-side file storage → IndexedDB
-- [ ] `Clipboard` — text copy/paste
-- [ ] `System.Windows.Browser.HtmlPage` — JS interop
+- [ ] `IsolatedStorage` — client-side file storage → platform persistence
+- [ ] `Clipboard` — text copy/paste (platform clipboard)
+- [ ] `System.Windows.Browser.HtmlPage` — JS interop (browser-host-specific; no equivalent on non-browser backends, needs an explicit decision per backend)
 
 ## Known Challenges
 
-- **XAML templating** — Silverlight's control template system is rich; faithfully reimplementing it means building a mini XAML runtime or mapping templates to React/Vue/DOM components
+- **XAML templating** — Silverlight's control template system is rich; faithfully reimplementing it means building a mini XAML runtime in the engine runtime; mapping templates onto a web UI framework would tie the output to one backend
 - **Data binding** — The `{Binding}` system with two-way bindings, value converters, and change notification is a significant sub-system
 - **WCF data services** — Many Silverlight apps call server-side WCF endpoints; these services are not part of the client code
-- **Generics** — .NET generics are reified (retained at runtime); TypeScript generics are erased. For collections this is fine; for reflection-heavy generic code it may require `Dynamic` fallback
+- **Generics** — .NET generics are reified (retained at runtime); some backends erase them. How the IR carries reified generics for backends that can use them is not designed yet. A `Dynamic` fallback is not acceptable (Law 4). Recorded in TODO.md
 - **P/Invoke / Native interop** — Silverlight allowed limited unmanaged code access on trust-elevated apps; these cannot be lifted
 
 ## References

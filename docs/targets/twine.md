@@ -9,7 +9,7 @@ Twine games are distributed as self-contained HTML files. The game engine and al
 
 Two other formats exist but are not planned:
 
-- **Snowman** — Passages contain raw JavaScript with `<% %>` template tags. There is no macro DSL to lift; the source is already the target.
+- **Snowman** — Passages contain raw JavaScript with `<% %>` template tags. There is no macro DSL to lift, and passing the JavaScript through as-is would only serve a JavaScript backend; lifting it would need JavaScript as a source language (open question: see [Supported Targets](./index)).
 - **Chapbook** — Minimal adoption, niche syntax, no significant ecosystem.
 
 ## Shared Infrastructure

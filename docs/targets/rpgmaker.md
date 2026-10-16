@@ -45,7 +45,7 @@ Full recompilation (Tier 2).
 ### Known Challenges
 
 - **Ruby complexity** — Blocks, procs, lambdas, method_missing, `eval`, `require` make full static analysis hard. Most game code is straightforward but the default scripts use advanced patterns.
-- **Default scripts** — A large portion of the game is built-in RGSS "default scripts" (`Scene_Map`, `Scene_Battle`, `Game_Player`, etc.). These can be recognized and replaced wholesale with reimplementations.
+- **Default scripts** — A large portion of the game is built-in RGSS "default scripts" (`Scene_Map`, `Scene_Battle`, `Game_Player`, etc.). Whether these are lifted from the Ruby like any other script or recognized and replaced with reimplementations (as IR runtime bodies) is the same open question as for MV/MZ below; replacing them interacts with the plugin problem in the next item, since plugins patch these scripts. Recorded in TODO.md ("Planned-engine lifting strategies: open design questions").
 - **Battle system plugins** — VX Ace games often use community plugins (Yanfly, Fallen Angel, etc.) that heavily monkey-patch the default scripts. These require case-by-case handling.
 
 ---
@@ -54,7 +54,7 @@ Full recompilation (Tier 2).
 
 ### Format
 
-MV and MZ are fundamentally JavaScript-based, already targeting the browser:
+MV and MZ are JavaScript-based; the engine, the plugins and the event interpreter are all JS source:
 - **`js/rpg_*.js`** — bundled engine source (obfuscated in some distributions)
 - **`data/*.json`** — all game data: actors, maps, events, skills, items, etc.
 - **`js/plugins.js`** — plugin loading manifest
@@ -65,18 +65,23 @@ Map events are JSON arrays of command lists. The event command format is well-do
 
 ### Lifting Strategy
 
-Patch-in-place + event compilation (Tier 2, partial).
+Full recompilation (Tier 2): frontend → IR → any backend. The original engine JS is not kept, tree-shaken, patched or run behind a compatibility shim. That would only make sense if the browser were the only backend; reincarnate also targets Love2D/Lua, Bevy/Rust, Godot and Android/Kotlin, and an output that depends on the original JS engine gives those nothing.
 
-Since the engine already runs in JavaScript, the most practical approach is:
-1. **Compile event scripts** — JSON event command lists → TypeScript functions
-2. **Optimize the engine** — tree-shake unused features, replace Pixi.js calls with direct canvas
-3. **Inject plugins** — compile and bundle community plugins alongside generated code
+1. **Compile event scripts** — JSON event command lists → IR functions. The command-code format is documented and finite; each code lowers to IR ops or calls into the engine runtime.
+2. **Extract game data** — `data/*.json` → typed IR struct types and data.
+3. **Engine behavior** — the behavior of `js/rpg_*.js` (scenes, windows, sprites, battle, `Game_*` objects) and of community plugins has to reach the IR somehow. See the open question below.
+4. **Platform-facing parts** — rendering (the engine's Pixi.js usage), audio, input, persistence — go through the platform interface and are implemented per backend. They are not replaced with "direct canvas" calls.
 
-Full decompilation of the engine JavaScript itself is lower value since it already targets the web.
+**Open question — how the engine and plugin JS reach the IR.** The repo does not settle between:
+
+- **A. A JavaScript frontend** lowers `rpg_*.js` and the plugin JS to IR, so engine, plugins and events all go through the same pipeline. The same frontend could serve [SRPG Studio](./srpg-studio) and other JS-sourced material. Cost: JS is highly dynamic, and untyped JS must still yield concrete types in the emitted code.
+- **B. Reimplement the engine's behavior** as IR runtime bodies (plus backend primitives for platform-facing operations), and lower only events and plugins. Cost: the engine surface must be recovered by hand, and plugins depend on how complete it is.
+
+Either route also has to answer how community plugins are handled. In MV/MZ, plugins commonly wrap or override engine methods rather than only calling a public API (general knowledge of the plugin ecosystem, not verified in this repo), so what a lifted plugin attaches to depends on how the engine's classes are represented in the IR. This is the MV/MZ counterpart of the VX Ace "battle system plugins" challenge above. Recorded in TODO.md ("Planned-engine lifting strategies: open design questions").
 
 ### What Needs Building (MV/MZ)
 
-- [ ] JSON event command compiler — map each command code to IR or direct TypeScript emit
+- [ ] JSON event command compiler — map each command code to IR ops or engine runtime calls
   - Movement commands: move route, change direction, transfer
   - Message commands: show message, show choices, input number, select item
   - Control commands: switches, variables, self switches, conditions, loops, labels
@@ -85,8 +90,8 @@ Full decompilation of the engine JavaScript itself is lower value since it alrea
   - Character commands: show/erase/rotate/change graphic, animation, movement
   - Picture commands: show/move/rotate/tint/erase picture
   - Screen commands: fadeout/fadein, flash/shake/tint screen, weather
-- [ ] Data extractor — JSON → typed data classes for actors, items, skills, etc.
-- [ ] Plugin compatibility shim — maintain `PluginManager` API so existing community plugins work
+- [ ] Data extractor — JSON → typed IR struct types and data for actors, items, skills, etc.
+- [ ] Plugin lowering — `js/plugins.js` gives load order and parameters (resolvable at lift time); how plugin code is lowered depends on the open question above. A runtime `PluginManager` compatibility shim over the original plugin API is not an option
 
 ## References
 
