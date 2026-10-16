@@ -1,8 +1,10 @@
 //! `ValidateNoEscapedTypeVars` validation pass.
 //!
 //! Enforces the invariant that `Type::InferVar` must never persist in
-//! `func.value_types`, `func.sig.params`, `func.sig.return_ty`, or any
-//! `TypeDecl::Object` field type in `module.types` after inference completes.
+//! `func.value_types`, `func.sig.params`, `func.sig.return_ty`, `module.globals`,
+//! or any `TypeDecl::Object` field type in `module.types` after inference
+//! completes. Block-param `ty` fields are not walked (see TODO.md: non-entry
+//! block-param `ty` is never synced from `value_types`).
 //!
 //! An `InferVar` surviving past the inference phase means the solver failed to
 //! resolve a type variable — it is an inference gap, not a legitimate type.
@@ -165,6 +167,26 @@ impl Transform for ValidateNoEscapedTypeVars {
                     message: format!(
                         "InferVar escaped inference in `{func_name}` sig.return_ty: \
                          return type was not resolved — this is an inference bug"
+                    ),
+                });
+            }
+        }
+
+        // --- Walk all globals ---------------------------------------------
+        // Frontends may declare globals with a `fresh_var()` placeholder; the
+        // solver's global write-back leaves an unresolved one in place.
+        for global in &module.globals {
+            if contains_nonpersistable_typevar(&global.ty) {
+                module.diagnostics.push(Diagnostic {
+                    file: global.name.clone(),
+                    line: 0,
+                    col: 0,
+                    code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
+                    severity: Severity::Error,
+                    message: format!(
+                        "InferVar escaped inference in global `{}`: \
+                         global type was not resolved",
+                        global.name
                     ),
                 });
             }
@@ -352,5 +374,31 @@ mod tests {
         assert!(field_diag.message.contains("LeakyStruct"));
 
         assert!(!result.changed);
+    }
+
+    /// (4) An InferVar left in a global's type → Error diagnostic naming it.
+    #[test]
+    fn infervar_in_global_detected() {
+        use crate::ir::module::Global;
+
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_global(Global {
+            name: "leaky_global".to_string(),
+            ty: infer_var(),
+            visibility: Visibility::Public,
+            mutable: true,
+            init: None,
+        });
+        let module = mb.build();
+
+        let result = ValidateNoEscapedTypeVars.apply(module, None).unwrap();
+        let diag = result
+            .module
+            .diagnostics
+            .iter()
+            .find(|d| d.code == DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar))
+            .expect("expected an EscapedTypeVar diagnostic for the global");
+        assert_eq!(diag.severity, Severity::Error);
+        assert!(diag.message.contains("leaky_global"));
     }
 }
