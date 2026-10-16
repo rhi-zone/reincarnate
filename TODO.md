@@ -1087,90 +1087,72 @@ must close the inference gap, not widen further.
 Review of ~175 commits (2026-03-06 to 2026-03-13). The error-count reduction campaign
 (Dead Estate 228→16) introduced suppression patterns that weaken output quality.
 
+Resolved entries removed 2026-10-17 (re-audit at a04d1f37): `noImplicitReturns` /
+`allowUnreachableCode` re-enabled (`scaffold.rs:338,341`); `strictNullChecks` enabled
+(`scaffold.rs:336`); switch `as any` restricted to literal discriminants (`ast_printer.rs:923–931`,
+remaining case tracked under "Remaining `as any`" above); `CallSiteArityWiden` moved to the GML
+frontend (`c8124066`); ForOf `any[]` (still emitted for `Value` bindings — tracked above).
+
 ### Critical
 
-- [x] **`noImplicitReturns: true`** — re-enabled 2026-03-13. `effective_return_type()` detects
-  non-void functions with bare `return;` and widens to `T | undefined`, emits `return undefined;`.
-  Eliminates 8 Flash TS7030 errors. 0 GML impact.
-- [x] **`allowUnreachableCode: false`** — re-enabled 2026-03-13. +1 correct TS7027 per game
-  (DiavolaEye infinite loop, HelFollower `&& false`).
-- [x] **`strictNullChecks: true`** — enabled (scaffold.rs). **Phase A done:** GML runtime widened
-  (`getInstanceField`/`setInstanceField`/`setInstanceFieldIndex` accept `null`). **Phase B
-  partial (2026-03-13):** Flash runtime getters widened to non-nullable (`parent`, `getChildByName`,
-  `applicationDomain`, `bytes`, `content`, `loader`, `focus`, `restrict`). Flash strictNullChecks
-  now 21 (down from 39). Dead Estate = 18 (+1), Bounty = 0.
-  **Remaining Flash strictNullChecks work (~6 new errors):**
-  - `this.field = null` assignments where zero-initialized fields use `T!` (~40 errors).
-    Widening ALL zero-init reference fields to `T | null` causes 12K+ cascading errors.
-    Needs targeted analysis: track which fields are assigned `null` in method bodies and
-    widen only those fields' types.
-  - 3 `RegExp.exec` nullable returns (TS2531) — need `!` or null guard in emitted code.
-  - 3 game-author patterns (nullable used as non-null).
-  **File:** `scaffold.rs:336`
+- [ ] **Flash strictNullChecks follow-ups (Phase B).** Phase B (2026-03-13) made Flash runtime
+  getters non-nullable (`parent`, `getChildByName`, `applicationDomain`, `bytes`, `content`,
+  `loader`, `focus`, `restrict`) — that is a narrowing, and it changed runtime return values
+  (see the `2167f85` entry above). Remaining items:
+  - `this.field = null` assignments where zero-initialized fields use `T!`. Widening ALL
+    zero-init reference fields to `T | null` reportedly caused 12K+ cascading errors (count from
+    2026-03-13, not re-measured). Depends on the AS3 slot-default question (`16f6696` entry above).
+  - `RegExp.exec` nullable returns (TS2531). The earlier proposal "need `!` in emitted code" is a
+    Law 4 type escape and is not an option; a null guard must come from an explicit check op.
+  - Game-author patterns (nullable used as non-null).
+  Error counts in the original entry (21/39, ~40, 3, 3) are from 2026-03-13; NEEDS-RUN to
+  re-measure: `reincarnate check --manifest <flash manifest> --filter-code TS2531` (and TS2322,
+  TS18047).
 
-- [x] **`switch (x as any)` on every switch statement.**
-  `ast_printer.rs` wraps every switch discriminant with `as any` to suppress TS2678.
-  Defeats TypeScript exhaustiveness checking and hides genuine type mismatches. Law 4 violation.
-  **Fixed (2026-03-13):** `as any` now only emitted for literal discriminants (constant folding
-  artifacts like `switch (0.0) { case 1: ... }`). Non-literal switches get full TS type checking.
-  Fixes: (1) `ensure_trailing_unreachable` injects throw into switch default body instead of
-  after switch, preventing TS7027. (2) `video_get_format` runtime type corrected to `number`.
-  **File:** `crates/backends/reincarnate-backend-typescript/src/ast_printer.rs`
-
-- [x] **Return type inference keeps `Dynamic` for no-return functions — GML-specific in core.**
-  `type_infer.rs:888-894` skips return-type narrowing for functions with no value-bearing
-  returns, with comment "In GML, all functions implicitly return a value." Flash functions
-  with no `return <value>` should infer `void`, not `Dynamic`. Law 2 violation.
-  **Fix:** Add a `Function`-level or `Module`-level flag (e.g. `implicit_return_value: bool`)
-  set by GML frontend, read by type inference. Don't hardcode GML semantics in core.
-  **File:** `crates/reincarnate-core/src/transforms/type_infer.rs:888-894`
+- [ ] **`implicit_return_value` has no reader since the HM solver (`485325d5`).**
+  The 2026-03-13 fix added `Module::implicit_return_value` (`ir/module.rs:576`, default :889, set by
+  GML at `lib.rs:512`) to replace a hardcoded GML rule in `type_infer.rs`. `485325d5` deleted
+  `type_infer.rs`; nothing reads the flag now (`git grep implicit_return_value`). The doc comment at
+  `module.rs:568–575` ("type inference keeps `Unknown` return types… Flash narrowed to Void") is
+  false. Meanwhile the TS backend's GML implicit-return emit (`ast_printer.rs:202–212`) is gated on
+  type only, not on the flag, and is itself unreachable (see `8ca4fff` entry above).
+  Open question: should the HM solver read the flag, or should the GML frontend put the implicit
+  return-0 into the IR as an explicit return (after which the flag is deleted)?
+  NEEDS-RUN: how no-return functions are typed today for Flash and GML
+  (`emit --no-emit --dump-function <fn>` on each).
 
 ### Concerning
 
-- [x] **`CallSiteArityWiden` is a GML-only pass living in core.**
-  Docs and `PassConfig` comment say "GML loose calling convention." No other engine needs it.
-  Should be a GML `extra_pass`, not a core pass. Harmless as no-op for other engines but sets
-  a bad precedent.
-  **File:** `crates/reincarnate-core/src/transforms/call_site_arity_widen.rs`
-
-- [x] **`Object.values()/keys()` cast to `any[]` in printer.** (2026-03-13)
-  Fixed: added `binding_ty: Option<Type>` to `Stmt::ForOf` and `JsStmt::ForOf`.
-  `control_flow.rs` sets to `Some(Dynamic)` for AVM2 for-each-in. Printer casts iterable
-  to `any[]` when `binding_ty` is Dynamic (TS doesn't allow type annotations on for-of
-  bindings — TS2483). Replaced fragile `Object.values`/`Object.keys` pattern-matching hack.
-
-- [x] **`is_gml_numeric_field` hardcodes 20+ field names.** (2026-03-13)
-  Replaced with `build_external_numeric_fields()` reading from `module.external_type_defs`.
-  Also fixed runtime.json: `visible`, `solid`, `persistent` changed from `"number"` to `"*"`
-  to match the `number | boolean` class declarations — prevents TS2322 regressions.
-  **File:** `crates/frontends/reincarnate-frontend-gamemaker/src/bool_arith_coerce.rs`
+- [ ] **`visible`/`solid`/`persistent` widened to a dynamic type to avoid TS2322.**
+  The 2026-03-13 change (alongside `build_external_numeric_fields()`, `bool_arith_coerce.rs:515`)
+  set these runtime.json field types to dynamic "to prevent TS2322 regressions"; they are now
+  `"unknown"` (`runtime/gamemaker/ts/runtime.json:96,108,109`) with `number | boolean` in
+  `object.ts:35,39`. That is widening a runtime type to match emitter output (prohibited).
+  Open question: what type does the source runtime give these fields per GM version (GM8 reals vs
+  GMS2.3 bool)? That decides the honest IR type.
 
 - [ ] **Accumulated guards in PushI -9 skip (3 commits widening same guard).**
-  `ops.rs:168-203` has 8 preceding-opcode variants, 2 conditions, and a state flag. The
-  underlying issue: translator doesn't model -9 as a stack-machine scope marker. Each new
-  pattern adds another guard instead of fixing the abstraction.
+  `translate/ops.rs:198–219` has 8 preceding-opcode variants, 2 conditions, and a
+  `global_scope_on_stack` flag. The underlying issue: translator doesn't model -9 as a stack-machine
+  scope marker. Each new pattern adds another guard instead of fixing the abstraction.
 
 ---
 
 ## Next Session: Remaining Refactors
 
-**Completed module splits (2026-03-12):**
-- [x] `translate.rs` (4650 lines) → `translate/` module directory (7 files)
-- [x] `emit.rs` (7767 lines) → `emit/` module directory (7 files)
-- [x] `flash.rs` (3197 lines) → `flash/` module directory (8 files: context, scope, expr, stmt, super_hoist, method_bind, dead_activation, mod)
+(Completed module splits — `translate/`, `emit/`, `rewrites/flash/`, `ir/linear/` — removed
+2026-10-17. `ir/linear/emit.rs` is 1917 lines; no size threshold for further splitting is stated.)
 
 **Remaining splits:**
-- [ ] `linear.rs` (4434 lines) — `crates/reincarnate-core/src/ir/linear.rs`.
-  Already split into `linear/{mod,linearize,resolve,emit,tests}` but some files still large.
-- [ ] `variable_access.rs` (991 lines) — `translate_push_variable` (498 lines) and
-  `translate_pop` (422 lines) each need internal refactoring (shared stacktop resolution,
-  2D array access, instance dispatch helpers). Prerequisite: `TranslationState` struct
-  to bundle the 10+ function parameters.
+- [ ] `translate/variable_access.rs` (1251 lines, GML) — `translate_push_variable` (~619 lines,
+  :96–714) and `translate_pop` (~537 lines, :715–1251) each need internal refactoring (shared
+  stacktop resolution, 2D array access, instance dispatch helpers). Prerequisite:
+  `TranslationState` struct (does not exist yet) to bundle the 10+ function parameters.
 
 **Also remaining:**
-- core `pub` → `pub(crate)` visibility tightening
 - error handling consistency redesign (save for dedicated session)
-- test coverage (Flash frontend: 14 tests, GML rewrites: 4 tests, no e2e snapshots)
+- test coverage (Flash translator: 14 tests; GML rewrites: 9 tests in 2544 lines; no GML/Flash
+  e2e snapshots — the only e2e test is Twine's `tests/sugarcube_e2e.rs`)
 
 ---
 
@@ -1178,90 +1160,40 @@ Review of ~175 commits (2026-03-06 to 2026-03-13). The error-count reduction cam
 
 Ran 3 parallel Opus subagents. 15/18 findings fixed. Remaining items below.
 
-### Law 2 Violations — Engine-Specific Logic in Core (HIGH)
+Resolved entries removed 2026-10-17 (re-audit at a04d1f37): `GlobalStore` rule (`module.rs:436`,
+set at GML `lib.rs:2055`); `callback_return_calls` (`module.rs:560`); `construct_string_coerce`
+(`linear/emit.rs:1326`); `call_site_flow.rs` (deleted in `485325d5`); `_any` registrations moved
+out of core to the GML frontend (`f3ddf81c`, `1b7c0bf6`, `b3bba3f0`; `module.rs:857`);
+`VALID_PASS_NAMES` (removed in `fb52795a`); `--skip-pass` fixes (`config.rs:158–171`);
+`take_arg` (`rewrites/mod.rs:15`); Flash translator `Result` returns; `CoreError` cleanup
+(`error.rs:9`); `sanitize_ident` via `unicode_ident` (`emit/sanitize.rs:69–74`); visibility
+tightening; datawin/Preset/Linker minor items.
 
-Items already tracked and fixed above (type_infer.rs, linear.rs, ast_passes.rs) are marked [x].
-New findings from this audit:
+The former open entry "`transforms/builtin_overload_select.rs` — GML-specific pass in core" was
+wrong and is removed: the Flash frontend also populates `specializations`
+(`flash/src/runtime_bodies.rs:115`, `026b362f`), so the pass is engine-neutral (pass in core,
+data in frontend).
 
-- [x] **`type_infer.rs:590` — `build_global_types` hardcodes `"GameMaker.Global"/"set"`.** (2026-03-11)
-  Added `SystemCallTypeRule::GlobalStore { name_arg, value_arg }`. GML frontend registers it.
-  `build_global_types` reads from `store_rules` map — no hardcoded strings in core.
+### Structural — Dead Code
 
-- [x] **`int_to_bool.rs:319` — `function_has_with_instances` hardcodes `"GameMaker.Instance"/"withInstances"`.** (2026-03-11)
-  Added `Module::callback_return_calls: BTreeMap<(String, String), ()>`. GML frontend
-  registers `("GameMaker.Instance", "withInstances")`. `int_to_bool` reads the map.
+- [ ] **`reincarnate-core/src/system/` deleted, then re-added as orphans.**
+  `07784b67` deleted the 12 dead system traits and `pub mod system`. `520cb28a` (an unrelated type
+  fix) re-added all 13 files. `crates/reincarnate-core/src/lib.rs` has no `mod system`, so they
+  never compile. Fix: delete `crates/reincarnate-core/src/system/` again. No emit/inference effect.
 
-- [x] **`linear.rs:2456` — `xml_construct_string_coerce()` inserts `.toString()` for Flash XML.** (2026-03-11)
-  Gated behind `LoweringConfig::construct_string_coerce` (default false, Flash backend sets true).
-
-- [x] **`call_site_flow.rs:97` — ClassRef narrowing guard comment updated to be engine-neutral.** (2026-03-11)
-
-- [ ] **`register_core_builtins()` in `module.rs` — `add_any`/`sub_any`/`mul_any`/`div_any`/`mod_any`
-  and their `specializations` tables are GML-specific.** The polymorphic `_any` arithmetic stubs
-  and their overload-selection tables exist only because GML `+` is overloaded for string
-  concatenation. Other languages don't need them. These registrations belong in the GML frontend's
-  module-init code, not in core's `Module::new()`.
-  **Fix:** Move `_any` registrations + specialization tables to GML frontend. Remove from core.
-  **Blocked on:** `DataType::Variable → Type::Var` fix above (after which `_any` is no longer
-  emitted for the dominant Variable-arithmetic path and can be deleted cleanly).
-
-- [ ] **`transforms/builtin_overload_select.rs` — GML-specific pass in core.**
-  Post-HM pass that replaces `_any` calls with typed variants via `Function::specializations`.
-  Uses `specializations` map that only GML frontend populates. No other engine needs this.
-  **Fix:** Move to GML frontend's `extra_passes`. Remove from core transform list.
-  **Blocked on:** same as above.
-
-### Structural — Dead Code & Config Bugs (CRITICAL/HIGH)
-
-- [x] **System traits in `reincarnate-core::system/` are 100% dead code (~350 lines).** (2026-03-11)
-  12 traits (`Audio`, `Graphics`, `Input`, `Timing`, `Persistence`, `Dialog`, `Files`,
-  `Images`, `Layout`, `Network`, `SaveUi`, `SettingsUi`) — zero implementations, zero
-  consumers. These were aspirational API surface that was superseded by the platform
-  interface design. Delete or move to `docs/` as design reference.
-
-- [x] **`VALID_PASS_NAMES` missing `call-site-arity-widen`.** (2026-03-11)
-  `transform.rs:48-60` — pass exists in pipeline and `PassConfig` but absent from
-  `--dump-ir-after` validation list. Users can't dump IR after this pass.
-
-- [x] **`--skip-pass int-to-bool-promotion` silently does nothing.** (2026-03-11)
-  `config.rs:144` — docstring lists it as valid, but no `PassConfig` field exists and
-  the match arm falls through to `_ => {}`. The pass comes via `extra_passes` from the
-  GML frontend, so the skip mechanism can't reach it. Either add a field or remove from docs.
-
-- [x] **Duplicated `--skip-pass` match logic in `config.rs`.** (2026-03-11)
-  `PassConfig::from_skip_list` (line 144) and `Preset::resolve` (line 281) have identical
-  copy-pasted match blocks. Adding a new pass requires updating both. Extract shared method.
-
-### Panics on Malformed Input (HIGH)
-
-- [x] **53 `args.pop().unwrap()` in system call rewriters** (2026-03-11)
-  Extracted `take_arg(args, "call_name")` helper in `rewrites/mod.rs`. All 53 call sites
-  in gamemaker.rs, sugarcube.rs, and engine.rs now use it with descriptive call names.
-
-- [x] **Flash translator stack underflow panics** (2026-03-11)
-  `resolve_property` and `translate_op` now return `Result<_, String>`. Errors propagate
-  to `translate_method_body` which already returned `Result`.
-
-### Code Quality — Monster Functions (MEDIUM, mostly done)
+### Code Quality — Monster Functions (MEDIUM)
 
 | File | Function | Lines | Status |
 |------|----------|-------|--------|
-| ~~`translate.rs` (GML)~~ | ~~`translate_instruction`~~ | ~~730~~ | DONE 2026-03-11 — split into 9 themed helpers |
-| ~~`emit.rs`~~ | ~~`emit_module_to_dir`~~ | ~~589~~ | DONE 2026-03-11 — split into 6 focused functions |
-| `structurize.rs` | `structurize_region_inner` | 494 | Recursive CFG recovery |
-| `translate.rs` (GML) | `translate_push_variable` | 498 | GML variable access |
-| `translate.rs` (GML) | `translate_pop` | 423 | GML variable store |
-| `emit.rs` | `emit_class` | 389 | Class emission + field layout + methods + traits |
+| `structurize.rs` | `structurize_region_inner` | ~491 (:607–1097) | Recursive CFG recovery |
+| `translate/variable_access.rs` (GML) | `translate_push_variable` | ~619 | GML variable access |
+| `translate/variable_access.rs` (GML) | `translate_pop` | ~537 | GML variable store |
+| `emit/class.rs` (TS) | `emit_class` | ~440 (:394–833) | Class emission + field layout + methods + traits |
 
-Also done: ~~`ast_passes.rs`~~ (2026-03-11 — `ast_passes/` with `AstPass` trait),
-~~`linear.rs`~~ (2026-03-11 — `linear/{mod,linearize,resolve,emit,tests}`).
-Also done: ~~`runtime.ts` GML~~ (2026-03-11 — split into `object.ts`, `room.ts`, `particles.ts`; 4463→4115 lines).
+(Sizes as of a04d1f37. Completed splits removed 2026-10-17.)
 
-### Code Quality — Inconsistent Error Handling (MEDIUM, partially fixed 2026-03-11)
+### Code Quality — Inconsistent Error Handling (MEDIUM)
 
-- [x] `CoreError` dead variants removed (`UnsupportedFormat`, `Type`, `Codegen`) (2026-03-11)
-- [x] `CoreError::Translate` added — distinguishes translation errors from file parse errors (2026-03-11)
-- [x] CLI `anyhow!("{e}")` → plain `?` operator — preserves typed `CoreError` in error chain (2026-03-11)
 - Frontends still use `Result<_, String>` internally. The 5 error sites (1 Flash, 4 GML)
   produce bytecode-offset messages; a typed `TranslateError` per frontend would add
   structure but the benefit is marginal given so few sites.
@@ -1270,54 +1202,32 @@ Also done: ~~`runtime.ts` GML~~ (2026-03-11 — split into `object.ts`, `room.ts
   would propagate error handling through the entire pipeline for bugs that should never
   reach users. Correct as-is.
 
-### ~~Code Quality — `sanitize_ident` Violates CLAUDE.md Rule~~ (FIXED 2026-03-11)
+### Duplicated Platform Directories — diverged again
 
-Now uses `unicode_ident::is_xid_start`/`is_xid_continue` per CLAUDE.md rule.
+- [ ] **Flash and GML `shared/platform/` copies are no longer identical.** The 2026-03-11 unification
+  ("all 7 platform files now byte-identical") no longer holds: comparing
+  `runtime/flash/ts/shared/platform/*.ts` with `runtime/gamemaker/ts/shared/platform/*.ts`,
+  `audio`, `graphics`, `index` and `input` differ; `images`, `persistence`, `timing` match.
+  Divergence began with `0586af86` (gamepad API added to GML `input.ts` only) and continued in
+  `ad6ed69e`. Open question: should both engines share one copy (symlink / build-time copy), or is
+  the GML gamepad API allowed to diverge?
 
-### ~~Code Quality — Silent `_ => {}` Catch-Alls~~ (FIXED 2026-03-11)
+### Test Coverage Gaps (LOW)
 
-Replaced with explicit variant lists in emit.rs type/import collection, call_site_flow.rs,
-and mem2reg.rs. New Op/Type variants now trigger compiler errors.
-
-### Visibility — Overly Broad `pub` (LOW, partially fixed 2026-03-11)
-
-- [x] Flash frontend `lib.rs` — internal modules changed to `pub(crate)` (2026-03-11)
-- [x] GML frontend `naming` module — changed to `pub(crate)` (2026-03-11)
-- [x] Twine frontend internal modules — changed to `pub(crate)` (2026-03-11)
-- [x] `reincarnate-core` visibility tightening (2026-03-11):
-  `ir::ast_passes` module → `pub(crate)` (all items internal-only).
-  `ir::structurize` re-exports: removed `build_cfg`, `compute_dominators_lt`,
-  `dominates`, `Cfg`, `Shape`, `BlockArgAssign` (all internal-only). Only
-  `structurize()` remains re-exported.
-
-### ~~Duplicated Platform Directories~~ (FIXED 2026-03-11)
-
-Unified 3 diverging files (audio.ts, images.ts, persistence.ts) — GML copies updated
-to match Flash's stricter types. All 7 platform files now byte-identical. Drift risk
-remains if edited independently; consider symlink or build-time copy if it recurs.
-
-### Test Coverage Gaps (LOW — already partially tracked)
-
-- GML translator: 13 tests for 4021 lines (improved 2026-03-12, up from 5)
-- Flash translator: 14 tests for 2302 lines (improved 2026-03-12, up from 4)
-- GML rewrites: 4 tests for 1482 lines
-- No end-to-end snapshot tests (tracked at "Snapshot tests for both frontends" above)
+- GML translator: 13 tests (`translate/tests.rs`) for ~5192 non-test lines in `translate/`
+- Flash translator: 14 tests in `flash/src/translate.rs` (2823 lines)
+- GML rewrites: 9 tests in `rewrites/gamemaker.rs` (2544 lines)
+- No GML/Flash end-to-end snapshot tests (tracked at "Snapshot tests for both frontends" under
+  "End-to-End Regression Tests" below)
 
 ### Minor
 
-- [x] `datawin` crate: workspace package metadata (`version.workspace = true` etc.) (2026-03-11)
-- [x] `datawin` crate: renamed from `reincarnate-datawin` to `datawin` (2026-03-11)
-- [x] `unicode-ident` dep in backend: now uses `workspace = true` (was hardcoded `"1"`) (2026-03-11)
-- [x] `Preset` unit struct → `resolve_preset()` free function (2026-03-11)
-- [x] `Linker` unit struct → `link_modules()` free function (2026-03-11)
-- `eprintln!` diagnostics in `builder.rs:436-498` — debug-only (`cfg!(debug_assertions)`),
-  5 warnings for stack-depth mismatches. Too few to justify a logging framework; fine as-is.
-- ~~`Module` and `Function` derive `Clone` — accidental deep copies~~ Audited 2026-03-11:
-  7 clone sites, all necessary (coroutine lowering, test helpers, CLI backend input).
-- ~~Bool-coercion passes~~ — analyzed: Flash and GML passes solve different root causes
+- `eprintln!` diagnostics in `builder.rs:586–650` — debug-only (`cfg!(debug_assertions)`),
+  for stack-depth mismatches (see `59c4c93` entry: silent in release builds).
+- Bool-coercion passes — Flash and GML passes solve different root causes
   (Flash: bool comparisons + void handling; GML: bool arithmetic + block param mismatches).
-  Only ~15 lines of `insert_cast_before` helper are duplicated. Not worth extracting until
-  a third similar pass emerges.
+  Only the `insert_cast_before` helper is duplicated (Flash `bool_coerce.rs:94`, GML
+  `bool_arith_coerce.rs:250`). Not worth extracting until a third similar pass emerges.
 
 ---
 
