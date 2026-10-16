@@ -116,9 +116,19 @@ These constraints come from `CLAUDE.md` and from user-certified statements in th
   producers are right.
 - **L4c — no type escape.** No casts, `as any`, widening or suppression in emitted code.
 - **V/I — `Value` vs `InferVar`.** `Value` is the honest top type of a genuinely-dynamic
-  producer and is concrete. `InferVar` is solvable, must never escape, and escapes loudly as
-  RC0006. A solvable thing spelled `Value` is a defect. So is an unresolved thing lowered to
-  `Value`. User-certified repeatedly (Mar 20, Apr 22, Jun 5, Jun 11; §2.4).
+  producer and is concrete. `InferVar` is solvable and must never escape silently. A solvable
+  thing spelled `Value` is a defect. So is an unresolved thing lowered to `Value`. User-certified
+  repeatedly (Mar 20, Apr 22, Jun 5, Jun 11; §2.4).
+- **U — unresolved inference is surfaced, never silently emitted.** This is the *requirement*;
+  diagnostic codes are mechanisms that may change.
+  - Every location inference couldn't resolve must be reported as an error-severity diagnostic
+    that names the location and why it is unresolved: which producer is missing or undeclared.
+  - Such a location must never be emitted as a concrete or dynamic type without that report.
+  - User basis: "loud please :/ soft failures allow sloppiness" (Jun 11); "the moment we allow
+    an unknown from our own failure to slop through to emit silently, we have failed" (Mar 19).
+  - RC0006 (`ValidateNoEscapedTypeVars`) is today's mechanism. Its counts below are
+    *measurements* of that mechanism. Where this document says "RC0006" normatively, read
+    "the U diagnostic".
 - **L2 — neutrality.** Core may not know GML or TypeScript. In particular core may not decide that
   Int and Float join to Float because "they're both `number`". That is target knowledge, and
   `mem2reg.rs:425-429` and `ir/linear/mod.rs:300-322` currently do it. The design must hold for
@@ -610,7 +620,7 @@ any global or field and define classes. §12.2 adds the boundary that requires.)
   Writing to every field is sound but useless. Ignoring the write is unsound. The choice is
   §10 O10.
 
-**R8 — An empty producer set at a reachable point is RC0006, with a cause.**
+**R8 — An empty producer set at a reachable point is a U diagnostic (§1), with a cause.**
 - *Why:* V/I. In a forward analysis an unresolved location means nothing reached it. That is
   one of four things:
   - a frontend information loss (a producer with no declared effect);
@@ -771,7 +781,7 @@ After the fixpoint, each location's abstract value maps to an IR `Type`:
 | Class set | per §10 O1 |
 | Function set | the `Function` signature extracted from its members' param and return cells |
 | Container sites | `Array(T)` or `Map(K, V)` from the sites' cells, per §10 O9 |
-| Empty | stays `InferVar`, reported as RC0006 (R8) |
+| Empty | stays `InferVar`, reported by the U diagnostic (R8) |
 
 Extraction of the IR fact is a pure function of the producer sets. Only the backend's choice
 among sound *presentations* (§13.3 option ii) consults uses, and it never changes the set. That makes
@@ -916,7 +926,7 @@ Most of the work is here (§2.1). The contract has seven parts.
    - `SugarCube.Engine.new` and `Flash.Object` in `ir/linear/emit.rs`;
    - the numeric `Float(64)` joins;
    - the GML `0.0` uninitialised sentinel in mem2reg.
-7. **RC0006 checks only live values.** Whether it aborts the run is §10 O11. Today it exits 0
+7. **The U diagnostic (today RC0006) checks only live values.** Severity is §13.6 O11. Today RC0006 exits 0
    as a "pipeline warning" on Twine.
 
 **Sequencing is a real branch point, and it is the user's** (§10 O6).
@@ -1509,7 +1519,7 @@ consequences:
 - The Apr 10 "trailing return 0" stands, because it is GML fall-through *semantics*, a producer.
 - Builtin and operator information enters on the producer side: return types, container cells,
   explicit coercion ops, per-call-site summaries (§13.8). Nothing enters from uses.
-- Proposed CLAUDE.md Law 4 text, for the user to adopt (this task does not edit CLAUDE.md):
+- Law 4 text, now applied to CLAUDE.md (on the user's instruction "CLAUDE.md sounds wrong, fix it"):
 
   > Prohibited: deriving a value's type from downstream uses, or from type annotations. Runtime
   > coercions and checks are behaviour and appear in the IR as explicit ops whose results are
@@ -1729,17 +1739,23 @@ implementation detail, so there is no decision.
 - This is the sound rule. Ignoring the write is excluded. *(Refined per the refuter: sealed
   classes, coercion, closure-valued fields.)*
 
-**O11 — Producer-less reads and RC0006.**
-- An empty producer set at a reachable read is **always RC0006 (loud)**.
+**O11 — Producer-less reads and the U diagnostic.**
+- An empty producer set at a reachable read is **always a U diagnostic (§1)**. Today that is
+  RC0006. The code, its pass and its identity are mechanisms that may change; requirement U does
+  not.
 - *(Corrected: the first draft typed such reads `Never` as "source bugs". The analysis can't tell
   a source read-before-write from a frontend that dropped the write, which is R8's F1 case.
   Typing it `Never` would silently turn a frontend bug into "preserved behaviour".)*
-- A genuine GML read-of-unset will therefore surface as RC0006 and be investigated, which is
-  rare and correct.
+- A genuine GML read-of-unset will therefore surface through the U diagnostic and be
+  investigated, which is rare and correct.
 - Project settings that define such reads are producers (GM8's "treat uninitialised variables as
   0" **[own knowledge; unverified for GMS1]**).
-- RC0006 is error severity: nonzero exit, with output still written. That satisfies both
-  "hard error" (CLAUDE.md) and "usable output for any arbitrary usable input" (user, Mar).
+- **Severity derives from the user's own two statements, not from CLAUDE.md:**
+  - error severity with a nonzero exit ("loud please :/ soft failures allow sloppiness", Jun 11);
+  - output still written ("ideally the toolchain gives us a usable output for any arbitrary
+    usable input", Mar).
+
+  Both hold at once.
 
 **O13 — Scope notes.**
 - Idiom governs how a *type* is presented. It never licenses a behaviour change: Lua's truthy
@@ -1794,9 +1810,7 @@ item is stale.
    - So this is a genuine value call between two project goals. *(Corrected: the first draft
      claimed it was forced.)*
 3. **GML runtime-kind facts (O7).** Research, not a decision.
-4. **CLAUDE.md corrections (§13.1 Law 4 wording; §13.9 semantic claims).** The user's action to
-   adopt; this task does not edit CLAUDE.md.
-5. **Unproven, to be measured or prototyped, not decided:**
+4. **Unproven, to be measured or prototyped, not decided:**
    - whether context-qualified summary polyvariance (§13.4) is tractable at Undertale scale;
    - whether every per-site-differing summary can be emitted idiomatically per backend
      (TS generic bodies with arithmetic, overload resolution on unions);
@@ -1827,8 +1841,8 @@ item is stale.
 
 CLAUDE.md's claims about what source languages *do* are assertions, often written by an assistant
 (the Law 4 ban wording was; §13.1). The authority on source semantics is the source runtime. These
-statements conflict with the evidence, or are unsupported by it. Proposed corrections are for the
-user to adopt; this task does not edit CLAUDE.md.
+statements conflict with the evidence, or are unsupported by it. All four corrections are now
+applied to CLAUDE.md, per the user's "CLAUDE.md sounds wrong, fix it"; §13.10 has the full audit.
 
 1. **Law 4: "A GML boolean is `Bool`, not `Float`."**
    - The principle is right: types reflect source semantics, not storage. The example is an
@@ -1869,5 +1883,73 @@ user to adopt; this task does not edit CLAUDE.md.
      aren't IEEE are runtime-library types."
 
 The rest of §13 was checked for other places that defer to CLAUDE.md as authority on source
-semantics, and none were found. The remaining CLAUDE.md citations in §13 are project *policy*
-(laws, RC0006 severity), not claims about what a source runtime does.
+semantics, and none were found. CLAUDE.md *policy* is not treated as authority either; §13.10
+audits it.
+
+### 13.10 CLAUDE.md policy: provenance audit
+
+The user's position is that CLAUDE.md policy may be out of date, and that RC0006 is a mechanism,
+not a principle. So every CLAUDE.md item §13 relies on, and every item in Goal, Quality,
+Fundamental Laws, Hard Constraints and IR Type System that bears on inference or the IR, was
+traced to its origin. The sources were `git log -p -- CLAUDE.md` and the session transcripts.
+
+Classes:
+- **US**: the user stated it.
+- **UC**: an assistant proposed it and the user approved that specific content.
+- **AA**: an assistant wrote it, and it was accepted without the user commenting on that content.
+
+**Laws and policies §13 cites, and their provenance:**
+
+| Cited | Provenance | Status |
+|---|---|---|
+| Law 3 (behavioural equivalence; preserve bugs) | UC (Mar 9, "yeah.") | Current |
+| Law 4, "types reflect source semantics, not VM storage" | AA (Mar 9). Supported by the user's US Mar 28 "it could be `, 16)` if it was semantically 16 bit" | Reworded: "observable semantics" |
+| Law 4, "violations surface as target type errors" (L4b) | AA (Mar 9) | Open for targets without a static checker (below) |
+| Law 4, "no type escape / widening / cast" (L4c) | US intent (Apr 22, "`any` is unconditionally forbidden"; May 25, "word it extremely strongly"). AA wording | Out of date (below) |
+| Law 4, backward-propagation ban | AA (`4ead53cd`) | Replaced per §13.1 |
+| Law 2 (core knows neither engine nor target) | AA base. US: "our backend is not typescript, our frontend is not GML" (Mar 27) | Current |
+| Goal: "for preservation"; "indistinguishable from a skilled human port" | UC (Apr 4) and US (Mar 16) | Current. They conflict for O5 |
+| Hard constraint: runtime bodies in IR (M×N) | US (May 23, "M frontends x N backends") | Current; extended by O16b |
+| `Value` concrete / `InferVar` solvable | US (Mar 20, Apr 22, Jun 5, Jun 11) | Current |
+| Unresolved inference is loud | US (Jun 11, "loud please"). RC0006 identity: AA | Requirement kept; RC0006 restated as mechanism (U, §1) |
+
+**Fixed in CLAUDE.md** (all AA, and wrong or stale):
+- The `Value` examples ("untyped GML variable, AS3 `*`/`Object`/`Function`") were added by an
+  agent in `03dcc4d7`. They contradict the user's own Jun 5 "isn't this wrong?".
+- The `saw_value` gate sentence. The identifier no longer exists, and the design removes the gate.
+- "and the evidence gate" in the historical-hazard paragraph.
+- "`is_undefined_rt` is correct; IEEE 754 is universal": `is_undefined_rt` never existed, and IEEE
+  754 is not universal across sources.
+- Law 4's "a GML boolean is `Bool`", which was an unverified assistant answer (Mar 9).
+- The backward-propagation wording, in both copies, replaced per §13.1.
+- RC0006 restated as the current mechanism of the unresolved-inference requirement.
+- The complexity-ratchet sentence "an increase means a monkeypatch was added". The new engine's
+  transfer functions will legitimately add complexity, so it now reads "an increase must be
+  explained in the commit message".
+- The IR Type System lifecycle called `GmlConstructorParent` a core pass. It is a GameMaker
+  frontend pass.
+- The Law 2 engine list omitted GM5/GM8.
+- Law 5 "must coexist" → "must be able to coexist". This applies the user's own Mar 9 correction,
+  which was never written in.
+
+**User-stated (US) items that look out of date.** Not rewritten; these are for the user to rule
+on:
+1. **Law 4 "type escape … no situation where a cast, suppression, widening … is correct"; "every
+   field is statically known".** The intent is user-stated. Three things now make the wording
+   ambiguous:
+   - explicit coercion/cast *ops* in the IR (§13.1 point 2, §13.2), which are behaviour rather
+     than type escape;
+   - the O13 ruling that a target's idiomatic top (GDScript `Variant`) is not widening;
+   - O10's dynamic bag for GML instances and AS3 dynamic classes, where fields are added by
+     computed name and are not statically known.
+2. **Law 4 "violations surface as target-language type errors"** (AA wording, but central to the
+   design). Lua has no static checker and GDScript only an optional one. How source violations
+   surface there is unaddressed.
+3. **Law 5 "an optional dead parameter elimination pass removes `rt`"** (US, Apr 4). It is
+   described as existing, but no such pass exists (`dce.rs` handles block parameters only) and
+   there is no TODO entry.
+4. **Hard constraint "name collisions are resolved at registration time"** (AA). The user's actual
+   words (Apr 9) were "we can avoid collisions at identifier generation time". The assistant
+   restated that as registration time without confirmation.
+5. **Goal: "for preservation" vs "indistinguishable from a skilled human port"** (both US/UC).
+   They pull opposite ways on emitting unreachable functions (§13.7 O5).
