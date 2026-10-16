@@ -708,302 +708,68 @@ emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS b
 
 ---
 
-## Flash Output Quality (2026-03-11 audit)
+## Output quality — open items from the 2026-03 Flash/GML/Undertale sweeps
 
-Audit of generated `.ts` files for human maintainability (see `~/reincarnate/flash/cc/out/`).
-Game-logic files (CoC.ts, ConsumableLib.ts) are excellent — <1% artifact names, readable methods.
-Library files (List.ts, StyleManager.ts) are poor — 22–40% artifact names, activation record objects.
+The 2026-03-11..14 session logs that lived here ("Flash Output Quality", "Flash Output
+Quality Audit", "Session 2026-03-12 (session 7)", "Undertale quality sweep") were mostly
+completed `[x]` items and were removed. Their TS error counts ("15 TS errors", "Flash 18,
+Bounty 0, Dead Estate 5, Undertale 8", "Remaining errors (8)") were March 2026 snapshots;
+current per-code counts are in `scripts/corpus-baselines.txt` (at `f67991f2`: flashcc
+TOTAL 79986, deadestate 19627, bounty 3311, undertale 94218). File:line citations below
+are from those March snapshots and were not re-measured. Several diagnoses there named
+passes deleted in `485325d5` (`TypeInference`, `CallSiteTypeFlow`; `string_method_return_type`
+in `type_infer.rs`). What is still open or unverified:
 
-- [x] **`GetIndex`/`SetIndex` with `Constant::String` key → emit dot notation.** (2026-03-11)
-  `is_js_ident()` in `linear.rs`; GetIndex and SetIndex both emit `obj.field` when key is a
-  valid JS identifier.
-
-- [x] **IR fields to replace `EngineKind::Flash` branches in class emission.** (2026-03-11)
-  `ClassDef.zero_initialized`, `ClassDef.needs_index_signature`, `MethodKind::StaticInit` all added.
-
-- [x] **Recover switch discriminant from chained ternary chains.** (2026-03-11)
-  `try_recover_switch_discriminant` + `extract_ternary_chain` in `ast_passes.rs`. Recovers
-  both literal constants (e.g. `"["`, `"]"`, `"|"` in Parser.ts) and non-literal expressions
-  (e.g. `Keyboard.UP`, `CockTypesEnum.ANEMONE`) as case labels. `JsStmt::Switch` cases are
-  `Vec<(JsExpr, Vec<JsStmt>)>` — case labels are arbitrary expressions, not just `Constant`.
-
-- [x] **Format `registerClassTraits(...)` as multi-line.** (2026-03-11)
-  Already implemented in `emit_flash_traits.rs` — one trait object per line with 2-space indent.
-
-- [x] **Separate `registerClass`/`registerClassTraits` into a companion file.** (2026-03-11)
-  `emit_class` writes registration calls to `traits_out` buffer; file-mode call site generates
-  `ClassName_traits.ts` companions with smart imports (registry lookup for in-module interfaces,
-  `external_imports` for runtime interfaces, disambiguated TS names). 429 companions emitted;
-  barrel exports include them. Scaffold tsconfig change still needed (TODO below).
-
-- [x] **Dead code in Parser.ts `recParser` — structurizer failure.** (2026-03-11)
-  Root cause: two bugs in `structurize.rs` when processing general loops (both BrIf targets
-  in the loop body).
-  1. `find_merge` computed the loop exit block (outside loop body) as the merge point for
-     in-loop branches, then `structurize_region(merge_block)` consumed it — adding it to
-     `emitted` so `structurize_loop`'s post-loop continuation found it already emitted.
-     Fix: reject merge points outside the loop body when inside loop body processing.
-  2. `loop_exit_shape` consumed multi-predecessor exit blocks (convergence points for
-     multiple break paths). Fix: require exactly 1 predecessor for the first block in
-     the exit chain.
-  Follow-up: 3 TS2304 (`v54` scoping) fixed in same session — extended
-  `compute_cross_scope_defs` to handle multi-use values, not just SE inlines.
-  Also still open: `Parser.ts:603–610` dead assignments in switch arms.
-
-## Flash Output Quality Audit (HIGH PRIORITY)
-
-Systematic audit of all remaining TS errors and emitted code quality. The CC project
-is the primary Flash test game. Current baseline: **15 TS errors** (was 30; fixed 15 via
-class coercion rewrite, type inference, XML→any mapping, universal index signatures).
-
-- [x] **Categorize all 30 remaining TS errors** — DONE 2026-03-12. Full per-error triage below.
-
-### Error Triage (30 errors, by category)
-
-**Game-author bugs (12 errors — leave as-is, these are correct diagnostics):**
-- TS2367 (6): Appearance.ts:1065 (`number === false`), JeanClaudeScenes.ts:283
-  (`!= "smooth" || != "latex"` — always true, should be `&&`), MinotaurKing.ts:249
-  (`!_orgasms !== 0`), Utils.ts:106 (`!typeof o[field] === "number"` — precedence bug),
-  Katherine.ts:3561 (`flags[FLAG > 10]` — comparison as index, should be `flags[FLAG] > 10`),
-  Appearance.ts:1065 (`skinType === false` — bool/number coercion)
-- TS2367 (2): CoC.ts:13871-3 (`0.0 !== 1/2/3` — dead code from constant folding;
-  investigate if this is a compiler bug vs dead branch)
-- TS1345 (1): Inventory.ts:337 (`!combatRoundOver()` — void tested for truthiness)
-- TS2339 (1): Parser.ts:714 (`arr.len` — typo, should be `.length`)
-- TS7053 (2): StatsView.ts:129 (`player[statName]` where statName is from a malformed array)
-
-**Emitter bugs (fixed):**
-- [x] TS2348 (2): CockTypesEnum.ts:55,59 — `this(this, ...)` was class coercion, not construction.
-  Fixed: `this(this, arg)` in static method → `asType(arg, ClassName)` via NullableCoerce cast.
-- [x] TS2417 (1): CockTypesEnum.ts:8 — WONTFIX. AS3/TS semantic gap: AS3 static methods don't
-  inherit, so subclass can have incompatible signatures. TS is correct to flag this.
-- [x] TS2538/TS2536 (5 of 7 fixed): UIComponent Dictionary bracket-notation fixed by teaching
-  type inference to resolve field types from qualified names on Dynamic base. Remaining 2:
-  BindingPane.ts (XML as index on Keyboard, not Dictionary) and Katherine.ts (boolean as index).
-- [x] TS2769 (2): StatsView.ts:84 — `.replace()` with numeric args. Fixed: Flash rewriter wraps
-  second arg of `.replace()` with `String()`.
-- [x] TS2345 (3): `.apply()` args typed as `any[]` not matching exact tuples. Fixed: cast
-  `.apply()` second arg as `any` in rewrite_this_to_prototype + generic rewrite_expr rule.
-  Also widened `int()` runtime function from `(x: number)` to `(x: any)` for AS3 semantics.
-
-**Remaining Flash errors (15 = 2 fixable + 13 game-author):**
-- [ ] TS2322 (1): CoC.ts:11059 — `XML` assigned to `string` field. AS3 implicit XML→string
-  coercion. `construct_string_coerce` only fires when result type is String; here it's
-  Struct("XML") because type inference can't see the assignment target type. Needs either
-  context-aware construct coercion or a post-emit rewrite.
-- [x] TS2538 (1): BindingPane.ts — FIXED 2026-03-12: XML/XMLList mapped to `any` in ts_type.
-- [x] TS7053 (2): StatsView.ts — FIXED 2026-03-12: needs_index_signature=true for ALL Flash
-  classes (AS3 allows bracket access on sealed classes too).
-- [x] TS7053 (1): BindingPane.ts — FIXED 2026-03-12: static index signature on Keyboard runtime class.
-- [ ] TS2322 (1): Appearance.ts:987 — `string` assigned to `never`. Game-author dead code:
-  outer `description === ""` makes inner `description !== ""` always false, TS narrows to `never`.
-
-**Game-author bugs (per Law 3 — preserve):**
-- TS2367 (8): constant-folded `0.0` comparisons (CoC.ts:13755-13758 — `damage = rand(4)` missing
-  in Misdirection block, game-author copy-paste error), boolean/string overlaps, `smooth`/`latex`.
-- TS2345 (1): Parser.ts:596 — `new Error(msg, textCtnt)` second arg is string, not ErrorOptions.
-- TS1345 (1): Inventory.ts:327 — void tested for truthiness.
-- TS2339 (1): Parser.ts:682 — `.len` on Array (should be `.length`, game-author typo).
-- TS2538 (1): Katherine.ts:3550 — boolean as index type.
-
-**Remaining audit items:**
-- [x] **Audit emitted code readability** — DONE 2026-03-12. Key findings:
-  - [x] Boolean return chains: `if (x) return true; else return false;` → `return x;` — DONE 2026-03-12 (`simplify_boolean_returns` pass, 208 simplified)
-  - [x] Double `String()` wrapping: `String(String(x))` → `String(x)` — DONE 2026-03-12 (`unwrap_coerce` in printer, then `string_method_return_type` in type_infer.rs: 258→231 String() calls, −27 redundant; 1 double-String remaining)
-  - [x] Redundant else after return — DONE 2026-03-12 (`hoist_else_after_terminal` pass, 560→50 instances, 91% reduction)
-  - Items correctly kept as-is: `== null` (AS3 loose equality, Law 3), `as any` on shims
-    (structural), concatenated string arrays (faithful to bytecode), `vN` names (from hasNext2
-    tuple unpacking — structural to AVM2 iteration model)
-
----
-
-## Session 2026-03-12 (session 7) — Type inference + readability + GML fixes
-
-**String method type inference (Flash readability):**
-- [x] Added `string_method_return_type()` to type inference — ECMAScript String prototype
-  methods now return correct types (replace→String, indexOf→Float, startsWith→Bool).
-  RedCastElim eliminates redundant Cast(String→String) after method calls.
-  Flash output: 258→231 `String()` calls (−27 redundant).
-
-**GML error reduction (Dead Estate 114→112):**
-- [x] `coerce_to_bool` constant folding: All constant literal types (Int, UInt, Float, Null)
-  now fold to Bool directly. Unwraps Coerce casts to reach inner literals. Fixes
-  `!(!16777215)` → `true`, `!(!0)` → `false`. −2 TS2872 "always truthy" errors.
-- [x] IR-level `Not` constant folding: Extended to handle Int/UInt/Float/String/Null operands
-  using JS truthiness rules (was Bool-only).
-- [ ] **~80 GMLObject→number errors NOT tractable via simple arithmetic widening** — see
-  updated notes in TS2345/TS2322/TS2365 item below.
-
-**GML error reduction continued (Dead Estate 112→100, session 8):**
-- [x] `coerce_bool_args` reverse direction: boolean→number coercion at runtime call sites.
-  Extended `is_already_boolean` to look through Cast(Coerce) wrappers. Added `may_produce_boolean`
-  for ternary branches. New helpers: `coerce_to_number`, `is_numeric_param`. −6 errors.
-- [x] Fixed `steam_file_read_buffer` return type in both `runtime.json` and `runtime.ts`
-  (was `boolean`, should be `number` returning buffer ID). −2 errors.
-- [x] Reordered extra passes: `GmlBoolArithCoerce` after `GmlLogicalOpNormalize`. LogicalOp
-  creates blocks that pass Bool values to numeric block params; BoolArithCoerce must run after.
-- [x] Fixed `coerce_bool_br_args`: use `value_types[param.value]` instead of stale `param.ty`;
-  always cast to `Float(64)` (printer has no handler for `Coerce(_, Int(64))`). −2 errors.
-- [x] Fixed `IntToBoolPromotion` internal sig demands: read `value_types[entry_param.value]`
-  instead of `sig.params` (sig not updated by CallSiteTypeFlow/ConstraintSolve). −2 errors.
-
-**GML error reduction continued (Dead Estate 100→98, session 9):**
-- [x] `GmlBoolArithCoerce` Pass 3: Bool values stored via SetField to known numeric fields
-  (GML built-in properties like `image_index`, `depth`, `speed` etc. + struct-defined numeric
-  fields) get Cast(Bool→Float(64), Coerce). Fixes `this.image_index = (y > threshold)`. −1 error.
-- [x] `GmlDefaultArgRecovery` DCE: after extracting sig defaults, replaces BrIf with
-  unconditional Br to continue block. Prevents IntToBoolPromotion from changing body constants
-  to boolean type when the sig default is numeric (was causing `argument4 = false` on number-typed
-  param). −1 error.
-- [x] `CallSiteTypeFlow` body-usage guard: skips narrowing when the callee body uses the param
-  as a collection (GetIndex or GetField "length"). Defensive — prevents future regressions from
-  narrowing array params to Float(64).
-- [x] **TS2304 loop-escaping values (9 errors → 0)**: FIXED. Root cause was NOT
-  `stack_effect()`/`compute_block_stack_depths` — it was Mem2Reg's Cytron-style phi placement
-  skipping single-predecessor loop exits (dominance frontier computation skips blocks with <2
-  preds). After CfgSimplify removes dead edges, self-loop exits have 1 predecessor, so no phi
-  is placed. Values defined inside the loop body are referenced directly from the exit block.
-  The linearizer scopes the defining `const` inside the while body, making it invisible after
-  the loop. Fix: detect loop-escaping values in `EmitCtx::new()` (find self-loop blocks, find
-  instruction results used in different blocks) and add their names to `shared_names` so the
-  existing hoisting mechanism emits `let name!;` at function scope. File:
-  `crates/reincarnate-core/src/ir/linear/emit.rs` lines 342-395.
-- [ ] **TS2339 .length on number (15 errors)**: 12 from `instancePlaceList3d` — local variable
-  `_meetingArray` (init noone/-4) resolved array writes to `self._meetingArray` instead of the
-  local. Local stays -4, function returns -4, callers get `number` return type. Root cause:
-  GML translator variable resolution maps `localvar[index] = value` to field writes instead of
-  local array creation. 2 from param narrowing (CallSiteTypeFlow body-usage guard doesn't follow
-  Alloc/Load chains). 1 from literal -4.
-
-**GML cross-object stacktop field access (Dead Estate 74→52, session 12):**
-- [x] **Skip PushI -9 sentinel for ref_type=0x80 cross-object stacktop**: Pattern is
-  `PushLoc target → PushI -9 → Push.v/Pop.v [ref_type=0x80]`. The -9 sentinel is
-  redundant; skipping it lets the stacktop handler pop the actual target instance.
-  Previous instruction check covers PushLoc, PushGlb, Push, PushBltn, PushI, Call,
-  CallV, Break (for pushref). −22 errors.
-- [x] **@@Global@@ + PushI -9 pattern (6 errors fixed)**: `Call @@Global@@` pushes
-  global scope, followed by `PushI -9`, then intermediate instructions (PushLoc for
-  array index, Push Int64 for enum IDs). Fix: track `global_scope_on_stack` flag set
-  by `Call @@Global@@` handler; when flag is set, unconditionally skip PushI -9.
-  Without skip, 2D array handler pops dim2=-9 (self-scope) and global scope orphaned
-  on stack. With skip, global scope lands in dim2 slot → dynamic-dim2 branch →
-  `setOn(global_scope, field, index, value)`. −6 errors.
-- [x] **instance_exists numeric object index (2 errors fixed)**: Widened runtime
-  `instance_exists` to accept `number` (object indices, sentinels like -4/noone).
-  Resolves numeric indices via `this.classes[target]`. −2 errors.
-
-**GML remaining errors (Dead Estate 5, session 21):**
-- [x] Shared blob arg ordering (2 TS2345): _init.ts `setInstanceFieldIndex` args swapped —
-  fixed: `preceded_by_dup` check replaces `stack.len() >= 2` heuristic for compound_2d_pending.
-  Dead Estate 8→6.
-- [x] With-body capture gap (1 TS2345): DoctorMenu.ts:76 `variable_instance_get(id, 0.0)` —
-  fixed: create alloc slots on-demand in with-body pre-store loop when CodeLocals is missing
-  (obfuscated GMS2.3+ games). Dead Estate 6→5.
-- ByRef capture gap (2 TS7053): OAnyaDoppelganger.ts:60,111 (`(-1)[0]`, `(-1)[int(sd)]`).
-  Root cause: local `csa` initialized to `-1`, then modified inside `with` block to an array.
-  IIFE ByValue capture means the modification doesn't propagate back to the outer scope — `csa`
-  stays `-1` after with-body completes. Investigated ByRef capture (session 22): stripping the
-  IIFE fails because Mem2Reg eliminates allocs whose only loads are capture values — the outer
-  function has no `let csa` declaration, so the closure body's `csa` reference is undefined.
-  Fix requires either (a) wrapper objects `{val: x}` with body rewriting, (b) preventing Mem2Reg
-  from eliminating capture-source allocs, or (c) post-with write-back via modified IIFE return.
-  All options are substantial; behaviorally the `-1` paths are dead code at runtime (wontfix).
-- CallSiteTypeFlow narrowing (1 TS2339): _init.ts:7721 (`argument1.length` on number — callers
-  pass numbers but body expects array; mixed usage)
-- strictNullChecks artifact (1 TS2345): OBossRushController.ts:273 (`[].push()` on `never[]`)
-- Unreachable code (1 TS7027): DiavolaEye.ts:81 (game-author infinite loop, wontfix)
-- [x] **TS2349 `int` shadows import** — fixed: `rename_shadowing_locals` in backend sanitize pass
-  renames local variables that collide with imported function names. Dead Estate 17→16.
-- [x] **TS2362 `instance_create_depth` return type** — fixed: method overloads with `any`
-  catch-all signature. `cls: any` (from `Foo as any`) resolves to `any` return, not `T`.
-  Dead Estate 16→15.
-- [x] **Bool-to-number coercion in call args** — fixed: Pass 4 in GmlBoolArithCoerce coerces
-  effectively-boolean call args to Float(64) when callee entry block param is numeric.
-  Uses `is_effectively_bool` to look through `Cast(Bool, Dynamic, Coerce)` chains.
-  AchievementTester.ts:43 fixed. Dead Estate 16→15 (net: compensates strictNullChecks +1).
-
-**Session 18 changes:**
-- [x] **strictNullChecks enabled**: `RegExp.exec()![i]` non-null assertion in Flash rewrite.
-  Flash 15→18 (+3 game-author), Dead Estate 15→16 (+1 shared blob `[].push(never[])`).
-- [x] **Bool-to-number call args**: GmlBoolArithCoerce Pass 4. Dead Estate 16→15 (−1).
-
-**Session 19 changes:**
-- [x] **Mixed-type arithmetic result sizing**: `translate_arithmetic_op` and
-  `translate_bitwise_cmp_op` now use `max(gml_slot_units(type1), gml_slot_units(type2))`
-  for result size. Fixes `Add.i[v]` producing 1-unit result when operand is Variable (4 units),
-  which corrupted Dup item counting. Dead Estate 15→13 (ObjSteamMusic draw_text fixed).
-- [x] **Runtime signature fixes**: `buffer_load_async` param order swapped to match GML
-  convention `(buf, path, offset, size)`. `buffer_save_async` param order fixed in
-  runtime.json. `steam_file_get_list` returns `any[]` with `{file_name, file_size}` structs
-  instead of `string[]`. `steam_music_set_volume` returns `number` (GML functions always
-  return a value). Dead Estate 13→8.
-
-**Session 20 changes:**
-- [x] **Type-width-aware block depth computation**: Rewrote `compute_block_stack_depths` in
-  `cfg.rs` to use `Vec<u8>` width stack instead of scalar `stack_effect` counter. Tracks
-  per-item byte widths for Dup backward-walk, `pushac_pending` for popaf pop count,
-  `global_scope_on_stack` for `@@Global@@` sentinel handling. Depth mismatches reduced
-  182→78 across Dead Estate.
-- [x] **func_ref_map resolution in cfg.rs**: `compute_block_stack_depths` used direct
-  `function_names[function_id]` to detect `@@Global@@` calls, but in GMS2.3+ shared blobs
-  `function_id` resolves to different names via direct lookup vs `func_ref_map` (absolute
-  address → FUNC index → name). Translation uses `func_ref_map`; cfg.rs now matches.
-  Also added previous-instruction guard to PushI -9 skip (matching translation).
-  Depth mismatches: 78→8. Function names added to depth mismatch WARN messages.
-- Remaining 8 mismatches: Barnacle::destroy (1), Barnacle::step_with (1),
-  CsCharacter::draw (1), DevTool::step (2), DiavolaEye::step_with (1),
-  FinalLock::step_with (1), Player::step (1) — all off by 1-3.
-
-**Baselines (with strictNullChecks):** Flash 18, Bounty 0, Dead Estate 5, Undertale 8.
-
-### Undertale quality sweep (2026-03-14)
-
-First TS check on Undertale (GMS1, 1731 .ts files). Initial: 4447 errors. After bool-cmp
-coerce fix (Pass 5 in GmlBoolArithCoerce): 3078.
-
-**Error breakdown (3078 remaining):**
-- TS2304 "Cannot find name" (~1200): missing runtime function stubs. Top functions:
-  `script_execute` (673), `move_towards_point` (89), `sprite_replace` (65),
-  `action_kill_object` (42), `tile_layer_shift` (24), plus ~50 other GML built-ins.
-  Fix: add stubs to GML runtime (`instance.ts`, `draw.ts`, etc.).
-- TS2339 "Property does not exist on type" (~800): `_rt` property access failures.
-  Class type resolution issues — objects accessing fields/methods on other objects where
-  the type system resolves to a numeric instance ID (Float64) instead of the class type.
-  Same root cause as Dead Estate's fixpoint TS2339 spike. CallSiteTypeFlow limitation.
-- TS2345 "Argument type not assignable" (~400): type mismatches at call sites, likely
-  cascading from the TS2339/TS2304 issues above.
-- TS7053 "Element implicitly has 'any' type" (~200): array/map indexing on wrong types.
-- Other (~400): miscellaneous type errors.
-
-**Chronicon**: YYC compiled (no CODE chunk). Cannot process — same as Katana Zero, Risk of Rain.
-
-**Session 23 progress (3078→80):**
-- Added 332 missing `function_signatures` entries to `runtime.json` (enables IntToBoolPromotion)
-- Fixed ClassRegistry::lookup to try sanitize_ident fallback (digit-prefix names like "6parent")
-- Added `RuntimeConfig::validate()` (RC0003 diagnostic) — hard-fails on function_modules/function_signatures mismatch
-- Fixed `parse_type_notation` to handle `"any[]"`, `"string[]"` array notation
-- Added ~300 runtime function implementations/stubs
-
-**Session 24 progress: 80→11 errors.**
-
-Session 24 fixes:
-- `coerce_bool_cmp_operands` rework: `bool === 0` → `=== false` (not `Number(bool) === 0`)
-- ~20 missing GML built-in function stubs added
-- `_init.ts` import fixes
-- `event_inherited()` → `super.collisionN(other)` forwarding (was missing `other` arg)
-- Removed `"other"` from introduced-names lists (`rename_shadowing_locals` was renaming it to `_other`)
-- `psn_init_np_libs` (0→3 params), `psn_init_trophy` (0→2 params), `action_previous_room` (1→0 params)
-- `draw_text*` text param: `string` → `any` (GML auto-converts to string)
-- `ini_close` return: `void` → `any` (GML allows `return void_expr`)
-- `psn_setup_trophies` return: `void` → `number`
-- Event method/field shadow fix: `this.create = 10` → `(this as any).create = 10`
-  (GML separates event handlers and instance variables into different namespaces,
-  TypeScript doesn't — typed method declaration shadows index signature)
-
-**Remaining errors (8) — all wontfix:**
-- TS7027 (6): unreachable code — game-author bugs
-- TS2322 (2): Sansshadowgen `y = comparison` (game-author `===` instead of `=`),
-  UndergroundExit `z = instance_create()` (game-author using built-in `z` to store instance)
+- [ ] **Engine truthiness folded with JS rules in core (Law 3, Law 2).** The 2026-03-12
+  log recorded "IR-level `Not` constant folding … using JS truthiness rules" as a fix. GML
+  truthiness is not JS truthiness: the GameMaker manual (Data Types) says a real number
+  `<= 0.5` is false and `> 0.5` is true, so in GML `!0.3` and `!(-4)` (noone) are `true`,
+  while JS gives `false`. Code applying JS truthiness to all engines' IR:
+  `transforms/const_fold.rs:375-382` (`"not"`: Int → `v == 0`, Float → `v == 0.0`),
+  `const_fold.rs:575-586` (`is_constant_truthy`, branch folding), `transforms/dce.rs:31-41`
+  (`is_truthy`); in the TS backend's GML rewrites, `rewrites/gamemaker.rs:2179-2207`
+  (`coerce_to_bool` / `try_const_truthiness`, and `!!x` for non-constants). GML
+  convert-to-Bool is a plain `Coerce` to `Bool` (`frontend-gamemaker/src/translate/ops.rs`
+  ~1072), so nothing carries GML's rule. Law 3: behavioural divergence for any GML value in
+  (0, 0.5] or negative. Law 2: core encodes one language's truthiness. **Open question:**
+  how per-engine truthiness is represented in IR so that core folding (and backends) apply
+  the source engine's rule. Not decided; any fix changes emit.
+- [ ] **Type escapes recorded as fixes (Law 4).** Still in code:
+  - AS3 `XML`/`XMLList` mapped to TS `any` (`backend-typescript/src/types.rs:38-39`,
+    `176-195`), added to silence TS2538/TS2322 for AS3's implicit XML→string coercion.
+  - GML event-method/field name collision emitted as `(this as any).create = 10`
+    (`rewrites/gamemaker.rs`, `7de841a6`) — GML keeps event handlers and instance variables
+    in separate namespaces; TS doesn't.
+  - `instance_create_depth` `cls: any` catch-all overload
+    (`runtime/gamemaker/ts/gamemaker/runtime.ts` ~1117).
+  **Open question:** how the TS backend represents AS3 XML's implicit string coercion and
+  GML's separate event/field namespaces without `any`. Not decided.
+- [ ] **[unverified] TS2322 CoC.ts:11059 — `XML` assigned to `string` field.** The XML→`any`
+  mapping above may have removed it. Needs
+  `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/flash/cc/reincarnate.json --filter-code TS2322 --filter-file CoC.ts`.
+- [ ] **[unverified] Parser.ts:603–610 dead assignments in switch arms** (Flash CC
+  `recParser`, 2026-03-11). Not re-checked.
+- [ ] **[unverified] TS2339 `.length` on number — `instancePlaceList3d` (Dead Estate).**
+  Local `_meetingArray` (init `noone`/-4) had its array writes resolved to
+  `self._meetingArray`, so the local stayed -4 and callers got a `number` return. Diagnosis
+  then: the GML translator maps `localvar[index] = value` to a field write. Not re-checked;
+  needs `emit --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --no-emit --dump-function instancePlaceList3d`.
+  (The other two cases in that entry blamed `CallSiteTypeFlow`, which no longer exists.)
+- [ ] **[unverified] `_init.ts:7721` `argument1.length` on number** — callers pass numbers,
+  body expects an array. Originally blamed on `CallSiteTypeFlow` (deleted); not re-checked
+  under `ConstraintSolveHM`.
+- [ ] **ByRef capture gap in `with` bodies (Dead Estate, OAnyaDoppelganger.ts:60,111).**
+  Local `csa` initialised to `-1` is reassigned to an array inside a `with` block; IIFE
+  by-value capture doesn't propagate it back. Session 22: stripping the IIFE fails because
+  Mem2Reg removes allocs whose only loads are captures. Recorded options: wrapper objects,
+  keeping capture-source allocs from Mem2Reg, or post-`with` write-back. Recorded as
+  wontfix because the `-1` paths are dead at runtime. [unverified] whether `4f7d332e`
+  (`with(self)` inlining) changed this.
+- [ ] **[unverified] Stack-depth mismatches (Dead Estate, session 20):** 8 remaining
+  (Barnacle::destroy, Barnacle::step_with, CsCharacter::draw, DevTool::step ×2,
+  DiavolaEye::step_with, FinalLock::step_with, Player::step), all off by 1–3. Not re-checked.
+- GMS1/GMS2 YYC builds (Chronicon, Katana Zero, Risk of Rain) have no CODE chunk — see the
+  "GameMaker YYC" row under Planned Engines.
 
 *Open threads from a previous session. Treat as starting context, not instructions — verify relevance before acting.*
 
