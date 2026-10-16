@@ -4,114 +4,112 @@
 
 ## Overview
 
-Suika2 is an open-source visual novel engine (MIT) by Keiichi Tabata, actively maintained. It uses a KAG-compatible `.ks` script format, which means the KiriKiri `.ks` parser from `reincarnate-frontend-kirikiri` should be directly reusable here. The main differences are in the tag set: Suika2 omits TJS2 and the full KiriKiri extension system, and defines its own tag library.
+Suika2 is a visual novel engine by Keiichi Tabata (MIT license per the README of the source mirror below).
 
-Notable properties:
-- Cross-platform (Windows, macOS, Linux, iOS, Android, Web)
-- Ships as a standalone executable alongside game data
-- Development mode uses plain files; distribution uses `.s2arc` archives
+**Source era.** Everything under Format and Runtime describes the source mirror [denisoa/suika2](https://github.com/denisoa/suika2), whose files are dated 2016–2017 (last push April 2017; README "Copyright (C) 2001-2017"). The newer upstream (github.com/suika2engine/suika2, suika2.com reference pages) was unreachable when this page was checked, so the format of later Suika2 versions is not covered and may differ. An earlier version of this page described Suika2 as KAG-compatible `.ks` with `.s2arc` archives and `%NAME` string variables; none of that matches the mirror's source.
+
+Notable properties (mirror README): runs on Windows, Mac, Linux and Android; draws with the CPU (SIMD-optimised) rather than GPU acceleration.
 
 ## Format
 
-### Archive: `.s2arc`
+### Archive: `data01.arc`
 
-Distribution packages use `.s2arc` (Suika2 Archive), a simple custom container. In development mode, assets and scripts are loaded directly from the filesystem. No encryption in the default toolchain. Extraction is straightforward — the format is documented in the Suika2 source.
+The packaging tool (`tool/package.c`) writes `data01.arc` from the directories `bg`, `bgm`, `ch`, `cg`, `cv`, `conf`, `font`, `se` and `txt`. Without an archive the engine reads those directories directly.
 
-### Script: `.ks` (KAG-compatible)
+### Script: `.txt` files under `txt/`
 
-Suika2 uses the same KAG tag syntax as KiriKiri2:
+Scripts are plain-text files in the `txt` directory (`SCRIPT_DIR`); the first one loaded is `init.txt` (`INIT_FILE`). The format is not KAG. `src/script.c` classifies each line by its first character:
+
+| First character | Line kind |
+|---|---|
+| `#` (or empty line) | comment, skipped |
+| `@` | command: name then space-separated positional parameters |
+| `*` | dialogue: `*name*message` or `*name*voice*message` |
+| `:` | label: `:NAME` |
+| anything else | message text |
+
+Excerpt from the mirror's sample `suika2/txt/init.txt`:
 
 ```
-*start
-@bg file=bg_room.png duration=1.0
-@ch position=center file=chara_normal.png duration=0.5
-Hello, world.
-@click
-@ch position=center file=none.png duration=0.5
-@bgm file=bgm01.ogg
-@goto target=*start
+@ch c suika.png 1.0
+@se suika.ogg
+@wait 2.0
+@ch c none 1.0
+
+:MENU
+@menu menu.png menu_selected.png START 27 485 317 193 LOAD 357 493 318 213 QUIT 678 492 315 191
+
+:START
+@se click.ogg
+@goto SCENE1
+
+:LOOP1
+@select L1_ADVANTAGE L1_ENV L1_NEXT 何が強みなの？ 動作環境は？ 次へ
 ```
 
-Syntax rules:
+Labels are written `:NAME` and referenced by the bare name (`@goto SCENE1`); `move_to_label` searches the current file's label list.
 
-- `*label` — entry point / jump target
-- `@tag param=value ...` — command on its own line (KAG `@` shorthand)
-- `[tag param=value ...]` — inline command tag (KAG bracket form)
-- Plain text lines — dialogue output
-- `@click` — wait for player click (equivalent to KAG `[l]`)
-- `@goto target=*label` — unconditional jump
-- `@gosub target=*label` / `@return` — subroutine call/return
-- `@if left=expr op=cmp right=expr label=*target` — conditional branch
-- `@set var=name val=expr` — variable assignment
-- `@load file=name.ks` — load another script file
+### Commands (`src/script.c` instruction table)
 
-Suika2's `@if` is notably simpler than KiriKiri's TJS2 `exp=` conditionals — it takes a three-operand form (`left`, `op`, `right`) rather than an arbitrary expression string. This makes expression lifting substantially easier: no expression language parser is needed.
+| Command | Parameters (`src/script.h`) |
+|---|---|
+| `@bg` | file, [span], [method] |
+| `@bgm` | file |
+| `@ch` | position (`b`, `l`, `r`, `c`), file (`none` clears), [span] |
+| `@click` | [optional parameter] |
+| `@wait` | span |
+| `@goto` | label |
+| `@load` | file (switch to another script file) |
+| `@vol` | stream, volume, [span] |
+| `@set` | lhs, op, rhs |
+| `@if` | lhs, op, rhs, label |
+| `@select` | label1, label2, label3, text1, text2, text3 |
+| `@se` | file |
+| `@menu` | background image, selected-state image, then up to four (label, x, y, w, h) |
+| `@retrospect` | image-menu variant (11–55 parameters) |
 
-Variables are named strings prefixed with `%` (e.g. `%SCORE`). Variable values are strings that are coerced to integers for numeric operations. There is no type system.
+There is no `@gosub` / `@return` and no call stack in this version.
 
-### Key Suika2 Tags
+### Variables
 
-| Tag | Purpose |
-|-----|---------|
-| `@bg` | Set background image with transition |
-| `@ch` | Show/hide character sprite at a layer position |
-| `@bgm` | Start/stop background music |
-| `@se` | Play sound effect |
-| `@vo` | Play voice audio |
-| `@click` | Wait for click |
-| `@skip` | Enable/disable skip mode |
-| `@menu` | Present a choice menu |
-| `@goto` | Jump to label |
-| `@gosub` / `@return` | Subroutine call/return |
-| `@if` | Conditional branch |
-| `@set` | Variable assignment |
-| `@load` | Switch to another script file |
-| `@video` | Play video |
-| `@shake` | Screen shake effect |
-| `@chs` | Multi-layer character show (extended form) |
+`@set` and `@if` operate on integer variables written `$N`, where N indexes `var_tbl[VAR_SIZE]` (`int32_t`, `VAR_SIZE` 1024; `src/vars.c`, `src/vars.h`). The right-hand side is an integer literal or another `$N`; `@set` also accepts `$RAND`. `@set` operators: `=`, `+=`, `-=`, `*=`, `/=`, `%=` (`src/cmd_set.c`). `@if` operators: `>`, `>=`, `==`, `<=`, `<`, `!=`, and a true comparison jumps to the label (`src/cmd_if.c`). The sample also uses `@goto $LOAD`.
 
 ## Runtime
 
-Sequential tag interpreter. Execution state:
+Sequential command interpreter over the parsed command array. Execution state:
 
-- Current script file and line position
-- A call stack for `@gosub`/`@return`
-- Named variable store (`%var` → string/int)
-- Visual layer state (background, up to 8 character positions, effects)
-- Audio state (BGM channel, SE channels, voice channel)
-
-`@click` suspends until player input. `@menu` collects choices and branches to the selected label. No coroutine or threading model — the interpreter drives display and audio synchronously, waiting on transitions before proceeding.
+- Current script file and command index
+- Integer variable table (`$N`)
+- Visual layer state (background; character positions back/left/right/center)
+- Audio state (BGM, SE, voice via dialogue lines)
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). The `.ks` parser from `reincarnate-frontend-kirikiri` is directly reusable — tag tokenization and attribute parsing are identical. A Suika2-specific IR emitter replaces the KiriKiri tag dispatch table.
+Full recompilation (Tier 2). No KiriKiri frontend exists and the format is not KAG, so there is no tokenizer to share; the line grammar above is simple enough for its own parser.
 
-1. Extract scripts from `.s2arc` (or read directly in dev mode)
-2. Parse `.ks` files using the shared KAG tokenizer
+1. Read scripts from `txt/` or extract them from `data01.arc`
+2. Parse each line by its first character
 3. Labels → IR function entry points
-4. `@goto` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `@gosub`/`@return` → `Op::Call` / `Terminator::Return`
-5. `@if` → condition eval (three-operand comparison) + `Terminator::BrIf`
-6. `@set` → `Op::Store` on named variable slot
-7. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Suika2.Output`) + `Yield` at `@click`
-8. `@menu` → `Op::Call` to e.g. `Suika2.ShowChoices` + `Yield` + branch on result
-9. Display/audio tags → `Op::Call` to frontend-registered engine-runtime functions
+4. `@goto` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open)
+5. `@if` → three-operand integer comparison (`Op::Call` to the `cmp_*` builtins) + `Terminator::BrIf`
+6. `@set` → `Op::Store` on the `$N` variable slot
+7. Dialogue and message lines → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Suika2.Output`) + `Yield` at waits
+8. `@select` / `@menu` → `Op::Call` to e.g. `Suika2.ShowChoices` + `Yield` + branch on result
+9. Display/audio commands → `Op::Call` to frontend-registered engine-runtime functions
 
-Because Suika2 uses a simple three-operand `@if` rather than TJS2 expressions, lifting conditionals is direct — no expression language parser is needed beyond basic integer comparison.
-
-## Relationship to KiriKiri
-
-The `.ks` file format is the same tag-based syntax. The KAG tokenizer in `reincarnate-frontend-kirikiri` should be extracted into a shared crate (or re-exported) so `reincarnate-frontend-suika2` can use it without duplicating parsing logic. The divergence point is the tag dispatch table: Suika2 uses its own tag set, and its `@if` has different syntax from KiriKiri's TJS2-based `[if exp="..."]`.
+Because `@if` is a three-operand integer comparison, no expression-language parser is needed.
 
 ## What Needs Building
 
-- [ ] `.s2arc` extractor
-- [ ] Suika2 tag IR emitter (reusing KAG tokenizer from `reincarnate-frontend-kirikiri`):
-  - `@bg` / `@ch` / `@chs` → `Op::Call` to `Suika2.Bg` / `Suika2.Ch`
-  - `@bgm` / `@se` / `@vo` → `Op::Call` to `Suika2.Bgm` / etc.
-  - `@click` → `Yield`
-  - `@menu` → `Op::Call` to `Suika2.ShowChoices` + `Yield`
-  - `@goto` / `@gosub` / `@return` / `@if` / `@set` / `@load` → IR control flow and variable ops
-- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Suika2.Output`, `Suika2.ShowChoices`, `Suika2.Bg`, `Suika2.Ch`, `Suika2.Bgm`, `Suika2.Se`, `Suika2.Vo`, `Suika2.Video`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
+- [ ] `data01.arc` extractor
+- [ ] Line parser (`#`, `@`, `*`, `:`, message)
+- [ ] IR emitter:
+  - `@bg` / `@ch` → `Op::Call` to `Suika2.Bg` / `Suika2.Ch`
+  - `@bgm` / `@se` / `@vol` → `Op::Call` to `Suika2.Bgm` / etc.
+  - `@click` / `@wait` → `Yield`
+  - `@select` / `@menu` → `Op::Call` to `Suika2.ShowChoices` + `Yield`
+  - `@goto` / `@if` / `@set` / `@load` → IR control flow and variable ops
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Suika2.Output`, `Suika2.ShowChoices`, `Suika2.Bg`, `Suika2.Ch`, `Suika2.Bgm`, `Suika2.Se`, `Suika2.Vol`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/suika2/ts/`)
   - Dialogue display with click-wait
   - Background and character sprite layers
@@ -121,5 +119,5 @@ The `.ks` file format is the same tag-based syntax. The KAG tokenizer in `reinca
 
 ## References
 
-- [Suika2 source (MIT)](https://github.com/suika2engine/suika2)
-- [Suika2 script tag reference](https://suika2.com/en/reference.html)
+- [Suika2 source mirror, 2016–2017 era (denisoa/suika2)](https://github.com/denisoa/suika2)
+- Newer upstream: github.com/suika2engine/suika2 and suika2.com/en/reference.html returned 404 when checked (2026-10-17); no replacement found.

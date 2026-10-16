@@ -17,18 +17,24 @@ main:
   jump other_scene
 
 other_scene:
-  set data.score += 10
-  talk player idle "Score: {data.score}"
+  add data.score 10
+  if (> $data.score 5):
+    talk player idle "Score: %{$data.score}"
 ```
+
+Syntax per the [Narrat docs](https://docs.narrat.dev):
 
 - Labels (`main:`, `other_scene:`) — scene/function entry points
 - `talk <character> <animation> "text"` — dialogue
 - `choice:` — branching choice block
 - `jump <label>` — unconditional jump
-- `set <variable> <value>` — variable assignment (supports `+=`, `-=`, etc.)
+- `set <variable> <value>` — variable assignment, written without `$` (`set data.day 3`); there is no `+=`/`-=`
+- `add <variable> <number>` — increment a numeric variable
+- `$data.x` — read a variable's value
+- Expressions are Lisp-style: `(> $data.day 2)`
 - `if <condition>:` / `else:` — conditionals
-- `run <label>` — subroutine call (returns)
-- Interpolation: `{data.varName}` in strings
+- `run <label>` — subroutine call (returns; `return <value>` can return a value)
+- Interpolation: `%{$data.varName}` in strings
 
 Variables live in a typed store (`data.*`, `skills.*`, `quests.*`). The engine is Vue 3 + TypeScript under the hood.
 
@@ -44,7 +50,7 @@ Full recompilation (Tier 2).
 2. Labels → IR functions; `jump` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `run` → `Op::Call`
 3. `talk` → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Narrat.Say`) + `Yield`
 4. `choice` → `Op::Call` to e.g. `Narrat.Choice` + `Yield` + branch on result
-5. `set` → `Op::Store` on typed global slots
+5. `set` / `add` → `Op::Store` on typed global slots
 6. String interpolation → IR string concat ops
 
 The format is simple and well-documented — this is one of the more tractable frontends.

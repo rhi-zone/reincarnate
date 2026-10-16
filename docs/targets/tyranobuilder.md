@@ -22,7 +22,7 @@ Hello, world.[l]
 - `[if exp="..."]` / `[elsif]` / `[else]` / `[endif]` — conditionals (expressions are JavaScript)
 - `[jump storage="scene02.ks" target="*start"]` — cross-file jumps
 - `[call storage="sub.ks" target="*label"]` / `[return]` — subroutine calls
-- Variables: `f.*` (file-persistent), `sf.*` (shared-persistent), `tf.*` (temp)
+- Variables: `f.*` (file-persistent), `sf.*` (shared-persistent), `tf.*` (temp), `mp.*` (parameters of the current macro call; `kag.js` `evalScript` / `embScript` bind `mp = this.stat.mp`)
 
 Expressions in `exp=` attributes are evaluated JavaScript — the TyranoScript interpreter calls `eval()` on them.
 

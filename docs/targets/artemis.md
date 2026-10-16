@@ -4,46 +4,44 @@
 
 ## Overview
 
-Artemis Engine is a proprietary Japanese visual novel engine developed by Feng. It is used across a significant portion of Feng's commercial catalog and has been licensed to other studios. Notable titles: Hatsukoi 1/1, Otoboku — Maidens Are Falling for Me! series, Nante Suteki ni Japanesque, and others.
+Artemis Engine is a proprietary Japanese visual novel engine. Its official page is [ies-net.com](https://www.ies-net.com/?page_id=24), which gives the developer contact as Mikage (mikage@ies-net.com). Notable titles (unverified): Hatsukoi 1/1, Otoboku — Maidens Are Falling for Me! series, Nante Suteki ni Japanesque, and others.
 
-Scripts are tag-based (broadly KAG-inspired in structure) but use Artemis-specific tags, and the distribution format uses `.paz` archives rather than `.xp3`.
+Scenario scripts are tag-based. For complex processing the engine embeds Lua, which the official page describes as a full embedded programming language. Assets ship in PFS archives.
 
 ## Format
 
-### Archive: `.paz`
+### Archive: PFS (`pf2` / `pf6` / `pf8`)
 
-Assets and scripts are packed into `.paz` (Paz Archive) files. The format is a custom binary container used by all Artemis Engine games. Encryption keys vary by game — some games use a fixed key embedded in the executable, others derive it from game-specific data. Several game-specific extractors exist; GARbro includes `.paz` support for known key variants.
+Assets and scripts are packed into PFS archives (GARbro [`ArcFormats/Artemis/ArcPFS.cs`](https://github.com/morkt/GARbro/blob/master/ArcFormats/Artemis/ArcPFS.cs), "Artemis engine resource archive"; extensions `.pfs`, `.000`–`.005`, `.010`). The signature is `pf` plus a version digit; GARbro opens `pf2`, `pf6` and `pf8`. In `pf8` archives the entry data is XOR-encrypted with a key that is the SHA-1 hash of the archive's own index, so no game-specific key is needed.
 
-### Script: `.asf` (Artemis Script File)
+### Script: `.ast`
 
-Scripts use an `.asf` extension. The format is a tag-based plaintext format superficially similar to KAG, but with an Artemis-specific tag vocabulary. The script is compiled into a binary form (`.asd` — Artemis Script Data) for distribution, so the workflow requires either finding `.asf` source (present during development) or reversing the `.asd` binary format.
+Scripts are `.ast` files in a Lua-table-literal syntax: `astver = <number>`, an optional `astname = "<string>"`, then `ast = { ... }` (the parser in [lifegpc/artemis_tools](https://github.com/lifegpc/artemis_tools), `src/parser.rs`).
 
-Syntax structure:
+The official page shows scenario tags in bracket form, for example:
 
 ```
-*scene_start
-#chara_show name=hero layer=1 x=320 y=100 file=hero_normal.png
-こんにちは。[l]
-#chara_hide layer=1
-#bgm file=bgm01.ogg
-[jump target=*scene_next]
+[lyc id=0 file=logo]
+[trans type=1 time=1000]
+[splay file=title time=1000]
 ```
 
-Elements (note: specific tag names vary by engine version and available documentation):
+How these bracket tags relate to the `.ast` table contents is not verified here.
+
+Elements below are unverified (carried over from an earlier draft that cited no source; that draft's `.asf`/`.asd` file types and `#tag` syntax have no supporting source and were removed):
 
 - `*label` — entry point / jump target
-- `#tag param=value ...` or `[tag param=value ...]` — command tags
 - Plain text — dialogue output accumulated until a wait
 - `[l]` — click-wait
 - `[p]` — page break
 - `[jump target=*label]` — unconditional jump
 - `[call target=*label]` / `[return]` — subroutine call/return
 - `[if exp="..."]` / `[else]` / `[endif]` — conditionals with expression strings
-- Variable syntax — believed to follow an `f.*` / `sf.*` / `tf.*` convention similar to KAG, but this varies by engine version
+- Variable syntax — unverified; an earlier draft assumed a KAG-style `f.*` / `sf.*` / `tf.*` convention
 
-**Note:** The Artemis script format is not publicly documented. The tag vocabulary below is based on observed behavior and community research, not an authoritative reference. Verification against actual game scripts is required before implementing.
+### Approximate Tag Set (unverified)
 
-### Approximate Tag Set
+Not derived from any source; kept only as a placeholder until checked against real `.ast` files.
 
 | Tag | Purpose |
 |-----|---------|
@@ -59,7 +57,9 @@ Elements (note: specific tag names vary by engine version and available document
 | `[call]` / `[return]` | Subroutine call/return |
 | `[if]` / `[else]` / `[endif]` | Conditional block |
 
-The expression language in `[if exp="..."]` attributes is not well-documented externally. It may be a simple arithmetic/comparison language or a more capable scripting system — this needs to be determined from `.asf` source or `.asd` disassembly.
+The expression language of conditionals is not documented externally. The engine embeds Lua (official page), but whether conditionals are Lua expressions has not been checked; this needs to be determined from `.ast` files.
+
+**OPEN: Lua as a source language.** Games can carry Lua code. Whether the frontend lowers that Lua to IR (a Lua frontend) or something else is undecided; it is not covered by the source-language questions in TODO.md.
 
 ## Runtime
 
@@ -75,11 +75,11 @@ Click-wait (`[l]`) suspends until player input. Page break (`[p]`) clears dialog
 
 ## Lifting Strategy
 
-Full recompilation (Tier 2). The tag-based syntax is structurally similar to KiriKiri/KAG — the KAG tokenizer from `reincarnate-frontend-kirikiri` may be reusable if the bracket tag syntax is identical. The primary unknowns are the `.asd` binary format and the expression language in `[if]` conditionals.
+Full recompilation (Tier 2). No KiriKiri frontend exists yet; whether a KAG tokenizer would apply depends on whether Artemis's bracket tag syntax matches KAG's, which is unverified. The primary unknowns are the `.ast` contents (tag vocabulary, how labels and control flow are encoded) and the expression language of conditionals.
 
-1. Extract assets and scripts from `.paz` archives (game-specific decryption key required)
-2. If `.asd` binary scripts: reverse the binary format to recover the tag sequence (structure is likely a serialized tag list with string pools)
-3. If `.asf` plaintext scripts are recoverable: parse using KAG-derived tokenizer
+1. Extract assets and scripts from PFS archives (`pf8`: XOR with the SHA-1 of the archive index, per GARbro)
+2. Parse `.ast` files (Lua-table-literal syntax, `astver` / `astname` / `ast`)
+3. Recover the tag sequence from the `ast` table (structure to be determined)
 4. Labels → IR function entry points
 5. `[jump]` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `[call]`/`[return]` → `Op::Call` / `Terminator::Return`
 6. `[if exp="..."]` → expression parse + `Terminator::BrIf` (requires understanding the expression language)
@@ -87,16 +87,16 @@ Full recompilation (Tier 2). The tag-based syntax is structurally similar to Kir
 8. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Artemis.Output`) + `Yield` at `[l]`/`[p]`
 9. Media and display tags → `Op::Call` to frontend-registered engine-runtime functions
 
-The `.asd` binary format is the main blocker. Without a format specification or a working disassembler, the extraction path requires binary reversing on a per-game basis. GARbro's source is the most likely starting point for `.paz` extraction.
+The meaning of the `.ast` table contents is the main unknown. GARbro's `ArcPFS.cs` is the reference for archive extraction; lifegpc/artemis_tools is a reference for the `.ast` surface syntax.
 
 ## What Needs Building
 
-- [ ] `.paz` extractor (game-specific decryption key discovery; GARbro source as reference)
-- [ ] `.asd` binary format reverse engineering and decoder
+- [ ] PFS extractor (`pf2`/`pf6`/`pf8`; GARbro `ArcPFS.cs` as reference)
+- [ ] `.ast` parser (Lua-table-literal syntax)
+- [ ] `.ast` table → tag sequence decoder
   - Tag sequence structure
-  - String pool layout
   - Expression encoding
-- [ ] Script parser / decoder → tag sequence
+- [ ] Lua handling (open; see above)
 - [ ] IR emitter:
   - Labels → functions
   - `[jump]` / `[call]` / `[return]` / `[if]` → IR control flow
@@ -115,11 +115,14 @@ The `.asd` binary format is the main blocker. Without a format specification or 
 
 ## Known Unknowns
 
-- The `.asd` binary format has no public specification — structure must be inferred from GARbro source or binary analysis
-- The expression language in `[if exp="..."]` is undocumented externally
+- The `.ast` table layout (beyond its surface syntax) has no public specification
+- The expression language of conditionals is undocumented externally
+- How embedded Lua is lifted (open)
 - Variable naming convention and scope (global/save-persistent/temp) is not confirmed
 - The tag set varies across engine versions; no authoritative tag reference exists
 
 ## References
 
-- [GARbro (archive extractor, includes Paz support)](https://github.com/morkt/GARbro)
+- [Artemis Engine official page](https://www.ies-net.com/?page_id=24)
+- [GARbro (archive extractor, includes PFS support)](https://github.com/morkt/GARbro)
+- [lifegpc/artemis_tools (`.ast` parser; unmaintained, points to msg-tool)](https://github.com/lifegpc/artemis_tools)
