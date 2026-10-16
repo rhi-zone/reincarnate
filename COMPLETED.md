@@ -41,10 +41,15 @@ Items resolved from TODO.md, moved here to keep the active list focused.
 - [x] **TypeInference: circular block params stay Dynamic** — Fixed. Forward
   pass skips Dynamic args during block-param join (line 628: `.filter(|ty|
   **ty != Type::Dynamic)`). Test `circular_block_params` passes.
+  [Annotation 2026-10-17: superseded. `type_infer.rs` and the TypeInference pass
+  were deleted in 485325d5 (HM solver); `Type::Dynamic` was removed in 5b14d1c6;
+  no `circular_block_params` test exists. Skipping `Dynamic` inputs at a join drops
+  evidence, which the current Law 4 prohibits. See TODO.md.]
 
 ## Completed Future Items
 
 - [x] Type inference pass — forward dataflow (refine `Dynamic` via propagation)
+  [Annotation 2026-10-17: superseded by the HM solver, 485325d5.]
 - [x] Receiver-aware method resolution (class hierarchy walk, unique bare name fallback)
 - [x] Redundant cast elimination pass (`Cast(v, ty)` → `Copy(v)` when types match)
 - [x] Coroutine lowering transform (IR coroutine ops → state machines)
@@ -59,6 +64,12 @@ Items resolved from TODO.md, moved here to keep the active list focused.
 - [x] Asset extraction pipeline (images, audio, fonts from SWF/etc.)
 
 ## Type System — Completed Items
+
+[Annotation 2026-10-17: the forward-dataflow `TypeInference`, `ConstraintSolve`,
+`ConstraintSolve2`, `CallSiteTypeFlow` and `CallSiteTypeWiden` passes described in this
+section (and `type_infer.rs` / `constraint_solve.rs` line references) were deleted in
+485325d5 and replaced by `constraint_solve_hm.rs`. `Type::Dynamic` was removed in 5b14d1c6.
+These items are historical; they do not describe current code.]
 
 - [x] Forward dataflow with fixed-point iteration
 - [x] Receiver-aware method resolution (class hierarchy walk)
@@ -265,6 +276,10 @@ GML bytecode starts all-Dynamic. With `function_signatures` (~160 stdlib),
 | `let: any` | 1736 → 8 | 2 |
 | `(): any` return types | 205 → 10 | 7 |
 | Total `: any` | ~1950 | 9 |
+
+[Annotation 2026-10-17: historical metric from the pre-HM pipeline. `Dynamic` → `any`
+emission no longer exists (`Value`/`InferVar` emit `unknown`); this count is not a
+current measurement.]
 
 ### Medium Priority (output quality)
 
