@@ -127,6 +127,20 @@ mod stress_tests;
 mod pipeline_order_tests {
     use super::*;
 
+    /// A pass disabled by the config must not be re-inserted by invalidation
+    /// expansion (Mem2Reg invalidates constant-folding, which
+    /// redundant-cast-elimination requires).
+    #[test]
+    fn skipped_pass_not_reinserted_by_invalidation() {
+        let config = PassConfig::from_skip_list(&["constant-folding"]);
+        let pipeline = build_pipeline(&config);
+        assert!(
+            !pipeline.pass_names().contains(&"constant-folding"),
+            "skipped constant-folding was re-inserted: {:?}",
+            pipeline.pass_names()
+        );
+    }
+
     /// Verify that the default pipeline produces the expected pass order,
     /// including automatic re-runs of ConstraintSolveHM and ConstantFolding
     /// (after Mem2Reg) via invalidation expansion.

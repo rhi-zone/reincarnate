@@ -163,14 +163,15 @@ impl TransformPipeline {
         descriptors: &[PassDescriptor],
         config: &super::config::PassConfig,
     ) -> Self {
-        let enabled: Vec<Box<dyn Transform>> = descriptors
+        let enabled_descriptors: Vec<&PassDescriptor> = descriptors
             .iter()
             .filter(|d| (d.config_enabled)(config))
-            .map(|d| (d.factory)())
             .collect();
+        let enabled: Vec<Box<dyn Transform>> =
+            enabled_descriptors.iter().map(|d| (d.factory)()).collect();
 
         let ordered = topo_sort(enabled, descriptors);
-        let expanded = expand_invalidations(ordered, descriptors);
+        let expanded = expand_invalidations(ordered, &enabled_descriptors);
 
         Self {
             transforms: expanded,
@@ -503,10 +504,13 @@ fn topo_sort(
 /// if any later pass R requires Q but Q does not appear between P and R,
 /// insert a fresh Q pass before R.
 ///
+/// Only passes in `enabled` are ever inserted: a pass the config disabled is
+/// never re-added by invalidation expansion.
+///
 /// Repeats until no more insertions are needed.
 fn expand_invalidations(
     mut passes: Vec<Box<dyn Transform>>,
-    descriptors: &[PassDescriptor],
+    enabled: &[&PassDescriptor],
 ) -> Vec<Box<dyn Transform>> {
     let mut changed = true;
     while changed {
@@ -535,12 +539,12 @@ fn expand_invalidations(
                 }
 
                 // Look up the factory for inv_name.
-                let Some(factory) = descriptors
+                let Some(factory) = enabled
                     .iter()
                     .find(|d| d.name == *inv_name)
                     .map(|d| d.factory)
                 else {
-                    // inv_name is not in the registry (disabled or unknown) — skip.
+                    // inv_name is disabled or unknown — never re-add it.
                     continue;
                 };
 
