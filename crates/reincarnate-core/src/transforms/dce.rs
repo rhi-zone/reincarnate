@@ -10,11 +10,12 @@ use super::util::{branch_targets, terminator_operands, value_operands};
 
 /// Dead code elimination transform — removes unused instructions and unreachable blocks.
 ///
-/// Four phases per function:
+/// Five phases per function:
 /// 1. Simplify constant branches (`BrIf`/`Switch` with known conditions → `Br`)
 /// 2. Mark reachable blocks via CFG walk from entry
 /// 3. Mark live instructions backward from side-effectful roots
 /// 4. Remove dead instructions and clear unreachable blocks
+/// 5. Remove dead block parameters from reachable blocks
 pub struct DeadCodeElimination;
 
 /// Build a map from ValueId → Constant for all `Op::Const` instructions.

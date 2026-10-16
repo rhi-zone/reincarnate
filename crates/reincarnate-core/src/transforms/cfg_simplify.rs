@@ -10,11 +10,12 @@ use super::util::{branch_targets, substitute_values_in_op, substitute_values_in_
 
 /// CFG simplification transform — removes redundant blocks and simplifies control flow.
 ///
-/// Four phases per function, iterated to a fixed point:
-/// 1. Forward empty blocks (blocks whose only instruction is an unconditional `Br`)
+/// Five phases per function, iterated to a fixed point:
+/// 1. Forward empty blocks (blocks with no instructions and an unconditional `Br`)
 /// 2. Merge blocks (single-predecessor blocks absorbed into their predecessor)
 /// 3. Eliminate trivial block parameters (all predecessors pass the same value)
 /// 4. Cleanup unreachable blocks (clear instructions and params)
+/// 5. Collapse a `BrIf` whose two targets are the same block into a `Br`
 pub struct CfgSimplify;
 
 /// Find all blocks reachable from the entry block via BFS.
@@ -327,12 +328,9 @@ fn merge_blocks(func: &mut Function) -> bool {
         if preds.get(&target_b).map_or(0, |p| p.len()) != 1 {
             continue;
         }
-        // Skip blocks that were already cleared by a previous iteration of this loop.
-        // A cleared block has no insts, no params, and a default terminator — but so does
-        // a legitimate Return(None) block. Use the predecessor map to distinguish: a cleared
-        // block's predecessor entry was already processed (no remaining edges to it).
-        // The simplest correct check: if A's Br is the only edge, B must be non-self
-        // (already checked above). The merge is always valid for any single-predecessor block.
+        // No skip for blocks cleared earlier in this loop is needed: the merge
+        // is valid for any single-predecessor B other than A itself (checked
+        // above).
 
         // Build substitution: B's param values → A's branch args.
         let b_params: Vec<ValueId> = func.blocks[target_b]

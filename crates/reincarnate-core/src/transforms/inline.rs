@@ -6,18 +6,17 @@
 //!
 //! The GML frontend registers runtime stubs (`string_length`, `dsin`, etc.)
 //! and attaches IR bodies to them via `register_runtime_bodies`. Without
-//! inlining, every call site emits as `string_length(s)` — a call to the
-//! handwritten runtime — rather than the direct expression the body encodes
-//! (e.g. `s.length`).
+//! inlining, every call site emits as a call to the runtime function rather
+//! than the operations its IR body consists of.
 //!
 //! # Algorithm
 //!
-//! For each function (caller) in the module:
+//! For each caller that is not itself registered in `module.runtime_registry`:
 //!   For each `Op::Call { func, args }` where the callee:
-//!     - is registered in `module.runtime_registry`
 //!     - has `inline_hint == InlineHint::Always`
 //!     - has exactly one block
 //!     - has a `Terminator::Return(Some(v))` (single-block, single-return)
+//!     - has parameter types exactly equal to the argument types
 //!   Inline the body:
 //!     1. Build a value map: callee param values → caller argument values.
 //!     2. Copy each instruction from the callee's block into the caller,
@@ -29,7 +28,7 @@
 //! The pass runs in a fixed-point loop until no more inlining occurs (handles
 //! chains where inlined bodies themselves contain inlinable calls).
 //!
-//! Multi-block callees are skipped — they are logged to stderr and not inlined.
+//! Multi-block callees are skipped silently and stay calls.
 //!
 //! # Placement
 //!
@@ -88,7 +87,7 @@ fn inline_function(caller: &mut Function, module: &Module) -> bool {
                     continue;
                 }
                 // Skip inlining if any argument type doesn't exactly match the
-                // callee's parameter type.  Mismatched types (e.g. Unknown where
+                // callee's parameter type.  Mismatched types (e.g. Value where
                 // String is expected) cause existing single-error call-site
                 // diagnostics to multiply into per-operation errors inside the
                 // inlined body — a net regression.

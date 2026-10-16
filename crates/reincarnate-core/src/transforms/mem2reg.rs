@@ -19,8 +19,9 @@ use super::util::{
 ///
 /// Two sub-passes:
 /// 1. Single-store promotion — fast path for allocs stored to exactly once
-/// 2. Multi-store SSA — full Cytron-style phi placement + rename for allocs
-///    with multiple stores across different blocks
+///    whose store dominates every load
+/// 2. Multi-store SSA — full Cytron-style phi placement + rename for every
+///    remaining promotable alloc with at least one store
 pub struct Mem2Reg;
 
 /// Promote alloc/store/load chains in a function.
@@ -266,7 +267,7 @@ fn promote_single_store(func: &mut Function) -> bool {
 }
 
 // -------------------------------------------------------------------------
-// Sub-pass 3: Multi-store SSA promotion (Cytron et al.)
+// Sub-pass 2: Multi-store SSA promotion (Cytron et al.)
 // -------------------------------------------------------------------------
 
 /// Info about a promotable alloc with multiple stores.
@@ -395,10 +396,12 @@ fn promote_multi_store(func: &mut Function) -> bool {
 
     // Step 3: Phi placement per alloc.
     for (alloc_idx, (ptr, info)) in alloc_infos.iter().enumerate() {
-        // Refine alloc type from stored values when the declared alloc type is Unknown.
-        // ConstraintSolve runs before Mem2Reg and may have narrowed stored value types
-        // to concrete types even when the alloc declaration remained Unknown (due to
-        // circular load-compute-store dependencies that TypeInference can't resolve).
+        // Refine the phi/sentinel type from stored values when the declared
+        // alloc type is `Value` or `InferVar`, using the value types
+        // constraint-solve-hm (which runs before Mem2Reg) assigned to the stored
+        // values. This is a type fixup outside the solver that resolves from
+        // partial evidence and widens mixed numeric stores to Float(64)
+        // (TODO.md).
         let effective_ty = if matches!(info.ty, Type::Value | Type::InferVar(_)) {
             let stored_tys: Vec<&Type> = info
                 .stores
@@ -487,8 +490,8 @@ fn promote_multi_store(func: &mut Function) -> bool {
         //
         // For numeric / Unknown types we use 0.0 rather than null so that any
         // arithmetic involving the sentinel (e.g. `null * 1.66`) is
-        // TypeScript-valid.  GML uninitialized variables are 0/undefined which
-        // coerces to 0 in arithmetic, so 0.0 is the semantically correct value.
+        // TypeScript-valid. What an uninitialized read evaluates to is
+        // engine-specific and not yet represented in the IR (TODO.md).
         let initial_value = {
             let sentinel_const = match &effective_ty {
                 Type::Bool => Constant::Bool(false),
@@ -578,13 +581,9 @@ fn promote_multi_store(func: &mut Function) -> bool {
         // Mark alloc dead.
         dead_insts.insert(info.alloc_inst);
 
-        // Transfer name from alloc pointer to first stored value.
+        // Transfer the alloc pointer's name to the initial (sentinel) value,
+        // unless that value already has a name.
         if let Some(name) = func.value_names.remove(ptr) {
-            if let Some(&(_, first_val)) = info.stores.first() {
-                let _ = first_val;
-            }
-            // Name goes to the initial value or phi — already handled above.
-            // If not yet set, put it on initial.
             func.value_names.entry(initial_value).or_insert(name);
         }
     }

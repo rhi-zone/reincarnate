@@ -5,8 +5,13 @@
 //! `Return(None)` terminator, and whose `specializations` table is non-empty.
 //!
 //! This pass runs after all optimization transforms (especially
-//! `BuiltinOverloadSelect`) and flags calls that could not be resolved to a
-//! typed variant because argument types remained `Unknown`.
+//! `BuiltinOverloadSelect`) and is meant to flag calls that could not be
+//! resolved to a typed variant. The diagnostic is error-severity (RC0005).
+//!
+//! It never fires in production: every function that has a non-empty
+//! `specializations` table also has an IR body (the GML `<op>_any` stubs,
+//! Flash `add_any`), so none matches the empty-body condition, and unresolved
+//! `_any` calls are not reported (TODO.md).
 
 use std::collections::HashSet;
 
@@ -17,7 +22,8 @@ use crate::ir::{Module, Op};
 use crate::pipeline::checker::{Diagnostic, DiagnosticCode, RcDiagnostic, Severity};
 use crate::pipeline::{Transform, TransformResult};
 
-/// `ValidateCalledStubs` — warns on surviving calls to unresolved `_any` stubs.
+/// `ValidateCalledStubs` — reports (error severity) surviving calls to
+/// body-less `_any` stubs that have specializations.
 pub struct ValidateCalledStubs;
 
 impl Transform for ValidateCalledStubs {
