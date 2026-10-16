@@ -124,7 +124,8 @@ following.
    - A location the source does not type is left untyped (`InferVar` with a
      unique id).
    - `Value` is written only for a genuinely dynamic producer: `json_parse`, a
-     reflective read with an unbounded name set (§5.8), or a value returned from
+     reflective read whose receiver is itself dynamic (§5.8; an unbounded-name
+     read on a known or open key set is not `Value`), or a value returned from
      code outside the analysed program.
 4. **Runtime coercions and checks as explicit, distinct ops.** A coercion is
    behaviour, not a type annotation [user]. Two examples:
@@ -545,9 +546,12 @@ Each case below has a fixed severity.
   body. The diagnostic names the location and the missing fact.
 - **A referenced location with no producer and no consumer requirement.**
   Nothing determines its type. The diagnostic names the location.
-  - The current `ValidateNoEscapedTypeVars`/RC0006 implements this today. It is
-    a mechanism, not the requirement.
+  - Nothing today distinguishes this case from other unresolved locations.
 - **An `InferVar` that survives inference.** This is a solver bug.
+  - The current `ValidateNoEscapedTypeVars`/RC0006 is this check: it flags any
+    `InferVar` left in value types, signatures or field types, whatever the
+    cause (missing producer, the `fresh_var()` id-0 aliasing of §2, a missing
+    fact). It is a mechanism, not the requirement.
 - **A conflict component that exceeds the solver budget.** See §8.
 
 **Warnings**
@@ -590,7 +594,7 @@ all-baseline typing is admissible.
 
 | Source | Result |
 |---|---|
-| GML `visible = false; visible = 0`, stored into a runtime `visible: Bool` | `0` encodes `false`, so it folds and nothing is inserted. Whether `Bool` is the right runtime signature depends on §10, item 1. |
+| GML `visible = false; visible = 0`, stored into a runtime `visible: Bool` | Where `0` encodes `false` (GM8; GMS [unverified], §3.8), it folds and nothing is inserted. Whether `Bool` is the right runtime signature depends on §10, item 1. |
 | A user var written `0`/`1`, tested only as a condition | `Bool` |
 | …plus one `flag * 10` | `Bool`, with `bool → number` at that one site |
 | …plus `json_stringify` of the struct holding it | The serialiser observes the field's kind. Either the field stays a number, or the serialiser gets `bool → number`; rule (1) decides. |
