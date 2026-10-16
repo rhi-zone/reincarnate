@@ -14,9 +14,30 @@ The design replaces the equality-unification solver. Older inference entries bel
 - datawin: GMS2.3+ code entry length cut at the next child's offset (`chunks/code.rs:113-135`) — parent code after the first child silently dropped (effect unverified on a real data.win).
 - Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`) — this includes every `Type::Value` slot of the GML builtin table, which `freshen_unknown_types_in_sig` (gamemaker `lib.rs:149`, `1319-1327`) rewrites to `fresh_var()` at registration, so all such builtin args/returns share `InferVar(0)`; conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
 
-**Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; integer recovery for engines whose numbers are doubles (§10.3 — needs a candidate source and a range/integrality analysis; until then such locations stay `Float`); exact-solver budget at corpus scale — measure once on one corpus when the solver exists; function duplication (§10.5 — whether per-type copies are ever more idiomatic; undecided, inference does not duplicate). §10.6 (code outside the analysed program) is out of scope.
+**Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; integer recovery for engines whose numbers are doubles (§10.3 — needs a candidate source and a range/integrality analysis; until then such locations stay `Float`); exact-solver budget at corpus scale — measure once on one corpus when the solver exists; function duplication (§10.5 — whether per-type copies are ever more idiomatic; undecided, inference does not duplicate; see D5 below). §10.6 (code outside the analysed program) is out of scope; see D7 below.
+
+**Owner decisions open in the design (D1–D7).** Each is marked `**OPEN (Dn)**` at the affected passages of `docs/design/type-inference.md` (e49bf072). None was chosen.
+- **D1 — Does inference read declarations at all?** §1 ("Declarations: evidence of intent only"), §3.5, §5.5 rule 2, §10 Nullability; CLAUDE.md Law 4. On 2026-10-16 the owner said a declared type is not fixed and that runtime-enforced declarations "are not type annotations"; fa8bfcd8 followed that (inference never reads annotations). a93ec049 then made declarations rule-2 tie-breakers without owner input and tagged it [user]. Open question: beyond the runtime-enforced coercion ops, are declarations rule-2 tie-break evidence, or not read by inference at all?
+- **D2 — What to emit when no named supertype passes all constraints.** §5.5 rule 3 (union fallback), §9 `scr_monstersetup` row; interacts with CLAUDE.md Law 4 ("then named types"). Owner (transcript 9e8bf1e4, 2026-04-25 15:09–15:10Z) rejected nearest common ancestor and union accumulation, and said "supertype is okay IF the supertype passes all constraints. but that has to include all e.g. field types". O1 option (c), a generated interface, was presented 2026-10-16 and not ruled on ("o1: not all options are equally valid"). Open question: union, generated interface, or something else? The code-side gap is recorded under "Call-site param type when callers disagree".
+- **D3 — Rule-5 tie severity.** §5.5 rule 5, §7 Warnings. The doc calls a rule-5 tie "a type the evidence did not decide", breaks it by IR order, and reports only a warning; CLAUDE.md requires error severity for every location inference could not resolve. Open questions: warning or error? Is an IR-order tie-break acceptable under "never resolve a type from partial evidence"?
+- **D4 — Is the rule-1 conversion count the owner's "majority wins"?** §5.5 rule 1 and CLAUDE.md Law 4 "Dropping evidence" bullet (the objective ranking; see "CLAUDE.md corrections pending user approval" below). Owner, transcript 75196e96, 2026-03-18 13:21Z: "i do think majority wins is correct fwiw, since occasionally there will be bugs". The pre-a93ec049 CLAUDE.md wording "never by vote, threshold" was assistant-written and removed in a93ec049; the owner did not ratify rule 1 afterwards. Open question: is fewest-inserted-conversions the intended conflict rule?
+- **D5 — Function duplication / monomorphization of program functions** (§10.5). Owner, transcript a588a269, 2026-03-28 12:03–12:06Z, about builtin overloads: "but even TS benefits from monomorphization...", "at least on paper i think, monomorphization would be the 'right' call for handwritten-looking code?". The doc had claimed the owner's stated preferences don't decide this. Open question: does that preference extend to splitting program functions per type?
+- **D6 — `noone` representation.** §9 `x = noone; x = instance_create(..)` row (it had stated "`-4` encodes null" as fact). O7 ("`noone`: `Null` or a numeric sentinel?") was put to the owner 2026-10-16 14:34Z, unanswered. `noone = -4` is sourced for GM8 only (OpenGMK `gm8emulator/src/gml/mappings.rs`, `NOONE: f64 = -4.0`). Open question: `Null` or a numeric sentinel? Related: the `noone`/`Option` question under "Instance-reference builtin params/returns now `Value`".
+- **D7 — Producers from code outside the analysed program** (§10.6). Owner, 2026-10-16 14:39Z: "o12: out of scope but ideally we should be purely 'native'/type-safe as much as possible". The doc assumes `Value` until this is designed. Open question: is `Value` acceptable as the interim rule?
 
 **IR changes the design needs:** `Instance(TypeId, args)`; persisted inferred type parameters (supersedes ADR 004's never-persisted rule for inferred parameters); frontend-declared conversion functions with inverse/injectivity metadata; consumer contracts stating what they observe.
+
+## CLAUDE.md corrections pending user approval (2026-10-17)
+
+The 2026-10-17 audit found CLAUDE.md passages that are wrong or state unsettled things as settled. A subagent may not edit CLAUDE.md; each change below needs the user's approval. Nothing here has been applied.
+
+- [ ] **Law 4 `visible` example stated as settled while the design marks it open (D1 in the CLAUDE.md audit).** CLAUDE.md:49 has the parenthetical "(GML `visible = false` / `visible = 0` is `Bool`, not `Bool | Float`)". `docs/design/type-inference.md:552` and §10 item 1 (:570-571) mark built-in `visible` normalisation [unverified]; the example was introduced by the assistant (transcript 3fcdbf71, 2026-10-16T15:20:57), not stated by the user. Proposed edit: delete that parenthetical, keep the principle. The GML fact itself is settled from runtime behaviour (design §10.1; "Design open items" above).
+- [ ] **Law 4 conflict-resolution objective has not been ratified (D2 in the CLAUDE.md audit).** CLAUDE.md:52: "Conflicting evidence is resolved by the design's stated objective (fewest inserted runtime conversions/checks/dispatches, then declarations, then named types, then specificity)". Added by a93ec049 (assistant-authored design §5.5). At transcript 3fcdbf71 2026-10-16T16:32:03 the assistant told the user that "CLAUDE.md now states a model that isn't settled yet"; the user's only replies on it were "does i = 0 not become false" and "irrelevant" (on the specificity tie case). No solver implements it. Proposed edit: mark the clause as not ratified. Open questions (user): should a Fundamental Law name this specific objective, or only point to the design doc? Is the §5.5 order right? Overlaps design D1 (declarations) and D4 (majority wins) above.
+- [ ] **Unresolved-inference requirement is only partly met by RC0006 (D3 in the CLAUDE.md audit).** CLAUDE.md:21 names `ValidateNoEscapedTypeVars`/RC0006 as the mechanism. Proposed edit: say RC0006 is a partial mechanism. The gaps are tracked under "`ValidateNoEscapedTypeVars` — source-location granularity" below.
+- [ ] **`Type::Value` example contradicts design §5.8.** CLAUDE.md:17 (the `Type::Value` paragraph) gives "`variable_instance_get` with a non-constant name" as a genuinely dynamic producer. `docs/design/type-inference.md` §5.8 (:521-540) and §3 item 3 (:126-130) say `Value` is written only for a reflective read "whose receiver is itself dynamic"; an unbounded-name read on a known or open key set is a dispatch over fields or a map component, "determinate, not `Value`". Open question: which is intended? If §5.8, the CLAUDE.md example needs rewording.
+- [ ] **Law 5: the `rt` dead-parameter elimination pass does not exist.** CLAUDE.md:55: "An optional dead parameter elimination pass removes `rt` from functions that never use it." No such pass is registered in `crates/reincarnate-core/src/transforms/mod.rs`; `dce.rs` (~226-342) removes only block parameters. Nothing in TODO.md or docs mentioned it; the sentence came in with `8371e1fa` (2026-04-10). Also: the Flash frontend gives translated functions no `rt` param at all (no `_rt` in `crates/frontends/reincarnate-frontend-flash/src`; partly tracked under "Flash runtime: module-level singletons"). Open question (user): is the pass planned work, or should the sentence be dropped? If planned it needs a design: where `rt` is removed (IR pass vs backend) and how call sites are rewritten.
+- [ ] **Crate prefix rule vs `datawin`** (CLAUDE.md:119). Tracked under "`datawin` crate name vs the `reincarnate-` prefix rule" in "Engine-Specific Logic in `reincarnate-core`".
+- [ ] **Edits F1 and F2, and exact wording for the three edits above.** The CLAUDE.md audit fixer produced proposed text for edits it called F1, F2, D1 wording, D2 marker and D3 wording. That text was given in its report to the orchestrator and was not in the TODO proposal file, so it is not reproduced here. It needs to be recorded here verbatim (or re-derived) before the user can approve it.
 
 ## Flash `add_any`: object-operand ToPrimitive ordering (Law 3 edge) (2026-07-03)
 
@@ -93,6 +114,13 @@ is open):
   of unresolved-inference diagnostics.
 - The pass `break`s after the first hit per function (`validate_no_escaped_type_vars.rs:132`,
   `:150`), so RC0006 counts are per-function, not per-location.
+- Emit is not blocked on Error-severity diagnostics, and the TS backend lowers `InferVar` to
+  `unknown` (`backend-typescript/src/types.rs:156`), so unresolved inference still reaches the
+  output silently. RC1001–RC1005 are filtered out of `check` (`reincarnate-cli/src/main.rs`
+  predicate at :621, filter at ~1140).
+- **Open questions (user):** should Error-severity pipeline diagnostics refuse emit? What
+  location granularity does the CLAUDE.md requirement need (per value, per source location)?
+  The CLAUDE.md:21 wording change is under "CLAUDE.md corrections pending user approval".
 
 ## Adjacent finding: `ValidateNoEscapedTypeVars` closes a previously-unenforced invariant
 
@@ -657,8 +685,10 @@ emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS b
   crate was "already named `reincarnate-datawin`". It is not:
   `crates/formats/datawin/Cargo.toml:2` has `name = "datawin"`. `02c1416a` added the prefix and
   `73c10a1f` removed it again on purpose (its TODO diff says "renamed from
-  `reincarnate-datawin` to `datawin`"), with no recorded reason. CLAUDE.md says "All crates
-  use the `reincarnate-` prefix". **Open question:** rename back, or change the rule?
+  `reincarnate-datawin` to `datawin`"), with no recorded reason. CLAUDE.md:119 says "All crates
+  use the `reincarnate-` prefix"; 7 of the workspace's 8 crates follow it. **Open question
+  (user):** rename back (e.g. `reincarnate-datawin`), or state `datawin` as an intended exception
+  in CLAUDE.md (e.g. a general-purpose format crate published on its own)?
 
 - [ ] **IR lacks aggregate constants — root cause of all "data file" pipeline bypasses.**
 
@@ -1258,6 +1288,18 @@ validated against `"frontend"` + `transforms::all_passes()` at `main.rs:2920–2
 `VALID_PASS_NAMES` was removed in `fb52795a`); `check` workflow and filters (`main.rs:154–166`).)
 
 - [ ] **TypeScript error archaeology tool** — No way to go from a specific TS error (file + line) back to the IR value that caused it. An `explain-error <file> <line>` subcommand could resolve the error back to the IR value ID and the GML bytecode offset that produced it.
+- [ ] **Complexity ratchet baseline is stale and the tool is not runnable here (2026-10-17).**
+  `.normalize/ratchet.json` (last changed `b71edda4`, 2026-06-05) lists five deleted files
+  (`call_site_flow.rs`, `call_site_widen.rs`, `constraint_solve.rs`, `constraint_solve2.rs`,
+  `type_infer.rs`) and omits `constraint_solve_hm.rs`, `builtin_overload_select.rs`, `inline.rs`
+  and `redundant_inherited_field.rs`. `normalize ratchet check` only re-measures entries already in
+  the baseline (`normalize-ratchet/src/service.rs:524-528`, normalize repo), so the main solver
+  is unchecked and the CLAUDE.md:68 workflow step currently checks nothing for it.
+  **Blocker:** `normalize` is not runnable: `~/git/rhizone/normalize/target/debug/normalize`
+  (CLAUDE.md:86) does not exist, `~/.local/bin/normalize` is a symlink to the missing
+  `~/.local/share/normalize/normalize`, and the project flake does not provide it. Needs a built
+  binary, then a baseline add/remove for the listed paths. Open question (user): is adding
+  `constraint_solve_hm.rs` at its current complexity acceptable as its baseline?
 
 ## API / Interface Tech Debt Audit (HIGH PRIORITY)
 
