@@ -820,6 +820,23 @@ emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS b
   and `module.object_names` / `module.sprite_names` / `generate_data_files` and the TS blob
   files (`data/objects.ts`, `data/asset_ids.d.ts`, `data/textures.ts`, …) go away.
 
+- [ ] **[unverified] TypeScript-diagnostic reasoning inside `ir/linear/` (Law 2).** An audit
+  subagent counted ~37 lines in `crates/reincarnate-core/src/ir/linear/` mentioning TS/TypeScript
+  diagnostics, plus `is_js_ident` (`ir/linear/mod.rs` ~286). Confirmed instances are tracked
+  separately: `ir/linear/emit.rs:305-309` (TS2739/TS2322, "Out-of-SSA coalescing" below), `:461`
+  (TS7052, Flash Dictionary entry above), `:690-702` (TS2571, SugarCube `Engine.new` cast under
+  "SugarCube Bare Identifier Call Resolution"), `:852` (TS2447, `bitand_bool_*`), `:874-887`
+  (TS1345, void conditions). Not audited item by item. Open question: which of the rest are genuine
+  TS knowledge in core versus comments only?
+
+- [ ] **Intra-workspace `path` dependencies vs the "No path dependencies in Cargo.toml" rule.**
+  Every workspace crate depends on its siblings by `path` (e.g.
+  `crates/frontends/reincarnate-frontend-twine/Cargo.toml:16` `reincarnate-core = { path =
+  "../../reincarnate-core" }`; the same pattern in the TS backend, TS checker, Flash and GameMaker
+  frontends, and the CLI). CLAUDE.md's rationale is that path deps "couple repos" and break
+  independent publishing. Open question (user): does the rule cover intra-workspace path
+  dependencies, or only paths into other repositories? If it covers them, every crate violates it.
+
 - [ ] **`Module` struct is a per-engine kitchen sink — Fundamental Law 1 violated.**
   `ir/module.rs` has 4 GML-specific fields (`room_creation_code`, `initial_room_name`,
   `sprite_names`, `object_names`, lines 507-521) and 4 Twine-specific fields
@@ -1742,6 +1759,12 @@ Re-audit 2026-10-17: most of the earlier partial list now has real implementatio
 - [ ] `directory_exists` (`runtime.ts:2829`, `badc4a4c`) — returns `false` ("no filesystem in
   browser; callers use this as a precondition guard"): a silent wrong answer against
   `docs/architecture.md:384`. Open question: was returning `false` an explicit user decision?
+- [ ] `tile_layer_delete` (`runtime.ts:4664`) — no-op
+- [ ] `tile_set_position` (`runtime.ts:4666`) — no-op
+- [ ] `camera_set_view_angle` (`runtime.ts:4976`) — no-op
+- [ ] `camera_set_view_target` (`runtime.ts:4984`) — no-op (also `_target: any`)
+  Open question for these four, as for the rest of this list: implement, or make them throw like
+  their getters (`camera_get_view_angle`/`camera_get_view_target`/`tile_*` now throw)?
 - [ ] `draw_path` (`runtime.ts:3160`) — `/* no-op: path system not implemented */`
 - [ ] `buffer_get_surface` (`runtime.ts:5027`) — `/* no-op — surface pixel readback not implemented */`
   (the other-docs audit listed these two as throwing; they are silent no-ops at HEAD.)
@@ -2820,6 +2843,14 @@ both since removed (HM solver 485325d5; Value/InferVar split).
   `emit/mod.rs:167`) wraps the `Engine.resolve` result in a function-type cast at emit time.
   This suppresses TS2571 but loses all argument and return type information — exactly the
   kind of emit-level cast that masks a real inference gap.
+  The same flag also drives a core branch that matches a SugarCube system name:
+  `crates/reincarnate-core/src/ir/linear/emit.rs:690-702` checks `system == "SugarCube.Engine" &&
+  method == "new" && self.config.cast_unknown_indirect_callee` and wraps a `Type::Value` callee in an
+  `Expr::Cast`, commented as avoiding TS2571 for `new (Engine.resolve("DateTime"))()`. That is a
+  Twine system name and a TypeScript-diagnostic motivation in core (Law 2), and the cast is a type
+  escape (Law 4). Open questions: should this cast be removed together with Phases A–C? Until then,
+  where does the engine knowledge belong (a frontend-provided IR fact vs a backend rewrite), and
+  what does Twine emit for a genuinely dynamic `new` callee? Needs a design decision.
 
   **Correct fix order**:
   - Phase A: recognize stdlib identifiers in `lower_oxc_expr` → `Identifier` arm and emit
