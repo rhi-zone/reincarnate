@@ -288,28 +288,32 @@ concern:
   the platform interface for I/O. It is standalone — usable independently of
   the recompiler pipeline.
 
-File layout:
+File layout (current; only TypeScript runtimes exist):
 
 ```
 runtime/
   flash/
-    ts/                    ← Flash replacement runtime (TypeScript)
-      flash/
+    ts/
+      flash/               ← Flash API shim (TypeScript)
         display.ts         ← MovieClip, Stage, DisplayObject, ...
         events.ts          ← EventDispatcher, Event subclasses
         text.ts            ← TextField, TextFormat, ...
         net.ts             ← URLLoader, SharedObject, ...
         utils.ts           ← ByteArray, Timer, Dictionary, ...
-      platform/
-        interface.ts       ← Platform interface (exported functions)
-        browser.ts         ← Browser implementation (Canvas 2D, fetch, ...)
-        null.ts            ← Null implementation (testing)
-    rs/                    ← Flash replacement runtime (Rust, future)
-      src/
-        display.rs
-        events.rs
-        ...
+        platform/          ← Flash-specific platform modules, one per concern
+          index.ts         ← re-exports from the per-concern modules
+          files.ts graphics.ts images.ts input.ts network.ts persistence.ts timing.ts
+      shared/platform/     ← shared platform modules (audio, graphics, images,
+                             index, input, persistence, timing)
+  gamemaker/
+    ts/shared/platform/    ← audio, graphics, images, index, input,
+                             persistence, system, timing, window
+  twine/
+    ts/platform/           ← audio, dialog, history, input, layout, persistence,
+                             save, save-ui, settings-ui, timing, ...
 ```
+
+There is no `interface.ts`, `browser.ts` or null/testing platform implementation, and no non-TypeScript runtime. The null platform described elsewhere in this document is not implemented.
 
 ### Pipeline with library replacement
 
@@ -378,6 +382,14 @@ drawing, audio playback, keyboard input, file access). It must be:
 ### Platform capabilities
 
 The platform interface is a **cross-language contract** — TypeScript, Rust, C#/Unity, SDL all implement the same conceptual interface. Names below are the canonical snake_case form; TypeScript implementations camelCase them. API surfaces use only primitive types (int, float, bool, string, opaque handles) — no language-specific types (`AudioBuffer`, `HTMLImageElement`) in exported signatures. Some functions are optional or have platform-specific implementations; unsupported calls must fail explicitly rather than silently no-op.
+
+> **Status: these tables are a specification, not a description of the implemented TypeScript platform modules, and the two disagree.** Open question — see TODO: "Platform capability tables vs implemented signatures". Known differences (`runtime/*/ts/shared/platform/*.ts`):
+> - Every implemented function takes a per-concern state object as its first parameter (`GraphicsState`, `AudioState`, `ImageState`, `InputState`, `PersistenceState`); the signatures below have none.
+> - `createLinearGradient` / `createRadialGradient` / `measureText` take a `canvas` argument; the tables have none (and `measure_text` says "no canvas needed").
+> - `drawImage` / `canvasToImage` use `ImageBitmap`, not `ImageHandle` — a language-specific type, contrary to the rule above.
+> - Persistence functions are named `initPersistence` / `storePersistence` / `fetchPersistence` / `removePersistence` / `listPersistenceKeys`; `requestPointerLock` takes an `HTMLCanvasElement`.
+> - Not implemented: `has_capability`; the Graphics 3D API in the tables (only an ad-hoc `initWebGL` exists in `shared/platform/graphics.ts`); `fetch_url` (Flash has a different `fetchResource` in `flash/platform/network.ts`).
+> - The rule "unsupported calls must fail explicitly" is currently violated: `setColorTransform` and `beginTextPath` have empty bodies in `runtime/{flash,gamemaker}/ts/shared/platform/graphics.ts` (see TODO: "Platform interface substrate").
 
 ### Capability query
 
@@ -797,6 +809,8 @@ Handles are typed opaque u32s — distinct types prevent mixing delayed/recurrin
 
 `request_frame` is the game loop driver — register once, fires every vsync until cancelled. The callback receives a monotonic timestamp so the loop can compute delta time without a separate call.
 
+> **Open question (see TODO: "request_frame: recurring or one-shot"):** the implementation does not match this. `requestFrame` in `runtime/{flash,gamemaker}/ts/shared/platform/timing.ts` is a one-shot `requestAnimationFrame` (its own docstring claims it recurs), and the only consumer (`runtime/gamemaker/ts/gamemaker/runtime.ts`) re-registers every frame, i.e. it relies on one-shot semantics.
+
 **Handle types**: `DelayHandle`, `RecurringHandle`, `FrameHandle` (all u32)
 
 | Function | Signature | Notes |
@@ -853,19 +867,22 @@ Minimal HTTP client. Sufficient for leaderboards, analytics, and asset streaming
 ### TypeScript: module re-exports
 
 ```typescript
-// platform/index.ts — resolved at build time
-export { setTransform, fillRect, drawImage, drawText, ... } from "./browser";
+// platform/index.ts — resolved at build time; one re-export block per concern
+export { initCanvas, createCanvas, createMeasureContext } from "./graphics";
+export { addCanvasEventListener, addDocumentEventListener, getCanvasBounds } from "./input";
+// ...
 ```
 
-The API shim imports platform functions directly:
+The API shim imports platform functions directly. The implemented signatures take a per-concern state object and the target canvas (e.g. `setTransform(state, canvas, a, b, c, d, e, f)` in `shared/platform/graphics.ts`); whether that state parameter is part of the cross-language contract is the open question noted under "Platform capabilities". Illustrative shape:
 
 ```typescript
-// flash/display.ts
-import { setTransform, fillRect, drawImage } from "../platform";
+// flash/display.ts (illustrative)
+import { setTransform } from "../platform";
 
 export class DisplayObject {
-    render(): void {
-        setTransform(this.transform.matrix);
+    render(gfx: GraphicsState, canvas: CanvasHandle): void {
+        const m = this.transform.matrix;
+        setTransform(gfx, canvas, m.a, m.b, m.c, m.d, m.tx, m.ty);
         // ... draw children
     }
 }
@@ -881,23 +898,26 @@ aliasing (Vite, webpack, esbuild all support this). No runtime cost.
 
 ### Relationship to current system traits
 
-The `system/` traits in `reincarnate-core` (Renderer, Audio, Input, SaveLoad,
-Timing, Ui) were designed as the platform interface but at the wrong
-abstraction level. `Renderer::draw_sprite()` assumes a sprite-based engine,
-but Flash uses a display list. `Ui::show_message()` is an engine-level
-concept, not a platform capability.
+The `system/` traits in `reincarnate-core` are currently: Audio, Dialog,
+Files, Graphics, Images, Input, Layout, Network, Persistence, SaveUi,
+SettingsUi, Timing (`crates/reincarnate-core/src/system/`). Commit c687b3dc
+renamed Renderer → Graphics and SaveLoad → Persistence, split Ui into
+Dialog / SaveUi / SettingsUi, and added Network, Images, Files and Layout.
 
-The platform interface should be redesigned as:
-- **Graphics** replaces **Renderer** — 2D drawing primitives, not sprite
-  operations. The display list is the API shim's concern.
-- **Audio** stays as-is — sound buffer management is platform-level.
-- **Input** stays as-is — key/mouse state is platform-level.
-- **Persistence** replaces **SaveLoad** — simpler key-value API without
-  serde dependency (serialization is the API shim's concern).
-- **Timing** stays as-is — frame pacing is platform-level.
-- **Ui** is removed — dialogue boxes and menus are engine-level, not
-  platform-level. Each engine's API shim implements its own UI system
-  using the graphics and input capabilities.
+Only the names changed; the abstraction level did not:
+- `Graphics` still has sprite-level methods (`draw_sprite`,
+  `draw_sprite_scaled`, `draw_sprite_rotated` in `system/graphics.rs`),
+  which assume a sprite-based engine, while Flash uses a display list.
+- `Persistence` still uses serde-generic `save<T: Serialize>` / `load`
+  (`system/persistence.rs`) rather than a key-value byte store.
+- No code outside `system/` uses these traits; backends resolve
+  SystemCalls through engine rewrites instead (see "SystemCall" below).
+
+> **Open question (see TODO: "UI concerns: platform interface or engine shim"):**
+> an earlier version of this section said Ui should be removed from the
+> platform layer (dialogue boxes and menus are engine-level). c687b3dc went
+> the other way, and the Twine runtime has `platform/{dialog, save-ui,
+> settings-ui, layout}.ts`. Which is intended is undecided.
 
 ## IR Design
 
@@ -1043,14 +1063,19 @@ See [Persistence & Saving](persistence.md) for the full design. Key points:
 
 - **Save state** (current moment) and **history** (undo stack) are separate
   concerns with independent persistence and retention policies.
-- The engine calls `commit(state)` after each transition; the platform handles
-  persistence strategy (when, where, how many copies).
+- In the Twine runtime, the engine calls `SaveManager.commit()` (no
+  arguments; state comes from the engine-supplied `SaveableState`,
+  `runtime/twine/ts/platform/save.ts`) after each transition; the save
+  layer handles persistence strategy (when, where, how many copies). The
+  Flash and GameMaker runtimes have no `SaveManager` yet.
 - Three composable axes: **state transforms** (what to save), **timing** (when
   to save), **backends** (where to save). Deployers compose these at init.
 - History supports **diff-based** (store only changed variables per transition)
   or **snapshot-based** (full clone) strategies, chosen per game's state size.
-- Default: continuous autosave with debouncing, upgrading every engine's
-  original save system.
+- Proposed default (design, not implemented): continuous autosave with
+  debouncing. Open — this changes observable save behaviour relative to the
+  source engine, which conflicts with Law 3; see TODO entry for
+  docs/persistence.md.
 
 ## Architecture Decision Records
 
