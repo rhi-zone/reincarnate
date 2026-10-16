@@ -15,6 +15,8 @@ WolfRPG stores game data in a `Data/` directory (or encrypted inside a `.wolf` a
 - **`SysDatabase.dat`** — system database (engine configuration, tile types, etc.)
 - **`UserDatabase.dat`** — user database (custom data tables used by game logic)
 - **`VariableDatabase.dat`** — variable database (named global variables)
+
+(Database file names unverified — they may instead be `DataBase.dat` / `CDataBase.dat` / `SysDataBase.dat`.)
 - **`Game.dat`** — project metadata (start map, starting position, window title, etc.)
 - **`.wolf` archive** — optional encrypted container: XOR-encrypted using DxLib's key scheme; all above files packed inside
 
@@ -82,7 +84,7 @@ Map each Wolf command ID to an IR operation. Engine operations lower to `Op::Cal
 - [ ] Event system (touch events, auto-run events, parallel events)
 - [ ] Dialogue box (character name, message text, next-page advancement)
 - [ ] Choice menu
-- [ ] Character movement (step-based, 4-directional)
+- [ ] Character movement (step-based, 4-directional — unverified)
 - [ ] Battle system (WolfRPG has a configurable turn-based battle engine stored in `SysDatabase`)
 - [ ] Picture layer (layered images with blending)
 - [ ] Screen effects (fade, flash, shake)

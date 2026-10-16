@@ -15,7 +15,7 @@ Both formats contain **locations** — named blocks analogous to rooms/passages 
 
 The `@qsp/converters` npm package provides documented read/write functions for both formats. The text format is fully documented in the QSP documentation.
 
-Games may embed images, sounds, and HTML in the location text.
+Games may embed images, sounds, and HTML in the location text. How embedded HTML is represented in IR and rendered by backends without an HTML surface is open (TODO.md).
 
 ## QSP-lang
 
@@ -73,7 +73,7 @@ Engine operations lower to `Op::Call` to FuncIds the frontend registers as QSP e
 
 ### Replacement Runtime (`runtime/qsp/ts/`)
 
-- [ ] Text output buffer (HTML-formatted)
+- [ ] Text output buffer (source text may contain HTML; representation open — see Format)
 - [ ] Action list (buttons/links)
 - [ ] Inventory panel
 - [ ] Image display

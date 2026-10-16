@@ -1,6 +1,6 @@
 # Ink (by Inkle Studios)
 
-**Status: Planned** — No implementation started. Web runtime already exists; primary value is extraction from host games.
+**Status: Planned** — No implementation started. Use case and priority are open (TODO.md): the earlier framing ("web runtime already exists; primary value is extraction from host games") centres on a web runtime already existing; how that framing fits the project Goal (any backend, no bundled interpreters) is undecided.
 
 ## Format
 

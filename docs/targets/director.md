@@ -63,7 +63,7 @@ ProjectorRays has decoded most of the opcode table for Director 6–11. Director
 - `if ... then ... else ... end if` → branch
 - Sprite property access (`sprite(1).locH`) → `Op::Call` to a Director engine-runtime function registered by the frontend, with the sprite/channel index as an argument (not `Op::SystemCall`, which is being eliminated — TODO.md "`Op::SystemCall` full elimination")
 - Cast member property access (`member("foo").width`) → external asset lookup
-- `global` declarations → module-level state
+- `global` declarations → mutable global state. Where mutable IR globals live is open: Law 5 requires all mutable runtime state on the root runtime instance, but the TypeScript backend currently emits `Module.globals` as top-level `let` (backends/reincarnate-backend-typescript `emit/mod.rs`) — see TODO.md.
 - `me` parameter → self reference
 
 ### Replacement Runtime (`runtime/director/ts/`)
@@ -94,7 +94,7 @@ Key APIs needed:
 - Database access
 - Custom drawing
 
-Xtras that are simple wrappers (INetURL for HTTP, FileIO for file access) can be shimmed. Heavy Xtras (video codecs) need platform-level support.
+Xtras are native code and cannot be lifted. How a movie's Xtra calls are handled — the Xtra's surface (e.g. INetURL for HTTP, FileIO for file access) implemented as engine-runtime functions, stubbed with a loud diagnostic, or rejected — is open (TODO.md, planned-engine open design questions). Heavy Xtras (video codecs) need platform-level support.
 
 ## Known Challenges
 

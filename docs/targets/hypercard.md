@@ -81,7 +81,7 @@ Since scripts are source text, we need a HyperTalk parser:
 - [ ] Field rendering (text display and input)
 - [ ] Message hierarchy (card → background → stack → global)
 - [ ] `answer` / `ask` dialogs
-- [ ] Sound playback (HyperCard sounds are 8-bit µ-law or SND resources)
+- [ ] Sound playback (HyperCard sounds are 8-bit µ-law or SND resources — unverified)
 - [ ] Painted graphics (1-bit bitmaps rendered via platform 2D graphics or converted to PNG)
 
 ---
@@ -92,7 +92,7 @@ Asymetrix ToolBook (1990s) is HyperCard's Windows equivalent, used heavily for e
 
 ### Format
 
-ToolBook uses `.tbk` files (the "book" container) and `.sbk` files (read-only "shipped books"):
+ToolBook uses `.tbk` files (the "book" container) and `.sbk` files (read-only "shipped books" — unverified):
 - Books contain **pages** (equivalent to HyperCard cards) and **backgrounds**
 - Object hierarchy: book → chapter → page → foreground/background groups → objects
 - **OpenScript** — ToolBook's scripting language (event-driven, message hierarchy like HyperTalk)
@@ -125,7 +125,7 @@ Key differences from HyperTalk:
 ## Known Challenges (Both)
 
 - **Resource fork** (HyperCard) — On modern systems resource forks are often stripped from files. HyperCard stacks distributed on CD-ROM may have intact resource forks; digital copies may not.
-- **XCMDs/XFCNs** — External commands are compiled 68k or PowerPC code. Cannot be lifted; must be shimmed or stubbed.
+- **XCMDs/XFCNs** — External commands are compiled 68k or PowerPC code. Cannot be lifted. Whether each XCMD/XFCN's behavior is implemented as engine-runtime functions, stubbed with a loud diagnostic, or rejected is open (TODO.md, planned-engine open design questions).
 - **QuickTime dependencies** — Many HyperCard stacks embed QuickTime movies; ToolBook books reference AVI/QuickTime files. Video assets need conversion.
 - **ToolBook format opacity** — Unlike HyperCard, ToolBook's binary format is poorly documented. Significant reverse-engineering effort required.
 

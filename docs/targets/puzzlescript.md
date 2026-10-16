@@ -1,6 +1,6 @@
 # PuzzleScript
 
-**Status: Planned (low priority)** — Already a web engine; the main use case is archival and offline hosting of existing games.
+**Status: Planned (low priority)** — No implementation started. Use case and priority are open (TODO.md): the earlier framing ("already a web engine; the main use case is archival and offline hosting") centres on a web runtime already existing; how that framing fits the project Goal (any backend, no bundled interpreters) is undecided.
 
 ## Background
 
@@ -8,7 +8,7 @@ PuzzleScript is an open-source browser-based puzzle game engine by Stephen Lavel
 
 ## Format
 
-PuzzleScript games are **plain text** — a single `.puz` file or inline text divided into labeled sections:
+PuzzleScript games are **plain text** — a single `.puz` file (extension unverified) or inline text divided into labeled sections:
 
 ```
 TITLE My Game
@@ -58,7 +58,7 @@ Key sections:
 - `LEVELS` — ASCII grid maps
 
 There is no binary format. Published games are typically hosted as:
-- The official editor URL with source encoded in the URL hash
+- The official editor URL with source encoded in the URL hash (unverified)
 - A self-contained HTML file with the source embedded and the engine bundled
 
 ## Runtime
@@ -91,7 +91,7 @@ Full recompilation (Tier 2). Parse the PuzzleScript source, compile rules to IR 
 2. Compile rules to IR — each rule is a function that pattern-matches cell bitmasks and applies replacements; the fixpoint loop is an IR loop
 3. Emit compact, fast rule functions through the selected backend, plus a thin runtime (renderer, input handler, level loader) built on the platform interface
 
-The rule matching semantics are formally specified and deterministic, making exact translation straightforward. The compiled output will be faster than the original engine's interpreted rule loop.
+The rule matching semantics are formally specified and deterministic, making exact translation straightforward. The compiled output will be faster than the original engine's interpreted rule loop. (Unverified: no formal specification is cited, and no performance comparison has been made.)
 
 **Note: engine-as-is option**
 The original PuzzleScript engine already runs in any browser. For one-off archival of an existing game, bundling the source + engine is trivial and needs no reincarnate frontend. But it ships the full original compiler at runtime, and the output isn't analysable or retargetable.
