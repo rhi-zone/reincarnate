@@ -234,17 +234,22 @@ This entry supersedes/refines the parametric-FunctionSig design notes in the ent
 *motivation and constraint-collector mechanics*; ADR 004 records the locked *encoding decision*.
 Do not delete that entry; the two are complementary.
 
-## Risk 2: Parent-level Unknown fields emit `: unknown` despite `RedundantInheritedFieldPrune`
+## Risk 2: Parent-level `Value`/`InferVar` fields emit `: unknown` despite `RedundantInheritedFieldPrune`
 
 `RedundantInheritedFieldPrune` prunes child fields that are redundant relative to an ancestor.
-It does NOT fix a field that is `Unknown` on the PARENT itself — those are separate
-inference-completeness gaps and emit `: unknown` on the parent class. Confirmed observed
-on Dead Estate: `declare height: unknown`, `declare maximumHp: unknown`, etc. on `WorldObject`.
+It does NOT fix a field that is unresolved on the PARENT itself — those are separate
+inference-completeness gaps and emit `: unknown` on the parent class. Observed on Dead
+Estate (not re-checked since the `Unknown` → `Value`/`InferVar` split, `7bd1b624`):
+`declare height: unknown`, `declare maximumHp: unknown`, etc. on `WorldObject`.
 
-These are genuine RC1001/RC1005 inference gaps; do not widen or suppress them.  Fix path:
-improve constraint inference so these fields resolve to concrete types.
-
-**`z` field fixed** — added to both `ensure_gml_object_struct` and `runtime.json type_definitions.GMLObject.fields` (commit `c60d3e06`).
+Which diagnostic covers these (the earlier "RC1001/RC1005" attribution was wrong): RC1001/
+RC1005 never inspect struct fields — they come only from Step 8 of the solver, which loops
+over each function's `value_vars` (`constraint_solve_hm.rs:1673-1720`), and RC1xxx is also
+filtered out of `check` output (`reincarnate-cli/src/main.rs:1140-1144`). Field types are
+checked only by `ValidateNoEscapedTypeVars`, and only for `InferVar` (RC0006). A field typed
+`Type::Value` gets no diagnostic at all; the TS backend prints both `Value` and `InferVar`
+as `unknown`. Whether a `Value` field with determinable producers should be loud is open.
+Do not widen or suppress; the fix path is inference that resolves these fields.
 
 **Deferred debt — `visible`, `persistent`, `alarm`, `solid` type disagreement:**
 `runtime/gamemaker/ts/runtime.json` declares `visible`, `persistent`, `alarm`, `solid` as
@@ -256,30 +261,18 @@ number|boolean vs numeric) is a modeling decision; fixing the runtime.json `unkn
 surface currently-masked errors.  Needs a deliberate pass with before/after error
 measurement, not a blind edit.
 
-## Phase 3: register stateful runtime functions with explicit `_rt` param 0 — DONE
-
-All ~1,000 stateful GML runtime functions now have `_rt` as param 0 in their registered
-signatures. `rewrite_stateful_calls` and the `stateful_names` set have been deleted from
-`crates/backends/reincarnate-backend-typescript/src/emit/rewrites.rs`. Call sites in
-`emit/class.rs` and `emit/mod.rs` have been removed. Law 1 and Law 5 violations are closed
-for game-to-runtime calls.
-
-### ~~Phase 3 follow-up: `prepend_rt_arg_to_free_calls` deletion~~ DONE
-
-### ~~Phase 3 follow-up: emit_function_imports_with_prefix `stateful_names_out` cleanup~~ DONE
-
 ---
 
 ## `Op::SystemCall` full elimination (HIGH PRIORITY)
 
-`Op::SystemCall` currently remains in the IR because Flash and Twine frontends still use it. The GML migration (Phases 1–4 of IntrinsicKind elimination) leaves it in place. It must be eliminated from all frontends before the IR is clean.
+`Op::SystemCall` (`ir/inst.rs`) remains in the IR because the Flash and Twine frontends still create it; GML no longer does (IntrinsicKind deleted in `b1a99833`). It must be eliminated from all frontends before the IR is clean.
 
-- **Flash/AS3:** `Op::SystemCall` is used for virtual dispatch patterns and DOM/AVM2 calls. These must become `Op::Call { func: FuncId, args: [receiver, ...] }` where receiver is explicit arg 0. Real virtual dispatch needs a proper dispatch key (vtable slot / method FuncId), not `method: String`.
-- **Twine (SugarCube):** Uses `Op::SystemCall` for engine hooks (`SugarCube.Engine.*`). Must become ordinary `Op::Call` to typed FuncIds registered by the Twine frontend.
+- **Flash/AS3** (`frontend-flash/src/translate.rs`, 48 `system_call` sites): carries AVM2 runtime operations — systems `Flash.Scope`, `Flash.Class`, `Flash.Object`, `Flash.Iterator`, `Flash.Memory` (domain-memory load/store/sxi), `Flash.XML`, `Flash.Exception`, `Flash.Utils`. These become `Op::Call` to FuncIds registered by the Flash frontend. Virtual dispatch is not a SystemCall: it is `Op::MethodCall` (`fb.call_method`), whose `method: String` problem is tracked under "Incremental Rewrite Plan" Phase 3.
+- **Twine:** SugarCube (`sugarcube/translate.rs`, 96 sites; systems `SugarCube.Engine`, `.Output`, `.State`, `.Navigation`, `.Widget`, `.Setup`, `.DOM`, `.Input`, `.Audio`) and Harlowe (`harlowe/translate.rs`, 122 sites; `Harlowe.Engine`, `.H`, `.State`, `.Navigation`, `.Audio`), plus 2 sites in `twine/lib.rs`. Must become ordinary `Op::Call` to typed FuncIds registered by the Twine frontend.
 
-Until `Op::SystemCall` is gone from all frontends, the IR carries engine-specific calling-convention knowledge in core. The linear emitter's `Expr::SystemCall` branch and `build_intrinsic_calls_map` are both dead weight.
+Until `Op::SystemCall` is gone from all frontends, the IR carries engine-specific calling-convention knowledge in core. `Expr::SystemCall` lowering (`ir/linear/emit.rs`, the `Op::SystemCall` arm) is live — it handles every Flash/Twine SystemCall — and contains engine-name branches (`SugarCube.Engine`, `Flash.Object` rewrites); it can be removed only after the op is gone. Already dead now (removal does not change emit): `LoweringConfig::intrinsic_calls` (`pipeline/config.rs:302`, only ever initialised empty at :340/:361, still read at `linear/emit.rs:1469-1474`) and the `intrinsic_calls` parameters of `emit/imports.rs` (:254, :666), plus comments claiming the map is populated (`emit/class.rs:174,712`, `emit/mod.rs:1571`). `build_intrinsic_calls_map` no longer exists (`b1a99833`).
 
-**Blocked on:** Flash and Twine frontend migration (separate scope from GML IntrinsicKind work).
+**Blocked on:** Flash and Twine frontend migration.
 
 ## Engine-Specific Logic in `reincarnate-core` (HIGH PRIORITY — MUST FIX BEFORE FURTHER INFERENCE WORK)
 
