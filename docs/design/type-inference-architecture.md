@@ -633,9 +633,12 @@ any global or field and define classes. §12.2 adds the boundary that requires.)
   - Following the user's "if it doesn't [have a callsite], it's dead code", an uncalled function
     either isn't emitted or carries its declared signature.
 
-**R9 — Declared types are fixed producers.**
+**R9 — Declared types.** *(Superseded by §13.2's rewrite. Annotations are not type sources.
+Runtime coercions and checks at typed boundaries are explicit IR ops whose results are
+producers. Compiler-verified judgments resolve representation only. The original text below
+treated declarations as fixed producers; that is wrong.)*
 - *Why:* AS3 declares field, parameter and return types.
-- *Rules:*
+- *Original rules (superseded):*
   - A declared parameter type is what the parameter holds inside the body. Arguments that
     violate it surface in the target checker (L4b).
   - Declared fields and returns likewise.
@@ -1448,12 +1451,14 @@ where they changed the answer are noted.
   it".
 - The ban's wording (`4ead53cd`) was written by the assistant and accepted without comment.
 
-The user's later requests ask for use-adjacent information, and were never reconciled with the
-ban:
-- builtin signatures as "a source of type information … because bidirectional" (Mar 29);
-- "used in arithmetic → propagate the numeric constraint all the way back to the function", but
-  "it MUST be gml specific and therefore not in core" (Apr 10);
-- "supertype is okay IF the supertype passes all constraints" (Apr 25).
+Older messages in the history (Mar–Apr, several design iterations ago) touched use-adjacent
+information:
+- builtin signatures as a type source (Mar 29);
+- arithmetic-use propagation, "gml specific and therefore not in core" (Apr 10);
+- a supertype that "passes all constraints" (Apr 25).
+
+These are history, not current requirements. The design below rests on its own derivation. The
+Apr 25 rule is adopted where it applies (§13.3).
 
 **Derivation.** A type may be derived only from what the **source language's semantics
 guarantee** about a value, at the program point where it is guaranteed. That gives three
@@ -1464,13 +1469,18 @@ consequences:
      string at its definition asserts something the program doesn't guarantee. It would also
      erase the violation Law 4 requires to surface.
    - So the use is a check. The target checker performs it (L4b).
-2. **A runtime-enforced check or coercion at a use types only what comes *after* it.**
-   - It types the receiving slot (a coercing store: an AS3 typed parameter or slot, a GML
-     builtin variable with an engine-enforced type). That is forward.
-   - It also types the value on the continuing path past a check that raises (a flow-sensitive
-     refinement, §7).
-   - It never types the value at its definition, because on the failing paths the error must be
+2. **A runtime coercion or check is behaviour, so it is an explicit IR op, never an annotation.**
+   - The frontend lowers it at the boundary where the runtime performs it:
+     - the coercing store to an AS3 typed parameter or slot;
+     - the store to a GML builtin variable with an engine-defined type;
+     - a `checkcast`.
+   - The op's result is an ordinary producer, typed by the op.
+   - A check's passing edge carries the refined value (§7).
+   - Nothing types the value at its *definition*, because on the failing paths the error must be
      preserved (Law 3).
+   - *(Revised twice. The first draft allowed enforced checks "at a use" without restriction. A
+     later draft said "enforced declarations contribute transfer functions", which made the
+     annotation the source. Per the user, these "are not type annotations".)*
    - *(Corrected: the first draft allowed enforced checks "at a use" without this restriction,
      which contradicted point 1.)*
 3. **A statically typed source's compiler-verified judgments may resolve *erased representation*,
@@ -1483,11 +1493,11 @@ consequences:
    - They may not narrow or widen the producer set:
      - A use is an upper bound (`Derived` passed as `Base`), not the value's type.
      - Under raw types and unchecked casts (heap pollution), cells hold what was actually
-       written, and the `checkcast` at the read stays a runtime check by point 2.
+       written, and the `checkcast` at the read stays an explicit check op by point 2.
    - This is O15's ruling.
    - **AS3 is not in this category.** Non-strict ABC is not compile-checked, and the ABC doesn't
-     record the mode. So AS3 typed contexts fall under point 2 (coercion at the receiver), not
-     point 3. *(Corrected from the first draft.)*
+     record the mode. So AS3 typed contexts fall under point 2 (explicit coercion ops at the
+     receiver), not point 3. *(Corrected from the first draft.)*
 
 **Resolution.**
 - The ban stands for its actual purpose.
@@ -1497,14 +1507,14 @@ consequences:
   - consumer typing;
   - IntToBool demand tracing.
 - The Apr 10 "trailing return 0" stands, because it is GML fall-through *semantics*, a producer.
-- The Apr 10 use→definition propagation and the "bidirectional" builtin-signature-as-source
-  request are **declined**, even in the frontend. §13.8 explains why.
+- Builtin and operator information enters on the producer side: return types, container cells,
+  explicit coercion ops, per-call-site summaries (§13.8). Nothing enters from uses.
 - Proposed CLAUDE.md Law 4 text, for the user to adopt (this task does not edit CLAUDE.md):
 
-  > Prohibited: deriving a value's type at its definition from downstream uses. A runtime-enforced
-  > check or coercion types only the receiving slot or the continuing path. A statically checked
-  > source's compiler-verified judgments may resolve erased representation but never choose
-  > among or override the producer-derived type.
+  > Prohibited: deriving a value's type from downstream uses, or from type annotations. Runtime
+  > coercions and checks are behaviour and appear in the IR as explicit ops whose results are
+  > ordinary producers. A statically checked source's compiler-verified judgments may resolve
+  > erased representation but never choose among or override the producer-derived type.
 
 ### 13.2 Declarations in statically typed sources (O14, O15; rewrites R9)
 
@@ -1523,22 +1533,36 @@ consequences:
 All of this is readable by the frontend. The IR can express it once `Null` (and `Undefined`,
 §13.6 O16b) are scalar producers and `Option`/`T | null` is an extraction form.
 
-**Derivation.** A declaration is split by what the runtime *enforces*:
+**Derivation.** A type annotation is never a type source. What a runtime *does* at a typed
+boundary is behaviour, and behaviour is lowered into the IR as explicit ops. *(Revised per the
+user's reply: enforced coercions "are not type annotations".)*
 
-- **Enforced parts are transfer functions on incoming flows, by §13.1 point 2.**
-  - AS3 coercions on store: `"5"` passed to `x:int` *is* 5; null into `Number` is NaN;
-    `undefined` into `Object` is null.
-  - Class-type checks by the AS3 runtime and the CLR verifier/casts, and by the JVM for
-    *class* types.
-  - **Not** JVM interface types: the type-checking verifier treats them as `Object`.
-  - **Not** JVM boolean/char/short before SE 9: they are int-category.
-  - *(Corrected from the first draft, which overstated the JVM.)*
-  - Ignoring enforced coercions would infer the wrong type (`x: string`). That is why
-    declarations aren't simply discarded.
-- **Compiler-verified static judgments** resolve representation only (§13.1 point 3, O15).
-- **Unenforced parts are not type sources.** Nullability annotations, AS3 `*`, JVM interface
-  types and erased generic arguments beyond representation all fall here. Inside the closed
-  world, producers decide.
+- **Runtime coercions are explicit IR ops, lowered by the frontend.**
+  - Examples: AS3 `"5"` passed to `x:int` *becomes* 5; null stored into `Number` becomes NaN;
+    `undefined` stored into `Object` becomes null.
+  - The frontend emits a `Coerce` at each boundary where the runtime performs the conversion:
+    - a coercing parameter is coerced in the callee's entry block, which covers every call path
+      including dynamic dispatch, `apply` and runtime callbacks;
+    - a coercing slot is coerced at each store;
+    - a coercing return is coerced at each `Return`.
+  - The `Coerce` op's result is an ordinary producer, with a type given by the op's own transfer
+    function, exactly like any other `Cast`.
+  - The annotation on the slot contributes nothing to inference. If the frontend fails to emit
+    the coercion, that is a translation defect (Law 3), not something inference papers over.
+- **Runtime checks are explicit IR ops too.** An AS3 class-typed slot or argument raises
+  `TypeError` on a mismatching value, and the JVM/CLR raise on `checkcast`/`castclass`. These
+  lower to a check whose failing edge raises. The value on the passing edge is refined (§7) by
+  the check op, not by the annotation.
+- **Load-time verification is not a runtime op and adds nothing.** The JVM/CLR verifiers reject
+  ill-typed bytecode before it runs, so a verified closed program's producers already satisfy
+  it. Interfaces and pre-SE 9 boolean/char/short are not checked at all; they are int-category.
+  *(Corrected from the first draft, which overstated the JVM.)*
+- **Compiler-verified static judgments** resolve representation only (§13.1 point 3, O15). They
+  are facts about the source program's typing, used to pick a representation for what producers
+  already determine.
+- **Annotations without behaviour are inert.** That covers nullability annotations, AS3 `*`, JVM
+  interface types and erased generic arguments beyond representation. Inside the closed world,
+  producers decide.
   - An oblivious "nullable" field with no null producer is non-null for this program. That is
     exact, because in oblivious code "nullable" was missing information, not a claim.
 - **Boundaries with no body.**
@@ -1548,6 +1572,9 @@ All of this is readable by the frontend. The IR can express it once `Null` (and 
   - An oblivious third-party declaration with neither: nullable, which is the sound reading.
   - An annotated (C# 8+, JSpecify) third-party declaration: its annotation is that library's
     contract and is used as the producer.
+  - This is not an annotation acting as a type source on analysed code. Code outside the
+    analysed program has no IR, so its documented contract *is* the description of what it
+    produces.
 - **Default-initialised fields.**
   - The default (null, 0, NaN, false, undefined) is a producer exactly where a read can happen
     before every write: lazy-init tests, virtual calls from base constructors, partially
@@ -1561,15 +1588,16 @@ All of this is readable by the frontend. The IR can express it once `Null` (and 
   `sugarcube/translate.rs:253`) loses an observable value. It is a Law 3 defect, fixable now that
   O16b includes `Undefined`.
 
-**R9, rewritten.** A declaration contributes:
-1. its runtime-enforced coercions and checks as transfer functions; and
-2. compiler-verified judgments as representation hints for statically checked sources.
+**R9, rewritten.** Type annotations are not type sources.
+- Runtime behaviour at typed boundaries (coercions, checks) is lowered by the frontend into
+  explicit IR ops. Their results are ordinary producers.
+- Compiler-verified judgments of statically checked sources may resolve representation only.
+- Signatures of code outside the analysed program (no IR body) describe producers.
+- Extraction may be narrower or wider than an annotation. Inference never consults the
+  annotation itself.
 
-Nothing else. Boundary signatures without bodies are producers. Extraction may be narrower than
-the declaration.
-
-**O4 (AS3 `*`).** `*` enforces nothing, so the type is its producers. `cockArea(): *` returning
-products of numbers is `number`.
+**O4 (AS3 `*`).** `*` has no annotation behaviour (no coercion), so the type is its producers.
+`cockArea(): *` returning products of numbers is `number`.
 
 ### 13.3 Presenting class sets (O1)
 
@@ -1667,13 +1695,16 @@ The struct-literal self-typing (§8) lands in step 1, after F1 and the emitter f
   `, 16)` if it was semantically 16 bit".
 - Where a version gives `true` its own kind, it is `Bool`, and a location holding `false` and `0`
   is `Bool | Float`.
-- Builtin variables with engine-enforced types coerce on store (§13.1 point 2).
+- A store to a builtin variable whose engine converts the value is lowered by the frontend as an
+  explicit coercion op (§13.1 point 2).
 - Constant asset, script and object references carry referent sets in the abstract value, for
   dispatch (R4). Their extracted type is the runtime kind.
 - `noone` is a value of whatever kind instance references have.
 - **The facts are not resolved.** Which versions give bool, int and refs distinct kinds is
-  **[unverified]**: a research task, not a decision. If a version has no boolean kind, Law 4's
-  example "a GML boolean is `Bool`, not `Float`" has nothing to apply to there (§13.8).
+  **[unverified]**. It is a research task against the GML runtime, not a decision.
+  - The authority is what the runtime does.
+  - CLAUDE.md's Law 4 example "a GML boolean is `Bool`, not `Float`" is an unsupported assertion
+    about GML semantics, not evidence. §13.9 proposes the correction.
 
 **O8 — Cones.** In a closed world, a cone *means* its expansion. Representation is an
 implementation detail, so there is no decision.
@@ -1689,8 +1720,9 @@ implementation detail, so there is no decision.
 
 **O10 — Computed-name reads, writes and calls.**
 - Resolve the name set where it is constant or constant-derived. Otherwise:
-  - **A computed write** may hit any existing field of the receiver's classes, with coercion
-    into typed slots (AS3), or add a key. Adding a key applies only to classes that allow it:
+  - **A computed write** may hit any existing field of the receiver's classes, or add a key. For
+    an AS3 typed slot it passes through that slot's explicit coercion op, which the frontend
+    lowers into the dynamic store. Adding a key applies only to classes that allow it:
     AS3 *dynamic* classes, GML instances, JS objects. AS3 sealed classes throw `ReferenceError`.
   - **A computed read** reads every field cell plus the dynamic bag where one exists.
   - **A computed call** dispatches to every method *and* every closure-valued field or bag entry.
@@ -1757,34 +1789,85 @@ item is stale.
      Under O12-type code it isn't, and omission would then fail silently.
    - The preservation goal ("for preservation") favours keeping them. "Indistinguishable from a
      skilled human port" favours dropping them.
-   - Types don't force it. Unreachable parameters have `Never` producer sets or enforced
-     declared types.
+   - Types don't force it. Unreachable parameters have `Never` producer sets, or the result
+     types of the coercion ops at their entry.
    - So this is a genuine value call between two project goals. *(Corrected: the first draft
      claimed it was forced.)*
 3. **GML runtime-kind facts (O7).** Research, not a decision.
-4. **CLAUDE.md Law 4 wording (§13.1).** The user's action to adopt; this task does not edit
-   CLAUDE.md.
+4. **CLAUDE.md corrections (§13.1 Law 4 wording; §13.9 semantic claims).** The user's action to
+   adopt; this task does not edit CLAUDE.md.
 5. **Unproven, to be measured or prototyped, not decided:**
    - whether context-qualified summary polyvariance (§13.4) is tractable at Undertale scale;
    - whether every per-site-differing summary can be emitted idiomatically per backend
      (TS generic bodies with arithmetic, overload resolution on unions);
    - the definite-initialisation analysis for field defaults (§13.2).
 
-### 13.8 Where this disagrees with a ruling or a user request
+### 13.8 Relationship to rulings and past requests
 
-- **O14, "a declared type is obviously not fixed."** Agreed for the unenforced parts. But
-  runtime-enforced coercions and checks are semantics: AS3 `"5"` → `x:int` is 5, and null into
-  `Number` is NaN. Treating those as non-authoritative infers wrong types, so §13.2 keeps them.
-- **The Apr 10 request** ("used in arithmetic → propagate the numeric constraint all the way back
-  to the function", GML-specific) **and the Mar 29 "bidirectional" builtin-signature request are
-  declined**, even inside the frontend. GML is dynamically typed, so a use at an arithmetic op or
-  builtin parameter guarantees nothing at the definition. Typing from it would assert an
-  unguaranteed type and hide the violations Law 4 requires to surface (§13.1 point 1).
-  - What the requests were after is delivered on the producer side instead: builtin return
-    types, container cells, coercing stores and summary polyvariance.
-  - If the user wants use→definition typing for GML anyway, it requires changing Law 4, not
-    this design.
-- **The Apr 25 supertype rule is adopted**, as §13.3 option (ii). It is not overridden.
-- **Possible conflict with CLAUDE.md's Law 4 example** ("a GML boolean is `Bool`, not `Float`").
-  If a GML version has no distinct boolean runtime kind, §13.6 O7 types its `true` as the number
-  it observably is. Whether that holds for GMS1 is unverified.
+- **O14 ("a declared type is not authoritative") holds without exception.** The coercion example
+  this section previously raised as a disagreement (AS3 `"5"` into `x:int` is 5, null into
+  `Number` is NaN) is *behaviour*, not annotation. §13.1 point 2 and §13.2 now lower it as an
+  explicit IR op whose result is an ordinary producer, and the annotation is never consulted. No
+  case was found where the ruling gives a wrong answer under that model.
+  - The only place an annotation-like text is used is the signature of code *outside* the
+    analysed program, which has no IR (§13.2 boundaries). There it describes a producer rather
+    than annotating analysed code.
+- **The Apr 25 supertype rule is adopted** as §13.3 option (ii).
+- **Producer-side design for GML builtins and arithmetic.**
+  - A use in a dynamically typed language guarantees nothing about the value at its definition
+    (§13.1 point 1).
+  - So builtin and operator information enters on the producer side: builtin return types,
+    container element cells, explicit coercion ops for engine-converted stores, and per-call-site
+    summaries (§13.4) that give each call an exact result.
+  - Older requests in the history (Mar–Apr, several design iterations ago) asked for
+    use→definition flow. They are history, not current positions, and this design doesn't depend
+    on them.
+
+### 13.9 CLAUDE.md statements about source semantics that the evidence doesn't support
+
+CLAUDE.md's claims about what source languages *do* are assertions, often written by an assistant
+(the Law 4 ban wording was; §13.1). The authority on source semantics is the source runtime. These
+statements conflict with the evidence, or are unsupported by it. Proposed corrections are for the
+user to adopt; this task does not edit CLAUDE.md.
+
+1. **Law 4: "A GML boolean is `Bool`, not `Float`."**
+   - The principle is right: types reflect source semantics, not storage. The example is an
+     unverified assertion.
+   - Whether `true` is a distinct runtime kind depends on the GML version, and is unverified for
+     GMS1 (§13.6 O7). In 10secninjax (GMS1-era), `visible = false` and `visible = 0` both occur
+     (§2.3), and about 571 `=== 0/1` comparisons appear.
+   - *Proposed:* "IR types reflect the source runtime's observable semantics, not VM storage
+     format (e.g. a value the runtime distinguishes as boolean is `Bool`)."
+2. **"`Type::Value` is the honest type of a genuinely-dynamic source value: an untyped GML
+   variable, an AS3 `*`/`Object`/`Function`."**
+   - An *untyped variable* is not a dynamic *value*. A GML variable or an AS3 `*` slot whose
+     producers are all numbers holds numbers.
+   - §13.2 O4 and the whole producer-driven design depend on this. The current code's
+     `argumentN: Value` seeding (§2.1, the largest RC0006 cause on Dead Estate) follows the
+     CLAUDE.md wording literally.
+   - `Object`/`Function` in AS3 are likewise annotations (§13.2).
+   - *Proposed:* "`Type::Value` is the honest type of a value whose producers are genuinely
+     dynamic: e.g. the result of `json_parse`, `variable_instance_get` with a non-constant name, or
+     code outside the analysed program declared as returning anything. An untyped variable or a
+     `*`/`Object` annotation is not itself dynamic; its type is its producers."
+3. **The same paragraph:** "a call site passing a `Value` … correctly blocks narrowing the callee
+   param on incomplete evidence (this is what the `saw_value` evidence-completeness gate
+   records)".
+   - This describes the equality solver's mechanism, which §4.6 removes. Under producer sets,
+     `Value` joins to `Value` without a gate.
+   - The identifier `saw_value` no longer exists (it is `ParamEvidence.incomplete`; TODO
+     synthesis).
+   - *Proposed:* drop the mechanism description, keeping "`Value` is absorbing in the join".
+4. **"`f64::INFINITY` in IR is correct because IEEE 754 is universal."**
+   - This is an assistant-written claim, never user-certified (scalar-kinds agent: session
+     `cda4e715`, commit `eb6e97d5`).
+   - It is not universal across planned *sources*. VB6 Currency, Decimal and fixed-point
+     Z-machine words have no infinity. Under §13.6 O16b, non-IEEE kinds are runtime-library
+     types.
+   - The constant is fine for sources whose floats are IEEE.
+   - *Proposed:* "… correct for IR `Float(w)`, which is IEEE 754 by definition; source kinds that
+     aren't IEEE are runtime-library types."
+
+The rest of §13 was checked for other places that defer to CLAUDE.md as authority on source
+semantics, and none were found. The remaining CLAUDE.md citations in §13 are project *policy*
+(laws, RC0006 severity), not claims about what a source runtime does.
