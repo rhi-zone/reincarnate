@@ -106,7 +106,7 @@ Do NOT suppress these diagnostics, disable the pass, or widen a type to silence 
 Each fired diagnostic is a defect report: investigate the inference bug that allowed the
 `InferVar` to escape, and fix the upstream solve or write-back.
 
-## Two newly-diagnosed RC0006 root causes: builtin signature gaps (undertale), broad per-function gap (bounty) (2026-08-29)
+## Two RC0006 sources: freshened builtin signature slots (undertale), broad per-function gap (bounty) (2026-08-29)
 
 Investigated why the asset-name-reference fix (commit `64b60f10`, `Type::Int(32)` for
 asset-name constants) had zero effect on the bounty and undertale corpora's RC0006 counts.
@@ -180,72 +180,38 @@ gamemaker `lib.rs:552`), covering `instance_create`/`_depth`/`_layer`, `instance
 **Open question:** is Step B replaced by an argument-dependent return contract in the new
 design (`docs/design/type-inference.md`), and is the `noone` case `Option`?
 
-## `Type::Value` split — five-role overload finding and phased plan (2026-06-12)
+## Open questions left by the `Type::Value` split (2026-06-12)
 
-**Finding.** `Type::Unknown` was one IR variant overloaded across five distinct semantic
-roles, the root of repeated session-poisoning ("is `is_concrete(Unknown)==true` a bug?"):
+The split itself is complete (`7bd1b624` rename, `d26cd95b` J0 → `InferVar`, `347349c0`
+consumer classification, `03dcc4d7`/`b369cecc` cleanup). Two of its role decisions are
+contradicted by the 2026-10-17 CLAUDE.md wording and need a decision:
 
-- **J0 — solvable placeholder.** `builder.rs::fresh_var()` returned it; `alloc`/`load`/
-  `StructInit` results; builtin "inference gaps" written before inference runs. Should be a
-  free `InferVar` and must never persist. This is the root: because the variant couldn't
-  distinguish J0 (re-inferable) from J4 (frozen contract), out-of-band disambiguation was
-  forced into every pass that touched the type.
-- **J1 — lattice top / poison.** The `unify` catch-all and occurs-check arm. Arises on
-  joined functions, coroutines, and classrefs.
-- **J2 — honest dynamic source type.** AS3 `*`/`Object`/`Function`; GML
-  `is_real(x: …)`; `runtime.json "any"/"dynamic"`. The value is genuinely untyped in
-  the source language.
-- **J3 — inference-exhausted terminal.** Step-8 diagnostics; the `is_concrete==true`
-  "not a free variable" comment in `constraint_collect.rs`. A diagnostic state, not a type.
-- **J4 — declared accepts-any param contract.** The `param_pos.is_some()` carve-out in
-  `constraint_collect.rs`; the `saw_unknown` evidence gate. Frozen against narrowing.
+- **J1 — conflicts rebound to `Value`.** `unify` (`constraint_collect.rs:430-440`)
+  `force_rebind`s both type variables to `Type::Value` on any concrete mismatch; tuples and
+  functions of different arity become `Union`, and unifying with a `Union` gives `Value`
+  (`constraint_collect.rs:364`). The split folded "lattice top / poison" into `Value` and
+  called that "correct for now". CLAUDE.md Law 4 now requires conflicting evidence to be
+  resolved "by a stated deterministic rule … never by vote". **Open question:** which
+  deterministic rule replaces conflict → `Value`? (The "Union on conflict" item under
+  "After inference is solid" names one candidate; the CLAUDE.md rule — contracts win,
+  otherwise the source runtime's kind with explicit conversions and check ops — is a
+  different one. Neither is decided.)
+- **J2 — declared "any" annotations mapped to `Value`.** AS3 `*`/`Object`/`Function`
+  (`frontend-flash/src/multiname.rs:260`) and runtime.json `*`/`any`/`dynamic`/`Function`/
+  `Object`/`Class`/`classref` (`ir/ty.rs:151`) produce `Type::Value`. The split called these
+  "genuinely untyped in the source language". CLAUDE.md (`5b7b56e6`) now says "a
+  `*`/`Object` annotation is not itself dynamic: its type is its producers". **Open
+  question:** is such an annotation a producer of `Value`, or a slot whose type comes from
+  its producers? If the latter, both mappings are wrong and fixing them changes inference
+  and emit.
 
-**Resolution (designed, verified against the code).**
-
-J2 and J4 collapse into one concept — the honest dynamic-value type — because "frozen
-against narrowing" is already the universal `unify` behavior for any concrete type, not a
-J4-specific property. Named **`Type::Value`** (`Value` matches `serde_json::Value` and the
-existing `ty.rs` doc-comment; avoids `Dynamic`'s C# `dynamic`/`any`-checking-disabled
-prior). J1 folds into `Value` (a joined/poisoned value behaves identically to a dynamic
-value at emit and in `unify`). J0 migrates to the existing `Type::InferVar` (solvable,
-validator-forbidden from persisting). J3 is a diagnostic state over a value that stays
-`Type::Value` — not a type variant.
-
-**Open question, deferred.** Do NOT mint distinct `Top`/inference-failure variants — the
-J1/J3 merge is correct for now; revisit only if a future pass needs to treat
-"joined-away" differently from "source-dynamic."
-
-**Phase 0 — DONE (commit `7bd1b624`):** pure mechanical rename `Type::Unknown →
-Type::Value`, byte-identical behavior (55 files, 1091 occurrences).
-
-Key files: `crates/reincarnate-core/src/ir/ty.rs`, `.../ir/builder.rs`,
-`.../transforms/constraint_collect.rs`, `.../transforms/constraint_solve_hm.rs`,
-`.../transforms/validate_no_escaped_type_vars.rs`,
-`reincarnate-backend-typescript/src/types.rs`, CLAUDE.md.
-
-- [x] **Phase 1 — DONE (commit `d26cd95b`):** extracted J0 → `Type::InferVar` at the builder seam (`fresh_var()`, `alloc`/`load`/`StructInit` results, `freshen_unknown_types_in_sig`). Deleted the param pre-bind carve-out in `constraint_collect.rs` (collapses to `let should_bind = is_concrete(ty);`). **LOUD posture:** unresolved `InferVar` escapes as hard `RC0006` (EscapedTypeVar) instead of silently lowering to `Value`/`unknown`. `constraint_collect.rs` complexity DROPPED (carve-out deleted). 885 tests green.
-- [x] **Phase 2 — DONE (commit `347349c0`):** classified all `matches!(ty, Value | InferVar)` consumer predicates in `mem2reg`, `cfg_simplify`, `redundant_inherited_field`, `constructor_struct_infer`, and Flash gap-vs-dynamic positions. Fixed one latent never-persist bug: a `Value`-only strip that let `InferVar` persist into a struct field union.
-- [x] **Phase 3 — DONE (commit `03dcc4d7`):** `saw_unknown → saw_value`; pruned stale guard comments; rewrote the CLAUDE.md `Type::Unknown` law bullet to the corrected two-claim form (`Value` = concrete/honest; `InferVar` = solvable/never-persist; unresolved = loud RC0006). Restored the fail-loud mandate a prior edit had weakened.
-
-**Split is COMPLETE. All four phases landed (verified 2026-06-12).**
-
-**Loud-posture impact — deliberate, do not revert.** Dead Estate check total rose from ~25,476 to ~30,282. The delta (~4,878 RC0006) is functions where inference genuinely doesn't resolve — previously hidden by the conflation (spelled `Value`, lowered to `unknown`, only soft filtered diagnostics). Emitted TS is unchanged; only the diagnostic changed. Do NOT "fix" the 30,282 by reverting the loud posture or by lowering unresolved `InferVar` to `Value` — that reintroduces the swallowing the split removed (the CLAUDE.md law now forbids it).
-
-**RC0006 backlog is the quantified work surface.** Clean-HEAD measurement found ~67,810 unresolved cells across ~4,878 functions, by op (pre-arc baseline):
-
-| Op | Unresolved cells | Root cause |
-|---|---|---|
-| `Call` | 35,541 | Constructor-erasure (`@@NewGMLObject@@`) + closure/method-var FuncId loss — call results can't be typed when callee link is lost |
-| `CallIndirect` | 4,478 | Same: indirect dispatch loses callee signature |
-| `GetField` | 16,933 | `self`/`this.field` receiver typing — substantially addressed by the arc below; new dominant lever is TS2339 authored-field inference |
-| `GlobalRef` | 7,446 | Unresolved globals |
-| `GetIndex` | 1,616 | Unresolved indexing |
-
-These map exactly to the inference levers already identified and prioritized below. Closing each op category is what drives RC0006 down.
-
-**Post-arc update (2026-06-12):** The receiver-typing arc (commits `7db18235`→`950f5e4a`, see item 9 below) resolved the GetField receiver gap for ownerless scripts. RC0006 count rose slightly to ~4,935 as the loud posture now honestly surfaces more previously-swallowed InferVars. The ~4,935 deliberate loud backlog is the new working baseline; do not revert. Next levers: TS2339 authored-field inference (~7,355) and closing the Call/CallIndirect callee-link gaps.
-
-**Minor follow-up (filed):** `ValidateNoEscapedTypeVars` currently breaks after first hit per function, so 4,935 RC0006 undercounts the ~67,810 true unresolved cells. Reporting all escaped cells (not one-per-function) would make the loud count reflect the true backlog.
+**RC0006 op breakdown — historical (2026-06-12, Dead Estate, not re-measured).** ~67,810
+unresolved cells across ~4,878 functions: `Call` 35,541, `GetField` 16,933, `GlobalRef`
+7,446, `CallIndirect` 4,478, `GetIndex` 1,616. The `Call` row's named cause, constructor
+erasure via `@@NewGMLObject@@`, was since fixed for GMS2.3+ named constructors (`13ba7f4a`;
+anonymous `___struct___` constructors still fall back to `new GMLObject()`). Current
+per-code counts are in `scripts/corpus-baselines.txt`; re-measuring cells per op needs the
+validator to report every hit (see the `ValidateNoEscapedTypeVars` entry above).
 
 ---
 
