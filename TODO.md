@@ -775,230 +775,93 @@ in `type_infer.rs`). What is still open or unverified:
 
 ---
 
-## Open threads (session 29 close)
+## Open threads (sessions 25–30): `self` / field inference on Dead Estate
 
-### Subtype lower-bound design — attempted, root cause found, reverted
+The session 25–30 logs that lived here were removed. What they recorded is now history:
+- Subtype lower bound shipped (`7596a5c5`): `FunctionSig.param_lower_bounds`
+  (`ir/ty.rs`), collected in `constraint_collect.rs`, applied as Step 4.6 after the
+  fixpoint (`constraint_solve_hm.rs` ~1451-1477). Ownerless-script `self` is
+  `Type::fresh_var()` plus a `GMLObject` lower bound (`frontend-gamemaker/src/translate/mod.rs`
+  ~337, `7db18235`). `should_bind`/`has_lower_bound` were removed (`d26cd95b`); the collector
+  pre-binds exactly when `is_concrete(ty)`. The `arg_ty != param_ty` conflict guard was
+  removed (`69b4ee73`).
+- Union prepending (`abd07dc`) and session 26's `Equal(Union([A, B]), param)` accumulation
+  were deleted in `4de16db9`: call-site params are now resolved by a post-fixpoint `join()`
+  (`constraint_solve_hm.rs` ~180-196, ~1271-1354) seeded from Call, MethodCall and
+  MakeClosure (`seed_param_from_arg`). The `saw_unknown` gate became
+  `ParamEvidence.incomplete`.
+- `TypeConstraint::Subtype` exists and is consumed as equality
+  (`constraint_solve_hm.rs` ~242-245) but is never generated.
+- U5 (`withInstances(-9, …)` `_self: unknown`) resolved by `4f7d332e` (`with(self)` bodies
+  inlined; "eliminates all 241 `_self: unknown`"). Note: in the datawin enum -9 is
+  `Stacktop`, not `other` (`Other = -2`, `crates/formats/datawin/src/bytecode/types.rs`).
+- `_rt.global` typed as `GameGlobalState` (`8c5e4c7`, `691e91a`); `InstanceType::Arg` writes
+  to self (`9e12c2d`); script/event `self` from CODE entry name (`ac96a09`); determinism
+  (sorted FUNC-index stub registration in gamemaker `lib.rs`, BTreeMaps in the solver);
+  session 25 fixes (`try_promote_while`, `rewrite_global_assignments`,
+  `coerce_noone_sentinel`). Bucket D (closure fields) addressed by `4ee2df5`.
+- Error counts quoted in those logs (16,501 / 17,235 / 21,156 / 24,249) are history; see
+  `scripts/corpus-baselines.txt`.
 
-**Baseline after session 29:** 17,235 Dead Estate errors (−22 from session 28's 17,257).
+Still open:
 
-Two changes shipped this session:
-- Union constraint prepending (`abd07dc`): union constraints from `param_concrete_types` are now prepended before HasField constraints in the fixpoint. Prevents HasField single-candidate narrowing from preempting call-site union bindings. −1,517 TS2339, +1,156 TS2345, +414 TS18046; net −22.
-- `gml_object_type_id: TypeId` on `TranslateCtx` (`20feea0`): replaced all `instance_types.get("GMLObject")` string lookups with a typed field initialized from `mb.intern_type("GMLObject")` at `TranslateCtx` construction. Eliminates silent None when GMLObject is not yet registered.
-
-**What was attempted and reverted:** The full `param_lower_bounds` approach — changing ownerless script `self` from `Instance(GMLObject)` to `Var(fresh) + lower-bound fallback`, collected via `FunctionSig.param_lower_bounds: Vec<Option<Type>>` and `ConstraintSet.param_lower_bounds: Vec<(TypeVarId, Type)>`, applied as Step 4.6 in the HM solver after the fixpoint.
-
-**Root cause of 92 `self: unknown` functions found:** Two HM passes run (separated by `inline`, `mem2reg`, etc.). Between Pass 1 and Pass 2, the intermediate transforms reset `func.value_types[self_val]` from `Instance(GMLObject)` (written by Pass 1) back to `Unknown`. Then in Pass 2's `collect_function`, `should_bind` logic fires: `is_concrete(Unknown) = true` AND the value is an entry-block param → pre-binds the solver Var to `Unknown`. Step 4.6's guard `matches!(resolve(Var(*var)), Type::Var(_))` then fails because the Var already resolved to `Unknown` — the lower bound is never applied.
-
-**Fix for the should_bind problem (implemented then reverted with the rest):** Add `has_lower_bound` check to `should_bind` — don't pre-bind Unknown entry params that have a lower bound in `func.sig.param_lower_bounds`. This moved 92 → 5 `unknown` functions. But it exposed a second problem:
-
-**Second regression: TS2345 from incomplete call-site capture.** The interprocedural loop only captures `Op::Call` with concrete-typed args into `param_concrete_types`. Class method callers that pass `this` via `Op::MethodCall` (or other paths) are NOT captured. When a script function's only valid callers go uncaptured, the union is biased to only the captured callers (e.g. `OLightParticle`) — all other callers then fail `TS2345: Argument of type 'this' is not assignable to 'OLightParticle'`. Third attempt net result: 19,686 (regression of +2,451).
-
-**Design decision required for next attempt:** The union narrowing approach has a structural gap. Options:
-1. Extend `param_concrete_types` capture to also include `Op::MethodCall` callers — requires identifying the param position each arg maps to through MethodCall dispatch.
-2. Abandon union narrowing for `self` entirely: only apply the GMLObject lower bound (never emit a union). This is safe and correct — any call site that passes a subtype of GMLObject is already valid. 92→5 unknown would still be fixed.
-3. Only apply the lower bound when there are zero captured call-site types (i.e. the union is empty) — use GMLObject as fallback only, not as a merge target when union exists.
-
-Option 2 is lowest risk and directly fixes the `_self: unknown` problem. Option 3 would give the best narrowing but needs Op::MethodCall capture first.
-
-**Design invariants verified this session:**
-- `TypeConstraint::Subtype { sub, sup }` scaffolding exists in `ir/ty.rs` — not yet consumed
-- `FunctionSig.param_lower_bounds: Vec<Option<Type>>` is the right channel (mirrors `defaults`)
-- `ConstraintSet.param_lower_bounds: Vec<(TypeVarId, Type)>` for passing from collector to solver
-- Step 4.6 (apply after fixpoint, before Step 5 write-back) is the right insertion point
-- Union prepending (committed) must remain — it fixes a HasField/union race condition independently
-
-**Remaining top buckets (after session 29, 17,235 baseline):**
-- 10,483 TS2339 — property-not-found (bucket A residual = self typed GMLObject instead of specific union; B/C/D/E/F/G)
-- 2,973 TS2345 — type argument mismatches
-- 1,369 TS2571 — object of type 'unknown' (property access on unknown receiver)
-- 666 TS18046 — 'x' is of type 'unknown' (includes `_self` params from withInstances U5 bucket)
-- 620 TS2769 — no overload matches (downstream of unknown operands)
-
----
-
-## Open threads (session 30 close)
-
-### Subtype lower-bound — shipped, regressions diagnosed and fixed
-
-**Baseline after session 30:** 16,501 Dead Estate errors (−734 from session 29's 17,235).
-
-Three changes shipped this session:
-- `param_lower_bounds` mechanism (`7596a5c`): ownerless script self now declared as `Unknown` with a `GMLObject` lower bound in `FunctionSig::param_lower_bounds`. Step 4.6 in the HM solver applies the lower bound when the Var is still free after the fixpoint. `should_bind` in `constraint_collect` leaves Unknown entry params with a lower bound free (not pre-bound). 519 scripts narrowed by call-site inference to concrete types; 835 fell back to GMLObject; `self: unknown` eliminated. −1,095 TS2339, +332 TS2345, net −427.
-- `instance_destroy` param fix (`38649cb` partial): first param `Int(32)` → `Unknown` — was incorrectly constraining withInstances closure `_self` to number when body called `instance_destroy(_self)`.
-- 41 additional instance/object builtins (`38649cb`): same wrong `Int(32)` pattern for params typed "Object Instance or Object Asset" — `instance_exists`, `object_is_ancestor`, `variable_instance_*`, etc. DS handle IDs (`ds_list_*`, `ds_map_*`, etc.) retained `Int(32)` — those are genuine integer handles. Net −307.
-
-**Root cause of wrong Int(32) params:** Auto-generated builtins used `Type::Int(32)` for all GML "Object Instance or Object Asset" params. The constraint emitter's conflict guard (`arg_ty != param_ty`) only skips when `arg_ty` is a concrete non-Unknown type. Ownerless script self is now `Unknown`, so the conflict guard never fires → wrong `Equal(self_var, Int(32))` constraint was applied.
-
-**Remaining top buckets (after session 30, 16,501 baseline):**
-- 9,375 TS2339 — property-not-found (bucket B: GM built-ins missing from GMLObject; C: sibling field lift; F: Step/Draw/Alarm events; G: long tail)
-- 2,983 TS2345 — type argument mismatches (pre-existing; net +10 from baseline, all from pre-existing patterns)
-- 1,380 TS2571 — object of type 'unknown'
-- 811 TS18046 — 'x' is of type 'unknown' (241 from withInstances keyword-id U5; rest from other unknown fields/params)
-- 651 TS2769 — no overload matches (downstream of unknown)
-- 613 TS2322 — type assignment mismatch
-
-**Immediately actionable next buckets:**
-- **U5** (241 TS18046): `withInstances(-9, ...)` closures in ownerless scripts emit `_self: unknown`. Root cause: `ctx.class_name = None` for ownerless scripts → target sentinel -9 resolves to `None` → `Var(fresh)` → Unknown. **Naive fix is a landmine**: setting `instance_class = Some("GMLObject")` converted 241 TS18046 into +7,420 TS2339 (each property access on `_self` fails instead of each variable use). The correct fix requires inference: the HM solver must be able to narrow the closure's `_self` from the field accesses (`checkInventory`, `updateInventory`, `sectionList`, etc.) rather than locking it to GMLObject. This is the same HasField-based narrowing that Step 4.5 does — but those closures' self params need to be left as `Var(fresh)` AND the HasField narrowing must succeed. Currently HasField narrowing fails for these because the fields exist on many different classes. **Real fix:** extend Step 4.5's multi-field narrowing to these closures, or propagate the outer script's narrowed self type into the closure's self (so if the script's self narrows to OAnya from call-site inference, the `with (self)` closure also gets OAnya).
-- **Bucket C** (~1,300 TS2339): fields set in sibling subclasses read from shared parent. `ConstructorStructInfer` common-ancestor lift — design decision on trigger condition.
-- **Bucket B** (~2,000 TS2339): GM built-in instance fields missing from GMLObject (`bbox_*`, `sprite_width/height`, `room_*`, `image_blend`, etc.). Blocked on runtime IR-generation migration but fields could be added to the existing handwritten runtime as a stopgap.
-- **Bucket F** (~500 TS2339): fields set in Step/Draw/Alarm events — ConstructorStructInfer only walks Create. Landmine: earlier attempt caused regressions. Needs careful design before retrying.
-
----
-
-## Open threads (session 27 close)
-
-### NEXT LEVER (pivot, user-approved 2026-06-05) — `self` / `this.field` unknown inference
-
-After U4 landed correctly but closed no gaps (see "Dead Estate inference work — corrected baseline …" item 6), the gap-closing effort pivots to `self` / `this.<field>` unknown inference. This is BOTH the dominant `unknown→X` source AND the `this→SpecificType` receiver-mismatch bucket (~28.5% / 599 of TS2345).
-
-> **CORRECTED 2026-06-12:** the U4 "low payoff because evidence doesn't exist" rationale recorded here was wrong. Re-derivation shows 87% of the 393 zero-call-site functions ARE called via `@@NewGMLObject@@` constructor erasure, GMS2.3 closures, and method-vars — the evidence exists in the bytecode and is destroyed or obscured before the solver sees it. The pivot to self/this.field is still the right next move (it is the dominant error source and is independent), but the U4 residual is now understood as a pipeline defect, not an information-theoretic ceiling. Two high-priority defect entries recording the root causes are appended below.
-
-- **Shared prerequisite (deferred from U4):** multi-call-site UNION narrowing. A consistent 2+ call-site param emits `Equal(Union([...]), var)`, but `unify`'s `(Union, _) => Unknown` arm (`constraint_collect.rs:361`) collapses it to Unknown. Fix the arm (substitute rather than collapse; its own ratchet check). This unblocks both the U4 union residual and the self/this.field receiver bucket.
-- **Corrected invariant (now law, `ad31f37a`):** `Type::Unknown` is CONCRETE — terminal, not a free var. `is_concrete(Type::Unknown) == true` and the `saw_unknown` gate are correct by design, not bugs. Do not re-open.
-- The "Subtype constraint design" section below is the relevant prior design BUT IS PARTLY STALE: `self` is no longer initialized to concrete GMLObject — the frontend now emits it as Unknown + `param_lower_bounds = GMLObject` with a post-fixpoint fallback (`constraint_solve_hm.rs` ~1104–1123). Verify current solver state before acting on that section.
-
-### Subtype constraint design — the real unifier for call-site param inference
-
-> **PARTLY STALE (2026-06-05):** the premise below — that `self` is typed concrete `GMLObject` at IR construction and thus skipped by the `is_concrete` guard — no longer holds. `self` is now emitted as Unknown + `param_lower_bounds = GMLObject` with a post-fixpoint fallback (`constraint_solve_hm.rs` ~1104–1123). Re-verify current state before using this design; keep the union/Subtype reasoning, discard the stale GMLObject-init framing.
-
-The core inference gap driving the bulk of remaining errors is that `self` and `argumentN` params in global (ownerless) GML scripts are typed `GMLObject` at IR construction time. This makes them concrete (`is_concrete(GMLObject) = true`), so the HM solver's call-site inference loop skips them entirely (guard at `constraint_solve_hm.rs:644`).
-
-The naive fix — init `self` as `Var(fresh)` instead of `GMLObject` — was tried and reverted: it regressed from 21,151 → 26,766 because unresolved vars emit as `unknown`, breaking all GMLObject-level field accesses.
-
-The right model: a `Subtype(A, B)` constraint ("A is assignable to B") so:
-- `self` starts as `Var(fresh)` with an implicit lower bound that it must satisfy GMLObject's field set
-- Call sites add `Subtype(OPlayer, self_var)` etc.
-- Solver resolves to the tightest type satisfying both directions
-
-Key insight from session discussion: the correct param type is NOT the nearest common ancestor in the class hierarchy — it's the **union of call-site arg types** (`OPlayer | OEnemy`), BUT only valid if all union members pass all field-access constraints the function body imposes. Common-ancestor collapsing loses information; TypeScript's union type is the right representation.
-
-Current `Equal`-based union accumulation is partially right in shape but wrong because:
-1. It never runs on `self` params (blocked by `is_concrete` guard)
-2. A union `OPlayer | OEnemy` is only semantically valid if both members have all fields the body accesses — the solver currently doesn't verify this
-
-**Open questions:**
-- What is the minimal `Subtype` constraint representation that fits the existing solver without full subtype lattice machinery?
-- Is the inheritance graph in `module.types` (parent chains) sufficient to check "does type T have field F"? (HasField constraints already walk it — might be enough)
-- Should the solver's fixpoint be extended to iterate until Subtype constraints stabilize, or is one pass sufficient?
-- The GMLObject lower-bound for ownerless scripts: explicit `Subtype(Var, GMLObject)` constraint, or emit GMLObject only at emit time as a fallback when Var stays unresolved?
-
-This is the next high-leverage inference design decision. The TS2339/TS2345/TS2571/TS18046 triage buckets (A residual, U1, U4, U5) are all downstream of this.
-
----
-
-**Session 27 (Dead Estate → 21,156 stable — `any` removal + determinism + targeted inference):**
-
-Removed `[key: string]: any` from `GMLObject` (commit `ba08b31`) — this was the primary
-suppression hiding ~19k errors. Pre-session baseline was unmeasurable: error counts varied
-~200 run-to-run due to pipeline non-determinism (HashMap iteration order in GM frontend
-FuncId registration + HM solver). After determinism fixes, stable baseline is **21,156**.
-
-Session 27 fixes applied (→ 21,156 stable):
-- `_rt.global` typed as `GameGlobalState` intersection: emits `_global_state.ts` alongside
-  `_globals.ts`; constant-key `Global.get`/`Global.set` rewrites cast `_rt.global` to it.
-  Closed ~9,548 TS2339. (commits `8c5e4c7`, `691e91a`)
-- `InstanceType::Arg` writes routed to self-field, not `_rt.global`. Haxe struct constructor
-  fields (`argument.superClass`, etc.) were falling to the global-write default. (commit `9e12c2d`)
-- Lifted script/event `self` typed from CODE entry name rather than hardcoded `GMLObject`.
-  `anon@<n>@gml_Object_<Owner>_<Event>_N` pattern parsed in one localized helper.
-  `translate_scripts` now passes `class_name: Some(owner)` for recognized patterns. (commit `ac96a09`)
-- Pipeline determinism: `register_function_stub` now iterates `function_names` in sorted
-  FUNC-index order (`lib.rs:195`); `param_concrete_types` and `var_fields` in
-  `constraint_solve_hm.rs` use `BTreeMap` so constraint insertion / HasField narrowing are
-  order-independent. `TypeVarId` gained `Ord` via the `define_entity!` macro.
-
-**Dead Estate error breakdown (21,156 stable after Session 27):**
-
-By code:
-- 12,743 TS2339 "Property X does not exist on type"
-- 3,342 TS2345 — type argument mismatches
-- 2,634 TS2571 — Object of type 'unknown'
-- 847 TS2769 — no overload matches
-- 672 TS18046 — 'x' is of type 'unknown'
-- 447 TS2322 — type not assignable
-- 299 TS2551 — property doesn't exist on type
-- 85 TS7053, 24 TS2362, 22 TS2349, 10 TS2365, long tail
-
-**TS2339 bucket breakdown (12,743 — triaged Session 27):**
-
-| # | Est. | Root cause | Status |
-|---|------|-----------|--------|
-| A | ~7,200 (−444 actual) | Lifted script self typed GMLObject — owner class encoded in CODE entry name. Residual: field-type inference after self is correctly typed. | DONE `ac96a09` |
-| B | ~2,000 | GM built-in instance fields missing from GMLObject base: `bbox_*`, `sprite_width/height`, `room_height/width`, `async_load`, `image_blend`, `image_number`, `current_time`, `view_camera`. | Blocked — runtime `object.ts` slated for IR-generation deletion (`06cc501`). Fix direction: add to IR-generated runtime, not handwritten file. |
-| C | ~1,300 | Field set in sibling subclasses, read from shared parent. Example: `OEmptySpaceController.makerStart` (532 hits) set in 7 `LevelController` siblings. | Open — ConstructorStructInfer needs common-ancestor lift. Design decision: trigger condition. |
-| D | ~1,050 | Field set inside `withInstances` closure body, not recorded on target class. Example: `_self.witchItem = []` in `ONoSpillBloodController`. | **ADDRESSED (session 28, Phase 3):** `ConstructorStructInfer` now scans `MethodKind::Closure` when `param[0].ty == Type::Instance(id)` — these are `withInstances` closures with a resolved target. Class name derived from `module.type_name(id)`. Commit `4ee2df5`. |
-| E | ~650 (−266 actual) | `InstanceType::Arg` writes routed to `_rt.global` instead of self-field. | DONE `9e12c2d`. Residual: struct shapes still not inferred — downstream of C/D/F. |
-| F | ~500 | Fields assigned in Step/Draw/Alarm events missed — ConstructorStructInfer only walks Create events. | Landmine: earlier attempt caused Union regressions (reverted). Design decision needed before retrying. |
-| G | ~400 | Long tail: `event14_0` (77), reserved identifiers (`__enum__`, `__class__`), etc. | Not yet categorized. |
-
-**Unknown-propagation bucket breakdown (7,958 across TS2345/TS2571/TS18046/TS2769 — triaged Session 27):**
-
-TS2769 is 100% downstream — all 847 sites are `add_any`/`sub_any`/`mul_any`/`div_any`/`neg_any`
-overload failures where at least one operand is `unknown`. Fixing Bucket 1 eliminates TS2769.
-
-| # | Root cause | Scale | Fix location |
-|---|-----------|-------|--------------|
-| U1 | Class field types declared `unknown` or `T \| unknown` (two assignment sites produced different TypeVars that were unioned instead of unified; or one branch yielded Unknown and solver preserved it in the union). | 1,515 / 3,679 class fields. Drives most TS2571, all 847 TS2769, chunks of TS2345. Example: `WanderingStar.ts:17` `declare starParticle: unknown` despite assignment from `part_type_create(): number`. `OAnyaFinalRank.ts:44` `declare textAlphaLerp: number \| unknown`. | **ADDRESSED (session 28, Phase 2):** `constraint_solve_hm.rs` Step 6.5 resolves stale TypeVars in struct field types post-HM; drops `Unknown` from unions when a concrete alternative exists, mirroring CSI's merge policy. Commit `0859d81`. |
-| U2 | `getInstanceField` returns `unknown` by signature; emitter sometimes lowers to direct typed access (`as number`) and sometimes doesn't. | Several hundred TS2571/TS18046. Example: `_init.ts:1048` casts `(… as number)` correctly; `_init.ts:3554` `_rt.getInstanceField(_rt.global, "destroy")()` does not. | Emitter dispatch — audit why direct-access lowering fires only sometimes when the field name is a literal and receiver type is known. |
-| U3 | `GameGlobalState` fields all `unknown` | Steady share across all four codes wherever `_rt.global` is touched. | Global-state builder — same inference failure as U1 but for globals. |
-| U4 | Script-function params `unknown` despite default literal (`= 0.0`) and concrete call-site args. | 478 occurrences of `argumentN: unknown` in `_init.ts`. ~500+ TS2345, big TS18046 slice. Example: `_init.ts:2243` `healAnyaExt(_rt, self, argument0: unknown = 0.0)`. | **SUPERSEDED.** The `1688012` default-seeding approach was a floor (unsound) and is gone. Reimplemented correctly via floor-removal (`5ab379d4`) + evidence gate (`e48b488c`) — see 2026-06-05 item 6. ~~Bounded payoff: 66% of freed `argumentN` params have no call sites; the dominant unknown→X source is self/this.field, untouched by U4.~~ **CORRECTED 2026-06-12:** re-derived population is 645 `_init.ts` script functions with `argumentN: unknown`; 393 (60.9%) have zero direct call sites. Of those 393, only ~50 (~13%) are genuinely dead (GIF library + platform stubs). ~343 (87%) ARE called via mechanisms the pipeline doesn't statically resolve — `@@NewGMLObject@@` constructor erasure, CallV closures, method-vars — and the `saw_unknown` gate is correctly starved of evidence by those pipeline defects (see new defect entries below and in item 6). |
-| U5 | `withInstances(keyword_id, ...)` callbacks emit `_self: unknown` (e.g. -9 = `other`); the typed form works for concrete class targets (e.g. `OTentacleChunks.ts:386` has `_self: OTentacleChunks`). | 120 occurrences, ~246 TS18046. Example: `_init.ts:3555` `_rt.withInstances(-9.0, (_self: unknown): void => {...})`. | `withInstances` lowering — keyword-id branch should resolve `other` to caller's `_other` type, not fall back to `unknown`. |
-| U6 | Array/ds_list element types `unknown` | Small TS2571/TS18046. Example: `BloodController.ts:85` `b[2.0] * 1.5` where `b` is unknown-element array. | Array-field element inference in `constraint_solve_hm.rs`. Subset of U1 when the field is array-shaped. |
-| U7 | `_other.*` field access typed `unknown` | 54+ TS18046. Example: `OStickyBomb.ts:82` `_self.damage = _other.damage * 15.0`. | Same pass as U5 — `_other` should be parameterized with caller's instance type. |
-
-Priority: U1 (highest ROI) > U4 > U5 > U3 > U2 > U7 > U6.
-
-**Session 26 (HM inference improvements — Dead Estate 5→24249):**
-
-This session focused on error count reduction after a structural regression: emit was switched
-to typecheck mode (using `cargo run -p reincarnate-cli -- check`) which revealed 52,195 errors
-that had been hidden behind cast-based suppression. These are genuine inference gaps.
-
-Session 26 fixes applied (52,195 → 24,249):
-- `HasIndex` constraint for array element type inference via `Op::GetIndex`/`Op::SetIndex`
-- `TypeVarArena::did_bind` flag to detect fixpoint progress across deferred constraints
-- `is_definitely_scalar` guard replacing `!is_struct_arg` in inter-proc constraint linking
-- Union accumulation: instead of conflicting `Equal(A, param)` + `Equal(B, param)` from
-  different call sites, emit `Equal(Union([A, B]), param)` — fixes script function self params
-- `declare` field emission for GML create-event fields: reads from `module.types` (enriched
-  by `ConstructorStructInfer`) instead of only `module.structs` (frozen frontend snapshot)
-- `ConstructorStructInfer` extended to scan all `MethodKind::Instance` methods (not just
-  Constructor), accumulating fields per class name. Fixes event14_0 (GML Pre-Create / variable
-  definition event) field declarations — affected 887/~900 objects.
-
-**Dead Estate error breakdown (24,249):**
-- 16,202 TS2339 "Property X does not exist on type" — dominated by:
-  - 9,555 where receiver is typed `GMLObject` (includes `_rt.global.X` global var accesses)
-  - ~6,647 where receiver is a specific class but field is missing (cross-function fields)
-- 2,879 TS2345 — type argument mismatches
-- 2,503 TS2571 — Object of type 'unknown'
-- 949 TS18046 — 'x' is of type 'unknown'
-- 832 TS2769 — no overload matches
-- 428 TS2322 — type not assignable
-- 280 TS2551 — property doesn't exist on type (similar to TS2339)
-
-**Remaining known gaps:**
-- `_rt.global` typed as `GMLObject` — needs game-specific `GlobalState extends GMLObject`
-  class with `declare` fields for each GML global variable. Affects ~9,555 TS2339 errors.
-  Currently global variables appear in `_globals.ts` but `_rt.global.X` accesses don't
-  use that type. Fix requires emitting a GlobalState class and retyping `GameRuntime.global`.
-- Fields set by script functions on passed-in instances (e.g., `_self.radius = 40.0` in a
-  script called with Gun instances) not collected by `ConstructorStructInfer` — the script
-  function's SetField ops aren't attributed to any class because `_self: GMLObject`.
-  Fix: when union accumulation resolves `_self` to a specific class, attribute those SetField
-  ops to that class for field declaration purposes.
-- `object_index` missing from `GMLObject` runtime base class (114 TS2339 errors).
-
-**Session 25 fixes (11→8):**
-- For-loop scoping (TS2304 `len`): guard in `try_promote_while` prevents promotion when
-  update expression references variables declared in the loop body.
-- Local/global name collision (TS2345 `$set_confirm`): `rewrite_global_assignments` now
-  tracks local VarDecl names through recursive scope traversal, skipping shadowed names.
-  Root cause was NOT type inference — it was the rewrite incorrectly treating a local
-  `confirm` assignment as a global setter call.
-- Noone sentinel (TS2367 Discoball): `coerce_noone_sentinel` pass replaces `-4` with `null`
-  in equality comparisons where the other operand is a call result. Fixes both the TS error
-  and a behavioral bug (our runtime returns null, so `null !== -4` was always true).
+- [ ] **Step 6.5 and CSI drop `Value` from field types (Law 4).** U1 was marked
+  "ADDRESSED" by Step 6.5 (`0859d81`). That step (`constraint_solve_hm.rs` ~1605-1667)
+  removes `Type::Value` from field-type unions after solving when a concrete alternative
+  exists, and CSI's `merge_field_type` (`constructor_struct_infer.rs` ~44-50) likewise
+  discards a `Value` side whenever the other side is concrete (its doc notes it treats
+  `Value` and `InferVar` alike). No conversion op is inserted. CLAUDE.md Law 4 forbids a
+  consumer removing a value a producer delivers and type fixups after the solver, and says
+  `Value` is absorbing unless resolved "through an explicit checked conversion at the
+  dynamic boundary". **Open question:** reopen U1 as a Law 4 violation to be replaced by
+  the redesign (`docs/design/type-inference.md`), and remove Step 6.5 / the CSI `Value`
+  drop now or only together with that replacement? Removing them changes emitted field
+  types.
+- [ ] **Call-site param type when callers disagree.** The old "key insight" here ("the
+  correct param type is the union of call-site arg types, not the nearest common
+  ancestor") is contradicted by the user (transcript `9e8bf1e4…`, 2026-04: "supertype is
+  okay IF the supertype passes all constraints. but that has to include all e.g. field
+  types"), which `docs/design/type-inference.md` rule 3 records, with the no-supertype
+  fallback still OPEN (D2 there). Current `join()` returns the least common ancestor
+  without checking that it has the fields/members the body consumes, then falls back to the
+  lower bound or `Value` — matching neither. Tracked by the design doc; the code gap is
+  recorded here.
+- [ ] **`fresh_var()` aliasing reaches ownerless `self`.** The ownerless self sig param is
+  `Type::fresh_var()`, which is always `InferVar(0)` (see the known-issues summary at the
+  top of this file), so every caller's self argument is equated with arena var 0
+  (`constraint_collect.rs` ~864-868). The effect on the lower-bound/join results above has
+  not been measured.
+- [ ] **Bucket C (~1,300 TS2339 at session 27):** fields set in sibling subclasses read from
+  the shared parent (e.g. `OEmptySpaceController.makerStart`, set in 7 `LevelController`
+  siblings). `ConstructorStructInfer` would need a common-ancestor lift; trigger condition
+  undecided.
+- [ ] **[unverified] Bucket F (~500 TS2339):** fields assigned in Step/Draw/Alarm events.
+  Recorded as "CSI only walks Create", but CSI was extended to all `MethodKind::Instance`
+  methods (session 26) and `508f6715` scans all events — may be resolved. An earlier
+  attempt caused Union regressions.
+- [ ] **[unverified] Bucket B:** GM built-ins reported missing from `GMLObject`
+  (`object_index`, `bbox_*`, `sprite_width/height`, `image_blend`, `image_number`, `room_*`,
+  `async_load`, `current_time`, `view_camera`). The GMLObject struct in gamemaker `lib.rs`
+  has had `object_index`, `image_number`, `image_blend`, `bbox_*` since `21ce264e`; whether
+  they reach the emitted class needs
+  `check --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --filter-code TS2339 --filter-message "object_index"`.
+  [unverified] `room_width`/`room_height`, `async_load`, `current_time` and `view_camera`
+  are GML global built-ins, not instance variables, so they may not belong on GMLObject.
+- [ ] **Bucket G (~400 TS2339):** long tail (`event14_0`, reserved identifiers `__enum__`,
+  `__class__`), not categorized.
+- [ ] **U2:** `getInstanceField` lowered to direct typed access only sometimes (e.g.
+  `_init.ts:3554` `_rt.getInstanceField(_rt.global, "destroy")()` vs `_init.ts:1048`).
+  Not re-checked.
+- [ ] **U3:** `GameGlobalState` fields all `unknown` — same failure as U1 for globals.
+  Not re-checked.
+- [ ] **U6:** array / ds_list element types `unknown` (e.g. `BloodController.ts:85`).
+  See also "Array element types" above.
+- [ ] **[unverified] U7:** `_other.*` field access typed `unknown` (54+ TS18046). `_other` is
+  now typed as the enclosing class or GMLObject (`with_body.rs` ~367-375); needs
+  `check --manifest …/deadestate/reincarnate.json --filter-code TS18046 --filter-message "_other"`.
+- [ ] **Script SetFields on passed-in instances** (e.g. `_self.radius = 40.0` in a script
+  called with `Gun` instances) are not attributed to any class by `ConstructorStructInfer`.
+  Not re-checked since `self` became `InferVar` + lower bound.
 
 ---
 
