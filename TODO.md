@@ -589,15 +589,13 @@ Found while auditing `docs/targets/` for strategies that only make sense if Type
 
 **Implementation incomplete** (marked complete 2026-03-04, audit 2026-03-15 found extensive bypasses).
 
-GML runtime (`runtime.ts`, `draw.ts`, `storage.ts`) extensively bypasses platform abstractions:
-- [ ] **localStorage** (28 sites in 2026-03-15 audit) — `ini_open/close`, `file_text_*`, `buffer_load/save`, `ds_map_secure_save`, steam stats — should use `platform/persistence.ts` OPFS-backed `PersistenceState`
+GML runtime (`runtime.ts`, `draw.ts`) still bypasses platform abstractions:
 - [ ] **document.createElement** (3 remaining) — `_captureCanvas` (WebGL readback), `<video>` (draw_enable_drawtoblendstate), temp canvas (sprite_save) — part of the Canvas2D refactor
 - [ ] **Canvas2D** (57 sites) — `this._gfx.ctx` raw `CanvasRenderingContext2D` access instead of platform `GraphicsState` handle-based API
 - [ ] **fetch/Image** — `loadImage()` module-level function uses bare `new Image()` instead of `platform/images.ts` `loadImageUrl`
-- [x] **performance.now() / Date.now()** — routed through `platform/timing.ts` `currentTimeMs()` / `currentWallTimeMs()` (session 29)
-- [x] **navigator.getGamepads()** — routed through new `platform/input.ts` gamepad functions (session 29)
-- [x] **navigator.language / onLine / clipboard** — routed through new `platform/system.ts` (session 29)
-- [x] **window.innerWidth/innerHeight, window.open, window.close, document fullscreen, download** — routed through new `platform/window.ts` (session 29)
+
+Done and removed: localStorage routed through `platform/persistence.ts` (`7fd6db33`); timing,
+gamepad, system and window APIs routed through `shared/platform/` (session 29).
 
 Flash runtime: platform threading via `FlashShims` was completed correctly.
 
