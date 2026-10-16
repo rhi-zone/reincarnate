@@ -290,13 +290,20 @@ fn try_fold(
     op: &Op,
     consts: &HashMap<ValueId, Constant>,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
+    core_builtins: &HashSet<FuncId>,
 ) -> Option<Constant> {
     match op {
         // Cast
         Op::Cast(a, ty, _) => fold_cast(consts.get(a)?, ty),
 
-        // Builtin arithmetic/logic calls and type-conversion function calls.
+        // Core builtin arithmetic/logic calls. Only callees registered by
+        // `register_core_builtins` are folded: any other function (a frontend
+        // runtime function or a game script) may have a name that happens to
+        // match a builtin's shape and has its own semantics and side effects.
         Op::Call { func: fid, args } => {
+            if !core_builtins.contains(fid) {
+                return None;
+            }
             let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
             // Derive the base operation name (strip type suffix, e.g. "add_f64" → "add").
             let base = fname.rsplit_once('_').map(|(b, _)| b).unwrap_or(fname);
@@ -404,48 +411,6 @@ fn try_fold(
                     _ => None,
                 },
 
-                // Pure type-conversion function calls: int(x), uint(x), real(x), string(x)
-                ("int", [a]) => {
-                    let c = consts.get(a)?;
-                    match c {
-                        Constant::Int(x) => Some(Constant::Int(*x)),
-                        Constant::UInt(x) => Some(Constant::Int(*x as i64)),
-                        Constant::Float(x) => Some(Constant::Int(*x as i64)),
-                        _ => None,
-                    }
-                }
-                ("uint", [a]) => {
-                    let c = consts.get(a)?;
-                    match c {
-                        Constant::Int(x) => Some(Constant::UInt(*x as u64)),
-                        Constant::UInt(x) => Some(Constant::UInt(*x)),
-                        Constant::Float(x) => Some(Constant::UInt(*x as u64)),
-                        _ => None,
-                    }
-                }
-                ("real", [a]) => {
-                    let c = consts.get(a)?;
-                    match c {
-                        Constant::Int(x) => Some(Constant::Float(*x as f64)),
-                        Constant::UInt(x) => Some(Constant::Float(*x as f64)),
-                        Constant::Float(x) => Some(Constant::Float(*x)),
-                        _ => None,
-                    }
-                }
-                ("string", [a]) => {
-                    let c = consts.get(a)?;
-                    match c {
-                        Constant::Int(x) => Some(Constant::String(x.to_string())),
-                        Constant::UInt(x) => Some(Constant::String(x.to_string())),
-                        Constant::Float(x) => Some(Constant::String(x.to_string())),
-                        Constant::String(_) => Some(c.clone()),
-                        Constant::Bool(b) => {
-                            Some(Constant::String(if *b { "1" } else { "0" }.into()))
-                        }
-                        _ => None,
-                    }
-                }
-
                 _ => None,
             }
         }
@@ -461,10 +426,15 @@ fn try_fold(
 fn fold_not_cmp(
     func: &mut Function,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
+    core_builtins: &HashSet<FuncId>,
 ) -> bool {
     // Build name→FuncId map for the inverse cmp builtins.
     let mut name_to_fid: HashMap<&str, FuncId> = HashMap::new();
-    for (fid, name) in func_names.iter().map(|(&f, n)| (f, n.as_str())) {
+    for (fid, name) in func_names
+        .iter()
+        .filter(|(f, _)| core_builtins.contains(f))
+        .map(|(&f, n)| (f, n.as_str()))
+    {
         if matches!(
             name,
             "cmp_eq" | "cmp_ne" | "cmp_lt" | "cmp_le" | "cmp_ge" | "cmp_gt"
@@ -477,6 +447,9 @@ fn fold_not_cmp(
     let mut cmp_defs: HashMap<ValueId, (&'static str, ValueId, ValueId)> = HashMap::new();
     for (_, inst) in func.insts.iter() {
         if let (Op::Call { func: fid, args }, Some(result)) = (&inst.op, inst.result) {
+            if !core_builtins.contains(fid) {
+                continue;
+            }
             let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
             let inv = match fname {
                 "cmp_eq" => "cmp_ne",
@@ -501,7 +474,7 @@ fn fold_not_cmp(
             // Match not_bool(inner) — the canonical not-of-cmp pattern.
             if let Op::Call { func: fid, args } = &inst.op {
                 let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
-                if fname == "not_bool" && args.len() == 1 {
+                if core_builtins.contains(fid) && fname == "not_bool" && args.len() == 1 {
                     let inner = args[0];
                     let &(inv_name, a, b) = cmp_defs.get(&inner)?;
                     let inv_fid = *name_to_fid.get(inv_name)?;
@@ -526,6 +499,7 @@ fn fold_not_cmp(
 fn fold_function(
     func: &mut Function,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
+    core_builtins: &HashSet<FuncId>,
 ) -> bool {
     let mut any_changed = false;
 
@@ -544,7 +518,7 @@ fn fold_function(
                 if matches!(&inst.op, Op::Const(_)) {
                     return None;
                 }
-                let folded = try_fold(&inst.op, &consts, func_names)?;
+                let folded = try_fold(&inst.op, &consts, func_names, core_builtins)?;
                 Some((inst_id, result, folded))
             })
             .collect();
@@ -564,7 +538,7 @@ fn fold_function(
 
     // Peephole: Not(Cmp) → Cmp(inverse). Runs after constant folding
     // since it doesn't create new folding opportunities.
-    any_changed |= fold_not_cmp(func, func_names);
+    any_changed |= fold_not_cmp(func, func_names, core_builtins);
 
     // Fold BrIf with a constant condition → unconditional Br.
     any_changed |= fold_brif_constants(func);
@@ -667,7 +641,11 @@ impl Transform for ConstantFolding {
             if dirty.is_some_and(|d| !d.contains(&func_id)) {
                 continue;
             }
-            if fold_function(&mut module.functions[func_id], &func_names) {
+            if fold_function(
+                &mut module.functions[func_id],
+                &func_names,
+                &module.core_builtin_fids,
+            ) {
                 changed_funcs.insert(func_id);
             }
         }
@@ -735,6 +713,57 @@ mod tests {
             Op::Const(Constant::Int(5))
         ));
         assert_eq!(func.value_types[sum], Type::Int(64));
+    }
+
+    /// Calls to functions that are not core builtins are never folded, even
+    /// when their names look like builtin names (`add_x`, `string_upper`).
+    #[test]
+    fn non_core_builtin_lookalikes_not_folded() {
+        let mut mb = ModuleBuilder::new("test");
+        let add_x = mb.add_function(
+            FunctionBuilder::new(
+                "add_x",
+                FunctionSig {
+                    params: vec![Type::Int(64), Type::Int(64)],
+                    return_ty: Type::Int(64),
+                    ..Default::default()
+                },
+                Visibility::Public,
+            )
+            .build(),
+        );
+        let string_upper = mb.add_function(
+            FunctionBuilder::new(
+                "string_upper",
+                FunctionSig {
+                    params: vec![Type::String],
+                    return_ty: Type::String,
+                    ..Default::default()
+                },
+                Visibility::Public,
+            )
+            .build(),
+        );
+        let mut fb = FunctionBuilder::new(
+            "caller",
+            FunctionSig {
+                params: vec![],
+                return_ty: Type::String,
+                ..Default::default()
+            },
+            Visibility::Public,
+        );
+        let a = fb.const_int(2, 64);
+        let b = fb.const_int(3, 64);
+        let sum = fb.call(add_x, &[a, b], Type::Int(64));
+        let s = fb.const_string("abc");
+        let up = fb.call(string_upper, &[s], Type::String);
+        fb.ret(Some(up));
+        let caller = mb.add_function(fb.build());
+        let module = ConstantFolding.apply(mb.build(), None).unwrap().module;
+        let func = &module.functions[caller];
+        assert!(matches!(find_inst_for(func, sum).op, Op::Call { .. }));
+        assert!(matches!(find_inst_for(func, up).op, Op::Call { .. }));
     }
 
     /// `1.5 * 2.0` folds to `Float(3.0)`.
