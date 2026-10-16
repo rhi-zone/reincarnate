@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Reincarnate
   text: Legacy software lifting framework
-  tagline: Extract and transform applications from obsolete runtimes into modern web equivalents
+  tagline: Extract and transform applications from obsolete runtimes into modern equivalents on the selected target platform
   actions:
     - theme: brand
       text: Introduction

@@ -1,6 +1,6 @@
 # Introduction
 
-Reincarnate is a framework for lifting legacy software from obsolete runtimes into modern web-based equivalents.
+Reincarnate is a framework for lifting legacy software from obsolete runtimes into modern equivalents on the selected target platform.
 
 ## The Problem
 
@@ -17,6 +17,8 @@ Millions of interactive applications are trapped in dying runtimes:
 Reincarnate works on **bytecode and script**, not native binaries.
 
 ### Tier 1: Native Patching
+
+> **Open question (not settled):** this tier contradicts "not native binaries" above and "never kept, hooked or patched" below, and no code implements it. Whether native patching is in scope at all is undecided — tracked in TODO.md.
 
 For targets you *can't* fully lift (obscure compiled binaries):
 - Pointer relocation, hex editing

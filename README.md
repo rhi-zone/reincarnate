@@ -6,7 +6,7 @@ Part of the [rhi.zone](https://rhi.zone) ecosystem.
 
 ## Overview
 
-Reincarnate extracts and transforms applications from obsolete runtimes into modern web-based equivalents. It targets bytecode and script-based runtimes — engines where user logic can be extracted and recompiled.
+Reincarnate extracts and transforms applications from obsolete runtimes into modern equivalents on the selected target platform. It targets bytecode and script-based runtimes — engines where user logic can be extracted and recompiled.
 
 ### Supported Targets
 
@@ -49,7 +49,8 @@ The pipeline: **Frontend** (extract + decompile) → **IR** (SSA-like, block arg
 | `reincarnate-frontend-gamemaker` | GameMaker frontend (GMS1/GMS2 data.win) |
 | `reincarnate-frontend-twine` | Twine frontend (SugarCube + Harlowe) |
 | `reincarnate-backend-typescript` | TypeScript code emitter |
-| `datawin` | GameMaker data.win format parser |
+| `reincarnate-checker-typescript` | TypeScript type checker used by the `check` subcommand (`crates/checkers/`) |
+| `datawin` | GameMaker data.win format parser (`crates/formats/`) |
 
 ### Runtimes
 
@@ -62,26 +63,26 @@ Each engine has a TypeScript runtime in `runtime/<engine>/ts/` that provides eng
 ## Usage
 
 ```bash
-# Full pipeline: extract → IR → transform → emit TypeScript
-cargo run -p reincarnate-cli -- emit --manifest path/to/reincarnate.json
+# Full pipeline: extract → IR → transform → emit target code
+cargo run -p reincarnate-cli -- emit path/to/reincarnate.json
 
 # Print human-readable IR (for debugging)
 cargo run -p reincarnate-cli -- print-ir <ir-json-file>
 
-# Extract IR only (no transforms/emit)
-cargo run -p reincarnate-cli -- extract --manifest path/to/reincarnate.json
+# Extract IR and run the transform pipeline, printing the transformed IR (no emit)
+cargo run -p reincarnate-cli -- extract path/to/reincarnate.json
 
 # Show project manifest info
-cargo run -p reincarnate-cli -- info --manifest path/to/reincarnate.json
+cargo run -p reincarnate-cli -- info path/to/reincarnate.json
 ```
 
-The `--manifest` flag defaults to `reincarnate.json` in the current directory. Use `--skip-pass` to disable specific transform passes.
+Project commands take a positional target: a registry name (see `add` / `list`), a path to a manifest file, or a directory containing `reincarnate.json`. With no target, the CLI searches for `reincarnate.json` in the current directory and then its ancestors. `--manifest <path>` is a legacy alias for a path target. Use `--skip-pass` to disable specific transform passes.
 
 ## Building
 
 ```bash
 cargo build
-cargo clippy --all-targets --all-features -- -D warnings && cargo test
+cargo clippy --all-targets --all-features -- -D warnings && cargo test -q -- --include-ignored
 ```
 
 ## License
