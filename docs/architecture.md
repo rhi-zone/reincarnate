@@ -896,22 +896,13 @@ API calls, but with a clean abstraction boundary.
 To swap implementations, change the re-export source or use bundler path
 aliasing (Vite, webpack, esbuild all support this). No runtime cost.
 
-### Relationship to current system traits
+### No Rust-side platform traits
 
-The `system/` traits in `reincarnate-core` are currently: Audio, Dialog,
-Files, Graphics, Images, Input, Layout, Network, Persistence, SaveUi,
-SettingsUi, Timing (`crates/reincarnate-core/src/system/`). Commit c687b3dc
-renamed Renderer → Graphics and SaveLoad → Persistence, split Ui into
-Dialog / SaveUi / SettingsUi, and added Network, Images, Files and Layout.
-
-Only the names changed; the abstraction level did not:
-- `Graphics` still has sprite-level methods (`draw_sprite`,
-  `draw_sprite_scaled`, `draw_sprite_rotated` in `system/graphics.rs`),
-  which assume a sprite-based engine, while Flash uses a display list.
-- `Persistence` still uses serde-generic `save<T: Serialize>` / `load`
-  (`system/persistence.rs`) rather than a key-value byte store.
-- No code outside `system/` uses these traits; backends resolve
-  SystemCalls through engine rewrites instead (see "SystemCall" below).
+`reincarnate-core` has no platform trait layer. A `system/` module of traits
+(Audio, Dialog, Files, Graphics, Images, Input, Layout, Network, Persistence,
+SaveUi, SettingsUi, Timing) was removed from the crate in 07784b67; its files
+were re-added uncompiled by 520cb28a and have since been deleted. Backends
+resolve SystemCalls through engine rewrites instead (see "SystemCall" below).
 
 > **Open question (see TODO: "UI concerns: platform interface or engine shim"):**
 > an earlier version of this section said Ui should be removed from the

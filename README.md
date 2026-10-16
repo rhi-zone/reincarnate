@@ -43,7 +43,7 @@ The pipeline: **Frontend** (extract + decompile) → **IR** (SSA-like, block arg
 
 | Crate | Description |
 |-------|-------------|
-| `reincarnate-core` | Core IR, entity arenas, system traits, transform pipeline |
+| `reincarnate-core` | Core IR, entity arenas, transform pipeline |
 | `reincarnate-cli` | CLI binary |
 | `reincarnate-frontend-flash` | Flash/SWF frontend (ABC bytecode) |
 | `reincarnate-frontend-gamemaker` | GameMaker frontend (GMS1/GMS2 data.win) |
