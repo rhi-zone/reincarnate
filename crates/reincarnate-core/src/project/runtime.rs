@@ -40,12 +40,6 @@ pub struct RuntimeConfig {
     /// that reference runtime stdlib functions (e.g. `floor` → `gamemaker/math`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_modules: Vec<ImportGroup>,
-    /// Engine-specific pass defaults.
-    /// Keyed by kebab-case pass name (e.g. `"fold-array-init-push"`),
-    /// value is whether the pass should be enabled by default.
-    /// Backend reads these directly; CLI `--skip-pass` can override.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pass_defaults: BTreeMap<String, bool>,
     /// The root runtime type for stateful system module access.
     /// When set, stateful system modules are accessed via `_rt.Property`
     /// instead of namespace imports. The emitter adds `_rt: Name` as the
@@ -53,7 +47,7 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_type: Option<RuntimeType>,
     /// The context type for the second free-function parameter (e.g. `h: HarloweContext`).
-    /// When set, the emitter replaces the first `Unknown`-typed parameter that follows `_rt`
+    /// When set, the emitter replaces the first `Value`-typed parameter that follows `_rt`
     /// with `Name` and emits the corresponding `import type { Name } from "path"`.
     /// Used for Harlowe passage functions where `h` is the content-emission context.
     #[serde(default, skip_serializing_if = "Option::is_none")]

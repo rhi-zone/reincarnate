@@ -180,10 +180,15 @@ pub enum TypeDecl {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fields: Vec<FieldDef>,
         /// Instance method FuncIds (into module.funcs).
+        ///
+        /// Not populated: no frontend or core code pushes to it, so it is
+        /// always empty (TODO.md).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         methods: Vec<FuncId>,
-        /// TypeId of the static-side TypeDecl::Object for this class, if any.
-        /// None for pure structs.
+        /// TypeId of the static-side TypeDecl::Object for this class.
+        ///
+        /// Not populated: no frontend or core code sets it, so it is always
+        /// `None`, for classes as well as pure structs (TODO.md).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_ref: Option<TypeId>,
         /// Whether this type was inferred from constructor body vs. declared by frontend.
@@ -405,38 +410,45 @@ pub struct ClassDef {
     pub needs_index_signature: bool,
 }
 
-/// How the type inference pass should infer the result type of a `SystemCall`.
+/// How type inference should treat the result of a system call.
 ///
-/// Frontends populate `Module::system_call_type_rules` with entries keyed by
-/// `(system, method)`.  The type inference pass reads these rules instead of
-/// hardcoding engine-specific logic.
+/// Frontends attach these either to `Module::system_call_type_rules` (keyed by
+/// `(system, method)`, for `Op::SystemCall`) or to `Function::type_rule` (for
+/// `Op::Call` to a runtime stub). The constraint collector
+/// (`constraint_collect.rs`, `emit_type_rule_constraints`) and the HM solver's
+/// global-name pre-scan (`constraint_solve_hm.rs`) read them.
+///
+/// The argument positions are hardcoded in those readers and are not
+/// consistent between them; see the per-variant notes and TODO.md.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SystemCallTypeRule {
-    /// First arg is a const string → resolve as struct/class name → `Struct(name)`.
+    /// Set by the Flash frontend. No core pass reads it: the constraint
+    /// collector emits no constraints for this rule.
     ResolveClassName,
-    /// First arg's type is `Struct(name)` → result is `Struct(name)`.
+    /// Set by the Flash frontend. No core pass reads it: the constraint
+    /// collector emits no constraints for this rule.
     ConstructFromFirstArgType,
-    /// First arg is a const string → look up in `Module::globals` → that type.
+    /// The result has the type of the global whose name is a const-string
+    /// argument. The constraint collector reads the name from `args[1]`
+    /// (assuming `args[0]` is the runtime handle); the HM solver's global-name
+    /// pre-scan reads it from `args[0]`.
     ResolveGlobalType,
-    /// Like `ResolveGlobalType` but only participates in Phase 3 struct
-    /// inference.  Phase 2 (Array/Function use-site inference) is skipped so
-    /// that JS built-in lookups (e.g. `Engine.resolve("Date")`) are not
-    /// incorrectly typed as function values.  Struct casts are still injected
-    /// when the inferred type is `Struct(_)`.
-    ///
-    /// `skip_names` lists names that are known JS globals (from the runtime's
-    /// typed overloads) and must never receive struct type inference regardless
-    /// of how their resolve results are used in the IR.
+    /// Set by the Twine (SugarCube) frontend. The constraint collector emits no
+    /// constraints for it; the HM solver's global-name pre-scan treats it like
+    /// `ResolveGlobalType` (name at `args[0]`). `skip_names` is not read by any
+    /// core pass.
     ResolveGlobalTypeStructOnly { skip_names: Vec<String> },
     /// This system call stores a value into a global variable.
     /// `name_arg` is the index of the argument containing the global name
     /// (a const string), `value_arg` is the index of the argument containing
-    /// the value being stored.  Used by `build_global_types` to collect
-    /// global variable types without hardcoding engine-specific system names.
+    /// the value being stored.  The constraint collector equates the stored
+    /// value's type with the global's type variable; the HM solver's
+    /// global-name pre-scan reads the name from `name_arg`.
     GlobalStore { name_arg: usize, value_arg: usize },
-    /// First arg is a receiver `Instance(id)`, second arg is a const string
-    /// field name.  Result type is the field's static type from the module's
-    /// struct definitions.
+    /// The result has the type of a field of the receiver. The constraint
+    /// collector reads the receiver from `args[1]` and the const-string field
+    /// name from `args[2]` (assuming `args[0]` is the runtime handle) and emits
+    /// a `HasField` constraint.
     ResolveInstanceField,
 }
 
@@ -452,7 +464,10 @@ pub struct Module {
     /// Serializes as a plain Vec (via `PrimaryMap`'s `serde(transparent)` impl).
     #[serde(default, skip_serializing_if = "PrimaryMap::is_empty")]
     pub types: PrimaryMap<TypeId, TypeDecl>,
-    /// Name → TypeId reverse index. Not serialized — rebuilt from `types` on load.
+    /// Name → TypeId reverse index. Not serialized, and nothing rebuilds it
+    /// after deserialization, so a deserialized module has an empty index
+    /// (TODO.md). Instance-side entries are keyed by plain name, static-side
+    /// entries by `"classref::Name"`.
     #[serde(skip)]
     pub type_names: HashMap<String, TypeId>,
     pub enums: Vec<EnumDef>,
@@ -548,45 +563,43 @@ pub struct Module {
     pub system_call_type_rules: BTreeMap<(String, String), SystemCallTypeRule>,
     /// System calls whose callbacks hide the real return path.
     ///
-    /// Functions that call any `(system, method)` in this set may have their
-    /// real return value propagated through a callback side channel (e.g.
-    /// `live_result`), so `infer_bool_return` must not falsely promote the
-    /// outer function's return type to Bool based on visible `Op::Return`
-    /// paths.
+    /// `IntToBoolPromotion` (`infer_bool_return`) skips Bool return promotion
+    /// for functions containing an `Op::SystemCall` to a `(system, method)` in
+    /// this set.
     ///
-    /// GML sets `[("GameMaker.Instance", "withInstances")]`; other engines
-    /// leave this empty.
+    /// Dead in practice: GML sets `[("GameMaker.Instance", "withInstances")]`,
+    /// but the GML frontend emits `withInstances` as an `Op::Call`, not an
+    /// `Op::SystemCall`, so the check never matches (TODO.md).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callback_return_calls: BTreeMap<(String, String), ()>,
     /// Diagnostics accumulated during compilation (transforms, backend, etc.).
     ///
-    /// These are pipeline-generated warnings/info about the source program
-    /// (e.g. game-author bugs like duplicate switch cases). They are merged
-    /// with external checker diagnostics (e.g. TypeScript errors) in the CLI.
+    /// These include warnings about the source program (e.g. game-author bugs
+    /// like duplicate switch cases) and error-severity diagnostics for
+    /// compiler-internal failures (e.g. RC0005 from `validate-called-stubs`,
+    /// RC0006 from `validate-no-escaped-type-vars`). They are merged with
+    /// external checker diagnostics (e.g. TypeScript errors) in the CLI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
     /// Whether the source language implicitly returns a value from every
-    /// function (e.g. GML returns `0.0` by default).
+    /// function. Set by the GML frontend.
     ///
-    /// When `true`, type inference keeps `Unknown` return types for functions
-    /// that have no value-bearing `Return` instructions, because callers may
-    /// still use the implicit return value.  When `false` (the default, e.g.
-    /// Flash/AS3), such functions are narrowed to `Void`.
+    /// Not read by any pass: its only reader was removed with the old type
+    /// inference passes (485325d5) (TODO.md).
     #[serde(default)]
     pub implicit_return_value: bool,
     /// Struct names that are accessed with dynamic string keys (e.g. `obj[strVar]`).
     ///
-    /// Populated by type inference when it detects `Op::GetIndex`/`Op::SetIndex` on
-    /// values with struct provenance.  The TypeScript backend emits a
-    /// `[key: string]: any` index signature for these structs so that dynamic
-    /// key access does not produce TS7053 errors.
+    /// Not populated: its writer was removed with the old type inference
+    /// passes (485325d5), so it is always empty. The TypeScript backend still
+    /// reads it (TODO.md).
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub string_indexed_structs: HashSet<String>,
     /// FuncIds of functions that should be treated as array-length-like by core passes.
     ///
     /// When a value is passed as the first argument to any function in this set,
-    /// that value is treated as a collection (suppressing narrowing to scalar
-    /// types in `CallSiteTypeFlow` and `ConstraintSolve2`).
+    /// the HM solver (`constraint_solve_hm.rs`, `param_used_as_collection`)
+    /// treats that value as a collection.
     ///
     /// Populated by frontends via opaque `FuncId`s. GML inserts the `FuncId`
     /// for `array_length` because `array_length(arr)` is emitted as `arr.length`
@@ -618,23 +631,6 @@ impl Module {
         self.name_table.func_names = PrimaryMap::new();
         for (_id, func) in self.functions.iter() {
             self.name_table.func_names.push(func.name.clone());
-        }
-    }
-
-    /// Rebuild the `type_names` reverse index and `name_table.type_names` from `types`.
-    ///
-    /// Called after deserialization (which populates `types` but skips
-    /// `type_names` and may lack `name_table.type_names` in old IR files)
-    /// and after any direct mutation of `types`.
-    pub fn rebuild_type_index(&mut self) {
-        self.type_names.clear();
-        self.name_table.type_names = PrimaryMap::new();
-        for (id, td) in self.types.iter() {
-            let name = td.name().map(str::to_string);
-            if let Some(ref n) = name {
-                self.type_names.insert(n.clone(), id);
-            }
-            self.name_table.type_names.push(name);
         }
     }
 
@@ -744,97 +740,6 @@ impl Module {
         }
     }
 
-    /// Normalize compound types in function signatures, value types, struct/class
-    /// field types, and abstract member types, resolving any nested type references.
-    ///
-    /// This is called by `ModuleBuilder::build()` after all structs/classes are
-    /// registered.
-    pub fn normalize_struct_types(&mut self) {
-        // Normalize TypeDecl::Object field types.
-        let type_ids: Vec<_> = self.types.keys().collect();
-        for id in type_ids {
-            let field_count = self.types[id].fields().len();
-            for j in 0..field_count {
-                let ty = self.types[id].fields()[j].ty.clone();
-                let normalized = normalize_type(ty);
-                if let TypeDecl::Object { fields, .. } = &mut self.types[id] {
-                    fields[j].ty = normalized;
-                }
-            }
-        }
-        // Normalize class static fields and abstract member types.
-        for i in 0..self.classes.len() {
-            for j in 0..self.classes[i].static_fields.len() {
-                let ty = self.classes[i].static_fields[j].ty.clone();
-                self.classes[i].static_fields[j].ty = normalize_type(ty);
-            }
-            for j in 0..self.classes[i].abstract_members.len() {
-                let ret_ty = self.classes[i].abstract_members[j].return_ty.clone();
-                self.classes[i].abstract_members[j].return_ty = normalize_type(ret_ty);
-                for k in 0..self.classes[i].abstract_members[j].params.len() {
-                    let ty = self.classes[i].abstract_members[j].params[k].clone();
-                    self.classes[i].abstract_members[j].params[k] = normalize_type(ty);
-                }
-            }
-        }
-        // Normalize global types.
-        for i in 0..self.globals.len() {
-            let ty = self.globals[i].ty.clone();
-            self.globals[i].ty = normalize_type(ty);
-        }
-        // Collect function IDs to avoid borrow conflicts.
-        let func_ids: Vec<_> = self.functions.keys().collect();
-        for func_id in func_ids {
-            // Normalize parameter types in the signature.
-            let param_count = self.functions[func_id].sig.params.len();
-            for i in 0..param_count {
-                let ty = self.functions[func_id].sig.params[i].clone();
-                let normalized = normalize_type(ty);
-                self.functions[func_id].sig.params[i] = normalized;
-            }
-            let ret_ty = self.functions[func_id].sig.return_ty.clone();
-            self.functions[func_id].sig.return_ty = normalize_type(ret_ty);
-
-            // Normalize value types.
-            let value_ids: Vec<_> = self.functions[func_id].value_types.keys().collect();
-            for vid in value_ids {
-                let ty = self.functions[func_id].value_types[vid].clone();
-                let normalized = normalize_type(ty);
-                self.functions[func_id].value_types[vid] = normalized;
-            }
-
-            // Normalize block parameter types.
-            let block_ids: Vec<_> = self.functions[func_id].blocks.keys().collect();
-            for bid in block_ids {
-                let param_count = self.functions[func_id].blocks[bid].params.len();
-                for i in 0..param_count {
-                    let ty = self.functions[func_id].blocks[bid].params[i].ty.clone();
-                    let normalized = normalize_type(ty);
-                    self.functions[func_id].blocks[bid].params[i].ty = normalized;
-                }
-            }
-
-            // Normalize types embedded in instructions (Alloc, Cast, TypeCheck).
-            let inst_ids: Vec<_> = self.functions[func_id].insts.keys().collect();
-            for iid in inst_ids {
-                use super::inst::Op;
-                match &self.functions[func_id].insts[iid].op {
-                    Op::Alloc(_) | Op::Cast(_, _, _) | Op::TypeCheck(_, _) => {
-                        let op = self.functions[func_id].insts[iid].op.clone();
-                        let normalized_op = match op {
-                            Op::Alloc(ty) => Op::Alloc(normalize_type(ty)),
-                            Op::Cast(v, ty, kind) => Op::Cast(v, normalize_type(ty), kind),
-                            Op::TypeCheck(v, ty) => Op::TypeCheck(v, normalize_type(ty)),
-                            other => other,
-                        };
-                        self.functions[func_id].insts[iid].op = normalized_op;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     /// Number of core builtin stubs pre-registered in every new [`Module`].
     ///
     /// `Module::new()` calls `register_core_builtins()` which populates this
@@ -844,16 +749,17 @@ impl Module {
     ///
     /// Breakdown: 5 arith ops × 4 types = 20, concat_str = 1, neg × 4 = 4,
     /// not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 35.
-    /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 12, array ops = 2,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 76.
-    /// predicate ops = 2 (is_struct_unknown, is_numeric_unknown) → 78.
+    /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 12, array ops = 3
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 72,
+    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 77.
+    /// predicate ops = 2 (is_struct_unknown, is_numeric_unknown) → 79.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 84.
-    /// select = 1 (select) → 85.
-    /// typeof_gml = 1 (typeof_gml) → 86.
+    /// typeof_gml = 1 (typeof_gml) → 80.
+    /// select = 1 (select) → 81.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 87.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
     pub const NUM_CORE_BUILTINS: u32 = 87;
@@ -946,7 +852,7 @@ impl Module {
         let fid = self.register_runtime("or_bool", bin(Type::Bool));
         self.core_builtin_fids.insert(fid);
 
-        // Bitwise: bitand, bitor, bitxor, shl, shr — i32 only.
+        // Bitwise: bitand, bitor, bitxor, shl, shr, lshr — i32 only.
         // Float(64) operands are a GML-specific behaviour (bitwise on Reals via
         // implicit ToInt32 coercion).  The GML frontend coerces Float(64) → Int(32)
         // before emitting these ops and coerces the Int(32) result back to Float(64).
@@ -1092,7 +998,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // array_length: (Array(Unknown)) -> Float(64)
+        // array_length: (Array(Value)) -> Float(64)
         let fid = self.register_runtime(
             "array_length_arr",
             FunctionSig {
@@ -1102,7 +1008,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // array_contains: (Array(Unknown), Unknown) -> Bool
+        // array_contains: (Array(Value), Value) -> Bool
         let fid = self.register_runtime(
             "array_contains_arr",
             FunctionSig {
@@ -1122,7 +1028,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // to_number_unknown: (Unknown) -> Float(64)  — emit as Number(x)
+        // to_number_unknown: (Value) -> Float(64)  — emit as Number(x)
         let fid = self.register_runtime(
             "to_number_unknown",
             FunctionSig {
@@ -1142,7 +1048,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // to_string_unknown: (Unknown) -> String  — emit as String(x)
+        // to_string_unknown: (Value) -> String  — emit as String(x)
         let fid = self.register_runtime(
             "to_string_unknown",
             FunctionSig {
@@ -1172,7 +1078,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // is_struct_unknown: (Unknown) -> Bool  — emit as typeof x === "object" && x !== null && !Array.isArray(x)
+        // is_struct_unknown: (Value) -> Bool  — emit as typeof x === "object" && x !== null && !Array.isArray(x)
         // NOTE: is_array_unknown was removed. Array membership is expressed as
         // Op::TypeCheck(x, Type::Array(...)), which each backend lowers to its native
         // array-check operator. Named builtins for concepts the IR already expresses
@@ -1186,7 +1092,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // is_numeric_unknown: (Unknown) -> Bool  — emit as typeof x === "number"
+        // is_numeric_unknown: (Value) -> Bool  — emit as typeof x === "number"
         let fid = self.register_runtime(
             "is_numeric_unknown",
             FunctionSig {
@@ -1196,7 +1102,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // typeof_gml: (Unknown) -> String  — emit as GML type-name ternary chain
+        // typeof_gml: (Value) -> String  — emit as GML type-name ternary chain
         // Backend primitive: the TS backend lowers this to inline JS in lower.rs.
         let fid = self.register_runtime(
             "typeof_gml",
@@ -1207,7 +1113,7 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // select: (Bool, Unknown, Unknown) -> Unknown  — emit as cond ? on_true : on_false
+        // select: (Bool, Value, Value) -> Value  — emit as cond ? on_true : on_false
         let fid = self.register_runtime(
             "select",
             FunctionSig {
@@ -1219,7 +1125,7 @@ impl Module {
         self.core_builtin_fids.insert(fid);
 
         // Comparison: cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt
-        // Parameters are (Unknown, Unknown) → Bool so the signature accepts
+        // Parameters are (Value, Value) → Bool so the signature accepts
         // any comparable value without constraining the operand types.
         let cmp_sig = || FunctionSig {
             params: vec![Type::Value, Type::Value],
@@ -1350,11 +1256,11 @@ impl Module {
     /// a value's type — an open inference target the constraint collector frees
     /// into a real arena variable.
     ///
-    /// Emits [`Type::InferVar`] with a fixed placeholder id (the builder has no
-    /// arena to allocate a real one). The id is never dereferenced: the
-    /// collector matches the *variant* to keep it free, then allocates a fresh
-    /// arena var keyed by `ValueId`. Distinct from [`Type::Value`], the honest
-    /// type of a genuinely-dynamic value, which is concrete and pre-binds.
+    /// Delegates to [`Type::fresh_var`], which documents how the fixed
+    /// placeholder id behaves (for value types it stays free; in persisted
+    /// field, global and `Function` types it can reach the HM arena as var 0).
+    /// Distinct from [`Type::Value`], the honest type of a genuinely-dynamic
+    /// value, which is concrete and pre-binds.
     pub fn fresh_var(&mut self) -> Type {
         Type::fresh_var()
     }
@@ -1376,40 +1282,5 @@ fn type_suffix(ty: &Type) -> &'static str {
         Type::Bool => "bool",
         Type::String => "str",
         other => panic!("type_suffix: unsupported type {other:?}"),
-    }
-}
-
-/// Recursively normalize compound types (Array, Map, Option, etc.) so that
-/// any nested type references in the tree are passed through unchanged.
-///
-/// `Type::Struct` no longer exists; all named types are already `Type::Instance`
-/// after the frontend builds the IR. This function handles compound wrappers only.
-fn normalize_type(ty: Type) -> Type {
-    match ty {
-        Type::Array(elem) => Type::Array(Box::new(normalize_type(*elem))),
-        Type::Map(k, v) => Type::Map(Box::new(normalize_type(*k)), Box::new(normalize_type(*v))),
-        Type::Option(inner) => Type::Option(Box::new(normalize_type(*inner))),
-        Type::Tuple(elems) => Type::Tuple(elems.into_iter().map(normalize_type).collect()),
-        Type::Union(elems) => Type::Union(elems.into_iter().map(normalize_type).collect()),
-        Type::Function(sig) => {
-            let params = sig.params.into_iter().map(normalize_type).collect();
-            let return_ty = normalize_type(sig.return_ty);
-            Type::Function(Box::new(super::ty::FunctionSig {
-                params,
-                return_ty,
-                defaults: sig.defaults,
-                has_rest_param: sig.has_rest_param,
-                param_lower_bounds: sig.param_lower_bounds,
-            }))
-        }
-        Type::Coroutine {
-            yield_ty,
-            return_ty,
-        } => Type::Coroutine {
-            yield_ty: Box::new(normalize_type(*yield_ty)),
-            return_ty: Box::new(normalize_type(*return_ty)),
-        },
-        // All other types (Instance, ClassRef, primitives, etc.) are already normalized.
-        other => other,
     }
 }

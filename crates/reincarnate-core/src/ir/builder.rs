@@ -291,13 +291,8 @@ impl FunctionBuilder {
         None
     }
 
-    /// Like [`try_get_const`] but also handles block parameters (returns None
-    /// for non-constant values).
-    ///
-    /// In compound assignments (e.g. `obj.field += expr`), the GML compiler
-    /// emits a `Dup` before the read-modify-write sequence. The duplicated
-    /// stack entry reuses the same ValueId, so the target value is already the
-    /// constant itself.
+    /// Return the constant `value` is defined by, or `None` if it is not
+    /// defined by an `Op::Const` (including block parameters).
     pub fn try_resolve_const(&self, value: ValueId) -> Option<Constant> {
         for inst in self.func.insts.values() {
             if inst.result == Some(value) {
@@ -408,9 +403,11 @@ impl FunctionBuilder {
     // Arithmetic (emit typed builtin calls)
     // ========================================================================
 
-    /// Select the type suffix for a given type.
-    /// Unknown/variable types use the "any" suffix, which maps to an untyped
-    /// operator in the backend (no signature constraints are emitted).
+    /// Select the builtin-name suffix for a given operand type.
+    ///
+    /// # Panics
+    /// Panics for any type other than `Float(64)`, `Float(32)`, `Int(32)` and
+    /// `Int(64)`.
     fn builtin_type_suffix(ty: &Type) -> &'static str {
         match ty {
             Type::Float(64) => "f64",
@@ -817,9 +814,9 @@ impl FunctionBuilder {
         fields: Vec<(String, ValueId)>,
     ) -> ValueId {
         let name = name.into();
-        // Type inference (TypeInfer pass, Op::StructInit arm) will resolve the
-        // correct Instance(TypeId) for this op. Emit a solvable placeholder
-        // since the TypeId is not available during IR construction.
+        // Type inference resolves the Instance(TypeId) for this op. Emit a
+        // solvable placeholder since the TypeId is not available during IR
+        // construction.
         let result_ty = self.fresh_var();
         self.emit(Op::StructInit { name, fields }, result_ty)
     }
@@ -884,10 +881,8 @@ impl FunctionBuilder {
     /// free into a real arena variable.
     ///
     /// The builder has no arena, so it cannot allocate a real [`TypeVarId`];
-    /// it emits [`Type::InferVar`] with a fixed placeholder id. The id is never
-    /// dereferenced: the collector pattern-matches the *variant* to decide it
-    /// must stay free (`is_concrete(InferVar) == false`), then allocates a fresh
-    /// arena var keyed by `ValueId`. This is distinct from [`Type::Value`], the
+    /// it delegates to [`Type::fresh_var`], which documents how the fixed
+    /// placeholder id behaves. This is distinct from [`Type::Value`], the
     /// honest type of a genuinely-dynamic value, which is concrete and pre-binds.
     /// Frontends should call this wherever a value's concrete type is an
     /// inference gap (not where it is genuinely dynamic).
@@ -1048,8 +1043,13 @@ impl ModuleBuilder {
     }
 
     pub fn add_class(&mut self, class: ClassDef) {
-        // Wire TypeDecl.parent from ClassDef.super_class so that the subtype
-        // check in CallSiteTypeWiden can traverse the inheritance chain.
+        // Wire TypeDecl.parent from ClassDef.super_class so that inference
+        // (e.g. `build_all_fields` in constraint_solve_hm.rs) can walk the
+        // inheritance chain. `intern_type` creates a new empty TypeDecl when
+        // `super_name` is not already interned; Flash passes qualified
+        // `"ns::Name"` superclass names while instance types are interned by
+        // short name, so packaged Flash classes get a fake empty parent
+        // (TODO.md).
         if let Some(super_name) = &class.super_class {
             let child_id = class.type_id;
             let parent_id = self.module.intern_type(super_name);
@@ -1060,8 +1060,8 @@ impl ModuleBuilder {
         self.module.classes.push(class);
     }
 
-    /// Return [`Type::Value`] for use when the frontend does not yet know a
-    /// value's type.
+    /// Return a solvable [`Type::InferVar`] placeholder for use when the
+    /// frontend does not yet know a value's type.
     ///
     /// Delegates to [`Module::fresh_var`].
     pub fn fresh_var(&mut self) -> crate::ir::ty::Type {
@@ -1137,10 +1137,6 @@ impl ModuleBuilder {
             let name = module.classes[i].name.clone();
             module.intern_type(&name);
         }
-        // Convert all Type::Struct(name) in function bodies to Type::Instance(id),
-        // interning any names not yet in the arena.  This allows frontends to use
-        // the convenient string form during construction.
-        module.normalize_struct_types();
         module
     }
 }

@@ -106,10 +106,12 @@ pub struct Function {
     pub capture_params: Vec<CaptureParam>,
     /// ValueIds of Mem2Reg null-sentinel constants — one per promoted alloc.
     ///
-    /// Mem2Reg inserts a `Const(Null)` at the function entry as the initial
+    /// Mem2Reg inserts a `Const` at the function entry as the initial
     /// "reaching definition" for each promoted alloc (the conservative SSA
-    /// value for the pre-first-store case). These are not real null values from
-    /// user code; they represent an uninitialized slot. Block-arg assignments
+    /// value for the pre-first-store case): a typed zero (`Bool(false)`,
+    /// `Int(0)`, `UInt(0)`, `Float(0.0)` — the last also for `Value`/`InferVar`
+    /// allocs) or `Null` for other types. These are not values from user code;
+    /// they represent an uninitialized slot. Block-arg assignments
     /// from these sentinels should be skipped during code emission so that
     /// TypeScript's definite-assignment analysis can verify correct initialization.
     ///
@@ -134,14 +136,16 @@ pub struct Function {
     /// one per argument) to the [`FuncId`] of the typed variant that should be
     /// called when those argument types are known at compile time.
     ///
-    /// Non-empty only on `xxx_any` stubs registered by
-    /// [`Module::register_arithmetic_any_builtins`].  All other functions leave this empty.
+    /// Non-empty only on `xxx_any` stubs registered by frontends: the GML
+    /// frontend's `register_arithmetic_any_builtins` (a free function in its
+    /// `lib.rs`) and the Flash frontend's `runtime_bodies.rs`.  All other
+    /// functions leave this empty.
     ///
     /// The `BuiltinOverloadSelect` transform reads this table to replace
     /// `_any` calls with their concrete typed counterparts without any
     /// string manipulation or hardcoded type maps.
     ///
-    /// Not serialized — rebuilt by `register_arithmetic_any_builtins` on every run.
+    /// Not serialized — rebuilt by the frontend on every run.
     #[serde(skip)]
     pub specializations: HashMap<Vec<Type>, FuncId>,
     /// Inlining hint — whether the inliner should substitute this function's

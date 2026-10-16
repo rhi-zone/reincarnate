@@ -9,8 +9,12 @@ use super::ty::TypeId;
 ///
 /// Names are rendering hints, not identity — two symbols are the same iff they
 /// have the same ID, regardless of name. The `NameTable` maps typed IDs to
-/// their display names. All name lookups go through this table; IR structs
-/// carry only opaque IDs.
+/// their display names.
+///
+/// The migration is incomplete: some IR structs still carry names directly —
+/// `TypeDecl::name`, `Function::name`, `ClassDef::name`, and the ops
+/// `MakeClosure::func`, `CoroutineCreate::func`, `StructInit::name` and
+/// `GlobalRef`.
 ///
 /// Currently stores function names and type names (`TypeDecl::Object` and
 /// `TypeDecl::Enum`). Globals, fields, and enum variants lack typed IDs and
