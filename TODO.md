@@ -4309,6 +4309,16 @@ After all rewrite phases are complete and the IR is clean.
 - **`reincarnate-backend-godot`** — GDScript or C# target via Godot. Natural GML migration path given similar architecture (nodes/objects, signals, game loop).
 - **`reincarnate-backend-android`** — Kotlin/Java target for native Android. Eliminates WebView dependency for JoiPlay-class deployments; pairs naturally with Love2D (Android is a first-class Love2D target).
 
+## Native Strictly-Validated Backend (2026-10-17 DECISION)
+
+Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) as a validation gate before the pipeline's quality bar is production-ready. **Rationale:** The pipeline can emit garbage because no stage refuses — the parser silently drops truncated code, frontends take silent fallbacks (`with` → self) and emit `Value` when they give up, the solver force-rebinds conflicts to `Value`, RC0006 doesn't stop emit, and the TS emitter writes `unknown`/lets tsc report errors after the fact. A target whose validator rejects ill-typed or incomplete code makes garbage emission *impossible* rather than something counted afterward. **Bar:** If emit has errors, the compiler has failed.
+
+**Unresolved design questions** (prerequisites, not implementation details):
+- How are genuinely dynamic values (`Type::Value`) represented natively?
+- Memory management/GC strategy for objects and closures.
+- Which runtime bodies must exist in IR (runtime_bodies.rs) before a non-JS target runs anything?
+- Which variant (LLVM IR dialect, WebAssembly flavor, other)?
+
 - [x] add Subagent Prompts discipline section — see github-io for canonical version
 
 ---
