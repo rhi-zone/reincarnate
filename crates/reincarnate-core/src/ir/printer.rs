@@ -197,10 +197,11 @@ fn fmt_op(
             func: callee_fid,
             args,
         } => {
-            // Pretty-print core builtin arithmetic/logic ops with their mnemonic
-            // (e.g. `add_i64` → `add`), stripping the type suffix.
-            // Core builtins are identified via the pure_fids set; fall back to
-            // the full name for non-builtins.
+            // Pretty-print builtin-looking ops with their mnemonic (e.g.
+            // `add_i64` → `add`), stripping the type suffix. This is a name
+            // heuristic, not `core_builtin_fids` membership: any callee whose
+            // name ends in one of the suffixes below is printed as `base args`
+            // without `call`.
             let fname = func_names.get(callee_fid).map(|s| s.as_str()).unwrap_or("");
             let mnemonic = fname.rfind('_').map(|i| &fname[..i]);
             // Heuristic: a name like "add_f64" has a known type suffix — use the
@@ -376,8 +377,8 @@ fn fmt_terminator(term: &Terminator, f: &mut fmt::Formatter<'_>) -> fmt::Result 
 
 /// Write a function IR with an explicit name to a formatter.
 ///
-/// Used by `Module::Display` (which has access to the `NameTable`)
-/// and by `Function::Display` (which prints `<unnamed>`).
+/// Used by `Function::Display` (with `Function::name`). `Module::Display`
+/// uses [`write_function_with_name_and_map`] with the module's names.
 ///
 /// Resolves `FuncId` in `Op::Call` using the core builtin registry.
 /// For full name resolution (including user-defined functions), use
@@ -583,9 +584,9 @@ impl fmt::Display for Module {
         // Functions — skip runtime/builtin stubs (they are internal and never
         // user-visible; the Module printer shows only user-defined functions).
         let func_names: HashMap<FuncId, String> = self
-            .runtime_registry
-            .iter()
-            .map(|(name, &fid)| (fid, name.clone()))
+            .functions
+            .keys()
+            .map(|fid| (fid, self.func_name(fid).to_string()))
             .collect();
         for (func_id, func) in self.functions.iter() {
             if self.runtime_registry.contains_key(self.func_name(func_id)) {

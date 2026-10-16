@@ -33,40 +33,6 @@ pub use variables::{
 };
 
 // ---------------------------------------------------------------------------
-// AstPass trait
-// ---------------------------------------------------------------------------
-
-/// A single AST-to-AST rewrite pass.
-///
-/// Implementors transform a function body in place. The trait is object-safe so
-/// backends can register engine-specific passes alongside the core ones and run
-/// them through a uniform pipeline.
-#[allow(dead_code)]
-pub(crate) trait AstPass {
-    /// Human-readable name (for `--dump-ast-after` and diagnostics).
-    fn name(&self) -> &str;
-
-    /// Rewrite `body` in place. Called once per function.
-    fn run(&self, body: &mut Vec<Stmt>);
-}
-
-/// Wrap a bare `fn(&mut Vec<Stmt>)` as an [`AstPass`].
-#[allow(dead_code)]
-pub(crate) struct FnPass {
-    pub name: &'static str,
-    pub func: fn(&mut Vec<Stmt>),
-}
-
-impl AstPass for FnPass {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn run(&self, body: &mut Vec<Stmt>) {
-        (self.func)(body);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 

@@ -225,7 +225,7 @@ impl<'a> EmitCtx<'a> {
             }
         }
 
-        // Propagate names from Cast/Copy results to their source operands.
+        // Propagate names from Cast results to their source operands.
         // Mem2Reg names the stored value (e.g. Cast(src)), but if the Cast
         // is single-use and gets lazily inlined, its name is never used.
         // Propagating to `src` ensures the materialized variable gets the name.
@@ -288,7 +288,7 @@ impl<'a> EmitCtx<'a> {
         }
 
         // Find names shared by 2+ ValueIds, excluding values whose names were
-        // propagated from Cast/Copy results — those values are absorbed as
+        // propagated from Cast results — those values are absorbed as
         // side-effecting inlines and never produce standalone statements.
         let mut name_counts: HashMap<&str, usize> = HashMap::new();
         for (vid, name) in &value_names {
@@ -338,7 +338,8 @@ impl<'a> EmitCtx<'a> {
             .flat_map(|(_, block)| block.params.iter().map(|p| p.value))
             .collect();
 
-        // Detect instruction results defined in loop bodies but used outside.
+        // Detect instruction results defined in single-block self-loops (a
+        // block whose terminator targets itself) but used outside.
         // These need function-scope `let` declarations because the linearizer
         // scopes their `const` inside the while body, making them invisible
         // after the loop (TS2304).  We add their names to shared_names so the
@@ -992,7 +993,7 @@ impl<'a> EmitCtx<'a> {
         // Sort by ValueId for deterministic flush order.
         to_flush.sort_by_key(|(v, _)| v.index());
 
-        // Build map: unnamed flush value -> named Cast/Copy consumer in pending_lazy.
+        // Build map: unnamed flush value -> named Cast consumer in pending_lazy.
         // When a GetField is flushed but its only consumer is a named Cast (e.g.
         // Mem2Reg named the Cast from an alloc's stored value), absorb the Cast
         // into the flush so the materialized variable gets the source-level name.
@@ -1015,7 +1016,7 @@ impl<'a> EmitCtx<'a> {
                 continue;
             }
 
-            // If this value has no name but has a named Cast/Copy consumer in
+            // If this value has no name but has a named Cast consumer in
             // pending_lazy, materialize the consumer instead.  build_expr_from_op
             // on the Cast will call build_val(v) which consumes v from pending_lazy.
             if !self.value_names.contains_key(&v) {
@@ -1108,7 +1109,7 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Collect block-param declarations for non-entry blocks, plus any
-    /// shared names that lack a block-param declaration (from Cast/Copy
+    /// shared names that lack a block-param declaration (from Cast
     /// name propagation).
     pub(super) fn collect_block_param_decls(&self) -> Vec<Stmt> {
         let mut decls = Vec::new();
@@ -1143,7 +1144,7 @@ impl<'a> EmitCtx<'a> {
             }
         }
         // Shared names without a block-param declaration need an uninit let.
-        // This happens when Cast/Copy name propagation creates duplicate names
+        // This happens when Cast name propagation creates duplicate names
         // for a Cast result and its source — both emit Assign, but neither
         // generates a VarDecl.
         // Sort for deterministic declaration order.

@@ -4,15 +4,18 @@
 //! The hybrid lowering pipeline (`linear`) converts `Shape + Function` into
 //! `Vec<Stmt>` in three phases (linearize → resolve → emit), handling
 //! expression inlining, dead code elimination, and control-flow pattern
-//! detection once. Each backend only pretty-prints the AST to its target
-//! syntax.
+//! detection once. Backends lower the AST further to their target (the
+//! TypeScript backend converts it to its own `JsExpr` tree and runs its own
+//! rewrite passes before printing).
 
 use super::func::{MethodKind, Visibility};
 use super::inst::{CastKind, CmpKind};
 use super::ty::Type;
 use super::value::Constant;
 
-/// A high-level expression (no side effects except calls).
+/// A high-level expression. Side effects come from calls (`Call`,
+/// `CallIndirect`, `SystemCall`, `MethodCall`, `CoroutineCreate`),
+/// `CoroutineResume`, `Yield` and `PostIncrement`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// Literal constant.
@@ -83,7 +86,7 @@ pub enum Expr {
     CoroutineResume(Box<Expr>),
     /// Yield expression.
     Yield(Option<Box<Expr>>),
-    /// Logical NOT: `!expr` (formatting hint — distinct from bitwise NOT).
+    /// Logical NOT: `!expr` (semantic negation — distinct from bitwise NOT).
     Not(Box<Expr>),
     /// Post-increment: `expr++` (returns old value, increments by 1).
     PostIncrement(Box<Expr>),

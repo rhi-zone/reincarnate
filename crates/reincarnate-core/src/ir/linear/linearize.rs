@@ -1,8 +1,8 @@
 //! Phase 1: linearize — Shape -> Vec<LinearStmt>
 //!
-//! Convert a structurized shape tree into a flat sequence of LinearStmts.
-//! This is a faithful translation: no inlining decisions, no dead code
-//! elimination, no expression building.
+//! Convert a structurized shape tree into a flat sequence of LinearStmts:
+//! no inlining decisions, no dead code elimination, no expression building.
+//! Exceptions to a 1:1 translation are listed on [`linearize`].
 
 use super::LinearStmt;
 use crate::entity::EntityRef;
@@ -13,10 +13,12 @@ use crate::ir::structurize::{BlockArgAssign, Shape};
 
 /// Convert a structurized shape tree into a flat sequence of LinearStmts.
 ///
-/// This is a faithful translation: no inlining decisions, no dead code
-/// elimination, no expression building. Every non-terminator instruction
-/// becomes a `Def` or `Effect`, every branch arg becomes an `Assign`, and
-/// control flow shapes map 1:1 to LinearStmt control flow variants.
+/// No inlining decisions, no dead code elimination, no expression building.
+/// Every non-terminator instruction becomes a `Def` or `Effect`, and control
+/// flow shapes map 1:1 to LinearStmt control flow variants. Branch args become
+/// `Assign`s, except: args whose source is a Mem2Reg null sentinel are skipped,
+/// and dispatch blocks drop their branch terminators and args entirely (see
+/// `emit_dispatch_block_insts`).
 pub(crate) fn linearize(func: &Function, shape: &Shape) -> Vec<LinearStmt> {
     let mut out = Vec::new();
     linearize_into(func, shape, &mut out, false);
@@ -259,7 +261,11 @@ fn emit_block_insts(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt
     }
 }
 
-/// Emit all instructions from a dispatch block (including terminators).
+/// Emit all instructions from a dispatch block, plus its `Return` terminator.
+///
+/// `Br`/`BrIf`/`Switch` terminators and their branch args are dropped, and
+/// `LinearStmt::Dispatch` has no way to express the next block, so the
+/// emitted dispatch loop never transitions between blocks (TODO.md).
 fn emit_dispatch_block_insts(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt>) {
     let block = &func.blocks[block_id];
     for &inst_id in &block.insts {

@@ -562,7 +562,7 @@ fn pipeline_deterministic() {
     );
 }
 
-// Regression: 221d49d — shared names (Cast/Copy coalescing) that don't come
+// Regression: 221d49d — shared names (Cast coalescing) that don't come
 // from block params must still get a `let` declaration.
 #[test]
 fn shared_name_gets_decl() {
@@ -727,7 +727,7 @@ fn store_target_uses_var_name() {
     );
 }
 
-// Regression: 4ef6f43 — debug names propagate through Cast/Copy so the
+// Regression: 4ef6f43 — debug names propagate through Cast so the
 // source operand gets a human-readable name.
 #[test]
 fn debug_name_propagates_through_cast() {

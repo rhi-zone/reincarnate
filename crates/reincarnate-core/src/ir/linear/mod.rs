@@ -13,9 +13,11 @@
 //!   inlining with zero side-effect concerns.
 //!
 //! - **Phase 3** (`emit`): LinearStmt → Vec<Stmt>. Remaining side-effecting
-//!   single-use values inlined if no intervening side effects. Multi-use
-//!   values get `const`/`let` declarations. Produces the AST for existing
-//!   AST-to-AST passes.
+//!   single-use values are inlined at their use. They are flushed to
+//!   statements only before control-flow statements (if/while/for/switch), not
+//!   before other side-effecting statements, so a call can be moved past a
+//!   later call or store (TODO.md). Multi-use values get `const`/`let`
+//!   declarations. Produces the AST for existing AST-to-AST passes.
 
 mod emit;
 mod linearize;
@@ -303,7 +305,10 @@ fn is_js_ident(s: &str) -> bool {
 /// - Equal types → keep as-is.
 /// - Both numeric (Int / UInt / Float, or a Union of numerics) → `Float(64)`
 ///   (all map to TypeScript `number`).
-/// - Any other mismatch → `Unknown` (TypeScript `unknown`).
+/// - Any other mismatch → `Type::Value`.
+///
+/// The numeric rule encodes a TypeScript assumption in core and the mismatch
+/// rule widens to `Value` (TODO.md).
 pub(super) fn merge_coalesce_type(a: Type, b: Type) -> Type {
     if a == b {
         return a;
@@ -345,8 +350,7 @@ fn types_coalesce_compatible(decl_ty: &Type, init_ty: &Type) -> bool {
         return true;
     }
     match (decl_ty, init_ty) {
-        // Init is Unknown (any): do NOT impose a concrete decl annotation — let
-        // TypeScript infer `any` from the init expression instead.
+        // `T` and `Option<T>` are compatible in either direction.
         (Type::Option(inner), ty) | (ty, Type::Option(inner)) => inner.as_ref() == ty,
         _ => false,
     }

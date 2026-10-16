@@ -1429,7 +1429,7 @@ mod tests {
 
     /// `while(true) { if (cond) {{ }} else {{ break; }} ...rest }` → `while (cond) { ...rest }`
     #[test]
-    fn loop_to_while_leading_continue_guard() {
+    fn loop_to_while_empty_then_break_else_guard() {
         let mut body = vec![Stmt::Loop {
             body: vec![
                 Stmt::If {

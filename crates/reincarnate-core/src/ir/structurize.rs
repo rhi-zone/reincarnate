@@ -4,8 +4,7 @@
 //! represents `if`/`else`, `while`, `for`, and general loops. Falls back to
 //! a dispatch-loop (`Shape::Dispatch`) for irreducible subgraphs.
 //!
-//! The structurizer may modify the IR in limited ways (e.g. flipping a
-//! single-use `Cmp` kind when normalizing branch direction).
+//! The structurizer does not modify the IR.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -13,7 +12,7 @@ use crate::entity::EntityRef;
 use crate::ir::inst::Terminator;
 use crate::ir::value::Constant;
 use crate::ir::{BlockId, Function, Op, ValueId};
-use crate::transforms::util::{branch_targets, value_operands};
+use crate::transforms::util::branch_targets;
 
 // -------------------------------------------------------------------------
 // Shape types
@@ -299,16 +298,11 @@ fn compute_post_dominators(func: &Function, cfg: &Cfg) -> HashMap<BlockId, Block
         .blocks
         .iter()
         .filter_map(|(id, block)| {
-            // Explicit return terminator.
+            // Every block without successors ends in `Return`: the default
+            // terminator is `Return(None)` and every other terminator has a
+            // successor.
             if matches!(block.terminator, Terminator::Return(_)) {
                 return Some(id);
-            }
-            // Empty block with no successors = implicit return (GML fall-through).
-            if block.insts.is_empty() {
-                let has_succs = cfg.succs.get(&id).is_some_and(|s| !s.is_empty());
-                if !has_succs {
-                    return Some(id);
-                }
             }
             None
         })
@@ -419,7 +413,6 @@ const MAX_DEPTH: usize = 200;
 struct Structurizer<'a> {
     func: &'a mut Function,
     cfg: Cfg,
-    idom: HashMap<BlockId, BlockId>,
     ipdom: HashMap<BlockId, BlockId>,
     loops: Vec<NaturalLoop>,
     /// Stack of loop headers we're currently inside (innermost last).
@@ -449,7 +442,6 @@ impl<'a> Structurizer<'a> {
         Structurizer {
             func,
             cfg,
-            idom,
             ipdom,
             loops,
             loop_stack: Vec::new(),
@@ -468,31 +460,6 @@ impl<'a> Structurizer<'a> {
     /// Get the terminator of a block.
     fn terminator(&self, block: BlockId) -> &Terminator {
         &self.func.blocks[block].terminator
-    }
-
-    /// If `cond` is produced by a single-use `Cmp`, flip the comparison
-    /// kind in-place (e.g. `Ge` → `Lt`) and return true.
-    ///
-    /// This lets the structurizer swap then/else branches without
-    /// introducing a negation flag — the IR condition itself is inverted.
-    fn try_invert_cmp(&mut self, cond: ValueId) -> bool {
-        // Check single-use: scan all block instructions for references.
-        let mut use_count = 0u32;
-        for block in self.func.blocks.values() {
-            for &inst_id in &block.insts {
-                if value_operands(&self.func.insts[inst_id].op).contains(&cond) {
-                    use_count += 1;
-                    if use_count > 1 {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        // Find and flip the cmp_* builtin call.
-        // (Requires a name map — structurizer doesn't have module context, so
-        // this optimization is skipped; cond_negated=false is still correct.)
-        false
     }
 
     /// If `cond` is produced by a boolean `not` builtin call in `block`, return the inner value.
@@ -858,51 +825,6 @@ impl<'a> Structurizer<'a> {
                             return self.try_logical_op(guard);
                         }
                     }
-
-                    if else_terminates && !then_terminates {
-                        // Invert: if (!cond) { ...return... }
-                        // Continuation: then branch flattened after.
-                        if self.try_invert_cmp(cond) {
-                            let guard_body = self.structurize_region(else_target, until, loop_body);
-                            let continuation =
-                                self.structurize_region(then_target, until, loop_body);
-                            if then_assigns.is_empty() {
-                                let guard = Shape::IfElse {
-                                    block,
-                                    cond,
-                                    then_assigns: else_assigns.clone(),
-                                    then_body: Box::new(guard_body),
-                                    then_trailing_assigns: vec![],
-                                    else_assigns: vec![],
-                                    else_body: Box::new(Shape::Seq(vec![])),
-                                    else_trailing_assigns: vec![],
-                                };
-                                let guard = self.try_logical_op(guard);
-                                let mut parts = vec![guard];
-                                match continuation {
-                                    Shape::Seq(inner) => parts.extend(inner),
-                                    other => parts.push(other),
-                                }
-                                return Shape::Seq(parts);
-                            } else {
-                                // Continuation has block-param assignments —
-                                // nest it inside the else branch.
-                                let guard = Shape::IfElse {
-                                    block,
-                                    cond,
-                                    then_assigns: else_assigns,
-                                    then_body: Box::new(guard_body),
-                                    then_trailing_assigns: vec![],
-                                    else_assigns: then_assigns,
-                                    else_body: Box::new(continuation),
-                                    else_trailing_assigns: vec![],
-                                };
-                                return self.try_logical_op(guard);
-                            }
-                        }
-                        // If we can't invert the cmp (multi-use), fall through
-                        // to the normal if/else path below.
-                    }
                 }
 
                 let then_body = if then_target == merge.unwrap_or(then_target) && merge.is_some() {
@@ -928,42 +850,6 @@ impl<'a> Structurizer<'a> {
                     } else {
                         (vec![], vec![])
                     };
-
-                // Normalize: if then is structurally empty and else is not,
-                // swap branches and invert the Cmp condition in the IR.
-                // This avoids the emitter having to negate at render time.
-                let then_empty = matches!(&then_body, Shape::Seq(v) if v.is_empty())
-                    && then_assigns.is_empty()
-                    && then_trailing_assigns.is_empty();
-                let else_empty = matches!(&else_body, Shape::Seq(v) if v.is_empty())
-                    && else_assigns.is_empty()
-                    && else_trailing_assigns.is_empty();
-                let (
-                    then_assigns,
-                    then_body,
-                    then_trailing_assigns,
-                    else_assigns,
-                    else_body,
-                    else_trailing_assigns,
-                ) = if then_empty && !else_empty && self.try_invert_cmp(cond) {
-                    (
-                        else_assigns,
-                        else_body,
-                        else_trailing_assigns,
-                        then_assigns,
-                        then_body,
-                        then_trailing_assigns,
-                    )
-                } else {
-                    (
-                        then_assigns,
-                        then_body,
-                        then_trailing_assigns,
-                        else_assigns,
-                        else_body,
-                        else_trailing_assigns,
-                    )
-                };
 
                 let if_shape = Shape::IfElse {
                     block,
@@ -1100,19 +986,12 @@ impl<'a> Structurizer<'a> {
         block: BlockId,
         _then_target: BlockId,
         _else_target: BlockId,
-        until: Option<BlockId>,
+        _until: Option<BlockId>,
     ) -> Option<BlockId> {
         // The immediate post-dominator of the branch block is the merge point.
+        // It is returned whether or not it lies inside the `until` region.
         if let Some(&ipdom) = self.ipdom.get(&block) {
             if ipdom != block {
-                // Don't return merge if it's outside our region.
-                if let Some(u) = until {
-                    // The merge must be dominated by our region boundary or be
-                    // the boundary itself.
-                    if ipdom == u || dominates(block, ipdom, &self.idom) {
-                        return Some(ipdom);
-                    }
-                }
                 return Some(ipdom);
             }
         }
@@ -1187,7 +1066,7 @@ impl<'a> Structurizer<'a> {
         None
     }
 
-    /// Check if a region starting at `block` always terminates (returns/throws)
+    /// Check if a region starting at `block` always terminates (returns)
     /// without reaching any merge point. Used to detect guard clause patterns
     /// where one branch of an if/else returns early.
     fn region_terminates(&self, block: BlockId, depth: usize) -> bool {
@@ -1298,11 +1177,8 @@ impl<'a> Structurizer<'a> {
 
                 if then_in_loop && !else_in_loop {
                     // while (cond) { then_body }
-                    // Try to flip a single-use Cmp so the break condition
-                    // is already in the IR (avoids emitter-side negation).
-                    let negated = self.try_invert_cmp(cond);
                     let body = self.structurize_loop_body(then_target, header, &loop_body);
-                    self.try_for_loop(header, cond, negated, body, &loop_body)
+                    self.try_for_loop(header, cond, false, body, &loop_body)
                 } else if !then_in_loop && else_in_loop {
                     // while (!cond) { else_body }
                     let body = self.structurize_loop_body(else_target, header, &loop_body);
@@ -3089,16 +2965,14 @@ mod tests {
 
     #[test]
     fn test_empty_implicit_return_block_as_exit() {
-        // A function where one branch ends in an empty block with no successors
-        // and no explicit Op::Return (GML implicit fall-through return).
+        // A function where one branch ends in an empty block whose
+        // terminator is the builder's default `Return(None)`.
         //
         //   entry:     br_if cond, then_block, else_block
         //   then_block: ret None   (explicit return)
-        //   else_block: (empty — no instructions, no successors)
+        //   else_block: (empty — default Return(None) terminator)
         //
-        // Before fix: else_block was not included in the exit set, so the
-        // post-dominator computation was wrong and the structurizer would pick
-        // the wrong merge point (or panic).
+        // Both blocks must be in the post-dominator exit set.
         let sig = FunctionSig {
             params: vec![Type::Bool],
             return_ty: Type::Void,

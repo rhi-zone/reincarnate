@@ -16,9 +16,10 @@ use super::{
 
 /// Fold single-use `const x = expr; ... use(x) ...` into `... use(expr) ...`.
 ///
-/// This is AST-level copy propagation: if an immutable variable is assigned
-/// once and referenced exactly once, substitute the init expression at the
-/// use site and remove the declaration.
+/// This is AST-level copy propagation: if a declared variable (mutable or
+/// not) is not reassigned after its declaration and is referenced exactly
+/// once, substitute the init expression at the use site and remove the
+/// declaration.
 ///
 /// Runs iteratively until fixpoint. Recurses into nested bodies.
 ///
@@ -355,9 +356,7 @@ fn try_inline_ordered(body: &mut Vec<Stmt>) {
 ///
 /// For each `x = E;` at position i, if `x` appears exactly once in the
 /// remaining body and that use is at position i+1 (adjacent), substitute E
-/// directly into the use site and remove the assign. Also removes dead
-/// assigns (zero refs remaining) -- keeping E as a bare expression statement
-/// if it has side effects.
+/// directly into the use site and remove the assign.
 ///
 /// Recurses into nested bodies.
 pub fn forward_substitute(body: &mut Vec<Stmt>) {
