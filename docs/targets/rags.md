@@ -10,12 +10,12 @@ RAGS is a Windows-only interactive fiction authoring tool popular in the NSFW IF
 
 RAGS uses two distinct binary formats depending on the engine version:
 
-**Pre-1.7 (NRBF):**
+**Older versions (NRBF; rags2html says "perhaps before 1.7", so the version cutoff is not established):**
 - .NET Remoting Binary Format — a serialization of the engine's internal C# classes using `BinaryFormatter`
 - Encrypted with AES-256-CBC using a hardcoded key and IV
 - Game data after decryption is a graph of C# object instances: rooms, characters, items, timers, and media references
 
-**Post-1.7 (SDF):**
+**Later versions (SDF):**
 - Microsoft SQL Server Compact Edition (SQL CE) database
 - Each 4096-byte page is encrypted with AES-128-CBC; per-page keys are derived from a global key and a page checksum
 - The SDF format is otherwise undocumented
@@ -27,7 +27,7 @@ Both formats store: rooms, characters, items, inventory, timers, variables, play
 **[rags2html](https://github.com/Kassy2048/rags2html)** is an open-source tool that:
 1. Decrypts both the NRBF and SDF formats using the known keys
 2. Parses the game data
-3. Generates a self-contained playable HTML file using a reimplemented "Regalia" JavaScript runtime
+3. Generates a self-contained playable HTML file using a slightly modified copy of Regalia, a third-party web player (by selectivepaperclip) that improves on the web engine shipped with RAGS — Regalia is not the RAGS engine itself
 4. Has been tested against ~100 games
 
 This is the definitive reference for the format. The reincarnate approach would build on this work.
@@ -38,7 +38,7 @@ Data-driven extraction (Tier 2). Since game logic is stored as structured predic
 1. Decrypt the `.rags` file (keys are known from rags2html)
 2. Deserialize the NRBF or SDF structure
 3. Lower room/item/character/event data to IR: conditions become IR comparisons and branches over game-state fields, actions become IR functions, timers and triggered events become IR functions invoked by the engine loop. Nothing is emitted except through the IR and the backend.
-4. Provide the "Regalia" engine semantics (text display, inventory, images, choices, timers) as the engine runtime, following the runtime convention in [index.md](./index.md#engine-runtimes)
+4. Provide the RAGS engine semantics (text display, inventory, images, choices, timers) as the engine runtime (rags2html's Regalia player is a reference), following the runtime convention in [index.md](./index.md#engine-runtimes)
 
 The absence of a scripting language makes this one of the simpler engines to lift — the entire game state machine is in the data, not code.
 
@@ -49,8 +49,8 @@ The absence of a scripting language makes this one of the simpler engines to lif
 ### Format Parser (new crate: `reincarnate-frontend-rags`)
 
 - [ ] AES-256-CBC decryption (NRBF variant) — key/IV already documented in rags2html
-- [ ] NRBF deserializer (pre-1.7): parse .NET BinaryFormatter stream → game object graph
-- [ ] SQL CE SDF parser (post-1.7): page-level AES decryption + SQL CE B-tree page format → game object graph
+- [ ] NRBF deserializer (older versions): parse .NET BinaryFormatter stream → game object graph
+- [ ] SQL CE SDF parser (later versions): page-level AES decryption + SQL CE B-tree page format → game object graph
 - [ ] Game data model: rooms, exits, items, characters, variables, timers, conditions, actions, media references
 
 ### IR / Code Generation
@@ -63,7 +63,7 @@ The game logic is data-driven, but it is still lowered through the IR like every
 
 ### Replacement Runtime (`runtime/rags/ts/`)
 
-- [ ] Text output area with formatted HTML
+- [ ] Text output area: formatted text rendered through the platform interface
 - [ ] Image display panel (room/character images)
 - [ ] Inventory display
 - [ ] Choice/button UI (exits, item interactions, conversation options)

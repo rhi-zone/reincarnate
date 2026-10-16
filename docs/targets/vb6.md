@@ -6,7 +6,7 @@
 
 VB6 applications are compiled into Windows `.exe` or `.dll` files in one of two modes:
 - **P-Code** (pseudo-code) — compiled to VB6's proprietary bytecode VM; the default and most common
-- **Native code** — compiled to x86 machine code via MASM; much harder to decompile
+- **Native code** — compiled to x86 machine code by the Visual C++ back-end code generator; much harder to decompile
 
 The P-Code VM is well-documented through reverse engineering. The executable contains:
 - A PE header with the standard Windows executable structure
@@ -88,7 +88,7 @@ VB6's object model is COM-based. The replacement runtime needs to model:
 
 ## Known Challenges
 
-- **Native code VB6** — If compiled with `/native`, the bytecode is x86. This is outside the Tier 2 scope; it would require a native decompiler (Ghidra, IDA). Much rarer in practice than P-Code.
+- **Native code VB6** — If compiled with Project Properties → Compile → "Compile to Native Code" (there is no `/native` switch), the output is x86 machine code, not P-Code. This is outside the Tier 2 scope; it would require a native decompiler (Ghidra, IDA). Much rarer in practice than P-Code.
 - **COM controls** — VB6 apps heavily use ActiveX controls (MSCOMCTL.OCX, Sheridan, Infragistics, etc.). The commonly used controls can be shimmed; obscure third-party ActiveX controls may be impossible to replicate.
 - **Database access** — Many VB6 apps use ADO/DAO for database access. These would map to the platform interface's persistence or network concerns; the mapping is not designed.
 - **MDI forms** — Multiple Document Interface forms (parent + child windows) have no portable equivalent; they need a window manager in the engine runtime.

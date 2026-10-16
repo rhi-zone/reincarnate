@@ -18,7 +18,7 @@ Full recompilation (Tier 2).
 Java bytecode → IR is highly practical:
 - JVM bytecode has a clean type system (all types annotated in the constant pool and descriptors)
 - The class hierarchy maps directly to IR type declarations with parents (and from there to each backend's class or struct model)
-- Generics information is available in class signatures (Java 5+)
+- Generics information is available in class signatures (Java 5+). **Open:** the IR `Type` has no type parameters (`crates/reincarnate-core/src/ir/ty.rs`), so how generic signatures are carried into the IR is not designed. Recorded in TODO.md
 - Method signatures are fully typed
 
 1. Unpack the `.jar` and parse `.class` files
@@ -39,7 +39,7 @@ Java bytecode → IR is highly practical:
   - [ ] Stack map frames (Java 6+ for type verification)
   - [ ] Exception table
   - [ ] Annotations (`RuntimeVisibleAnnotations`, `RuntimeInvisibleAnnotations`)
-  - [ ] Generics signature (`Signature` attribute)
+  - [ ] Generics signature (`Signature` attribute) — IR representation open (see above)
 
 ### JVM Instruction Set Categories
 
@@ -47,7 +47,7 @@ Java bytecode → IR is highly practical:
 - Arithmetic: `iadd`, `isub`, `imul`, `idiv`, `irem`, etc. for int/long/float/double
 - Conversions: `i2l`, `l2i`, `i2f`, `f2i`, `i2b`, `i2c`, `i2s`, etc.
 - Comparison: `if_icmpeq`, `if_acmpeq`, `ifnull`, `ifnonnull`, `lcmp`, `fcmpl`, `dcmpg`, etc.
-- Control: `goto`, `jsr`/`ret` (subroutines, Java <6), `tableswitch`, `lookupswitch`, `return` variants
+- Control: `goto`, `jsr`/`jsr_w`/`ret` (subroutines; must not appear in class files of version 51.0 / Java SE 7 or later, JVMS §4.9.1), `tableswitch`, `lookupswitch`, `return` variants
 - Invocation: `invokevirtual`, `invokeinterface`, `invokestatic`, `invokespecial`, `invokedynamic` (Java 7+)
 - Object: `new`, `newarray`, `anewarray`, `multianewarray`, `instanceof`, `checkcast`
 - Exception: `athrow`, `monitorenter`, `monitorexit`
@@ -57,7 +57,7 @@ Java bytecode → IR is highly practical:
 - Java method → IR function
 - Java `instanceof` / `checkcast` → IR type check / cast operations
 - `try`/`catch`/`finally` → IR exception handlers (blocked on IR try/catch support)
-- `invokevirtual` → IR `Call` on `self` with virtual dispatch
+- `invokevirtual` → virtual dispatch. **Open:** `Op::Call` takes a static FuncId, and `Op::MethodCall { receiver, method: String, args }` names the method by string; the dispatch key that should replace that string (vtable slot / method FuncId) is not designed (TODO.md "`Op::SystemCall` full elimination"; "Phase 3" `Op::MethodCall` design constraint)
 - `invokestatic` → IR direct `Call`
 - `invokedynamic` → IR indirect call (lambda desugaring — Java 8+)
 - `synchronized` / `monitorenter` / `monitorexit` → depends on the threading model (see Known Challenges); a no-op is only correct where execution is single-threaded

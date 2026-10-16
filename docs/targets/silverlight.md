@@ -10,7 +10,7 @@ Silverlight applications are distributed as `.xap` files — ZIP archives contai
 - XAML files — UI description in XML
 - Resource files — images, fonts, audio
 
-.NET IL (Intermediate Language / CIL) is thoroughly documented (ECMA-335 standard). Decompilers (ILSpy, dnSpy, Mono.Cecil) can recover C# or VB.NET source code from IL with high fidelity.
+.NET IL (Intermediate Language / CIL) is thoroughly documented (ECMA-335 standard). Decompilers (ILSpy, dnSpy) can recover C# or VB.NET source code from IL with high fidelity. Mono.Cecil is not a decompiler: it reads and writes IL and metadata, which makes it a reference for the assembly format.
 
 Silverlight 4/5 (the last versions) targeted .NET 4 with a reduced API surface — mostly the XAML UI framework, WCF networking, and media playback.
 
@@ -66,7 +66,7 @@ The IL opcode set is clean and well-organized:
 ### IR Mapping
 
 - IL method → IR function
-- `callvirt` → virtual dispatch via `Call` on self
+- `callvirt` → virtual dispatch. **Open:** `Op::Call` takes a static FuncId, and `Op::MethodCall { receiver, method: String, args }` names the method by string; the dispatch key that should replace that string (vtable slot / method FuncId) is not designed (TODO.md "`Op::SystemCall` full elimination"; "Phase 3" `Op::MethodCall` design constraint)
 - `call` → static/non-virtual `Call`
 - `ldftn` / `ldvirtftn` + `newobj (delegate ctor)` → closure / function reference
 - `box` / `unbox` → IR cast operations
@@ -81,14 +81,14 @@ Silverlight's primary value proposition was its XAML UI framework and media play
 **XAML / UI Framework:**
 - [ ] `Application` — entry point, resource dictionaries, lifecycle
 - [ ] `UserControl` / `Page` — root containers
-- [ ] Layout: `Grid`, `StackPanel`, `Canvas`, `DockPanel`, `WrapPanel`
+- [ ] Layout: `Grid`, `StackPanel`, `Canvas` (core); `DockPanel`, `WrapPanel` (Silverlight Toolkit, not the core runtime)
 - [ ] Controls: `Button`, `TextBlock`, `TextBox`, `CheckBox`, `RadioButton`, `ComboBox`, `ListBox`, `Slider`, `ProgressBar`, `ScrollViewer`
 - [ ] `Image` control — load from URL, stretch modes
 - [ ] `MediaElement` — audio/video playback
 - [ ] Data binding: `{Binding}`, `INotifyPropertyChanged`, `INotifyCollectionChanged`, `ObservableCollection<T>`
 - [ ] XAML resources and styles: `ResourceDictionary`, `Style`, `ControlTemplate`
 - [ ] Animations: `Storyboard`, `DoubleAnimation`, `ColorAnimation`, `Timeline`
-- [ ] `Canvas` drawing (direct DrawingContext API, rarely used compared to XAML)
+- [ ] `Canvas` drawing (direct DrawingContext API, rarely used compared to XAML; unverified)
 
 **Networking:**
 - [ ] `WebClient.DownloadStringAsync`, `DownloadStringCompleted`

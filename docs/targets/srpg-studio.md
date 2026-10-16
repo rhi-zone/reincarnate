@@ -4,7 +4,7 @@
 
 ## Background
 
-SRPG Studio is a tactical RPG creation tool by SystemSoft Alpha (publisher of the classic Dai Senryaku series), aimed at the Japanese market. Games use a Fire Emblem-like gameplay model with grid-based maps, unit management, and turn-based combat.
+SRPG Studio is a tactical RPG creation tool developed and published by SapphireSoft (srpgstudio.com), originally aimed at the Japanese market. Games use a Fire Emblem-like gameplay model with grid-based maps, unit management, and turn-based combat.
 
 ## Format
 
@@ -21,7 +21,7 @@ The archive format is proprietary and undocumented, but has been reverse-enginee
 
 ## Runtime
 
-**SRPG Studio runs on NW.js (Node.js + Chromium) as a desktop application.** The engine code is JavaScript. Game logic is written in JavaScript and executed in NW.js. The engine exposes a plugin API — developers extend behavior by writing `.js` plugin files. The base engine code is bundled JS (obfuscated in most distributions but not compiled to native code).
+**SRPG Studio runs on NW.js (Node.js + Chromium) as a desktop application (unverified).** The engine code is JavaScript. Game logic is written in JavaScript and executed in NW.js (unverified). The engine exposes a plugin API — developers extend behavior by writing `.js` plugin files. The base engine code is bundled JS (obfuscated in most distributions but not compiled to native code — unverified).
 
 The engine being JavaScript does not change the strategy: JavaScript source is lifted into the IR like any other source language, never carried over as-is — the emitted code is the artifact (CLAUDE.md Goal), and the IR is the only channel between pipeline stages (Law 1). What it changes is the frontend's input: the engine's behavior and the game's plugin logic exist as JavaScript rather than bytecode.
 
@@ -31,9 +31,9 @@ Full recompilation (Tier 2): frontend → IR → any backend. The original engin
 
 1. Unpack `data.dts` (SRPG-ToolBox) and `runtime.rts`
 2. Extract game data (maps, units, classes, items, events) and the game's script/plugin JS
-3. Lower game data and game logic to IR through the frontend
+3. Lower game data and game logic to IR through the frontend. **Open:** how aggregate, mostly-static game data (maps, units, classes, items) is represented in the IR is not settled — `ir::Constant` and `Global.init` are scalar-only (TODO.md, "Static aggregate data in IR")
 4. Provide the engine's behavior (the surface that plugin and game scripts call into) as engine runtime following the convention in [index.md](./index.md#engine-runtimes)
-5. NW.js / Node.js facilities the engine and plugins use (`nw.App`, `nw.Window`, `fs`, `path`, `process`, `require`) are not stubbed with browser equivalents. Window management, persistence and file access are platform-interface concerns each backend implements natively; how `require()` of plugin modules is handled is part of the open question.
+5. NW.js / Node.js facilities the engine and plugins use (`nw.App`, `nw.Window`, `fs`, `path`, `process`, `require`; the NW.js host is unverified) are not stubbed with browser equivalents. Window management, persistence and file access are platform-interface concerns each backend implements natively; how `require()` of plugin modules is handled is part of the open question.
 
 **Open question — how the engine's JS reaches the IR.** Two routes are visible and the repo does not settle between them:
 
@@ -58,7 +58,7 @@ Recorded in TODO.md ("Planned-engine lifting strategies: open design questions")
 
 ### Platform Interface
 
-- [ ] Window, file and persistence needs identified in engine/plugin code (`nw.App`, `nw.Window`, `fs`, `path`, `process`) mapped onto the platform interface, not onto browser shims
+- [ ] Window, file and persistence needs identified in engine/plugin code (`nw.App`, `nw.Window`, `fs`, `path`, `process`; NW.js host unverified) mapped onto the platform interface, not onto browser shims
 - [ ] `require()` handling for plugin modules (depends on the open question above)
 
 ### Save / Load
@@ -68,8 +68,8 @@ SRPG Studio likely uses Node.js file I/O for save files (unverified). Save I/O g
 ## Known Challenges
 
 - **`data.dts` encryption versions** — SRPG-ToolBox supports up to v1.317; newer versions may use updated encryption
-- **Obfuscation** — The base engine JS is obfuscated, making it harder to recover engine semantics (either route)
-- **NW.js privilege model** — Some features (e.g., local file dialogs, OS integration) have no equivalent on every backend; each needs an explicit platform-interface decision rather than a silent stub
+- **Obfuscation** — The base engine JS is obfuscated (unverified), making it harder to recover engine semantics (either route)
+- **NW.js privilege model** (NW.js host unverified) — Some features (e.g., local file dialogs, OS integration) have no equivalent on every backend; each needs an explicit platform-interface decision rather than a silent stub
 - **Rendering API** — SRPG Studio may use WebGL for rendering; the rendering surface must be expressed through the platform interface's 2D graphics concern so non-browser backends can implement it (needs investigation of what the engine actually calls)
 
 ## References
