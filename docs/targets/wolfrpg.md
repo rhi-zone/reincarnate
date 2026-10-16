@@ -66,15 +66,15 @@ Data + event script extraction (Tier 2).
 
 ### Event Command Compiler
 
-Map each Wolf command ID to an IR operation:
+Map each Wolf command ID to an IR operation. Engine operations lower to `Op::Call` to FuncIds the frontend registers as WolfRPG engine-runtime functions (bodies in IR via `attach_runtime_body`, or backend primitives where IR cannot express the operation) — not `Op::SystemCall`, which is being eliminated (TODO.md "`Op::SystemCall` full elimination"). Function names are illustrative.
 - [ ] Variable/database read → field load
 - [ ] Variable/database write → field store
-- [ ] Conditional branch → IR branch
-- [ ] Message display → `SystemCall("Wolf.Message", text)`
-- [ ] Choice → `SystemCall("Wolf.Choice", options)` + `Yield`
-- [ ] Map transition → `SystemCall("Wolf.MapTransition", mapId, x, y)`
-- [ ] Picture commands → `SystemCall("Wolf.Picture.*")`
-- [ ] Sound/music → `SystemCall("Wolf.Audio.*")`
+- [ ] Conditional branch → `Terminator::BrIf`
+- [ ] Message display → `Op::Call` to a message runtime function
+- [ ] Choice → `Op::Call` to a choice runtime function + `Yield`
+- [ ] Map transition → `Op::Call` to a map-transition runtime function (map id, x, y)
+- [ ] Picture commands → `Op::Call` to picture runtime functions
+- [ ] Sound/music → `Op::Call` to audio runtime functions
 
 ### Replacement Runtime (`runtime/wolfrpg/ts/`)
 

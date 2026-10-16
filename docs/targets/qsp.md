@@ -59,14 +59,16 @@ Full recompilation (Tier 2). The goal is emitted code per location, in whichever
 
 ### IR Mapping
 
+Engine operations lower to `Op::Call` to FuncIds the frontend registers as QSP engine-runtime functions (bodies in IR via `attach_runtime_body`, or backend primitives where IR cannot express the operation) — not `Op::SystemCall`, which is being eliminated (TODO.md "`Op::SystemCall` full elimination"). Function names below are illustrative.
+
 - Location → function
-- `goto 'loc'` → `Op::Br` or tail call to location function
+- `goto 'loc'` → transfer to the location function. `Terminator::Br` cannot express this (a branch only targets a block in the same function); the representation of goto's no-return semantics (e.g. `Op::Call` followed by `Terminator::Return`) is open.
 - `gosub 'loc'` → `Op::Call`
-- `act 'text': code end` → `SystemCall("QSP.RegisterAction", text, function)` inline
-- `msg 'text'` → `SystemCall("QSP.Output", text)` + implicit yield
-- `addobj / delobj` → `SystemCall("QSP.Inventory.*")`
-- `showimage 'file'` → `SystemCall("QSP.ShowImage", file)`
-- `input 'prompt'` → `SystemCall("QSP.Input", prompt)` + `Yield`
+- `act 'text': code end` → `Op::Call` to a register-action runtime function, passing the text and the action body
+- `msg 'text'` → `Op::Call` to a message runtime function + implicit yield
+- `addobj / delobj` → `Op::Call` to inventory runtime functions
+- `showimage 'file'` → `Op::Call` to an image-display runtime function
+- `input 'prompt'` → `Op::Call` to a text-input runtime function + `Yield`
 
 ### Replacement Runtime (`runtime/qsp/ts/`)
 

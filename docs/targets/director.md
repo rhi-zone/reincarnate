@@ -61,7 +61,7 @@ ProjectorRays has decoded most of the opcode table for Director 6–11. Director
 - Lingo `on message` handlers → functions
 - `repeat while` / `repeat with x = 1 to N` → IR loop constructs
 - `if ... then ... else ... end if` → branch
-- Sprite property access (`sprite(1).locH`) → SystemCall with sprite/channel index
+- Sprite property access (`sprite(1).locH`) → `Op::Call` to a Director engine-runtime function registered by the frontend, with the sprite/channel index as an argument (not `Op::SystemCall`, which is being eliminated — TODO.md "`Op::SystemCall` full elimination")
 - Cast member property access (`member("foo").width`) → external asset lookup
 - `global` declarations → module-level state
 - `me` parameter → self reference

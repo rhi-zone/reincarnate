@@ -45,12 +45,12 @@ For games that compile ink into a native C# runtime (no `.json` files present), 
 - [ ] `.ink` source parser (for games with source present)
 - [ ] `.json` reader → IR emitter:
   - Containers → IR functions
-  - Diverts → `Op::Br` / `Op::Call`
-  - Choices → `SystemCall("Ink.ShowChoices", ...)` + `Yield`
-  - `^text` content → `SystemCall("Ink.Output", text)`
-  - Tags → `SystemCall("Ink.Tag", tag)`
-  - Visit counts → `SystemCall("Ink.Visits", path)`
-- [ ] `SystemCall` namespace: `Ink.Output`, `Ink.ShowChoices`, `Ink.Tag`, `Ink.Visits`
+  - Diverts within a function → `Terminator::Br` / `Terminator::BrIf`; diverts to another knot/stitch, tunnels and function calls → `Op::Call` (a branch can only target a block in the same function; how a cross-knot divert's no-return semantics is represented — e.g. `Op::Call` followed by `Terminator::Return` — is open)
+  - Choices → `Op::Call` to an engine-runtime show-choices function + `Yield`
+  - `^text` content → `Op::Call` to an engine-runtime output function
+  - Tags → `Op::Call` to an engine-runtime tag function
+  - Visit counts → `Op::Call` to an engine-runtime visit-count function
+- [ ] Engine-runtime functions registered by the frontend as FuncIds (illustratively: output, show choices, tag, visit count) — bodies in IR via `attach_runtime_body`, or backend primitives where IR cannot express the operation. Not `Op::SystemCall`, which is being eliminated (TODO.md "`Op::SystemCall` full elimination").
 - [ ] Replacement runtime (`runtime/ink/ts/`) — thin UI layer:
   - Text output buffer
   - Choice presentation + player input
