@@ -344,11 +344,9 @@ Emits `.ts` files for web deployment. Useful when:
 
 ## Type Inference
 
-Hindley-Milner constraint-based type recovery. Source languages (ActionScript 3, Lingo, GML, etc.) are often dynamically typed — inference recovers concrete types where possible.
+The design is `docs/design/type-inference.md`: whole-program inference of each location's intended type, with explicit behaviour-preserving conversions where types meet. The description below is of the current implementation, which that design replaces.
 
-When inference fails, the type becomes `Unknown`. `Unknown` is an inference failure, not a legitimate runtime type — the goal is to eliminate it. Most well-typed ActionScript 3 code should infer fully.
-
-Key properties:
+Key properties (current implementation):
 - **Constraint-based**: unification over type variables via an HM solver (`ConstraintSolveHM`)
 - **Struct inference**: `ConstructorStructInfer` recovers object shapes from constructor `SetField` patterns
 - **Builtin overloads**: `BuiltinOverloadSelect` resolves typed arithmetic variants post-HM (e.g. `add_f64` vs `add_str`)

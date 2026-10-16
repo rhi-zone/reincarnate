@@ -4,6 +4,20 @@ Completed items archived in [COMPLETED.md](COMPLETED.md).
 
 Per-engine roadmaps (gaps, runtime coverage, open work) live in [`docs/targets/`](docs/targets/). This file tracks in-flight and near-term work across all active engines.
 
+## Type inference redesign — implement `docs/design/type-inference.md` (2026-10-17)
+
+The design replaces the equality-unification solver. Older inference entries below that assume the old solver (HasField narrowing, IntToBool, subtype lower bounds, LCA joins, "union on conflict") are context, not plans.
+
+**Frontend boundary violations (design §3) — translation bugs, fix independently of the solver:**
+- Flash: named class types erased to `Value` (`multiname.rs:269`, since `adb11ae8`); `coerce_s`/`convert_s` and `coerce_o`/`convert_o` merged (`translate.rs:952-997`); `*_i` arithmetic tagged `NullableCoerce` instead of a ToInt32 conversion; implicit typed-slot coercion on `setproperty`/`setslot` not represented as an op.
+- GML: script args/returns pre-bound `Value` (`translate/mod.rs:304,350,360`); `with(expr)` `_self: Value` and unmatched `PushEnv` running the body on self only (`with_body.rs:340-349`, `ops.rs:1097-1113`); GMS ≥ 2.3.7 boolean type tags discarded (`pushi.e` → `const_float`, `conv.b.v` dropped); constant-name `variable_instance_get` not lowered to field access; `visible` declared three conflicting ways (struct `Bool`, runtime.json `unknown`, nullary builtin).
+- datawin: GMS2.3+ code entry length cut at the next child's offset (`chunks/code.rs:113-135`) — parent code after the first child silently dropped (effect unverified on a real data.win).
+- Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`); conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
+
+**Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; exact-solver budget at corpus scale — measure once on one corpus when the solver exists.
+
+**IR changes the design needs:** `Instance(TypeId, args)`; persisted inferred type parameters (supersedes ADR 004's never-persisted rule for inferred parameters); frontend-declared conversion functions with inverse/injectivity metadata; consumer contracts stating what they observe.
+
 ## Flash `add_any`: object-operand ToPrimitive ordering (Law 3 edge) (2026-07-03)
 
 The Flash `add_any` dispatch body (`reincarnate-frontend-flash/src/runtime_bodies.rs`)
