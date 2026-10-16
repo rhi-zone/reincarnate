@@ -17,7 +17,7 @@ SWF is well-documented (SWF specification from Adobe, open-source parsers includ
 Full recompilation. The `reincarnate-frontend-flash` crate:
 1. Parses the SWF file (using the `swf` crate from Ruffle)
 2. Decodes ABC bytecode per class/method
-3. Emits typed IR — AS3 has full type annotations on locals, parameters, fields, and return types
+3. Emits IR typed from ABC annotations (method_info and trait multinames). Primitive, `Array` and `Vector.<T>` annotations become IR types; class- and interface-typed annotations currently resolve to `Type::Value` (`crates/frontends/reincarnate-frontend-flash/src/multiname.rs`, since adb11ae8 removed `Type::Struct(String)`) — a known defect
 4. Identifies `flash.*` namespace boundaries (stdlib vs user code)
 
 The replacement runtime in `runtime/flash/ts/` implements the Flash API surface using Canvas 2D + Web Audio + DOM events.
@@ -30,12 +30,12 @@ The pipeline is fully operational. Test project: `~/reincarnate/flash/cc/`.
 
 - ✅ ABC bytecode decoding (all opcodes)
 - ✅ Class/interface/trait extraction
-- ✅ Type annotations from ABC metadata
+- ⚠️ Type annotations from ABC method_info/trait multinames — class/interface types erased to `Type::Value` (see above)
 - ✅ Static method resolution, closure compilation
 - ✅ AVM2 int/uint semantics
-- ✅ CastKind (AsType vs Coerce), rest parameters
+- ✅ CastKind (`NullableCoerce` vs `Coerce`), rest parameters
 - ⚠️ Exception handlers — `from`/`to` byte offsets extracted but no try/catch in IR yet
-- ⚠️ Class flags (`is_sealed`, `is_final`) — discarded
+- ⚠️ Class flags — `is_sealed` is used (`is_dynamic = !is_sealed && !is_interface`, `class.rs`); `is_final` is discarded
 - ⚠️ Protected namespace — per-class protected namespace not modeled
 - ⚠️ Trait metadata annotations (`[Embed]`, `[Bindable]`, custom) — discarded
 - ⚠️ `override`/`final` trait flags — discarded
@@ -43,7 +43,7 @@ The pipeline is fully operational. Test project: `~/reincarnate/flash/cc/`.
 
 ### Transform pass completeness
 
-All passes implemented: TypeInference → ConstraintSolve → ConstantFolding → CfgSimplify → CoroutineLowering → Mem2Reg → ConstantFolding(2) → IntToBoolPromotion → RedCastElim → DCE.
+Core passes are listed in `all_passes()` (`crates/reincarnate-core/src/transforms/mod.rs`) and run in an order topologically sorted by each pass's `requires()`; type inference is `ConstraintSolveHM` (the old `TypeInference` pass was removed in 485325d5). The Flash frontend adds `FlashBoolCoerce` and `RedundantInheritedFieldPrune` (`frontend_passes` in `crates/frontends/reincarnate-frontend-flash/src/lib.rs`).
 
 Remaining quality issues:
 - ⚠️ Some while-loop bodies have unreachable code after `continue`
@@ -89,6 +89,6 @@ High-level gaps:
 ## References
 
 - [AS3 API Reference (AIRSDK)](https://airsdk.dev/reference/actionscript/3.0/)
-- [SWF File Format Specification](https://www.adobe.com/content/dam/acom/en/devnet/pdf/swf-file-format-spec.pdf)
+- [SWF File Format Specification](https://web.archive.org/web/2020/https://www.adobe.com/content/dam/acom/en/devnet/pdf/swf-file-format-spec.pdf) (archived; the original Adobe URL returns 404)
 - [Ruffle SWF parser](https://github.com/ruffle-rs/ruffle)
 - [API Coverage Tracker](../API-COVERAGE-FLASH.md)
