@@ -52,16 +52,7 @@ Remaining quality issues:
 
 ### Output quality
 
-541 `: any` annotations in the `cc` test project (post-inference):
-
-| Category | Count | Root cause |
-|----------|-------|------------|
-| `any[]` arrays | 185 | No array element-type inference |
-| Parameter `: any` | 186 | Untyped params from ABC metadata gaps |
-| Return `: any` | 79 | Functions returning Dynamic |
-| Field `: any` | 80 | Empty class defs, external supers |
-| `let` locals | 11 | Block params with disagreeing arg types |
-| `const` locals | 9 | Genuinely untyped from calls/block params |
+Unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type. Current per-code counts for the `cc` test project are under `flashcc` in `scripts/corpus-baselines.txt`.
 
 ### Runtime coverage
 
@@ -81,10 +72,10 @@ High-level gaps:
 ## Known Limitations
 
 - **AVM1 content** (AS1/AS2 in old SWFs) is not supported and not planned
-- **Stage3D** (GPU-accelerated 3D pipeline) requires a WebGL/WebGPU backend — currently out of scope
+- **Stage3D** (GPU-accelerated 3D pipeline) requires a GPU-rendering platform capability — currently out of scope
 - **Streaming** — SWF streaming load semantics differ from static load; not modeled
 - **Pixel fonts** — Embedded bitmap fonts require glyph atlas extraction
-- **Multi-typed locals** — Some AS3 locals are assigned different types in different branches (e.g. sentinel `0.0` then `string`). These stay `: any` today; fixing requires SSA splitting, union types, or sentinel elimination
+- **Multi-typed locals** — Some AS3 locals are assigned different types in different branches (e.g. sentinel `0.0` then `string`). How these are typed is open (the earlier note listed SSA splitting, union types, or sentinel elimination as candidates); see RC0006 counts in `scripts/corpus-baselines.txt`
 
 ## References
 

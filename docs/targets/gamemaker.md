@@ -62,9 +62,9 @@ These are TS backend rewrites and runtime mappings, not transform passes:
 ### Output quality
 
 Key remaining issues:
-- **Numeric booleans** — GML compiles `if (self.active)` as `push; pushi 1; cmp.eq; bf`. Output is `=== 1` / `=== 0` instead of bare boolean tests. Requires heuristic: identify fields only assigned 0/1/true/false across all functions.
-- **Enum detection** — Many GML games use string or numeric constants as enums. Could extract into `const` objects. Reference code uses `Advantages.none`, `MouseButtons.pressed`, etc.
-- **Type inference gaps** — GML is dynamically typed; some field/return types remain `: any` without cross-function analysis.
+- **Numeric booleans** — GML compiles `if (self.active)` as `push; pushi 1; cmp.eq; bf`. Lifted output compared the value against 1/0 instead of testing a boolean; whether this still occurs now that the frontend runs `IntToBoolPromotion` and `GmlBoolArithCoerce` is unverified. (An earlier note proposed identifying fields only assigned 0/1/true/false across all functions.)
+- **Enum detection** — Many GML games use string or numeric constants as enums. Could be lifted to named enum constants. Reference code uses `Advantages.none`, `MouseButtons.pressed`, etc.
+- **Type inference gaps** — unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type. Current per-code counts are in `scripts/corpus-baselines.txt`.
 
 ### Runtime coverage
 
