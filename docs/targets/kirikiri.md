@@ -51,9 +51,9 @@ Full recompilation (Tier 2). Shares structure with TyranoBuilder:
 1. Extract `.xp3` archive (encryption varies; may require game-specific keys)
 2. Parse `.ks` files — same tag tokenizer as TyranoBuilder
 3. Labels → IR function entry points; `[jump]`/`[call]`/`[return]` → IR control flow
-4. Dialogue → `SystemCall("KiriKiri.Output", text)` + `Yield`
-5. Choices → `SystemCall("KiriKiri.ShowChoices", ...)` + `Yield`
-6. Media tags → `SystemCall` stubs
+4. Dialogue → `Op::Call` to an engine-runtime function the frontend registers (e.g. `KiriKiri.Output`) + `Yield`
+5. Choices → `Op::Call` to e.g. `KiriKiri.ShowChoices` + `Yield`
+6. Media tags → `Op::Call` to frontend-registered engine-runtime functions
 7. TJS2 `exp=` expressions → IR ops (requires TJS2 parser; more complex than TyranoScript)
 
 ## Relationship to TyranoBuilder
@@ -66,7 +66,7 @@ TyranoScript copied the KAG tag format. The `.ks` parser and IR emitter should b
 - [ ] `.ks` KAG parser (shared with TyranoBuilder)
 - [ ] TJS2 expression parser → IR ops
 - [ ] TJS2 script (`.tjs`) lifter for plugin-heavy games
-- [ ] `SystemCall` namespace: `KiriKiri.Output`, `KiriKiri.ShowChoices`, `KiriKiri.Show`, `KiriKiri.Play`, `KiriKiri.Transition`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `KiriKiri.Output`, `KiriKiri.ShowChoices`, `KiriKiri.Show`, `KiriKiri.Play`, `KiriKiri.Transition`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/kirikiri/ts/`)
 
 ## References

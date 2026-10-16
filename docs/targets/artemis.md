@@ -81,11 +81,11 @@ Full recompilation (Tier 2). The tag-based syntax is structurally similar to Kir
 2. If `.asd` binary scripts: reverse the binary format to recover the tag sequence (structure is likely a serialized tag list with string pools)
 3. If `.asf` plaintext scripts are recoverable: parse using KAG-derived tokenizer
 4. Labels → IR function entry points
-5. `[jump]` → `Op::Br`; `[call]`/`[return]` → `Op::Call`/`Op::Ret`
-6. `[if exp="..."]` → expression parse + `Op::Br` (requires understanding the expression language)
+5. `[jump]` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `[call]`/`[return]` → `Op::Call` / `Terminator::Return`
+6. `[if exp="..."]` → expression parse + `Terminator::BrIf` (requires understanding the expression language)
 7. Variable reads/writes → `Op::GlobalRef` / `Op::Store`
-8. Dialogue text → `SystemCall("Artemis.Output", text)` + `Yield` at `[l]`/`[p]`
-9. Media and display tags → `SystemCall` stubs
+8. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Artemis.Output`) + `Yield` at `[l]`/`[p]`
+9. Media and display tags → `Op::Call` to frontend-registered engine-runtime functions
 
 The `.asd` binary format is the main blocker. Without a format specification or a working disassembler, the extraction path requires binary reversing on a per-game basis. GARbro's source is the most likely starting point for `.paz` extraction.
 
@@ -102,9 +102,9 @@ The `.asd` binary format is the main blocker. Without a format specification or 
   - `[jump]` / `[call]` / `[return]` / `[if]` → IR control flow
   - Variable ops → `Op::GlobalRef` / `Op::Store`
   - `[l]` / `[p]` → `Yield`
-  - Dialogue text → `SystemCall("Artemis.Output", text)`
+  - Dialogue text → `Op::Call` to `Artemis.Output`
   - `[if exp="..."]` → conditional eval (expression language TBD)
-- [ ] `SystemCall` namespace: `Artemis.Output`, `Artemis.ShowChoices`, `Artemis.Bg`, `Artemis.Ch`, `Artemis.Bgm`, `Artemis.Se`, `Artemis.Vo`, `Artemis.Fade`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Artemis.Output`, `Artemis.ShowChoices`, `Artemis.Bg`, `Artemis.Ch`, `Artemis.Bgm`, `Artemis.Se`, `Artemis.Vo`, `Artemis.Fade`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/artemis/ts/`)
   - Dialogue display with click-wait / page-break
   - Character sprite layers

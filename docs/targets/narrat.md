@@ -41,9 +41,9 @@ Narrat games ship as Vite/Vue web apps. The runtime is open source (MIT). The sc
 Full recompilation (Tier 2).
 
 1. Parse `.narrat` files (indentation-based parser)
-2. Labels → IR functions; `jump` → tail call / `Op::Br`; `run` → `Op::Call`
-3. `talk` → `SystemCall("Narrat.Say", character, text)` + `Yield`
-4. `choice` → `SystemCall("Narrat.Choice", options)` + `Yield` + branch on result
+2. Labels → IR functions; `jump` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `run` → `Op::Call`
+3. `talk` → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Narrat.Say`) + `Yield`
+4. `choice` → `Op::Call` to e.g. `Narrat.Choice` + `Yield` + branch on result
 5. `set` → `Op::Store` on typed global slots
 6. String interpolation → IR string concat ops
 
@@ -54,7 +54,7 @@ The format is simple and well-documented — this is one of the more tractable f
 - [ ] `.narrat` indentation parser
 - [ ] IR emitter: labels → functions, statements → ops
 - [ ] String interpolation → IR string concat
-- [ ] `SystemCall` namespace: `Narrat.Say`, `Narrat.Choice`, `Narrat.Notify`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Narrat.Say`, `Narrat.Choice`, `Narrat.Notify`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Skill check / quest system stubs
 - [ ] Replacement runtime (`runtime/narrat/ts/`)
 

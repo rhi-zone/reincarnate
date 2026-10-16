@@ -35,10 +35,10 @@ Tag-dispatch interpreter written in JavaScript. Tags are registered handlers; th
 Full recompilation (Tier 2).
 
 1. Parse `.ks` files to a tag sequence per file
-2. Map labels to IR function entry points; `[jump]` → `Op::Br`/tail call; `[call]`/`[return]` → `Op::Call`/`Op::Ret`
-3. Dialogue text → `SystemCall("Tyrano.Output", text)` + `Yield` at wait points
-4. Choice tags (`[select]`, `[button]`) → `SystemCall("Tyrano.ShowChoices", ...)` + `Yield`
-5. Image/audio/effect tags → `SystemCall("Tyrano.Show"/"Tyrano.Play"/...)` stubs
+2. Map labels to IR function entry points; `[jump]` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `[call]`/`[return]` → `Op::Call` / `Terminator::Return`
+3. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Tyrano.Output`) + `Yield` at wait points
+4. Choice tags (`[select]`, `[button]`) → `Op::Call` to e.g. `Tyrano.ShowChoices` + `Yield`
+5. Image/audio/effect tags → `Op::Call` to frontend-registered engine-runtime functions (e.g. `Tyrano.Show`, `Tyrano.Play`)
 6. Variable reads/writes → `Op::GlobalRef` / `Op::Store` on `f.*`/`sf.*`/`tf.*`
 7. JavaScript `exp=` expressions require a JS parser to lift into IR
 
@@ -47,7 +47,7 @@ Full recompilation (Tier 2).
 - [ ] `.ks` parser (tag tokenizer + attribute parser)
 - [ ] IR emitter: labels → functions, tags → ops, expressions → IR
 - [ ] JS expression lifter for `exp=` attributes
-- [ ] `SystemCall` namespace: `Tyrano.Output`, `Tyrano.ShowChoices`, `Tyrano.Show`, `Tyrano.Play`, `Tyrano.Transition`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Tyrano.Output`, `Tyrano.ShowChoices`, `Tyrano.Show`, `Tyrano.Play`, `Tyrano.Transition`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/tyranobuilder/ts/`)
 
 ## References

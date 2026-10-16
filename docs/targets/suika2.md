@@ -89,12 +89,12 @@ Full recompilation (Tier 2). The `.ks` parser from `reincarnate-frontend-kirikir
 1. Extract scripts from `.s2arc` (or read directly in dev mode)
 2. Parse `.ks` files using the shared KAG tokenizer
 3. Labels → IR function entry points
-4. `@goto` → `Op::Br`; `@gosub`/`@return` → `Op::Call`/`Op::Ret`
-5. `@if` → condition eval (three-operand comparison) + `Op::Br`
+4. `@goto` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `@gosub`/`@return` → `Op::Call` / `Terminator::Return`
+5. `@if` → condition eval (three-operand comparison) + `Terminator::BrIf`
 6. `@set` → `Op::Store` on named variable slot
-7. Dialogue text → `SystemCall("Suika2.Output", text)` + `Yield` at `@click`
-8. `@menu` → `SystemCall("Suika2.ShowChoices", ...)` + `Yield` + branch on result
-9. Display/audio tags → `SystemCall` stubs
+7. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `Suika2.Output`) + `Yield` at `@click`
+8. `@menu` → `Op::Call` to e.g. `Suika2.ShowChoices` + `Yield` + branch on result
+9. Display/audio tags → `Op::Call` to frontend-registered engine-runtime functions
 
 Because Suika2 uses a simple three-operand `@if` rather than TJS2 expressions, lifting conditionals is direct — no expression language parser is needed beyond basic integer comparison.
 
@@ -106,12 +106,12 @@ The `.ks` file format is the same tag-based syntax. The KAG tokenizer in `reinca
 
 - [ ] `.s2arc` extractor
 - [ ] Suika2 tag IR emitter (reusing KAG tokenizer from `reincarnate-frontend-kirikiri`):
-  - `@bg` / `@ch` / `@chs` → `SystemCall("Suika2.Bg", ...)` / `SystemCall("Suika2.Ch", ...)`
-  - `@bgm` / `@se` / `@vo` → `SystemCall("Suika2.Bgm", ...)` / etc.
+  - `@bg` / `@ch` / `@chs` → `Op::Call` to `Suika2.Bg` / `Suika2.Ch`
+  - `@bgm` / `@se` / `@vo` → `Op::Call` to `Suika2.Bgm` / etc.
   - `@click` → `Yield`
-  - `@menu` → `SystemCall("Suika2.ShowChoices", ...)` + `Yield`
+  - `@menu` → `Op::Call` to `Suika2.ShowChoices` + `Yield`
   - `@goto` / `@gosub` / `@return` / `@if` / `@set` / `@load` → IR control flow and variable ops
-- [ ] `SystemCall` namespace: `Suika2.Output`, `Suika2.ShowChoices`, `Suika2.Bg`, `Suika2.Ch`, `Suika2.Bgm`, `Suika2.Se`, `Suika2.Vo`, `Suika2.Video`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `Suika2.Output`, `Suika2.ShowChoices`, `Suika2.Bg`, `Suika2.Ch`, `Suika2.Bgm`, `Suika2.Se`, `Suika2.Vo`, `Suika2.Video`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/suika2/ts/`)
   - Dialogue display with click-wait
   - Background and character sprite layers

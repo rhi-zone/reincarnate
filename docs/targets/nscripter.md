@@ -96,12 +96,12 @@ Full recompilation (Tier 2).
 2. Decrypt `0.txt` if XOR-obfuscated (key is usually discoverable from ONScripter source or game-specific research)
 3. Parse the line-based script into a sequence of commands per label
 4. Labels → IR function entry points
-5. `goto` → `Op::Br`; `gosub`/`return` → `Op::Call`/`Op::Ret`
-6. `if expr goto` → condition eval + `Op::Br`
-7. Dialogue text → `SystemCall("NScripter.Output", text)` + `Yield` at `@` / `\`
+5. `goto` → tail transfer to the target label's function (`Op::Call` followed by `Terminator::Return`; how jump differs from call on the source engine's call stack is open); `gosub`/`return` → `Op::Call` / `Terminator::Return`
+6. `if expr goto` → condition eval + `Terminator::BrIf`
+7. Dialogue text → `Op::Call` to an engine-runtime function the frontend registers (e.g. `NScripter.Output`) + `Yield` at `@` / `\`
 8. Variable reads/writes → `Op::GlobalRef` / `Op::Store` on the integer/string banks
-9. Media and display commands → `SystemCall` stubs
-10. Integer expressions → IR arithmetic ops; comparisons → `Op::Cmp` + branch
+9. Media and display commands → `Op::Call` to frontend-registered engine-runtime functions
+10. Integer expressions → `Op::Call` to arithmetic builtins; comparisons → `Op::Call` to the `cmp_*` builtins + `Terminator::BrIf`
 
 The variable model is flat global arrays — these map straightforwardly to IR global slots named `%0`, `%1`, etc. (or their aliases). No inference is needed to determine scope.
 
@@ -115,11 +115,11 @@ The variable model is flat global arrays — these map straightforwardly to IR g
   - Inline `!` effect syntax within dialogue
 - [ ] IR emitter:
   - Labels → functions
-  - `goto` / `gosub` / `return` / `if ... goto` → `Op::Br` / `Op::Call` / `Op::Ret`
+  - `goto` / `gosub` / `return` / `if ... goto` → tail transfer / `Op::Call` / `Terminator::Return` / `Terminator::BrIf`
   - `mov` / `add` / `sub` / `mul` / `div` / `mod` → IR arithmetic on typed integer/string ops
   - `@` / `\` → `Yield`
   - `numalias` / `stralias` → variable rename map applied before IR emit
-- [ ] `SystemCall` namespace: `NScripter.Output`, `NScripter.Show`, `NScripter.Hide`, `NScripter.Bg`, `NScripter.Play`, `NScripter.PlaySE`, `NScripter.Effect`
+- [ ] Engine-runtime functions registered by the frontend and called with `Op::Call` (names illustrative): `NScripter.Output`, `NScripter.Show`, `NScripter.Hide`, `NScripter.Bg`, `NScripter.Play`, `NScripter.PlaySE`, `NScripter.Effect`. Bodies via `attach_runtime_body`; backend primitives only for operations IR cannot express (e.g. platform APIs).
 - [ ] Replacement runtime (`runtime/nscripter/ts/`)
   - Dialogue display with click-wait / page-break
   - Sprite layer management (left/center/right slots)
