@@ -282,10 +282,16 @@ fn full_pipeline_idempotent() {
     let result1 = pipeline1.run(module).unwrap();
     let func1 = &result1.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
     assert_well_formed(func1);
+    let printed1 = format!("{func1}");
 
     // Second run on the already-optimized module.
     let pipeline2 = super::build_pipeline(&config);
     let result2 = pipeline2.run(result1).unwrap();
     let func2 = &result2.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
     assert_well_formed(func2);
+    assert_eq!(
+        printed1,
+        format!("{func2}"),
+        "second pipeline run changed the function"
+    );
 }

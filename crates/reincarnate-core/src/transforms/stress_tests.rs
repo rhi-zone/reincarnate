@@ -20,7 +20,7 @@ use crate::transforms::{
 /// Arithmetic-compatible types for functions that use `fb.add` / `fb.sub` etc.
 ///
 /// Only includes types handled by `builtin_type_suffix` — Float and Int variants.
-/// `Bool`, `String`, and `Unknown` are not valid arithmetic operand types.
+/// `Bool`, `String`, and `Value` are not valid arithmetic operand types.
 const ARITH_TYPES: &[Type] = &[
     Type::Int(64),
     Type::Int(32),
@@ -37,6 +37,20 @@ const TYPES: &[Type] = &[
     Type::String,
 ];
 
+/// Emit the constant `1` typed `ty`, so `fb.add(x_of_ty, one)` is a well-typed
+/// call to the `add_<ty>` builtin.
+fn const_one(fb: &mut FunctionBuilder, ty: &Type) -> crate::ir::ValueId {
+    match ty {
+        Type::Int(bits) => fb.const_int(1, *bits),
+        Type::Float(64) => fb.const_float(1.0),
+        Type::Float(_) => {
+            let one = fb.const_float(1.0);
+            fb.coerce(one, ty.clone())
+        }
+        other => panic!("const_one: not an arithmetic type: {other:?}"),
+    }
+}
+
 /// Build a linear chain of N blocks, each doing some arithmetic, returning the result.
 fn build_linear_chain(n: usize, ty: Type) -> crate::ir::Function {
     let sig = FunctionSig {
@@ -51,7 +65,7 @@ fn build_linear_chain(n: usize, ty: Type) -> crate::ir::Function {
         let next_block = fb.create_block();
         fb.br(next_block, &[]);
         fb.switch_to_block(next_block);
-        let one = fb.const_int(1, 64);
+        let one = const_one(&mut fb, &ty);
         current = fb.add(current, one);
     }
 
@@ -72,12 +86,12 @@ fn build_diamond(ty: Type) -> crate::ir::Function {
 
     let then_b = fb.create_block();
     let else_b = fb.create_block();
-    let (merge, merge_params) = fb.create_block_with_params(&[ty]);
+    let (merge, merge_params) = fb.create_block_with_params(std::slice::from_ref(&ty));
 
     fb.br_if(cond, then_b, &[], else_b, &[]);
 
     fb.switch_to_block(then_b);
-    let one = fb.const_int(1, 64);
+    let one = const_one(&mut fb, &ty);
     let sum = fb.add(val, one);
     fb.br(merge, &[sum]);
 
@@ -101,6 +115,7 @@ fn build_loop(ty: Type) -> crate::ir::Function {
     let cond = fb.param(0);
     let init = fb.param(1);
 
+    let one_ty = ty.clone();
     let (header, header_params) = fb.create_block_with_params(&[ty]);
     let body = fb.create_block();
     let exit = fb.create_block();
@@ -111,7 +126,7 @@ fn build_loop(ty: Type) -> crate::ir::Function {
     fb.br_if(cond, body, &[], exit, &[]);
 
     fb.switch_to_block(body);
-    let one = fb.const_int(1, 64);
+    let one = const_one(&mut fb, &one_ty);
     let next = fb.add(header_params[0], one);
     fb.br(header, &[next]);
 
@@ -177,8 +192,9 @@ fn build_bool_return() -> crate::ir::Function {
     fb.build()
 }
 
-/// Build a deeply nested diamond: if { if { if { ... } } }.
-fn build_nested_diamond(depth: usize) -> crate::ir::Function {
+/// Build a chain of `depth` diamonds one after another (each merge block is
+/// the next diamond's branch block) — sequential, not nested.
+fn build_diamond_chain(depth: usize) -> crate::ir::Function {
     let sig = FunctionSig {
         params: vec![Type::Bool],
         return_ty: Type::Int(64),
@@ -187,7 +203,7 @@ fn build_nested_diamond(depth: usize) -> crate::ir::Function {
     let mut fb = FunctionBuilder::new("nested", sig, Visibility::Private);
     let cond = fb.param(0);
 
-    // Build a chain of nested if-else diamonds.
+    // Build a chain of sequential if-else diamonds.
     let mut merge_blocks = Vec::new();
 
     for _ in 0..depth {
@@ -292,7 +308,7 @@ fn stress_const_fold_diamonds() {
 fn stress_const_fold_nested() {
     let pass = ConstantFolding;
     for depth in [1, 3, 5, 10] {
-        stress_pass(&pass, build_nested_diamond(depth));
+        stress_pass(&pass, build_diamond_chain(depth));
     }
 }
 
@@ -312,7 +328,7 @@ fn stress_cfg_simplify_linear_chains() {
 fn stress_cfg_simplify_nested() {
     let pass = CfgSimplify;
     for depth in [1, 3, 5, 10] {
-        stress_pass(&pass, build_nested_diamond(depth));
+        stress_pass(&pass, build_diamond_chain(depth));
     }
 }
 
@@ -389,7 +405,7 @@ fn stress_red_cast_elim_cast_chains() {
 fn stress_int_to_bool_promotion() {
     let pass = IntToBoolPromotion;
     stress_pass(&pass, build_bool_return());
-    // Non-bool functions should be untouched.
+    // Non-bool functions: no panic, well-formed, idempotent.
     for ty in ARITH_TYPES {
         stress_pass(&pass, build_linear_chain(3, ty.clone()));
     }
@@ -413,7 +429,7 @@ fn stress_full_pipeline_varied_shapes() {
         build_alloc_pattern(Type::Int(64)),
         build_cast_chain(Type::Bool),
         build_bool_return(),
-        build_nested_diamond(5),
+        build_diamond_chain(5),
     ];
 
     for func in shapes {
