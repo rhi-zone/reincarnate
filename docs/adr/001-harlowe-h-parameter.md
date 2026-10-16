@@ -133,6 +133,13 @@ step on every consumer of the runtime, which conflicts with the goal of
 emitting plain JavaScript that runs without a build step. Revisit when
 `using` lands in V8/SpiderMonkey.
 
+> **Open (not settled):** the build-step premise above is false — the
+> TypeScript backend emits `.ts` files plus a `tsconfig.json` (`scaffold.rs`),
+> and the runtimes are TypeScript, so a compile step already exists. The engine
+> support claim is also unverified. Whether to restate the rejection reasons or
+> reconsider `using` (a TS/JS-only construct either way) is undecided —
+> tracked in TODO.md.
+
 ### 5. Nested arrays representing tree structure
 
 ```typescript

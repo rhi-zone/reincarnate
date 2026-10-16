@@ -69,8 +69,9 @@ not appear in `func.value_types`, `func.sig.params`, `func.sig.return_ty`, or an
 ## Class-Scope Deferral
 
 Class-level type parameters (e.g. `class Box<T>` where `T` appears in field types) are
-genuinely needed by only 2 of 25 planned frontends: Java Applets and Silverlight, both of
-which use reified-generics bytecode or IL.  Defer.
+genuinely needed by only 2 of 25 planned frontends: Java Applets (erased generics; type
+arguments recoverable from `Signature` attributes, JVMS §4.7.9) and Silverlight (reified
+generics in IL).  Defer.
 
 When class generics are built, add a sibling encoding (`ClassTemplate(u32)` or a scope tag
 introduced at that point); existing `Template` indices are unaffected.  The real cost of
