@@ -5,6 +5,18 @@ Organized by the categories in the [GML Reference](https://manual.gamemaker.io/l
 
 Legend: [x] implemented, [~] partial/stub, [ ] not started
 
+> **What the marks currently measure (open — see TODO.md "GML API coverage: what [x] measures").**
+> `[x]` conflates three different things: an IR runtime body in
+> `crates/frontends/reincarnate-frontend-gamemaker/src/runtime_bodies.rs` (available to every
+> backend), a handwritten TypeScript placeholder in `runtime/gamemaker/ts/gamemaker/*.ts` (TypeScript
+> backend only; each file is headed "temporary implementation placeholder"), or a TypeScript-backend
+> rewrite. Entries annotated "(IR body)" / "(TS placeholder)" / "(TS backend rewrite)" name the layer.
+> Most `[x]` marks mean "a non-throwing body exists"; behaviour against the GML manual has been
+> checked only where a note says so. `[~]` marks a body that throws "not yet implemented", returns
+> fabricated values, or is known to diverge from the manual.
+> Every function in the manual has a type signature via `builtins_generated.rs`, so the older
+> "type sig only" annotation no longer distinguishes anything; it has been replaced below.
+
 ---
 
 ## Variable Functions
@@ -13,59 +25,59 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] variable_global_exists
 - [x] variable_global_get
 - [x] variable_global_set
-- [ ] variable_instance_exists
+- [x] variable_instance_exists (TS placeholder)
 - [ ] variable_instance_get_names
 - [ ] variable_instance_names_count
-- [ ] variable_instance_get
-- [ ] variable_instance_set
+- [x] variable_instance_get (TS placeholder)
+- [x] variable_instance_set (TS placeholder)
 
 ### Variable Struct
-- [ ] variable_struct_exists
-- [ ] variable_struct_get
-- [ ] variable_struct_set
-- [ ] variable_struct_remove
-- [ ] variable_struct_get_names
-- [ ] variable_struct_names_count
+- [x] variable_struct_exists (IR body)
+- [x] variable_struct_get (IR body)
+- [x] variable_struct_set (IR body)
+- [x] variable_struct_remove (TS placeholder)
+- [x] variable_struct_get_names (IR body)
+- [x] variable_struct_names_count (IR body)
 - [ ] instanceof
 
 ### Arrays
 - [x] array_create
-- [ ] array_copy
-- [ ] array_equals
-- [ ] array_get
-- [ ] array_set
-- [ ] array_push
-- [ ] array_pop
-- [ ] array_insert
-- [ ] array_delete
-- [ ] array_sort
-- [x] array_length (via array_length_1d)
-- [ ] array_resize
-- [~] array_length_1d (deprecated, type sig only)
-- [~] array_length_2d (deprecated, type sig only)
+- [x] array_copy (IR body)
+- [x] array_equals (IR body)
+- [x] array_get (IR body)
+- [x] array_set (IR body)
+- [x] array_push (TS backend rewrite only: `rewrites/gamemaker.rs`; no IR body)
+- [x] array_pop (IR body)
+- [x] array_insert (IR body)
+- [x] array_delete (IR body)
+- [x] array_sort (IR body)
+- [x] array_length (IR body)
+- [x] array_resize (IR body)
+- [x] array_length_1d (deprecated; IR body)
+- [x] array_length_2d (deprecated; TS placeholder)
 
 ### Data Types
 - [x] is_string
 - [x] is_real
-- [ ] is_numeric
-- [ ] is_bool
+- [x] is_numeric (IR body)
+- [x] is_bool (IR body)
 - [x] is_array
-- [ ] is_struct
-- [ ] is_method
+- [x] is_struct (IR body)
+- [x] is_method (IR body)
 - [ ] is_ptr
 - [ ] is_int32
 - [ ] is_int64
-- [ ] is_undefined
-- [ ] is_nan
-- [ ] is_infinity
-- [ ] typeof
+- [x] is_undefined (IR body)
+- [x] is_nan (IR body)
+- [x] is_infinity (IR body)
+- [x] typeof (IR body, registered as `_typeof`)
 - [ ] bool
-- [ ] ptr
-- [x] int64
+- [x] ptr (TS placeholder)
+- [~] int64 — truncates to 32 bits (`translate/ops.rs` lowers to `Int(32)`; `math.ts` `n | 0`); manual: signed 64-bit integer. Tracked in TODO.md "`int64` bigint"
 
 ### Methods
-- [ ] method
-- [ ] method_get_self
+- [x] method (TS placeholder)
+- [x] method_get_self (TS placeholder)
 - [ ] method_get_index
 
 ---
@@ -82,87 +94,87 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] sprite_get_bbox_right
 - [x] sprite_get_bbox_top
 - [x] sprite_get_bbox_bottom
-- [ ] sprite_get_name
-- [ ] sprite_get_speed
-- [ ] sprite_get_speed_type
-- [ ] sprite_exists
-- [ ] sprite_add / sprite_replace / sprite_delete
-- [ ] sprite_duplicate / sprite_merge
-- [ ] sprite_set_offset / sprite_set_bbox_mode
-- [ ] sprite_create_from_surface
-- [ ] sprite_collision_mask
+- [~] sprite_get_name — returns fabricated `sprite_N`, not the asset name (runtime.ts)
+- [x] sprite_get_speed (TS placeholder)
+- [~] sprite_get_speed_type — throws "not yet implemented"
+- [x] sprite_exists (TS placeholder)
+- [~] sprite_add / sprite_replace / sprite_delete — add/replace throw "not yet implemented"; delete is a TS placeholder
+- [~] sprite_duplicate / sprite_merge — duplicate is a TS placeholder; merge absent
+- [~] sprite_set_offset / sprite_set_bbox_mode — set_offset is a TS placeholder; set_bbox_mode absent
+- [x] sprite_create_from_surface (TS placeholder)
+- [x] sprite_collision_mask (TS placeholder)
 
 ### Audio
-- [~] audio_play_sound (type sig only)
-- [~] audio_stop_sound (type sig only)
-- [~] audio_is_playing (type sig only)
-- [~] audio_sound_gain (type sig only)
-- [ ] audio_pause_sound / audio_resume_sound
-- [ ] audio_stop_all
-- [ ] audio_sound_get_gain / audio_sound_pitch
-- [ ] audio_sound_set_track_position / audio_sound_get_track_position
-- [ ] audio_play_sound_at (3D audio)
-- [ ] audio_listener_* (3D audio listener)
-- [ ] audio_emitter_* (3D audio emitter)
-- [ ] audio_group_* (audio groups)
+- [x] audio_play_sound (TS placeholder)
+- [x] audio_stop_sound (TS placeholder)
+- [x] audio_is_playing (TS placeholder)
+- [x] audio_sound_gain (TS placeholder)
+- [x] audio_pause_sound / audio_resume_sound (TS placeholder)
+- [x] audio_stop_all (TS placeholder)
+- [x] audio_sound_get_gain / audio_sound_pitch (TS placeholder)
+- [x] audio_sound_set_track_position / audio_sound_get_track_position (TS placeholder)
+- [x] audio_play_sound_at (3D audio; TS placeholder)
+- [~] audio_listener_* (3D audio listener; some TS placeholders exist, family not enumerated)
+- [~] audio_emitter_* (3D audio emitter; some TS placeholders exist, family not enumerated)
+- [~] audio_group_* (audio groups; some TS placeholders exist, family not enumerated)
 - [ ] audio_create_stream / audio_destroy_stream
-- [ ] audio_system / audio_channel_num
-- [ ] audio_master_gain
+- [~] audio_system / audio_channel_num — channel_num is a TS placeholder; audio_system absent
+- [x] audio_master_gain (TS placeholder)
 
 ### Fonts
 - [x] font_get_size
-- [ ] font_get_name
+- [x] font_get_name (TS placeholder)
 - [ ] font_get_first / font_get_last
 - [ ] font_get_italic / font_get_bold
-- [ ] font_exists
-- [ ] font_add / font_replace / font_delete
-- [ ] font_add_sprite / font_add_sprite_ext
+- [x] font_exists (TS placeholder)
+- [~] font_add / font_replace / font_delete — font_add throws "not yet implemented"; replace/delete absent
+- [~] font_add_sprite / font_add_sprite_ext — font_add_sprite throws "not yet implemented"; _ext is a TS placeholder
 - [ ] font_set_cache_size
 
 ### Objects
-- [ ] object_exists
-- [ ] object_get_name
-- [ ] object_get_sprite / object_get_depth / object_get_visible
+- [x] object_exists (TS placeholder)
+- [x] object_get_name (TS placeholder)
+- [~] object_get_sprite / object_get_depth / object_get_visible — get_sprite is a TS placeholder; others absent
 - [ ] object_get_persistent / object_get_solid
-- [ ] object_get_parent / object_is_ancestor
+- [x] object_get_parent / object_is_ancestor (TS placeholder)
 - [ ] object_set_* (sprite, depth, visible, persistent, solid)
 - [ ] object_get_mask
 
 ### Rooms
-- [ ] room_exists
-- [ ] room_get_name
+- [x] room_exists (TS placeholder)
+- [~] room_get_name — returns fabricated `room_N`, not the asset name (runtime.ts)
 - [ ] room_get_info
-- [ ] room_add / room_duplicate / room_assign
-- [ ] room_set_* (width, height, background, view)
+- [~] room_add / room_duplicate / room_assign — duplicate is a TS placeholder; add/assign absent
+- [ ] room_set_* (width, height, background, view; only `room_set_persistent` exists, as a no-op)
 
 ### Instances
 - [x] instance_create (instance_create_layer / instance_create_depth)
 - [x] instance_destroy
 - [x] instance_exists
 - [x] instance_number
-- [~] instance_find (type sig only)
-- [~] instance_nearest (type sig only)
-- [~] instance_furthest (type sig only)
-- [~] instance_change (type sig only)
+- [x] instance_find (TS placeholder)
+- [x] instance_nearest (TS placeholder)
+- [x] instance_furthest (TS placeholder)
+- [x] instance_change (TS placeholder)
 - [ ] instance_copy
 - [ ] instance_id_get
-- [ ] instance_place / instance_place_list
-- [ ] instance_position / instance_position_list
-- [ ] instance_activate_* / instance_deactivate_*
+- [x] instance_place / instance_place_list (TS placeholder)
+- [x] instance_position / instance_position_list (TS placeholder)
+- [~] instance_activate_* / instance_deactivate_* (TS placeholders exist, family not enumerated)
 
 ### Paths
-- [ ] path_start / path_end
-- [ ] path_get_* (length, speed, x, y, number, etc.)
+- [~] path_start / path_end — both throw "not yet implemented"
+- [~] path_get_* (length, speed, x, y, number, etc.; one TS placeholder exists, family not enumerated)
 - [ ] path_set_* (kind, closed, precision, etc.)
-- [ ] path_add / path_delete / path_duplicate
+- [~] path_add / path_delete / path_duplicate — add is a TS placeholder; delete is a no-op; duplicate absent
 - [ ] path_add_point / path_insert_point / path_delete_point
 
 ### Timelines
 - [ ] timeline_* functions
 
 ### Scripts
-- [~] script_execute (type sig only)
-- [ ] script_exists / script_get_name
+- [~] script_execute — throws "not yet implemented" (runtime.ts)
+- [x] script_exists / script_get_name (TS placeholder)
 
 ### Sequences
 - [ ] Entire sequences API (GMS2.3+)
@@ -171,21 +183,21 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] Entire animation curves API (GMS2.3+)
 
 ### Tags
-- [ ] asset_get_tags / asset_add_tags / asset_remove_tags
+- [~] asset_get_tags / asset_add_tags / asset_remove_tags — get_tags throws "not yet implemented"; others absent
 - [ ] tag_get_asset_ids
 
 ### Tile Sets
-- [ ] tilemap_* functions
+- [~] tilemap_* functions (some TS placeholders exist, family not enumerated)
 - [ ] tileset_* functions
 
 ### Shaders
-- [ ] shader_set / shader_reset
-- [ ] shader_get_uniform / shader_set_uniform_*
-- [ ] shader_get_sampler_index
-- [ ] shader_is_compiled / shader_current
+- [x] shader_set / shader_reset (TS placeholder)
+- [~] shader_get_uniform / shader_set_uniform_* (TS placeholders exist, family not enumerated)
+- [x] shader_get_sampler_index (TS placeholder)
+- [x] shader_is_compiled / shader_current (TS placeholder)
 
 ### Extensions
-- [ ] extension_* functions
+- [~] extension_* functions (some TS placeholders exist, family not enumerated)
 
 ---
 
@@ -194,8 +206,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ### Game Functions
 - [x] game_restart
 - [x] game_end
-- [~] game_save (type sig only)
-- [~] game_load (type sig only)
+- [ ] game_save (signature only; no body)
+- [ ] game_load (signature only; no body)
 
 ### Built-in Variables
 - [x] score (via global)
@@ -207,7 +219,7 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] game_project_name
 
 ### Speed
-- [ ] game_set_speed / game_get_speed
+- [~] game_set_speed / game_get_speed — get_speed is a TS placeholder; set_speed absent
 - [ ] fps / fps_real
 
 ### High Score
@@ -219,30 +231,30 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ### Movement
 - [x] Built-in vars: x, y, speed, direction, hspeed, vspeed, friction, gravity, gravity_direction
-- [~] motion_set (type sig only)
-- [~] move_towards_point (type sig only)
-- [~] move_wrap (type sig only)
-- [ ] move_bounce_all / move_bounce_solid
-- [ ] move_contact_all / move_contact_solid
-- [ ] move_outside_all / move_outside_solid
-- [ ] move_snap
-- [ ] move_random
-- [ ] mp_linear_step / mp_potential_step (motion planning)
+- [x] motion_set (TS placeholder)
+- [x] move_towards_point (TS placeholder)
+- [~] move_wrap — throws "not yet implemented" (runtime.ts)
+- [~] move_bounce_all / move_bounce_solid — throw "not yet implemented"
+- [~] move_contact_all / move_contact_solid — throw "not yet implemented"
+- [~] move_outside_all / move_outside_solid — throw "not yet implemented"
+- [x] move_snap (TS placeholder)
+- [~] move_random — throws "not yet implemented"
+- [~] mp_linear_step / mp_potential_step (motion planning) — throw "not yet implemented"
 - [ ] mp_grid_* (A* pathfinding)
 
 ### Collisions
-- [~] place_meeting (type sig only)
-- [~] place_free (type sig only)
-- [~] place_empty (type sig only)
-- [~] collision_point (type sig only)
-- [~] collision_rectangle (type sig only)
-- [~] collision_line (type sig only)
-- [~] collision_circle (type sig only)
-- [ ] collision_ellipse
-- [ ] place_snapped
-- [ ] position_meeting / position_empty
-- [~] distance_to_object (type sig only)
-- [~] distance_to_point (type sig only)
+- [x] place_meeting (TS placeholder)
+- [~] place_free — throws "not yet implemented" (runtime.ts)
+- [~] place_empty — throws "not yet implemented" (runtime.ts)
+- [x] collision_point (TS placeholder)
+- [x] collision_rectangle (TS placeholder)
+- [x] collision_line (TS placeholder)
+- [x] collision_circle (TS placeholder)
+- [x] collision_ellipse (TS placeholder)
+- [x] place_snapped (TS placeholder)
+- [~] position_meeting / position_empty — position_meeting is a TS placeholder; position_empty absent
+- [x] distance_to_object (TS placeholder)
+- [x] distance_to_point (TS placeholder)
 
 ---
 
@@ -255,24 +267,24 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] make_color_rgb / make_color_hsv
 - [x] color_get_red / color_get_green / color_get_blue / color_get_hue
 - [x] merge_color
-- [ ] color_get_saturation / color_get_value
-- [ ] draw_getpixel / draw_getpixel_ext
+- [x] color_get_saturation / color_get_value (IR body)
+- [~] draw_getpixel / draw_getpixel_ext — draw_getpixel throws "not yet implemented"; _ext absent
 
 ### Basic Forms
 - [x] draw_rectangle
-- [ ] draw_roundrect / draw_roundrect_ext
-- [~] draw_circle (type sig only)
-- [ ] draw_circle_colour
-- [ ] draw_ellipse / draw_ellipse_colour
-- [~] draw_line (type sig only)
-- [ ] draw_line_colour / draw_line_width / draw_line_width_colour
+- [~] draw_roundrect / draw_roundrect_ext — roundrect is a TS placeholder; _ext absent
+- [x] draw_circle (TS placeholder)
+- [x] draw_circle_colour (TS placeholder)
+- [x] draw_ellipse / draw_ellipse_colour (TS placeholder)
+- [x] draw_line (TS placeholder)
+- [~] draw_line_colour / draw_line_width / draw_line_width_colour — first two are TS placeholders; width_colour absent
 - [ ] draw_point / draw_point_colour
 - [ ] draw_arrow
 - [ ] draw_button
-- [ ] draw_path
-- [ ] draw_healthbar
-- [ ] draw_rectangle_colour
-- [ ] draw_triangle / draw_triangle_colour
+- [~] draw_path — throws "not yet implemented"
+- [~] draw_healthbar — throws "not yet implemented" (runtime.ts)
+- [x] draw_rectangle_colour (TS placeholder)
+- [x] draw_triangle / draw_triangle_colour (TS placeholder)
 
 ### Text
 - [x] draw_text
@@ -286,8 +298,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] draw_set_font
 - [x] draw_set_halign / draw_set_valign
 - [x] Alignment constants: fa_left, fa_center, fa_right, fa_top, fa_middle, fa_bottom
-- [ ] string_width / string_width_ext
-- [ ] string_height
+- [~] string_width / string_width_ext — string_width approximates 8px per character (no font metrics); _ext is a TS placeholder
+- [~] string_height — returns a fixed 16 (no font metrics)
 - [x] string_height_ext
 
 ### Sprites And Tiles
@@ -295,66 +307,66 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] draw_sprite_ext
 - [x] draw_self
 - [ ] draw_sprite_general
-- [ ] draw_sprite_part / draw_sprite_part_ext
-- [ ] draw_sprite_stretched / draw_sprite_stretched_ext
-- [ ] draw_sprite_pos
-- [ ] draw_sprite_tiled / draw_sprite_tiled_ext
+- [x] draw_sprite_part / draw_sprite_part_ext (TS placeholder)
+- [x] draw_sprite_stretched / draw_sprite_stretched_ext (TS placeholder)
+- [x] draw_sprite_pos (TS placeholder)
+- [x] draw_sprite_tiled / draw_sprite_tiled_ext (TS placeholder)
 - [ ] draw_tile / draw_tilemap
 
 ### Surfaces
-- [~] surface_create (type sig only)
-- [~] surface_free (type sig only)
-- [~] surface_exists (type sig only)
-- [~] surface_set_target (type sig only)
-- [~] surface_reset_target (type sig only)
-- [~] surface_get_width / surface_get_height (type sig only)
-- [~] draw_surface (type sig only)
-- [ ] draw_surface_ext / draw_surface_part / draw_surface_stretched
-- [ ] surface_get_texture
-- [ ] surface_copy / surface_copy_part
-- [ ] surface_save / surface_save_part
-- [ ] surface_getpixel / surface_getpixel_ext
-- [ ] surface_resize
+- [x] surface_create (TS placeholder)
+- [x] surface_free (TS placeholder)
+- [x] surface_exists (TS placeholder)
+- [x] surface_set_target (TS placeholder)
+- [x] surface_reset_target (TS placeholder)
+- [x] surface_get_width / surface_get_height (TS placeholder)
+- [x] draw_surface (TS placeholder)
+- [x] draw_surface_ext / draw_surface_part / draw_surface_stretched (TS placeholder)
+- [x] surface_get_texture (TS placeholder)
+- [~] surface_copy / surface_copy_part — surface_copy is a TS placeholder; copy_part absent
+- [~] surface_save / surface_save_part — both throw "not yet implemented"
+- [~] surface_getpixel / surface_getpixel_ext — surface_getpixel is a TS placeholder; _ext absent
+- [x] surface_resize (TS placeholder)
 - [ ] application_surface
 
 ### GPU Control
-- [ ] gpu_set_* / gpu_get_* (blendmode, alphatestenable, etc.)
-- [ ] draw_enable_alphablend / draw_enable_swf_aa
+- [~] gpu_set_* / gpu_get_* (blendmode, alphatestenable, etc.; TS placeholders exist, family not enumerated)
+- [~] draw_enable_alphablend / draw_enable_swf_aa — enable_alphablend is a TS placeholder; swf_aa absent
 
 ### Primitives And Vertex Formats
-- [ ] draw_primitive_begin / draw_vertex / draw_primitive_end
-- [ ] draw_vertex_colour / draw_vertex_texture / draw_vertex_texture_colour
-- [ ] vertex_format_* / vertex_buffer_*
-- [ ] draw_primitive_begin_texture
+- [x] draw_primitive_begin / draw_vertex / draw_primitive_end (TS placeholder)
+- [~] draw_vertex_colour / draw_vertex_texture / draw_vertex_texture_colour — draw_vertex_texture is a TS placeholder; others absent
+- [~] vertex_format_* / vertex_buffer_* (some TS placeholders exist, family not enumerated)
+- [x] draw_primitive_begin_texture (TS placeholder)
 
 ### Lighting
 - [ ] draw_light_* functions
 
 ### Particles
-- [ ] part_system_* / part_type_* / part_emitter_*
+- [~] part_system_* / part_type_* / part_emitter_* (TS placeholders exist, family not enumerated)
 
 ### Textures
-- [ ] texture_* functions
-- [ ] sprite_get_uvs / font_get_uvs
+- [~] texture_* functions (some TS placeholders exist, family not enumerated)
+- [x] sprite_get_uvs / font_get_uvs (TS placeholder)
 
 ### Shaders
 - [ ] (see Asset Management > Shaders)
 
 ### Video Playback
-- [ ] video_* functions
+- [~] video_* functions (some TS placeholders exist, family not enumerated)
 
 ---
 
 ## Cameras And Display
 
 ### The Game Window
-- [ ] window_set_* / window_get_* (size, position, fullscreen, caption, cursor)
-- [ ] display_get_width / display_get_height
-- [ ] display_get_gui_width / display_get_gui_height
+- [~] window_set_* / window_get_* (size, position, fullscreen, caption, cursor; TS placeholders exist, family not enumerated)
+- [x] display_get_width / display_get_height (TS placeholder)
+- [x] display_get_gui_width / display_get_gui_height (TS placeholder)
 
 ### Cameras And View Ports
-- [ ] camera_create / camera_destroy
-- [ ] camera_set_* / camera_get_* (view_pos, view_size, etc.)
+- [~] camera_create / camera_destroy — camera_create is a TS placeholder; destroy absent
+- [~] camera_set_* / camera_get_* (view_pos, view_size, etc.; TS placeholders exist, family not enumerated)
 - [ ] view_enabled / view_visible / view_camera
 - [ ] Built-in view vars: view_xport, view_yport, view_wport, view_hport
 
@@ -374,27 +386,27 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] mouse_check_button_pressed
 - [x] mouse_check_button_released
 - [ ] mouse_clear
-- [ ] mouse_wheel_up / mouse_wheel_down
+- [x] mouse_wheel_up / mouse_wheel_down (TS placeholder)
 - [x] Button constants: mb_left, mb_right, mb_middle (mapped 1/2/3)
 - [ ] mb_none, mb_any
 
 ### Keyboard Input
-- [~] keyboard_check (type sig only)
-- [~] keyboard_check_pressed (type sig only)
-- [~] keyboard_check_released (type sig only)
-- [~] keyboard_check_direct (type sig only)
+- [x] keyboard_check (TS placeholder)
+- [x] keyboard_check_pressed (TS placeholder)
+- [x] keyboard_check_released (TS placeholder)
+- [x] keyboard_check_direct (TS placeholder)
 - [x] keyboard_string
-- [ ] keyboard_clear
+- [x] keyboard_clear (TS placeholder)
 - [ ] keyboard_key / keyboard_lastkey / keyboard_lastchar
-- [ ] keyboard_set_map / keyboard_get_map / keyboard_unset_map
+- [~] keyboard_set_map / keyboard_get_map / keyboard_unset_map — set_map is a TS placeholder; others absent
 - [ ] Virtual key constants (vk_left, vk_right, vk_up, vk_down, vk_enter, vk_escape, vk_space, vk_shift, vk_control, vk_alt, vk_tab, vk_backspace, vk_delete, vk_insert, vk_home, vk_end, vk_pageup, vk_pagedown, vk_f1-vk_f12, vk_nokey, vk_anykey)
 
 ### Gamepad Input
-- [ ] gamepad_is_connected / gamepad_get_device_count
-- [ ] gamepad_button_check / gamepad_button_check_pressed / gamepad_button_check_released
-- [ ] gamepad_axis_value / gamepad_hat_value
+- [x] gamepad_is_connected / gamepad_get_device_count (TS placeholder)
+- [x] gamepad_button_check / gamepad_button_check_pressed / gamepad_button_check_released (TS placeholder)
+- [~] gamepad_axis_value / gamepad_hat_value — axis_value is a TS placeholder; hat_value absent
 - [ ] gamepad_button_count / gamepad_hat_count / gamepad_axis_count
-- [ ] gamepad_set_vibration / gamepad_set_axis_deadzone / gamepad_set_button_threshold
+- [x] gamepad_set_vibration / gamepad_set_axis_deadzone / gamepad_set_button_threshold (TS placeholder)
 - [ ] gp_* constants
 
 ### Device Input
@@ -417,22 +429,22 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] string_replace_all
 - [x] string_lower
 - [x] string_upper
-- [x] string_char_at
+- [~] string_char_at — index ≤ 0 returns "" (body subtracts 1 and calls `charAt(-1)`); manual: index ≤ 0 returns the first character
 - [x] string_pos
 - [x] string_delete
 - [x] string_count
 - [x] chr
 - [x] ord
-- [x] string (conversion function)
-- [ ] string_byte_at / string_byte_length / string_set_byte_at
-- [ ] string_repeat
-- [ ] string_replace (single occurrence)
+- [~] string (conversion function) — lowered to a generic String cast (JS `String(x)`); manual: reals with a fractional part convert with two decimal places. Where GML's conversion rule should live is open (TODO.md "GML real-to-string conversion")
+- [~] string_byte_at / string_byte_length / string_set_byte_at — byte_at is an IR body; byte_length is a TS placeholder; set_byte_at absent
+- [x] string_repeat (IR body)
+- [x] string_replace (single occurrence; IR body)
 - [ ] string_pos_ext (start position)
 - [ ] string_last_pos / string_last_pos_ext
-- [ ] string_letters / string_lettersdigits / string_digits
-- [ ] string_format
-- [ ] string_hash_to_newline
-- [ ] string_width / string_width_ext / string_height (drawing measurement)
+- [~] string_letters / string_lettersdigits / string_digits — letters and digits are IR bodies; lettersdigits absent
+- [x] string_format (IR body)
+- [x] string_hash_to_newline (IR body)
+- [~] string_width / string_width_ext / string_height (drawing measurement) — see Drawing > Text
 - [ ] ansi_char / ord_at (GMS2.3+)
 
 ---
@@ -440,30 +452,31 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ## Maths And Numbers
 
 ### Number Functions
-- [x] floor, ceil, round
+- [x] floor, ceil
+- [~] round — body calls `round_f64` (JS `Math.round`, half rounds up: -2.5 → -2); manual specifies banker's rounding (2.5 → 2, 3.5 → 4)
 - [x] abs, sign
 - [x] min, max, clamp
 - [x] sqrt, sqr, power, exp
 - [x] ln, log2, log10, logn
 - [x] frac
 - [x] lerp, mean, median
-- [ ] dot_product / dot_product_3d
+- [x] dot_product / dot_product_3d (IR body)
 - [ ] dot_product_normalised / dot_product_3d_normalised
-- [ ] math_set_epsilon / math_get_epsilon
+- [~] math_set_epsilon / math_get_epsilon — get_epsilon is an IR body; set_epsilon absent
 
 ### Trigonometry (Degree-based)
 - [x] sin, cos, tan (radians)
 - [x] dsin, dcos, dtan (degrees)
 - [x] darcsin, darccos, darctan, darctan2
 - [x] degtorad, radtodeg
-- [ ] arcsin, arccos, arctan, arctan2 (radian-based)
+- [x] arcsin, arccos, arctan, arctan2 (radian-based; IR body)
 
 ### Angles And Distance
 - [x] point_distance
 - [x] point_direction
 - [x] lengthdir_x, lengthdir_y
-- [ ] point_distance_3d
-- [ ] angle_difference
+- [x] point_distance_3d (IR body)
+- [x] angle_difference (IR body)
 
 ### Random
 - [x] random, random_range
@@ -473,85 +486,84 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] random_get_seed
 
 ### Date And Time
-- [ ] date_* functions (date_create_datetime, date_current_datetime, etc.)
+- [~] date_* functions (date_create_datetime, date_current_datetime, etc.; some TS placeholders exist, family not enumerated)
 - [ ] current_time / current_year / current_month / current_day / etc.
 
 ### Type Conversion
 - [x] real
-- [x] int (→ int32 truncation)
-- [x] int64
-- [x] string (number → string)
+- [~] int64 — see Data Types (truncates to 32 bits)
+- [~] string (number → string) — see Strings (no two-decimal formatting)
 - [ ] bool
-- [ ] ptr
+- [x] ptr (TS placeholder)
 
 ### Matrix Functions
-- [ ] matrix_build / matrix_multiply
-- [ ] matrix_set / matrix_get
+- [~] matrix_build / matrix_multiply — matrix_build is an IR body; multiply is a TS placeholder
+- [x] matrix_set / matrix_get (TS placeholder)
 - [ ] matrix_build_identity / matrix_build_lookat / matrix_build_projection_*
-- [ ] matrix_transform_vertex / matrix_stack_*
+- [~] matrix_transform_vertex / matrix_stack_* — transform_vertex is a TS placeholder; matrix_stack_* absent
 
 ---
 
 ## Data Structures
 
 ### Lists (ds_list)
-- [~] ds_list_create (type sig only)
-- [~] ds_list_destroy (type sig only)
-- [~] ds_list_add (type sig only)
-- [~] ds_list_size (type sig only)
-- [~] ds_list_find_value (type sig only)
-- [ ] ds_list_delete / ds_list_insert
-- [ ] ds_list_find_index / ds_list_sort
-- [ ] ds_list_clear / ds_list_copy
-- [ ] ds_list_replace / ds_list_shuffle
+- [x] ds_list_create (TS placeholder)
+- [x] ds_list_destroy (TS placeholder)
+- [x] ds_list_add (TS placeholder)
+- [x] ds_list_size (TS placeholder)
+- [x] ds_list_find_value (TS placeholder)
+- [x] ds_list_delete / ds_list_insert (TS placeholder)
+- [x] ds_list_find_index / ds_list_sort (TS placeholder)
+- [x] ds_list_clear / ds_list_copy (TS placeholder)
+- [x] ds_list_replace / ds_list_shuffle (TS placeholder)
 - [ ] ds_list_mark_as_list / ds_list_mark_as_map
-- [ ] ds_list_read / ds_list_write
+- [x] ds_list_read / ds_list_write (TS placeholder)
 
 ### Maps (ds_map)
-- [~] ds_map_create (type sig only)
-- [~] ds_map_destroy (type sig only)
-- [~] ds_map_add (type sig only)
-- [~] ds_map_find_value (type sig only)
-- [~] ds_map_exists (type sig only)
-- [ ] ds_map_delete / ds_map_replace
-- [ ] ds_map_size / ds_map_empty
-- [ ] ds_map_clear / ds_map_copy
-- [ ] ds_map_find_first / ds_map_find_last / ds_map_find_next / ds_map_find_previous
-- [ ] ds_map_keys_to_array / ds_map_values_to_array
-- [ ] ds_map_read / ds_map_write
-- [ ] ds_map_secure_save / ds_map_secure_load
-- [ ] json_encode / json_decode (maps to/from JSON)
+- [x] ds_map_create (TS placeholder)
+- [x] ds_map_destroy (TS placeholder)
+- [x] ds_map_add (TS placeholder)
+- [x] ds_map_find_value (TS placeholder)
+- [x] ds_map_exists (TS placeholder)
+- [x] ds_map_delete / ds_map_replace (TS placeholder)
+- [x] ds_map_size / ds_map_empty (TS placeholder)
+- [x] ds_map_clear / ds_map_copy (TS placeholder)
+- [~] ds_map_find_first / ds_map_find_last / ds_map_find_next / ds_map_find_previous — first and next are TS placeholders; last/previous absent
+- [x] ds_map_keys_to_array / ds_map_values_to_array (TS placeholder)
+- [x] ds_map_read / ds_map_write (TS placeholder)
+- [x] ds_map_secure_save / ds_map_secure_load (TS placeholder)
+- [x] json_encode / json_decode (maps to/from JSON; TS placeholder)
 
 ### Grids (ds_grid)
-- [~] ds_grid_create (type sig only)
-- [~] ds_grid_destroy (type sig only)
-- [ ] ds_grid_set / ds_grid_get
-- [ ] ds_grid_width / ds_grid_height / ds_grid_resize
-- [ ] ds_grid_clear / ds_grid_copy
-- [ ] ds_grid_add / ds_grid_multiply
-- [ ] ds_grid_set_region / ds_grid_get_max / ds_grid_get_min / ds_grid_get_sum / ds_grid_get_mean
+- [x] ds_grid_create (TS placeholder)
+- [x] ds_grid_destroy (TS placeholder)
+- [x] ds_grid_set / ds_grid_get (TS placeholder)
+- [x] ds_grid_width / ds_grid_height / ds_grid_resize (TS placeholder)
+- [x] ds_grid_clear / ds_grid_copy (TS placeholder)
+- [~] ds_grid_add / ds_grid_multiply — add is a TS placeholder; multiply absent
+- [~] ds_grid_set_region / ds_grid_get_max / ds_grid_get_min / ds_grid_get_sum / ds_grid_get_mean — get_mean absent; others are TS placeholders
 - [ ] ds_grid_sort / ds_grid_shuffle
-- [ ] ds_grid_read / ds_grid_write
+- [x] ds_grid_read / ds_grid_write (TS placeholder)
 
 ### Priority Queues (ds_priority)
-- [ ] ds_priority_create / ds_priority_destroy
-- [ ] ds_priority_add / ds_priority_delete_min / ds_priority_delete_max
-- [ ] ds_priority_find_min / ds_priority_find_max / ds_priority_find_priority
-- [ ] ds_priority_change_priority / ds_priority_size / ds_priority_empty / ds_priority_clear
+- [x] ds_priority_create / ds_priority_destroy (TS placeholder)
+- [x] ds_priority_add / ds_priority_delete_min / ds_priority_delete_max (TS placeholder)
+- [~] ds_priority_find_min / ds_priority_find_max / ds_priority_find_priority — find_max is a TS placeholder; others absent
+- [~] ds_priority_change_priority / ds_priority_size / ds_priority_empty / ds_priority_clear — change_priority absent; others are TS placeholders
 
 ### Queues (ds_queue)
-- [ ] ds_queue_create / ds_queue_destroy
-- [ ] ds_queue_enqueue / ds_queue_dequeue
-- [ ] ds_queue_head / ds_queue_tail / ds_queue_size / ds_queue_empty / ds_queue_clear
+- [x] ds_queue_create / ds_queue_destroy (TS placeholder)
+- [x] ds_queue_enqueue / ds_queue_dequeue (TS placeholder)
+- [~] ds_queue_head / ds_queue_tail / ds_queue_size / ds_queue_empty / ds_queue_clear — tail and clear absent; others are TS placeholders
 
 ### Stacks (ds_stack)
-- [ ] ds_stack_create / ds_stack_destroy
-- [ ] ds_stack_push / ds_stack_pop / ds_stack_top
-- [ ] ds_stack_size / ds_stack_empty / ds_stack_clear
+- [x] ds_stack_create / ds_stack_destroy (TS placeholder)
+- [x] ds_stack_push / ds_stack_pop / ds_stack_top (TS placeholder)
+- [~] ds_stack_size / ds_stack_empty / ds_stack_clear — clear absent; others are TS placeholders
 
 ### Utility
 - [ ] ds_set_precision
-- [ ] ds_exists
+- [x] ds_exists (TS placeholder)
 
 ---
 
@@ -567,11 +579,11 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] ini_open_from_string
 
 ### Text Files
-- [ ] file_text_open_read / file_text_open_write / file_text_open_append
-- [ ] file_text_close
-- [ ] file_text_read_string / file_text_read_real / file_text_readln
-- [ ] file_text_write_string / file_text_write_real / file_text_writeln
-- [ ] file_text_eof / file_text_eoln
+- [x] file_text_open_read / file_text_open_write / file_text_open_append (TS placeholder)
+- [x] file_text_close (TS placeholder)
+- [x] file_text_read_string / file_text_read_real / file_text_readln (TS placeholder)
+- [x] file_text_write_string / file_text_write_real / file_text_writeln (TS placeholder)
+- [~] file_text_eof / file_text_eoln — eof is a TS placeholder; eoln absent
 
 ### Binary Files
 - [ ] file_bin_open / file_bin_close
@@ -579,9 +591,9 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] file_bin_position / file_bin_seek / file_bin_size / file_bin_rewrite
 
 ### File System
-- [ ] file_exists / file_delete / file_copy / file_rename
-- [ ] directory_exists / directory_create / directory_destroy
-- [ ] file_find_first / file_find_next / file_find_close
+- [~] file_exists / file_delete / file_copy / file_rename — copy and rename throw "not yet implemented"; exists/delete are TS placeholders
+- [~] directory_exists / directory_create / directory_destroy — destroy absent; others are TS placeholders
+- [~] file_find_first / file_find_next / file_find_close — first and next throw "not yet implemented"; close is a TS placeholder
 - [ ] filename_name / filename_path / filename_dir / filename_drive / filename_ext
 - [ ] filename_change_ext / temp_directory / working_directory
 
@@ -589,22 +601,22 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] base64_encode / base64_decode
 - [ ] md5_string_utf8 / md5_string_unicode / md5_file
 - [ ] sha1_string_utf8 / sha1_string_unicode / sha1_file
-- [ ] json_stringify / json_parse
+- [x] json_stringify / json_parse (TS placeholder)
 
 ---
 
 ## Buffers
 
-- [ ] buffer_create / buffer_delete
-- [ ] buffer_read / buffer_write / buffer_fill
-- [ ] buffer_seek / buffer_tell / buffer_get_size / buffer_resize
+- [x] buffer_create / buffer_delete (TS placeholder)
+- [~] buffer_read / buffer_write / buffer_fill — fill absent; read/write are TS placeholders
+- [x] buffer_seek / buffer_tell / buffer_get_size / buffer_resize (TS placeholder)
 - [ ] buffer_get_type / buffer_get_alignment / buffer_get_address
-- [ ] buffer_copy / buffer_copy_from_vertex_buffer
-- [ ] buffer_load / buffer_save / buffer_load_async / buffer_save_async
+- [~] buffer_copy / buffer_copy_from_vertex_buffer — buffer_copy is a TS placeholder; from_vertex_buffer absent
+- [x] buffer_load / buffer_save / buffer_load_async / buffer_save_async (TS placeholder)
 - [ ] buffer_compress / buffer_decompress
-- [ ] buffer_base64_encode / buffer_base64_decode
+- [x] buffer_base64_encode / buffer_base64_decode (TS placeholder)
 - [ ] buffer_md5 / buffer_sha1 / buffer_crc32
-- [ ] buffer_get_surface / buffer_set_surface
+- [~] buffer_get_surface / buffer_set_surface — get_surface throws "not yet implemented"; set_surface is a TS placeholder
 
 ---
 
@@ -625,7 +637,7 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] network_connect / network_send_* / network_destroy
 - [ ] network_set_timeout / network_set_config
 - [ ] http_get / http_post_string / http_request
-- [ ] url_open / url_open_ext / url_open_full
+- [~] url_open / url_open_ext / url_open_full — open and open_ext are TS placeholders; open_full absent
 
 ---
 
@@ -645,29 +657,29 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ## OS And Compiler
 
 - [ ] os_type / os_device / os_version / os_browser
-- [ ] os_is_paused / os_is_network_connected
-- [ ] os_get_config / os_get_info / os_get_language / os_get_region
+- [x] os_is_paused / os_is_network_connected (TS placeholder)
+- [~] os_get_config / os_get_info / os_get_language / os_get_region — os_get_info throws "not yet implemented"; language/region are TS placeholders; get_config absent
 - [ ] os_lock_orientation
-- [ ] parameter_count / parameter_string
+- [~] parameter_count / parameter_string — both throw "not yet implemented"
 - [ ] environment_get_variable
 
 ---
 
 ## Debugging
 
-- [~] show_debug_message (type sig only)
-- [~] show_message (type sig only)
-- [ ] show_debug_overlay
+- [x] show_debug_message (TS placeholder, `console.log`)
+- [x] show_message (TS placeholder, `console.log`)
+- [x] show_debug_overlay (TS placeholder)
 - [ ] debug_event / debug_get_callstack
 - [ ] fps / fps_real
 - [ ] code_is_compiled
-- [ ] get_timer
+- [x] get_timer (TS placeholder)
 
 ---
 
 ## Garbage Collection
 
-- [ ] gc_collect / gc_enable / gc_is_enabled
+- [~] gc_collect / gc_enable / gc_is_enabled — collect and enable are TS placeholders; is_enabled absent
 - [ ] gc_get_stats / gc_target_frame_time
 
 ---
@@ -681,11 +693,11 @@ These categories are mostly irrelevant for offline game lifting but listed for c
 
 ### Web And HTML5
 - [ ] clickable_* functions
-- [ ] url_open / browser_*
-- [ ] os_is_paused (web focus)
+- [~] url_open / browser_* — url_open is a TS placeholder
+- [x] os_is_paused (web focus; TS placeholder)
 
 ### Steam
-- [ ] steam_* functions (achievements, leaderboards, workshop, etc.)
+- [~] steam_* functions (achievements, leaderboards, workshop, etc.; TS placeholders exist, family not enumerated)
 
 ### Xbox Live
 - [ ] xboxlive_* functions
@@ -771,13 +783,16 @@ These categories are mostly irrelevant for offline game lifting but listed for c
 
 ### Other
 - [x] Collision events (per object type)
-- [~] event_perform (type sig only)
-- [~] event_user (type sig only)
-- [~] event_inherited (type sig only)
+- [~] event_perform — TS placeholder dispatches only user (10) and alarm (7) event types
+- [x] event_user (TS placeholder)
+- [~] event_inherited — throws "not yet implemented" (runtime.ts; comment says it should become a super call at compile time)
 
 ---
 
-## Platform Abstraction Layer
+## Platform Abstraction Layer (TypeScript runtime)
+
+This section describes the browser platform layer used by the TypeScript backend's runtime
+(`runtime/gamemaker/ts/shared/platform/`). Other planned backends will have their own platform layers.
 
 ### Graphics
 - [x] Canvas 2D initialization (GraphicsContext)
@@ -793,12 +808,18 @@ These categories are mostly irrelevant for offline game lifting but listed for c
 - [x] Keyboard input routing
 
 ### Timing
-- [x] Frame scheduling (setTimeout-based)
+- [x] Frame scheduling (`requestFrame` → `requestAnimationFrame`, `shared/platform/timing.ts`)
 - [x] Frame cancellation
 
+### Audio
+- [x] Platform module (`shared/platform/audio.ts`)
+
+### Persistence
+- [x] INI storage goes through `shared/platform/persistence.ts` (`storePersistence` / `fetchPersistence`, used by `gamemaker/storage.ts`)
+
+### System
+- [x] Clipboard write (`writeClipboard`, `shared/platform/system.ts`)
+
 ### Not Yet Abstracted
-- [ ] Audio (no platform module)
-- [ ] Persistence/Save (INI uses localStorage directly, not abstracted)
 - [ ] Networking
-- [ ] Clipboard
 - [ ] Dialog/Modal
