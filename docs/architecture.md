@@ -13,7 +13,7 @@ Source binary/scripts
    ┌──────────┐
    │ Frontend  │   (per-engine: Flash, GameMaker, Twine, etc.)
    └────┬─────┘
-        │  untyped IR + frontend_passes
+        │  IR (frontend-assigned types + InferVar placeholders) + frontend_passes
         ▼
    ┌──────────┐
    │ Transform │   (type inference, optimization, coroutine lowering, etc.)
@@ -22,11 +22,11 @@ Source binary/scripts
         │  optimized typed IR
         ▼
    ┌──────────┐
-   │ Backend   │   (TypeScript; Rust planned)
+   │ Backend   │   (implemented: TypeScript; planned: Love2D/Lua, Bevy/Rust, Godot, Android/Kotlin-Java)
    └──────────┘
 ```
 
-Frontends parse engine-specific formats and emit untyped IR plus a list of engine-specific `PureIrPass` instances (`frontend_passes`). The transform pipeline runs type inference and optimization. Backends emit target code.
+Frontends parse engine-specific formats and emit IR plus a list of engine-specific `PureIrPass` instances (`frontend_passes`). The IR is not untyped: frontends assign the types they know (e.g. `fb.system_call("Flash.Object", "typeOf", &[a], Type::String)` in `reincarnate-frontend-flash/src/translate.rs`) and allocate `Type::InferVar` placeholders elsewhere (e.g. `fresh_var()` in `reincarnate-frontend-gamemaker/src/translate/mod.rs`). The transform pipeline runs type inference and optimization. Backends emit target code.
 
 ### Transform pipeline passes
 
@@ -56,21 +56,26 @@ Stdlib and builtin functions are registered in the `Module::runtime_registry` as
 
 ## Supported Engines
 
-| Engine | Format | Strategy |
-|--------|--------|----------|
-| **Flash (AVM2)** | ABC bytecode | Full recompilation (first target) |
-| **Ren'Py** | RPY scripts / RPYC bytecode | Full recompilation |
-| **RPG Maker VX Ace** | Ruby/RGSS scripts | Full recompilation |
-| **RPG Maker MV/MZ** | JSON event scripts + JS engine | Full recompilation |
-| **GameMaker** | GML bytecode | Full recompilation |
-| **Director/Shockwave** | Lingo scripts | Full recompilation |
-| **Twine (SugarCube)** | SugarCube macro DSL in HTML | Full recompilation |
-| **Twine (Harlowe)** | Harlowe hook/macro syntax in HTML | Full recompilation |
-| **Inform** | Story formats | Full recompilation |
-| **VB6** | P-Code | Full recompilation |
-| **Java Applets** | JVM bytecode | Full recompilation |
-| **Silverlight** | .NET IL | Full recompilation |
-| **HyperCard / ToolBook** | Stack formats | Full recompilation |
+Every engine is handled by full recompilation. Only three frontends exist today (`crates/frontends/`): Flash, GameMaker, Twine. Everything else is planned; see `docs/targets/` for each engine's notes.
+
+| Engine | Format | Status |
+|--------|--------|--------|
+| **Flash (AVM2)** | ABC bytecode | Implemented (`reincarnate-frontend-flash`) |
+| **GameMaker** | GML bytecode (data.win) | Implemented (`reincarnate-frontend-gamemaker`) |
+| **Twine (SugarCube)** | SugarCube macro DSL in HTML | Implemented (`reincarnate-frontend-twine`) |
+| **Twine (Harlowe)** | Harlowe hook/macro syntax in HTML | Implemented (`reincarnate-frontend-twine`) |
+| **GameMaker 5 / 8** | Pre-GMS formats | Planned (`docs/targets/gamemaker5.md`, `gamemaker8.md`) |
+| **Ren'Py** | RPY scripts / RPYC bytecode | Planned |
+| **RPG Maker VX Ace** | Ruby/RGSS scripts | Planned |
+| **RPG Maker MV/MZ** | JSON event scripts + JS engine | Planned |
+| **Director/Shockwave** | Lingo scripts | Planned |
+| **Inform** | Story formats | Planned |
+| **Ink** | Ink story format | Planned |
+| **VB6** | P-Code | Planned |
+| **Java Applets** | JVM bytecode | Planned |
+| **Silverlight** | .NET IL | Planned |
+| **HyperCard / ToolBook** | Stack formats | Planned |
+| **QSP, RAGS, Wolf RPG, SRPG Studio, PuzzleScript, TyranoBuilder, KiriKiri, NScripter, Suika2, Artemis, Narrat, Construct 2/3** | (see each `docs/targets/*.md`) | Planned |
 
 RPG Maker MV/MZ ships a JavaScript engine, but Reincarnate still performs full recompilation to preserve fidelity and enable cross-target optimization.
 
@@ -122,7 +127,7 @@ API boundaries and swap in modern implementations.
    ┌──────────────┐  ┌─────────────────────────────┐
    │  Translated   │  │  Replacement runtime         │
    │  user code    │──│  (canvas renderer, DOM text,  │
-   │  (.ts / .rs)  │  │   Web Audio, etc.)           │
+   │  (target lang)│  │   Web Audio, etc.)           │
    └──────────────┘  └─────────────────────────────┘
 ```
 
@@ -164,7 +169,7 @@ strings — that's the frontend's domain knowledge.
 The replacement runtime has three distinct layers:
 
 ```
-Emitted user code (.ts / .rs)
+Emitted user code (target language)
         │
         │  imports Flash API classes
         ▼
@@ -175,7 +180,7 @@ Emitted user code (.ts / .rs)
 │  flash/display.ts, flash/events.ts, ...      │
 │                                              │
 │  Owned by: engine × target language          │
-│  (runtime/flash/ts/, runtime/flash/rs/)      │
+│  (runtime/<engine>/ts/ today; one per target)│
 └────────────────┬─────────────────────────────┘
                  │
                  │  calls platform abstraction
@@ -315,7 +320,7 @@ Source binary
 └────┬─────┘     └───────────────────┘
      │
      ▼
-  Output (.ts/.rs) + runtime package
+  Output (target language) + runtime package
 ```
 
 The backend's job: emit user code + wire up imports to the replacement
@@ -324,23 +329,11 @@ The runtime's job: make `MovieClip.gotoAndStop(3)` actually work.
 
 ## Codegen Backends
 
-### Rust Source (primary)
+**Implemented:** TypeScript only (`crates/backends/reincarnate-backend-typescript`). It emits `.ts` files plus a tsconfig for web deployment.
 
-Emits `.rs` files that compile with `rustc`. Benefits:
-- Monomorphization eliminates all generic overhead
-- Const evaluation resolves static data at compile time
-- LLVM optimizations apply automatically
-- Native desktop and mobile via standard Rust targets
-- WASM via `rustc --target wasm32-unknown-unknown`
+**Planned:** Love2D (Lua), Bevy (Rust), Godot, Android (Kotlin/Java). No crate exists for any of them; a Rust backend has never existed in this repo (`git log --all -- 'crates/backends/reincarnate-backend-rust*'` is empty). Earlier versions of this section described a "primary" Rust backend emitting `.rs` files linked against `wgpu` + `winit`; that was aspirational text from the initial commit (49d26c24), not implemented behavior.
 
-Desktop is truly native — no Tauri, no WebView, no embedded browser. The generated Rust code links against `wgpu` + `winit` for rendering and windowing.
-
-### TypeScript (secondary)
-
-Emits `.ts` files for web deployment. Useful when:
-- The target is a browser game/app
-- WASM binary size is a concern
-- Integration with existing web infrastructure is needed
+> **Open question (see TODO: "Backend priority and per-backend platform stacks"):** whether any backend is "primary", and which platform stack each planned backend uses. Every IR design decision must hold for all five backends regardless.
 
 ## Type Inference
 
@@ -1001,6 +994,8 @@ Runs in a loop until statement count stabilizes:
 | **rewrite_post_increment** | Read-modify-write → `x++` |
 
 ## Multi-Platform Strategy
+
+> **Open question (see TODO: "Backend priority and per-backend platform stacks"):** this table predates the five-backend plan. It covers only a Rust (wgpu/cpal/winit) stack and the TypeScript backend; no Rust backend exists, and the Love2D, Godot and Android (Kotlin/Java) backends are absent. Only the "Web (TypeScript backend)" row describes something implemented.
 
 | Platform | Graphics | Audio | Input | Persistence |
 |----------|----------|-------|-------|-------------|
