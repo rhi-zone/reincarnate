@@ -52,7 +52,8 @@ effect from the rest.
    use-driven parts also produce wrong concrete types that the error counts don't reveal, such
    as 8,573 consumer-typed values on Dead Estate and 114 declared AS3 returns overwritten
    (§2.2, §2.5).
-3. **What the problem requires is a forward, producer-driven, whole-program flow analysis over a
+3. *(Revised by §14: inference solves for each value's intended type from producers, consumers and contracts jointly, with an explicit policy for conflicting evidence, §14.6. What follows describes the value-set half.)*
+   **What the problem requires is a forward, producer-driven, whole-program flow analysis over a
    finite lattice.** Each storage location's type is the join of everything that flows into it:
    SSA values, parameters, returns, fields, globals and container element cells. The call graph is
    resolved inside the same fixpoint. Instance values are *sets of classes*, not a single
@@ -480,7 +481,7 @@ once declarations are seeded, the equality relation's poisoning is already overw
 
 Each requirement below is derived from §1 and tied to evidence in §2.
 
-**R1 — Types flow forward from producers, through an inclusion relation, not equality.**
+**R1 — Types flow forward from producers, through an inclusion relation, not equality.** *(Superseded by §14. The producer join gives the **value set**. The type is the solution over all evidence, with §14.6 for conflicts.)*
 - *Why:* L4a, plus the evidence that equality is both use-driven and the generator of the
   compensating mechanisms (§2.2).
 - *What it means:* a write `x ← v` adds `type(v)` to `type(x)`; nothing flows from `x` back to
@@ -1450,6 +1451,8 @@ where they changed the answer are noted.
 
 ### 13.1 The governing principle, and the backward-propagation ban (O3)
 
+*(Superseded by §14.1–14.2. Use evidence is legitimate when solved jointly with all other evidence. The ban below was conditional and is not a principle.)*
+
 **Evidence.** The history agent traced the ban to one incident: the "memory coherence" block
 (`75de59e6`, session `033086a7`, 2026-03-21).
 - The block copied numeric types from arithmetic *uses* back onto stored `Unknown` values.
@@ -1953,3 +1956,224 @@ on:
    restated that as registration time without confirmation.
 5. **Goal: "for preservation" vs "indistinguishable from a skilled human port"** (both US/UC).
    They pull opposite ways on emitting unreachable functions (§13.7 O5).
+
+---
+
+## 14. Revision: what inference solves for
+
+**This section supersedes:**
+- the core rule of §0 item 3, R1, R2 and §4.5 ("a location's type is the join of its producer
+  types");
+- §13.1 (the ban on use evidence);
+- the "reads contribute nothing" clause of R5, as far as *types* are concerned.
+
+**The user's challenge**, relayed by the coordinator: "where does meaning come from? from
+inference. what do you think inference is supposed to do."
+
+A join of raw producer types does not infer, it aggregates representation. That is why it yields
+`Bool | Float` for `visible = false; visible = 0`, and `Float` for a flag only ever written 0/1,
+where a skilled human port writes `boolean`. Recovering each value's intended type from the
+*whole* program is the job of inference, and that means how a value is produced *and* how it is
+used.
+
+### 14.1 Why §13.1 was wrong
+
+- The ban traces to one incident, `75de59e6`. A post-solve hack in core copied numeric types from
+  arithmetic uses onto stored values so that an error count would drop.
+- That incident shows four things are illegitimate:
+  - **partial evidence:** one kind of use, taken as proof while ignoring every other producer and
+    consumer;
+  - **outside the solver:** a fixup after solving, compensating for missing evidence instead of
+    supplying it;
+  - **the wrong goal:** an error count;
+  - **in the wrong place:** GML knowledge in core.
+- It does not show that use information is illegitimate. §13.1's "a use in a dynamic language
+  guarantees nothing" holds for a *single* use taken in isolation. It does not hold for the
+  program's consumers taken together with its producers and contracts.
+- **The user's stated position was conditional**, never a principled ban. On Apr 10 (session
+  `9e8bf1e4`, 11:52), on inference flowing back from use sites: "on paper: yeah. in practice:
+  yeah, BUT it MUST be gml specific and therefore not in core."
+  - The condition was about *placement*, in the architecture of the time.
+  - The unconditional CLAUDE.md ban (`4ead53cd`) was assistant wording written in reaction to a
+    broken architecture.
+  - It is treated here as superseded, not as a principle.
+
+### 14.2 What inference solves for
+
+**Definition.** For every value and location, inference finds the **intended type**: the most
+specific type T such that a representation of the program at T has identical observable behaviour
+(Law 3). Concretely:
+
+- **(P) Producers.** Every value any producer can deliver is representable in T. Re-encoding a
+  producer's constant is allowed when (C) holds, e.g. `0` ↦ `false`.
+- **(C) Consumers.** Every operation the program performs on the value behaves on T's
+  representation exactly as the source operation does on the source value. (C) defines when the
+  evidence is *consistent*. Real game code is often inconsistent, and §14.6 says what happens
+  then. Nothing here assumes a consistent solution exists.
+- **(K) Contracts.** Engine and builtin contracts hold:
+  - typed builtin variables, such as an engine-typed `visible`;
+  - builtin parameter and return kinds, such as "sprite asset", "instance", "boolean";
+  - runtime coercions and checks, as explicit IR ops (§13.2).
+
+"Most specific" means it admits the fewest values beyond the evidence. A backend then *presents*
+T idiomatically (O13).
+
+**What each source of evidence contributes:**
+
+| Evidence | Contributes | Can it remove a value a producer delivers? |
+|---|---|---|
+| Producers (constants with *value* precision, class sets, allocation sites, call results) | the value set: what T must be able to hold | n/a |
+| Consumers (ops, field accesses, branch conditions, builtin parameters, comparisons) | which representations are behaviour-preserving, and which operations T must support | **No** |
+| Contracts (builtin and engine signatures, typed engine variables) | both the above, as declared by the frontend in IR | No |
+| Coercion and check ops | an op whose result is a producer | n/a |
+| Type annotations | nothing directly. Only through the runtime behaviour or compiler-verified facts behind them (§13.2) | No |
+
+**The legitimacy rule.** It replaces §13.1, and states what distinguishes evidence from the
+`75de59e6` kind of hack:
+1. **All evidence, jointly.** A type is a solution consistent with *every* producer, consumer and
+   contract of the value at once, solved inside the inference, never fixed up afterwards.
+2. **No evidence is dropped.** A consumer never removes a producer's value.
+   - A conflict means the source can fail or coerce there. A consumer that needs a string, given a
+     number, is a conflict.
+   - A conflict is surfaced: an explicit check or coercion op preserving the source behaviour, and
+     a diagnostic. It is never resolved silently by choosing a side.
+3. **Operation meaning comes from contracts in IR.** Ops and builtins declare their semantics
+   (frontend-declared, engine-neutral in core, Law 2). That is never a hardcoded heuristic.
+4. **Error counts are not evidence.**
+
+**Opaque producers** (`json_parse`, unlifted code, `Value`) carry no producer constraint. If the
+consumers determine a type, the value gets that type through an explicit **checked conversion at
+the dynamic boundary**: a runtime check whose failure reproduces the source's error. That is what a
+human port writes. `Value` remains only where neither producers nor consumers determine a type.
+This is the soft-typing approach: types from all program evidence, checks where evidence can't
+prove safety **[prior art from memory, not fetched]**.
+
+### 14.3 The motivating cases
+
+| Case | Evidence | Intended type |
+|---|---|---|
+| `visible = false; visible = 0` (builtin variable) | K: the engine types `visible` as boolean. C: conditions | `Bool`. The producer `0` is re-encoded `false`. |
+| A user flag written only 0/1, read only in conditions, `!`, `== 0`/`== 1` | P: {0, 1}. C: all boolean-compatible | `Bool`, with 0/1 re-encoded. |
+| The same flag, but one consumer does `flag * 10` | Inconsistent: boolean consumers and an arithmetic consumer | §14.6. No contract applies, so the web takes GML's runtime kind (number). The boolean consumers' implicit truthiness becomes explicit (`flag !== 0`). |
+| `x = noone` and `x = instance_create(...)` | P: classes ∪ {-4}. C: field access, `== noone`, `instance_exists`, `with` | `Instance \| null` (per backend idiom), -4 re-encoded as null. If a consumer does arithmetic on -4, the numeric sentinel stays. |
+| Asset ids as numbers | P: constant indices with known referents. K: builtin parameters typed "sprite", "room", etc. | Typed asset references (runtime-library nominal types, O16b). An id that feeds arithmetic (`room - 35`) has a numeric consumer and stays a number at that web. |
+| Script `argumentN` and returns | P: call-site arguments and return producers, per call-site summary (§13.4). C: body consumers. K: builtins the body passes them to | The solution per summary. Where call sites genuinely differ, generic or overloads (§13.4). |
+| Multi-class `self` | P: callers' class sets. C: fields and methods accessed. K: none | Class set, presented per §13.3. Field placement per O9. |
+| GMS1 (if `true` is the number 1) | Same as the user-flag row | `Bool` wherever the evidence says so. The runtime *kind* (§13.6 O7) bounds P; it doesn't decide T. |
+
+### 14.4 Shape of the solver
+
+**[analysis]**
+
+- **Two lattices per location:**
+  - the **value set** (from §4.1, extended with constant-value precision: finite literal sets,
+    with a widening to their kind past a small bound);
+  - the **requirement set**: operations and contracts the value reaches.
+- Values flow forward through copies, phis, calls, fields and cells. Requirements flow backward
+  along the same edges, because a location's consumers include its copies' consumers.
+- **Types are chosen per flow web**: a maximal set of locations connected by copies, with
+  per-call-site summaries breaking webs at polymorphic functions (§13.4). Representation is
+  chosen per web, so producers re-encoded at one end match consumers at the other.
+- **This is a lower/upper-bound structure.** Producers give lower bounds, and consumers and
+  contracts give upper bounds. It is closer to the bounds family the prior design proposed than
+  §9 allowed.
+  - §9's objection "upper bounds leak into lower bounds" is **withdrawn** as a law violation.
+    Using consumer evidence is now legitimate.
+  - Its remaining requirement is rule 2: a consumer may narrow *representation* and supply a type
+    to an opaque producer, but never remove a producer value.
+  - The other §9 findings stand: the unverified owner premise, D5 keeping `Entity` against failing
+    fields, the openness inconsistency, and the error mass it didn't address.
+- **What §14 adds over plain bounds inference:**
+  - value-level evidence: constants, class sets, allocation sites;
+  - producer re-encoding, chosen per web;
+  - checked conversions at dynamic boundaries;
+  - summary polyvariance.
+
+### 14.5 What survives and what is replaced
+
+**Survives:**
+- whole-program analysis with the call graph inside the fixpoint (R4);
+- class sets, cones and per-class field cells (R3, §4.3, O8, O9);
+- allocation-site cells (R5), now also carrying requirements;
+- builtin contracts as generic signatures with roles (R6), now also a consumer-evidence source;
+- openness rules (R7) and requirement U (§1);
+- coercions and checks as explicit ops; annotations not a type source (§13.2);
+- summary polyvariance (§13.4), class-set presentation (§13.3), rest parameters (§13.5);
+- the closed scalar set and runtime-library nominal types (O16b), and O10/O16c soundness;
+- the frontend contract (§6), coverage (§12) and the struct-literal verdict (§8).
+
+**Replaced:**
+- R1/R2/§4.5's "type = join of producer types". The join now gives the *value set*, and the type
+  is the §14.2 solution.
+- §13.1's ban, by the §14.2 legitimacy rule.
+- §13.6 O7's "Bool | Float is honest" for the visible/flag cases, by §14.3.
+- §4.6's deletion list stays valid only for the mechanisms that broke rules 1–4:
+  - HasField single-owner narrowing (it resolved from partial evidence while producers were
+    missing);
+  - usage suppression;
+  - IntToBool as a post-pass;
+  - consumer typing by equality.
+
+  Their *purposes* return, solved jointly: boolean recovery and receiver typing from field
+  accesses where producers are opaque.
+
+**Open, not decided here:**
+- the exact "most specific" order between representations (for example, are typed asset
+  references more specific than numbers?);
+- the constant-precision bound;
+- tractability of per-web representation choice under summaries.
+
+These are design work, to be specified before implementation.
+
+### 14.6 When the evidence conflicts
+
+Game code is sloppy. A 0 is used as a boolean in one place and as an index in another. A field is
+read as a number here and a string there. A builtin gets the wrong kind of argument. Genuine
+source bugs exist. The inference does not assume a consistent solution. For each flow web it
+applies these steps in order, deterministically, with no vote and no threshold:
+
+1. **Producers bound the value set, always.** No representation may lose a value that a producer
+   can deliver.
+2. **A contract decides where one applies.** A contract states the engine's actual behaviour: a
+   typed builtin variable, a builtin's parameter conversion, a runtime coercion op. That behaviour
+   is what the source does, so it wins.
+   - `visible` is `Bool` even if some code does `visible * 2`.
+   - That consumer gets the explicit conversion the engine performs implicitly.
+3. **If the remaining evidence is consistent (§14.2 (C)), the intended type is that solution.**
+   The flag only ever used as a flag is `Bool`.
+4. **If it is inconsistent, there is no single intended type, and the web takes the source
+   runtime's kind.**
+   - That is the representation in which every source operation is directly expressible: number
+     for GML's numeric booleans, `number | string` for a field that genuinely holds both.
+   - Every consumer that relied on an implicit conversion gets it made explicit, with identical
+     behaviour (Law 3): truthiness `x !== 0`, string coercion, and so on.
+   - This is not a widening to silence errors. It is what the source program actually is, and
+     what a human port of inconsistent code writes.
+5. **A consumer whose operation the source would *fail* on**, such as a builtin that raises on
+   the wrong kind or a field missing on some class in the receiver set, gets an explicit check op
+   that raises the same error (Law 3). It also gets a diagnostic, because it is a likely source
+   bug (L4b's purpose). The value set is never narrowed to make the check disappear.
+
+**Rule 4 is chosen over splitting a web** at copy edges into internally consistent sub-webs, with
+conversions at the cuts. Splitting would recover more intent (a human might keep `isOn: boolean`
+alongside `count = isOn ? 1 : 0`). But choosing the cut is an optimisation that must be specified
+(a minimal-cut objective, not a guess) before it is used. It is recorded as design work. Rule 4 is
+the deterministic baseline.
+
+**The same assumption, checked across the rest of the design** **[analysis]**:
+- **§13.3 class-set presentation.** A field accessed on a receiver set where some class lacks it
+  is rule 5 (a check plus a diagnostic), or a guarded access (refinement, §7). Presentation is
+  unaffected.
+- **R6 builtin roles.** Arguments of the wrong kind are not assumed away. The builtin's contract
+  (convert or raise) is applied as rule 2 or rule 5.
+- **§13.4 summaries.** Call sites that disagree are exactly why summaries exist. A body whose
+  consumers disagree is handled per web by rules 1–5.
+- **R5 cells, O10 computed names, O16c banks.** These are sound over-approximations that assume
+  no consistency. Unchanged.
+- **§13.6 O7 (`noone`).** "If a consumer does arithmetic on -4, the numeric sentinel stays" is
+  rule 4.
+- **§13.2 / §14.2 opaque producers.** A checked conversion at the boundary is rule 5 applied to
+  dynamic input.
+- **Earlier text superseded:** §13.1's premise that dynamic-language uses guarantee nothing, and
+  any sentence elsewhere that treats producer sets as already-intended types. The §14.3 table now
+  routes inconsistent cases through this section.
