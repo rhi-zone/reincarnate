@@ -9,6 +9,41 @@
 > an inliner and `BuiltinOverloadSelect` pass were added. The pipeline is now declarative
 > (topo-sort + invalidation expansion) rather than a hardcoded pass sequence. See
 > `architecture.md` for the current state.
+>
+> **Annotations (2026-10-17)** — later changes and corrections, keyed to the items below.
+> The body text is left as written on 2026-03-12.
+>
+> - The `Type` rename chain did not stop at `Unknown`: `Type::Dynamic` was removed in 5b14d1c6,
+>   `Type::Unknown` was renamed `Type::Value` in 7bd1b624, and `Type::Var` was renamed
+>   `Type::InferVar` in 0bb06399. `Type::Struct(String)` / `Enum(String)` / `ClassRef(String)`
+>   were replaced by `TypeId`-based variants (`Instance(TypeId)` etc.; 184aec78, adb11ae8,
+>   5dbcdc48), and `module.structs` became `module.types` (8d0df4ea). Sections 3–4 describe the
+>   pre-change shapes (`ClassDef + StructDef`, `Struct("Object")`, `Dynamic`).
+> - Issues 3 and 8 and recommendations 2–3 (`abstract_members` tuple, `StructDef.fields` tuple)
+>   were resolved in 657e0761 — the same commit that added this audit
+>   (`module.rs` now has `abstract_members: Vec<AbstractMember>` and `FieldDef`).
+> - Issue 4 and recommendation 1 (Harlowe.H rewrite in core) were resolved in 0f098c5e
+>   (`LoweringConfig::output_node_system`, `pipeline/config.rs`). The
+>   `LoweringConfig::foreach_rewrite` flag named in §5 was replaced by
+>   `foreach_iterator_system: Option<String>` in a0eee3b5.
+> - Issue 6 and recommendation 9 were wrong when written: at the time (`657e0761^`) `Type`
+>   already had 19 variants (not 18), including both `Dynamic` and `Unknown` (added d5f78c97),
+>   and the TS backend already mapped `Dynamic`/`Var` → `any` and `Unknown` → `unknown`. The
+>   distinction the project now uses is different again: `Value` (honest dynamic type) vs
+>   `InferVar` (solvable variable that must not persist) — see CLAUDE.md.
+> - §3 `Constant` row: `Constant` had 6 variants (including `UInt(u64)`) then and now, not 5.
+> - Issue 1 count: there were 4 GML-specific fields (`room_creation_code`, `initial_room_name`,
+>   `sprite_names`, `object_names`), not 6 — §6 of this audit lists the correct 4.
+> - **Open:** §8's "No TypeScript assumptions in core" and §5's "reasonable judgment call" on
+>   the gated Flash.Iterator rewrite were wrong when written and remain contradicted by core
+>   code: `ir/linear/emit.rs` (`is_dictionary` with a TS7052 rationale; `Flash.Object`
+>   dictionary rewrite) and `ir/ast_passes/control_flow.rs` (`hasNext2`, `Object.values` /
+>   `Object.keys`). Engine-gated behavior in core is a Law 2 violation under the current
+>   CLAUDE.md wording. Tracked in TODO.md (core TS/engine assumptions).
+> - **Open:** §5's Law 4 "PASS" and recommendation 9's "truly dynamic (e.g., GML `var`)" were
+>   judged under the pre-June law text; under the current CLAUDE.md an untyped variable is not
+>   itself dynamic and emitting `any` for unresolved types is a type escape. Whether to re-judge
+>   is tracked in TODO.md.
 
 Full end-to-end audit of the Reincarnate pipeline, covering pipeline stages, crate
 boundaries, IR completeness, type system, pass ordering, abstractions, and Law compliance.
@@ -24,14 +59,14 @@ adding a second backend or new engines.
 
 | # | Severity | Issue | Location |
 |---|----------|-------|----------|
-| 1 | HIGH | Module is a per-engine kitchen sink (6 GML + 4 Twine fields) | `module.rs` |
+| 1 | HIGH | Module is a per-engine kitchen sink (6 GML + 4 Twine fields) [annotated: 4 GML, see top] | `module.rs` |
 | 2 | HIGH | No aggregate constants — frontends bypass IR for data files | `module.rs`, `AssetCatalog` |
-| 3 | HIGH | `abstract_members` is a 4-element tuple, not a struct | `module.rs:123` |
-| 4 | MEDIUM | Harlowe.H rewrite in core (TODO says "removed" — still present) | `control_flow.rs:164` |
+| 3 | HIGH | `abstract_members` is a 4-element tuple, not a struct [resolved 657e0761] | `module.rs:123` |
+| 4 | MEDIUM | Harlowe.H rewrite in core (TODO says "removed" — still present) [resolved 0f098c5e] | `control_flow.rs:164` |
 | 5 | MEDIUM | Flash Dictionary/Object handling hardcoded in core linearizer | `emit.rs:375-612` |
-| 6 | MEDIUM | `Dynamic` conflates "unknown" and "truly dynamic" | IR type system |
+| 6 | MEDIUM | `Dynamic` conflates "unknown" and "truly dynamic" [wrong when written: `Unknown` already existed; see top] | IR type system |
 | 7 | LOW | `ClassRef` emitted as `any` (workaround, not fix) | `types.rs:51` |
-| 8 | LOW | StructDef fields are tuple `(String, Type, Option<Constant>)` | `module.rs:33` |
+| 8 | LOW | StructDef fields are tuple `(String, Type, Option<Constant>)` [resolved 657e0761] | `module.rs:33` |
 
 Issues 1, 2, 3 are already tracked in TODO.md. Issue 4 is a stale TODO entry (claims
 fixed but isn't). Issues 5-8 are known trade-offs documented here for completeness.
@@ -145,9 +180,9 @@ These are all public types in `reincarnate-core` — the API surface is correct.
 | Data | Representation | Sufficient? |
 |------|---------------|-------------|
 | Functions | `PrimaryMap<FuncId, Function>` with SSA blocks | ✅ |
-| Types | `Type` enum (18 variants) | ⚠️ No generics, limited unions |
+| Types | `Type` enum (18 variants) [annotated: 19, see top] | ⚠️ No generics, limited unions |
 | Classes | `ClassDef` + `StructDef` (fields) | ✅ |
-| Constants | `Constant` enum (5 variants: Null/Bool/Int/Float/String) | ❌ No aggregates |
+| Constants | `Constant` enum (5 variants: Null/Bool/Int/Float/String) [annotated: 6 incl. UInt, see top] | ❌ No aggregates |
 | Control flow | Block-based CFG with block args | ✅ |
 | Closures | `MakeClosure` op with capture params | ✅ |
 | Coroutines | `Yield`/`AwaitYield` ops, `CoroutineLowering` pass | ✅ |
@@ -272,7 +307,7 @@ Most violations were fixed in the 2026-03-11 audit. Three remain:
 No violations found. Source bugs are preserved correctly. Type errors in emitted code
 reflect real source-language issues.
 
-### Law 4: Honest Representation — ✅ PASS
+### Law 4: Honest Representation — ✅ PASS [annotated: judged under the pre-June law text; open, see top]
 
 IR types reflect source semantics. GML booleans are `Bool`, not `Float`. Instance IDs
 have `ClassRef` types where resolved. The `Dynamic` conflation (unknown vs truly dynamic)
@@ -360,6 +395,7 @@ generically, eliminating the need for engine-specific Module fields.
 The pipeline is ready for a second backend. Specifically:
 
 - **No TypeScript assumptions in core** — all TS-specific logic is in the backend crate
+  [annotated: wrong when written and still contradicted by core code; see top]
 - **LoweringConfig is backend-controlled** — each backend sets its own flags
 - **Runtime packages are per-engine-per-language** — `runtime/<engine>/<lang>/`
 - **Backend trait is minimal** — `emit(BackendInput) → BackendOutput`
