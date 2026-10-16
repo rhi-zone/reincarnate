@@ -1609,8 +1609,11 @@ impl Transform for ConstraintSolveHM {
         // ConstructorStructInfer commits field types before HM runs, so any
         // field whose type was Type::InferVar(v) at CSI time still holds that InferVar
         // after HM write-back.  Walk module.types here and resolve every field
-        // type.  Unions have Unknown stripped when a concrete alternative exists
-        // — matching CSI's merge_field_type rule.
+        // type.  Unions have `Value` stripped when a concrete alternative
+        // exists (matching CSI's merge_field_type rule); unresolved `InferVar`
+        // variants are kept so they surface as RC0006. Field `InferVar` ids
+        // here are not arena vars of this run (see TODO.md: placeholder ids
+        // in persisted types).
         // -----------------------------------------------------------------------
         {
             fn resolve_field_ty(ty: Type, arena: &TypeVarArena) -> Type {
@@ -1626,12 +1629,13 @@ impl Transform for ConstraintSolveHM {
                             .into_iter()
                             .filter(|v| {
                                 if has_concrete {
-                                    // Drop unsettled variants (genuinely-dynamic
-                                    // Value and un-inferred InferVar alike) when a
-                                    // concrete alternative exists; an InferVar left
-                                    // in a persisted field type would violate the
-                                    // never-persist invariant.
-                                    !matches!(v, Type::Value | Type::InferVar(_))
+                                    // Drop `Value` variants when a concrete
+                                    // alternative exists (this drops dynamic
+                                    // evidence — an open decision, see TODO.md).
+                                    // An unresolved `InferVar` is kept: removing
+                                    // it would hide an inference gap that
+                                    // `ValidateNoEscapedTypeVars` must report.
+                                    !matches!(v, Type::Value)
                                 } else {
                                     true
                                 }
@@ -1959,6 +1963,57 @@ mod tests {
             matches!(g.ty, Type::InferVar(_)),
             "global `g` has no producers and must stay unresolved, got {:?}",
             g.ty
+        );
+    }
+
+    /// Step 6.5 must keep an unresolved `InferVar` variant in a field union
+    /// (so `ValidateNoEscapedTypeVars` reports it) instead of dropping it
+    /// because a concrete alternative exists.
+    #[test]
+    fn field_union_keeps_unresolved_infervar() {
+        use crate::ir::module::{FieldDef, Global, TypeDecl};
+        use crate::ir::ty::TypeVarId;
+
+        let mut mb = ModuleBuilder::new("test");
+        // An unresolved global so arena var 0 exists and stays free.
+        mb.add_global(Global {
+            name: "g".into(),
+            ty: Type::fresh_var(),
+            visibility: Visibility::Public,
+            mutable: true,
+            init: None,
+        });
+        mb.module_mut().types.push(TypeDecl::Object {
+            name: Some("S".to_string()),
+            namespace: vec![],
+            visibility: Visibility::Public,
+            parent: None,
+            fields: vec![FieldDef {
+                name: "f".to_string(),
+                ty: Type::Union(vec![Type::Float(64), Type::InferVar(TypeVarId::new(0))]),
+                default: None,
+            }],
+            methods: vec![],
+            class_ref: None,
+            inferred: false,
+        });
+        let result = ConstraintSolveHM.apply(mb.build(), None).unwrap();
+        let field_ty = result
+            .module
+            .types
+            .values()
+            .find_map(|d| match d {
+                TypeDecl::Object {
+                    name: Some(n),
+                    fields,
+                    ..
+                } if n == "S" => Some(fields[0].ty.clone()),
+                _ => None,
+            })
+            .expect("type S");
+        assert!(
+            matches!(&field_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::InferVar(_)))),
+            "unresolved InferVar variant must be kept, got {field_ty:?}"
         );
     }
 }
