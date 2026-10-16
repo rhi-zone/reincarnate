@@ -76,6 +76,7 @@ TyranoScript copied the KAG tag format. The `.ks` parser and IR emitter should b
 
 - [KiriKiri2 source (GitHub mirror)](https://github.com/krkrz/krkr2)
 - [KiriKiriZ source](https://github.com/krkrz/krkrz)
-- [TJS2 language reference](https://krkrz.github.io/tjs2doc/)
+- TJS2 language reference: krkrz.github.io/tjs2doc/ returned 404 when checked (2026-10-17); no replacement found.
 - [GARbro (archive extractor)](https://github.com/morkt/GARbro)
-- [crass (xp3 extractor)](https://github.com/logicplace/crass)
+- crass (xp3 extractor): github.com/logicplace/crass returned 404 when checked (2026-10-17); no replacement found.
+- [KAG3 tag reference](https://kirikirikag.sourceforge.net/contents/Tags.html)

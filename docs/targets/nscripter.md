@@ -141,5 +141,5 @@ The variable model is flat global arrays — these map straightforwardly to IR g
 ## References
 
 - [ONScripter source (GPLv2)](https://github.com/ogapee/onscripter)
-- [ONScripter-EN (English-locale fork)](https://github.com/insani/onscripter-en)
+- [ONScripter-EN (English-locale fork)](https://github.com/Galladite27/ONScripter-EN)
 - [GARbro (archive extractor, includes NSA/SAR support)](https://github.com/morkt/GARbro)

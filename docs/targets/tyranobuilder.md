@@ -53,5 +53,5 @@ Full recompilation (Tier 2).
 ## References
 
 - [TyranoBuilder Steam page](https://store.steampowered.com/app/345370/TyranoBuilder_Visual_Novel_Studio/)
-- [TyranoScript tag reference](https://tyrano.jp/usage/tech/all_tag)
+- [TyranoScript tag reference](https://tyrano.jp/tag/)
 - [TyranoScript source (GitHub)](https://github.com/ShikemokuMK/tyranoscript)
