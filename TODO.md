@@ -507,7 +507,7 @@ Full design: `docs/rewrite.md` (on `rewrite-v1` branch). Executed incrementally 
   > **Monomorphic overload selection**: `_any` builtins resolved post-HM by `BuiltinOverloadSelect` via `Function::specializations`. GML-polymorphic stdlib functions (e.g. `int :: Real → Int | String → Int`) get separate monomorphic IR functions (`int_real`, `int_string`, …); unknown-arg fallback emitted only at genuinely unresolved sites.
   > **Stdlib bodies still missing** (no entry in `runtime_bodies.rs` as of this edit): `distance_to_point`, `distance_to_object`, `move_towards_point`, `array_create`, `array_push`, `array_reverse`, `array_concat`, `array_filter`, `array_map`, `irandom`, `irandom_range`, `choose`, `random_set_seed`, `median`. Each body should be checked against GML semantics (`gml-docs <fn>`) and the handwritten TS in `runtime/gamemaker/ts/gamemaker/`. Functions that need platform APIs (draw, file I/O, network) are backend primitives, not IR bodies.
   > **`_rt` migration design (2026-04-05, updated 2026-05-25):** The migration is largely complete. GML-translated user functions have `_rt: GameRuntime` as explicit IR param 0 (pushed unconditionally by `build_signature_with_args`). Stateful runtime stubs have `_rt` prepended to their param lists by the frontend (`STATEFUL_RUNTIME_FUNS` + `sig.params.insert(0, rt_ty)`); `lower_call` promotes it to the JS receiver (`_rt.method(rest_args)`). `rewrite_stateful_calls` and `prepend_rt_arg_to_free_calls` are deleted. Remaining hack: inside generated class methods, `_rt` comes from `this._rt` (a property set on GMLObject by `_instanceCreate` in handwritten `runtime.ts`) via `rt_via_this: true` in `LowerCtx` — this is necessary given TS class method calling conventions and is not blocking IR body work. The actual blockers for IR bodies of stateful functions are: (1) `GameRuntime` as IR struct with typed fields (so IR bodies can access `rt.rng`, `rt.audio`, etc.); (2) platform API design (functions calling browser APIs need a defined platform API to call into from IR).
-  > **`int64`/`string` lowered at call site (2026-05-25, `7e9bda9a`):** the GML frontend intercepts `string(x)` → `Cast(x, String, Coerce)` (TS `String(x)`) and `int64(x)` → `fb.coerce(val, Type::Int(32))` (`translate/ops.rs`, TS `(x) | 0`). **The `int64` lowering is wrong (Law 3):** `int64` is GML's 64-bit integer conversion; coercing to `Int(32)` wraps every value ≥ 2^31. The IR target type must be `Type::Int(64)`. **Open (backend):** the TS printer's `Coerce` → `Int(64)` arm prints `Number(x)`, which neither truncates nor holds values beyond 2^53 — whether TS should use `bigint`, `Math.trunc`, or something else is undecided, and GML's truncation/rounding rule for fractional `int64` input is unverified against the manual. [unverified] GML `string()` of a non-integer real may format differently from JS `String(x)` (e.g. fixed decimal places) — not checked against the manual.
+  > **`int64`/`string` lowered at call site (2026-05-25, `7e9bda9a`):** the GML frontend intercepts `string(x)` → `Cast(x, String, Coerce)` (TS `String(x)`) and `int64(x)` → `fb.coerce(val, Type::Int(32))` (`translate/ops.rs`, TS `(x) | 0`). **The `int64` lowering is wrong (Law 3):** `int64` is GML's 64-bit integer conversion; coercing to `Int(32)` wraps every value ≥ 2^31. The IR target type must be `Type::Int(64)`. **Open (backend):** the TS printer's `Coerce` → `Int(64)` arm prints `Number(x)`, which neither truncates nor holds values beyond 2^53 — whether TS should use `bigint`, `Math.trunc`, or something else is undecided, and GML's truncation/rounding rule for fractional `int64` input is unverified against the manual. The `string` lowering is also wrong (Law 3): the GML manual's conversion rules (`.gml-manual/Manual/contents/assets/snippets/String_conversion_rules.hts`, included by `string.htm`) convert reals with a fractional part with two decimal places, while JS `String(1/3)` gives `"0.3333333333333333"` — see "GML real-to-string conversion".
 
 ### Immediate next steps (2026-05-25)
 
@@ -619,7 +619,7 @@ Found while auditing `docs/targets/` for strategies that only make sense if Type
 - [ ] **Use case and priority for ink and PuzzleScript** ([ink.md](docs/targets/ink.md):3, [puzzlescript.md](docs/targets/puzzlescript.md):3, now marked open; also puzzlescript.md "Note: engine-as-is option" and ink.md "Note: Existing Interpreters", which keep the bundling comparison). Both pages justified value or priority by an existing web runtime; that only has force for a web target, and bundling interpreters is excluded by the Goal. Open question: what is each engine's use case and priority? Does PuzzleScript stay "low priority", and on what basis?
 - [ ] **Coverage lists omit planned engines that have pages.** Artemis, Construct, KiriKiri, NScripter, Suika2, TyranoBuilder, GameMaker 5 and GameMaker 8 have pages but are absent from the `docs/targets/index.md` Implementation Status table and from the `docs/.vitepress/config.ts` sidebar (Narrat appears once in index.md, not in the sidebar). The Planned Engines table above does list them. Open question: list them as Planned, or as a lower tier?
 - [ ] **GameMaker 5–8: frontend split and GM8 test game** ([gamemaker5.md](docs/targets/gamemaker5.md), [gamemaker8.md](docs/targets/gamemaker8.md) open-question callouts; 956de3c9). The docs plan two crates on a "GM5/6/7" vs "GM8" split. gm_reader treats GM 6.0–8.1 as one family and detects only 5.3/5.3A; OpenGMK reads 8.0/8.1 only. Which GameMaker version built Seiklus is not determined. Open questions: one frontend for the pre-Studio family, or several, and where does GM5 go? (The GML source parser would be shared either way.) Keep Hotline Miami as the GM8 test game (if so, which build: Windows exe or Linux `HotlineMiami_GL.wad`, whose contents are unknown), or choose another GM8.x game?
-- [ ] **Docs outside `docs/targets/` still describe per-engine, per-target-language runtimes**: `docs/architecture.md` ("Three-layer runtime architecture", "Runtime ownership") and the README "Runtimes" section assume `runtime/<engine>/ts|rs` API-shim layers. These conflict with the `attach_runtime_body` convention but are sequenced behind the M+N item in the cross-engine generalization debts (later in this file), so `docs/targets/index.md` ("Engine runtimes") only states the intended shape and points here. `docs/introduction.md` "Tier 1: Native Patching" was left unchanged and should be reviewed against the same rules.
+- [ ] **Docs outside `docs/targets/` still describe per-engine, per-target-language runtimes**: `docs/architecture.md` ("Three-layer runtime architecture", "Runtime ownership") and the README "Runtimes" section assume `runtime/<engine>/ts|rs` API-shim layers. These conflict with the `attach_runtime_body` convention but are sequenced behind the M+N item in the cross-engine generalization debts (later in this file), so `docs/targets/index.md` ("Engine runtimes") only states the intended shape and points here. `docs/introduction.md` "Tier 1: Native Patching" is now marked open (6e9ec0e2): it contradicts the same doc ("not native binaries"; "the original engine is never kept, hooked or patched"), no code implements it, and it dates from the initial scaffold (7d659253). Open question: is native patching in scope at all? If not, remove Tier 1 and make full recompilation the whole approach. The README "Runtimes" section is unchanged.
 
 ---
 
@@ -638,8 +638,95 @@ Done and removed: localStorage routed through `platform/persistence.ts` (`7fd6db
 gamepad, system and window APIs routed through `shared/platform/` (session 29).
 
 Flash runtime: platform threading via `FlashShims` was completed correctly.
+[unverified] That claim may not hold: the audit saw direct browser API use in Flash runtime files —
+`runtime/flash/ts/timing.ts` ~10-23 (`performance.now()`), `renderer.ts` ~77 (`new Image()`),
+`flash/platform/persistence.ts` ~10-17 (localStorage). Open question: are these files themselves
+the Flash platform layer (then the claim holds), or bypasses like the GML ones (then it is wrong)?
+Not determined.
 
 ---
+
+## docs/architecture.md open questions (2026-10-17)
+
+Each heading below is the target of an "Open question — see TODO: …" pointer in
+`docs/architecture.md` (commits 9adf6105, 254faa1e; backend/engine framing edits landed inside
+d5f9560d). Nothing here is decided.
+
+### Backend priority and per-backend platform stacks
+
+- [ ] `docs/architecture.md` "Codegen Backends" and "Multi-Platform Strategy". The doc called a Rust
+  backend "primary"; no Rust backend crate has ever existed (`git log --all --
+  'crates/backends/reincarnate-backend-rust*'` is empty; the text dates from initial commit
+  49d26c24). The Multi-Platform table covers only a Rust wgpu/cpal/winit stack and TS; Love2D,
+  Godot and Android are absent, and it says "Mobile = wgpu+winit". Open questions: is any backend
+  "primary"? For each planned backend (Love2D/Lua, Bevy/Rust, Godot, Android/Kotlin-Java), which
+  platform stack belongs in the table (e.g. does Android mean the Kotlin backend or Rust-on-Android)?
+  No user statement found.
+
+### UI concerns: platform interface or engine shim
+
+- [ ] `docs/architecture.md` "Relationship to current system traits". The old doc text said "Ui is
+  removed — dialogue boxes and menus are engine-level". c687b3dc instead split Ui into
+  Dialog/SaveUi/SettingsUi traits and added Layout (`crates/reincarnate-core/src/system/` — see the
+  orphaned-`system/` entry under the 2026-03-11 audit); the Twine runtime has
+  `runtime/twine/ts/platform/{dialog,save-ui,settings-ui,layout}.ts`. Open question: are UI
+  concerns part of the platform interface (as the code has it) or per-engine shim concerns (as the
+  doc had it)?
+
+### Platform capability tables vs implemented signatures
+
+- [ ] `docs/architecture.md` "Platform capabilities" and per-concern tables vs
+  `runtime/{flash,gamemaker}/ts/shared/platform/*.ts`. Divergences: every implemented function
+  takes a per-concern state first param (`GraphicsState` etc., Law 5);
+  `createLinearGradient`/`createRadialGradient`/`measureText` take `canvas` (graphics.ts:295,305,522);
+  `drawImage`/`canvasToImage` use `ImageBitmap` (graphics.ts:353,494), contrary to the doc's "no
+  language-specific types" rule; persistence names are `initPersistence`/`storePersistence`/…
+  (persistence.ts:58,95,128,152,165); `requestPointerLock(canvas: HTMLCanvasElement)` (input.ts:174);
+  `has_capability`, the Graphics 3D API and `fetch_url` are unimplemented (only ad-hoc `initWebGL`
+  and Flash `fetchResource`). Overlaps "Platform interface substrate" (item 5 of the 2026-06-12
+  adversarial audit), which records the DOM-type leakage and the codify-the-contract fix order.
+  Open questions: is the doc the contract (code must change) or a description (doc must change)?
+  Does the cross-language contract include an explicit per-concern state/instance parameter?
+
+### request_frame: recurring or one-shot
+
+- [ ] `docs/architecture.md` "Timing" vs `runtime/{flash,gamemaker}/ts/shared/platform/timing.ts:46-48`:
+  `requestFrame` is a one-shot `requestAnimationFrame` whose docstring claims recurring; the sole
+  consumer, `runtime/gamemaker/ts/gamemaker/runtime.ts:4288`, re-registers every frame. A
+  `cancelFrame` with one handle cannot cancel an rAF chain if it were made recurring. Open question:
+  recurring (fix the implementation and the GML consumer) or one-shot (fix the doc and docstring)?
+  Also: `timing.ts:47` `as unknown as FrameHandle` is a type escape (suspected; not changed).
+
+### Coroutine lowering: core pass vs per-backend choice
+
+- [ ] `docs/architecture.md` "Coroutines as First-Class". `coroutine-lowering` is a core pass, on by
+  default (`pipeline/config.rs:129`), never disabled by the CLI; the old doc said backends choose
+  (Rust async / TS generators). No frontend currently emits coroutine ops. Open question: keep a
+  single core lowering for every backend, or make it selectable per backend?
+
+### rewrite_minmax: JS names in core and NaN/±0 semantics
+
+- [ ] `crates/reincarnate-core/src/ir/ast_passes/control_flow.rs:241-293` (tests ~1103-1162), enabled
+  by `LoweringConfig::optimized()` (`pipeline/config.rs`, `minmax: true`). Core emits
+  `"Math.max"`/`"Math.min"` (Law 2: target-language names in core). The rewrite changes results
+  (Law 3): `(a >= b) ? a : b` with a=NaN gives b where `Math.max(NaN, b)` gives NaN; a=-0, b=+0
+  gives -0 vs +0. Changes emit. Options recorded, not weighed: (a) rewrite to core min/max
+  builtins with explicit NaN/±0 semantics that each backend emits, (b) restrict to integer-typed
+  operands, (c) drop the pass. Related: "comparison negation in core" under "Inference
+  Improvement Loop" (the pass also inspects `CmpKind` structurally).
+
+### Frontend passes that rewrite types after the solver
+
+- [ ] The CLI appends `frontend_passes` via `add_pure` after the whole standard pipeline
+  (`crates/reincarnate-cli/src/main.rs:611-613`, also :800, :2326), i.e. after
+  `validate-no-escaped-type-vars`. GameMaker's list is at HEAD gamemaker `lib.rs:546-558`. Passes
+  that write types after the solver include `instance_type_flow.rs:160-162` (`Value` → `Instance`)
+  and core `transforms/int_to_bool.rs:154,167` (sets `Bool`), plus others in those files. Law 4
+  forbids type fixups after/outside the solver, and RC0006 validation runs before these passes, so
+  it cannot see their output. Generalises the `GmlInstanceTypeFlow` Step B entry ("Instance-reference
+  builtin params/returns now `Value`"), the `GmlLogicalOpNormalize` entries, and "Frontend-controlled
+  pass ordering" (Future). Open question: move these type-changing passes into the solver as
+  evidence/contracts, or keep them as frontend passes — and then where do the validators run?
 
 ## Save System — Generalize `HistoryStrategy` from List to Tree
 
@@ -673,7 +760,12 @@ The current `snapshotHistory` / `diffHistory` distinction becomes orthogonal pay
 CLAUDE.md rule: "Frontend/backend specific logic never belongs in `reincarnate-core`."
 Resolved items removed: `SystemCallTypeRule` (`4e88003`; read by `constraint_collect.rs`),
 `LoweringConfig::{scope_lookup_systems, wrap_class_refs_as_any, foreach_iterator_system,
-output_node_system}` (`pipeline/config.rs`), `CastKind::NullableCoerce`, `CoercingEq`/`CoercingNe`
+output_node_system}` (`pipeline/config.rs`; note: config-gating moved the engine *choice* out of
+core but not the knowledge — core still matches the AVM2 method name `hasNext2` and emits JS
+`Object.values`/`Object.keys` (`ir/ast_passes/control_flow.rs:571,615-616`, open under "ForOf `Value`
+binding" in "Remaining `as any`"), and `wrap_class_refs_as_any` is an engine-gated `as any` cast
+(open under "`NullableCoerce + ClassRef` → `as any`"); `docs/architecture-audit-2026-03-12.md` §5/§8
+verdicts on these are annotated as wrong in 7bba36a1), `CastKind::NullableCoerce`, `CoercingEq`/`CoercingNe`
 (removed entirely in `8ec0b2c9`), Flash activation slots → `Alloc`/`Load`/`Store`
 (`eliminate_dead_activations`, TS backend), Flash trait emission split out of the generic
 emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS backend's
@@ -685,13 +777,16 @@ emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS b
   `linear.rs` → `linear/` split); the "unreachable" reasoning was also wrong, since
   `ce59764e` had added the `Type::Map` arm the day before. Current code,
   `crates/reincarnate-core/src/ir/linear/emit.rs`: `is_dictionary` (453) matches the type name
-  `"Dictionary"` or any `Type::Map`; `GetIndex` → `.get()` (563); `SystemCall` with
+  `"Dictionary"` or any `Type::Map` (the comment at 461 justifies treating every Map-typed value as
+  a dictionary by TS7052, a TypeScript diagnostic); `GetIndex` → `.get()` (563); `SystemCall` with
   `system == "Flash.Object"` → `dict.delete(key)` / `dict.has(key)` (715); `SetIndex` →
   `.set()` (1620). That is a Flash system name, a Flash class name, and JS `Map` method names
   in core. `docs/architecture-audit-2026-03-12.md` lists it as remaining Law 2 violation #2.
   `rewrites/flash/expr.rs` already handles `hasProperty`/`deleteProperty` generically (`:668-677`). **Open question:** does Map get/set/has/delete become a
-  backend concern (typed Map access that each backend lowers), or move into the Flash
-  rewrites? Either changes emit.
+  backend concern (typed Map access that each backend lowers), a Flash frontend IR normalization,
+  a target-neutral core concept (e.g. map get/set/has/delete builtins each backend emits), or
+  move into the Flash rewrites — and what replaces the TS7052-motivated "any Map-typed value is a
+  dictionary" rule? Either changes emit.
 
 - [ ] **`datawin` crate name vs the `reincarnate-` prefix rule.** A 2026-03-11 entry said the
   crate was "already named `reincarnate-datawin`". It is not:
@@ -1002,6 +1097,14 @@ Items below are NEW findings not in the commit-diff audit above.
   (TS default: off). Previously justified as "AS3 arrays don't have `| undefined`"; that is wrong —
   an AS3 out-of-range array read yields `undefined` (AS3 semantics, not re-checked against docs).
   Open: enabling it would surface those reads honestly; decide whether to restore it.
+- [ ] `exactOptionalPropertyTypes = false` — set by `941feb56` ("Flash CC: 164 → 85 TS errors";
+  the same commit set `strictNullChecks = false`, later restored by `3ee855ee`). `dbea248a`'s message
+  likewise gives "Fixes 32 TS errors in Flash CC (275 → 243 total)". Both argue from AS3 semantics,
+  but the tsconfig (`backend-typescript/src/scaffold.rs` TSCONFIG) applies to every engine's
+  output, and error-count reduction is not a valid reason per CLAUDE.md. Recorded in
+  `docs/adr/002-typescript-strict-config.md` "Later changes" (278a94bd). Open question (covers both
+  options): restore them, make the tsconfig engine-dependent, or keep them off with a stated
+  semantic reason recorded in the ADR?
 
 **Index signatures on all non-interface Flash classes** — since `e8e0138f` every non-interface
 Flash class gets `[key: string]: any` (`flash/class.rs:673–688`), ignoring `is_dynamic`
@@ -1333,6 +1436,100 @@ was already done in `a7db5125`, and the 2026-10-17 re-audit found many more.)
 
 ---
 
+## Documentation: open decisions (2026-10-17 audit)
+
+Doc passages below are marked open in the docs (commits named per item). None is decided.
+
+- [ ] **[DECISION] Inference policy: is use-site (consumer) evidence permitted?** `CONTEXT.md`
+  "Constraint Solving / HM Unification" and "Law 2" entries (marked open in 7cf73d2b). CONTEXT.md
+  had said backward/use-site inference is "explicitly forbidden"; CLAUDE.md (5b8628e2, 2026-10-17)
+  says inference solves from "all program evidence jointly … producers, consumers". 5b8628e2 came
+  from the same session and is not itself settled. User, transcript 3fcdbf71: "its a conditional
+  ban or something iirc because our architecture was so fucked … 'from uses' might be inconsistent
+  between uses". Code fact (settled): unification is symmetric (`constraint_solve_hm.rs` module doc;
+  `constraint_collect.rs` "bidirectional return-type propagation"). Open question: is "all evidence
+  (producers and consumers) under a deterministic conflict rule" the settled policy, so CONTEXT.md
+  copies the CLAUDE.md wording — or is the 5b8628e2 rewrite still open? Related: design D1/D4 and
+  the CLAUDE.md pending-corrections entry.
+- [ ] **[DECISION] docs/persistence.md: lifted save defaults vs Law 3.** `docs/persistence.md`
+  (status/open-question block, "Default Configurations", "Migration from Original Engines"; marked
+  open/planned in fd2df55c; `docs/architecture.md` ~1077 points here). The doc framed lifted
+  persistence as "always an upgrade" with continuous autosave as default, which changes observable
+  behaviour relative to the source engine (Law 3). Most of the architecture is unimplemented
+  (GameMaker/Flash have no SaveManager/commit; no retention policies; no filesystem/cloud backends).
+  Open questions: (a) keep it as a labelled planned-design doc, or split into current-state +
+  design? (b) should the lifted default be the source engine's own save behaviour with
+  autosave/slots as deployer opt-ins, or is persistence deliberately outside Law 3?
+- [ ] **[DECISION] ADR 001: the rejection of `using` rests on a false premise.**
+  `docs/adr/001-harlowe-h-parameter.md` alternative 4 (marked open in 278a94bd) says `using` "would
+  force a TypeScript compilation step … conflicts with the goal of emitting plain JavaScript that
+  runs without a build step". The backend emits `.ts` + tsconfig (`scaffold.rs`) and the runtimes
+  are TS, so a compile step already exists. [unverified, suspected false] the ADR's claim that no
+  browser/Node supports `using` as of 2026 (V8/Node 24 reportedly shipped explicit resource
+  management — not fetched). Open question: rewrite the rejection with valid reasons (e.g. backend
+  portability: `using` is TS/JS-only), or reconsider `using`?
+- [ ] **[DECISION] tooling/claude-hooks: source of truth and propagation drift.**
+  `tooling/claude-hooks/SUMMARY.md` (marked open in 454a76fa) says files are propagated by
+  github-io `tooling/propagate-harness.sh`. In github-io, `tooling/claude-hooks` was deleted in
+  d40cf6b ("strip behavioral scaffolding for output-quality test"; `git ls-files
+  tooling/claude-hooks` = 0). `propagate-harness.sh` HOOK_FILES (lines 46-58) lists files absent
+  here (`block-runaway-find.sh`, `enforce-cost-tier.sh`, `block-list-agents.sh`,
+  `subagent-context-start.sh`) and omits files present here (`subagent-decomposition-check.sh`,
+  `verify-hooks.sh`). Related: `orchestrator-rules.md` line 2 and `orchestrator-workflows.md` tell the
+  main session to read Workflow lessons, but `block-mainsession-exploration.sh:154-156` denies
+  Workflow unconditionally ("owner directive 2026-07-03"). Open questions: is this copy maintained,
+  and where is its source of truth (doc fixes here would be overwritten by a re-propagation)?
+  Should the Workflow references be removed while Workflow is disabled? Script-level items (not
+  edited): `post-history.sh` is misnamed — it records no history, it injects a reminder
+  (:23-51); `lib/smoke` has leftover `.json` fixtures beside `.payload` files although
+  `verify-hooks.sh:16-19` says `.json` is avoided on purpose ([unverified] whether verify-hooks
+  reads them).
+- [ ] **Re-judge the 2026-03-12 audit's Law 4 "PASS" under current law (D-AU2).**
+  `docs/architecture-audit-2026-03-12.md` §5 "Law 4: Honest Representation — ✅ PASS" and
+  recommendation 9 ("`Dynamic` means 'truly dynamic' (e.g., GML `var`)"). At the time
+  `Dynamic`/`Var` were emitted as TS `any` (`657e0761^:crates/backends/reincarnate-backend-typescript/src/types.rs:80`);
+  current CLAUDE.md says an untyped variable "is not itself dynamic" and any type escape violates
+  Law 4. Annotated "judged under the pre-June law text; open" in 7bba36a1. Open question: is the
+  annotation sufficient for this dated snapshot, or should the verdict be rewritten? (No code
+  action implied — `Dynamic` no longer exists.)
+- [ ] **COMPLETED.md pre-HM inference items (D-COMP1).** COMPLETED.md "Known Bugs" item
+  "TypeInference: circular block params stay Dynamic", the first "Completed Future Items" bullet,
+  the "Type System — Completed Items" section and the "Type Inference Results" `: any` table
+  describe code deleted in 485325d5 (`type_infer.rs`, `constraint_solve.rs`, `constraint_solve2.rs`,
+  `call_site_flow.rs`, `call_site_widen.rs`) and `Type::Dynamic` (removed 5b14d1c6); the "skip
+  Dynamic args at join" behaviour drops evidence under current Law 4. Minimal "[Annotation
+  2026-10-17: superseded …]" markers were added in fef20127. Open question: keep inline annotations,
+  or move these items under a "Historical (pre-HM)" heading?
+- Note (informational): commit d5f9560d (titled "chore(core): delete orphaned
+  bool_literal_return.rs") actually contains `docs/architecture.md` fixes, and 6e9ec0e2
+  ("docs(readme)") contains the `bool_literal_return.rs` deletion — use `git show`, not the titles,
+  when tracing either change.
+
+## Stale code comments (2026-10-17 audit)
+
+Comment-only fixes; no emit or inference effect.
+
+- [ ] `crates/reincarnate-core/src/ir/ty.rs:155-157` (`parse_type_notation`, `"classref"`) says "the
+  backend rewrite resolves integer literals to class-name Var references". The backend
+  `resolve_classref_args` was removed; resolution is the GML frontend IR pass `GmlClassRefResolve`
+  (`crates/frontends/reincarnate-frontend-gamemaker/src/classref_resolve.rs`, registered in gamemaker
+  `lib.rs` ~555 at HEAD). Fix: name `GmlClassRefResolve`. (ty.rs had uncommitted edits by another
+  agent on 2026-10-17; coordinate.)
+- [ ] `crates/reincarnate-core/src/transforms/validate_called_stubs.rs:9` says "argument types
+  remained `Unknown`" (now `Value`/`InferVar`).
+- [ ] `runtime/flash/ts/audio.ts:9-13` TODO says the audio shim is a "module-level singleton via
+  initFlash()". `initFlash` exists nowhere else; `AudioShim` is per-instance
+  (`runtime/flash/ts/index.ts:31-52`). Fix: delete or correct the comment.
+- [ ] `runtime/{gamemaker,flash}/ts/shared/platform/persistence.ts:17` (byte-identical) says store
+  "Throws on failure" (line 19 makes the same claim for remove; [unverified] whether remove also
+  swallows); `storePersistence` (~95-120) catches the localStorage error with
+  `console.warn` and swallows OPFS errors with `.catch(() => { … })`. Settled correction: "Does not
+  throw: localStorage quota errors are logged and swallowed (data stays in the in-memory cache);
+  OPFS write failures are swallowed." Whether silent swallowing is acceptable is a separate question
+  (cf. the architecture.md rule that unsupported operations fail explicitly); likewise
+  `runtime/twine/ts/platform/save.ts` `SaveManager.commit()` swallows all errors ("Silent fail —
+  autosave is best-effort").
+
 ## End-to-End Regression Tests
 
 - [ ] **Snapshot tests for both frontends** — No snapshot infrastructure yet.
@@ -1406,6 +1603,92 @@ now emits as `unknown`. NEEDS-RUN to re-measure: `reincarnate check --manifest
   - **Sentinel elimination** — recognize sentinel-then-overwrite → `Option<T>`
   - Emit union type annotation (`number | string`) instead of `any`
 
+## API coverage docs: what [x] measures
+
+`docs/API-COVERAGE-FLASH.md` (caveat note, 0b45043b) and `docs/API-COVERAGE-GML.md` (legend note,
+44b6fba9) point here.
+
+- [ ] **[x] conflates three things.** (a) An IR runtime body usable by every backend
+  (`runtime_bodies.rs`); (b) a handwritten TS placeholder (`runtime/flash/ts/**`,
+  `runtime/gamemaker/ts/gamemaker/*.ts` — headed as temporary placeholders to be replaced by IR
+  bodies; the only Flash IR body is `add_any`, frontend-flash `runtime_bodies.rs:30-116`) or a
+  TS-backend rewrite (e.g. GML `array_push`, `rewrites/gamemaker.rs:964`); (c) "a member with this
+  name exists" (e.g. Flash stored fields the renderer never reads). Most `[x]` marks also mean "a
+  non-throwing body exists", not "behaviour matches the manual/reference". Both docs implicitly
+  assume TS is the only backend. Open question: track status per layer (IR body / backend
+  primitive / TS placeholder), per backend, and API-surface vs behaviour-verified as separate axes —
+  or some other scheme?
+- [ ] **Flash JS-global functions — NEEDS-RUN.** `API-COVERAGE-FLASH.md` "Global Functions":
+  `decodeURI*`, `encodeURI*`, `escape`/`unescape`, `isFinite`, `parseFloat`/`parseInt` are `[ ]` but
+  probably emit as bare JS globals (`rewrites/flash/scope.rs:183-215` falls through to `Var(name)`).
+  Confirm with `emit --dump-function` on a Flash game that uses them, then mark.
+
+### GML API coverage: what [x] measures
+
+- [ ] Same three-way conflation as above for `docs/API-COVERAGE-GML.md`.
+- [ ] **The GML coverage file is stale against `runtime.ts`.** It lists `variable_instance_*`,
+  `variable_struct_*`, buffers, DS functions, shaders, `instance_(de)activate` and paths as not
+  started or type-signature-only, while `runtime/gamemaker/ts/gamemaker/runtime.ts` has bodies for
+  most of them. `docs/targets/gamemaker.md` notes this and carries its own table (c42d6589). The
+  coverage file needs regenerating, under whatever status scheme the question above settles.
+
+## Flash runtime correctness (2026-10-17 coverage audit)
+
+Runtime-only bugs found while correcting `docs/API-COVERAGE-FLASH.md`. Each is settled by the cited
+code plus the AS3 reference unless marked; implementation is mechanical unless a decision is named.
+
+- [ ] **`_getConcatenatedMatrix` composes in the wrong order** — `runtime/flash/ts/flash/geom.ts:579-595`
+  walks root→leaf calling `result.concat(local)`; by `Matrix.concat` (geom.ts:297-310, "apply this,
+  then m") that applies the root first. Root scaleX=2, x=100 + child x=10 → 110 instead of 120.
+  Breaks `globalToLocal`/`localToGlobal`/`hitTest*`. Fix: compose leaf→root (or prepend).
+- [ ] **`hitTestObject` compares bounds in two coordinate spaces** — `display.ts` (~336-340)
+  compares `this.getBounds(this)` with `obj.getBounds(obj)`. Fix: compare in one common space (stage).
+- [ ] **Capture listeners fire at target** — `events.ts:81-103`: `dispatchEvent` runs all listeners
+  in phase 2; `_fireListeners` skips capture listeners only in phase 3. AS3: `useCapture`
+  listeners run only during capture. Fix: at target, run only non-capture listeners.
+- [ ] **`SoundChannel.stop` dispatches `SOUND_COMPLETE`** — `media.ts:77-79`. AS3 fires
+  `soundComplete` only on natural completion. Fix: delete the dispatch.
+- [ ] **`ByteArray.compress` leaves position 0** — `utils.ts` (~655). AS3 sets position to the end.
+  Fix: `position = length`.
+- [ ] **`ByteArray` `[]` access reads `undefined`** — `utils.ts:388-389` declares
+  `[index: number]: number` with a comment claiming `ba[i]` works; no Proxy backs it. DECISION:
+  which mechanism — a Proxy wrapper (as for Dictionary) or an emit-side rewrite?
+- [ ] **BitmapData** — `getPixel`/`getPixel32` have no x bounds check; `copyPixels` ignores the alpha
+  arguments and does not clip (`display.ts` ~642-695).
+- [ ] **Display list errors are silent** — `removeChild`/`getChildAt`/`removeChildAt`
+  (`display.ts:524-546`) do nothing on bad input where AS3 throws ArgumentError/RangeError.
+  `ADDED`/`REMOVED` are never dispatched (only constants at `events.ts:126,147`).
+- [ ] **MovieClip unknown frame label silently stays on the current frame** (`display.ts` ~908-910);
+  AS3 throws ArgumentError. Separately, timeline data is not extracted at all (no
+  DefineSprite/ShowFrame handling in the crates) — a larger gap.
+- [ ] **`Stage.frameRate` is never read** — the loop runs per `requestAnimationFrame`
+  (`runtime/flash/ts/flash/runtime.ts:102-117`); the SWF header frame rate is not passed to the runtime.
+- [ ] **Bitmap and TextField nodes are never rendered** — the renderer handles only `.graphics` and
+  containers (`runtime.ts` ~270-285).
+- [ ] **`Loader.load` discards the fetched blob**; `COMPLETE` fires with `content` null
+  (`display.ts:1169-1198`).
+- [ ] **`Graphics.beginBitmapFill` passes BitmapData to `createPattern`** (`runtime.ts:349-356`) —
+  will throw.
+- [ ] **`URLLoader`** — `close` is a no-op; `load` ignores data/headers/contentType; BINARY yields an
+  ArrayBuffer, not a ByteArray (`net.ts:136-164`).
+- [ ] **`FileReference`** — `cancel` is a no-op; `save` JSON-stringifies non-strings (`net.ts:204-215`).
+- [ ] **`Capabilities.version` / `playerType` values** — `runtime/flash/ts/flash/system.ts:84`
+  (`playerType = "PlugIn"`), `:93` (`version = "Reincarnate 1,0,0,0"`). The AS3 format is
+  "PLATFORM MAJOR,MINOR,BUILD,INTERNAL" (e.g. "WIN 32,0,0,0"); games that parse the major version
+  (`>= 9` checks) fail on "Reincarnate". Open question: which platform string and player version
+  should the runtime report?
+- [ ] **`trace` is declared but never defined** — `runtime/flash/ts/globals.d.ts:7` only declares
+  it; the backend emits bare `trace` (`rewrites/flash/mod.rs:280-283`, `scope.rs:150`); no
+  definition exists in `runtime/flash`, so emitted calls should throw ReferenceError. NEEDS-RUN:
+  emit and run a Flash game that calls `trace`. Open question: `trace` is platform/debug output —
+  runtime body or backend primitive (console.log on TS)?
+- [ ] **(UNVERIFIED) AS3 function-style cast `ClassName(obj)`** —
+  `crates/backends/reincarnate-backend-typescript/src/rewrites/flash/scope.rs:219-221` says it
+  "returns obj if instance, null otherwise" and emits `asType(arg, ClassName)`. Suspicion, not
+  confirmed against a source: AS3 function-style casts throw TypeError #1034 on failure and only
+  `as` returns null. If so, this is an emit-changing Law 3 bug. Needs an AS3 reference citation
+  before acting.
+
 ## Runtime Audits (Evergreen)
 
 These are recurring health-checks, not one-off fixes. Run them periodically and update the "last audited" date.
@@ -1459,6 +1742,16 @@ Re-audit 2026-10-17: most of the earlier partial list now has real implementatio
 - [ ] `directory_exists` (`runtime.ts:2829`, `badc4a4c`) — returns `false` ("no filesystem in
   browser; callers use this as a precondition guard"): a silent wrong answer against
   `docs/architecture.md:384`. Open question: was returning `false` an explicit user decision?
+- [ ] `draw_path` (`runtime.ts:3160`) — `/* no-op: path system not implemented */`
+- [ ] `buffer_get_surface` (`runtime.ts:5027`) — `/* no-op — surface pixel readback not implemented */`
+  (the other-docs audit listed these two as throwing; they are silent no-ops at HEAD.)
+Silent fabricated values (wrong answer instead of a failure):
+- [ ] `sprite_get_name` (`runtime.ts:3234`) returns `` `sprite_${spr}` ``; manual: the asset name
+  (same shape as `room_get_name`, tracked under "Straightforward stubs").
+- [ ] `string_width` (`runtime.ts:2101`) returns 8 px × length and `string_height` (`:2106`)
+  returns 16 ("Approximate — requires canvas font metrics").
+- [ ] `event_perform` (`runtime.ts:3098`) dispatches only user (10) and alarm (7) event types;
+  every other type silently does nothing.
 (`asset_get_tags`/`asset_has_tags`, `file_find_first`/`file_find_next`, `buffer_async_group_end`
 now throw — removed as done.)
 
@@ -1532,6 +1825,34 @@ unimplemented.
   `has_rest_param: true` — attaching a 1-arg body would silently produce wrong output for
   multi-arg calls (extra args ignored). The correct fix is to lower format-string calls to
   explicit IR at the frontend before any body is attached.
+
+### IR runtime bodies that diverge from the manual (2026-10-17)
+
+- [ ] **`round` uses half-up rounding, GML uses banker's rounding** — `attach_body_round`
+  (`crates/frontends/reincarnate-frontend-gamemaker/src/runtime_bodies.rs:801-814`) calls
+  `round_f64` → `Math.round` (`crates/backends/reincarnate-backend-typescript/src/lower.rs:563`).
+  Manual (`.gml-manual/Manual/contents/GameMaker_Language/GML_Reference/Maths_And_Numbers/Number_Functions/round.htm`):
+  "2.5 would be rounded to 2, while 3.5 will be rounded to 4". `Math.round(-2.5)` = -2, and the
+  body's comment ("round-half-away-from-zero") is also wrong. Fix (settled behaviour): implement
+  round-half-to-even in the body from existing builtins (floor, compare, select) and correct the
+  comment; adding a new leaf builtin instead would be a design decision. [unverified] whether
+  GM8/GMS1 runners round differently from the current manual. Changes emit.
+- [ ] **`string_char_at` returns `""` for index ≤ 0** — `runtime_bodies.rs:1457-1471` subtracts 1
+  and calls `string_char_at_str` (JS `charAt`); `charAt(-1)` is `""`. Manual (`string_char_at.htm`):
+  "if the given index is equal to or smaller than 0, then the first character of the string is
+  returned". Fix (settled): clamp the index to ≥ 1 in the body before subtracting. Changes emit.
+
+### GML real-to-string conversion
+
+- [ ] `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs:796-803` lowers 1-arg
+  `string(x)` to `Cast(x, String, Coerce)`, printed as JS `String(x)` (backend
+  `ast_printer.rs:1181-1184`). The manual's conversion rules
+  (`.gml-manual/Manual/contents/assets/snippets/String_conversion_rules.hts`, included by
+  `string.htm`): reals with a fractional part convert with two decimal places; arrays and structs
+  have their own rules. `String(1/3)` = `"0.3333333333333333"`. The generic `Cast(String)` is shared
+  across engines, so the GML rule cannot go there (Law 2). Open question: lower GML `string(x)` —
+  and implicit real→string in GML concatenation — to a GML runtime body (e.g. a `to_string_gml`),
+  or something else? `docs/API-COVERAGE-GML.md` points here.
 
 ### Straightforward stubs (implement immediately when encountered)
 
@@ -2744,6 +3065,13 @@ the silent-stub violation is gone. What remains is unimplemented functionality.
 **Extension stubs:** `extension_stubfunc_real`, `extension_stubfunc_string` (:4710–4711)
 - [ ] generic fallbacks for missing extension functions; now throw
 
+**Movement / collision / misc (throwing, previously untracked; 2026-10-17 other-docs audit):**
+`place_free`, `place_empty` (:4558, :4561), `move_wrap`, `move_bounce_*`, `move_contact_*`,
+`move_outside_*` (:4383–4401), `move_random` (:4409), `script_execute` (:4360), `mp_linear_step`,
+`mp_potential_step` (:4570, :4576), `draw_getpixel` (:4688), `file_copy` (:5032), `file_rename`
+(:4699), `font_add` (:2114), `font_add_sprite` (:5007), `sprite_replace` (:4414)
+- [ ] implement
+
 ---
 
 ### Track 2: Type Looseness — `any` Is Never Acceptable
@@ -3182,8 +3510,11 @@ All items verified empirically or by direct code reading. Ordered by severity.
    free); DOM types leak through realized signatures (`ImageBitmap`, `Document = document`
    defaults, `HTMLCanvasElement`, `CanvasRenderingContext2D`, `DOMRect` — un-portable by
    construction); graphics migration never happened (52 raw ctx sites in
-   `gamemaker/runtime.ts` alone; frozen since 2026-03-15); `setColorTransform` is a silent
-   no-op (fail-loud violation; correct impl already specified at architecture.md:455);
+   `gamemaker/runtime.ts` alone; frozen since 2026-03-15); `setColorTransform` and
+   `beginTextPath` are silent no-ops (`runtime/{flash,gamemaker}/ts/shared/platform/graphics.ts:412-415,
+   603-605`; fail-loud violation — until implemented they should throw an explicit "unsupported"
+   error per the doc rule "unsupported calls must fail explicitly"; correct `setColorTransform` impl
+   already specified at architecture.md:455);
    consumer call sites bypass the abstraction and bind page-global `document`/`window`
    directly (breaks Law 5 multi-instance). Fix order: codify the contract as real
    interfaces + a build-failing bypass lint FIRST, then purge DOM types from signatures, then
