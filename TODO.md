@@ -1797,98 +1797,61 @@ version guards, once the GMS2.3 discriminator question is settled.
 
 ## GameMaker — New Game Failures (discovered 2026-02-22)
 
-Batch-emitting 7 new games from the Steam library exposed 4 distinct bugs:
+Batch-emitting 7 new games from the Steam library exposed several distinct bugs. Resolved entries
+were removed in the 2026-10-17 re-audit (argument-in-with 86fa9396; TXTR external textures
+6cc82957; PE-embedded FORM / YYC empty chunks 64cdb873 + 2d147f77; sprite bracket notation
+9e1b5d7d; pushac capture fb273e7b; GMS1 classref resolution — `GmlClassRefResolve`).
 
-### 1. `argument` inside `with`-body panics — blocks 10SecNinjaX, 12BetterThan6, VA-11 HALL-A
-
-- [x] **`argument[N]` accessed inside a `with`-body closes over wrong param index** — **FIXED**.
-  Guards added to `translate_push_variable` and `translate_pop` for both the named (`argument0`)
-  and stacktop (`argument[N]`) forms: check `locals` map for `_argumentN` capture first (with-body
-  case), then bounds-check before calling `fb.param()`. Unblocked 10SecNinjaX, 12BetterThan6.
-
-### 2. TXTR external textures panic — blocks Downwell
-
-- [x] **`txtr.rs:102` slice-end underflow when textures are stored externally** — **FIXED**.
-  `texture_data()` now returns `None` when `end < start || end > data.len()`. Downwell now emits
-  (remaining errors are runtime API gaps, not parse bugs).
-
-### 3. PE-embedded `data.win` not supported — blocks Momodora RUtM
-
-- [x] **Reader requires FORM at offset 0, but Momodora embeds it in a PE exe** — **FIXED**.
-  `DataWin::parse` detects MZ magic and scans all FORM occurrences for the first one whose
-  declared size fits within the file (avoids false positives in PE sections). Also fixed 0-size
-  CODE/VARI/FUNC chunks for YYC-compiled games (early-return empty structs). Momodora now emits.
-
-### 4. Forager parse error at EOF / Risk of Rain CODE chunk empty
+### 4. Forager parse error at EOF
 
 - [ ] **Forager `game.unx` hits unexpected EOF while parsing** — the reader reaches absolute
   file offset 81446624 (= EOF) and attempts a 4-byte read. All top-level chunks parse correctly;
   the failure is inside a chunk's content parser. Likely the CODE chunk bytecode decoder reading
   a function entry whose stated length extends to exactly EOF, then attempting to read past.
-  Needs `--dump-ir` + targeted investigation.
-
-- [x] **Risk of Rain `game.unx` has empty CODE/VARI/FUNC chunks (YYC-compiled)** — **FIXED**
-  by the same early-return guards added for Momodora (Bug 3). Both GMS1 and GMS2 YYC games now
-  parse correctly with empty bytecode chunks.
-
-### 5. Sprite name bracket notation missing for access side — blocks Nubby's, Mindwave, MaxManos2
-
-- [x] **`Sprites.3DPegBase` emitted instead of `Sprites["3DPegBase"]`** — **FIXED** in commit
-  `9e1b5d7`. Both `resolve_sprite_constant` (emit.rs) and `try_resolve_sprite_assign` (rewrites/
-  gamemaker.rs) apply `is_valid_js_ident` and use bracket notation when false. Remaining errors
-  in Nubby's/MINDWAVE/MaxManos2 are Bug 7 (struct field access on Number) and runtime API gaps.
-
-### 6. pushac/popaf array capture coerces array to int — Schism syntax errors
-
-- [ ] **`int(argument0)[FxDoomApply.gunMod] = 0` produces TS1005 syntax error** — `pushac`
-  captures `int(argument0)` as the "array reference", but `argument0` is actually an array
-  passed by reference. The `coerce v1, i32` from a preceding `Push Variable(argument0,
-  type=Int32)` converts the array to an integer before `pushac` saves it. `popaf` then calls
-  `set_index(int_value, array_value, 0)` which the TS printer emits as `int(argument0)[array]
-  = 0` — invalid JS. Root cause: type mismatch between the Int32 push type and the actual
-  array type of argument0. Fix requires either: (a) not coercing when the value is used as a
-  pushac target, or (b) the TS printer detecting integer-as-collection in SetIndex and routing
-  to a GameMaker.setIndex runtime call. Only 6 errors in Schism, low priority.
+  Needs `--dump-ir` + targeted investigation. CookServeDelicious2 reported the same failure.
+  [unverified since 2026-02 — needs run: `cargo run -p reincarnate-cli -- emit --manifest ~/reincarnate/gamemaker/forager/reincarnate.json --no-emit`]
 
 ### 7. Dead Estate / GML open bugs
 
-- [ ] **Inject `+expr` for Bool operands in GML arithmetic (TS2362/TS2365)**
-  In `rewrites/gamemaker.rs`, detect `JsExpr::BinOp` nodes where one operand has a `Bool`-typed IR value
-  and the operator is arithmetic (`+`, `-`, `*`, `/`, `%`, etc.). Wrap the Bool operand with a unary
-  `+` expression (`JsExpr::UnaryOp("+", expr)`). This is a TypeScript-emission-layer fix only — no IR
-  changes needed. Must check that the unary `+` is inserted at the correct sub-expression (the Bool
-  operand, not the whole expression).
-
 - [ ] **GmlLogicalOpNormalize false positive (3 instances: OAdultLevi:98, MainMenu:381, _init.ts:3428)**:
   else_target ≠ merge_target so the guard doesn't fire, but the pattern is still an if-then-else
-  not `||`. The fundamental problem: GmlLogicalOpNormalize runs AFTER TypeInference, so replacing
-  a block arg changes the arg type without updating `value_types` for the block param. Refreshing
-  `value_types` fixes the declaration but then passing `boolean | number` to `number` params causes
-  TS2345 regressions (net +1 error). Needs a smarter guard OR fixing at the TypeInference level
-  (re-run TypeInference after extra passes, or propagate type changes through the pass).
+  not `||`. The underlying problem: frontend passes, including GmlLogicalOpNormalize, are appended
+  after the core pipeline (`pipeline.add_pure`, `transform.rs:145`), so they run after
+  `ConstraintSolveHM`; replacing a block arg changes the arg's type without the solver seeing it.
+  (The entry originally named `TypeInference`, which `ConstraintSolveHM` replaced in 485325d5.)
+  Open question: should the pass run before the solver, or should the solver run after it?
+  Patching `value_types` inside the pass would be a post-solver type fixup (Law 4).
+  [unverified whether the 3 instances still reproduce — needs run: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --examples -1`]
 
-- [ ] **Direct bool→number field/variable assignment (3 instances: PassageGate:27, NewCharacterSelect:551, ParentMenu:204)**:
-  Game author assigns a comparison result to a `number`-typed field (e.g. `image_index = y > height/2`).
-  This is a GML idiom (comparison gives 0/1). Our `image_index` struct field is declared `number` in the
-  runtime types. Fix would require widening affected field types to `number | boolean` in the runtime,
-  or accepting these 3 errors as intended diagnostics (game author using bool as int).
+- [ ] **Bool producer flowing into a number-contracted field (3 instances: PassageGate:27, NewCharacterSelect:551, ParentMenu:204)**:
+  Game code assigns a comparison result to a runtime field whose contract is `number`
+  (e.g. `image_index = y > height/2`). The original proposal, widening the runtime field types to
+  `number | boolean`, is prohibited (no widening runtime types to match emitter output; Law 4).
+  Open question: under Law 4's conflict rule (contracts win; otherwise the source runtime's kind
+  with explicit conversions), what explicit conversion op does the solver emit when a `Bool`
+  producer meets a `number` field contract, and what does the GML runtime actually store in
+  `image_index` when assigned a comparison result (needs source-runtime evidence)?
+  [unverified whether still reproducing — needs run: `… check --manifest …/deadestate/… --filter-code TS2322 --examples -1`]
 
-- [ ] **TS2367: `return value` inside `with` block (5 errors)** — Our `withInstances` callback
-  model doesn't propagate return values — the function is typed as `void` even though it should return
-  a number. Correct fix: detect exit PopEnv within body_insts (Branch offset ≈ -4194304 sentinel).
-  Truncate body_insts there; keep post-break code in the outer function. Requires the outer function
-  to branch to the post-break code after `withInstances` call (needs block map entries for post-break
-  offsets). Complex because the post-break code must also return the value captured in the local.
-
-- [ ] **TS2554: GML loose calling convention (5 errors)** — `loadSetting`, `getScreenType`,
-  `getPiecesWidth`, `getPiecesHeight`, `drawTextPieces` called with more args than their signatures
-  declare. GML extra args accessible via `argument[N]`. Fix: `CallSiteArityWiden` IR transform pass
-  — scan all `Op::Call` sites; if any passes more args than the declared param count, append
-  `argumentN: T = default` params to the `FunctionSig`.
-
-- [ ] **Unreachable code after return/continue in switch cases (TS7027)** — The switch-case emitter
-  emits both a `continue`/`return` AND a trailing `break` for the same case. Fix: suppress the
-  auto-generated `break` when the case body already ends with `return`, `continue`, or `break`.
+- [ ] **`return X` / `break` inside `with` does not have GML semantics** — Partly addressed by
+  be83c733: an exit PopEnv with the sentinel branch offset now makes the with-body closure return
+  the value, and the outer function emits `ret(withInstances(...))`
+  (`translate/mod.rs:1085–1126`, `translate/ops.rs:1115–1146`). Remaining Law 3 defects (code at
+  HEAD):
+  1. `withInstances` (`runtime/gamemaker/ts/gamemaker/instance.ts:65–89`) keeps iterating every
+     instance after a callback returns and returns the *last* callback result.
+  2. When the body contains `return X`, the outer function returns `withInstances(...)`
+     unconditionally (`translate/mod.rs:1124–1125`): post-with code is dropped even when zero
+     instances matched, or when the `return` path was not taken.
+  3. Normal PopEnv (break) emits `fb.ret(None)` with the comment "withInstances handles loop
+     termination" (`translate/ops.rs:1125–1137`), but `withInstances` has no termination logic,
+     so `break` inside `with` behaves like `continue`.
+  4. A second `withInstances` on the runtime class (`runtime.ts:1015`) is typed
+     `callback: … => void` / returns `void`.
+  Open question: how is early exit from a with-loop represented in IR and the runtime — the
+  closure returns a status the runtime loop acts on, or the with body is inlined as a loop in the
+  outer function? (The Phase A/B/C with-inlining commits 4f7d332e/829c15d7/455ce60e may bear on
+  this; not settled.)
 
 - [ ] **Undeclared variables — `vNNN` and named vars (TS2304)** — Three sub-patterns:
   1. SSA register names in ternary chains — structurizer's ternary/select lowering doesn't ensure
@@ -1896,123 +1859,96 @@ Batch-emitting 7 new games from the Steam library exposed 4 distinct bugs:
   2. `spd` in with-body (Barnacle.ts:142-143) — linearizer or translator lost the assignment target.
   3. `pass` in controller objects (OAnya*Controller.ts) — same category as `spd`.
   All are correctness bugs — emitted code references variables that don't exist.
+  [unverified since 2026-02 — needs run: `… check --manifest …/deadestate/… --filter-code TS2304 --examples -1`]
 
-- [ ] **TS7053: `int(x)[field]` indexing number** — 2D array access patterns where the array variable
-  is coerced to `int` before being used as an array target. The `coerce i32` instruction wraps the
-  array in `int()` when it should access the array directly. Fix in GML translator or as a rewrite pass.
-
-- [ ] **TS7053: struct field access on number-typed vars** — `v['fieldName']` where `v` is typed as
-  `number` rather than `any`. Root cause: instance variables that hold object references (e.g. created
-  by `instance_create_depth`) are typed as `number` (the raw instance ID) rather than as the class type.
-  Fix requires GML instance ID type propagation.
+- [ ] **Object-reference values typed as `number` (TS7053 `v['fieldName']`)** — The original
+  premise ("`instance_create_depth` results are typed `number`") is outdated: runtime.json declares
+  its return as `"unknown"` (→ `Type::Value`), and `GmlInstanceTypeFlow` rewrites it to
+  `Instance(class)` when the object argument is an OBJT GlobalRef. Whether any TS7053 of this shape
+  remains, and from which producer, is unknown.
+  [unverified — needs run: `… check --manifest …/deadestate/… --filter-code TS7053 --examples -1`]
 
 - [ ] **TS2304: `dynamic` identifier (Dead Estate)** — GML `dynamic` keyword used as an identifier
   in GML 2.3+ struct definitions. Translator emits `dynamic` as a bare identifier which TypeScript
   doesn't recognize. Needs investigation — may be a translator keyword lookup bug.
+  [unverified since 2026-02 — needs run: `… check --manifest …/deadestate/… --filter-code TS2304 --examples -1`]
 
-- [ ] **TS2345: OBJT class constructors passed to user scripts typed as `number`** — Game-author
-  pattern: user scripts inferred `argument0: number` from arithmetic context now receive `typeof
-  ClassName` (class constructor). Future: CallSiteTypeFlow could propagate `typeof GMLObject` into
-  user script params.
-
-- [ ] **TS2339: Missing particle system properties** — `part_system_depth` and
-  `part_system_automatic_draw` not declared on the particle system type. Need to add to GMLObject
-  type definition or particle system type.
+- [ ] **TS2345: OBJT class constructors passed to user scripts whose param is `number`** —
+  User scripts whose `argument0` is used arithmetically receive a class reference. (The original
+  "future: CallSiteTypeFlow could propagate…" names a pass replaced by `ConstraintSolveHM` in
+  485325d5.) This is the same object-index-is-both-classref-and-int question as the
+  "GML object indices in arithmetic" entry below.
+  [unverified — needs run: `… check --manifest …/deadestate/… --filter-code TS2345 --examples -1`]
 
 - [ ] **TS2552: `sarr` in with-body** — `sarr.length` on `_init.ts:6198` should be `self.sarr.length`.
   Adjacent references correctly use `self.sarr[...]` — one reference dropped the `self.` prefix.
   With-body codegen bug; needs investigation in GML translator.
+  [unverified since 2026-02 — needs run: `… check --manifest …/deadestate/… --filter-code TS2552 --examples -1`]
 
 - [ ] **TS2308/TS2300/TS2440: struct constructor / object class name collision in barrel** —
   `_init.ts` exports `function TextEffect(...)` (GML struct ctor) and `objects/TextEffect.ts` exports
-  `class TextEffect extends GMLObject`. Same for `___struct___127/128`. Fix: when a struct ctor name
-  collides with an object class of the same name, skip emitting the struct ctor as a separate export.
+  `class TextEffect extends GMLObject`. Same for `___struct___127/128`.
+  [unverified — likely resolved: 06a9392b ("IR-level rename for free functions colliding with
+  class/global names", message reports TS2308/TS2300/TS2440 → 0) landed 27 min before this entry
+  was written (2b775527); the rename was later replaced by NameInterner (fdc4d1f3). Needs run:
+  `… check --manifest …/deadestate/… --filter-code TS2308`]
 
-- [ ] **`instance_type_flow.rs` line 165: `Ne` TypeCheck case not handled.**
-  The `Ne` comparison falls through to the same `TypeCheck` rewrite as `Eq`, which is wrong —
-  `Ne` should produce a `Not(TypeCheck(...))`. Currently any `obj != SomeClass` check gets the
-  same type narrowing as `obj == SomeClass`, yielding wrong narrowed types in the else branch.
-  Untracked `// TODO: handle Ne case properly.` in source.
-
-- [ ] **TS2345/TS2322/TS2365 (~80 errors): GmlInstanceTypeFlow arithmetic widening** —
-  When a class constructor (`Struct(ClassName)` / `typeof ClassName`) participates in arithmetic
-  (Add, Sub, Mul, Div, etc.), the result type should NOT inherit the constructor type. The game uses
-  GML object indices as plain integers in arithmetic (e.g. `return Game - self.cameraX`, or
-  field `creatorObject` narrowed to `typeof Player` then used in comparisons). Fix options:
-  (a) In GmlInstanceTypeFlow, don't narrow fields/variables to class constructor types when they
-  appear in arithmetic operand positions — use `Dynamic` instead. (b) In type inference, when
-  an arithmetic op has a `Struct` or class-ref operand, widen the result to `Dynamic`/`Float`.
-  Also affects return type inference: `getUIMouseX` returns `typeof Game` instead of `number`.
-  **Attempted 2026-03-12:** Options (a) and (b) both don't help — the Struct types propagate
-  through field accesses and assignments, not direct arithmetic operands of `instance_create`.
-  The real issue is that GML object IDs ARE integers that happen to be narrowed to class types
-  by CallSiteTypeFlow and ConstraintSolve, then passed to functions expecting `number`. Needs
-  a deeper approach: possibly widen Struct→Dynamic in the backend when a Struct-typed value
-  is passed to a `number`-typed parameter, or add `as any` casts at call sites.
+- [ ] **GML object indices used both as class references and as integers (~80 TS2345/TS2322/TS2365, 2026-03-12)** —
+  GML object indices are integers; the game uses them in arithmetic (e.g. `return Game - self.cameraX`)
+  and in comparisons, while the same values are also typed as class references. Example:
+  `getUIMouseX` returns `typeof Game` instead of `number`.
+  The original entry named `Struct(ClassName)`, `Dynamic`, `CallSiteTypeFlow` and `ConstraintSolve`,
+  none of which exist now (`Type::Dynamic` removed 5b14d1c6; the inference passes replaced by
+  `ConstraintSolveHM` in 485325d5). Its proposed fixes — narrow to `Dynamic`, widen Struct→Dynamic in
+  the backend, or `as any` casts at call sites — are prohibited (Law 4; no widening, no casts).
+  Attempted 2026-03-12: not narrowing in arithmetic operand positions did not help, because the
+  class types propagate through field accesses and assignments.
+  Open question: what is the solver-level model for a GML object index — a value that the source
+  runtime treats as an integer but that also denotes a class (`Instance`/`ClassRef` in current IR)?
+  Candidates the evidence does not decide between: a distinct object-index type with explicit
+  conversions to number and to class reference, or something else. Needs a design decision.
 
 ### 8. RunLoader::step stack underflow on Popz at 0x19c — Dead Estate translation error
 
-- [ ] **`compute_block_stack_depths` uses `or_insert` — first path to reach a join point wins** —
-  `RunLoader::step` fails with `0x19c: stack underflow on Popz`. The depth pre-computation walk
-  sets `terminated = true` on `Bt`/`Bf`, which is correct since fall-through is always a block
-  start. But `or_insert` means if two converging paths have different stack depths, only the first
-  recorded depth is used. If the true runtime path arrives with fewer items than the recorded depth,
-  subsequent pops underflow. Investigation needs bytecode dump of RunLoader::step to see which
-  join point has inconsistent depths. Consider: (a) asserting stack depth consistency at join
-  points, (b) using a worklist-based depth propagation instead of linear walk.
+- [ ] **`RunLoader::step` fails with `0x19c: stack underflow on Popz`** — The original diagnosis
+  ("`compute_block_stack_depths` uses `or_insert`, first path wins") is no longer the code:
+  since 59c4c93c `record_depth` takes the minimum depth across predecessor paths
+  (`translate/cfg.rs:213–220`). Whether the underflow still occurs is unknown; if it does,
+  investigation needs a bytecode dump of RunLoader::step to see which join point has
+  inconsistent depths.
+  [unverified — needs run: `cargo run -p reincarnate-cli -- emit --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --no-emit --dump-function RunLoader`]
 
-### 10. GMS1 integer object indices not resolved to class references — FIXED 2026-03-09
+### 9. Pushref type_tag layouts collide in a single keyspace
 
-**Fixed.** Bounty TS2345 errors dropped from 48 → 13 (all TS2345 eliminated; 13 remaining are
-pre-existing game-author type errors: TS2322/TS2362/TS2365/TS2366). Dead Estate also improved
-from 248 → 186 (GMS2.3+ games sometimes use integer literals for object indices too).
+The pushref (`Break -11`) type_tag mapping is version-dependent (UndertaleModTool
+`AdaptAssetType`). Since 12b0df33, `build_asset_ref_names` (gamemaker `lib.rs`, ~1653–1710 at HEAD)
+registers each asset chunk under **both** the pre-2024.4 and the 2024.4+ tag in the same
+`HashMap<u32, String>`, because the game's IDE version is not detected (`crates/formats/datawin`
+has no version detection). `generate_asset_ids` (`data.rs:486`) never uses type tags; it only
+emits `declare const <name>: number` per asset, so it needs no mapping.
 
-**Secondary fix:** `parse_type_notation("classref")` in `ir/ty.rs` now maps to `Type::Dynamic`
-(not the default `Type::Struct("classref")`). The `"classref"` string in runtime.json param types
-was leaking into IR via `ConstraintSolve`'s `external_function_sigs` table → `parse_type_notation`
-→ `Type::Struct("classref")` → callee params typed as `classref` → `ts_type` rendering as the TS
-type annotation `classref` (e.g. `argument0: classref = 0.0`). Fix: treat `"classref"` as a
-backend-only annotation, mapping to `Dynamic` at IR level.
+Overlapping tags therefore resolve to the wrong asset kind for one of the two layouts
+(index-dependent: only when an index exists in both chunks):
+- tag 6: pre-2024.4 SCPT is overwritten by 2024.4+ FONT (inserted later; the 12b0df33 message
+  itself notes "[wins at type 6]") — a pre-2024.4 script pushref resolves to a font name.
+- tag 5: pre-2024.4 PATH resolves to a script name (PATH is not registered).
+- tag 4: 2024.4+ PATH resolves to a background name.
+- tag 7: 2024.4+ TMLN resolves to a font name.
+- tag 8: pre-2024.4 TMLN resolves to a shader name.
+- tags 10/11: 2024.4+ AnimCurve/ParticleSystem resolve to a shader/sequence name.
+- tag 13: pre-2024.4 ParticleSystem resolves to a background name.
 
-**Root cause:** In GMS1, object type names are compile-time integer constants. `Push Int32(4)` +
-`Conv v->v` creates `Cast(Const(Int(4)), Dynamic)` in the IR — no ClassRef type. Backend rewrite
-had no mechanism to resolve these to class names.
-
-**Fix (initial, 2026-03-09):** Backend rewrite pass `resolve_classref_args` in `rewrites/gamemaker.rs`
-ran after `coerce_bool_args` for both free functions and class methods, replacing `JsExpr::Literal(Int(N))`
-or `JsExpr::Cast { Literal(Int(N)), Dynamic }` at classref positions with `JsExpr::Var(object_names[N])`.
-Import scanner in `collect_type_refs_from_function` extended with `cast_const_ints` map and `Op::Call`
-handler to register newly-introduced class names.
-
-**Architectural fix (2026-03-09):** Replaced backend rewrite with `GmlClassRefResolve` IR transform
-pass in `crates/frontends/reincarnate-frontend-gamemaker/src/classref_resolve.rs`. The IR pass inserts
-`Op::GlobalRef(name)` instructions typed `Type::ClassRef(name)` at classref-typed argument positions,
-so every backend sees already-resolved class references in the IR. Backend `resolve_classref_args`,
-`cast_const_ints` map, and associated import-scanner code removed from TypeScript backend.
-
-**runtime.json changes:** Updated 31 functions with `"classref"` param type:
-- instance_create/depth/layer (param[2]/[3])
-- instance_number/find/change/nearest/furthest (param[0]/[0]/[0]/[2]/[2])
-- instance_exists/activate_object/deactivate_object
-- object_is_ancestor/get_name/exists/get_sprite/get_parent
-- distance_to_object, place_meeting/position_meeting
-- instance_place/position/place_list/position_list
-- collision_point/rectangle/line/circle/ellipse + *_list variants
-- mp_grid_add_instances
-
-### 9. Pushref type_tag mapping is version-dependent — wrong for pre-2024.4 games
-
-`build_asset_ref_names` currently uses the GM 2024.4+ type_tag layout. Pre-2024.4 games use a
-different mapping where types 4–13 are shuffled (e.g. 4=Background, 6=Script, 8=Timeline,
-10=Shader). Types 0–3 (Object, Sprite, Sound, Room) are the same in both versions, so games
-using only those assets are unaffected. Need:
-- [ ] Version detection (check `IsVersionAtLeast(2024, 4)` equivalent — likely in GEN8 chunk)
-- [ ] Dual mapping in `build_asset_ref_names` based on detected version
-- [ ] Same dual mapping in `generate_asset_ids`
+The `lib.rs` doc comment's "Name collisions are harmless in practice" is unsupported by evidence.
+- [ ] Version detection (UTMT `IsVersionAtLeast(2024, 4)` equivalent) so one layout is used.
+  Open question: which data.win evidence determines ≥2024.4 (UTMT's detection heuristics need to
+  be read; not yet done).
 
 Reference: UndertaleModTool `AdaptAssetType` / `AdaptAssetTypeId` in `UndertaleCode.cs`.
 
 ### New game inventory
+
+Error counts are from 2026-03-14/15 and predate the HM solver (485325d5) and later changes.
+[unverified — all counts need re-running with `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/gamemaker/<game>/reincarnate.json`]
 
 | Game | Source | Status |
 |------|--------|--------|
@@ -2021,16 +1957,16 @@ Reference: UndertaleModTool `AdaptAssetType` / `AdaptAssetTypeId` in `UndertaleC
 | Cauldron | `data.win` 169MB | ❌ YYC |
 | CookServeDelicious2 | `game.unx` 805MB | ❌ EOF parse error in CODE (same as Forager) |
 | Dead Estate | `data.win` 192MB | ⚠️ 5 TS errors + 1 translation error (2026-03-14) |
-| Downwell | `data.win` 27MB | ❌ TXTR external textures |
+| Downwell | `data.win` 27MB | ⚠️ parses since 6cc82957; error count not recorded |
 | Forager | `game.unx` 78MB | ❌ EOF parse error in CODE |
 | Just Hit The Button | `data.win` 1MB | ⚠️ 2 TS errors (2026-03-14) |
 | Max Manos | `data.win` 47MB | ⚠️ 6 TS errors (2026-03-14) |
 | Max Manos 2 | `data.win` 10MB | ⚠️ 30 TS errors (tilemap/skeleton stubs, vNN scoping) |
 | MINDWAVE Demo | `data.win` 324MB | ⚠️ ~26k TS errors (runtime API gaps) |
-| Momodora RUtM | `.exe` 36MB | ❌ PE-embedded FORM |
+| Momodora RUtM | `.exe` 36MB | ⚠️ PE-embedded FORM parses since 64cdb873; error count not recorded |
 | Nova Drift | `data.win` 415MB | ❌ YYC |
 | Nubby's Number Factory | `data.win` 66MB | ⚠️ ~77k TS errors (runtime API gaps) |
-| Risk of Rain | `game.unx` 34MB | ❌ YYC (empty CODE chunk) |
+| Risk of Rain | `game.unx` 34MB | ❌ YYC (empty CODE chunk parses since 2d147f77; no bytecode to translate) |
 | Rocket Rats | `data.win` 2MB | ❌ YYC |
 | Schism | `data.win` 77MB | ⚠️ 367 TS errors (2026-03-14, was 793) |
 | Shelldiver | `data.win` 2MB | ❌ YYC |
@@ -2043,18 +1979,21 @@ Reference: UndertaleModTool `AdaptAssetType` / `AdaptAssetTypeId` in `UndertaleC
 ## GameMaker — Remaining TS Error Categories (compiler-level)
 
 After runtime function coverage is comprehensive, remaining errors fall into these categories.
-These need compiler/emitter/IR fixes, not runtime additions.
+These need compiler/emitter/IR fixes, not runtime additions. Resolved categories were removed in
+the 2026-10-17 re-audit (`action_if_variable` signature; TS2300 duplicate class names 947feed7;
+TS1117 duplicate `data/objects.ts` keys a20941fc; extension auto-stubbing ce7706a7; TS2540 room
+setter b825e009).
 
-### 1. GML auto-coercion (TS2345, TS2322) — partially fixed, ~20 remaining across games
+### 1. GML auto-coercion (TS2345, TS2322) — partially fixed, ~20 remaining across games (2026-03)
 GML silently coerces between types: `bool→number`, `number→string`, `string→number`,
 `GMLObject→number` (instance ID). The emitted TypeScript has strict types, so these produce
 TS2345 "argument not assignable" errors.
 
 **Status**: Phase 4b in `GmlBoolArithCoerce` handles call-site coercion using both internal
-(`callee_param_types`) and external (`external_function_sigs`) param types. Session 26 added
-`peel_dynamic_coerce` to look through `coerce(val, dyn)` wrappers that hid the real arg type.
-Also fixed `Cast(x, Int(64), Coerce)` emission — was falling through to passthrough instead
-of emitting `Number(x)`.
+(`callee_param_types`) and external (`external_function_sigs`) param types.
+`peel_dynamic_coerce` (`bool_arith_coerce.rs:220`) looks through `Value`-typed coerce wrappers
+(originally `coerce(val, dyn)`; `Type::Dynamic` is now `Type::Value`) that hid the real arg type.
+`Cast(x, Int(64), Coerce)` emits `Number(x)` (`ast_printer.rs`).
 
 **Remaining issues**:
 - **GMLObject→number** (instance ID): `this.id` is now typed `GMLObject` (commit `91e327aa`).
@@ -2063,20 +2002,9 @@ of emitting `Number(x)`.
   A dedicated `InstanceId` type is still needed for full static verification; see open threads.
 - **Script calls with wrong arg types**: `SpriteFromName(rt, self, 531)` where param is `string`
   but caller passes number. ~6 errors in 10SecNinjaX.
+  [unverified since 2026-03 — needs run: `… check --manifest ~/reincarnate/gamemaker/10secninjax/reincarnate.json --filter-code TS2345 --examples -1`]
 
-**Key discoveries (session 26)**:
-- **`coerce(val, dyn)` hides real types**: GML translator wraps most call args in
-  `coerce(val, dyn)` before passing. The auto-coercion pass saw `dyn` and skipped.
-  Fix: `peel_dynamic_coerce()` looks through the wrapper. This fixed ~21 errors across games.
-- **`Int(64)` cast emission gap**: `Cast(x, Int(64), Coerce)` in the IR fell through to the
-  catch-all passthrough in `ast_printer.rs` (only `Float(_)` and `Int(32)` had explicit arms).
-  Added `Int(64) → Number(x)` arm.
-- [x] **`action_if_variable` runtime signature wrong** (2026-03-15): Runtime took `name: string`
-  and did `this._self[name]` lookup, but GML DnD compiles to push the variable VALUE directly.
-  Fixed runtime to take `(variable: unknown, value: unknown, op: number)` with full 6-op switch
-  (equal/less/greater/notEqual/lteq/gteq). 10SecNinjaX: ~60 → 35 errors (−25).
-
-### 2. Dangling SSA references (TS2304 `v*` variables) — ~25 errors in Schism/MaxManos2
+### 2. Dangling SSA references (TS2304 `v*` variables) — ~25 errors in Schism/MaxManos2 (2026-03)
 Variables like `v17`, `v23`, `v48` appear as TS2304 "Cannot find name". Investigation
 (MaxManos2 `funcGAMEenemiesAndObjectsCreate`) shows these are **dangling SSA references**:
 values used in block-terminator arguments (e.g. `switch v482, [..., "pentagonFloor" ->
@@ -2086,208 +2014,95 @@ that was only defined in a different function's scope (or not at all).
 
 **Fix**: Audit `translate_push_variable` / GML bytecode Br/BrIf/Switch emission in the
 frontend to ensure all block-argument values have definitions in the current function.
-The `v48` in MaxManos2 appears to be a `coerce(1, dyn)` that should be a direct constant,
-suggesting the front end lost track of the value's origin when building block args.
+The `v48` in MaxManos2 appears to be a coerce of the constant `1` that should be a direct
+constant, suggesting the front end lost track of the value's origin when building block args.
+[unverified since 2026-03 — needs run: `… check --manifest ~/reincarnate/gamemaker/maxmanos2/reincarnate.json --filter-code TS2304 --examples -1`]
 
-### 3. Instance ID as number (TS7053) — ~32 errors in Schism, ~2 in Dead Estate
+### 3. Instance ID as number (TS7053) — ~32 errors in Schism, ~2 in Dead Estate (2026-03)
 GML instance IDs are numbers that can be used to index into instance fields via
 `getInstanceField`. When type inference narrows a variable to `number` (from an instance ID
 return), using it as `arr[id]` produces TS7053 "can't index type Number".
 
-**Fix**: Track instance ID types separately from plain numbers. Requires either a dedicated
-`InstanceId` type in the IR or widening to `any` when a value flows through both
-instance-ID and number contexts.
+**Fix**: Track instance ID types separately from plain numbers (a dedicated `InstanceId` type
+in the IR). The original alternative, "widening to `any` when a value flows through both
+instance-ID and number contexts", is prohibited (Law 4) and was removed. Design of the type is
+open; see the "GML object indices used both as class references and as integers" entry above.
+[unverified since 2026-03 — counts need re-running]
 
-### 4. Duplicate identifiers (TS2300, TS1117) — ~2 errors in 12BetterThan6, ~2 in 10SecNinjaX
-Object literal duplicate keys from name collisions in the emitter.
-
-**TS2300 FIXED 2026-03-15**: `emit_class_file`, `generate_main`, and `emit_module_imports`
-in the TypeScript backend now apply collision-suffix logic (_2, _3, …) when two GML objects
-in the same namespace share the same sanitized name (e.g., a game OBJT chunk with duplicate
-object names like `TOTCLeaderboard`×2 in 10SecNinjaX, `OFloor2`×2 in 12BetterThan6).
-
-**TS1117 remaining**: `data/objects.ts` object literal duplicate keys — different root cause.
-Fix: audit GML object-type data generation for duplicate keys.
-
-### 5. Extension function auto-stubbing — FIXED 2026-03-15 (`ce7706a`)
-Parsed EXTN chunk, extracted function names and signatures, generated throw-stubs as IR
-free functions that call `extension_stubfunc_real/string` (which throw at runtime).
-VA-11 HALL-A: 56 → 5 errors (−51 TS2304). Remaining 5 are pre-existing wontfix bugs.
-Schism also benefits (NSP_* extension functions will now be stubbed).
-
-### 6. Unresolved function pointers (TS2304 `func_ref_unknown_*`) — ~165 in Schism
+### 6. Unresolved function pointers (TS2304 `func_ref_unknown_*`) — Schism
 Obfuscated games have function references that can't be resolved to known functions.
-These are `func_ref_unknown_0x...` identifiers.
+These are `func_ref_unknown_0x...` identifiers. 12b0df33 (dual pushref layout registration)
+resolved 169 of them in Schism; the remaining count is unknown. Note that the dual registration
+itself can resolve to a wrong name (see GameMaker — New Game Failures #9).
 
-**Fix**: Better function pointer resolution in the GML translator, or generate stub
-declarations for unresolved references.
-
-### 7. Read-only property assignment (TS2540) — FIXED
-Room setter added to GMLObject (commit `b825e00`).
+**Fix**: Better function pointer resolution in the GML translator. (The original alternative,
+"generate stub declarations for unresolved references", would hide unresolved references
+rather than fix them and was removed.)
+[unverified — needs run: `… check --manifest ~/reincarnate/gamemaker/schism/reincarnate.json --filter-message func_ref_unknown`]
 
 ---
 
 ## GameMaker — Runtime Platform Layer (HIGH PRIORITY)
 
-The GameMaker runtime has several major API families that need platform-layer implementations:
-
-### Audio (`platform/audio.ts`)
-All `audio_*` functions are currently unimplemented and throw. Audio belongs in the platform
-layer per the three-layer architecture. Needs:
-- `platform/audio.ts` — Web Audio API implementation (AudioContext, AudioBufferSourceNode)
-- Wire audio asset loading from `GameConfig` (asset table → audio buffer)
-- `GameRuntime.audio_play_sound` → delegates to platform audio
-- `GameRuntime.audio_is_playing` / `audio_stop_sound` / `audio_stop_all` / etc.
-
-### Surfaces (`platform/surface.ts` or in draw layer)
-`surface_*` / `draw_surface*` require off-screen rendering via WebGL or OffscreenCanvas.
-Currently throw. Dead Estate uses surfaces extensively for post-processing effects.
-
-### Shaders / GPU State
-`shader_*` / `gpu_*` require WebGL shader compilation and state management. Currently throw.
-Dead Estate uses shaders for visual effects (fog, color grading, etc.).
-
-### Particle System
-`part_*` require a real particle simulation system. Currently throw.
-Dead Estate uses particles for effects (dust, sparks, etc.).
+Audio (f22d1dab), surfaces (7b0262b3), shaders/GPU (09925c7b) and particles (2b0e1707) are
+implemented. Remaining throwing stubs in these families (`surface_save`, `surface_save_part`,
+`view_get_surface_id`, `part_particles_count` — runtime.ts:4876, 4877, 4994, 4951) are tracked
+under "Codebase-Wide Correctness Audit — 2026-03-15" Track 1.
 
 ### GML Simulation Correctness Bugs (found 2026-03-09 audit)
 
-**CRITICAL — `room_speed` completely ignored:**
-The game loop calls `requestAnimationFrame` unconditionally every vsync frame. GML's `room_speed`
-declares target steps/second (commonly 30, 60, 120). A game with `room_speed = 30` on a 60Hz
-monitor runs 2× too fast. All per-step logic (alarms, physics, `xprevious`/`yprevious`) is
-affected. Fix: accumulate elapsed time and step N times per frame to match `room_speed`.
+**Built-in motion model is wrong (implemented in a44af339, `runtime/gamemaker/ts/gamemaker/room.ts:51–75`):**
 
-- [ ] **Implement `room_speed`-based step accumulator in `_runFrame()`**
-
-**CRITICAL — Built-in instance physics missing entirely:**
-GML's built-in motion model (`speed`, `direction`, `hspeed`, `vspeed`, `friction`, `gravity`,
-`gravity_direction`) is applied to `x`/`y` each step by the runner. None of these properties
-exist on `GMLObject` and the step loop doesn't apply them. Games using built-in motion are
-fully stationary.
-
-- [ ] **Add `speed`, `direction`, `hspeed`, `vspeed`, `friction`, `gravity`, `gravity_direction`, `image_speed`, `image_angle` to `GMLObject`**
-- [ ] **Apply built-in motion in the step loop** (before step event): apply gravity to speed along `gravity_direction`, apply friction to decelerate `speed`, decompose `speed`/`direction` into `hspeed`/`vspeed`, add to `x`/`y`
-
-**CRITICAL — `_partUpdate`: system position offset applied as per-step velocity:**
-`runtime.ts` line ~1174: `p.x += p.vx + s.pos[0]; p.y += p.vy + s.pos[1]` — `s.pos` is the
-system origin offset, not a velocity. Adding it every step causes exponential drift. Fix:
-`p.x += p.vx; p.y += p.vy;` during update; apply `s.pos` offset only at draw time.
-
-- [ ] **Fix `_partUpdate` to apply `s.pos` at draw time only**
-
-**WARN — `part_type_color_hsv` computes one color at type-definition time, not per-particle:**
-GML's HSV range parameters are per-particle randomization at spawn time. Current impl calls
-`randf` once and stores one color in `t.colors[0]` for all particles of the type.
-
-- [ ] **Fix `part_type_color_hsv` to store HSV range params; randomize per spawn in `_spawnParticle`**
-
-**WARN — `string_insert` off-by-one (GML is 1-based):**
-`string.ts`: `s.slice(0, index) + sub + s.slice(index)` — at `index=1`, slices first character
-instead of inserting before it. GML `string_insert(sub, s, 1)` inserts at the very start.
-Fix: `s.slice(0, index - 1) + sub + s.slice(index - 1)`.
-
-- [ ] **Fix `string_insert` 1-based indexing**
-
-**WARN — `buffer_wrap` kind (2) silently drops writes past end:**
-`buffer_write` grows for kinds 1/3 (grow/fast-grow), early-returns for kinds 0/4 (fixed/vbuffer),
-but for kind 2 (wrap) it also silently drops without wrapping the position. GML `buffer_wrap`
-semantics require position to wrap to `tell % size`.
-
-- [ ] **Implement `buffer_wrap` wraparound in `buffer_write`/`buffer_read`**
+- [ ] **`speed`/`direction` are not coupled to `hspeed`/`vspeed`.** In GML, setting `speed` or
+  `direction` updates `hspeed`/`vspeed` and vice versa. Here all four are plain fields
+  (`object.ts:40–46`) and the motion step builds movement only from `hspeed`/`vspeed`
+  (`room.ts:53–58`), then overwrites `speed` from them. Code that sets only `speed`/`direction`
+  gets no movement and has `speed` reset to 0 — e.g. `action_create_object_motion`
+  (`runtime.ts:4492`: `inst.speed = speed; inst.direction = dir;`).
+- [ ] **Friction step reuses the overwritten `hs`.** `room.ts:66` assigns `hs = cos(atan2(-vs, hs)) * spd`
+  and then computes `vs = -sin(atan2(-vs, hs)) * spd` with the *new* `hs`. Both components must
+  use the direction computed from the original `hs`/`vs`.
+- [ ] **[unverified] Event order.** `room.ts:51` says motion runs "before begin-step, per GML
+  semantics", and alarms run before begin step (`room.ts:35–47`). Not checked against the GML
+  manual's documented event order.
 
 **WARN — `clipboard_get_text()` returns stale internal cache:**
-Only updates from `clipboard_set_text()` calls within the game. External clipboard content
-(e.g. user copying a save code from elsewhere) is never read. `navigator.clipboard.readText()`
-is async — needs a pre-fetch mechanism or async init path for games that use clipboard save codes.
+Only updates from `clipboard_set_text()` calls within the game (`runtime.ts:3320–3323`). External
+clipboard content (e.g. user copying a save code from elsewhere) is never read.
+`navigator.clipboard.readText()` is async — needs a pre-fetch mechanism or async init path for
+games that use clipboard save codes.
 
 - [ ] **Implement `clipboard_get_text()` with async clipboard read + cached result**
 
 **WARN — `collision_circle` ignores `prec=true`:**
 Uses AABB-vs-circle test regardless of the `prec` parameter. When `prec=true`, GML uses
-pixel-precise sprite masks. The `_prec` parameter is currently accepted and ignored.
+pixel-precise sprite masks. Documented in source (`runtime.ts:2557`, 5c2bb7e2); still unimplemented.
 
-- [ ] **Track as known limitation; add `prec=true` TODO comment in source**
+- [ ] **Implement pixel-precise `prec=true` for `collision_circle`**
 
-**WARN — `draw_rectangle_color` / `draw_triangle_color` use only first corner color:**
-Three of four rect corner colors and two of three triangle vertex colors are ignored. Canvas 2D
-doesn't natively support per-vertex colors, but a linear gradient approximation is feasible.
-
-- [ ] **Implement gradient approximation for `draw_rectangle_color` and `draw_triangle_color`**
-
-**WARN — `GetField` on `Union` type always returns `Dynamic`:**
-`type_infer.rs` `infer_result_type` for `Op::GetField` handles `Struct(name)` and `ClassRef(name)`
-but not `Union([...])`. Field access on any union-typed value yields `Dynamic`, losing type info
-after any branch that produces different object types.
-
-- [ ] **Add Union arm to `GetField` type inference: resolve field type for each union member, join results**
-
-### Import side: free-function and asset references
-`loadAnyaDataExt`, `AnyaSticker2A`, etc. appear as bare TS2304 names because the import
-generator only adds imports for `Op::Call` callee positions — not for function references
-used as values (via `@@pushref@@` / `GlobalRef`). Fix: scan all `GlobalRef` / `JsExpr::Var`
-nodes in the emitted function body and add any that resolve to `_init.ts` exports or
-asset-table names to the file's import set.
+**DECISION — field access on mixed-type values loses type info (under the HM solver):**
+The original entry described `type_infer.rs` `infer_result_type` returning `Dynamic` for
+`GetField` on a `Union`. That code is gone (`type_infer.rs` deleted in 485325d5; `Type::Dynamic`
+removed in 5b14d1c6). Today `GetField` emits a `HasField` constraint
+(`constraint_collect.rs:737–742` at HEAD), and the unifier collapses any `Union` operand to
+`Value` (`constraint_collect.rs:364` at HEAD: `(Type::Union(_), _) | (_, Type::Union(_)) => Ok(Type::Value)`).
+Open question: is collapsing a union to `Value` at unification the correct join, or must the
+solver keep the union so a field read over union members resolves per-member? If the collapse is
+correct, delete this entry; if not, it is a solver change, not a `GetField` arm.
 
 ## GameMaker Frontend
 
-### GML `with` Statement Bugs — FIXED (2026-02-22)
-
-Discovered via Bounty reference comparison (2026-02-22). The GML `with(obj) { ... }` statement
-had two distinct bugs in the frontend translator, both now fixed:
-
-- [x] **`with` callback uses outer `self` instead of iterated instance** — Fixed by adding
-  `_withSelf: any` parameter to the arrow function and replacing all `JsExpr::This` in the
-  body with `JsExpr::Var("_withSelf")` via `replace_this_in_stmts` in `rewrites/gamemaker.rs`.
-  Commit: 3ba5814. Note: field accesses on the iterated instance that went through `v0`
-  (IR-level) are correctly replaced because `v0` (named "self") emits as TypeScript `this`,
-  which is then caught by the replacement.
-
-- [x] **Post-`with` code not captured** — Fixed by changing `PopEnv`'s loop-back case from
-  `resolve_branch_target` (emits back-edge to body, leaving fall-through unreachable) to
-  `resolve_fallthrough` (falls through to continuation). The GML iteration is handled entirely
-  by `withInstances()` in the runtime — the IR doesn't need to model the loop. Both the
-  loop-back case (sentinel >= 0) and the break-out case (sentinel < 0) now fall through.
-  Commit: 7832b3a.
-
-**Design debt — RESOLVED**: The `withBegin`/`withEnd` bracket anti-pattern turned out to already be fixed — the GML frontend already emitted `Op::MakeClosure` + `withInstances` directly (not `withBegin`/`withEnd`). `collapse_with_blocks` was dead code only exercised by its own tests. Deleted `collapse_with_blocks`, `try_extract_with_loop_body`, `make_with_instances`, `replace_this_in_stmts`, `replace_this_in_expr`, the `withBegin` canonicalization map entry, and all associated tests.
-
-### GML Short-Circuit AND Condition Bug — FIXED (2026-02-22)
-
-- [x] **`if (a && b && c)` emits ternary `a ? b : c` instead of conjunction** — Root cause was
-  `GmlLogicalOpNormalize` incorrectly normalizing the shared else-block when multiple BrIf
-  instructions share the same else target. The pass replaced `br merge(const_0)` with
-  `br merge(cond_outer)`, making the condition `(cond_inner) ? (cond_innermost) : cond_outer`
-  instead of the correct falsy short-circuit. Fix: skip normalization when the trivial block has
-  more than one BrIf predecessor (commit 41671f2). Output is now semantically correct:
-  `(pressed === 2) ? (locked === 0) : 0` (equivalent to `pressed===2 && locked===0`).
-  The switch detection also fires correctly now, producing `switch(this.type)` blocks.
-
-### GML 2D Array Compound-Assignment Bug — FIXED (commit b3db317)
-
-Discovered via Bounty reference comparison (2026-02-22). Fixed 2026-02-22.
-
-- [x] **2D array `+=` wrote `inventory[sum] = const` instead of `inventory[idx] = sum`** —
-  Root cause: compound assignment uses the Dup pattern: `push dim2, push dim1, Dup, VARI-read,
-  arithmetic, VARI-write`. After the read+arithmetic, the stack is `[dim2, dim1, new_value]`
-  with new_value on top — opposite of simple assignment `[value, dim2, dim1]` with dim1 on top.
-  Fix: added `compound_2d_pending` flag, set by `translate_push_variable` when originals remain
-  after 2D VARI read (`stack.len() >= 2`). `translate_pop` uses reversed pop order when set.
-  Output: `self.inventory[(int(i)*32000)+1] += argument1` (correct compound assignment).
-
 ### Other GML Logic Bugs Found in Bounty Comparison
-
-- ~~**Missing `do_gangbang_encounter` function**~~ — Confirmed custom code added after the port
-  (`~/git/bounty/scripts/main6.js`). Not a missing translation. N/A.
 
 - [ ] **`save_game` missing INI writes** — The following fields are not written to the save file:
   `name`, all `a_*` appearance fields (`a_eye_color`, `a_skin_color`, `a_height`, `a_weight`,
   `a_hair_color`, `a_hair_length`, `a_hair_straightness`, `a_hair_style`, `a_other`, `a_racial`),
   `o_prostitution`, `o_self_defense`. Reference is `~/git/bounty/scripts/main.js:save_game`.
+  [unverified — needs run: `cargo run -p reincarnate-cli -- emit --manifest ~/reincarnate/gamemaker/bounty/reincarnate.json --no-emit --dump-function save_game`]
 
 - [ ] **`roll_d6` hardcoded Y-coordinate** — Reference: `y = 480 - 20 * size` (scales with
   dice size). Emitted: hardcoded `460`. Dice render at wrong Y position when dice size ≠ 1.
+  [unverified — needs run: same command, `--dump-function roll_d6`]
 
 - [ ] **Stats::create broken advantages/inventory loop** — The loop initializer in create()
   emits `i = i < 20` (assigns boolean comparison result to counter) instead of the loop
@@ -2295,40 +2110,44 @@ Discovered via Bounty reference comparison (2026-02-22). Fixed 2026-02-22.
   Also missing: `negotiate_*` fields (6 bool fields), `o_prostitution`, `o_self_defense`,
   and all 12 `a_*` appearance fields. Also missing `user0()`/`user1()` events and debug
   `keypress70`/`keypress72`/`keypress76`/`keypress77` handlers.
+  [unverified — needs run: same command, `--dump-function Stats`]
 
 - [ ] **Location::create scroll condition inverted** — Reference: `if (i > 440)` sets
   `scroll = true` and skips destroying LocationScroll; `else` destroys LocationScroll.
   Emitted: condition is `<= 440` (inverted) and `scroll` is set to 1 unconditionally after
   the branch. Also text width for scale computation is 380 instead of 390.
+  [unverified — needs run: same command, `--dump-function Location`]
 
 - [ ] **Location::step/draw debug check missing** — Reference: `if (instance_exists(obj_location_scroll) && obj_stats.debug)` before drawing debug overlay. Emitted: missing the `&& obj_stats.debug` guard.
+  [unverified — needs run: same command, `--dump-function Location`]
 
-- [ ] **Cross-object writes inside `with`-bodies emitted to `_self` instead of outer self** —
-  When a `with(OtherObj)` body writes to the enclosing instance (e.g. `obj_race_reader.advantage = self.number`),
-  the emitted code incorrectly assigns to `_self.advantage` (the iterated instance) instead of
-  `outerSelf.advantage` (the captured outer self). Root cause: the with-body closure translator
-  doesn't distinguish `InstanceType::Other` (outer self) from `InstanceType::Own/_self` (iterated
-  instance). Fix: inside `translate_with_body`, capture the outer `self` parameter as an extra
-  capture, and emit writes with `instance == other / outer-object-id` as `captured_self.field`
-  rather than `_self.field`.
-  Affects: `EquipReader::step` (`_self.type = _self.type` → should be `this.type = _self.type`),
+- [ ] **DECISION — cross-object writes inside `with`-bodies reported as going to `_self`** —
+  Reported symptom: `EquipReader::step` (`_self.type = _self.type` → should be `this.type = _self.type`),
   `RaceReader::step` (`_self.advantage = _self.number`), `OptionsReader::step` (`_self.type = _self.number`),
   `MainLocMain::step` (`_self.no_use = 1`).
+  The original diagnosis ("the with-body translator doesn't distinguish `InstanceType::Other`")
+  is contradicted by the code: c956f800, which predates the entry, captures the outer self as
+  `_other` when the body uses `InstanceType::Other` (`translate/with_body.rs:218–227, 366–391`).
+  The headline example `obj_race_reader.advantage = …` is a write through an object index, which
+  goes through `GameMaker.Instance.getOn`/`setOn` (`translate/variable_access.rs:141–153, 192–201`),
+  not through "outer self", so the proposed fix (`captured_self.field`) does not apply to it.
+  Open question: does current emit still produce the `_self.*` writes above? If yes, the root
+  cause must be re-diagnosed from the bytecode of those four handlers.
+  [unverified — needs run: same command, `--dump-function RaceReader` (and EquipReader, OptionsReader, MainLocMain)]
 
 - [ ] **GeneralGotoMain::step missing debug mode cleanup** — Reference sets `obj_stats.debug = false`
   and deletes `obj_stats.alarm[0]` when navigating from the debug room. Both ops are absent.
   Additionally TS has an extra `save_config()` call not in the reference.
+  [unverified — needs run: same command, `--dump-function GeneralGotoMain`]
 
-- [ ] **`a && b` compiled as `a ? b : 0` ternary instead of logical AND** — When GML bytecode
-  encodes `a && b` as a diamond CFG (eval `a`; if false skip; eval `b`; merge), the structurizer
-  sometimes emits `a ? b : 0` instead of `a && b`. The two are semantically equivalent in a
-  boolean `if`-condition context (both falsy when `a` is false), but the ternary form is harder
-  to read and should ideally be normalized to `&&`. The `GmlLogicalOpNormalize` pass handles
-  the simple 2-operand case but misses the 3+ operand case (two consecutive BrIf instructions
-  where the second guard shares the else-target of the first). A post-structurize AST pass
-  should detect `(cond ? inner_cond : 0)` / `(cond ? inner_cond : false)` and rewrite to
-  `cond && inner_cond`. Affected: `StoreButton`, `TravelButton`, `TravelMain` in Bounty.
-  See also: `GmlLogicalOpNormalize` in `rewrites/gamemaker.rs` commit 41671f2.
+- [ ] **`a && b` reported as compiled to `a ? b : 0` ternary instead of logical AND** — Reported in
+  `StoreButton`, `TravelButton`, `TravelMain` in Bounty. The diamond-CFG normalization is
+  `GmlLogicalOpNormalize` in `crates/frontends/reincarnate-frontend-gamemaker/src/logical_op.rs`
+  (not `rewrites/gamemaker.rs`). The original diagnosis — that the pass misses the 3+ operand
+  case where the second guard shares the first's else-target — is contradicted: b1324bf9
+  (committed 23 minutes before this entry) handles exactly that shared-else case with a bypass
+  block (`logical_op.rs:134–146`). Whether the ternary still appears, and if so why, is unknown.
+  [unverified — needs run: same command, `--dump-function StoreButton` (and TravelButton, TravelMain)]
 
 ### Boolean / Short-Circuit Detection (open)
 
@@ -2342,57 +2161,40 @@ Discovered via Bounty reference comparison (2026-02-22). Fixed 2026-02-22.
   inference. The reference code uses `Advantages.none`, `MouseButtons.pressed`,
   etc., showing these were originally named constants.
 
-### Missing Runtime Functions
-
-All previously listed functions have been implemented. Check `function_modules`
-in runtime.json for any newly referenced but unimplemented functions.
-
 ### Runtime Signature Verification Against GML Docs (HIGH PRIORITY)
 
-~200+ function signatures in `runtime.json` were added by guessing from decompiled call
-sites instead of checking the GML manual (manual.gamemaker.io). Multiple signatures are
-known to be wrong (e.g. `action_if_variable` translator passes value instead of name,
-`psn_*` and `xboxone_*` param counts were guessed). Need a systematic way to verify all
-signatures en masse.
+The proposed tooling exists: `scripts/gml-manual-sigs.ts` (with `--diff` against `runtime.json`,
+bab61d6b) and `tools/gen-gml-builtins`, which generates `builtins_generated.rs` from the manual
+HTML (96a1ca8a).
 
-**Approach**: Codegen `runtime.json` function signatures from the GML manual source.
-
-The manual is on GitHub: https://github.com/YoYoGames/GameMaker-Manual
-HTML files have consistent, parseable structure:
-- `<h4>Syntax:</h4>` → `<p class="code">func_name(param1, param2, ...)</p>`
-- Parameter table: `Argument | Type | Description` with `data-keyref="Type_*"` attributes
-- `<h4>Returns:</h4>` → `<span data-keyref="Type_Real">` etc.
-
-`data-keyref` type mapping needed: `Type_Real` → `number`, `Type_String` → `string`,
-`Type_Bool` → `boolean`, `Type_Void` → `void`, `Type_ID_*` → `number`, etc.
-
-Script should:
-1. Clone/fetch the manual repo
-2. Walk `Manual/contents/GameMaker_Language/GML_Reference/` for .htm files
-3. Parse each function page: extract name, params (names + types), return type
-4. Output a verified `runtime.json` `function_signatures` section
-5. Diff against current `runtime.json` and flag discrepancies
-
-Platform functions (psn_*, xboxone_*, uwp_*) may not have public docs — flag those
-separately for manual triage.
+Open question: has the `gml-manual-sigs.ts --diff` output against `runtime.json` been triaged?
+If yes, delete this entry; if not, the remaining work is triaging that diff (known-wrong
+examples at the time of writing: `action_if_variable`, guessed `psn_*`/`xboxone_*` param counts;
+platform functions without public docs need manual triage).
 
 ## Eliminate `any` from Emitted Code and Runtime (HIGH PRIORITY)
 
-`any` is unacceptable in emitted TypeScript and runtime code per CLAUDE.md.
-Current `any` usage is extensive tech debt. Key areas to address:
+`any` is unacceptable in emitted TypeScript and runtime code per CLAUDE.md. Current
+producers of `any` (verified 2026-10-17 at a04d1f37):
 
-### Runtime (`runtime.ts`, `object.ts`, etc.)
-- `GMLObject.[key: string]: any` — dynamic field access index signature
-- Many function params/returns typed `any` (especially `action_*` functions)
-- `runtime.json` `function_signatures` entries using `"any"` param types
-- `global` object typed with `any`
-- Event handler return types (`create(): any`, `step(): any`)
+### TS backend (`crates/backends/reincarnate-backend-typescript/src/types.rs`)
+- `Type::ClassRef(_)` → `any` (:127), with a comment saying ClassRef values "are always widened
+  to `as any` at their use sites"
+- `Type::Array(_)` → `any` in the Flash mappings (:175, :190, :261, :291)
+- AS3 `Class`, `XML`, `XMLList` → `any` (:36, :40, :196, :236, :239, :267, :273)
+- AS3 `Object` → `Record<string, any>` (:32, :233, :270)
 
-### Emitted Code
-- GML script params default to `any` when type inference can't narrow
-- `argument0: any = 0.0` patterns
-- Cross-object field access via `(this as any)`
-- `withInstances` callback return type
+### Runtime
+- `runtime/gamemaker/ts/gamemaker/runtime.ts`: 183 lines containing the word `any`, e.g. the
+  `action_create_object*` params (:4490–4494) and `withInstances`' `new(...args: any[])` (:1016)
+- `runtime/gamemaker/ts/runtime.json`: 8 `"any"` signature entries
+
+Already removed: `GMLObject`'s `[key: string]: any` index signature (ba08b311); `global` is typed
+`GMLObject` (runtime.ts:225). Untyped GML values emit as `unknown` (`Type::Value`, types.rs:157),
+not `any`.
+
+[unverified — needs run] whether `argument0: any = 0.0` or `(this as any)` patterns still appear
+in emitted GML output: emit Dead Estate and grep the output.
 
 ### Strategy
 Replace `any` with:
@@ -2403,11 +2205,15 @@ Replace `any` with:
 
 ## Custom Type Checker
 
-Currently `reincarnate check` shells out to `tsc`. We want a high-quality, general-purpose type checker that operates on the IR (not emitted code), since TypeScript is not our only backend:
+Currently `reincarnate check` runs `bunx @typescript/native-preview` (tsgo) on the emitted output
+(`crates/checkers/reincarnate-checker-typescript/src/lib.rs:25–30`). We want a high-quality,
+general-purpose type checker that operates on the IR (not emitted code), since TypeScript is not
+our only backend:
 - Catch arity mismatches, missing functions, and type errors before emission
 - Backend-agnostic — validates IR-level types, works regardless of target language
 - Engine-agnostic — engine-specific coercion belongs in IR transforms, not the checker
-- Already have half the story (type inference in IR passes); need the checking/validation half
+- Existing IR-level diagnostics: RC0001–RC0006 and RC1001–RC1005
+  (`crates/reincarnate-core/src/pipeline/checker.rs`); the general IR type checker does not exist
 
 Prior art: [crescent](https://github.com/rhi-zone/crescent) (`~/git/rhizone/crescent/`) — our own Lua type checker (useful reference for type-checking algorithms and infrastructure).
 
@@ -2424,24 +2230,26 @@ review these holistically rather than fixing them piecemeal:
   initializers (`static HUMAN = new CockTypesEnum(...)`) instead of emitting a `static { }`
   block. Question: should the IR carry richer initializer info, or is this purely an emitter
   pattern-match?
-- **Instance fields on `StructDef`, static fields on `ClassDef`** — Why split? Both describe
-  class members. The split forces the emitter to cross-reference `struct_index`.
-- **`abstract_members: Vec<(String, Type, Vec<Type>, MethodKind)>`** — Unreadable tuple,
-  same problem `static_fields` had before the `StaticField` struct refactor.
+- **Instance fields in `module.types`, static fields on `ClassDef`** — Instance fields live in
+  the `TypeDecl::Object` for the instance-side TypeId (`StructDef` storage / `struct_index`
+  removed in 8d0df4ea); static fields remain on `ClassDef.static_fields`
+  (`crates/reincarnate-core/src/ir/module.rs:379`). Open question: should static fields move to
+  the `classref::Foo` `TypeDecl::Object` so both sides of a class are described by `module.types`?
 - **Flash-specific fields on engine-agnostic `ClassDef`** — `is_interface`, `interfaces`,
-  `zero_initialized`, `needs_index_signature` are Flash concepts on a core type. Law 2
-  violation? Or are these general enough to justify?
+  `is_dynamic`, `zero_initialized`, `needs_index_signature` (`module.rs:382–405`) are Flash
+  concepts on a core type. Law 2 violation? Or are these general enough to justify?
 - **cinit as `Function` with `MethodKind::StaticInit`** — Is a method body the right
   representation for class-level initialization, or should it be a distinct concept?
 
 ### IR Invariant Violations (found 2026-03-09 audit)
 
-- [ ] **`FunctionBuilder::br()` / `br_if()` don't validate arg count vs target block param count.**
-  A mismatch is silently accepted at construction time and causes index-out-of-bounds panics or
-  silent wrong-value assignments when `branch_assigns()` zips params with args during structurization.
-  Fix: add a debug-mode assertion (or always-on check) in `br()` / `br_if()` that
-  `args.len() == func.blocks[target].params.len()`. Add an IR verifier pass for catching this class
-  of error during testing.
+- [ ] **`FunctionBuilder::br()` / `br_if()` only warn on arg count vs target block param count.**
+  Since 59c4c93c a mismatch prints a `WARN` in debug builds only
+  (`crates/reincarnate-core/src/ir/builder.rs:580–620`); release builds accept it silently, and
+  there is no assertion and no IR verifier pass. A mismatch causes index-out-of-bounds panics or
+  wrong-value assignments when `branch_assigns()` zips params with args during structurization.
+  The warning text and comment also name a GML-frontend function (`compute_block_stack_depths`)
+  inside core.
 
 - [ ] **`ValueId`s are unscoped — a value from function A can be silently embedded in function B.**
   `ValueId` is a plain `u32` newtype with no function-scope binding. If a frontend accidentally
@@ -2456,191 +2264,174 @@ review these holistically rather than fixing them piecemeal:
   the field should either be serialized or the sentinel logic should be reconstructable from
   the IR itself.
 
-- [ ] **Closure support with variable capture** — The IR has
-  `MethodKind::Closure` for marking closures, and the backend can inline them
-  as `JsExpr::ArrowFunction`, but there's no mechanism for closures to capture
-  variables from the enclosing scope. Currently Twine arrows work because all
-  state is runtime-managed (`State.get`/`State.set`), so there's nothing to
-  capture. Proper closure support would need:
-  - `Op::MakeClosure { func_name, captures: Vec<ValueId> }` — creates a
-    closure binding captured values from the current scope
-  - `Function.captures: Vec<CaptureInfo>` — records which parent values
-    each closure parameter maps to
-  - Backend: when inlining, strip captured params and use parent variable
-    names directly (JS native closures handle the rest)
-  - Touches every transform pass (new Op variant requires match arms)
-
 ## Twine Frontend
-
-- [x] **Use a proper HTML parser for extraction** — Replaced `extract_tagged_blocks` and `extract_format_css` with `extract_script_style_blocks`, a tokenizer-based implementation using `html5ever`. Returns `TokenSinkResult::RawData(ScriptData/Rawtext)` on script/style start tags, so the tokenizer handles raw content exactly as a browser would — no manual closing-tag search, no cross-element contamination.
 
 - [ ] **Passage rendering strategy** — Implement `passage_rendering`
   manifest option (`auto`/`compiled`/`wikifier`). In `wikifier` mode,
   Rust emitter emits passage source as string constants instead of compiled
   functions. `auto` mode scans scripts for `Wikifier.Parser` references.
+  Not implemented (no code references `passage_rendering`). **Open question
+  (user decision):** does emitting passage source as strings for the runtime
+  Wikifier fall under the CLAUDE.md prohibition on bundling an existing
+  interpreter, or is it an accepted fallback for games that call
+  `Wikifier.Parser` themselves?
 
 ### SugarCube Runtime Errors (DOL)
 
-Two runtime errors block DOL (Degrees of Lewdity) from running:
-
-- [ ] **User script eval failure** — The emitted `__user_script_0` is ~45k
-  lines compiled into a single `new Function(...)` call. If this eval fails
-  (SyntaxError or runtime error), all subsequent `window.X = X` assignments
-  inside it are lost. `resolve("allClothesSetup")` returns `undefined` because
-  `allClothesSetup` was defined inside the eval but the eval died before
-  reaching the `window.allClothesSetup = allClothesSetup` assignment. The
-  improved error reporting in `evalCode()` (split SyntaxError vs runtime
-  errors, logged to console) should surface the root cause when run in the
-  browser — **needs testing**.
-  - Cascading failure: `get("NPCNameList")` returns `undefined` in
-    `widget_npcPregnancyUpdater` because StoryInit didn't complete.
-  - Potential fix directions: split user scripts into smaller eval chunks,
-    or identify the specific code pattern that causes the eval to fail.
-
-- [x] **Un-parenthesized single-param arrow parsing** — Fixed in `06a0dce`.
-  The parser now handles `x => expr` in addition to `(x) => expr`. DOL:
-  596 → 817 inline arrows (+221 previously broken).
+- [ ] **User script eval failure / user scripts are not translated** — Every
+  `:: JavaScript` user script is emitted as a single string constant passed to
+  `SugarCube.Engine.eval(...)` (`translate_user_script`,
+  `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs:2499`),
+  which the runtime runs via `new Function` (`eval()` in
+  `runtime/twine/ts/sugarcube/engine.ts:575`). For DoL this is ~45k lines in one
+  eval; if it fails (SyntaxError or runtime error), all subsequent
+  `window.X = X` assignments inside it are lost — `resolve("allClothesSetup")`
+  returns `undefined`, and `get("NPCNameList")` in `widget_npcPregnancyUpdater`
+  returns `undefined` because StoryInit didn't complete. `eval()` splits
+  SyntaxError vs runtime errors in its console logging (`[evalCode]` log tag) —
+  the root cause in DoL has not been observed (**needs testing in a browser**).
+  **Open question (user decision):** should Twine user scripts be translated to
+  IR like passage JavaScript (which is already parsed with oxc), or is runtime
+  eval of story JavaScript an accepted boundary? The earlier fix directions
+  ("split into smaller eval chunks", "find the failing pattern") keep the eval
+  model, which conflicts with the CLAUDE.md goal that emitted code is the
+  artifact. Phase 3 type inference and Phase B direct-call resolution below
+  depend on this answer.
 
 ### SugarCube Translator Bugs
 
 - [ ] **CRITICAL: eliminate per-function runtime service aliases** — Every exported function
-  currently emits 7 `const SugarCube_X = _rt.X;` aliasing lines at the top (DOM, Engine,
-  Input, Navigation, Output, State, Widget). These aliases are unnecessary — all call sites
+  emits one `const SugarCube_X = _rt.X;` line per stateful system module it uses
+  (`runtime/twine/ts/runtime.json:3–11` marks 9 modules stateful: Setup, State, Output,
+  Navigation, Engine, Audio, DOM, Input, Widget). Collected in
+  `crates/backends/reincarnate-backend-typescript/src/emit/imports.rs:141–151`, emitted in
+  `emit/class.rs:373–377`. These aliases are unnecessary — all call sites
   should use `_rt.State`, `_rt.Output`, etc. directly. The aliases add noise to every function,
   make diffs harder to read, and cause TypeScript to allocate extra locals for every call frame.
   Fix: emit `_rt.State.get(...)`, `_rt.Output.break()`, etc. at every call site; drop the
-  alias-emission block entirely. This is a backend emitter change (TypeScript backend, `emit.rs`
-  or the SugarCube-specific emitter).
+  alias-emission block entirely. This is a TypeScript backend emitter change.
 
-- [ ] **`_rt` parameter threading in trc (1935 errors)** — Passage functions are emitted as
-  `(_rt: SugarCubeRuntime) => void` but some callback sites (e.g. link targets, widget calls)
-  pass them without the `_rt` argument, producing TS2345 "not assignable to `() => void`".
-  Root cause: the translator threads `_rt` through passage closures but the call-site types
-  don't reflect it. Either passage callbacks must always accept `_rt` consistently, or the
-  closure form must be `() => void` with `_rt` captured from outer scope.
-
-- [x] **`radiobutton` emits 1 arg instead of 2 in trc** — Fixed in `3079adb`. Input macros
-  (`textbox`, `textarea`, `numberbox`, `checkbox`, `radiobutton`) now use `split_case_values()`
-  → `MacroArgs::CaseValues` so each arg is a discrete token. Also fixed `checkbox` arg order
-  (was `checkedValue, uncheckedValue`; SugarCube is `uncheckedValue, checkedValue`) and added
-  `...flags` rest param to handle `checked`/`autocheck` bareword flags.
+- [ ] **Multi-value `<<case>>` joined with bitwise OR** — `lower_switch_chain`
+  (`crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs:2019–2045`,
+  introduced in 6477513e) combines the per-value equality tests of a multi-value
+  `<<case a b c>>` with `self.fb.bit_or(prev, eq)`. SugarCube 2.36.1 (bundled in the DoL
+  HTML) matches a case with `this.payload[i].args.some(val => val === result)` — a logical
+  OR. Emitted DoL shows the defect: `((v280 === "alwaysBackToShopButton") | 0) | ((v280 ===
+  "color") | 0)` from `<<case "alwaysBackToShopButton" "color" ...>>`. This is the source of
+  the DoL TS2447 "`|` on booleans" errors (1610 at last count), previously misattributed to
+  game authors: the DoL source contains only 4 `) | (`, all genuine bitwise ops inside an
+  md5 helper. Fix: join with `self.fb.bool_or(prev, eq)` (`crates/reincarnate-core/src/ir/builder.rs:572`);
+  the operands are already-evaluated `cmp_eq` Bools, so non-short-circuit evaluation is
+  equivalent. Changes emit.
 
 ### SugarCube Type Inference (Root Cause of TS2571/TS18046)
 
-- [x] **Phase 1: GlobalStore/ResolveGlobalType cross-passage inference** (commit `184c090`)
-  — Registers `SugarCube.State` get/set as `GlobalStore`/`ResolveGlobalType` rules so
-  `TypeInference::build_global_types` builds a per-variable type map from all `State.set`
-  call sites across all passages. Emitter injects `as number`/`as string`/`as boolean`/
-  `as StructName` casts via `LoweringConfig::cast_narrowed_syscall_results_for`.
-  Results: TRC TS2571 27392→9635 (−65%), DoL ~96K→~53K errors.
-- [x] **Phase 2: setup inference + multi-pass global inference + use-site inference**
-  - `SugarCube.Setup` get/set as GlobalStore/ResolveGlobalType (setup.X → typed)
-  - Multi-pass Phase 3 (up to 4 iterations): propagates array element types, e.g.
-    `Naked = Struct("Object")` → `OutfitList = Array(Struct("Object"))` in 2 passes
-  - `Array(T)` cast injection in `syscall_cast_kind` so `as T[]` is emitted
-  - `Engine.resolve()` TS overloads for JS globals + SugarCube builtins
-  - **Use-site inference**: when `State.get("x")` result is used with array
-    methods (`indexOf`, `length`, `push`, …) → infer `x: Array(Dynamic)` → `unknown[]`.
-    When used in `CallIndirect(v, args)` → infer as `Function(…) → unknown`.
-  Results: TRC 0 TS2571 (was 9635), DoL 21,709 TS2571 (was ~42K).
-- [ ] **Phase 3: Struct use-site inference** (DoL 21,709 TS2571 remaining)
-  — All remaining TS2571 in DoL come from state variables that are struct-typed objects
+Phase 1 (`184c090`) and Phase 2 (`e52be15`) — GlobalStore/ResolveGlobalType
+cross-passage inference for `State`/`Setup`, array element propagation, use-site
+inference — are done. They were written against `TypeInference` and `Type::Dynamic`,
+both since removed (HM solver 485325d5; Value/InferVar split).
+
+- [ ] **Phase 3: Struct use-site inference** (DoL 21,709 TS2571 remaining as of Phase 2
+  — [unverified — needs run: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/twine/dol/reincarnate.json --filter-code TS2571`])
+  — Remaining TS2571 in DoL come from state variables that are struct-typed objects
   (e.g. `$navigation`, `$worn`) with nested property chains like `.stack.last()`.
-  These have no `State.set` call sites visible to the IR (set in user scripts via old SC1
-  `state.active.variables.x = {...}` API).
-  **Correct fix**: infer these as `Record<string, unknown>` from use-site GetField
-  accesses on non-array properties, then add further inference to narrow field types.
-  **Blocker**: `Record<string, unknown>` field accesses return `unknown`, pushing the
-  error from TS2571 to TS18046 on every subsequent property/method use.  Requires
-  multi-level struct field inference or explicit per-variable schema declarations to
-  fully eliminate.  Cannot use `Record<string, any>` (violates Law 4).
+  Producers: DoL user scripts write story variables via `V.x = {...}` and
+  `State.variables` (61 occurrences in the DoL HTML; the SC1 `state.active.variables`
+  API appears 0 times). `$worn` also has passage-level set sites
+  (`<<set $worn to clone($real_worn)>>`, many `<<set $worn.upper to ...>>`);
+  `$navigation` has no set site in the source outside user scripts.
+  **Open question:** the user-script producers are inside eval'd strings (see "User
+  script eval failure" above), so they are outside the analysed program. Unless user
+  scripts are translated, are these variables honestly `Value` (dynamic producers)? The
+  previous proposed fix — type them from use-site GetField accesses only — uses
+  consumer-only evidence, which Law 4 prohibits.
 
 ### SugarCube Bare Identifier Call Resolution
 
 - [ ] **Bare identifier calls go through Engine.resolve instead of direct dispatch** — In
   SugarCube scripts, any bare function call (`foo(args)`) is translated as
-  `Engine.resolve("foo")(args)` via `CallIndirect`.  This is wrong in two cases:
+  `Engine.resolve("foo")(args)` via `CallIndirect` (translate.rs:403–425).  This is wrong in two cases:
 
   1. **SugarCube stdlib** (`visited`, `random`, `either`, `tags`, etc.) — These should be
      translated at parse time to typed `SystemCall`s directly.  The translator already has
      all the information it needs; it just doesn't specialize on known identifier callees.
 
-  2. **Compiled game-author functions** (from `:: JavaScript` passages, `<<widget>>`
-     definitions) — These are IR functions with inferred signatures.  At link time (or in a
-     transform pass), any `SystemCall("SugarCube.Engine", "resolve", [const_string(name)])`
-     whose result feeds a `CallIndirect` should be replaced with `Op::Call(func_id, args)`
-     when `name` resolves to a known IR function.
+  2. **Compiled game-author functions** — `<<widget>>` definitions and passages are IR
+     functions. Functions defined in `:: JavaScript` user scripts are **not**: they live
+     inside the `Engine.eval` string (see "User script eval failure"). Any
+     `SystemCall("SugarCube.Engine", "resolve", [const_string(name)])` whose result feeds a
+     `CallIndirect` should be replaced with `Op::Call(func_id, args)` when `name` resolves
+     to a known IR function. [unverified] whether any bare-call target is an IR function
+     today; if not, this case has no targets until user scripts are translated.
 
-  **Current workaround**: `LoweringConfig::cast_unknown_indirect_callee` wraps the
-  `Engine.resolve` result in a function-type cast at emit time.  This suppresses TS2571 but
-  loses all argument and return type information — exactly the kind of emit-level cast that
-  masks a real inference gap.
+  **Current workaround**: `LoweringConfig::cast_unknown_indirect_callee` (enabled for Twine,
+  `emit/mod.rs:167`) wraps the `Engine.resolve` result in a function-type cast at emit time.
+  This suppresses TS2571 but loses all argument and return type information — exactly the
+  kind of emit-level cast that masks a real inference gap.
 
   **Correct fix order**:
   - Phase A: recognize stdlib identifiers in `lower_oxc_expr` → `Identifier` arm and emit
     typed `SystemCall`s (no IR changes needed). **Attempted and reverted** (commit b24f88d,
-    reverted 8f2f055, same day) — reason not recorded. Needs re-investigation before retry.
+    reverted 8f2f055, same day). Reason (session transcript `75196e96-…jsonl`): after a
+    fresh emit DoL went from 0 to 14,047 errors — `lower_stdlib_call` built all args before
+    deciding whether the name was stdlib, so non-stdlib calls built their args twice and
+    corrupted translator temp state; separately 1,697 TS2571 appeared on
+    `new (Engine.resolve("DateTime"))()`. Reverted as "too many issues to patch
+    incrementally".
   - Phase B: add a link/transform pass that resolves `Engine.resolve(name) → CallIndirect`
-    to `Op::Call` for all names present in the module's function table. **Blocked on Phase A.**
+    to `Op::Call` for all names present in the module's function table. **Blocked on Phase A**
+    (and see case 2 scope above).
   - Phase C: remove `cast_unknown_indirect_callee` once Phase A+B cover all cases in DoL/TRC;
     remaining genuine unknowns (`globalThis` functions not in IR) are the only legitimate
     remaining use of Engine.resolve.
 
 ### SugarCube Type Emission Bugs (DoL)
 
-- **`never[]` errors in DoL (game author errors)** — `[][_namecontroller] = x` (writing
-  to a throw-away empty array literal), `[].pushUnique(...)`, `[].pluck(...)`, and
-  `traits: never[]` from TypeScript's union inference on inline push args with empty
-  `traits: []` in objects with inconsistent shapes. All are game author bugs in the original
-  SugarCube source — reincarnate faithfully reproduces them. No fix warranted.
+- **`never[]` errors in DoL** — previously attributed to game-author bugs (`[][_namecontroller]
+  = x`, `[].pushUnique(...)`, `[].pluck(...)`, `traits: never[]` from inconsistent object
+  shapes). [unverified] The cited `[][...]`, `[].pushUnique` and `[].pluck` patterns appear 0
+  times in the DoL source and in the current output; `.pluck` calls in the source are on
+  non-empty literals. The "game author bug, no fix warranted" verdict is unsupported until
+  the actual sites are identified
+  [needs run: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/twine/dol/reincarnate.json --filter-message "never[]" --examples -1`].
 
-- **`Property '0'/'1' does not exist on type '{}'`** — `Record<string, unknown>`
-  object literal annotation makes field reads return `unknown`; null-check narrowing then
-  produces `{}`, and `{}[numeric]` is TS7053. Root cause: same as TS2571 below (no type
-  inference for story variables). Will be resolved by the type inference pass.
-
-- [x] **jQuery `@types` missing in DoL runtime** — Already in `dev_dependencies` in `runtime.json`; was a stale entry.
+- **`Property '0'/'1' does not exist on type '{}'`** — originally explained as the
+  `Record<string, unknown>` object-literal annotation making field reads `unknown`. That
+  mechanism is gone: eccac0e7 switched the TS backend to `Record<string, any>`
+  (`ast_printer.rs:703,732,1086`; `types.rs:32`) — itself an `any` emission (see
+  "Eliminate `any`"). [unverified — needs run whether any of these errors remain:
+  `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/twine/dol/reincarnate.json --filter-message "does not exist on type '{}'" --examples -1`]
 
 ### SugarCube Remaining Stubs
 
 - [ ] **Scripting.parse()** — Returns code unchanged (identity function).
 - [ ] **L10n.get()** — Returns key as-is. Low impact.
 - [ ] **SimpleAudio.select()** — AudioRunner returned is a no-op stub.
-- [ ] **Engine.forward()** — No-op (deprecated in SugarCube v2).
-- [x] **SCEngine.clone()** — Fixed in `8e17415`. `clone(x)` now rewrites to standalone pure function import; was emitted as `SCEngine.clone(x)` method call. Eliminated 643 TS2339 errors.
-- [x] **SCEngine.iterate() / iterator_has_next() / iterator_next_value() / iterator_next_key()** — Fixed in `8e17415`. Same fix; standalone pure function imports. Eliminated ~969 TS2339 errors.
-- **TS2447 `|` on booleans** (1610 errors in DoL) — DoL game authors use `|` where they meant `||`: `(v === "Kylar") | (v === "Bailey")`. This is a **game author error** in the original source. Reincarnate correctly emits the game's code. These errors are expected and no fix is appropriate — changing `|` to `||` would alter semantics, and any other suppression would hide a real bug in the game.
+- [ ] **Engine.forward()** — No-op (`engine.ts:282`). Not deprecated: SugarCube 2.36.1 defines
+  `forward` as `engineGo(1)` (moves forward one moment in history).
 
 ### SugarCube oxc Parse Errors
 
-Status: DoL 290→4, TRC 974→0. Fixed: default-to-Raw, LinkTarget, preprocessor context
-(identifiers, property names, object literals), HTML entity decoding (html-escape crate),
-UTF-8 preservation in preprocessor, template literal `${...}` preprocessing, `<<run>>`
-statement parsing, trailing comma stripping in case values.
+Status as of last measurement: DoL 290→4, TRC 974→0 [unverified — needs run: emit DoL and
+count "oxc parse error" warnings on stderr]. Fixed: default-to-Raw, LinkTarget, preprocessor
+context (identifiers, property names, object literals), HTML entity decoding (html-escape
+crate), UTF-8 preservation in preprocessor, template literal `${...}` preprocessing, `<<run>>`
+statement parsing, trailing comma stripping in case values, `settings.x`/`setup.x` and
+`[[...]]` case tokens (de9c32bc).
 
-- [ ] **`settings.x` / `setup.x` in `<<case>>` args** — SugarCube's `parseArgs()`
-  evaluates `settings.x` and `setup.x` barewords via `evalTwineScript()`, not as string
-  constants. Currently falls through to `Bareword` in `classify_case_token`.
-
-- [ ] **`[[...]]` SquareBracket token in `<<case>>` args** — SugarCube converts `[[text|passage]]`
-  in arg position to a link object. Currently not handled by `classify_case_token` at all.
-  Rare in practice as a case value (object identity comparison with `===` would never match).
-
-- [ ] **`parseArgs()` semantics for media/audio macros** — When `<<audio>>`, `<<playlist>>`,
-  `<<cacheaudio>>`, `<<track>>` etc. are eventually lowered to the platform audio layer, their
-  args must use `parseArgs()` token semantics (discrete values: track ID, command string, volume)
-  not the full-expression path. Currently fall to `Raw` which is safe but means audio is not
-  preserved in output.
-
-- [x] **CRITICAL: Extract `Macro.add()` from JavaScript passages** — Implemented in
-  `sugarcube/custom_macros.rs`. Scanner extracts block/self-closing kind (`tags:` property)
-  and `skipArgs: true` semantics. Registry built from user scripts before passage parsing.
-  Custom entries shadow built-ins (DoL redefines `button`, `link`). Dynamic registrations
-  (variable names) skipped silently. No `<<switch>>` override exists in DoL.
-
-- [x] **CRITICAL: `assets/styles/user_0.css` for DoL contains JavaScript** — Fixed in `57e02a9`.
-  `extract_tagged_blocks` preferred `</script>` unconditionally over `</style>`, so the user
-  stylesheet block captured 1.5 MB of JS. Fix: pick whichever closing tag appears first.
+- [ ] **Audio macros receive their whole argument string as one argument** — `<<audio>>`,
+  `<<cacheaudio>>`, `<<masteraudio>>`, `<<playlist>>`, `<<createplaylist>>` etc. get
+  `MacroArgs::Raw` from the parser, and `lower_audio_macro`
+  (`crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs:2199–2203`) lowers
+  them via `collect_macro_args`, which turns `Raw(s)` into a single `const_string(s.trim())`
+  (translate.rs:2293–2298). The runtime takes discrete arguments
+  (`runtime/twine/ts/sugarcube/audio.ts`: `cacheaudio(name, ...sources)` :42,
+  `audio(name, action, ...args)` :48, `masteraudio(action, ...args)` :114,
+  `playlist(name, action)` :157), so e.g. `<<audio "x" play>>` becomes
+  `audio("\"x\" play")` and silently warns "track not found". In the SugarCube 2.36.1 bundle
+  these macros have no `skipArgs`, so they use `parseArgs()` token semantics (discrete values:
+  track ID, command string, volume). Fix: route them through the `split_case_values()` →
+  `MacroArgs::CaseValues` path already used for case values and input macros. Changes emit.
 
 ### Harlowe Correctness Bugs
 
@@ -2650,44 +2441,25 @@ statement parsing, trailing comma stripping in case values.
   reference. Need to verify `$dm's (it)` translates correctly in lambda context
   (should produce `get_property(dm, it)`).
 
-- [x] **`(sorted:)` via-lambda `its X` and implicit any (rogue-time-agent, 1 error)** —
-  Two bugs: (1) `its year` was parsed as `Ident("its")` → `const_string("its")` instead
-  of `Possessive(It, "year")`. Fixed in `expr.rs`: `its` desugars to `it's`. (2) `sorted`
-  was in `is_predicate_op` causing `infer_param_types: true` on the via-lambda, but
-  `Collections.sorted` takes `...args: unknown[]` so TS can't infer the item type → TS7006.
-  Fixed by removing `sorted` from `is_predicate_op`. rogue-time-agent: 1 → 0 errors.
-
 - [ ] **Unreachable code after `(goto:)`/`(stop:)` (equivalent-exchange, 8 errors)** —
   Code emitted after `goto`/`stop` IR returns is flagged as TS7027 unreachable by
   TypeScript. The structurizer or emitter should suppress statements following a
   guaranteed-terminating call. Alternatively, the frontend should mark blocks after
   unconditional goto/stop as dead and DCE should prune them.
-
-- [ ] **TS2304 `vNNNN` across Dispatch case boundaries (DoL, 1501 errors)** —
-  Values (e.g., `iterate()` results) are declared in one `case {}` block of a
-  Dispatch/switch and used in a sibling `case {}`. TypeScript sees them as
-  undeclared because each case is a separate block scope. Repro: `v5242` declared in
-  case 742 (`const v5242 = iterate(...)`) used in case 745 (`iterator_next_value(v5242)`).
-  Fix: during Dispatch emission, detect values defined in one case but referenced in
-  another, and hoist their declarations (without init, with `Assign` at definition site)
-  to before the switch statement — same approach as `block_params_preamble()`.
+  [unverified — needs run: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/twine/equivalent-exchange/reincarnate.json --filter-code TS7027`]
 
 - [ ] **Unresolved temp vars / used-before-assigned (equivalent-exchange, DoL)** —
-  Two related TS errors from temp var scoping gaps:
+  Two related TS errors from temp var scoping gaps. Note: DoL is SugarCube, not Harlowe;
+  for SugarCube, `init_temp_vars_from_state` (translate.rs:2414) now seeds temps from State
+  in block0 and ca0e7c29 addressed closure captures. The `_args`-without-`let` sub-case was
+  fixed by the non-block-param `VarDecl` path in `emit_or_inline` (6eadd380;
+  `crates/reincarnate-core/src/ir/linear/emit.rs:1090–1105`).
+  [unverified — needs run whether the rest remains: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/twine/dol/reincarnate.json --filter-code TS2304,TS2454 --examples -1`, and the same for equivalent-exchange]
   - **TS2304 "Cannot find name `_x`"** — `_enemycockz`/`_cockz` (equivalent-exchange),
     `_swarmamounts`/`_arrayClothes`/`_clothing` (DoL): temp vars referenced in passage
     bodies but not declared in scope at the reference site. Likely a closure capture
     ordering problem — the lambda captures the var before its alloc is visible.
     Also: `_slot`/`_tentacleColour`/`_ii`/`_outfit`/`_kylar`/`__part` etc. (21 errors).
-  - **Root cause for `_args = State.get("_args")` without `let` (TS2304)** —
-    When a single-store alloc has 2+ loads (e.g. `_args` loaded in both a display
-    expression and an if condition), after single-store promotion the stored value (v1)
-    gets use_count >= 2. `emit_or_inline(v1, count≥2)` takes the `Assign` path +
-    adds to `referenced_block_params`. But v1 is NOT a block param, so
-    `collect_block_param_decls` never emits `let _args;`. Fix: in `emit_or_inline`,
-    when count >= 2 AND value has a name AND is not yet in referenced_block_params,
-    emit `VarDecl { name, init: Some(expr) }` (not bare Assign). Track that the
-    first emission was a VarDecl so subsequent uses just reference the name.
   - **TS2454 "Variable `_x` used before being assigned"** — `_hooks`/`_them` (DoL):
     var IS declared (hoisted by `hoist_allocs()`) but has no initializer, and a code
     path reaches the use before the `(set:)` assignment. Fix: initialize hoisted allocs
@@ -2703,91 +2475,21 @@ statement parsing, trailing comma stripping in case values.
   in a comparison that TypeScript rejects. Observed in the-national-pokedexxx (TS2363)
   and equivalent-exchange line 44703 (TS2367: `boolean` vs `number`). Game author errors
   in the original source. No fix warranted.
+  [unverified — attribution to game authors not re-checked; needs run: `--filter-code TS2363,TS2367` on the-national-pokedexxx and equivalent-exchange]
 
-- [x] **Temp variable block-scope leak** — Fixed in `62bcd79`. Harlowe temp vars (`_var`) have
-  passage-level scope, but `Op::Alloc` was placed inside nested blocks producing block-scoped `let`.
-  Fix: `Function::hoist_allocs()` moves all allocs to the entry block before structurize. Resolved
-  `_twelve` (artifact), `_sex`/`_victory` (equivalent-exchange).
+### Harlowe DOM Fidelity — `tw-*` Custom Elements
 
-- [x] **Backtick verbatim spans not handled in parser** — Fixed in `cfb1796`.
-  Parser now handles backtick-delimited verbatim spans; `]` inside backticks
-  no longer closes hooks. arceus-garden: 203 → 3 unknown_macro calls.
+All structural, content, dialog and transition `tw-*` elements are implemented in
+`runtime/twine/ts/harlowe/*.ts`; format CSS is extracted to
+`assets/styles/format_harlowe.css` and the Harlowe scaffold uses a `<tw-story>` root.
 
-- [x] **`is ... or ...` shorthand not expanded** — Fixed in `d4bcf29`.
-  `maybe_distribute_comparison()` wraps bare values in matching comparison
-  when `or`/`and` follows `is`/`is not`.
-
-- [x] **Changer `+` composition emits JS `+`** — Fixed in `155af06`.
-  All Harlowe `+` routed through `Harlowe.Engine.plus()` runtime call
-  which dispatches by type (changers, arrays, datamaps, numbers).
-
-- [x] **`it` in `(set:)` context** — Fixed in `5223050`. Confirmed via
-  Harlowe source (`setIt()` calls `.get()` on target VarRef): `it` inside
-  `(set:)` refers to the target variable's current value. `set_target` field
-  on TranslateCtx substitutes `It` with a read of the target variable.
-  arceus-garden: 244 `get_it()` calls → 0.
-
-- [x] **Missing macros** — `(obviously)` was prose misparsed as macro (parser
-  fix: require colon). `(forget-undos:)` implemented in engine.ts + state.ts.
-
-### Harlowe Output Quality
-
-- [x] **Text coalescing** — Fixed in `66ade45`. New `coalesce_text_calls`
-  AST pass merges adjacent string-literal text() calls into a single call.
-  arceus-garden: 2,974 → 1,874 text() calls (-37%), 16,329 → 15,429 lines.
-
-### Harlowe Performance
-
-- [x] **O(n²) AST pass regression (12x → 2.4x)** — The declarative content
-  tree refactor created more AST statements, exposing O(n²) behavior in
-  `fold_single_use_consts` and `narrow_var_scope`. Both used a
-  one-at-a-time loop pattern (scan body per candidate). Fixed with batch
-  passes that precompute variable reference counts in one O(n) pass.
-  arceus-garden: 1.1s → 0.22s (release). Remaining 2.4x vs baseline is
-  from higher statement count (content-as-values), not algorithmic.
-
-### Harlowe DOM Fidelity — Missing `tw-*` Custom Elements
-
-Format CSS is now extracted from `<style title="Twine CSS">` in the story HTML
-and emitted as `assets/styles/format_harlowe.css`. Scaffold uses `<tw-story>`
-root for Harlowe (SugarCube keeps `<div id="passages">`).
-
-**Structural (done):**
-- [x] `<tw-story>` — root container (scaffold)
-- [x] `<tw-passage>` — wraps current passage (navigation.ts, `tags` attribute)
-- [x] `<tw-sidebar>` — sidebar with undo/redo (navigation.ts)
-- [x] `<tw-icon>` — clickable sidebar icons (navigation.ts)
-
-**Content (done):**
-- [x] `<tw-link>` — clickable links (context.ts)
-- [x] `<tw-broken-link>` — links to nonexistent passages (context.ts)
-- [x] `<tw-hook>` — changer-styled content wrapper (context.ts `styled()`)
-- [x] `<tw-expression>` — macro output wrapper (context.ts `live()`)
-- [x] `<tw-collapsed>` — collapsed whitespace sections (context.ts `collapse()`)
-- [x] `<tw-align>` — aligned content (context.ts `align()`)
-- [x] `<tw-consecutive-br>` — consecutive line break normalization (context.ts `br()`)
-- [x] `<tw-include>` — embedded passage content via `(display:)` (context.ts)
-
-**Content (done — macro support added, untested against real games):**
-- [x] `<tw-verbatim>` — raw/verbatim text via `(verbatim:)` changer (context.ts)
-- [x] `<tw-enchantment>` — enchanted element wrapper via `(enchant:)`/`(enchant-in:)` (engine.ts)
-- [x] `<tw-columns>` / `<tw-column>` — column layout via `(columns:)`/`(column:)` (engine.ts, context.ts)
-- [x] `<tw-meter>` — progress meter via `(meter:)` (engine.ts)
-- [x] `<tw-colour>` — color swatch display in `printVal` (context.ts)
-
-**Dialog system (done — untested against real games):**
-- [x] `<tw-dialog>` — modal dialog container via `(dialog:)` (engine.ts)
-- [x] `<tw-backdrop>` — dialog backdrop overlay (engine.ts)
-- [x] `<tw-dialog-links>` — dialog close link container (engine.ts)
-
-**Content (done — transition wrapping):**
-- [x] `<tw-transition-container>` — wraps hook children when `(transition:)` changer is applied (context.ts)
-
-**Testing:** None of the 21 current test games use these macros. To verify
-correctness, find a Harlowe game on IFDB/itch.io that exercises these macros
-and add it to `~/reincarnate/twine/`.
-
-**CSS animation keyframes:** Now extracted from format CSS (no runtime injection).
+- [ ] **Verify macro-driven elements against real games** — `<tw-verbatim>`,
+  `<tw-enchantment>`, `<tw-columns>`/`<tw-column>`, `<tw-meter>`, `<tw-colour>`,
+  `<tw-dialog>`/`<tw-backdrop>`/`<tw-dialog-links>`, `<tw-transition-container>` were added
+  without being exercised against real games. The corpus already uses them (counts inside
+  `<tw-storydata>`): artifact — `(enchant:)` 173, `(meter:)` 430; rogue-time-agent —
+  `(dialog:)` 6; the-outlands-anchor-horizons — `(enchant:)` 36, `(verbatim:)` 1;
+  `(transition:)` appears in most Harlowe games. Verify output against those.
 
 **Error/debug (skip):** `tw-error`, `tw-debugger`, `tw-eval-*`, etc.
 
@@ -2797,318 +2499,186 @@ and add it to `~/reincarnate/twine/`.
 
 ## Codebase-Wide Correctness Audit — 2026-03-15
 
-Five parallel audit tracks run against the full codebase. Findings documented below; fixes come after the full picture is clear.
+Five parallel audit tracks run against the full codebase. Open findings below; resolved items
+removed in the 2026-10-17 re-audit (resolving commits cited in that commit's message).
 
 ---
 
-### Track 1: Silent Stubs — New Findings (62 undocumented) — partial fix in 00dffe5
+### Track 1: Unimplemented runtime functions (throw)
 
-All functions below silently return `0`, `false`, `""`, or `-1` without throwing, hiding missing
-functionality. Per CLAUDE.md: "implement fully or throw — never stub silently."
+Re-audit 2026-10-17: every function below now throws `"<name>: not yet implemented"`
+(`runtime/gamemaker/ts/gamemaker/runtime.ts`; the last silent ones converted in 00dffe5b), so
+the silent-stub violation is gone. What remains is unimplemented functionality.
 
-**Layer system** (`runtime.ts`):
-- [ ] `layer_get_x`, `layer_get_y` — return `0` (no layer state tracking)
-- [ ] `layer_depth` — returns `0` (getter side; setter side exists)
-- [ ] `layer_exists` — always `false`
-- [ ] `layer_vspeed` — returns `0` for query
-- [ ] `layer_background_sprite` — returns `-1` for query
-- [ ] `layer_get_depth` — returns `0`
-- [ ] `layer_get_visible` — always `true`
-- [ ] `layer_x`, `layer_y` — return `0` for query
+**Layer system:** `layer_get_x`, `layer_get_y` (:3169–3170), `layer_depth` (:3171),
+`layer_exists`, `layer_vspeed`, `layer_background_sprite` (:3433–3435), `layer_get_depth`,
+`layer_get_visible` (:3819–3820), `layer_x`, `layer_y` (:3822–3823)
+- [ ] implement (needs layer state tracking)
 
-**Tile system** (`runtime.ts`):
-- [ ] `tile_layer_find` — returns `-1` (no tile layer query)
-- [ ] `tile_get_x`, `tile_get_y` — return `0`
-- [ ] `tile_exists` — always `false`
-- [ ] `tile_add` — returns `-1` (tile creation not implemented)
+**Tile system:** `tile_layer_find` (:4663), `tile_get_x`, `tile_get_y`, `tile_exists`
+(:4668–4670), `tile_add` (:4672)
+- [ ] implement
 
-**Camera system** (`runtime.ts`):
-- [ ] `camera_get_view_angle` — returns `0`
-- [ ] `camera_get_view_speed_x`, `camera_get_view_speed_y` — return `-1`
-- [ ] `camera_get_view_target` — returns `-4` (GML noone sentinel, not the actual target)
-- [ ] `view_get_surface_id` — always `-1`
+**Camera system:** `camera_get_view_angle` (:4975), `camera_get_view_speed_x`,
+`camera_get_view_speed_y` (:4980–4981), `camera_get_view_target` (:4983),
+`view_get_surface_id` (:4994)
+- [ ] implement
 
-**Joystick input** (`runtime.ts`):
-- [ ] `joystick_check_button` — always `false`
-- [ ] `joystick_xpos`, `joystick_ypos` — return `0` (wrong; axes should return −1..1)
-- [ ] `joystick_exists` — always `false`
-- [ ] `joystick_direction` — returns `0`
-- [ ] `joystick_pov` — returns `-1`
-- [ ] `joystick_has_pov` — always `false`
+**Joystick input:** `joystick_check_button`, `joystick_xpos`, `joystick_ypos`,
+`joystick_exists`, `joystick_direction`, `joystick_pov` (:4645–4650), `joystick_has_pov` (:4704)
+- [ ] implement
 
-**Path system** (`runtime.ts`):
-- [ ] `path_exists` — always `false` (contradicts `path_add` which creates paths)
-- [ ] `path_end` — empty no-op (path system nonfunctional)
+**Path system:** `path_exists` (:3108), `path_end` (:3430)
+- [ ] implement
 
-**Particles** (`runtime.ts`):
-- [ ] `part_particles_count` — returns `0` (see also Track 5 for arity mismatch)
+**Particles:** `part_particles_count` (:4951)
+- [ ] implement
 
-**Background / sprite / font info** (`runtime.ts`):
-- [ ] `background_get_width`, `background_get_height` — return `0`
-- [ ] `os_get_info` — returns `{}` (empty object)
-- [ ] `font_get_info` — returns `{}` (empty object)
-- [ ] `sprite_get_info` — returns `{}` (empty object)
-- [ ] `font_get_texture` — returns `-1`
-- [ ] `sprite_get_speed_type` — returns `0`
+**Background / sprite / font info:** `background_get_width`, `background_get_height`
+(:4640–4641), `os_get_info` (:4902), `font_get_info`, `font_get_texture` (:5008–5009),
+`sprite_get_info`, `sprite_get_speed_type` (:5011–5012)
+- [ ] implement
 
-**Command-line parameters** (`runtime.ts`):
-- [ ] `parameter_count` — always `0` (no URL/launch arg parsing)
-- [ ] `parameter_string` — always `""` (see also Track 5 for arity mismatch)
+**Command-line parameters:** `parameter_count`, `parameter_string` (:3357–3358)
+- [ ] implement
 
-**Skeleton / Spine** (`runtime.ts`):
-- [ ] `skeleton_animation_get` — returns `""` (Spine animation system not implemented)
+**Skeleton / Spine:** `skeleton_animation_get` (:5037)
+- [ ] implement
 
-**Sprite creation** (`runtime.ts`):
-- [ ] `sprite_add` — returns `-1` silently (sprite loading from URL not implemented);
-  callers that use the returned sprite ID will silently operate on an invalid handle
+**Sprite creation:** `sprite_add` (:3779)
+- [ ] implement (sprite loading from URL)
 
-**Extension stubs** (`runtime.ts`):
-- [ ] `extension_stubfunc_real`, `extension_stubfunc_string` — generic fallbacks that silently
-  return `0`/`""` for ALL missing extension functions; callers cannot detect the stub fired
+**Extension stubs:** `extension_stubfunc_real`, `extension_stubfunc_string` (:4710–4711)
+- [ ] generic fallbacks for missing extension functions; now throw
 
 ---
 
-### Track 2: Type Looseness — `any` Is Never Acceptable — draw.ts/fontLookups/colorFontCache fixed in 00dffe5
+### Track 2: Type Looseness — `any` Is Never Acceptable
 
-Per CLAUDE.md: "`any` in emitted TypeScript or runtime code is never acceptable — use specific types,
-`unknown`, union types, or generics." Every `any` below is either a bug to fix or requires a
-documented design decision about why `unknown` + narrowing is genuinely unworkable.
+Per CLAUDE.md Law 4: no type escape. Every `any` below is open.
 
-**GML `draw.ts` — inference gaps:**
-- [ ] `tex: any` in `getCachedColorFont()` → define `TextureInfo` interface
-  `{ src: { x: number; y: number; w: number; h: number }; dest: { w: number; h: number } }`
-- [ ] `color as any` for color-keyed array indexing in `colorFontCache` →
-  use `Map<number, ImageBitmap>` to eliminate the cast
-- [ ] `(tc as any).width` / `(sheet as any).width` → use a type guard or explicit union
+**GML `input.ts` event dispatch:**
+- [ ] `(obj as any)[id]` / `(obj as any)[id]()` still at `runtime/gamemaker/ts/gamemaker/input.ts:216–217`
+  (the earlier "typed intermediate variable" fix covered other sites, not this one).
 
-**GML `draw.ts` / `runtime.ts` — fixed in 00dffe5 / 34f5824:**
-- [x] `fontLookups: Map<number, any>[]` → `Map<number, FontGlyph>` (`FontGlyph` interface defined)
-- [x] `colorFontCache: ImageBitmap[][]` → `Map<number, ImageBitmap>[]`
-- [x] `(inst as any)[field]` → `(inst as unknown as Record<string, unknown>)[field]` (internal casts)
-- [x] `(obj as any)[id]()` event dispatch → typed intermediate variable
+**GML `runtime.ts` `getInstanceField`/`getAllField`:**
+- [ ] **Open question.** 77b5782d (2026-04-12) changed both to return `unknown`
+  (`runtime.ts:970`, `:999`) and made the emitter inject `as <type>` casts at each call site
+  (`crates/reincarnate-core/src/ir/linear/emit.rs`, `crates/backends/reincarnate-backend-typescript/src/emit/mod.rs`).
+  That resolution is itself a cast, which Law 4 prohibits ("no cast … is correct"). Open:
+  is the call-site as-cast acceptable, or must field reads carry the solved field type through
+  the IR so no cast is needed (and if so, by what mechanism)?
 
-**GML `runtime.ts` `getInstanceField`/`getAllField` — blocked on emitter:**
-- [ ] `getInstanceField(cls, field): any` → should be `getInstanceField<T = unknown>(cls, field): T`
-  Requires the GML backend emitter to generate `rt.getInstanceField<FieldType>(cls, field)`
-  or `rt.getInstanceField(cls, field) as FieldType` at each call site, using the IR type
-  of the assigned value. Without this, changing to `unknown` causes ~1110 TS18046 in
-  emitted Dead Estate code (every `const x = rt.getInstanceField(...)` → `x.field` fails).
-  Current state: returns `any` with a TODO comment; internal implementation uses `Record<string, unknown>`.
-- [ ] `getAllField(field): any` — same emitter gap.
-
-**GML `instance.ts`:**
-- [x] `getInstanceField(…): any`, `setInstanceField(…, value: any)` → `unknown`
-- [x] `withInstances<T>(…, callback: (inst: T) => any): any` → callback return `unknown`, outer `unknown`
-
-**Flash `amf.ts` — serialization:**
-- [x] `readValue(ba: ByteArray): any` → `unknown`; `objects: any[]` → `unknown[]`
-
-**Flash `xml.ts` — E4X:**
-- [x] `escapeAttribute(value: any)` → `unknown`; `checkFilter(value: any): any` → `(value: unknown): unknown`
-
-**Flash `events.ts` — covariance workaround:**
-- [~] `listener: (event: any) => void` — `any` is REQUIRED here. TypeScript's strict function
-  type checking (`strictFunctionTypes`) makes parameter types contravariant for function literals.
-  `(event: MouseEvent) => void` is NOT assignable to `(event: Event) => void` or
-  `(event: unknown) => void`. The only option that accepts typed AS3 handlers without TS2345 is
-  `any`. Verified experimentally: changing to `unknown` causes ~191 new errors in Flash CC.
-  Fix requires either generics (loses ability to store heterogeneous listeners in a Map) or
-  living with `any` on the parameter. The comment in events.ts now explains this correctly.
+**Flash `events.ts` / `platform/input.ts` — listener parameter `any`:**
+- [ ] **Open question.** `runtime/flash/ts/flash/events.ts:26,29,38,49,70` and
+  `runtime/flash/ts/flash/platform/input.ts:12,20` use `listener: (event: any) => void`.
+  The earlier justification here ("`any` is REQUIRED … the only option") is wrong: per the
+  TypeScript 2.6 release notes, `strictFunctionTypes` applies to all function types *except
+  those originating in method or constructor declarations*, so a listener declared with
+  method syntax is checked bivariantly and accepts `(e: MouseEvent) => void` without `any`.
+  (Measured earlier: changing to `unknown` as a function-type parameter caused ~191 Flash CC
+  errors — that measurement stands; it does not show `any` is the only option.) Open:
+  method-signature bivariance (no `any`, but still unsound), per-event-type generics, or
+  another typing — user's call given Law 4.
 
 **Flash `utils.ts`:**
-- [x] `asType<T>(value, type): T | null` — changed from `any` return to generic `{ prototype: T }`
-  constraint + `T | null` return. Now surfaces ~186 AS3 null-safety bugs in Flash CC (game-author
-  bugs: unguarded `as` casts that could NPE at runtime — 103 TS2531, 69 TS2322, 17 TS2345).
-  Flash CC error count: 18 → 204.
-- [ ] `cachedBind<T extends (...args: any[]) => any>` — `any[]` is the accepted TypeScript idiom
-  for generic higher-order function constraints; return type could be improved to `Parameters<T>`.
+- [ ] `cachedBind<T extends (...args: any[]) => any>` (`utils.ts:26`) — `any[]` in the generic
+  constraint; return type could be improved to `Parameters<T>`.
 
-**Harlowe `engine.ts` / `context.ts` — story variables:**
-- [x] `get(name: string): any` / `set(name: string, value: any)` → `unknown`
-- [x] `Changer.args: any[]` → `unknown[]`
-- [x] `printVal(v: any): Node` → `v: unknown`
-- [x] `plus(a: any, b: any): any` / `minus(a: any, b: any): any` → `(a: unknown, b: unknown): unknown`
-
-**SugarCube `extensions.ts` — prototype extensions:**
-- [x] `Array.prototype.delete(...items: any[])` → `...items: unknown[]`
-
-**SugarCube `state.ts` / `engine.ts` / `wikifier.ts`:**
-- [x] All `any` types replaced: storyVars/tempVars → `Record<string, unknown>`, clone/iterate/ushr/
-  instanceof_/evalJavaScript/resolve params and returns → `unknown`, parseMacroArgs → `unknown[]`
-
-**Flash `iterator.ts` / `class.ts` / `object.ts` / `scope.ts` / `globals.d.ts`:**
-- [x] hasNext/nextValue/getSuper/callSuper/construct/deleteProperty etc. obj/params → `unknown`
-- [x] getOuterScope(): any → `typeof globalThis`; newActivation value: any → `unknown`
-- [x] trace ...args: any[] → `unknown[]`
-
-**Flash `net.ts` / `text.ts` / `media.ts` / `ui.ts` / `desktop.ts` / `text/ime.ts`:**
-- [x] URLLoader._data: string|ArrayBuffer|null; SharedObject._data: Record<string,unknown>
-- [x] IDynamic* params: unknown; FileReference.save data: unknown
-- [x] registerFont(fontClass: new()=>Font); Sound/Video params: unknown
-- [x] Keyboard index: number; registerCursor: unknown; IFilePromise.reportError: unknown
-- [x] updateComposition attributes: unknown[]
-
-**Flash remaining `any` — documented design decisions:**
-- [~] `DrawCommand.args: any[]` — renderer reads per-command-kind at specific indices;
-  proper fix is a tagged union per command kind. Not done.
-- [~] `Sprite/MovieClip [key: string]: any` — AS3 dynamic classes; TypeScript index signatures
-  with `unknown` interact poorly with declared properties; not changed.
-- [~] `platform/input.ts` listener `(e: any) => void` — same covariance as events.ts.
-  `(e: MouseEvent) => void` NOT assignable to `(e: Event) => void` in strict mode.
-
-Flash CC error count: 18 → 209 (186 from asType null-safety, ~5 from net/ui/iterator changes).
-All new errors are game-author type violations (unguarded `as` casts, untyped property access).
+**Flash remaining `any`:**
+- [~] `DrawCommand.args: any[]` (`display.ts:52–60`) — renderer reads per-command-kind at
+  specific indices; proper fix is a tagged union per command kind. Not done.
+- [~] `Sprite/MovieClip [key: string]: any` (`display.ts:762`, `:835`) — AS3 dynamic classes;
+  TypeScript index signatures with `unknown` interact poorly with declared properties; not changed.
 
 ---
 
-### Track 3: Platform Bypass — Refined Counts
+### Track 3: Platform Bypass — re-audit 2026-10-17
 
-Already documented in the "Platform Interface Redesign" section above. Precise counts from 2026-03-15 audit:
-- localStorage: **28** sites (25 in `runtime.ts`, 3 in `storage.ts`) — previously estimated 15+
-- `navigator.*`: **11** sites — previously estimated 6+
-  (includes `navigator.language`, `navigator.onLine`, `navigator.clipboard`)
-- `document.*`: **12** sites — previously estimated 20+
-  (title, fullscreen, createElement×4, body.appendChild, hasFocus)
-- `performance.now()` / `Date.now()`: **6** sites — previously 3
-  (also `Date.now()` in randomize + `get_timer`)
-- `fetch()`: **1** site (`buffer_load_async`)
-- `new Image()`: **1** site (module-level `loadImage`)
-- `setTimeout()`: **1** site (`buffer_load_async`) — not previously counted separately
+See "Platform Interface Redesign". 2026-03-15 counts are superseded. Current non-comment sites
+in `runtime/gamemaker/ts/gamemaker/*.ts`:
+- localStorage: 0 (routed through `shared/platform/persistence.ts`, 7fd6db33)
+- `navigator.*`: 0 (moved to `shared/platform/system.ts` / `input.ts`, 2e815825, 0586af86)
+- `performance.now()` / `Date.now()`: 0
+- `document.*`: 5 — `runtime.ts:1372` (capture canvas), `:2138` (`window_get_fullscreen` reads
+  `document.fullscreenElement` directly although `shared/platform/window.ts` exists), `:3574`,
+  `:3577` (video element), `:3772` (temp canvas)
+- `fetch()`: 1 (`runtime.ts:2871`, `buffer_load_async`)
+- `setTimeout()`: 1 (`runtime.ts:2891`)
+- `new Image()`: 1 (`runtime.ts:15`, module-level `loadImage`)
 
-No new bypass categories found. Root causes:
-1. `storage.ts` uses localStorage in module-level functions — needs `GameRuntime` ref plumbed through
-2. Gamepad state queried live from `navigator` instead of reading cached `InputState`
-3. No `WindowState` platform abstraction exists yet for title/fullscreen/video/download operations
-
----
-
-### Track 4: Law Violations — New Finding — fixed in 00dffe5
-
-**`FrontendOutput.extra_passes` — Law 1 design tension (not previously in TODO.md)**
-
-- [ ] `FrontendOutput.extra_passes: Vec<Box<dyn Transform>>` in
-  `crates/reincarnate-core/src/pipeline/frontend.rs:36` creates a tension with Law 1.
-  Frontends inject engine-specific IR transform passes that run inside the pipeline — the
-  pipeline's behavior is controlled by the frontend pass list, not solely by IR content.
-
-  This is a real design tradeoff: frontends legitimately need to define engine-specific IR
-  rewrites (e.g. `GmlLogicalOpNormalize`, `GmlBoolArithCoerce`) that only make sense given
-  source-language semantics. The alternative — encoding all pass-selection logic via
-  `LoweringConfig` flags in core — gives core knowledge of every frontend-specific pass,
-  which also violates Law 2.
-
-  Current injected passes only read/write IR ops and carry no non-IR state, so the practical
-  violation is limited. But the mechanism allows future passes to introduce real side-channels.
-
-  **Fix:** Add a `PureIrPass` marker trait bound on `extra_passes` entries: stateless,
-  no external I/O, IR in → IR out. Enforced at compile time. This turns the implicit
-  assumption into a compile-time invariant — frontends can inject passes, but only passes
-  that are provably IR-only. Also rename field to `frontend_passes` for clarity.
+- [ ] Route the remaining `document.*`/`fetch`/`setTimeout`/`new Image` sites through the platform layer.
+- [ ] [unverified] Gamepad state is still queried live via `navigator.getGamepads()` in
+  `shared/platform/input.ts:33,279–331` rather than read from cached `InputState`. Since this is
+  now inside the platform layer, whether it is still a bypass is not settled.
 
 ---
 
-### Track 5: Signature Arity Bugs — fixed in 00dffe5 / verified
+### Track 5: Signature Arity / Type Bugs
 
-From `bun scripts/gml-manual-sigs.ts --diff` vs GameMaker Manual.
+From `bun scripts/gml-manual-sigs.ts --diff` vs GameMaker Manual (local copy: `.gml-manual/`).
 
-**Fixed:**
-- [x] `buffer_load` — was conflating with `buffer_load_ext` params; now 1 param (`string`)
-- [x] `draw_roundrect` — was using `draw_roundrect_ext` signature; now 5 params
-- [x] `rectangle_in_rectangle` — spurious extra `number` removed; now 8 params
-- [x] `tag_get_assets` — removed spurious `kind` param; now 1 param
-- [x] `vertex_position` — was including `z` (belongs to `vertex_position_3d`); now 3 params
-- [x] `part_particles_count` — now 1 param
-- [x] `layer_sequence_x`, `layer_sequence_y` — now setters `(seqElId, val): void`
-- [x] `max`, `min`, `mean`, `median` — variadic (no fixed params)
-
-**Also fixed (session 29, commit 029e44a):**
-- [x] `shader_set_uniform_f` — was 1 param (handle only); now 2 (handle + value1)
-- [x] `shader_set_uniform_i` — same fix
-- [x] `ds_map_is_map` — was 1 param; now 2 (map_id + key string) per manual
-- [x] `audio_play_sound_at` — was 7 params; now 9 matching runtime.ts impl
-
-**Verified correct (audit was wrong):**
-- `audio_emitter_velocity` — manual says `(emitter, vx, vy, vz)` — 4 params ✓
-- `parameter_string` — manual says `parameter_string(n)` — 1 param ✓
+**Wrong signatures (reopened 2026-10-17):**
+- [ ] `audio_play_sound_at` — parameter order wrong. Manual
+  (`.gml-manual/…/Audio/audio_play_sound_at.htm`): `(index, x, y, z, falloff_ref, falloff_max,
+  falloff_factor, loop: Boolean, priority: Real, [gain], [offset], [pitch], [listener_mask])`.
+  `runtime.json:941` has 8 `number` then `boolean`; `runtime.ts:1550` has
+  `(…, _min, _max, _priority: number, loop: boolean)` — GML `loop` lands in `_priority` and
+  `priority` is read as `loop`. 029e44ab ("now 9 matching runtime.ts impl") matched the runtime,
+  not the manual. Correct: 8th param `boolean` loop, 9th `number` priority, then 4 optional
+  numbers — in both runtime.json and runtime.ts.
+- [ ] `shader_set_uniform_f` / `shader_set_uniform_i` — manual:
+  `shader_set_uniform_f(handle, value1 [, value2, value3, value4])`. `runtime.json:5137,5151`
+  have exactly 2 params, so 3–4-value calls (as in the manual's own example) don't match.
+  Correct: handle + value1 + 3 optional values.
 
 **Variadic functions treated as fixed-arity:**
-- [ ] `choose(v1, v2, ...)` → `<T>(...vals: T[]): T`
-- [x] `max(v1, v2, ...)`, `min(v1, v2, ...)` — folded to binary `max_f64`/`min_f64` chain at GML call site; TS backend flattens chains to flat `Math.max`/`Math.min`. No runtime stub.
-- [x] `mean(...)` — folded to `add_f64` chain + `div_f64` at GML call site. `mean(a,b,c)` → `(a+b+c)/3`. No runtime stub.
-- [ ] `median(...)` — deferred; requires sorting, not expressible as a fold.
-- [ ] `script_execute(script, arg1, arg2, ...)` → `(script: number, ...args: unknown[]): unknown`
+- [ ] `choose(v1, v2, ...)` — `runtime.json` `{"returns": "unknown"}`; tracked under the
+  stdlib-bodies list ("`choose` blocked on varargs").
+- [ ] `median(...)` — see the `**median**` entry in the stdlib-bodies section (the "requires
+  sorting" blocker no longer holds; the real blocker is varargs).
+- [ ] `script_execute(script, arg1, arg2, ...)` — `runtime.json` `{"returns": "unknown"}`, no
+  params; should be `(script: number, ...args)`; return type depends on the callee.
 
-**22 `any` entries in `runtime.json`** (honest representation violation):
-- [ ] `draw_text` and all 6 `draw_text_*` variants — third param `any` → `string`
-- [x] `array_contains`, `array_get_index` — params `any` → `unknown[]` + `unknown` (2026-05-25)
-- [x] `array_height_2d` — first param `any` → `unknown[]` (IR body done, 2026-05-25)
-- [ ] `array_resize` — first param `any` → `unknown[]`
-- [ ] `ptr` — `(any): any` → `(number): number`
-- [x] `buffer_write` — third param `any` → `unknown` (2026-05-25)
-- [ ] `get_string` — second param `any` → `string` (default value)
-- [x] `ini_close` — return `any` → `string` (2026-05-25)
-- [x] `string_trim` — second param `any` → `string[]` (2026-05-25)
-- [x] `variable_instance_set`, `texture_prefetch`, `layer_get_visible`,
-  `buffer_async_group_option`, `mp_linear_step_object`, `mp_potential_step_object` (2026-05-25)
-- [x] DS container value params: `ds_grid_add`, `ds_grid_clear`, `ds_list_insert`,
-  `ds_list_replace`, `ds_list_set`, `ds_map_set`, `ds_map_set_post`, `ds_priority_add`,
-  `ds_priority_delete_value`, `ds_queue_enqueue`, `ds_stack_push` → `unknown` (2026-05-25)
-- [x] Object-ID params: `action_create_object`, `action_create_object_motion`,
-  `action_create_object_random`, `action_change_object`, `action_if_collision`,
-  `action_if_object` → `number` (2026-05-25)
-- [x] Polymorphic params: `__throw__`, `_instanceof`, `action_if`, `action_execute_script`,
-  `arrayLocalSet`, `execute_string`, `setAllField`, `setInstanceField`,
-  `setInstanceFieldIndex`, `setOtherField`, `steam_activate_overlay`,
-  `steam_user_request_encrypted_app_ticket`, `struct_set`, `variable_struct_remove`,
-  `weak_ref_alive`, `weak_ref_create`, `withInstances`, `xboxone_fire_event`,
-  `xboxone_set_rich_presence` (2026-05-25)
+**Remaining `any` in `runtime.json`** (Law 4):
 - [ ] **Phase 7 (deferred):** `__NewGMLObject__`, `__NullObject__`, `__This__`, `global`,
-  `other`, `getInstances`, `getInstancesOf` — return `any` pending instance/scope type
-  resolution. These 7 functions (8 `any` occurrences) require Phase 7 instance types before
-  concrete return types can be assigned.
+  `other`, `getInstances`, `getInstancesOf` — the 8 `"any"` occurrences; pending instance/scope
+  type resolution.
+- [ ] 15 `"any[]"` occurrences, previously untracked: `__NewGMLArray__`, `array_copy` (×2),
+  `array_delete`, `array_insert`, `array_shuffle_ext`, `array_sort`, `matrix_build`,
+  `matrix_multiply` (×3), `matrix_set`, `matrix_transform_vertex` (×2), `video_draw`.
 
-**Partial-implementation stubs (behavioral gap — no TODO entry = implicit correctness claim):**
-- [ ] `array_shuffle(arr, start, count)` — `start`/`count` params now present in signature (reconciled with builtins_generated.rs), but the IR body still ignores them and always shuffles the entire array. GML spec: only elements `arr[start..start+count)` should be shuffled. Behavioral gap remains; entry stays open until the IR body is implemented.
+**Partial-implementation stubs:**
+- [ ] `array_shuffle` / `array_shuffle_ext` — no IR body; handwritten TS at `runtime.ts:1256–1263`
+  (listed in `stateful_funs.rs:76–77`). Gaps against the manual
+  (`.gml-manual/…/Variable_Functions/array_shuffle.htm`, `array_shuffle_ext.htm`):
+  - `array_shuffle` must return a *new* array (of the range's length when offset/length given)
+    and leave the input untouched; the runtime shuffles `arr` in place and returns it.
+  - `array_shuffle_ext` shuffles in place and returns N/A; runtime returns the array,
+    `runtime.json:749` types it `(any[]): void` with no offset/length params.
+  - `offset`/`length` (including negative offset counting from the end) are ignored.
+  - `builtins_generated.rs:912`/`:931` default `offset`/`length` to `0.0` with
+    "TODO: actual default … must be filled in manually"; the manual's `length` default is
+    based on `array_length(array)`, not 0.
 
-**Notable return type mismatches:**
-- [x] `ds_map_add`, `ds_map_replace` — already return `boolean` in runtime.json
-- [x] `file_delete`, `file_rename` — already return `boolean` in runtime.json
-- [ ] `display_reset`, `surface_reset_target` — return `void`, manual: `number`/`boolean` (needs GML manual verification before changing — skip for now)
+**Return type mismatches:**
+- [ ] `display_reset` — manual returns Real; `runtime.json:1585` returns `void`.
+- [ ] `surface_reset_target` — manual returns Boolean ("Whether the render target was reset
+  successfully"); `runtime.json:6541` returns `void`.
 - [ ] `buffer_peek`, `buffer_read` — return type depends on `buffer_type` runtime param;
-  known limitation requiring dependent types to express precisely — document as such
-- [ ] Layer name vs ID: several layer functions accept `string` (layer name) per manual but
-  our sigs show `*` or `number` — layer names and IDs are distinct; audit which is which
+  known limitation requiring dependent types to express precisely — document as such.
+
+**String-or-handle parameters (open question):**
+- [ ] db042f34 narrowed `layer_get_visible`'s param from `any` to `"number"`
+  (`runtime.json:3861`), but the manual gives `layer_id: String or Layer` ("the layer name as
+  a string"), so the string-name producer is now rejected by the contract. Other layer
+  functions have the same shape, and `tag_get_assets` takes "String or Array of Strings"
+  while `runtime.json` has `["string"]` (its return is `unknown`; manual says Array).
+  Open: how does `runtime.json` express "layer name (string) or layer handle" — a union
+  notation in the signature format, or a distinct layer-ref type? Then audit every layer
+  function for which form it accepts.
 
 ---
-
-### Harlowe Phase 2 (Advanced Features)
-
-- [x] **`(for: each _item, ...$arr)[hook]`** — Loop lowering (done)
-- [x] **`(live: Ns)[hook]` + `(stop:)`** — Timed interval (IR lowering, runtime `live()`/`stopLive`, navigation cleanup all done; regression test present)
-- [x] **`(click: ?hook)[hook]`** — Event handler targeting named hooks (done — `click_macro` in engine.ts handles selector + hook callback)
-- [x] **Collection constructors** — `(a:)`, `(dm:)`, `(ds:)` (done — runtime + frontend complete)
-- [x] **Collection operators** — `contains`, `is in`, `'s`, `of` with full Harlowe semantics (done)
-- [x] **Lambda expressions in collection ops** — `each _x where _x > 5` as predicate callback for
-  `(find:)`, `(some-pass:)`, `(all-pass:)`, `(none-pass:)` etc. (done — `build_lambda_callback`)
-- [x] **Lambda `via` expressions + `(sorted-by:)` + fold lambdas** — `via expr` tokenized and lowered
-  as `ViaLambda`; `each _x making _acc via expr` parsed as `FoldLambda` for `(folded:)`;
-  `(sorted-by:)` added to frontend + runtime; `interlaced`, `repeated`, `folded` runtime functions added.
-- [x] **Dynamic macro calls** — `($varName: args)` expression-position calls; `(macro: type _p, [body])`
-  closures; `ExprKind::DynCall`; `ExprKind::MacroDef`; `extract_macro_definition()` in lexer;
-  `parse_macro_definition_args()` in parser; `build_macro_closure()` in translator.
-- [x] **Changer composition with `+`** — `(color: red) + (text-style: "bold")` (fixed in `155af06`)
-- [x] **`(save-game:)` / `(load-game:)`** — Save integration (basic runtime done; already implemented)
-- [x] **`(replace:)`, `(show:)`, `(hide:)`** — DOM manipulation hooks (done)
-- [x] **`(meter:)`, `(dialog:)`, `(dropdown:)`, `(checkbox:)`, `(input-box:)`** — UI macros (implemented)
-- [x] **`(verbatim:)[...]`** — Raw text pass-through via `<tw-verbatim>` element
-- [x] **`(enchant:)` / `(enchant-in:)`** — Apply changers to matching elements via `<tw-enchantment>`
-- [x] **Named hooks** — `|name>[hook content]` and `?name` hook references (done)
-- [x] **Complex `'s` possessive chains** — `$obj's (str-nth: $idx)` nested macro in possessive
-  (already handled: `parse_prefix` falls to `try_parse_inline_macro` after `'s`)
-
-
-
-
 
 ## Future Backends (POST-PHASE-9 BACKLOG)
 
@@ -3129,8 +2699,6 @@ Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) as a validation 
 - Which runtime bodies must exist in IR (runtime_bodies.rs) before a non-JS target runs anything?
 - Which variant (LLVM IR dialect, WebAssembly flavor, other)?
 
-- [x] add Subagent Prompts discipline section — see github-io for canonical version
-
 ---
 
 ## Open threads (session 31 close)
@@ -3139,15 +2707,15 @@ Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) as a validation 
 
 ### `unknown`-inference gap (likely the highest-leverage thread)
 
-Dead Estate still has ~1877 TS2345 and ~31 TS2416 errors (as of session 31 close). The dominant remaining cluster appears to be values typed `unknown` where a concrete source-language type should be inferable.
+Dead Estate TS2345 was later re-measured as 2101 (see "Dead Estate inference work" item 1 below, which supersedes the ~1877 TS2345 figure recorded at session 31 close); ~31 TS2416 at session 31 close. The dominant remaining cluster appears to be values typed `unknown` where a concrete source-language type should be inferable.
 
-**Why it matters:** Per Law 4, `Type::Unknown` (formerly `Type::Var` before the rename in commit `0bb06399`; now `Type::InferVar` for solver-internal inference vars) is an inference failure, not a legitimate type. It is also the shared root behind a second observation: when `id` was retyped as `GMLObject` (commit `91e327aa`), zero new numeric-id-misuse errors surfaced — because `id`'s numeric uses flow through `unknown`-typed intermediates, so TypeScript never sees comparisons like `GMLObject === -4`. Improving `unknown`-inference may both shrink the TS2345 cluster AND unlock the static verification benefit the `id` retyping was meant to provide.
+**Why it matters:** the TS `unknown` here is the emitted form of `Type::Value` (named `Type::Unknown` at the time; renamed to `Type::Value` in `7bd1b624`. The separate solver variable `Type::Var` was renamed to `Type::InferVar` in `0bb06399`). `Value` is a concrete, honest type for genuinely dynamic producers; emitting it where the source value has a determinate type is an inference-quality defect. It is also the shared root behind a second observation: when `id` was retyped as `GMLObject` (commit `91e327aa`), zero new numeric-id-misuse errors surfaced — because `id`'s numeric uses flow through `unknown`-typed intermediates, so TypeScript never sees comparisons like `GMLObject === -4`. Improving inference of these values may both shrink the TS2345 cluster AND unlock the static verification benefit the `id` retyping was meant to provide.
 
-**Open question:** Where the `unknown`s originate (frontend translation gap? a specific transform abstaining? builtin signatures registered as `Unknown`?) — needs investigation before any approach is chosen. The per-commit work this session (`RedundantInheritedFieldPrune` pass, `z` field fix, `id` retyping) removed band-aids and made the genuine inference gaps visible; the error counts now reflect real gaps.
+**Open question:** Where the `unknown`s originate (frontend translation gap? a specific transform abstaining? builtin signatures registered as `Value`?) — needs investigation before any approach is chosen. The per-commit work this session (`RedundantInheritedFieldPrune` pass, `z` field fix, `id` retyping) removed band-aids and made the genuine inference gaps visible; the error counts now reflect real gaps.
 
 ### Possible future API tightening (low priority, noted, not urgent)
 
-The runtime instance-handle APIs (`instance_exists`, `instance_destroy`, `getInstanceField`, `withInstances`, `collision_*`) accept a `number` arm for the object-index (class-as-integer) case. With instance `id` now `GMLObject`, that `number` arm could potentially be narrowed to only the object-index type for stronger static verification. Uncertain whether worth it; flagged because the `id`-as-`GMLObject` direction makes it conceivable. No action warranted until the `unknown`-inference gap is substantially closed.
+The runtime instance-handle APIs (`instance_exists`, `getInstanceField`, `withInstances`, `collision_*`) accept a `number` arm for the object-index (class-as-integer) case (`instance_destroy` no longer does: `runtime/gamemaker/ts/gamemaker/runtime.ts:4198` takes `typeof GMLObject | GMLObject | null`). With instance `id` now `GMLObject`, that `number` arm could potentially be narrowed to only the object-index type for stronger static verification. Uncertain whether worth it; flagged because the `id`-as-`GMLObject` direction makes it conceivable. No action warranted until the `unknown`-inference gap is substantially closed.
 
 ---
 
@@ -3171,15 +2739,15 @@ From an ecosystem-wide investigation of ad-hoc dispatch architecture (2026-05-29
 
 2. **Measurement hygiene (the cause of this session's wasted effort):** numbers were repeatedly contaminated by running a STALE BINARY — hand-copied binaries, or `cargo build` no-op'ing while an old binary got run. Durable rules:
    - (a) Always invoke via `cargo run -p reincarnate-cli -- …` so it rebuilds-then-runs; never hand-copy/run `target/debug/reincarnate-cli`.
-   - (b) Use `--examples=-1` (the space form `--examples -1` fails clap parsing — `-1` is read as a flag — and exits with empty stdout, which can be misread as "zero errors").
+   - (b) Use `--examples=-1` (the space form `--examples -1` fails clap parsing — `-1` is read as a flag — and exits with empty stdout, which can be misread as "zero errors"). Consistent with the code: `examples: i32` (`crates/reincarnate-cli/src/main.rs:154`) has no `allow_negative_numbers`/`allow_hyphen_values`. [unverified — needs run: `cargo run -p reincarnate-cli -- check --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --no-emit --examples -1 > /dev/null; echo $?` vs `--examples=-1`]
    - (c) `emit` cleans `output_dir` (`fs::remove_dir_all`) only on a cache MISS; a cache HIT returns early and skips cleanup, so leftover/foreign files in `out/` survive a cached emit.
    - (d) `check --no-emit` type-checks whatever is on disk and does no cleanup — sharpest footgun for reading stale/foreign files.
 
 3. **Emit cache change (commit `0376151c`):** `emit_cache_key` now incorporates the running binary's mtime instead of a content hash. NOTE: this is a conservative policy (any relink invalidates the cache) but does NOT address the real contamination vector — running a stale binary — since any cache key derived from `current_exe()` describes whichever binary is actually executing. The procedural rules in (2) are the real safeguard. The cache-hit-skips-cleanup hazard in (2c) also remains.
 
 4. **Diagnosis of the `unknown → number` flood** (against the true 2101 baseline; approximate proportions — RE-MEASURE before relying):
-   - Dominant sources are unknown-typed script params (`argumentN: unknown = 0.0`, TODO U4) and a smaller slice of genuinely-Unknown builtin returns.
-   - A separate large bucket — `this → SpecificType` receiver mismatches (~26% of TS2345) — is a distinct method-dispatch problem, not an Unknown gap.
+   - Dominant sources are unknown-typed script params (`argumentN: unknown = 0.0`, TODO U4) and a smaller slice of genuinely-`Value` builtin returns.
+   - A separate large bucket — `this → SpecificType` receiver mismatches (~26% of TS2345) — is a distinct method-dispatch problem, not a `Value` gap.
    - ADR-004's Template/parametric-builtins feature addresses only a small slice (~5–10%); it is NOT the top lever.
 
 5. **Phase 1 done (committed, `fe19f330`):** fixed the gen-gml-builtins HTML parser to match `<h4>Returns</h4>` (no colon); 31 builtins flipped Unknown→concrete; also fixed generator drift (missing `param_lower_bounds` emission). NET Dead Estate impact: ~zero (none of the affected builtins are exercised in ways that surfaced the Unknown on this corpus). Correct fix regardless; helps other corpora.
@@ -3194,37 +2762,38 @@ From an ecosystem-wide investigation of ad-hoc dispatch architecture (2026-05-29
 
    > **CORRECTED 2026-06-12 (re-derivation against Dead Estate corpus):** the subset figures above (133 functions / 178 positions) were restricted to TS2345-producing call positions. Full population: **645** `_init.ts` script functions carry `argumentN: unknown` params; **393 (60.9%)** have zero direct call sites in the emitted TS. Of those 393, only **~50 (~13%)** are genuinely dead: 10 embedded GIF-library functions (`gif_std_*`, `format_gif_*`, `read_anon_*`, entry point `sprite_add_gif`) and ~40 dead game scripts (PS5/PSN platform stubs, unused map-gen/draw/audio helpers) — confirmed dead in bytecode (no `Call.i`, no `pushref` at their SCPT indices). The remaining **~343 (87%) ARE called** via mechanisms the pipeline doesn't statically resolve: 258 GMS2.3 anon closures + 50 `___struct___` constructors + 7 named constructors (`ColorSwap`, `cutscene`, `InventorySection`, `OptionsSection`, `OutlineTextSurface`, `SpriteButton`, `Tunneler`) + 5 method()-stored functions + 23 `live_*` hot-reload-framework functions dispatched via `live_call()`. (`script_execute` has zero uses in this game's bytecode.) The "information doesn't exist" conclusion was wrong — the evidence exists in the bytecode and is destroyed or obscured before the solver sees it. Two root-cause defects are recorded below.
 
-   **Corrected invariant (now law in CLAUDE.md, `ad31f37a`):** `Type::Unknown` is CONCRETE — a terminal type, not a free variable. `is_concrete(Type::Unknown) == true` is correct by design, and the `saw_unknown` gate correctly blocks narrowing a param when any call site supplies a genuinely-unknown-typed value. An earlier diagnosis this session mislabeled both as "solver bugs"; that framing was wrong — do not re-open it.
+   **Corrected invariant (now law in CLAUDE.md, `ad31f37a`):** `Type::Value` (named `Type::Unknown` when this was written; renamed in `7bd1b624`) is CONCRETE — a terminal type, not a free variable. `is_concrete(Type::Value) == true` is correct by design, and the `saw_unknown` gate correctly blocks narrowing a param when any call site supplies a genuinely-`Value`-typed value. An earlier diagnosis this session mislabeled both as "solver bugs"; that framing was wrong — do not re-open it.
 
-   **Deferred prerequisite (multi-call-site UNION narrowing):** a consistent 2+ call-site param emits `Equal(Union([...]), var)`, but `unify`'s `(Union, _) => Unknown` arm (`constraint_collect.rs:361`) collapses it to Unknown. Fixing that arm (its own ratchet check) also unblocks the self/this.field → SpecificType receiver bucket; it is the shared prerequisite.
+   **Deferred prerequisite (multi-call-site UNION narrowing):** a consistent 2+ call-site param emits `Equal(Union([...]), var)`, but `unify`'s `(Union, _) => Value` arm (`crates/reincarnate-core/src/transforms/constraint_collect.rs:361`) collapses it to `Value`. Fixing that arm (its own ratchet check) also unblocks the self/this.field → SpecificType receiver bucket; it is the shared prerequisite.
 
    CONFIRMED facts to reuse:
    - Intentional-any params (select, `_any` builtins, runtime-library sigs) are STRUCTURALLY EXEMPT because `Module::register_runtime` builds them with EMPTY entry-block params, so the seeding loops (which key off entry-block param ValueIds) never reach them.
 
    **Next lever:** receiver-typing arc LANDED (item 9 below). Successor lever: TS2339 authored-field inference on now-narrowed receivers (item 10 below).
 
-7. **`@@NewGMLObject@@` constructor erasure — Law 3 behavioral correctness bug (2026-06-12, HIGH PRIORITY).**
+7. **`@@NewGMLObject@@` constructor erasure — Law 3 behavioral correctness bug (2026-06-12; named-constructor half resolved 2026-08-29).**
 
-   The TS backend rewrites `@@NewGMLObject@@` to `new GMLObject()` unconditionally (`crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs` ~line 843), discarding the constructor reference entirely. The IR registration (`crates/frontends/reincarnate-frontend-gamemaker/src/lib.rs` ~line 200) registers `@@NewGMLObject@@` with empty params, so the pushref'd constructor FuncId is never modeled in IR at all.
+   **Resolved for named constructors by `13ba7f4a`:** the GML frontend resolves the GMS2.3+ named-constructor reference and threads it as a leading `MakeClosure(ctor_name, [])` operand; the TS rewrite (`crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs:857-903`) emits `new <Ctor>(args)` for it.
 
-   **Verified emitted consequence:** `out/Dead_Estate/objects/OEnterDream.ts` contains `[new GMLObject(), new GMLObject()]` where the source constructs `new ColorSwap(color, baseColor, threshold, amount)`. Every GMS2.3+ constructor invocation in every game emits a bare `GMLObject` — silently wrong behavior, a Law 3 violation. 57 constructor functions affected in Dead Estate alone (all 7 named constructors + all 50 `___struct___` constructors).
+   **Remaining:** the 50 anonymous `___struct___` constructors in Dead Estate still fall back to `new GMLObject()` — the frontend does not resolve them because they route the constructor reference through a `method()`-bound closure value, not a bare literal (rewrite comment at `rewrites/gamemaker.rs:865-872`, `13ba7f4a` message). Their construction is still erased (Law 3), and their params get no call-site evidence.
 
-   **Fix direction:** model the constructor reference as an operand of `@@NewGMLObject@@` in IR (frontend); emit `new <Ctor>(args)` (backend). This also restores call-site type evidence for all constructor params, directly unblocking the U4 residual for the 57 affected functions.
+   **Open questions:**
+   - How should the `___struct___` constructor reference be recovered through the `method()`-bound closure value? This is the same closure/method-var FuncId threading as item 8; is it one piece of work or two?
+   - The registration in `crates/frontends/reincarnate-frontend-gamemaker/src/lib.rs` (HEAD ~219-227) still declares `@@NewGMLObject@@` with `params: vec![]`, no `has_rest_param`, and return `Instance(GMLObject)`, while named-constructor call sites now pass a ctor operand plus args. Is that signature intended (the op treated as opaque by inference), or should the registration model the operand/args and the per-constructor return type? Undecided; it affects what the solver sees at every constructor call site.
 
 8. **Indirect-call evidence loss for GMS2.3 closures and method-vars (2026-06-12, HIGH PRIORITY).**
 
-   `CallV` lowers to `call_indirect` with an opaque callee value. `Break.i pushref` resolves the function name (`asset_ref_names` includes SCPT), but the callee value's connection to the concrete FuncId/signature is not carried through IR, so: (a) call-site arg types never reach the callee's params in the HM solver — the `saw_unknown` gate is starved of call-site evidence; and (b) where the callee ref is a constant pushref, emit performs an indirect call (`_rt.callScript(...)` or similar) where a direct typed call is possible — the emit-quality defect class named at the top of CLAUDE.md.
+   `CallV` lowers to `call_indirect` with an opaque callee value. `Break.i pushref` resolves the function name (`asset_ref_names` includes SCPT), but the callee value's connection to the concrete FuncId/signature is not carried through IR, so: (a) call-site arg types never reach the callee's params in the HM solver — the `saw_unknown` gate is starved of call-site evidence; and (b) emit performs an indirect call where a direct typed call is possible — the emit-quality defect class named at the top of CLAUDE.md.
 
    **Scope in Dead Estate:** 258 GMS2.3 anon closures + 5 method()-stored functions. The 23 `live_*` hot-reload-framework functions dispatched via `live_call()` are a separate dynamic-dispatch case (runtime string dispatch, not a constant pushref).
 
-   **Fix direction:** when a `CallV` callee value is provably a constant pushref to a known FuncId (detectable at IR construction or in a dedicated lowering pass), lower it to a direct `Call` to that FuncId. This makes the call visible to call-site inference and eliminates the indirect-call emit. Non-constant `CallV` remains indirect.
+   **Fix direction — open question:** this item originally proposed lowering constant-pushref `CallV` to a direct `Call`. Item 11 below found ZERO constant-pushref-SCPT `CallV` sites in Dead Estate (all 2269 `CallIndirect` sites are struct method-vars or dynamic helpers), so that lowering does not reach this item's 263 Dead Estate functions. What remains is threading the FuncId of a closure value (`MakeClosure`, `method()`-bound) to its indirect call sites, which `13ba7f4a`'s message and the `rewrites/gamemaker.rs:865-872` comment both point to. Is that the restated scope of this item, and by what IR mechanism (the value's FuncId carried on the value's type, a dataflow pass, or other)? Undecided.
 
 9. **Receiver-typing inference arc — LANDED (commit chain on master, 2026-06-12).**
 
    **RESOLVED.** Five commits closed the self/this.field receiver-typing lever, which was the
-   dominant `unknown`→X source. The Equal-link propagation leak (item 10) and the LCA-blocked
-   framing (item 9 prior) are both resolved by `4de16db9`'s post-fixpoint join design. Items 10
-   and 11 are superseded by this arc.
+   dominant `unknown`→X source. The Equal-link propagation leak and the LCA-blocked framing are
+   both resolved by `4de16db9`'s post-fixpoint join design (see that bullet below).
 
    Commit chain:
    - **`7db18235`** — ownerless-script `self` re-spelled as a fresh `InferVar` (was mis-spelled
@@ -3260,12 +2829,28 @@ From an ecosystem-wide investigation of ad-hoc dispatch architecture (2026-05-29
    total ~22,445 (from pre-loud baseline ~25,446, while carrying the deliberate ~4,935 RC0006 loud
    backlog). Also landed in the same session: TS1243 declare-override 926→0, TS7053 stranded
    native-dispatch reconnected ~9k→~37, TS2322 void event-returns 727→0, TS2339 GML builtin
-   instance vars/globals ~1,961 fixed, rest-param default syntax.
+   instance vars/globals ~1,961 fixed, rest-param default syntax. (The ~22,445 figure was later
+   found to contain ~3,899 TS2304 from bare `getInstanceField`/`setInstanceField` emission, fixed
+   in `b59144c0`.)
 
-   **Follow-up (instance-creating builtins, emit quality):** `instance_create_depth` and family now
-   return `Type::Value` rather than `Int(32)`. A human port would type the result as the created
-   object's type. Recovering that requires flowing the object-asset argument's classref into the
-   return type (frontend-local, GML `instance_create_*` family). Tracked; not yet done.
+   **Follow-up (instance-creating builtins, emit quality) — open question:** `instance_create_depth`
+   and family return `Type::Value` from their signatures. A human port would type the result as the
+   created object's type. A mechanism already exists but is a post-solver fixup:
+   `GmlInstanceTypeFlow` (`crates/frontends/reincarnate-frontend-gamemaker/src/instance_type_flow.rs`,
+   Step B; `INSTANCE_CREATE_FUNCS` = `instance_create*`, `instance_find`, `instance_nearest`,
+   `instance_furthest`, …) rewrites `func.value_types[vid]` from `Type::Value` to
+   `Type::Instance(class)` when the last argument is an OBJT `GlobalRef` (`instance_type_flow.rs:160-162`).
+   It is registered as a frontend pass (HEAD `lib.rs` ~552) and appended after the core pipeline
+   (`crates/reincarnate-cli/src/main.rs:799-801` → `Pipeline::add_pure` pushes to the end,
+   `crates/reincarnate-core/src/pipeline/transform.rs:145`); its doc says it "Must be run after
+   TypeInference". Law 4 prohibits type fixups after/outside the solver, and the narrowed type does
+   not propagate to the result's consumers through the solver. [unverified: whether fixpoint mode
+   re-runs the solver after it.] Open question: should the classref→instance contract of the
+   `instance_create_*` family be given to the solver as evidence (e.g. a signature-level relation
+   between the object-asset argument and the return type) and `GmlInstanceTypeFlow` Step B removed —
+   and if so, how is that relation expressed in a `FunctionSig` without engine knowledge in core?
+   (Step C, `object_index` comparison → `TypeCheck`, is an op rewrite, not a type fixup, and is not
+   part of this question.)
 
 10. **Next levers — current landscape (post-arc, 2026-06-12).**
 
@@ -3280,11 +2865,11 @@ From an ecosystem-wide investigation of ad-hoc dispatch architecture (2026-05-29
       call-graph-completion lever — items 7 and 8 above) and continued field/return inference.
 
     Key files: `crates/reincarnate-core/src/transforms/constraint_solve_hm.rs` (the join/drain/
-    post-fixpoint machinery), `crates/frontends/reincarnate-frontend-gamemaker/src/transforms/
-    constructor_struct_infer.rs` (field inference — next lever), `tools/gen-gml-builtins` (Law-2
-    boundary for instance-ref builtin types).
+    post-fixpoint machinery), `crates/reincarnate-core/src/transforms/constructor_struct_infer.rs`
+    (field inference — next lever), `tools/gen-gml-builtins` (Law-2 boundary for instance-ref
+    builtin types).
 
-11. **Constant-pushref `CallV`→direct `Op::Call` lowering — SUPERSEDED / NO VALID TARGETS IN DEAD ESTATE.**
+11. **Constant-pushref `CallV`→direct `Op::Call` lowering — NO VALID TARGETS IN DEAD ESTATE.**
 
     Investigated 2026-06-12: of 2269 `Op::CallIndirect` sites in Dead Estate, ZERO are constant-
     pushref-SCPT idioms (all are genuine struct method-vars or dynamic helpers). The canonical
@@ -3292,28 +2877,14 @@ From an ecosystem-wide investigation of ad-hoc dispatch architecture (2026-05-29
     complete. The Equal-link propagation leak that blocked LCA has been fixed by `4de16db9`'s
     directional lower-bound design (item 9). Phase-1 lowering remains correct in principle for
     corpora that DO emit constant-pushref-SCPT `CallV`, but is a no-op for Dead Estate. Re-evaluate
-    against a corpus that actually contains the idiom before building.
+    against a corpus that actually contains the idiom before building. (Item 8's remaining scope is
+    closure-value FuncId threading, not this lowering.)
 
 ## Adversarial audit findings (2026-06-12)
 
 All items verified empirically or by direct code reading. Ordered by severity.
 
-1. **CRITICAL — bare `getInstanceField`/`setInstanceField` identifiers emitted (TS2304,
-   non-compiling output; regression triggered by the receiver-typing arc, item 9 above).**
-   `crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs` (~1720-1859)
-   rewrites `GameMaker.Instance.getOn/setOn` calls to a bare unqualified
-   `JsExpr::Var("getInstanceField")` instead of `_rt.getInstanceField(...)` — these are
-   runtime-instance closures per Law 5, not free functions. The rewrite bug predates the arc
-   (`e2d4645c`, 2026-05-23) but `950f5e4a` + `4de16db9` changed which call shapes route
-   through it, triggering it at volume: TS2304 Dead Estate 18→3,899, Bounty 25→839, Undertale
-   ~2,937→~28,072. Bounty total regressed 2,208→3,819 (+73%); Undertale 113,516→115,747.
-   Emitted output does not compile (e.g. `Bounty/_init.ts:376`). **Dead Estate's "clean"
-   22,445 baseline (item 9) silently contains ~3,899 of these.** Fix: qualify the callee with
-   `_rt`. Root cause of the miss: only Dead Estate totals were measured after the arc, never
-   per-code diffs or other corpora — cross-corpus + per-code measurement must accompany
-   future inference arcs.
-
-2. **HIGH — solver: collector `Equal(arg_var, InferVar(0))` path is defective and
+1. **HIGH — solver: collector `Equal(arg_var, InferVar(0))` path is defective and
    redundant.** `constraint_collect.rs` `Op::Call`/`MethodCall` arg handling (~866-877,
    ~948-957) emits `Equal(arg_var, param_ty.clone())` when the callee sig param is
    `InferVar` — but the sig placeholder is the raw `Type::fresh_var()` = `InferVar
@@ -3321,14 +2892,14 @@ All items verified empirically or by direct code reading. Ordered by severity.
    Verified on Dead Estate: 18,506 such constraints; effect today is mild (2 params degraded
    GMLObject→unknown: `gif_std_Std_stringify`, `gml_std_enum_toString`) only because slot 0
    happens to resolve to `Value` — if `globals[0]` were concrete this is a mass-aliasing
-   hazard. The path also silently pre-empts the post-fixpoint join (item 9's `4de16db9`) for
-   any param with ≥2 direct callers: binds first-caller, poisons to `Value` on disagreement,
-   and the join then skips the now-non-free var — so the join currently fires mostly for
-   self/receiver params (the one path that doesn't emit this `Equal`). Fix: remove the path
-   (seeding/join is the sound interprocedural channel) and/or make `fresh_var` non-colliding;
-   re-measure.
+   hazard. The path also silently pre-empts the post-fixpoint join (Dead Estate item 9's
+   `4de16db9`) for any param with ≥2 direct callers: binds first-caller, poisons to `Value` on
+   disagreement, and the join then skips the now-non-free var — so the join currently fires
+   mostly for self/receiver params (the one path that doesn't emit this `Equal`). Fix: remove the
+   path (seeding/join is the sound interprocedural channel) and/or make `fresh_var`
+   non-colliding; re-measure.
 
-3. **MEDIUM — solver: join-precedence gate tests the wrong predicate for `incomplete`
+2. **MEDIUM — solver: join-precedence gate tests the wrong predicate for `incomplete`
    params (active, currently benign).** The HasField single-owner gate and the Step-4.5 gate
    test `join_param_vars` membership; `incomplete` params are excluded from `join_param_vars`
    by construction, so they PASS the gates and can be heuristic-bound despite a known-
@@ -3337,7 +2908,7 @@ All items verified empirically or by direct code reading. Ordered by severity.
    code today, but unsound in principle. Fix: gate the guessers on `!incomplete` (or an
    explicit has-any-caller-evidence check); decide policy for the 3 affected.
 
-4. **MEDIUM — solver structural debts (code-verified):**
+3. **MEDIUM — solver structural debts (code-verified):**
    - `unify`'s `(Union, _) => Value` catch-all destroys all unions — blocks union support
      structurally (same arm already flagged as the multi-call-site UNION narrowing
      prerequisite above).
@@ -3353,16 +2924,14 @@ All items verified empirically or by direct code reading. Ordered by severity.
    statable single invariant) points toward an eventual biunification-style solver (native
    lower/upper bound sets) as the long-term direction. Track, do not build yet.
 
-5. **Flash CC corpus panics at HEAD (pre-existing, not this arc).** `builtin_type_suffix`'s
-   unsupported-type panic, introduced by `1b7c0bf6` (a silent fallback replaced by a hard
-   panic), makes Flash currently unmeasurable end-to-end. Needs its own fix before Flash can
-   be used as a cross-corpus check for future arcs (see item 1's lesson).
-
-6. **Cross-engine generalization debts (Law 1/2 design audit):**
+4. **Cross-engine generalization debts (Law 1/2 design audit):**
    - Runtime-bodies M+N is ~3.5% real (40/1139 GML functions use `attach_runtime_body`;
-     Flash's 9,968 LOC and Twine's 8,580 LOC handwritten TS use it zero times) — a second
-     backend currently implies rewriting ~everything by hand, the exact M×N the design
-     (CLAUDE.md, Hard Constraints) forbids.
+     Flash's 9,968 LOC and Twine's 8,580 LOC handwritten TS used it zero times at audit time) — a
+     second backend currently implies rewriting ~everything by hand, the exact M×N the design
+     (CLAUDE.md, Hard Constraints) forbids. [Since `026b362f` (2026-07-03) Flash has one IR body,
+     `add_any` (`crates/frontends/reincarnate-frontend-flash/src/runtime_bodies.rs:55`); Twine still
+     has none.] [unverified: the GML runtime_bodies.rs has 111 `attach_runtime_body(` call sites at
+     HEAD; the distinct-function count behind "40" was not re-derived.]
 
      **Corrected reading of the 3.5% / zero-usage figures (git-dated, 2026-07-03):** Flash's
      runtime was written Feb 10–Mar 15 2026 and Twine's Feb 15–Mar 18 2026, both frozen since;
@@ -3371,10 +2940,11 @@ All items verified empirically or by direct code reading. Ordered by severity.
      rejection of the design — the runtimes predate the mechanism, no migration was ever
      attempted (already tracked as blocked, separate scope), and the deeper blocker is that
      runtime bodies flow through the same inference/lowering/emit pipeline as game code, which
-     is not yet capable of carrying runtime-grade code faithfully (see this same audit: item 1's
-     non-compiling dispatch emission, the RC0006 backlog, item 4's union destruction). The 40
-     functions that DID get bodied are the pure-logic slice the pipeline can already express —
-     adoption tracks the capability boundary, not designer intent.
+     is not yet capable of carrying runtime-grade code faithfully (see this same audit: the RC0006
+     backlog, item 3's union destruction; at the time also the non-compiling bare
+     `getInstanceField` dispatch emission, since fixed in `b59144c0`). The 40 functions that DID
+     get bodied are the pure-logic slice the pipeline can already express — adoption tracks the
+     capability boundary, not designer intent.
 
      **Sequencing decision (2026-07-03):** M+N is neither dropped nor defended — it is
      SEQUENCED BEHIND pipeline soundness. Unblock criterion: the pipeline can express and
@@ -3387,7 +2957,7 @@ All items verified empirically or by direct code reading. Ordered by severity.
      gate passes, new-backend planning must assume per-pair handwritten runtimes (lazy
      materialization: only demanded (engine, backend) pairs, not the full matrix) — and the
      platform interface is the load-bearing portability boundary under EVERY branch of this
-     decision, which raises the priority of item 7's codify-and-enforce fix.
+     decision, which raises the priority of item 5's codify-and-enforce fix.
 
      **Owner clarification (2026-07-03): M+N is CRITICAL, not optional — M×N is intractable.**
      Each (engine, backend) runtime pair is ~9k LOC of behavioral-equivalence-critical code
@@ -3397,23 +2967,23 @@ All items verified empirically or by direct code reading. Ordered by severity.
      bridge for at most a pair or two while the gate is unmet — never a scaling strategy, and
      the "lazy materialization" language above must not be misread as sanctioning
      handwritten-per-pair at scale. Consequently the runtime-slice emit gate is ON THE CRITICAL
-     PATH, not merely a prerequisite to sequence behind: pipeline-quality work (item 1's
-     dispatch emission, the RC0006 backlog, item 4's union destruction) should be aimed at
-     passing this gate, not just understood as preceding it. The at-gate evaluation
-     (hand-authored IR bodies vs self-hosted-TS translation) chooses the M+N *mechanism* — it
-     does not choose whether to have one.
+     PATH, not merely a prerequisite to sequence behind: pipeline-quality work (the RC0006
+     backlog, item 3's union destruction) should be aimed at passing this gate, not just
+     understood as preceding it. The at-gate evaluation (hand-authored IR bodies vs
+     self-hosted-TS translation) chooses the M+N *mechanism* — it does not choose whether to
+     have one.
    - `TypeDecl::Object.parent: Option<TypeId>` (single parent) cannot represent AS3
      interfaces — neutrality is currently bought by discarding source info (Law 2/4). Honest
-     form is multi-parent; join/LCA (item 9's `4de16db9`) must generalize to a
+     form is multi-parent; join/LCA (Dead Estate item 9's `4de16db9`) must generalize to a
      common-ancestor-*set*.
    - `param_lower_bounds` has exactly one producer (GML `self`) — general-in-name-only until
      a second engine populates it.
-   - The completeness/address-taken machinery (`864cddf7`, item 9) assumes closed-world
-     enumerable callers. This holds for narrative engines (Twine by-name passages, Ren'Py
-     labels, HyperCard message sends) ONLY IF their frontends emit those dispatch forms as
+   - The completeness/address-taken machinery (`864cddf7`, Dead Estate item 9) assumes
+     closed-world enumerable callers. This holds for narrative engines (Twine by-name passages,
+     Ren'Py labels, HyperCard message sends) ONLY IF their frontends emit those dispatch forms as
      opaque indirect calls — nothing in core enforces that frontend discipline today.
 
-7. **Platform interface substrate (autopsy, docs/architecture.md:358-473).** The documented
+5. **Platform interface substrate (autopsy, docs/architecture.md:358-473).** The documented
    handles/primitives/enums design is sound and Love2D-implementable, but: no codified
    contract exists (loose module functions, no interface/trait, no build gate — bypasses are
    free); DOM types leak through realized signatures (`ImageBitmap`, `Document = document`
@@ -3451,9 +3021,13 @@ are by-construction (fewest decision points), not guards policing two things tha
 4. LOW — `rewrite_introduced_calls*` hardcoded to `&[]`, manually synced with the rewrites'
    actual import behavior. Fix: derive from the lowering definitions (subsumed by item 1's
    descriptor).
-5. LOW — `("SugarCube.Engine","closure")` system-call encoding is emitted by the GameMaker
-   frontend for with-body closures — an engine-named encoding used cross-engine (Law 2
-   naming defect). Fix: rename to an engine-neutral closure encoding.
+5. LOW — `("SugarCube.Engine","closure")` system-call encoding is produced by the TS backend's
+   generic lowering for every `Expr::MakeClosure`, regardless of source engine
+   (`crates/backends/reincarnate-backend-typescript/src/lower.rs:311-326`), and consumed by the
+   GameMaker rewrites (`rewrites/gamemaker.rs:880` for `@@NewGMLObject@@` ctor operands,
+   `:1603` for with-body closures) — an engine-named encoding used cross-engine (Law 2 naming
+   defect, located in backend lowering, not the GameMaker frontend). Fix: rename to an
+   engine-neutral closure encoding at the producer and all consumers.
 
 **Flash arithmetic (`026b362f` audit — no monkeypatches):**
 
@@ -3473,18 +3047,32 @@ are by-construction (fewest decision points), not guards policing two things tha
    `view_set_camera` is a no-op) — assignment type-checks and silently does nothing. Either
    drop the setter until camera retargeting exists or note the no-op inline. (Camera system
    already tracked separately.)
-10. `async_load` doc comment says "DS Map handle" but buffer-async stores a request counter
-    — pre-existing imprecision, correct the comment when touched.
-11. Stale entry at TODO.md line 1843 (TS2339 Bucket B, "GM built-in instance fields
-    missing from GMLObject base") marked "Blocked — runtime `object.ts` slated for
-    IR-generation deletion (`06cc501`)": the fields landed in `4e5505a0`, past that blocker.
-    Reconcile: mark done; note the handwritten fields are a stopgap against the
-    IR-generation direction, if that's still the plan.
+10. `async_load` is a Law 3 behaviour gap, not just a doc-comment imprecision. Per the GameMaker
+    manual (`.gml-manual/…/Buffers/buffer_load_async.htm`), `buffer_load_async`/`buffer_save_async`
+    return an Async Request ID; on completion the Save/Load Asynchronous event fires with
+    `async_load` holding a ds_map with keys `"id"` (the request ID) and `"status"` (success);
+    outside async events `async_load` is an invalid handle (-1). The runtime
+    (`runtime/gamemaker/ts/gamemaker/runtime.ts:2867-2893`) instead assigns the raw request ID
+    to `async_load` (via `this.global.async_load`, which the `GMLObject` accessor at
+    `object.ts:139-140` forwards to `GameRuntime.async_load`, `runtime.ts:208`), fires no
+    Save/Load async event, never builds the id/status map, leaves the value set indefinitely, and
+    on `!r.ok` does nothing at all (no `status: false` event). Open question: how the runtime
+    dispatches GML asynchronous events to instances (a general async-event queue serving all
+    `*_async` builtins, or per-builtin handling) — a runtime design decision not settled by the
+    manual.
+11. The TS2339 "Bucket B" entry (GM built-ins reported missing from `GMLObject`, in "Open threads
+    (sessions 25–30)") no longer carries the "Blocked — `06cc501`" framing this item objected to;
+    it is now an open [unverified] needs-run item. It does not mention `4e5505a0` ("declare GML
+    built-in instance properties and globals on GMLObject", the runtime `object.ts` class), which
+    is the evidence for whether those names resolve. Reconcile that entry with `4e5505a0` when it
+    is re-run; the stopgap-vs-IR-generation question (handwritten fields vs the IR-generation
+    direction of `06cc501`) remains open if that direction is still the plan.
 
 **Tooling:**
 
 12. Replace `scripts/check-corpora.sh`'s awk parse of `check` stdout with structured
-    output — add `--json` (or similar) to `reincarnate-cli check` and have the script
-    consume it; delete the awk parser AND its sum-consistency assertion (the assertion is a
-    stopgap guarding a parse that shouldn't exist).
-
+    output — `reincarnate-cli check` already has `--json` ("Output results as JSON.",
+    `crates/reincarnate-cli/src/main.rs:136-138`, since `48d2ce6c`); have the script consume it
+    and delete the awk parser AND its sum-consistency assertion (the assertion is a stopgap
+    guarding a parse that shouldn't exist). [unverified: whether the `--json` output carries the
+    per-code counts the script needs.]
