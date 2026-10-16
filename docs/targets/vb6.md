@@ -57,12 +57,13 @@ VB6 P-Code is a stack-based VM with ~200 opcodes. Key categories:
 
 - VB6 procedure → IR function
 - `Form_Load` / `Button1_Click` → event handler functions
-- COM dispatch on controls → `SystemCall("VB6.Control", methodName, args)`
-- `MsgBox` → `SystemCall("VB6.MsgBox", text, buttons, title)`
-- `InputBox` → `SystemCall("VB6.InputBox", prompt, title, default)` + `Yield`
-- File I/O → `SystemCall("VB6.File.Open", ...)` etc.
+- Runtime and control operations → `Op::Call` to functions the frontend registers as engine-runtime functions (bodies via `attach_runtime_body`, or backend primitives where IR cannot express them). Function names below are illustrative:
+  - COM dispatch on controls → `Op::Call` to the registered function for that control method
+  - `MsgBox` → `Op::Call` to e.g. `vb6_msgbox(text, buttons, title)`
+  - `InputBox` → `Op::Call` to e.g. `vb6_inputbox(prompt, title, default)` + `Yield`
+  - File I/O → `Op::Call` to e.g. `vb6_file_open(...)` etc.
+  - `Timer` function → `Op::Call` to e.g. `vb6_timer()`
 - `DoEvents` → `Yield` (yield to event loop)
-- `Timer` function → `SystemCall("VB6.Timer")`
 - `Err` object → error state in function context
 
 ### Replacement Runtime (`runtime/vb6/ts/`)

@@ -89,9 +89,10 @@ Glulx uses a simpler, more regular instruction set. The main complexity is Glk �
 - Local variables → IR function parameters + temporaries
 - Global variables → module-level state
 - Object tree → structured data (options: static object map, or dynamic object with attribute/property arrays; representation of static aggregate data in IR is an open design question, see TODO.md)
-- `print` calls → `SystemCall("Inform.Print", text)`
-- `read` / `aread` → `SystemCall("Inform.ReadLine")` + `Yield` (coroutine)
-- `save_undo` / `restore_undo` → `SystemCall("Inform.SaveUndo")` / `SystemCall("Inform.RestoreUndo")`
+- I/O and VM-service opcodes → `Op::Call` to functions the frontend registers as engine-runtime functions (bodies via `attach_runtime_body`, or backend primitives where IR cannot express them). Function names below are illustrative:
+  - `print` calls → `Op::Call` to e.g. `inform_print(text)`
+  - `read` / `aread` → `Op::Call` to e.g. `inform_read_line()` + `Yield` (coroutine)
+  - `save_undo` / `restore_undo` → `Op::Call` to e.g. `inform_save_undo()` / `inform_restore_undo()`
 
 ### Replacement Runtime (`runtime/inform/ts/`)
 

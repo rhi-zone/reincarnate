@@ -105,7 +105,7 @@ Silverlight's primary value proposition was its XAML UI framework and media play
 - **XAML templating** — Silverlight's control template system is rich; faithfully reimplementing it means building a mini XAML runtime in the engine runtime; mapping templates onto a web UI framework would tie the output to one backend
 - **Data binding** — The `{Binding}` system with two-way bindings, value converters, and change notification is a significant sub-system
 - **WCF data services** — Many Silverlight apps call server-side WCF endpoints; these services are not part of the client code
-- **Generics** — .NET generics are reified (retained at runtime); some backends erase them. How the IR carries reified generics for backends that can use them is not designed yet. A `Dynamic` fallback is not acceptable (Law 4). Recorded in TODO.md
+- **Generics** — .NET generics are reified (retained at runtime); some backends erase them. How the IR carries reified generics for backends that can use them is not designed yet. Falling back to `Type::Value` for generic type parameters is not acceptable (Law 4). Recorded in TODO.md
 - **P/Invoke / Native interop** — Silverlight allowed limited unmanaged code access on trust-elevated apps; these cannot be lifted
 
 ## References
