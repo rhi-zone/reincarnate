@@ -1,13 +1,27 @@
 # Persistence & Save System
 
+> **Status:** most of this document is a planned design, not a description of
+> the current runtime. What exists today: the Twine runtimes use `SaveManager`
+> (`runtime/twine/ts/platform/save.ts`) with the combinators `tee`, `debounced`
+> and `rolling`, and the history strategies `snapshotHistory()` / `diffHistory()`
+> (`runtime/twine/ts/platform/history.ts`). The GameMaker and Flash runtimes do
+> not use `SaveManager` or any `commit` mechanism.
+>
+> **Open question (not settled):** lifted defaults that add autosave or slots
+> change the game's observable behavior, which conflicts with Law 3 (behavioral
+> equivalence). Whether the default should be the source engine's own save
+> behavior (with these features as deployer opt-ins), or whether persistence is
+> deliberately outside Law 3, is undecided — tracked in TODO.md. The "upgrade"
+> framing below is part of that open question.
+
 ## Overview
 
-Reincarnate upgrades the save system of every lifted game. Original engines have
-wildly different (and often limited) persistence: Harlowe uses sessionStorage
-with no save slots, SugarCube has localStorage-backed slots but no autosave,
-GameMaker games may have custom save/load code. The lifted version provides a
-unified, composable persistence architecture that deployers configure to their
-needs.
+Reincarnate provides a unified, composable persistence architecture that
+deployers configure to their needs. Original engines have different persistence:
+Harlowe has named save slots via `(save-game:)` / `(load-game:)` /
+`(saved-games:)`; SugarCube has localStorage-backed slots plus an optional
+autosave slot (`Config.saves.autosave`); GameMaker games may have custom
+save/load code.
 
 ## Design Principles
 
@@ -16,7 +30,8 @@ needs.
 feature with its own retention policy. They compose independently.
 
 **The engine produces state; the platform persists it.** The engine calls
-`commit(state)` after each transition. It does not know or care about storage
+`commit()` after each transition (today: `SaveManager.commit()`, no arguments —
+it serializes through the engine-supplied `SaveableState`). It does not know or care about storage
 backends, retention policies, or slot counts. Persistence strategy is injected
 by the deployer at initialization.
 
@@ -65,27 +80,29 @@ Storage implementations that the platform provides.
 | **dropbox** | Persistent, cross-device | Dropbox account sync |
 | **s3** / **r2** / **b2** | Persistent, cross-device | Self-hosted / operator cloud |
 
-> **Current state:** the `gamemaker` platform implementation bakes OPFS into the
-> localStorage backend as a fire-and-forget write. This is a temporary shortcut.
+> **Current state:** the `gamemaker` and `flash` platform implementations
+> (byte-identical `runtime/{gamemaker,flash}/ts/shared/platform/persistence.ts`)
+> bake OPFS into the localStorage backend as a fire-and-forget write. This is a temporary shortcut.
 > OPFS should be its own backend, composed via `tee(localStorage, opfs)` —
 > tracked in TODO.
 
 ### Composition
 
-Deployers compose these pieces at initialization:
+Deployers compose these pieces at initialization. The combinators that exist
+today are `tee(...backends)`, `debounced(inner, ms)` and `rolling(inner, n, prefix)`
+(`runtime/twine/ts/platform/save.ts`):
 
 ```
-commit(state)
+commit()
   -> debounced(200ms)
     -> tee(
-        rollingSnapshots(sessionBackend, 50),   // fast, session-scoped
-        rollingSnapshots(localBackend, 10),      // durable, cross-session
-        singleSlot(fsBackend),                   // user-visible file
+        rolling(sessionBackend, 50, prefix),   // fast, session-scoped
+        rolling(localBackend, 10, prefix),     // durable, cross-session
+        fsBackend,                             // user-visible file (planned backend)
       )
-
-// independent, user-triggered:
-manualSlots(localBackend, 8)
 ```
+
+Manual slots are handled by `SaveManager` itself (8 slots), not by a combinator.
 
 The `tee()` combinator fans out writes to multiple backends. Each backend
 operates independently -- writing to sessionStorage does not block the
@@ -94,18 +111,9 @@ filesystem write.
 ### Engine Integration
 
 The engine's only responsibility is calling `commit()` after each state
-transition. For Twine, this happens in `goto()` after rendering. For GameMaker,
-after each step event. The engine does not import or reference any persistence
-strategy -- it receives a `commit` function at initialization.
-
-```typescript
-// Engine side (e.g. navigation.ts)
-function goto(target: string) {
-  state.pushMoment(target);
-  render(target);
-  commit(state.currentMoment());  // platform handles the rest
-}
-```
+transition. For Twine, this happens via `commitSave()` in navigation
+(`harlowe/navigation.ts`, `sugarcube/navigation.ts`). GameMaker and Flash have
+no commit integration today.
 
 ## History Strategies
 
@@ -159,8 +167,9 @@ cheap. No diff computation overhead.
 | **Diff** | O(changes per step) | Apply reverse diff | Medium | Large state (DoL, Dead Estate) |
 | **Snapshot** | O(total state per step) | Replace state | Simple | Small state (short Twine, Harlowe games) |
 
-Both strategies support the same retention policies (keep all, keep last N,
-etc.) since they implement the same `HistoryStrategy` interface.
+Both implement the same `HistoryStrategy` interface. Neither takes a retention
+setting today (`snapshotHistory()` / `diffHistory()` have no parameters; the
+interface only has `forgetUndos`); the retention policies below are planned.
 
 ### Retention
 
@@ -186,7 +195,7 @@ each push.
 
 ## Default Configurations
 
-We ship sensible defaults that deployers can use without configuration:
+*(Planned; see the open question at the top.)* We ship sensible defaults that deployers can use without configuration:
 
 ### Web (small game)
 
@@ -216,11 +225,13 @@ manual:   8 slots, filesystem
 
 | Engine | Original behavior | Lifted behavior |
 |--------|------------------|-----------------|
-| **Harlowe** | sessionStorage only, no slots, no autosave | Continuous autosave + 8 manual slots |
-| **SugarCube** | localStorage slots, `Config.saves.autosave` flag (often unused) | Continuous autosave + manual slots + export |
-| **GameMaker** | Custom `game_save`/`game_load`, author-defined | Continuous autosave + manual slots |
-| **Flash** | SharedObject (localStorage equivalent), author-defined | Continuous autosave + manual slots |
+| **Harlowe** | Named save slots via `(save-game:)` / `(load-game:)`, no autosave | Continuous autosave + 8 manual slots |
+| **SugarCube** | localStorage slots plus optional autosave slot (`Config.saves.autosave`) | Continuous autosave + manual slots + export |
+| **GameMaker** | Custom `game_save`/`game_load`, author-defined | Planned: continuous autosave + manual slots (not implemented) |
+| **Flash** | SharedObject (localStorage equivalent), author-defined | Planned: continuous autosave + manual slots (not implemented) |
 
-The lifted version is always an upgrade. Authors who relied on "closing the tab
+The "lifted behavior" column is the planned default and is subject to the open
+Law 3 question at the top of this document. The original framing was that the
+lifted version is always an upgrade. Authors who relied on "closing the tab
 = no save" can configure `manual`-only persistence if needed, but the default
 is continuous autosave.
