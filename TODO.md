@@ -631,110 +631,80 @@ The current `snapshotHistory` / `diffHistory` distinction becomes orthogonal pay
 ## Engine-Specific Logic in `reincarnate-core` (found 2026-03-09 audit)
 
 CLAUDE.md rule: "Frontend/backend specific logic never belongs in `reincarnate-core`."
-All of the following violate it and need to move to the respective frontend crates.
+Resolved items removed: `SystemCallTypeRule` (`4e88003`; read by `constraint_collect.rs`),
+`LoweringConfig::{scope_lookup_systems, wrap_class_refs_as_any, foreach_iterator_system,
+output_node_system}` (`pipeline/config.rs`), `CastKind::NullableCoerce`, `CoercingEq`/`CoercingNe`
+(removed entirely in `8ec0b2c9`), Flash activation slots → `Alloc`/`Load`/`Store`
+(`eliminate_dead_activations`, TS backend), Flash trait emission split out of the generic
+emitter (`emit_flash_traits.rs`; `EngineKind::Flash` branches remain in the TS backend's
+`emit/{class,imports,mod}.rs`, which is backend code, not core).
 
-- [x] **`type_infer.rs` lines 473–514: Flash and GML dispatch in the shared type inference pass.** (2026-03-11)
-  Replaced with `Module.system_call_type_rules` — frontends register `SystemCallTypeRule` entries
-  (ResolveClassName, ConstructFromFirstArgType, ResolveGlobalType). Type inference reads the
-  map instead of hardcoding engine names. Commit: `4e88003`.
+- [ ] **Flash Dictionary / `Flash.Object` handling in the core linearizer (Law 2).** A
+  2026-03-11 entry recorded this as removed ("dead code … unreachable — Dictionary maps to
+  `Type::Map`"). It was removed in `a4b7c31c` and re-added the same day by `73c10a1f` (the
+  `linear.rs` → `linear/` split); the "unreachable" reasoning was also wrong, since
+  `ce59764e` had added the `Type::Map` arm the day before. Current code,
+  `crates/reincarnate-core/src/ir/linear/emit.rs`: `is_dictionary` (453) matches the type name
+  `"Dictionary"` or any `Type::Map`; `GetIndex` → `.get()` (563); `SystemCall` with
+  `system == "Flash.Object"` → `dict.delete(key)` / `dict.has(key)` (715); `SetIndex` →
+  `.set()` (1620). That is a Flash system name, a Flash class name, and JS `Map` method names
+  in core. `docs/architecture-audit-2026-03-12.md` lists it as remaining Law 2 violation #2.
+  `rewrites/flash/expr.rs` already handles `hasProperty`/`deleteProperty` generically (`:668-677`). **Open question:** does Map get/set/has/delete become a
+  backend concern (typed Map access that each backend lowers), or move into the Flash
+  rewrites? Either changes emit.
 
-- [x] **`linear.rs` lines 765, 1638–1669: Flash-specific rewrites in the shared linearizer.** (2026-03-11)
-  `is_scope_lookup_op()` now parameterized via `LoweringConfig::scope_lookup_systems` (Flash backend
-  sets `["Flash.Scope"]`). `Flash.Object deleteProperty/hasProperty` dead code removed (was
-  unreachable — Dictionary maps to `Type::Map`, not `Type::Struct`). Law 2 satisfied.
-
-- [x] **`linear.rs` line ~1454–1465: GML `ClassRef as any` widening in the shared linearizer.** (2026-03-11)
-  Now gated on `LoweringConfig::wrap_class_refs_as_any` (GML backend sets `true`). Law 2 satisfied.
-
-- [x] **`ast_passes.rs` lines 1804–2140: Flash `ForOfRewrite` / `HasNext2` pattern in shared AST passes.** (2026-03-15)
-  `foreach_rewrite: bool` → `foreach_iterator_system: Option<String>`. The system name (`"Flash.Iterator"`)
-  now lives in the Flash backend config; `control_flow.rs` matches against the config value, not a
-  hardcoded string. Law 2 satisfied.
-
-- [x] **`control_flow.rs` line 164: Harlowe-specific `Harlowe.H` → `h.method()` rewrite in core.** (2026-03-15)
-  Added `LoweringConfig::output_node_system: Option<(String, String)>`. Twine backend sets
-  `("Harlowe.H", "h")`; `lower_output_nodes` uses the config value instead of hardcoded strings.
-  Law 2 satisfied.
-
-- [x] **`CastKind::AsType` in core IR is AS3-specific.** (2026-03-11)
-  Already renamed to `CastKind::NullableCoerce` with language-agnostic doc: "Nullable cast —
-  returns null if the value is not an instance of the target type (e.g. AS3 `as`, Kotlin `as?`, C# `as`)".
-
-- [x] **`CmpKind::LooseEq` / `LooseNe` in core IR are JS-specific.** (2026-03-11)
-  Renamed to `CoercingEq` / `CoercingNe` with language-neutral docs. Coercing equality
-  is a valid cross-language semantic concept (JS, PHP, Perl) — not engine-specific.
-
-- [x] **`datawin` crate missing `reincarnate-` prefix.** (2026-03-11)
-  Already named `reincarnate-datawin` in Cargo.toml — the `reincarnate-` prefix is present.
+- [ ] **`datawin` crate name vs the `reincarnate-` prefix rule.** A 2026-03-11 entry said the
+  crate was "already named `reincarnate-datawin`". It is not:
+  `crates/formats/datawin/Cargo.toml:2` has `name = "datawin"`. `02c1416a` added the prefix and
+  `73c10a1f` removed it again on purpose (its TODO diff says "renamed from
+  `reincarnate-datawin` to `datawin`"), with no recorded reason. CLAUDE.md says "All crates
+  use the `reincarnate-` prefix". **Open question:** rename back, or change the rule?
 
 - [ ] **IR lacks aggregate constants — root cause of all "data file" pipeline bypasses.**
 
-  The IR `Constant` enum only has scalar values: `Null`, `Bool`, `Int`, `Float`, `String`.
-  There is no `Constant::Array` or `Constant::Map`. Because frontends can't express structured
-  compile-time data as IR, they fall back to writing raw TypeScript source blobs into
-  `AssetCatalog` and bypassing the entire backend.
+  The IR `Constant` enum only has scalar values: `Null`, `Bool`, `Int`, `UInt`, `Float`,
+  `String` (`ir/value.rs:11-18`). There is no array or map constant. Because frontends can't
+  express structured compile-time data as IR, they fall back to writing raw TypeScript source
+  blobs into `AssetCatalog` and bypassing the entire backend (GML: `generate_data_files` /
+  `generate_objects`, `frontend-gamemaker/src/data.rs:27,454`, which write `data/objects.ts`
+  etc.; `generate_objects` quotes keys like `"3platgen": 515` for names that aren't valid TS
+  identifiers).
 
-  **The correct design:**
+  **Open question — representation not decided.** The same question is recorded under
+  "Planned-engine lifting strategies: open design questions" ("Static aggregate data in
+  IR"). Candidates recorded so far, not weighed:
+  1. Aggregate constants in core: `Constant::Array(Vec<Constant>)`,
+     `Constant::Map(Vec<(String, Constant)>)` plus a typed constant-map type; frontends emit
+     compile-time tables as module constants; each backend emits its native literal form
+     (e.g. TS object literal `as const`, Rust `static` slice).
+  2. Frontend-emitted init functions that build the objects with ordinary IR ops.
 
-  1. Add `Constant::Array(Vec<Constant>)` and `Constant::Map(Vec<(String, Constant)>)` to the
-     core IR. These are plain typed data — no engine knowledge required.
-
-  2. Frontends emit compile-time tables as IR constants. GML frontend: instead of calling
-     `generate_objects` to write `data/objects.ts`, it emits an IR constant:
-     `module.add_const("Classes", Type::ConstMap(String, u32), Constant::Map(pairs))`.
-     The GML-specific knowledge (OBJT indices, sprite metadata, room tables) stays in the
-     frontend. The IR just sees a typed constant.
-
-  3. The TypeScript backend, when it encounters a `ConstMap<String, u32>` module constant,
-     emits `export const Name = { "key": value, ... } as const`. No GML knowledge needed.
-     A Rust backend emits `static NAME: &[(&str, u32)] = &[...]`. Neither backend is
-     engine-specific.
-
-  4. `AssetCatalog` returns to binary-only (textures, audio). TypeScript source files are
-     never stored as blobs — they're always emitted by the backend from IR.
-
-  **What goes away:** `module.object_names: Vec<String>`, `module.sprite_names: Vec<String>`,
-  `generate_data_files` in the GML frontend, and all the intermediate "metadata" fields that
-  exist only because the IR can't hold the data directly. The `AssetCatalog` TypeScript blob
-  hack (`data/objects.ts`, `data/asset_ids.d.ts`, `data/textures.ts`, etc.) is deleted.
-
-  **Current workaround (2026-03-10):** `generate_objects` uses quoted string keys
-  (`"3platgen": 515`) to handle GML names that aren't valid TypeScript identifiers. This is
-  a local fix; the real fix requires this whole design change.
+  Either way the goal is the same: `AssetCatalog` returns to binary-only (textures, audio),
+  and `module.object_names` / `module.sprite_names` / `generate_data_files` and the TS blob
+  files (`data/objects.ts`, `data/asset_ids.d.ts`, `data/textures.ts`, …) go away.
 
 - [ ] **`Module` struct is a per-engine kitchen sink — Fundamental Law 1 violated.**
-  `module.rs` already has 6 GML-specific fields (`room_creation_code`, `initial_room_name`,
-  `sprite_names`, `object_names`) and 4 Twine-specific fields (`passage_names`, `passage_tags`,
-  `passage_sources`, `passage_storylets`). Each new engine adds more. The IR-as-sole-channel
-  law is dead in practice once fields that only one engine reads start accumulating.
-  **Fix:** migrate engine-specific metadata into the aggregate-constants design above, or add
-  a `Module::metadata: HashMap<String, Box<dyn Any>>` typed-extension slot. Track: every
-  new `Module` field added for a new engine is a regression.
+  `ir/module.rs` has 4 GML-specific fields (`room_creation_code`, `initial_room_name`,
+  `sprite_names`, `object_names`, lines 507-521) and 4 Twine-specific fields
+  (`passage_names`, `passage_tags`, `passage_sources`, `passage_storylets`, 526-542). Each new
+  engine adds more. The IR-as-sole-channel law is dead in practice once fields that only one
+  engine reads start accumulating. Fix depends on the aggregate-data question above.
+  (A `Module::metadata: HashMap<String, Box<dyn Any>>` slot was also proposed here; it is an
+  untyped escape hatch and arguably conflicts with Law 4 — not evaluated.) Track: every new
+  `Module` field added for a new engine is a regression.
 
-- [x] **Flash `NewActivation` emitted as `Record<string,any>` heap object — wrong IR.**
-  *(2026-03-11)* For functions without closures: frontend emits `Alloc` per activation slot,
-  intercepts `GetSlot`/`SetSlot` → `Load`/`Store`. Mem2Reg promotes to SSA locals.
-  `eliminate_dead_activations` removes the now-unread activation object. Zero `newActivation`
-  calls in emitted output; all activation slots are direct `let` declarations.
-  Functions WITH closures retain `SystemCall("Flash.Scope","newActivation")` + backend
-  rewrite pipeline — closures need the scope-chain object until `MakeClosure.captures`
-  is implemented.
-
-- [x] **`emit.rs` Flash contamination — remaining `EngineKind::Flash` branches.** (2026-03-11)
-  All 9/9 items addressed: traits→`emit_flash_traits.rs`, QN_KEY/registerClass/ctor shim/
-  forwarding_setters→`emit_flash_traits`, bang→`ClassDef.zero_initialized`, index sigs→
-  `ClassDef.needs_index_signature`, warn_unmapped→`rewrites::flash`, cinit→`MethodKind::StaticInit`.
-  Only 3-line call site + guard remains in emit.rs.
-
-- [ ] **`coalesced_decl_types` widening to `Dynamic` is a suppression, not a fix (Law 4).**
-  When two branch arms produce different types for the same out-of-SSA variable, widening to
-  `Dynamic` silences TS2322/TS2739 but commits to "this is truly dynamically typed" without
-  distinguishing it from "our inference inferred wrong types" or "naming collision in the
-  coalescer." A type conflict is a diagnostic signal. The correct fix: produce `Type::Union`
-  of the conflicting types and let the backend emit a TypeScript union annotation
-  (`TimeModel | DefaultDict`). If the union is unsound, the TS error that remains is
-  telling us something real about inference quality. (2026-03-11 fix: commit 9f80254.
-  Should be revisited once union types are added to the IR.)
+- [ ] **Out-of-SSA coalescing widens conflicting types instead of reporting them (Law 4).**
+  When two branch arms give different types to the same coalesced variable,
+  `merge_coalesce_type` (`ir/linear/mod.rs:307-322`) returns `Float(64)` for any mix of
+  Int/UInt/Float and `Type::Value` for anything else (commit `9f80254`, 2026-03-11). This
+  commits to "dynamic" without distinguishing a genuine source-level union from an inference
+  error or a coalescer naming collision; a type conflict is a diagnostic signal. The numeric
+  merge also loses Int/UInt distinctions. `Type::Union` already exists (`ir/ty.rs`, since
+  `4d64e962`), so nothing blocks producing a union. The justification comment at
+  `ir/linear/emit.rs:305-309` cites TypeScript diagnostics (TS2739/TS2322), which is
+  target-language reasoning in core. **Open question:** the fix recorded here was "produce `Type::Union` and let the
+  backend emit a union annotation"; whether that or the Law 4 conflict rule (see J1) governs
+  coalescer conflicts is not decided. Any fix changes emitted types.
 
 ---
 
