@@ -42,7 +42,11 @@ outputs, and both are written into the IR:
 
 The conversions are what let inference choose meaningful types without changing
 behaviour. A source bug becomes a visible conversion or check at the place where
-it happens. It does not become the type of everything it touches [user].
+it happens. It does not become the type of everything it touches [derived: the
+owner said "the game may be buggy" (2026-10-16) and that "'from uses' might be
+inconsistent between uses, its completely idiotic that everything is written to
+assume platonic ideal code" (2026-10-16); the conclusion drawn here from those
+statements is not the owner's wording and has not been confirmed by the owner].
 
 The emitted program must type-check in its target. If the source would fail at
 runtime (for example, calling a method on a number), the failure is kept as an
@@ -124,7 +128,11 @@ following.
    - Sources include AS3 annotations, Java `Signature`/`LocalVariableTypeTable`
      and nullness annotations, Harlowe `-type`, and C# nullable metadata.
    - The runtime-enforced part of a declaration is already an op, by (4).
-   - What remains is intent (§5.5, rule 2) [user].
+   - What remains is intent (§5.5, rule 2) [design rule; not stated by the
+     owner. The owner said a declared type is not fixed ("is a declared type
+     fixed / obviously fucking not", 2026-10-16) and that runtime-enforced
+     declarations "are not type annotations" (2026-10-16); neither statement
+     says declarations break ties].
 6. **Engine contracts in IR.** Every engine operation is a function with a
    finite set of typed overloads, plus a dynamic overload over `Value` where one
    applies. Each overload is an IR runtime body, or a backend primitive when IR
@@ -228,7 +236,10 @@ Inference works over one whole-program graph:
   index access, and branches.
 
 Every location gets its own type. Locations a value flows between are never
-forced to share one type [user]. Two narrow exceptions follow from semantics:
+forced to share one type [user, by rejection rather than explicit statement:
+on 2026-10-16 the owner answered the definition "a group is the set of storage
+locations that values flow between, which therefore have to share one type"
+with "what. the fuck."]. Two narrow exceptions follow from semantics:
 
 - A field, a global, or a single container's element slot is *one* location,
   however many paths reach it.
@@ -363,15 +374,20 @@ lexicographic order.
 2. **Agreement with declarations.**
    - Declarations state the author's intent. They are not authoritative, and
      they cannot outweigh the behaviour evidence in (1).
-   - They decide among typings that the behaviour evidence leaves equal [user].
+   - They decide among typings that the behaviour evidence leaves equal
+     [design rule; not stated by the owner, see §3.5].
    - For example, an AS3 parameter declared `Entity` that only ever receives
      `Zombie` stays `Entity` [derived from this rule].
 3. **Named types over synthesized ones.**
    - A union of classes becomes their unique least common named supertype,
      provided every consumed member exists on that supertype with compatible
-     types. Field types count as consumed members [user: a supertype is
-     acceptable iff it passes all constraints].
-   - If there is no such unique supertype, the location stays a union.
+     types. Field types count as consumed members [user, 2026-04-25: "supertype
+     is okay IF the supertype passes all constraints. but that has to include
+     all e.g. field types"].
+   - If there is no such unique supertype, the location stays a union [design
+     rule; not stated by the owner. In the same 2026-04-25 message the owner
+     answered "So the union accumulation the solver already does is correct in
+     principle" with "also wrong"].
 4. **Most specific,** compared pointwise using the order defined in §4. Typing
    A beats typing B iff A is at least as specific as B at every location, and
    strictly more specific at one or more. Incomparable typings go to rule (5).
@@ -383,8 +399,11 @@ Rule (1) is a count. For a single location whose evidence is split, it compares
 how much of the program would need conversions under each typing. Adding uses
 can therefore flip the result.
 
-That is the intended consequence of "a bug shouldn't dictate types everywhere"
-[user]. The alternatives considered here are both rejected [derived]:
+That is the intended consequence of keeping a buggy use from deciding the type
+everywhere [derived from the owner's "the game may be buggy" (2026-10-16) and,
+earlier, "i do think majority wins is correct fwiw, since occasionally there
+will be bugs" (2026-03-18); the phrasing is not a quote of the owner]. The
+alternatives considered here are both rejected [derived]:
 
 - A rule that ignores one side of conflicting evidence drops evidence.
 - A rule that keeps the baseline whenever evidence conflicts is the raw
@@ -602,17 +621,24 @@ Each of these remains open because it cannot be derived from what is known now.
 6. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
    This is out of scope [user]. Until it is designed, its producers are `Value`.
 
-Settled above, and not open:
+Decided by this document, but not ratified by the owner [design rule]:
 
 - the cost unit (rule 1);
 - declarations as a tie-break (rule 2);
-- supertype versus union (rule 3);
-- `null` versus `undefined` (§4);
+- the union fallback when no named supertype passes (rule 3);
+- `null` versus `undefined` (§4).
+
+Grounded in owner statements:
+
+- the supertype condition of rule 3 [user, 2026-04-25, quoted in §5.5];
 - generics (§5.6, Java recovered from `Signature`, `LocalVariableTypeTable` and
   `checkcast` evidence as ordinary inference; pre-Java-5 class files carry no
-  generic information);
-- presentation of types a target cannot express, which follows target idiom
-  [user]:
+  generic information) [user, 2026-10-16, on recovering javac's inferred
+  generics: "can, remember we want semantic correctness not 'hey let's take
+  the type we have as exact authoritative semantic truth'"];
+- presentation of types a target cannot express follows target idiom [user,
+  2026-10-16: "whatever's idiomatic please"]. The per-target forms below are
+  this document's reading of "idiomatic", not the owner's [derived]:
   - TS uses unions and `unknown`;
   - Rust uses enums with names derived from their members, and a runtime value
     enum;
