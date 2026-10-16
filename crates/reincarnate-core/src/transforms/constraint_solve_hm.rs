@@ -1589,9 +1589,15 @@ impl Transform for ConstraintSolveHM {
             }
 
             // Sync sig.return_ty ← resolved return_var.
-            // Skip only if still Var (solver never constrained the return).
+            // Skip if still unresolved, and never overwrite a declared concrete
+            // return type: return_var was pre-bound to it, so a different
+            // resolution can only come from `unify` force-rebinding a conflict
+            // to `Value` (mirrors the value_types guard in Step 5).
             let resolved_ret = resolve(Type::InferVar(data.return_var), &arena);
-            if !matches!(resolved_ret, Type::InferVar(_)) && func.sig.return_ty != resolved_ret {
+            if !is_concrete(&func.sig.return_ty)
+                && !matches!(resolved_ret, Type::InferVar(_))
+                && func.sig.return_ty != resolved_ret
+            {
                 func.sig.return_ty = resolved_ret;
                 changed_funcs_set.insert(func_id);
             }
@@ -1601,11 +1607,15 @@ impl Transform for ConstraintSolveHM {
         // -----------------------------------------------------------------------
         // Step 7: write back improved global types to module.globals.
         //
-        // Only update declared globals that were Unknown and now have a more
-        // concrete resolved type.
+        // Only update globals whose declared type is not concrete. A concrete
+        // declared type pre-binds the global's var, so a different resolution
+        // can only come from `unify` force-rebinding a conflict to `Value`.
         // -----------------------------------------------------------------------
         let mut globals_changed = false;
         for g in &mut module.globals {
+            if is_concrete(&g.ty) {
+                continue;
+            }
             if let Some(&var_id) = global_name_vars.get(&g.name) {
                 let resolved = resolve(Type::InferVar(var_id), &arena);
                 if !matches!(resolved, Type::InferVar(_)) && g.ty != resolved {
@@ -2086,5 +2096,37 @@ mod tests {
             matches!(ty, Type::InferVar(_)),
             "result of an ambiguous MethodCall must stay unresolved, got {ty:?}"
         );
+    }
+
+    /// A conflict must not overwrite a declared concrete global type or a
+    /// declared concrete return type with the conflict's `Value`.
+    #[test]
+    fn conflict_does_not_widen_declared_concrete_types() {
+        use crate::ir::module::Global;
+
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_global(Global {
+            name: "g".into(),
+            ty: Type::Float(64),
+            visibility: Visibility::Public,
+            mutable: true,
+            init: None,
+        });
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+        // GlobalRef result declared String: conflicts with the Float global.
+        let _r = fb.global_ref("g", Type::String);
+        // Returning a String conflicts with the declared Float return.
+        let s = fb.const_string("x");
+        fb.ret(Some(s));
+        let fid = mb.add_function(fb.build());
+
+        let result = ConstraintSolveHM.apply(mb.build(), None).unwrap();
+        assert_eq!(result.module.globals[0].ty, Type::Float(64));
+        assert_eq!(result.module.functions[fid].sig.return_ty, Type::Float(64));
     }
 }
