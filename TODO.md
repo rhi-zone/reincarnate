@@ -537,57 +537,6 @@ What remains open from it:
 
 ---
 
-## Full Architecture Audit — COMPLETED 2026-03-12
-
-Full report: [`docs/architecture-audit-2026-03-12.md`](docs/architecture-audit-2026-03-12.md)
-
-**Verdict:** Architecture is fundamentally sound. Clean crate boundaries, proper stage
-isolation, no circular dependencies. Ready for a second backend without major restructuring.
-
-**Key findings:**
-- ✅ Pipeline stages: correct, well-ordered. Pass ordering has implicit contracts (passes 2-4)
-  that should be documented in code.
-- ✅ Crate boundaries: clean. No cross-frontend/backend deps. All public API usage only.
-- ⚠️ IR completeness: aggregate constants missing (tracked below). Data files bypass IR.
-- ⚠️ Type system: no generics, no flow-sensitive narrowing, Dynamic conflation. Sufficient
-  for current engines but will need expansion.
-- ⚠️ Law compliance: Law 1 (aggregate constant bypass — `Constant` enum lacks Array/Map).
-  Law 2 all named violations fixed. Laws 3-5 clean.
-- ⚠️ Module struct: 8 engine-specific fields (kitchen sink). Fix via aggregate constants.
-- ⚠️ Abstraction gaps: `abstract_members` tuple, `StructDef.fields` tuple (tracked in
-  IR Class Representation section below).
-
-## IR-Based Modding Framework (Investigation)
-
-**Status: Investigated. Mod is logic-heavy — full IR mutation API required.**
-
-`~/git/bounty/` is the original game hand-decompiled to JS, then **further modified** as a mod. `git diff 98423b5 HEAD` (first commit → current) shows 2262 insertions / 596 deletions across 115 files.
-
-**Delta breakdown:**
-
-New classes (entirely new objects not in original):
-- `classes/overview_button.js` (318 lines) — new overview/character screen
-- `classes/overview_main.js`, `classes/overview_finished.js` — overview system
-- `classes/appearance_reader.js` (163 lines) — appearance screen
-- `classes/debug_main.js`, `classes/debug_button.js` — debug tools
-- `classes/name_block.js`, `classes/name_input.js` — custom name input
-- New rooms: `rooms/appearance.js`, `rooms/debug.js`
-
-New script functions:
-- `scripts/main6.js` (495 lines, new) — gangbang encounter system
-
-Modified existing classes:
-- `classes/stats.js` (+144 lines) — new stat fields added to `create()`
-- `classes/encounter.js` (+85 lines) — new encounter types
-- `scripts/main.js` (+102 changes), `main2.js`, `main3.js`, `main5.js` — mixed logic/text
-
-Data changes:
-- `data/0.png` — texture atlas updated (new sprites)
-- `data/sprites.js`, `data/textures.js` — new sprite/texture entries
-- `data/roomdatas.js` — new room placements
-
-**Conclusion:** Logic-heavy mod. But the correct mod surface under Reincarnate's design is **the emitted TypeScript** — lift once, edit the output, forward-port via cherry-pick if upstream updates. No IR mutation API needed. See [ADR 003](docs/adr/003-project-identity-and-mod-surface.md). **Closed.**
-
 ## Planned Engines (not yet started)
 
 Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
