@@ -870,75 +870,81 @@ Still open:
 Automated review of 366 commits (2026-03-01 to 2026-03-14) by 6 parallel haiku auditors.
 Each commit diff was read and evaluated against project principles. Findings below.
 
-### Suppressions (cast/widen to hide type errors)
+Resolved entries removed 2026-10-17 (re-audit at a04d1f37): `5788533` (`coerce_bool_cmp_operands`,
+now `bool_arith_coerce.rs`), `b7d8c57` (`coerce_noone_sentinel`), `26708e7` (reverted in `c9e5096`).
 
-- [x] **`5788533` — `coerce_bool_cmp_operands` inserts `Number(x) === 0`** (fixed: replaced numeric const with bool const)
-  Instead of `=== false`. Known issue; rework to `bool === 0` → `=== false`, `bool === true` → `bool`,
-  `bool === false` → `!bool`.
+### Suppressions (cast/widen to hide type errors)
 
 - [ ] **`72cd19e` — instance_create_depth/layer overloads with `any` catch-all**
   Silences TS2362 from `Cls as any` arguments. Root cause: emitter passes class refs as `any`.
 
-- [x] **`23bf784` — Object.values/keys cast to `any[]` in ForOf**
-  Fixed: `binding_ty: Option<Type>` on ForOf + printer casts to `any[]` only when Dynamic.
-  See architecture audit entry (2026-03-13).
-
 - [ ] **`9f8a89c` — addEventListener event type widened to `any`**
   AS3 events are covariant; TypeScript function params are contravariant. Needs proper typing.
 
-- [ ] **`a329a8e` — `null as unknown as Type` for null→struct casts**
-  Double cast hides that the IR produces invalid `Coerce(null, Struct)`.
+- [ ] **`a329a8e` — `null as unknown as Type` for null→instance casts**
+  Double cast hides that the IR produces `Coerce(null, Instance)` (`ast_printer.rs:1155–1160`).
 
-- [ ] **`9419220` + `763c745` — param type widened to `any` for default value mismatch**
-  Two commits generalizing "if param type doesn't match default, use any". Root cause: type inference
-  doesn't account for GML's variadic calling convention default values.
-
-- [x] **`b7d8c57` — `(target as unknown) === -4` in instance_exists**
-  Addressed: `coerce_noone_sentinel` pass (e5916d4) translates `-4` → `null` at call sites.
-  Runtime still accepts both null and -4 for safety. The `as unknown` cast was already removed.
-
-- [x] **`f9b5159` — `(expr as any) instanceof T` to prevent TS never-narrowing**
-  Valid translation: GML objects can change type at runtime, so `this instanceof OwnClass` can
-  genuinely be false. TS narrowing assumes it can't → else-branch becomes `never`. The `as any`
-  cast preserves correct runtime semantics per Law 3.
-
-- [x] **`7b74dc9` — void conditions wrapped in `as any` cast**
-  Valid translation: AS3/GML allow `if (voidExpr)` (always falsy). TS disallows (TS1345). The
-  `as any` cast is behaviorally necessary per Law 3, not a suppression.
+- [ ] **`9419220` + `763c745` — param type widened at emit for default value mismatch**
+  Two commits generalizing "if param type doesn't match default, widen". Now widens to `Value`
+  (TS `unknown`) rather than `any` (`ast_printer.rs:465–494`); still an emit-time widening.
+  Root cause: type inference doesn't account for GML's variadic calling convention default values.
 
 ### Workarounds (narrow fix instead of root cause)
 
-- [x] **`8ca4fff` — trailing `throw` for TS2366 non-void functions**
-  Acceptable workaround: `throw new Error("unreachable")` is the standard TS pattern for
-  unprovable exhaustiveness. Fails loudly at runtime if reached. Root-cause fix (restructuring
-  emitter output for TS satisfaction) is deep structural work with no behavioral benefit.
+- [ ] **`8ca4fff` — trailing `throw new Error("unreachable")` for TS2366 non-void functions**
+  `ensure_trailing_unreachable` (`emit/class.rs:1300–1334`) runs for every engine before printing
+  (`class.rs:381`, `:1231`) and appends a throw whenever a non-void body doesn't end in a terminal
+  statement. Consequences: (a) the GML implicit-return emit in `ast_printer.rs` (`implicit_gml_return`,
+  :206; uses at :330–335 and :426–436, the `051e5a9` fix) is unreachable — both printer entry points
+  run after the throw is appended, so `ends_with_terminal` is already true; (b) the throw is injected
+  as an empty switch's `default` based only on "all cases terminal" (`class.rs:1320–1331`), not on
+  proof of exhaustiveness. Earlier this entry was marked "acceptable workaround". Open questions:
+  is the throw reachable at runtime for real GML/AS3 functions (needs a run: grep emitted output for
+  `throw new Error("unreachable")`, then `emit --dump-function` on candidates)? If reachable, what
+  should a function that falls off the end emit — and where does that knowledge live (see
+  `implicit_return_value` entry under the 2026-03-13 architecture audit)?
 
 - [ ] **`ee0a98c` — `null as any` shims placeholder in static construct calls**
-  Static methods have no `this` for shims. Should make shims optional or thread through properly.
+  Static methods have no `this` for shims. See the open entry under "Remaining `as any`" below.
 
 - [ ] **`59c4c93` — downgraded debug_assert to warning for block arg count mismatch**
-  Hides a real bug in `compute_block_stack_depths`. Should fix the CFG analysis.
+  Hides a real bug in `compute_block_stack_depths`. Should fix the CFG analysis. The warning is
+  gated on `cfg!(debug_assertions)` (`builder.rs:580–655`), so it is completely silent in release.
 
-### strictNullChecks preparation (debatable)
+### strictNullChecks preparation
 
-- [ ] **`2167f85` — Flash getters widened to non-nullable**
-  AS3 properties can genuinely be null; widening to non-nullable loses information. May be acceptable
-  if AS3 semantics guarantee non-null in practice.
+- [ ] **`2167f85` — Flash getters made non-nullable; runtime values changed, not just types**
+  The commit changed what the runtime returns: `getChildByName` (`display.ts:528`) now returns
+  `find(...)!` — `undefined` when no child matches, where AS3 returns null; `get restrict()`
+  (`text.ts:301`) returns `this._restrict ?? ""` although the backing field defaults to null
+  (`text.ts:245`) — in AS3 null `restrict` allows all characters and `""` allows none, so
+  `tf.restrict = tf.restrict` would block all input; `get parent` (`display.ts:249`) and `get focus`
+  (`display.ts:1321`) use `!` though both are null in AS3 (off display list / nothing focused).
+  Correct runtime behaviour: return null where AS3 returns null. Open question: how a nullable AS3
+  return that source code dereferences without a check is typed honestly (`T | null` plus an
+  explicit check op + diagnostic at use sites, or another model). AS3 null semantics above are from
+  AS3 language knowledge, not a cited Adobe reference.
 
 - [ ] **`d9477bd` — null-initialized fields widened to `T | null`**
-  May be correct (fields ARE nullable) or may be hiding wrong zero-initialization inference.
+  `widen_type_for_null` is applied to non-Flash fields (`emit/class.rs:537–541`). May be correct
+  (fields ARE nullable) or may be hiding wrong zero-initialization inference.
 
-- [ ] **`16f6696` — `!` definite assignment assertion on Flash instance fields**
-  AS3 zero-initializes all fields; TS doesn't know this. Debatable whether `!` or explicit init is better.
+- [ ] **`16f6696` — Flash fields without initializer emit `x!: T;` → runtime value `undefined`**
+  Behaviour bug, not a style question. `emit/class.rs:555–559` emits `x!: T;` with no initializer
+  when `zero_initialized` is set (`flash/class.rs:607`); when an ABC slot has no value,
+  `flash/class.rs:247–249` leaves `FieldDef.default = None`. At runtime the field is `undefined`.
+  AS3 slot defaults are per type, not "zero": int/uint → 0, Number → NaN, Boolean → false,
+  String/Object/classes → null, `*` → undefined (AS3 language semantics, not re-checked against
+  docs). The "zero-initialized" wording also appears in `ir/module.rs:394–396`. Open question:
+  should the Flash frontend fill `FieldDef.default` with the per-type default (making
+  `zero_initialized` unnecessary), or should the flag remain for each backend to interpret?
 
 ### Silent stubs
 
-- [x] **`5c2bb7e` — `irandom` returns 0 for negative/NaN input**
-  This IS correct GML behavior: `irandom(-5)` returns 0 in GML. Not a silent stub — faithful impl.
-
-### Already fixed
-
-- [x] **`26708e7` — Bool→Number coercion in arithmetic (reverted in `c9e5096`)**
+- [ ] **`5c2bb7e` — `irandom` returns 0 for negative/NaN input** [unverified]
+  Previously marked "correct GML behavior: `irandom(-5)` returns 0". No source for that claim exists
+  in the repo, transcripts, or commit message. The same guard style makes `irandom_range` return 0
+  when max < min (`runtime.ts:937–938`, `math.ts:89–90`). Verify both against GML runtime behaviour.
 
 ### Conversation-log audit (2026-03-14)
 
@@ -946,18 +952,21 @@ Second pass: 10 parallel haiku auditors reviewed ~950KB of assistant messages fr
 (last 2 weeks). Extracts from `~/git/rhizone/normalize/target/debug/normalize sessions messages --days 14 --role assistant --limit 0`.
 Items below are NEW findings not in the commit-diff audit above.
 
-**tsconfig flag suppressions** — disabling TS strictness flags instead of fixing the emitter:
-- [ ] `noUncheckedIndexedAccess: false` — AS3 arrays don't have `| undefined`, but the fix should
-  be in the emitter (emit non-nullable array types), not globally disable the check.
-- [x] `noImplicitReturns: false` — re-enabled in `a085631`. `effective_return_type()` handles
-  non-void functions with bare returns (widens to `T | undefined`, emits `return undefined;`).
-- [x] `allowUnreachableCode: true` — re-enabled 2026-03-13. Unreachable code now surfaces as
-  TS7027 (correct: game-author bugs like infinite loops and `&& false`).
+(Bracketed IDs below are session IDs, not commits.)
 
-**Index signatures on non-dynamic AS3 classes** — `[key: string]: any` added to TimeModel,
-MainView, Player etc. that are NOT dynamic in AS3. The real issue is the emitter generating
-dynamic property access on statically-typed objects. Need to audit which classes genuinely need
-index signatures vs. which got them as suppressions.
+**tsconfig flag suppressions** — `noImplicitReturns` (`a085631`, `scaffold.rs:338`) and
+`allowUnreachableCode` (`scaffold.rs:341`) are re-enabled; entries removed 2026-10-17.
+- [ ] `noUncheckedIndexedAccess` — removed from the generated tsconfig in `dbea248a`
+  (TS default: off). Previously justified as "AS3 arrays don't have `| undefined`"; that is wrong —
+  an AS3 out-of-range array read yields `undefined` (AS3 semantics, not re-checked against docs).
+  Open: enabling it would surface those reads honestly; decide whether to restore it.
+
+**Index signatures on all non-interface Flash classes** — since `e8e0138f` every non-interface
+Flash class gets `[key: string]: any` (`flash/class.rs:673–688`), ignoring `is_dynamic`
+(`ir/module.rs:390–393`). The real issue is the emitter generating dynamic property access on
+statically-typed objects. Need to audit which classes genuinely need index signatures vs. which got
+them as suppressions. (The comment at `flash/class.rs:680` reading "Unknown classes additionally
+allow…" originally said "Dynamic classes" — garbled by the `5b14d1c6` rename.)
 
 **`null!` / NULL_ASSERT thread-local** [883fa191] — Flash strictNullChecks: a thread-local flag
 makes all `null` literals print as `null!`. This is a blanket suppression across all Flash null
@@ -973,80 +982,99 @@ indices that should resolve to class types in the IR, not be carried as ClassRef
 `setInstanceFieldIndex` accept `number` (object type index). 32 errors suppressed. The real fix:
 resolve integer object indices to class references in the IR (partially done in `f3d3915`).
 
-**`undefined as unknown as FlashShims`** [b1df458e] — double cast in static/cinit context where
-there's no `this._shims`. Should make shims optional or thread it through properly (same root
-cause as `ee0a98c` above).
-
 **XML/XMLList → `any`** [cebbfa87] — both `ts_type` and `flash_ts_type` map XML/XMLList to `any`
 to avoid TS2538 (can't use as index) and TS2322 (not assignable to string). Should define proper
 XML type with index signature and toString() coercion.
 
-**AS3 `Class` → `any`** [b1df458e] — `Type::Struct("Class")` mapped to `any` because `Function`
-doesn't have index signatures. Should use a proper Class interface with index signature.
+**AS3 `Class` → `any`** [b1df458e] — `Type::Instance` whose short name is `"Class"` is mapped to
+`any` (`types.rs:34–36`, same check in the other Flash type functions) because `Function` doesn't
+have index signatures. Should use a proper Class interface with index signature.
 
-**`return 0 as any` implicit returns** [c5f8f8fd] — catch-all trailing return for GML implicit-0
-semantics. Later self-corrected to type-appropriate returns (`return false` for bool, `return 0`
-for number). The fix in `051e5a9` addressed this.
+(Removed 2026-10-17: "`undefined as unknown as FlashShims`" — never existed in committed code;
+`git log -S` finds only the TODO commit `b7243742`; what landed is `null as any`, tracked below.
+"`return 0 as any`" — replaced in `051e5a9`; but that replacement is now dead, see `8ca4fff` above.)
 
 ### Remaining `as any` in TypeScript emitter (2026-03-18)
 
 Every item below is a Law 4 / no-any violation in the emitter. Root causes tracked here; fixes
 must close the inference gap, not widen further.
 
-- [ ] **ForOf Dynamic binding → `any[]` iterable cast** (`ast_printer.rs` ~753)
-  `for (x of (iter as any[]))` emitted when `binding_ty` is `Dynamic` (AVM2 for-each-in).
+- [ ] **ForOf `Value` binding → `any[]` iterable cast** (`ast_printer.rs:859–861`)
+  `for (x of (iter as any[]))` emitted when `binding_ty` is `Some(Type::Value)` (AVM2 for-each-in).
+  (Commit `23bf784` narrowed this to `Value` bindings only; it did not remove it — the former `[x]`
+  entry calling it fixed was removed 2026-10-17.)
   TypeScript disallows type annotations on for-of bindings (TS2483). Root cause: AVM2 for-each-in
-  iterates over object values whose element type is unknown. Fix: infer the element type from the
-  iterable's IR type (e.g. `Array<T>` → `T`) so the cast can be narrowed to a specific type; or
+  iterates over object values whose element type is not inferred. Fix: infer the element type from
+  the iterable's IR type (e.g. `Array<T>` → `T`) so the cast can be narrowed to a specific type; or
   express the iterable as `Iterable<T>` and let TS infer the binding type without a cast.
+  Related Law 2 question: core `ir/ast_passes/control_flow.rs` hardcodes AVM2 method names
+  (`hasNext2` :571, `nextValue`/`nextName` :615–616) and the JS calls `Object.values`/`Object.keys`
+  (:615–616), and the TS backend picks the engine (`emit/mod.rs:130` sets `"Flash.Iterator"`).
+  Open: should the for-each pattern move to the Flash frontend / TS backend, or become config?
 
-- [ ] **Switch literal discriminant → `as any`** (`ast_printer.rs` ~819)
-  `switch (0.0 as any) { case 1: ... }` — constant folding leaves a float literal where an integer
-  case is expected, causing TS2678. Fix: constant folding should preserve integer vs float
-  distinction (Law 4); a float `0.0` that is used as a switch discriminant should fold to `0`
-  (integer). Once discriminant and case types agree, the cast is unnecessary.
+- [ ] **Switch literal discriminant → `as any`** (`ast_printer.rs:923–927`)
+  `switch (0.0 as any) { case 1: ... }` — constant folding leaves a literal discriminant, causing
+  TS2678. The previously proposed fix ("fold `0.0` to integer `0` so types agree") cannot work:
+  TS has a single `number` type, so `switch (0) { case 1: }` still fails comparability (TS
+  knowledge; NEEDS-RUN to confirm: `tsc` on a scratch file with `switch (0) { case 1: break; }`).
+  Open question: what replaces the cast — e.g. folding a switch on a constant down to the taken
+  case at IR level, or another approach?
 
-- [ ] **`NullableCoerce + Dynamic` → `as any`** (`ast_printer.rs` ~1082)
-  `(voidExpr as any)` when a void-typed value is used as a boolean condition (TS1345 in AS3/GML).
-  Root cause: a `Dynamic` result type means inference failed to determine the real type. Fix:
-  infer the actual return type of void-returning functions; the condition should then be wrapped
-  with a proper truthiness helper rather than erased via `any`.
+- [ ] **`NullableCoerce + Value` → `as any` on void conditions** (`ast_printer.rs:1194`)
+  `(voidExpr as any)` when a void-typed value is used as a boolean condition (TS1345). Not an
+  inference failure: core `ir/linear/emit.rs:874–887` (`build_bool_cond`) and Flash
+  `bool_coerce.rs` create the cast for conditions that are genuinely `Type::Void` (AS3 `:void`
+  functions). Core emit.rs:875–876 also names TS1345 and `as any` — target knowledge in core
+  (Law 2). (Commit `7b74dc9` was earlier marked `[x]` "valid translation per Law 3"; that entry was
+  merged here 2026-10-17 — the open question is whether the cast is a Law 4 type escape.)
+  Open question: what does the condition become instead — e.g. a constant-false condition with the
+  call hoisted as a side-effect statement, or a truthiness helper?
 
-- [ ] **`NullableCoerce + ClassRef` → `as any`** (`ast_printer.rs` ~1088)
+- [ ] **`NullableCoerce + ClassRef` → `as any`** (`ast_printer.rs:1201`)
   GML OBJT class refs (integer object indices) are widened to `any` at use sites so they can
-  appear in numeric/arithmetic contexts. Root cause: `Type::ClassRef` carries the class constructor
-  where the IR should carry an integer ID. Fix: resolve OBJT integer indices to a typed
+  appear in numeric/arithmetic contexts. The cast is created in core, not only printed:
+  `ir/linear/emit.rs:503–511, 525–533`, behind core config flag `wrap_class_refs_as_any` —
+  target-language knowledge in core (Law 2). Root cause: `Type::ClassRef` carries the class
+  constructor where the IR should carry an integer ID. Fix: resolve OBJT integer indices to a typed
   `ObjectIndex` IR type (or `Int(32)`) so the backend never sees `ClassRef` in arithmetic context.
-  Tracked separately under `ClassRef → any` above.
+  Tracked separately under `ClassRef → any` below.
 
-- [ ] **`TypeCheck instanceof` → `(expr as any) instanceof T`** (`ast_printer.rs` ~1332)
+- [ ] **`TypeCheck instanceof` → `(expr as any) instanceof T`** (`ast_printer.rs:1451`)
   GML objects can change type at runtime, so `this instanceof OwnClass` can genuinely be false.
   TS control-flow narrows the else-branch to `never`. The `as any` prevents the spurious
-  narrowing. Fix: use a type predicate function (`isInstance(this, Wall)`) that TS treats as
-  opaque, removing the need for `as any` while preserving runtime semantics.
+  narrowing. (Commit `f9b5159` was earlier marked `[x]` "valid translation per Law 3"; merged here
+  2026-10-17 since the cast is still emitted.) Proposed fix: use a type predicate function
+  (`isInstance(this, Wall)`) that TS treats as opaque, removing the need for `as any` while
+  preserving runtime semantics.
 
 - [ ] **Flash `null as any` shims placeholder in static construct calls**
-  (`rewrites/flash/expr.rs` ~592-596)
-  Static factory methods (`cinit`) have no `this._shims`; `null as any` is injected as a
-  placeholder. Root cause: shims are threaded through `this`, unavailable in static context.
-  Fix: make shims an optional parameter (`shims?: FlashShims`) or pass them via a module-level
-  accessor so static callsites can supply a real value. Also tracked as `ee0a98c` above.
+  (`rewrites/flash/expr.rs:597–614`, commit `ee0a98c`)
+  Static factory methods (`cinit`) have no `this._shims`; a `Cast{Null, Value, NullableCoerce}`
+  (printed `null as any`) is injected as a placeholder. The code comment's justification ("those
+  objects typically never call shim-dependent methods… so null is safe") is unverified.
+  Root cause: shims are threaded through `this`, unavailable in static context. Open question:
+  how does a class's static initializer receive the runtime? Law 5 prescribes an explicit `rt`
+  parameter; how that reaches static/cinit context is undecided.
 
-- [ ] **Flash XML/XMLList construct → `as any`** (`rewrites/flash/expr.rs` ~611-616)
+- [ ] **Flash XML/XMLList construct → `as any`** (`rewrites/flash/expr.rs:625–634`)
   `new XML(...)` wrapped in `as any` so the result is assignable to string-typed fields (TS2322).
   AS3 XML has implicit `toString()` coercion on string assignment; TypeScript's XML class does
   not. Fix: define a proper `XML` runtime class with implicit string coercion via `toString()`
   and an appropriate union/interface type so no cast is needed. Also tracked as `XML/XMLList →
   any` above.
 
-- [ ] **GML `(this as any).field` for event-method name conflicts** (`rewrites/gamemaker.rs` ~962)
-  When a game variable name matches an event method (e.g. `self.create = 10`), the typed method
-  declaration on `GMLObject` shadows the `[key: string]: any` index signature, causing TS2339.
-  Fix: separate event methods from the instance variable namespace in the emitted class hierarchy
-  (e.g. emit event methods on a separate `GMLObjectEvents` mixin) so the index signature is
-  never shadowed. Alternatively, emit event methods with a mangled name and alias them.
+- [ ] **GML variable named like an event method overwrites the event** (`rewrites/gamemaker.rs:1204–1215`)
+  Behaviour bug, not only typing. When a game variable name matches an event method (e.g.
+  `self.create = 10`), the rewrite emits `(this as any).create = 10`, which in JS overwrites the
+  instance's `create` method. The runtime calls events by property name — `instance.create()`
+  (`runtime.ts:1076`, `room.ts:165`), `instance.step()` (`room.ts:100`), `instance.draw()`
+  (`room.ts:126`) — so the event breaks. GML keeps event handlers and variables in separate
+  namespaces, so the source game is unaffected. A `GMLObjectEvents` mixin (previously proposed)
+  keeps the same JS property namespace and cannot fix this; event methods and variables must live
+  under different JS property names. Open question: the naming scheme (mangled event-method names
+  vs. another separation). A fix changes emit.
 
-- [ ] **`Type::ClassRef` → `any` in `ts_type()`** (`types.rs` ~57)
+- [ ] **`Type::ClassRef` → `any` in `ts_type()`** (`types.rs:121–127`)
   Function signatures with `ClassRef` parameters emit `any` because `typeof ClassName` propagates
   the constructor type misleadingly to callers. Root cause is the same as `NullableCoerce +
   ClassRef` above: ClassRef should be an integer ID in the IR, not a type-level class reference.
