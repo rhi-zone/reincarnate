@@ -10,6 +10,16 @@ References:
 
 Legend: [x] implemented, [~] partial/stub, [ ] not started
 
+**Caveat on what the marks measure.** Almost every entry here is implemented in
+handwritten TypeScript under `runtime/flash/ts/` — files that describe themselves
+as temporary placeholders to be replaced by IR runtime bodies (`runtime_bodies.rs`;
+the only Flash IR body today is `add_any`). Those placeholders serve only the
+TypeScript backend. [x] currently conflates three different things: an IR body
+usable by every backend, a TS-only placeholder, and "a member with this name
+exists" (stored fields the renderer never reads, etc.). Marks below were corrected
+against the TS placeholders on 2026-10-17; how the doc should track status is open
+(TODO.md: "API coverage docs: what [x] measures").
+
 ---
 
 ## Top Level
@@ -17,8 +27,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ### Types & Constructors
 - [x] Array
 - [x] Boolean
-- [ ] Class
-- [ ] Date
+- [~] Class — `Class(v)` is an identity function (`utils.ts:101`); no class-object semantics
+- [~] Date — `date.ts` wraps JS Date with AS3 property names
 - [x] Function
 - [x] int
 - [x] Number
@@ -26,9 +36,9 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] RegExp
 - [x] String
 - [x] uint
-- [x] Vector
-- [ ] XML (E4X) — [~] stub with basic XMLList proxy
-- [ ] XMLList — [~] stub with property projection
+- [~] Vector — plain Array plus `removeAt`/`insertAt` patches (`vector.ts`); no bounds checking, no `fixed`, no base-type coercion
+- [~] XML (E4X) — `XML` stores the source string and parses nothing (`xml.ts:135-150`)
+- [~] XMLList — stub with property projection
 
 ### Global Functions
 - [ ] decodeURI / decodeURIComponent
@@ -36,12 +46,12 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] escape / unescape
 - [x] int() / uint() (type coercion)
 - [ ] isFinite
-- [x] isNaN (via NaN push)
+- [x] isNaN (resolves to the JS global `isNaN`)
 - [ ] isXMLName
 - [x] Number() (type coercion)
 - [ ] parseFloat / parseInt
 - [x] String() (type coercion)
-- [x] trace (→ console.log)
+- [ ] trace — only declared (`globals.d.ts:7`), never defined; the backend emits a bare `trace` reference
 - [x] typeof
 
 ---
@@ -49,17 +59,21 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ## flash.display
 
 ### DisplayObject
-- [x] Properties: x, y, width, height, scaleX, scaleY, rotation, alpha, visible, name, parent, stage, root, mouseX, mouseY, transform, filters, blendMode, cacheAsBitmap, loaderInfo, mask, opaqueBackground, scrollRect, scale9Grid, rotationX/Y/Z, scaleZ, z
-- [x] Methods: getBounds, getRect, globalToLocal, localToGlobal, hitTestObject, hitTestPoint
+- [x] Properties: x, y, scaleX, scaleY, rotation, alpha, visible, name, parent, stage, root, transform, loaderInfo, scrollRect, scaleZ
+- [~] Properties: width, height, mouseX, mouseY, filters, blendMode, cacheAsBitmap, mask, opaqueBackground, scale9Grid, rotationX/Y/Z, z — plain stored fields (`display.ts:196-288`): width/height are not computed from content bounds and don't adjust scale; `_mouseX` is never written; the renderer ignores filters, blendMode, mask, colorTransform and the 3D properties
+- [~] Methods: getBounds, getRect, globalToLocal, localToGlobal, hitTestObject, hitTestPoint — `_getConcatenatedMatrix` (`geom.ts:579`) composes root→leaf in the wrong order for `Matrix.concat`, so any scaled/rotated ancestor gives wrong results; `getBounds` uses the stored width/height; `hitTestObject` compares boxes in two different coordinate spaces
 - [ ] Properties: accessibilityProperties
 
 ### InteractiveObject
-- [x] Properties: mouseEnabled, doubleClickEnabled, focusRect, tabEnabled, tabIndex, contextMenu
+- [~] doubleClickEnabled — stored only; DOUBLE_CLICK is dispatched regardless (`runtime.ts:184`)
+- [x] Properties: mouseEnabled, focusRect, tabEnabled, tabIndex, contextMenu
 - [ ] Properties: softKeyboardInputAreaOfInterest, needsSoftKeyboard
 
 ### DisplayObjectContainer
 - [x] Properties: mouseChildren, numChildren, tabChildren
-- [x] Methods: addChild, addChildAt, contains, getChildAt, getChildByName, getChildIndex, removeChild, removeChildAt, removeChildren, setChildIndex, swapChildren, swapChildrenAt
+- [x] Methods: addChild, addChildAt, contains, getChildByName, getChildIndex, removeChildren, setChildIndex, swapChildren, swapChildrenAt
+- [~] Methods: removeChild, getChildAt, removeChildAt — silently no-op / return undefined where AS3 throws ArgumentError / RangeError (`display.ts:524-546`)
+- [ ] ADDED / REMOVED events — never dispatched by add/remove
 - [ ] Methods: areInaccessibleObjectsUnderPoint, getObjectsUnderPoint
 
 ### Sprite
@@ -68,11 +82,12 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [ ] Methods: startTouchDrag, stopTouchDrag
 
 ### MovieClip
-- [x] Properties: currentFrame, currentFrameLabel, currentLabel, currentLabels, currentScene, enabled, framesLoaded, isPlaying, scenes, totalFrames, trackAsMenu
-- [x] Methods: gotoAndPlay, gotoAndStop, nextFrame, nextScene, play, prevFrame, prevScene, stop, addFrameScript
+- [~] Properties: currentFrame, currentFrameLabel, currentLabel, currentLabels, currentScene, enabled, framesLoaded, isPlaying, scenes, totalFrames, trackAsMenu — no SWF timeline data (frame count, labels, scenes) reaches the runtime, so totalFrames is always 1 and labels/scenes are empty
+- [~] Methods: gotoAndPlay, gotoAndStop, nextFrame, nextScene, play, prevFrame, prevScene, stop, addFrameScript — an unknown label silently stays on the current frame (AS3 throws ArgumentError); nextScene/prevScene don't move without labels
 
 ### Stage
-- [x] Properties: align, color, displayState, focus, frameRate, fullScreenHeight, fullScreenSourceRect, fullScreenWidth, quality, scaleMode, showDefaultContextMenu, stageFocusRect, stageHeight, stageWidth
+- [x] Properties: color, focus, fullScreenHeight, fullScreenSourceRect, fullScreenWidth, showDefaultContextMenu, stageFocusRect, stageHeight, stageWidth
+- [~] Properties: frameRate, align, scaleMode, displayState, quality — stored only; the loop runs once per `requestAnimationFrame` and never reads `frameRate`, and the SWF header frame rate is not passed in
 - [x] Methods: invalidate
 - [ ] Properties: allowsFullScreen, allowsFullScreenInteractive, contentsScaleFactor, mouseLock, wmodeGPU
 - [ ] Methods: addEventListener for stage-specific events
@@ -81,11 +96,13 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] Properties: graphics
 
 ### Bitmap
-- [x] Properties: bitmapData, pixelSnapping, smoothing
+- [~] Properties: bitmapData, pixelSnapping, smoothing — stored, but the renderer never draws Bitmap nodes
 
 ### BitmapData
 - [x] Properties: width, height, transparent, rect
-- [x] Methods: clone, dispose, getPixel, getPixel32, setPixel, setPixel32, fillRect, copyPixels, lock, unlock
+- [x] Methods: clone, dispose, setPixel, setPixel32, fillRect, lock, unlock
+- [~] getPixel, getPixel32 — no x bounds check; out-of-range x reads the next row
+- [~] copyPixels — ignores alphaBitmapData/alphaPoint/mergeAlpha and doesn't clip at the destination
 - [~] draw — empty no-op; requires a 2D rasteriser to composite IBitmapDrawable onto the pixel buffer
 - [ ] Methods: applyFilter, colorTransform, compare, copyChannel, floodFill, generateFilterRect, getColorBoundsRect, getPixels, getVector, histogram, hitTest, merge, noise, paletteMap, perlinNoise, pixelDissolve, scroll, setPixels, setVector, threshold
 
@@ -93,17 +110,22 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] Properties: downState, enabled, hitTestState, overState, soundTransform, trackAsMenu, upState, useHandCursor
 
 ### Loader
-- [x] Methods: close, load, loadBytes, unload, unloadAndStop
+- [x] Methods: close, unload, unloadAndStop
+- [~] load, loadBytes — `load` fetches a blob, discards it and dispatches COMPLETE with `content` null; `loadBytes` stores the image where nothing reads it
 - [x] LoaderInfo properties
 
 ### Graphics
-- [x] Methods: beginBitmapFill, beginFill, beginGradientFill, clear, copyFrom, curveTo, drawCircle, drawEllipse, drawPath, drawRect, drawRoundRect, drawTriangles, endFill, lineGradientStyle, lineStyle, lineTo, moveTo
+- [x] Methods: beginFill, clear, copyFrom, curveTo, drawCircle, drawEllipse, drawPath, drawRect, drawRoundRect, endFill, lineGradientStyle, lineTo, moveTo
+- [~] beginBitmapFill — passes a BitmapData (not a CanvasImageSource) to `createPattern` (`runtime.ts:349-356`)
+- [~] beginGradientFill — linear gradients ignore matrix rotation
+- [~] drawTriangles — ignores uvtData
+- [~] lineStyle — ignores caps, joints, scaleMode, miterLimit
 - [ ] Methods: beginShaderFill, cubicCurveTo, drawRoundRectComplex, readGraphicsData
 
 ### Constants/Enums
-- [x] BlendMode
-- [ ] StageAlign (partial)
-- [ ] StageScaleMode (partial)
+- [ ] BlendMode — no class; `blendMode` is a stored string the renderer ignores
+- [ ] StageAlign
+- [ ] StageScaleMode
 - [ ] StageQuality
 - [ ] StageDisplayState
 - [ ] PixelSnapping
@@ -116,7 +138,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ## flash.events
 
 ### EventDispatcher
-- [x] addEventListener, removeEventListener, dispatchEvent, hasEventListener, willTrigger
+- [x] addEventListener, removeEventListener, hasEventListener, willTrigger
+- [~] dispatchEvent — useCapture listeners also fire in the target phase (`events.ts:81-103`); AS3 runs them only during capture
 
 ### Event
 - [x] Properties: type, bubbles, cancelable, target, currentTarget, eventPhase
@@ -189,8 +212,11 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ## flash.text
 
 ### TextField
-- [x] Properties: text, htmlText, textColor, textWidth, textHeight, type, autoSize, multiline, wordWrap, selectable, embedFonts, defaultTextFormat, length, maxChars, restrict, background, backgroundColor, border, borderColor, displayAsPassword, condenseWhite, alwaysShowSelection, antiAliasType, gridFitType, maxScrollH, maxScrollV, scrollH, scrollV, bottomScrollV, mouseWheelEnabled, numLines, caretIndex, selectionBeginIndex, selectionEndIndex, sharpness, thickness, styleSheet, useRichTextClipboard
-- [x] Methods: appendText, getTextFormat, setTextFormat, replaceSelectedText, replaceText, setSelection, getCharBoundaries, getCharIndexAtPoint, getLineIndexAtPoint, getLineIndexOfChar, getLineLength, getLineMetrics, getLineOffset, getLineText, getFirstCharInParagraph, getParagraphLength
+- [ ] Rendering — TextFields are never drawn
+- [~] textWidth, textHeight — stored fields left at 0; AS3 computes them
+- [~] replaceText — doesn't update numLines or formats
+- [x] Properties: text, htmlText, textColor, type, autoSize, multiline, wordWrap, selectable, embedFonts, defaultTextFormat, length, maxChars, restrict, background, backgroundColor, border, borderColor, displayAsPassword, condenseWhite, alwaysShowSelection, antiAliasType, gridFitType, maxScrollH, maxScrollV, scrollH, scrollV, bottomScrollV, mouseWheelEnabled, numLines, caretIndex, selectionBeginIndex, selectionEndIndex, sharpness, thickness, styleSheet, useRichTextClipboard
+- [x] Methods: appendText, getTextFormat, setTextFormat, replaceSelectedText, setSelection, getCharBoundaries, getCharIndexAtPoint, getLineIndexAtPoint, getLineIndexOfChar, getLineLength, getLineMetrics, getLineOffset, getLineText, getFirstCharInParagraph, getParagraphLength
 - [ ] getImageReference — requires parsing htmlText for `<img id="...">` tags and instantiating Bitmap objects for embedded assets; currently throws
 - [x] Static: isFontCompatible
 
@@ -201,7 +227,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] Properties: x, width, height, ascent, descent, leading
 
 ### StyleSheet
-- [x] Methods: clear, getStyle, setStyle, parseCSS, transform
+- [x] Methods: clear, getStyle, setStyle, parseCSS
+- [~] transform — returns its argument unchanged (`text.ts:150-153`)
 
 ### Font
 - [x] Properties: fontName, fontStyle, fontType
@@ -247,8 +274,9 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] BevelFilter
 - [x] ConvolutionFilter
 - [x] ColorMatrixFilter
-- [x] DisplacementMapFilter
-- [x] GradientBevelFilter
+- [ ] DisplacementMapFilter — no class
+- [ ] GradientBevelFilter — no class
+- Note: filter classes are data holders only; the renderer does not apply filters
 - [x] GradientGlowFilter
 - [ ] ShaderFilter
 - [ ] BitmapFilterQuality, BitmapFilterType constants
@@ -266,7 +294,7 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ### SoundChannel
 - [x] Properties: leftPeak, rightPeak, position, soundTransform
-- [~] stop — dispatches SOUND_COMPLETE (wrong; that fires on natural completion, not stop); no audio to stop anyway
+- [~] stop — dispatches SOUND_COMPLETE (`media.ts:78`; wrong — AS3 fires it only on natural completion, not stop); no audio to stop anyway
 
 ### SoundTransform
 - [x] Properties: volume, pan, leftToLeft, leftToRight, rightToLeft, rightToRight
@@ -283,7 +311,7 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ### Not Implemented
 - [~] Microphone (stub)
-- [~] Camera (stub)
+- [ ] Camera
 - [~] Video (stub)
 - [ ] StageVideo
 - [ ] StageWebView
@@ -302,18 +330,21 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ### URLLoader
 - [x] Properties: data, dataFormat
-- [x] Methods: close, load
+- [~] close — empty no-op (`net.ts:136`)
+- [~] load — ignores `request.data`, `requestHeaders`, `contentType`; BINARY yields an ArrayBuffer, not a ByteArray; VARIABLES is treated as text
 
 ### URLLoaderDataFormat
 - [x] Constants: TEXT, BINARY, VARIABLES
 
 ### SharedObject
-- [x] Properties: data, size, defaultObjectEncoding
-- [x] Methods: clear, flush, getLocal, getRemote, deleteAll
+- [x] Properties: data, size
+- [~] Methods: clear, flush, getLocal — data is stored as JSON, so class instances, Date, ByteArray and Dictionary values don't round-trip
+- [ ] getRemote, deleteAll, defaultObjectEncoding
 
 ### FileReference
 - [x] Properties: creationDate, modificationDate, name, size
-- [x] Methods: cancel, save
+- [~] cancel — empty no-op (`net.ts:204`)
+- [~] save — JSON-stringifies any non-string data, so ByteArray/XML are saved wrong (`net.ts:212-215`)
 - [~] browse — returns false without opening a file dialog; implement with <input type="file">
 - [~] download — empty no-op; should fetch URL and trigger browser download
 
@@ -364,25 +395,27 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ### ByteArray
 - [x] Properties: length, bytesAvailable, position, endian, objectEncoding
 - [x] Methods: read*/write* (Boolean, Byte, Double, Float, Int, Short, UTF, UTFBytes, UnsignedByte, UnsignedInt, UnsignedShort, MultiByte, Object)
-- [x] Methods: clear, deflate, inflate, compress, uncompress, toString
+- [x] Methods: clear, deflate, inflate, uncompress, toString
+- [~] compress — sets `position = 0`; AS3 leaves it at the end of the array
+- [ ] `[]` byte access — only a TS index signature, no Proxy behind it, so `ba[i]` is undefined
 
 ### Timer
 - [x] (via flash.events.TimerEvent dispatch)
 
 ### Dictionary
-- [x] (maps to plain object with weak key semantics stubbed)
+- [~] `Map` subclass wrapped in a Proxy for bracket access (`utils.ts:793`); `weakKeys` is ignored
 
 ### Proxy
 - [~] Stub
 
 ### Endian
-- [x] Constants: BIG_ENDIAN, LITTLE_ENDIAN
+- [ ] No class; the strings exist only as private constants in `utils.ts:383-384` and `flash/utils` doesn't export `Endian`
 
 ### Global Functions
 - [x] getQualifiedClassName
 - [x] getQualifiedSuperclassName
 - [x] getDefinitionByName
-- [x] describeType
+- [~] describeType — returns a plain object of xmlLists, not XML
 - [ ] getTimer
 - [ ] setTimeout / setInterval / clearTimeout / clearInterval
 - [ ] escapeMultiByte / unescapeMultiByte
@@ -390,8 +423,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ### Not Implemented
 - [ ] CompressionAlgorithm (constants only)
-- [ ] IDataInput / IDataOutput (interfaces only, used by ByteArray)
-- [ ] IExternalizable
+- [x] IDataInput / IDataOutput (abstract classes in `utils.ts`)
+- [x] IExternalizable (abstract class in `utils.ts`)
 
 ---
 
@@ -403,7 +436,7 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 ### Security
 - [x] Constants: LOCAL_TRUSTED, LOCAL_WITH_FILE, LOCAL_WITH_NETWORK, REMOTE
 - [x] Properties: sandboxType, exactSettings, disableAVM1Loading
-- [ ] Methods: allowDomain, allowInsecureDomain, loadPolicyFile, showSettings
+- [~] Methods: allowDomain, allowInsecureDomain, loadPolicyFile, showSettings — empty no-ops (`system.ts`)
 
 ### ApplicationDomain
 - [x] Methods: getDefinition, hasDefinition
@@ -413,12 +446,15 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 - [x] Properties: checkPolicyFile, applicationDomain
 
 ### System
-- [ ] gc, pause, resume, exit
-- [ ] totalMemory, freeMemory, privateMemory
-- [ ] useCodePage, ime
+- [~] gc, pause, resume, exit — empty no-ops (`system.ts`)
+- [~] totalMemory, freeMemory, privateMemory — always 0
+- [~] ime — static field, `null`
+- [ ] useCodePage
+
+### IME
+- [~] IME (static enabled/conversionMode/isSupported; setCompositionString and doConversion are no-ops), IMEConversionMode constants
 
 ### Not Implemented
-- [ ] IME, IMEConversionMode
 - [ ] SecurityDomain, SecurityPanel
 - [ ] Worker, WorkerDomain, WorkerState
 - [ ] MessageChannel, MessageChannelState
@@ -453,8 +489,8 @@ Legend: [x] implemented, [~] partial/stub, [ ] not started
 
 ## flash.xml
 
-- [~] XMLDocument (legacy E4X stub)
-- [~] XMLNode (legacy E4X stub)
+- [ ] XMLDocument
+- [ ] XMLNode
 - [ ] XMLNodeType
 
 ---
