@@ -29,7 +29,8 @@ Recovering that meaning is the job of inference [user]. The evidence it can use:
 - **Consumers:** how values are used.
 - **Engine contracts:** what the engine's built-in operations accept and return.
 - **The source runtime's own coercions and checks.**
-- **Declarations:** evidence of intent only.
+- **Declarations:** evidence of intent only (**OPEN, D1**: whether inference
+  reads declarations at all, see §5.5 rule 2).
 
 There is one fixed constraint: the emitted program has the same observable
 behaviour as the source, bugs included [user]. Inference therefore has two
@@ -143,7 +144,7 @@ following.
      owner. The owner said a declared type is not fixed ("is a declared type
      fixed / obviously fucking not", 2026-10-16) and that runtime-enforced
      declarations "are not type annotations" (2026-10-16); neither statement
-     says declarations break ties].
+     says declarations break ties]. **OPEN (D1)**, see §5.5 rule 2.
 6. **Engine contracts in IR.** Every engine operation is a function with a
    finite set of typed overloads, plus a dynamic overload over `Value` where one
    applies. Each overload is an IR runtime body, or a backend primitive when IR
@@ -394,6 +395,12 @@ lexicographic order.
    turns the program's own coercions into identities wins. Each site counts as
    one unit; there is no evidence for weighting one kind of deviation above
    another.
+
+   **OPEN (D4, owner decision):** is this conversion-count objective what the
+   owner means by "majority wins is correct fwiw, since occasionally there will
+   be bugs" (2026-03-18)? CLAUDE.md before `a93ec049` said conflicts are
+   resolved "never by vote, threshold" (assistant-written wording); the owner
+   has not ratified rule 1 either way.
 2. **Agreement with declarations.**
    - Declarations state the author's intent. They are not authoritative, and
      they cannot outweigh the behaviour evidence in (1).
@@ -401,6 +408,11 @@ lexicographic order.
      [design rule; not stated by the owner, see §3.5].
    - For example, an AS3 parameter declared `Entity` that only ever receives
      `Zombie` stays `Entity` [derived from this rule].
+   - **OPEN (D1, owner decision):** beyond their runtime-enforced coercions
+     (§3.4), are declarations rule-2 tie-breakers, or are they not read by
+     inference at all? `fa8bfcd8` (2026-10-16, after the owner's "are not type
+     annotations") made inference never read annotations; `a93ec049` brought
+     them back as intent evidence without owner input.
 3. **Named types over synthesized ones.**
    - A union of classes becomes their unique least common named supertype,
      provided every consumed member exists on that supertype with compatible
@@ -411,12 +423,23 @@ lexicographic order.
      rule; not stated by the owner. In the same 2026-04-25 message the owner
      answered "So the union accumulation the solver already does is correct in
      principle" with "also wrong"].
+   - **OPEN (D2, owner decision):** what is emitted when no named supertype
+     passes all constraints? On 2026-04-25 the owner rejected both the nearest
+     common ancestor ("lmao wrong") and union accumulation as correct in
+     principle ("also wrong"). A generated interface of the shared members
+     (O1 option c) was never ruled on.
 4. **Most specific,** compared pointwise using the order defined in §4. Typing
    A beats typing B iff A is at least as specific as B at every location, and
    strictly more specific at one or more. Incomparable typings go to rule (5).
 5. **Fewest re-encoded producers,** then IR order. A tie that reaches this rule
    is a type the evidence did not decide. It is reported as a **warning** at the
    location.
+
+   **OPEN (D3, owner decision):** should a rule-(5) tie be a warning or an
+   error? CLAUDE.md requires an error-severity diagnostic for every location
+   inference could not resolve, and this rule describes such a location. Is
+   breaking the tie by IR order acceptable at all under "never resolve a type
+   from partial evidence"?
 
 Rule (1) is a count. For a single location whose evidence is split, it compares
 how much of the program would need conversions under each typing. Adding uses
@@ -558,7 +581,7 @@ Each case below has a fixed severity.
 
 - A source operation that would fail at runtime and is preserved as a check, at
   the check site.
-- A rule-(5) tie.
+- A rule-(5) tie (**OPEN, D3**: warning or error, see §5.5 rule 5).
 
 **Info**
 
@@ -599,10 +622,10 @@ all-baseline typing is admissible.
 | …plus one `flag * 10` | `Bool`, with `bool → number` at that one site |
 | …plus `json_stringify` of the struct holding it | The serialiser observes the field's kind. Either the field stays a number, or the serialiser gets `bool → number`; rule (1) decides. |
 | `n = 5`, only ever concatenated | A number, with the concatenation's to-string at each site. `String` is not a candidate (§5.4). |
-| `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`. `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
+| `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`, **if** `noone` is represented as null, which is **OPEN (D6)**: the owner has not decided whether `noone` is `Null` or a numeric sentinel (O7, 2026-10-16, unanswered). Under that reading `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
 | `race = 0.0` as a sentinel, later `race = "elf"` | SSA separates the stores. At a phi whose consumers distinguish the two, it is `Float \| String`, because the program really holds both. |
 | AS3 `f(e:Entity)`, called only with `Zombie` | `Entity` (rule 2) |
-| `scr_monstersetup`, whose `self` comes from 79 classes and reads `Monsterparent` fields | `Monsterparent \| DoodlebugBody` when no unique named supertype passes (rule 3) |
+| `scr_monstersetup`, whose `self` comes from 79 classes and reads `Monsterparent` fields | `Monsterparent \| DoodlebugBody` when no unique named supertype passes (rule 3). **OPEN (D2)**: the union fallback is not owner-ratified. |
 | A helper whose body only returns its argument, called with strings at one site and numbers at another | Generic `T` |
 | …where the body does arithmetic on it | One parameter type, with conversions at the minority callers, or a union |
 | `json_parse(s).hp` used as a number | A check at the arithmetic, or earlier only where §5.3 allows moving it |
@@ -642,10 +665,18 @@ Each of these remains open because it cannot be derived from what is known now.
 5. **Function duplication.** Whether splitting one source function into
    per-type copies is ever more idiomatic than a single function with a union or
    converted parameter. This is a question about the shape of the output, which
-   neither semantics nor the owner's stated preferences decide. Until it is
-   decided, inference does not duplicate.
+   semantics does not decide. **OPEN (D5, owner decision):** the owner has
+   stated a leaning toward monomorphization for builtin overloads (2026-03-28:
+   "at least on paper i think, monomorphization would be the 'right' call for
+   handwritten-looking code?"; "but even TS benefits from monomorphization...").
+   Does that preference extend to program functions? Until it is decided,
+   inference does not duplicate [design rule].
 6. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
-   This is out of scope [user]. Until it is designed, its producers are `Value`.
+   This is out of scope [user, 2026-10-16: "out of scope but ideally we should
+   be purely 'native'/type-safe as much as possible"]. **OPEN (D7, owner
+   decision):** is typing its producers `Value` acceptable as the interim
+   rule, given the owner's "ideally … purely 'native'/type-safe"? Until
+   decided, this document assumes `Value` [design rule].
 
 Decided by this document, but not ratified by the owner [design rule]:
 
@@ -672,7 +703,7 @@ Grounded in owner statements:
   - GDScript uses a base class or `Variant`.
 
 **Nullability** is `Option` exactly where null can reach (flow plus null
-producers). Annotations count only as rule-(2) evidence. What is available
+producers). Annotations count only as rule-(2) evidence (**OPEN, D1**). What is available
 depends on the build:
 
 - Silverlight predates C# 8 nullable metadata, so none is available, although
