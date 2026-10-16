@@ -543,8 +543,8 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 
 | Engine | Blocker / next step |
 |--------|---------------------|
-| [GameMaker 8.x](docs/targets/gamemaker8.md) | New container parser for `.wad`/GM8 format + opcode adjustments; reuses GMS1 translator — test game: Hotline Miami (`~/reincarnate/gamemaker/hotlinemiami/`) |
-| [GameMaker 5/6](docs/targets/gamemaker5.md) | Unpack data from PE exe, then parse GM5/6 format; older/simpler opcode set — test game: Seiklus (`~/reincarnate/gamemaker/seiklus/`) |
+| [GameMaker 8.x](docs/targets/gamemaker8.md) | Reader for the game data embedded in the executable + a GML **source** parser → IR. Pre-Studio GameMaker stores GML as uncompiled source text, not bytecode (OpenGMK's GM8Decompiler recovers full projects from GM8 executables), so there is no opcode set to adapt and the GMS1 bytecode translator does not apply. No test data present: `~/reincarnate/gamemaker/hotlinemiami/` is empty. [unverified] The Hotline Miami `.wad` build named in `gamemaker8.md` may not be a GameMaker build at all. |
+| [GameMaker 5/6](docs/targets/gamemaker5.md) | Unpack data from PE exe, parse the GM5/6 format, then a GML **source** parser → IR (GML is stored as source, as in GM8; there is no bytecode) — test game: Seiklus (`~/reincarnate/gamemaker/seiklus/`) |
 | GameMaker YYC | YYC-compiled games have no CODE chunk — logic is in native binary. Requires native decompiler pipeline (out of scope for now). Affects: Katana Zero, Picayune Dreams |
 | [Director/Shockwave](docs/targets/director.md) | Format parsing (RIFX/Lingo bytecode) — ProjectorRays and ScummVM are references |
 | [Ren'Py](docs/targets/renpy.md) | `.rpa` extractor → `.rpyc` decompile (unrpyc) → Ren'Py AST → IR |
@@ -561,7 +561,13 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 | [RAGS](docs/targets/rags.md) | NRBF/SDF decryption → game data extractor; `rags2html` is the reference impl |
 | [QSP](docs/targets/qsp.md) | `.qsp` decoder → QSP-lang parser → IR; open-source `libqsp` is reference |
 | [PuzzleScript](docs/targets/puzzlescript.md) | Source parser → rule compiler → IR (rule semantics are formally specified) |
-
+| [TyranoBuilder](docs/targets/tyranobuilder.md) | Planned, no implementation — see doc |
+| [KiriKiri / KiriKiriZ](docs/targets/kirikiri.md) | Planned, no implementation — see doc |
+| [NScripter](docs/targets/nscripter.md) | Planned, no implementation — see doc |
+| [Suika2](docs/targets/suika2.md) | Planned, no implementation — see doc |
+| [Artemis](docs/targets/artemis.md) | Planned, no implementation — see doc |
+| [Narrat](docs/targets/narrat.md) | Planned, no implementation — see doc |
+| [Construct 2/3](docs/targets/construct.md) | Planned, no implementation — see doc |
 
 ### Planned-engine lifting strategies: open design questions (2026-10-17)
 
