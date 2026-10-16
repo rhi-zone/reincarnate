@@ -1547,12 +1547,8 @@ discovered library names + macro lists in `FrontendOutput` metadata. This enable
 precise warnings ("uses HAL audio — implement platform audio shim") rather than
 generic unknown-call spam.
 
-**Known libraries observed in the wild:**
-
-- [x] **HAL (Harlowe Audio Library)** (2026-03-11, found done in staleness audit)
-  All 7 macros implemented in `harlowe/translate.rs`: `masteraudio`, `track`, `playlist`,
-  `group`, `newtrack`, `newplaylist`, `newgroup`.
-
+**Known libraries observed in the wild:** HAL (Harlowe Audio Library) — done; all 7 macros
+dispatched in `harlowe/translate.rs:745–749` (entry removed 2026-10-17).
 
 ## Format Spec (game_maker_data.ksy)
 
@@ -1560,13 +1556,29 @@ generic unknown-call spam.
   under `game/game_maker_data.ksy`. This is the "never RE it again" step — the spec
   is only findable by the community once it's in the format gallery.
   *Low priority — gated on polish (full chunk coverage, fixture-validated, clean doc strings).*
+  Also gated on two open correctness questions in the spec itself (see below): CODE entry
+  length model and the GMS2.3 discriminator.
 
-- [x] **gml_bytecode.ksy** — Separate Kaitai spec for GML instruction encoding.
-  Covers: opcode layout (v14 vs v15+ numbering), operand formats (Double/
-  Int32/Int64/String/Variable/Int16), Break signal encoding (GMS2.3+ extended
-  signals including pushref/chknullish/isstaticok), Dup type-size semantics,
-  variable_ref bit layout, instance_type enum, branch offset encoding.
-  Lives at `crates/formats/datawin/gml_bytecode.ksy`.
+- [ ] **CODE entry length model may truncate GMS2.3+ parent code** [unverified]
+  `crates/formats/datawin/src/chunks/code.rs:104–135` gives each entry the length "gap to the next
+  entry's offset", so a parent at blob offset 0 ends at its first child's offset.
+  `game_maker_data.ksy:292–306` ("This gap-based computation is intentional") and :340–345 state
+  this model as fact, and the fixture pins it: `v15_shared_blob` (`fixture_tests.rs:748–784`,
+  builder `gen_fixtures.rs:1496–1580`) asserts `parent.length == 8` and
+  `child.bytecode_offset == parent.bytecode_offset + 8`. `translate/cfg.rs:24` `filter_reachable`
+  silently drops branch targets outside the slice. Earlier debug output showed `PushEnv` targets far
+  outside entry ranges and tiny stub functions ending in `PushEnv; B` — consistent with truncation
+  but not proof. Open question: in a real GMS2.3+ blob, does the parent's code continue after its
+  child bodies? If yes, the range model, the ksy docs and the fixture all change (affects every
+  GMS2.3+ game), and the right per-entry range model must be chosen. NEEDS-RUN: on a GMS2.3+ corpus
+  game, `reincarnate disasm <manifest> --function <last child of a gml_GlobalScript_ blob>` and the
+  matching parent; a raw hex dump from `bytecode_offset` across `blob_length` is the cleaner check.
+  Related: the `gml_GlobalScript_*` "empty legacy stub" skip (HEAD `lib.rs:930–940`) may be an
+  artefact of this truncation, in which case global-scope script code is being dropped [unverified].
+
+(`gml_bytecode.ksy` exists at `crates/formats/datawin/gml_bytecode.ksy` — entry removed
+2026-10-17. Note: the v14 opcode numbering it documents is not implemented by the decoder; see the
+`decode.rs` entry under "GameMaker — Version-Gating Audit".)
 
 - [ ] **datawin fixture tests (ongoing — goal: 100% format coverage)** — 15 synthetic
   fixtures covering all 20 chunk types now exist in `crates/formats/datawin/tests/fixtures/`
@@ -1580,95 +1592,59 @@ generic unknown-call spam.
   `fixture_tests.rs`, update `kaitai_validate.py`. Real-game tests in `tests/read_files.rs`
   still provide broader coverage when run with `--include-ignored`.
 
-## CLI — Project Registry
-
-- [x] **Project registry** (2026-03-11, found done in staleness audit)
-  `ProjectRegistry` in `registry.rs` with `~/.config/reincarnate/projects.json`, versioned schema,
-  `add`/`remove`/`list` subcommands, bare path positional args, `--all`/`--parallel` emit.
-
-## CLI — Build Configuration
-
-- [x] **Feature-gate frontends, backends, and checkers in the CLI** — All 5 plugin crates are behind
-  Cargo feature flags (`frontend-flash`, `frontend-gamemaker`, `frontend-twine`, `backend-typescript`,
-  `checker-typescript`), all enabled by default. Build with `--no-default-features` for a minimal binary.
+(Removed 2026-10-17 as done: CLI project registry (`registry.rs`); feature-gated frontends,
+backends and checkers (`reincarnate-cli/Cargo.toml` `[features]`).)
 
 ## Future
 
-- [ ] **Game icon extraction → web favicon** — Extract game icon from engine-specific location and
-  set as `<link rel="icon">` in the emitted `index.html`. Current state: nothing exists.
-  - GameMaker: icon stored in OPTN chunk of data.win; OPTN parser reads flags/constants but not icon binary. Needs Win32 .ico / bitmap parsing. ~200 LOC.
-  - Flash: icons are regular image assets (DefineBits/DefineBitsLossless) — no semantic distinction from sprites. Heuristic: smallest/first image.
-  - Phase 1 (trivial): Add favicon tag to HTML scaffold (`scaffold.rs`), accept optional icon path param.
-  - Phase 2 (easy): Add `icon: Option<AssetMapping>` field to `ProjectManifest`; wire through emission.
-  - Phase 3 (medium): Parse GameMaker OPTN icon; add `AssetKind::Icon` variant; mark in Flash extractor.
+- [ ] **Flash game icon → favicon** — Phases 1–2 (favicon in scaffold, `icon` in manifest) are done
+  (`672ac8a9`), and GameMaker icon extraction is done (`5b76b2df` — the icon comes from the runner
+  `.exe`'s PE resources, not OPTN; OPTN contains no icon data; `AssetKind::Icon`). Remaining: Flash.
+  Flash icons are regular image assets (DefineBits/DefineBitsLossless) with no semantic distinction
+  from sprites; the Flash extractor does not mark any asset `AssetKind::Icon`. Earlier heuristic
+  idea: smallest/first image.
 
 - [ ] **Split OPFS out of localStorage backend** — `runtime/gamemaker/ts/shared/platform/persistence.ts` currently bakes OPFS in as a fire-and-forget side effect of localStorage writes. Per the persistence design, OPFS should be its own backend composed via `tee(localStorage, opfs)`. Split into `persistence/localstorage.ts` + `persistence/opfs.ts`, wire with `tee()` in `platform/index.ts`. Twine platform (`runtime/twine/ts/platform/persistence.ts`) is localStorage-only and will benefit from the same split.
 
 - [ ] **Cloud save backends** — Platform persistence interface already abstracts save/load/remove; swapping the backend is just a different platform implementation. Candidates: OneDrive, Google Drive, Dropbox, S3/R2/B2. Design: `platform/onedrive.ts`, `platform/gdrive.ts`, etc., each re-exporting the same persistence interface. Config: deployer switches backend by changing re-export in `platform/index.ts`.
 
-- [x] **IR-level closure representation** — `Op::MakeClosure { func, captures }`, `CaptureMode::ByValue`/`ByRef`, `CaptureParam`, and `add_capture_params` on `FunctionBuilder` are all implemented. SugarCube, Harlowe, and GML frontends emit `MakeClosure` with explicit capture lists. TypeScript backend rewrites to IIFE-with-captures (by value) or plain arrow (no captures). DCE tracks captures as uses. `<<capture>>` is a correct no-op — our IIFE pattern already snapshots by value, making SugarCube's workaround unnecessary. Remaining gaps: (1) Flash closures still use `MethodKind::Closure` + TS lexical closure rather than `Op::MakeClosure` — see "Inline closures" below; (2) `CaptureMode::ByRef` is defined but unused.
-- [x] **GML default argument recovery pass** — `GmlDefaultArgRecovery` detects the GMS2.3+
-  `if (arg === self.undefined) arg = default` IR pattern and folds constant defaults into
-  `FunctionSig.defaults`. Also sets type-matched defaults for variadic script params
-  (post-inference, reads narrowed types from `value_types`): `""` for string, `false` for
-  bool, `0` for number. Dead Estate TS2554: 2069→859, TS2555: 149→0. Bounty TS2555: 251→0.
-- [x] **GML param type inference gaps — cross-function call-site narrowing** — 76% of GML
-  function `argumentN` params remain `: any` after inference. Dead Estate: 1407/1855 `any`.
-  Bounty: 53/77 `any`. Root cause: ConstraintSolve runs per-function and only propagates
-  callee param types → caller arg types, never the reverse. Call sites are the biggest
-  untapped source of type info.
-  **Implemented then deleted**: `CallSiteTypeFlow` pass implemented (committed), then
-  deleted in Phase 7 (commit 485325d, 2026-03-27) as part of the HM solver replacement.
-  The HM solver was expected to subsume this — see "Retire CallSiteTypeFlow" (Step 4 in
-  the HM plan above). As of Phase 7, 2245 TS18046 ("'argument0' is of type 'unknown'")
-  errors remain — see below.
-- [x] **HM solver: Alloc handler aliased frontend TypeVarIds — root cause of 2245 TS18046
-  errors** — FIXED in `constraint_collect.rs` (`Op::Alloc` handler, 2026-03-29).
-  Root cause: the `Op::Alloc(Type::Var(id))` branch reused the frontend-local `TypeVarId`
-  directly as the cell TypeVar in the shared arena. Frontend TypeVarIds are assigned by a
-  per-function counter (0, 1, 2, ...) in `build_signature_with_args`; they have no identity
-  in the global arena. Reusing `TypeVarId(5)` meant the cell aliased the 5th TypeVar
-  allocated in the very first function's `collect_function` run — an entirely unrelated value.
-  This corrupted Store/Load inference chains across all functions that used Alloc with a
-  `Type::Var` inner type (i.e., all GML locals/params initialized with TypeVars). Fix:
-  always call `arena.fresh()` for the cell TypeVar; emit `Equal(cell, inner_ty)` only when
-  `inner_ty` is concrete. Result: 2245 → 1953 TS18046, 5959 → 4588 total Dead Estate errors.
-  Remaining 1953 TS18046 errors are: loop counters (`i`, `j`, `yy`, `xx`) whose arithmetic
-  chains use `builtin.add_any`/`sub_any` (typed from the first operand, which is Unknown when
-  built), functions with no direct call sites (only `CallIndirect`), and params used as
-  collections (correctly guarded from narrowing).
-- [ ] **CallSiteTypeFlow: union type narrowing (intentionally deferred)** — When callers
-  disagree on types (e.g. one passes `string`, another `number`), the param stays `Dynamic`
-  rather than being narrowed to `string | number`. Adding union narrowing would require
-  downstream work in ConstraintSolve (union unification) and emitter (union type annotations).
-  Deferred indefinitely — the single-type narrowing covers the majority of cases where all
-  callers agree, and disagreement genuinely suggests `any` is appropriate.
-- [ ] **GML fixpoint + CallSiteTypeFlow: instance ID narrowing causes TS2339 spike** —
-  With `--fixpoint` enabled on Dead Estate, TS2339 "Property does not exist" errors jump from
-  44 (baseline) to 217. Root cause: GML instance IDs are `Float(64)` at the call site (returned
-  by `instance_create`, `instance_find`, etc.), so fixpoint propagates `Float(64)` → `number`
-  into callee `self` params via ConstraintSolve. The callee then accesses `self.field` directly,
-  which TypeScript rejects on `number`. `run_once` on CallSiteTypeFlow helps slightly (217 → 217,
-  same pattern) but the bulk comes from ConstraintSolve re-propagating the first round's
-  narrowing in subsequent iterations. Two potential fixes:
-  1. CallSiteTypeFlow: skip narrowing `Float(64)` → `Float(64)` for GML (instance IDs are
-     semantically opaque handles, not plain numbers). But this would block all float narrowing.
-  2. Deeper fix: GML instance IDs need a distinct IR type (e.g. `InstanceId`) separate from
-     `Float(64)`, so they don't conflate "this is a float" with "this is an object handle".
-  The remaining 16 new TS2339s are `string.push` errors — array params narrowed to `string`
-  from a control-flow path that initialises as a string. Likely game author bugs surfaced by
-  narrowing.
+- [ ] **Closure representation gaps** — `Op::MakeClosure` is implemented and used by the SugarCube,
+  Harlowe and GML frontends (entry for the representation itself removed 2026-10-17 as done).
+  Remaining: (1) Flash closures still use `MethodKind::Closure` + TS lexical closure rather than
+  `Op::MakeClosure` (`flash/class.rs:206`; comment at `flash/translate.rs:152–156`) — see "Inline
+  closures" below; (2) `CaptureMode::ByRef` is defined (`ir/func.rs:44`) and only compared
+  (`rewrites/gamemaker.rs:1632`); nothing constructs it.
+- [ ] **`GmlDefaultArgRecovery` doc comments contradict the code** — the pass exists
+  (`default_arg.rs:41`). The earlier `[x]` entry said it sets type-matched defaults (`""`/`false`/`0`
+  from narrowed `value_types`); it does not: `set_variadic_defaults` always uses
+  `zero_for_type(&Type::Value)` = `Float(0.0)` (`default_arg.rs:177`, `:192`), and the comment at
+  `:173–176` says type-derived defaults were deliberately removed. Further: `:131` says missing
+  args are "`undefined` (GMS2.3+) or 0 (GMS1)" but the code always emits 0.0; `:174` says the param
+  type "stays a fresh inference Var", but GML params are seeded `Type::Value`
+  (`translate/mod.rs:304`). Open question: does the missing-argument sentinel need to be
+  version-gated (`undefined` on GMS2.3+)? Depends on the GMS2.3 discriminator question in the
+  Version-Gating section and on how `undefined` is represented in IR.
+
+(Removed 2026-10-17: "cross-function call-site narrowing" `[x]`, "HM solver: Alloc handler
+aliased frontend TypeVarIds" `[x]` (fix at `constraint_collect.rs:1003–1013`; its "remaining" notes
+named `Type::Var`/`Unknown`, which no longer exist), "CallSiteTypeFlow: union type narrowing", and
+"GML fixpoint + CallSiteTypeFlow: instance ID narrowing causes TS2339 spike" — all describe
+`CallSiteTypeFlow`/`ConstraintSolve`, deleted in `485325d5`. If a union-typing or `--fixpoint`
+TS2339 problem remains it must be restated against ConstraintSolveHM; NEEDS-RUN to re-measure:
+`reincarnate check --manifest ~/reincarnate/gamemaker/deadestate/reincarnate.json --filter-code
+TS2339`, with and without `--fixpoint` (`main.rs:91–93`).)
 - [ ] **Derive `function_signatures` from `runtime.ts` at build time** — `runtime.json` function
   signatures are manually maintained and drift from `runtime.ts` as the source of truth. The fix:
   add a build step (e.g. `bun` script or `build.rs`) that parses `runtime.ts` with `oxc` or
   `ts-morph`, extracts all public method names + parameter/return types, and generates the
   `function_signatures` section of `runtime.json` automatically. The manual entries then become
   the generated baseline; overrides for special cases (e.g. `classref` params) can be a separate
-  `function_signature_overrides` map. This eliminates the gap where new runtime methods are typed
-  Dynamic until someone notices.
+  `function_signature_overrides` map. This eliminates the gap where new runtime methods are
+  untyped until someone notices.
 
-- [ ] **Frontend-controlled pass ordering** — `extra_passes` are currently appended after the
-  entire default pipeline. Frontends should be able to specify where their passes run (e.g.
+- [ ] **Frontend-controlled pass ordering** — `frontend_passes` (`reincarnate-cli/src/main.rs:611,
+  799`) are currently appended via `add_pure` (`transform.rs:145`) after the entire topologically
+  sorted default pipeline (`from_descriptors`, `transform.rs:161–177`). Frontends should be able to specify where their passes run (e.g.
   "after constraint-solve but before mem2reg"). Current approach works for IntToBoolPromotion
   and GmlLogicalOpNormalize which are fine running last, but won't scale.
 - [ ] **LÖVE/love2d backend** (emit Lua files targeting LÖVE 2D framework) — HIGH priority after
@@ -1695,13 +1671,8 @@ generic unknown-call spam.
 - [ ] Web Audio system implementation
 - [ ] Native binary decompilation (C/C++, DirectX games with no scripting layer) — requires disassembly + decompilation pipeline rather than bytecode decoding; far harder than any current target; no timeline
 
-## CLI — `reincarnate check` (language-agnostic output validation)
-
-- [x] **`reincarnate check` subcommand** — Implemented: Checker trait in core, TsChecker crate
-  (tsgo via bunx), CLI wiring with `--no-emit`, `--json`, `--all` flags. Supports registry names,
-  paths, and bare positional args. Prints per-code and per-file breakdown.
-- [x] **`--baseline <file>` for check** — `--save-baseline <path>` saves check results as JSON;
-  `--baseline <path>` compares against it and reports per-code/per-file deltas. Exits non-zero on regression.
+(Removed 2026-10-17 as done: `reincarnate check` subcommand and `--baseline`/`--save-baseline`
+(`checker-typescript/src/lib.rs`; CLI `Check {…}` in `main.rs`).)
 
 ## Diagnostics
 
@@ -1716,9 +1687,13 @@ improve output fidelity:
 
 - [ ] **Exception handler metadata** — `from`/`to` byte offsets,
   `variable_name`, `type_name`. No try/catch in IR yet.
-- [ ] **Class flags** — `is_sealed`, `is_final`.
+- [ ] **Class flags** — `is_sealed`, `is_final`. [unverified: possibly partly stale —
+  `is_sealed` is already read at `flash/class.rs:223`.]
 - [ ] **Protected namespace** — Per-class protected namespace for `protected`
-  member visibility.
+  member visibility. [unverified: possibly partly stale — protected visibility already comes from
+  the trait namespace kind (`flash/class.rs:385`), though the TS printer maps `Protected` to ""
+  (`ast_printer.rs:1582`), and `NsKind::Explicit → Private` (`class.rs:386`) may be wrong for
+  custom namespaces such as `mx_internal`.]
 - [ ] **Trait metadata annotations** — `[Embed]`, `[Bindable]`, custom.
 - [ ] **Trait `is_override` / `is_final` flags** — `override` keyword in TS.
 - [ ] **Slot/dispatch IDs** — AVM2 vtable layout, irrelevant to decompilation.
@@ -1733,9 +1708,6 @@ improve output fidelity:
 
 ### Optimizations — Safe (no semantic change)
 
-- [x] **Redundant type casts** — `strip_redundant_casts` AST pass eliminates
-  `as number` when VarDecl/param type already matches. 584 → 108 in Flash.
-  Remaining 108 are field accesses where field types aren't tracked.
 - [ ] **Constant `rand(n)` where n <= 1** — `rand(1)` always returns 0. Only 1
   known instance (PhoukaScene).
 - [ ] **Dead store elimination** — Remove assignments whose values are never
@@ -1757,42 +1729,57 @@ improve output fidelity:
   `this.$closureN` field references when `compile_closures()` fails to
   compile them (e.g. dynamic features). These should be diagnosed and fixed
   case-by-case. Twine closures are now fully inlined as of `26ecc6a`.
-- [x] **Loop variable promotion** — Fixed `match_compound_assign` and
-  `is_var_update` to look through `AsType` casts. Flash: ~65 additional
-  while→for promotions. Remaining while-loops use class fields, parameters,
-  pre-increment patterns, or complex multi-step increments.
+
+(Removed 2026-10-17 as done: redundant type casts (`strip_redundant_casts`), loop variable
+promotion (`match_compound_assign` / `is_var_update`), both in TS `ast_passes.rs`.)
 
 ## GameMaker — Version-Gating Audit (HIGH PRIORITY)
 
-The GML frontend does not pass `BytecodeVersion` to any translator, decoder, or rewrite.
-Every behavior runs unconditionally regardless of whether the game is GMS1, GMS2, or GMS2.3+.
-Many behaviors are version-specific and applying them to the wrong version can produce silent
-wrong output. The `BytecodeVersion` is already extracted from GEN8 and available on `DataWin`
-(`dw.bytecode_version()`). It needs to be threaded into `TranslateCtx` and all relevant code
-paths that make version-sensitive decisions.
+`BytecodeVersion` is threaded into `TranslateCtx` (`53e98cbc`, `translate/mod.rs:92`) with
+`is_gms23_plus()` (`datawin/src/version.rs:54`) and guards for chknullish/pushref
+(`translate/ops.rs:1265–1285`). Remaining work: the per-file items below, where behaviour still
+runs unconditionally or the version is not honoured. Applying a version-specific behaviour to the
+wrong version can produce silent wrong output.
 
-**What to audit** — every file under `crates/frontends/reincarnate-frontend-gamemaker/src/`:
+**What to audit** — the GML frontend (`crates/frontends/reincarnate-frontend-gamemaker/src/`) and
+the `datawin` crate:
 
-- [ ] **`lib.rs`** — `gml_GlobalScript_` skip (added for GMS2.3+ migration pattern; safe for
-  GMS1/GMS2 since those games don't have `gml_GlobalScript_*` CODE entries in SCPT, but should
-  be documented and guarded with a version assertion). Also: FUNC chunk translation, GLOB chunk
-  translation, `scan_code_refs` — all may need version guards.
+- [ ] **`lib.rs`** (HEAD) — `gml_GlobalScript_` skip (HEAD `lib.rs:930–940`; added for the GMS2.3+
+  migration pattern; no version guard). See also the [unverified] note under "CODE entry length
+  model" in the Format Spec section: the "empty stub" diagnosis may be an artefact of truncation.
+  Also: FUNC chunk translation, GLOB chunk translation, `scan_code_refs` — all may need version
+  guards.
+- [ ] **`lib.rs:75–77` (HEAD) silently assumes BC15 when GEN8 has no version** —
+  `dw.bytecode_version().unwrap_or(datawin::BytecodeVersion(15))`: the whole frontend (FUNC
+  addressing in `build_func_ref_map`, every `TranslateCtx.bytecode_version`) runs as BC15 without
+  any report. A fallback that hides a parse failure; correct behaviour is to fail loudly when the
+  version is unavailable. Effect limited to files whose GEN8 lacks a version.
 
-- [ ] **`decode.rs`** — The `DataType` and `OpCode` decoding may differ between v14 and v15+
-  instruction formats — confirm `has_new_instruction_format` is respected.
+- [ ] **v14 bytecode decodes with the v15+ opcode table** (`crates/formats/datawin/src/bytecode/decode.rs`;
+  there is no frontend `decode.rs`). `decode(bytecode: &[u8])` (`decode.rs:57`) takes no version
+  and always calls `Opcode::from_u8` (`decode.rs:88`, v15+ numbering). `Opcode::from_v14`
+  (`opcode.rs:106`) has no callers, so on v14 the Ret byte 0x9D decodes as v15 `Exit`
+  (`opcode.rs:37/88` vs `:126`). The doc at `opcode.rs:3–4` ("When decoding v14 bytecode, old
+  opcodes are translated to these values at the boundary") is false. `from_v14` also maps
+  0x11–0x16 all to `Cmp` (`opcode.rs:122–123`), discarding the comparison kind. Test
+  `v14_code_entry` (`fixture_tests.rs:452–474`) checks only the raw byte and never decodes it.
+  Fix: decoding must take the bytecode version. Open question: how the v14 comparison kind is
+  represented once decoded. A fix changes emit for BC≤14 games only.
 
-- [x] **`translate.rs`** — Partial. Completed 2026-02-28:
-  - [x] `bytecode_version: BytecodeVersion` field added to `TranslateCtx`; threaded through all
-    4 construction sites (3 in lib.rs, 1 in object.rs) plus the with-body inner context.
-  - [x] `is_gms23_plus()` added to `BytecodeVersion` (bc >= 17).
-  - [x] Break signal -10 (chknullish, 0xFFF6): version guard added — logs warning if seen on
-    bytecode_version < 17.
-  - [x] Break signal -11 (pushref, 0xFFF5): version guard added — logs warning if seen on
-    bytecode_version < 17.
-  - [x] Dup swap-mode encoding (`dup_extra != 0`): comment added explaining it is safe
-    unconditionally because older versions always have high byte == 0.
-  - Remaining items still open:
-  - [ ] `filter_reachable` — only needed for GMS2.3+ shared CODE entries
+- [ ] **`is_gms23_plus()` = `bc >= 17` vs "17 = GameMaker Studio 2.x"** — `version.rs:8` and
+  `game_maker_data.ksy:22` describe BC17 as all of GMS2, and the ksy also defines GMS2.3+ as "IDE
+  version major >= 2" (`:25`, `:82`, `:292`), which includes GMS2.0–2.2. If BC17 covers GMS2.0–2.2,
+  the chknullish/pushref guards (`ops.rs:1265,1282`) and every "2.3+" claim misclassify pre-2.3
+  GMS2 games. Open question: what is the authoritative GMS2.3 discriminator (a GEN8 field, a
+  chunk's presence, something else)? No engine source for the BC↔version mapping is cited in the
+  repo. Once settled, fix `version.rs`, the ksy and this section together.
+
+- `translate/` (formerly `translate.rs`) — done items removed 2026-10-17: `bytecode_version` on
+  `TranslateCtx` (constructed at HEAD `lib.rs:433, 965, 1094, 1215`, `object.rs:149`,
+  `with_body.rs:497`), `is_gms23_plus()`, chknullish/pushref guards, Dup swap-mode comment.
+  Remaining items still open:
+  - [ ] `filter_reachable` (`translate/cfg.rs:24`, called unconditionally at
+    `translate/mod.rs:170`) — only needed for GMS2.3+ shared CODE entries
   - [ ] `scan_body_argument_indices` + `argument` captures in with-body — may not apply to GMS1
   - [ ] `InstanceType::Stacktop` (-9) as struct method self-reference — GMS2.3+ construct
   - [ ] `args_count & 0x7FFF` masking — 0x8000 flag meaning differs between versions
@@ -1805,10 +1792,8 @@ paths that make version-sensitive decisions.
   external textures (GMS2.3+), SEQN/TAGS/ACRV/FEDS chunks — guard against parsing these on
   older versions.
 
-**Action**: Add `bytecode_version: BytecodeVersion` to `TranslateCtx`; add version-check
-helper methods (`is_gms23_plus()`) to `BytecodeVersion`; replace any implicit version
-assumptions with explicit version guards. Log a warning when a GMS2.3+ feature is detected
-on a game that reports an older version.
+**Action** (remaining): replace implicit version assumptions in the items above with explicit
+version guards, once the GMS2.3 discriminator question is settled.
 
 ## GameMaker — New Game Failures (discovered 2026-02-22)
 
