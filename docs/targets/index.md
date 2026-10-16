@@ -31,7 +31,7 @@ Reincarnate targets **bytecode and script** runtimes where the user logic can be
 
 Two formats are deliberately excluded from the Twine frontend:
 
-- **Snowman** — Passages are raw JavaScript with `<% %>` templates. There is no macro DSL to lift. Passing the JavaScript through unchanged would only serve a JavaScript backend, so lifting it would need JavaScript as a source language (see the open question in [RPG Maker](./rpgmaker#lifting-strategy-1) and [SRPG Studio](./srpg-studio#lifting-strategy)); it stays excluded until then.
+- **Snowman** — Passages are raw JavaScript with `<% %>` templates. There is no macro DSL to lift. The JavaScript is not passed through to the output (see [Rules for Every Lifting Strategy](#rules-for-every-lifting-strategy)), so lifting Snowman needs JavaScript as a source language. That is an open question (see [RPG Maker](./rpgmaker#lifting-strategy-1) and [SRPG Studio](./srpg-studio#lifting-strategy)); Snowman stays excluded until it is decided.
 - **Chapbook** — Minimal adoption and a niche "inserts + modifiers" syntax with no significant ecosystem. Not worth the investment without demonstrated demand.
 
 ## Common Pipeline
@@ -43,10 +43,12 @@ Source binary / scripts
         │
         ▼
    Frontend          (engine-specific: parse bytecode, extract scripts)
-        │  untyped IR
+        │  IR: concrete types where the frontend knows them,
+        │      InferVar placeholders elsewhere
         ▼
-   Type Inference    (recover concrete types from annotated bytecodes)
-        │  typed IR
+   Type Inference    (ConstraintSolveHM: solves the placeholders from
+        │             constraints collected over the IR ops)
+        │  typed IR (unresolved placeholders are reported as RC0006 errors)
         ▼
    Transform Passes  (constant folding, mem2reg, DCE, coroutine lowering, …)
         │  optimized IR
@@ -66,10 +68,10 @@ A strategy in these docs must hold for every planned backend, not only the activ
 
 - **Every target goes frontend → IR → backend.** No strategy skips the IR, including data-driven engines and engines whose source is already a scripting language.
 - **The original engine or interpreter is never bundled, patched, tree-shaken or shimmed.** This applies equally to engines that are themselves JavaScript (RPG Maker MV/MZ, SRPG Studio, TyranoScript, Narrat, PuzzleScript). Existing interpreters and ports are mentioned in some pages only as "quick deploy" alternatives, not as the strategy.
-- **Source-language material (including JavaScript) is lowered into the IR.** It is not carried through to the output as-is, because that is only correct when the output language happens to be the source language.
+- **Source-language material (including JavaScript) is lowered into the IR.** It is never carried through to the output as-is: the emitted code is the artifact (CLAUDE.md Goal), and the IR is the only channel between pipeline stages (Law 1). **Open:** the SugarCube frontend currently carries Story JavaScript and `<<script>>` bodies through as strings that the runtime evaluates (see [SugarCube](./sugarcube#scripting)). Whether that is tracked as a violation of this rule, and how it relates to the existing oxc lowering of SugarCube expressions, is not decided (TODO.md).
 - **Web and desktop APIs are not lifting concerns.** Canvas, DOM, CSS, `localStorage`, `fetch`, Web Workers, Node.js and NW.js facilities in a source engine map onto the platform interface (rendering, audio, input, persistence, windowing, clipboard, network), which each backend implements natively.
 
 ### Engine runtimes
 
-An engine's own behavior (what `MovieClip`, a Ren'Py `show`, or an Inform `Glk` window does) is the engine runtime. The intended shape is that runtime logic is written once in IR (`attach_runtime_body`) and emitted by every backend, with operations that cannot be expressed in IR left as backend primitives. The existing runtimes under `runtime/<engine>/ts/` predate that mechanism and are hand-written per backend, and the planned engine pages below still name `runtime/<engine>/ts/` for the same reason. How and when that changes is tracked in TODO.md ("Runtime-bodies M+N" under the cross-engine generalization debts); the engine pages do not decide it.
+An engine's own behavior (what `MovieClip`, a Ren'Py `show`, or an Inform `Glk` window does) is the engine runtime. The intended shape is that runtime logic is written once in IR (`attach_runtime_body`) and emitted by every backend, with operations that cannot be expressed in IR left as backend primitives. The existing runtimes under `runtime/<engine>/ts/` predate that mechanism and are hand-written per backend, and the planned engine pages still name `runtime/<engine>/ts/` for the same reason. How and when that changes is tracked in TODO.md ("Runtime-bodies M+N" under the cross-engine generalization debts); the engine pages do not decide it.
 
