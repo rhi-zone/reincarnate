@@ -30,7 +30,10 @@ pub struct FrontendOutput {
     pub runtime_variant: Option<String>,
     /// Engine-specific IR transform passes to run after the standard pipeline.
     ///
-    /// These run after DCE (the last standard pass) but before structurization.
+    /// The CLI appends these after the whole standard pipeline, so they run
+    /// after `validate-called-stubs` and `validate-no-escaped-type-vars`, and
+    /// before structurization. Types these passes write are therefore not
+    /// checked by the RC0006 validator (TODO.md).
     /// Use this to inject engine-specific IR normalizations that the shared
     /// pipeline doesn't know about (e.g. GML logical-op pattern restoration).
     ///

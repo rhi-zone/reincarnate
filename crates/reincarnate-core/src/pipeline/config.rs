@@ -19,9 +19,12 @@ pub struct DebugConfig {
     /// without emitting code.
     ///
     /// Pass names use the same kebab-case as `--skip-pass` (e.g.
-    /// `"type-inference"`, `"mem2reg"`). The special value `"frontend"` dumps
-    /// raw IR before any transforms run.  Honoured by
-    /// [`crate::pipeline::TransformPipeline::run_with_debug`].
+    /// `"constraint-solve-hm"`, `"mem2reg"`). The special value `"frontend"`
+    /// dumps raw IR before any transforms run.  Honoured by
+    /// [`crate::pipeline::TransformPipeline::run_with_debug`] — except in
+    /// fixpoint mode, where any value other than `"frontend"` is ignored: the
+    /// pipeline runs to completion, dumps nothing, and reports
+    /// `stopped_early: false`.
     pub dump_ir_after: Option<String>,
     /// Print per-pass wall-clock timing to stderr after each pass completes.
     ///
@@ -153,11 +156,13 @@ impl PassConfig {
     /// - `"dead-code-elimination"`
     /// - `"validate-called-stubs"`
     /// - `"validate-no-escaped-type-vars"`
-    /// - `"fixpoint"` — toggles pipeline fixpoint iteration
     ///
-    /// Note: `"int-to-bool-promotion"` is an engine-specific pass injected
-    /// by frontends (e.g. GameMaker) via `FrontendOutput::frontend_passes` and
-    /// cannot be skipped through `PassConfig`.
+    /// Fixpoint iteration is off by default and is not a skippable pass; it is
+    /// enabled by setting [`PassConfig::fixpoint`] (the CLI's `--fixpoint`).
+    ///
+    /// Note: passes injected by frontends via `FrontendOutput::frontend_passes`
+    /// (e.g. `"int-to-bool-promotion"`) are not in `PassConfig` and cannot be
+    /// skipped through it.
     pub fn from_skip_list(skip: &[&str]) -> Self {
         let mut config = Self::default();
         for name in skip {
@@ -182,7 +187,6 @@ impl PassConfig {
             "dead-code-elimination" => self.dead_code_elimination = false,
             "validate-called-stubs" => self.validate_called_stubs = false,
             "validate-no-escaped-type-vars" => self.validate_no_escaped_type_vars = false,
-            "fixpoint" => self.fixpoint = false,
             _ => return false,
         }
         true
@@ -396,10 +400,16 @@ impl LoweringConfig {
 /// Available presets:
 ///
 /// - **`literal`**: Faithful 1:1 translation. Skips optimization passes
-///   (constant folding, DCE, cfg-simplify, redundant cast elimination) and
-///   disables AST-level rewrites like Math.max/min detection. Structural
-///   passes (type inference, mem2reg, coroutine lowering) still run because
-///   they're needed for correct output.
+///   (constant folding, DCE, cfg-simplify) and disables AST-level rewrites
+///   like min/max detection. Structural passes (type inference, mem2reg,
+///   coroutine lowering) and redundant cast elimination (cleanup, not
+///   optimization — b4fc4d86) still run.
+///
+///   Known defect: `validate-called-stubs` and
+///   `validate-no-escaped-type-vars` require `dead-code-elimination`, which
+///   this preset disables, so running a pipeline built from it panics at the
+///   `requires` assertion in `TransformPipeline::validate_ordering`
+///   (TODO.md).
 ///
 /// - **`optimized`** (default): All transform passes and AST-level
 ///   optimizations enabled.
@@ -417,10 +427,11 @@ pub fn resolve_preset(name: &str, skip_passes: &[&str]) -> Option<(PassConfig, L
                 inline: true,
                 coroutine_lowering: true,
                 mem2reg: true,
+                // Cleanup — kept on for literal.
+                redundant_cast_elimination: true,
                 // Optimization passes — disabled for literal.
                 constant_folding: false,
                 cfg_simplify: false,
-                redundant_cast_elimination: true,
                 dead_code_elimination: false,
                 validate_called_stubs: true,
                 validate_no_escaped_type_vars: true,
@@ -477,7 +488,6 @@ mod tests {
             "redundant-cast-elimination",
             "mem2reg",
             "dead-code-elimination",
-            "fixpoint",
         ]);
         assert!(!config.constraint_solve_hm);
         assert!(!config.builtin_overload_select);

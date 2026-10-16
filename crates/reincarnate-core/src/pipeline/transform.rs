@@ -273,6 +273,13 @@ impl TransformPipeline {
     /// - If the named pass is not in the pipeline (e.g. it was disabled via
     ///   `--skip-pass`), the pipeline runs to completion and returns
     ///   `stopped_early = false` — the caller can emit a warning.
+    /// - In fixpoint mode any value other than `"frontend"` is ignored: the
+    ///   pipeline runs to completion without dumping and returns
+    ///   `stopped_early = false`.
+    ///
+    /// Panics (via [`Self::validate_ordering`]) when an enabled pass requires a
+    /// pass that is not in the pipeline — e.g. skipping `dead-code-elimination`
+    /// while the validators that require it stay enabled.
     pub fn run_with_debug(
         &self,
         mut module: Module,
