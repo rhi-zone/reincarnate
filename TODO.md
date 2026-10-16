@@ -12,7 +12,7 @@ The design replaces the equality-unification solver. Older inference entries bel
 - Flash: named class types erased to `Value` (`multiname.rs:269`, since `adb11ae8`); `coerce_s`/`convert_s` and `coerce_o`/`convert_o` merged (`translate.rs:952-997`); `*_i` arithmetic tagged `NullableCoerce` instead of a ToInt32 conversion; implicit typed-slot coercion on `setproperty`/`setslot` not represented as an op.
 - GML: script args/returns pre-bound `Value` (`translate/mod.rs:304,350,360`); `with(expr)` `_self: Value` and unmatched `PushEnv` running the body on self only (`with_body.rs:340-349`, `ops.rs:1097-1113`); GMS ≥ 2.3.7 boolean type tags discarded (`pushi.e` → `const_float`, `conv.b.v` dropped); constant-name `variable_instance_get` not lowered to field access; `visible` declared three conflicting ways (struct `Bool`, runtime.json `unknown`, nullary builtin).
 - datawin: GMS2.3+ code entry length cut at the next child's offset (`chunks/code.rs:113-135`) — parent code after the first child silently dropped (effect unverified on a real data.win).
-- Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`) — this includes every `Type::Value` slot of the GML builtin table, which `freshen_unknown_types_in_sig` (gamemaker `lib.rs:149`, `1319-1327`) rewrites to `fresh_var()` at registration, so all such builtin args/returns share `InferVar(0)`; conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
+- Core: `ResolveGlobalType`/`ResolveInstanceField` hardcode `_rt` argument positions (`constraint_collect.rs:552-567`), breaking SugarCube reads (Law 2) — `ResolveGlobalType` reads `args[1]` ("args[0] = _rt") while the Twine frontend registers `SugarCube.State.get`/`SugarCube.Setup.get` with `GlobalStore { name_arg: 0, … }` and emits the name at index 0 (docs/targets audit F22); `fresh_var()` always id 0 and placeholders reach the shared arena (`ir/ty.rs:73`, `constraint_collect.rs:866-870,948-951`) — this includes every `Type::Value` slot of the GML builtin table, which `freshen_unknown_types_in_sig` (gamemaker `lib.rs:149`, `1319-1327`) rewrites to `fresh_var()` at registration, so all such builtin args/returns share `InferVar(0)`; conflicts force-rebound to `Value` (`constraint_collect.rs:430-440`).
 
 **Design open items (§10):** GameMaker runtime facts (does built-in `visible` normalise stored values; `string(true)` and `0 == false` in GMS ≥ 2.3.7; field read-before-write behaviour per version) — settle from runtime behaviour; integer recovery for engines whose numbers are doubles (§10.3 — needs a candidate source and a range/integrality analysis; until then such locations stay `Float`); exact-solver budget at corpus scale — measure once on one corpus when the solver exists; function duplication (§10.5 — whether per-type copies are ever more idiomatic; undecided, inference does not duplicate; see D5 below). §10.6 (code outside the analysed program) is out of scope; see D7 below.
 
@@ -476,7 +476,7 @@ Full design: `docs/rewrite.md` (on `rewrite-v1` branch). Executed incrementally 
 - [ ] **Phase 3 — Ban `SystemCall` + `GlobalRef` + `MethodCall` (non-virtual).** Engine API calls → typed `Op::Call(FuncId, ...)`.
   > **No longer blocked on a registry.** `RuntimeRegistry` exists and is FuncId-keyed (`Module::runtime_registry`, `register_runtime`/`lookup_runtime` in `ir/module.rs`; `4ce837b2`). GML `SystemCall`s were already replaced by `Op::Call` (`4f0b416c`, `e2d4645c`; `IntrinsicKind` deleted in `b1a99833`). Remaining: Flash and Twine `SystemCall` sites (see "`Op::SystemCall` full elimination"), `GlobalRef`, and non-virtual `MethodCall` (`Op::SystemCall`/`GlobalRef`/`MethodCall` all still in `ir/inst.rs`). No remaining blocker beyond that frontend migration is recorded in code.
   >
-  > **`Op::MethodCall` design constraint (2026-04-05):** `Op::MethodCall { receiver, method: String, args }` is only valid for genuine runtime polymorphism (virtual dispatch). GML has no virtual dispatch — all GML `Op::MethodCall` uses are wrong and must become `Op::Call { func: FuncId, args: [receiver, ...] }` (receiver is just arg 0). Flash/AS3 has real virtual dispatch (`fb.call_method`), so the concept is valid there, but `method: String` still needs to become a proper dispatch key (vtable slot / method FuncId). For runtime calls (`_rt.method(...)`): these are not virtual dispatch — `_rt`'s type is always `GameRuntime`; they are `Op::Call { func: FuncId, args: [rt_param, ...] }` with `_rt` as explicit param 0.
+  > **`Op::MethodCall` design constraint (2026-04-05):** `Op::MethodCall { receiver, method: String, args }` is only valid for genuine runtime polymorphism (virtual dispatch). GML has no virtual dispatch — all GML `Op::MethodCall` uses are wrong and must become `Op::Call { func: FuncId, args: [receiver, ...] }` (receiver is just arg 0). Flash/AS3 has real virtual dispatch (`fb.call_method`), so the concept is valid there, but `method: String` still needs to become a proper dispatch key (vtable slot / method FuncId). The dispatch-key design must also cover JVM `invokevirtual` ([java-applets.md](docs/targets/java-applets.md) IR Mapping) and .NET `callvirt` ([silverlight.md](docs/targets/silverlight.md) IR Mapping), which point here (cb2ac994). For runtime calls (`_rt.method(...)`): these are not virtual dispatch — `_rt`'s type is always `GameRuntime`; they are `Op::Call { func: FuncId, args: [rt_param, ...] }` with `_rt` as explicit param 0.
 - [x] **Phase 4 — `Dynamic` → `Unknown`.** `Type::Dynamic` removed from the IR. `Unknown` was later split into `Type::Value`/`Type::InferVar` (`7bd1b624`, `d26cd95b`); the TS backend emits `Value` as `unknown` (`a62a60c6`; `backend-typescript/src/types.rs`).
 - [ ] **Phase 5 — `NameInterner` + `NameTable`.**
   - [x] **5a — `NameTable` for function names.** `NameTable` stores `PrimaryMap<FuncId, String>` on `Module`. All core transforms and pipeline code read via `module.func_name(id)`. `Function::name` kept for backward compat (frontends, backends still write it); `ModuleBuilder::add_function` populates both. `rebuild_name_table()` for deserialized IR. Gate: Dead Estate 21110 TS errors (unchanged).
@@ -571,24 +571,24 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 
 | Engine | Blocker / next step |
 |--------|---------------------|
-| [GameMaker 8.x](docs/targets/gamemaker8.md) | Reader for the game data embedded in the executable + a GML **source** parser → IR. Pre-Studio GameMaker stores GML as uncompiled source text, not bytecode (OpenGMK's GM8Decompiler recovers full projects from GM8 executables), so there is no opcode set to adapt and the GMS1 bytecode translator does not apply. No test data present: `~/reincarnate/gamemaker/hotlinemiami/` is empty. [unverified] The Hotline Miami `.wad` build named in `gamemaker8.md` may not be a GameMaker build at all. |
-| [GameMaker 5/6](docs/targets/gamemaker5.md) | Unpack data from PE exe, parse the GM5/6 format, then a GML **source** parser → IR (GML is stored as source, as in GM8; there is no bytecode) — test game: Seiklus (`~/reincarnate/gamemaker/seiklus/`) |
+| [GameMaker 8.x](docs/targets/gamemaker8.md) | Reader for the game data embedded in the executable + a GML **source** parser → IR. Pre-Studio GameMaker stores GML as uncompiled source text, not bytecode (OpenGMK's GM8Decompiler recovers full projects from GM8 executables), so there is no opcode set to adapt and the GMS1 bytecode translator does not apply. No test data present: `~/reincarnate/gamemaker/hotlinemiami/` is empty. [unverified] The Hotline Miami `.wad` build named in `gamemaker8.md` may not be a GameMaker build at all, and Hotline Miami is reported (per Abstraction Games, per the audit; not re-verified) to have been made in Game Maker 7, not GM8. Open questions: test game and frontend split — see "GameMaker 5–8: frontend split and GM8 test game" below. |
+| [GameMaker 5/6](docs/targets/gamemaker5.md) | Unpack data from PE exe, parse the GM5/6 format, then a GML **source** parser → IR (GML is stored as source, as in GM8; there is no bytecode) — test game: Seiklus (`~/reincarnate/gamemaker/seiklus/`). Note: `gamemaker5.md` scopes this page as GM5/6/7, not GM5/6; see the frontend-split question below. |
 | GameMaker YYC | YYC-compiled games have no CODE chunk — logic is in native binary. Requires native decompiler pipeline (out of scope for now). Affects: Katana Zero, Picayune Dreams |
 | [Director/Shockwave](docs/targets/director.md) | Format parsing (RIFX/Lingo bytecode) — ProjectorRays and ScummVM are references |
 | [Ren'Py](docs/targets/renpy.md) | `.rpa` extractor → `.rpyc` decompile (unrpyc) → Ren'Py AST → IR |
 | [RPG Maker VX Ace](docs/targets/rpgmaker.md) | `Scripts.rvdata2` extractor (Ruby Marshal) → Ruby AST → IR |
 | [RPG Maker MV/MZ](docs/targets/rpgmaker.md) | JSON event command compiler → IR; engine/plugin JS route is an open question (below) |
 | [Inform (Z-machine/Glulx)](docs/targets/inform.md) | Story file parser → bytecode decoder → IR; well-documented specs |
-| [Ink by Inkle](docs/targets/ink.md) | `.json` container reader → IR (knots/stitches → functions, choices → Yield) |
+| [Ink by Inkle](docs/targets/ink.md) | `.json` container reader → IR (knots/stitches → functions, choices → Yield); cross-knot divert representation is open in `ink.md` (0cd3901d); use case and priority open (below) |
 | [Visual Basic 6](docs/targets/vb6.md) | PE/VB6 header parser → P-Code decoder → IR |
 | [Java Applets](docs/targets/java-applets.md) | JAR/class file parser → JVM bytecode decoder → IR; JVM spec is thorough |
 | [Silverlight](docs/targets/silverlight.md) | XAP extractor → PE/CLI parser → IL decoder → IR + XAML parser |
 | [HyperCard](docs/targets/hypercard.md) | Stack binary parser → HyperTalk text parser → IR (scripts are source, not bytecode) |
 | [WolfRPG](docs/targets/wolfrpg.md) | `.wolf` decryption → event command compiler; `wolfrpg-map-parser` Rust crate exists |
 | [SRPG Studio](docs/targets/srpg-studio.md) | `data.dts` decryption → game data + script extraction → IR; engine JS route (JS frontend vs reimplemented runtime) is an open question (below) |
-| [RAGS](docs/targets/rags.md) | NRBF/SDF decryption → game data extractor; `rags2html` is the reference impl |
+| [RAGS](docs/targets/rags.md) | NRBF/SDF decryption → game data → frontend lowering to IR (not a data extractor that bypasses the IR; aggregate-data representation is open, see "Static aggregate data in IR" below); `rags2html` is the reference impl |
 | [QSP](docs/targets/qsp.md) | `.qsp` decoder → QSP-lang parser → IR; open-source `libqsp` is reference |
-| [PuzzleScript](docs/targets/puzzlescript.md) | Source parser → rule compiler → IR (rule semantics are formally specified) |
+| [PuzzleScript](docs/targets/puzzlescript.md) | Source parser → rule compiler → IR. [unverified] `puzzlescript.md` says rule semantics are formally specified; no specification is cited (marked unverified in the doc, 95f58ce6). Use case and priority open (below) |
 | [TyranoBuilder](docs/targets/tyranobuilder.md) | Planned, no implementation — see doc |
 | [KiriKiri / KiriKiriZ](docs/targets/kirikiri.md) | Planned, no implementation — see doc |
 | [NScripter](docs/targets/nscripter.md) | Planned, no implementation — see doc |
@@ -601,12 +601,24 @@ Full roadmaps in `docs/targets/<engine>.md`. Summary of where each stands:
 
 Found while auditing `docs/targets/` for strategies that only make sense if TypeScript is the only backend (IR bypass, bundling/patching/shimming the original engine, web-specific assumptions). The strategies were rewritten to frontend → IR → any backend; the points below need a design decision that the repo does not settle. Nothing here is decided; each is recorded in the relevant doc.
 
-- [ ] **JavaScript as a source language** ([rpgmaker.md](docs/targets/rpgmaker.md) MV/MZ, [srpg-studio.md](docs/targets/srpg-studio.md), Snowman in [index.md](docs/targets/index.md)). Route A: a JS frontend lowers engine JS and plugin/game JS to IR (one frontend, untyped dynamic input). Route B: reimplement the engine's behavior as IR runtime bodies plus backend primitives and lower only events/plugins (engine surface recovered by hand from obfuscated source). Plugin handling depends on the answer (MV/MZ plugins commonly wrap engine methods; unverified here). TyranoScript `exp=` already needs a JS expression lifter, which is a partial instance of route A. Also relevant: the RPG Maker VX Ace "default scripts replaced with reimplementations" item is the Ruby counterpart.
-- [ ] **Static aggregate data in IR** ([rags.md](docs/targets/rags.md); also Inform object tree, RPG Maker/WolfRPG databases). `ir::Constant` and `Global.init` are scalar-only. Options not yet weighed: frontend-emitted init functions building objects with IR ops, versus an aggregate constant in core.
+- [ ] **JavaScript as a source language** ([rpgmaker.md](docs/targets/rpgmaker.md) MV/MZ, [srpg-studio.md](docs/targets/srpg-studio.md), Snowman in [index.md](docs/targets/index.md)). Route A: a JS frontend lowers engine JS and plugin/game JS to IR (one frontend, untyped dynamic input). Route B: reimplement the engine's behavior as IR runtime bodies plus backend primitives and lower only events/plugins (engine surface recovered by hand from obfuscated source). Plugin handling depends on the answer (MV/MZ plugins commonly wrap engine methods; unverified here). TyranoScript `exp=` already needs a JS expression lifter, which is a partial instance of route A. Also relevant: the RPG Maker VX Ace "default scripts replaced with reimplementations" item is the Ruby counterpart. The SugarCube frontend already lowers `<<run>>` and expressions with oxc (`lower_raw_statement_str`, `lower_oxc_expr`), while carrying Story JavaScript and `<<script>>` through as runtime eval (see "User script eval failure" under Twine); whether that oxc lowering is route A in practice is open. Construct 3 also needs this: C3 has script actions in event sheets and JS/TS script files (`.c3p` is a ZIP of a folder project with `project.c3proj`, per construct.net "Construct's project format", via search excerpt; [construct.md](docs/targets/construct.md) "OPEN: JavaScript/TypeScript as a source language"). TypeScript input is a variant not covered by either route yet.
+- [ ] **Static aggregate data in IR** ([rags.md](docs/targets/rags.md); also Inform object tree, RPG Maker/WolfRPG databases, SRPG Studio game data ([srpg-studio.md](docs/targets/srpg-studio.md) Lifting Strategy step 3)). `ir::Constant` and `Global.init` are scalar-only. Options not yet weighed: frontend-emitted init functions building objects with IR ops, versus an aggregate constant in core.
 - [ ] **Python as a source language** ([renpy.md](docs/targets/renpy.md)). `$` / `python:` blocks and custom `renpy.Displayable` subclasses need Python lowered to IR; embedding Pyodide or any interpreter is excluded. Scope of a Python frontend is undecided.
 - [ ] **Threading model for JVM sources** ([java-applets.md](docs/targets/java-applets.md)). Mapping `Thread`/`synchronized` onto the IR coroutine model vs a per-backend parallelism capability is not designed.
-- [ ] **Reified generics** ([silverlight.md](docs/targets/silverlight.md); JVM generics are erased at runtime so only .NET is affected). How the IR carries reified generics for backends that can use them is not designed; a `Dynamic` fallback is excluded by Law 4.
-- [ ] **Capabilities with no portable platform-interface equivalent**: `Shell`, `Printer` ([vb6.md](docs/targets/vb6.md)), `HtmlPage` JS interop ([silverlight.md](docs/targets/silverlight.md)), NW.js window/OS facilities ([srpg-studio.md](docs/targets/srpg-studio.md)). Each needs an explicit per-backend decision (implement, stub with a loud diagnostic, or reject); not decided.
+- [ ] **Parametric (generic) types in IR** ([silverlight.md](docs/targets/silverlight.md) "Generics"; [java-applets.md](docs/targets/java-applets.md):21 and the `Signature` attribute item). IR `Type` has no type parameters (`crates/reincarnate-core/src/ir/ty.rs`). .NET generics are reified at runtime. JVM generics are erased at runtime, but Java `Signature` attributes still carry static generic types (e.g. `List<String>` element type) that inference would otherwise have to recover, so the gap affects the Java frontend too (audit reasoning; not checked against any design). How the IR carries generics, and how backends that erase them present them, is not designed; a `Type::Value` fallback for generic type parameters is excluded by Law 4.
+- [ ] **Capabilities with no portable platform-interface equivalent**: `Shell`, `Printer` ([vb6.md](docs/targets/vb6.md)), `HtmlPage` JS interop ([silverlight.md](docs/targets/silverlight.md)), NW.js window/OS facilities ([srpg-studio.md](docs/targets/srpg-studio.md)). Each needs an explicit per-backend decision (implement, stub with a loud diagnostic, or reject); not decided. Also: VB6 ADO/DAO database access ([vb6.md](docs/targets/vb6.md) Known Challenges "Database access"; "the mapping is not designed") — how it maps onto platform persistence/network, or whether it needs its own decision.
+- [ ] **Native-code extensions: HyperCard XCMDs/XFCNs, Director Xtras** ([hypercard.md](docs/targets/hypercard.md) Known Challenges; [director.md](docs/targets/director.md) "Xtra plugins"). XCMDs are compiled 68k/PPC code and Xtras are native plugins, so neither can be lifted. The docs had treated shimming as settled, which conflicts with [index.md](docs/targets/index.md):68 (no shims or passthrough). Open questions: does the "Capabilities with no portable platform-interface equivalent" item grow to cover native extensions, with the same per-extension implement / stub-with-loud-diagnostic / reject choice? Could a well-known Xtra's surface (INetURL, FileIO) be implemented as engine-runtime functions?
+- [ ] **Where mutable IR globals live (Law 5).** Tracked under "TS backend emits mutable IR globals as module-level `let`" in "Runtime Architecture — High Priority". Raised by [inform.md](docs/targets/inform.md) "IR Mapping" and [director.md](docs/targets/director.md):66, which had presented "module-level state" as the target mapping.
+- [ ] **Ren'Py rollback representation** ([renpy.md](docs/targets/renpy.md) Lifting Strategy, IR Mapping "Rollback → open", Replacement Runtime, Python Integration; marked open in cb2ac994). The doc had said rollback is generator-based and maps to the IR coroutine model. Ren'Py's docs ("Saving, Loading, and Rollback") describe checkpoints at statement starts that revert store variables and revertable objects; an IR coroutine suspends and resumes but cannot rewind state. Open question: how checkpoint/restore of store state and revertable objects is represented (IR ops, runtime bodies, other). The doc's Save/load item ("serialize current yield point") depends on it.
+- [ ] **Jump-to-label call-stack semantics** ([artemis.md](docs/targets/artemis.md) step 5, [narrat.md](docs/targets/narrat.md) step 2, [nscripter.md](docs/targets/nscripter.md) step 5 and What Needs Building, [suika2.md](docs/targets/suika2.md) step 4, [tyranobuilder.md](docs/targets/tyranobuilder.md) step 2; commit d35ea053; [renpy.md](docs/targets/renpy.md) `jump label` likewise). These had mapped `[jump]`/`goto`/`@goto` to `Op::Br`, which does not exist; `Terminator::Br` only targets a block in the same function, and these pages make each label its own function. The docs now say "tail transfer (`Op::Call` + `Terminator::Return`)" with the stack semantics marked open. Open question: with label-as-function lowering, a jump loop (e.g. `goto *start`) grows the native call stack on backends without guaranteed tail calls, and a jump must not let a later `return` return to the jumper. Should labels within one script file become blocks of one function, with only cross-file jumps crossing functions, or another representation? For Ren'Py, whether this matches jump-vs-call return-stack semantics in every case is also unchecked.
+- [ ] **Construct instance picking and trigger dispatch** ([construct.md](docs/targets/construct.md) Runtime "OPEN (instance picking and triggers)" and the Lifting Strategy paragraph after step 7; 9b5f2b54). The page had said events are plain `if (cond) { action; }` chains mapping "directly to IR control flow with no ambiguity". Construct manual ("How events work", "Sub-events", via search excerpts; direct fetch returned 403): conditions pick (filter) instances and actions run only on picked instances; sub-events continue from the parent's picked set and sibling sub-events each start from that set; triggers fire when their event happens and are never checked on the per-tick pass, and a trigger in a sub-event also requires its parent conditions to hold. Open question: how does the IR represent a picked-instance set flowing through conditions, actions and sub-events, and how are triggers registered and dispatched?
+- [ ] **KiriKiri: lift KAG system TJS2 or reimplement tags?** ([kirikiri.md](docs/targets/kirikiri.md) "Expression language: TJS2" "OPEN (TJS2 system scripts vs tag reimplementation)", Lifting Strategy step 8, What Needs Building `.tjs` lifter). The page had said `.tjs` files are "typically not needed", called TyranoScript's `eval()` a "shortcut", and omitted `[iscript]`, `[eval]`, `[emb]`. KAG3 `MainWindow.tjs` `getHandlers()` defines tag handlers as TJS2 functions; `onConductorScript` runs `[iscript]` via `Scripts.exec` and the `eval` handler runs `Scripts.eval(elm.exp)` (audit's scratchpad copy, ~2593–2605, 5787–5792); the KAG3 tag reference lists iscript/endscript, eval, emb. Open question: lift the KAG system TJS2 (tag handlers included) to IR, or reimplement tags as IR runtime bodies and lift only game-specific TJS2? [unverified] games may modify the system scripts, which bears on the choice. TJS2 as a source language is not otherwise listed here.
+- [ ] **Lua as a source language** ([artemis.md](docs/targets/artemis.md) "OPEN: Lua as a source language", What Needs Building, Known Unknowns; [nscripter.md](docs/targets/nscripter.md) Expression Language). Artemis embeds Lua as a full programming language (official page ies-net.com/?page_id=24). ONScripter has `luasub`/`luacall` built with `USE_LUA` (SPC.cpp:711–731, ONScripter.cpp:914–916, audit's scratchpad copies). [unverified] whether commercial NScripter games use Lua. Open question: a Lua frontend lowering embedded Lua to IR, or something else (bundling an interpreter is excluded by the Goal)?
+- [ ] **TyranoScript `mp.*` (macro parameters)** ([tyranobuilder.md](docs/targets/tyranobuilder.md):25 vs Lifting Strategy step 6, which maps only `f.*`/`sf.*`/`tf.*` to globals). kag.js `evalScript`/`embScript` bind `mp = this.stat.mp`; kag.js:67/213 say macro-passed variables go in `stat.mp`. `mp` is per-macro-call state. Open question: are macro parameters IR function parameters (macros as functions), or something else? The doc claims no mapping.
+- [ ] **QSP embedded HTML in location text** ([qsp.md](docs/targets/qsp.md) "Format" and "Replacement Runtime" text output buffer line). The doc assumed an HTML-formatted output buffer, a web-only rendering. How HTML inside QSP strings is represented in IR and rendered on backends with no HTML surface is undesigned. Candidates, unweighed and illustrative only: a structured markup model in IR, or an opaque string with a per-backend renderer. Open question: should this join "Twine multi-backend rendering strategy" (under Future) as one cross-engine question?
+- [ ] **Use case and priority for ink and PuzzleScript** ([ink.md](docs/targets/ink.md):3, [puzzlescript.md](docs/targets/puzzlescript.md):3, now marked open; also puzzlescript.md "Note: engine-as-is option" and ink.md "Note: Existing Interpreters", which keep the bundling comparison). Both pages justified value or priority by an existing web runtime; that only has force for a web target, and bundling interpreters is excluded by the Goal. Open question: what is each engine's use case and priority? Does PuzzleScript stay "low priority", and on what basis?
+- [ ] **Coverage lists omit planned engines that have pages.** Artemis, Construct, KiriKiri, NScripter, Suika2, TyranoBuilder, GameMaker 5 and GameMaker 8 have pages but are absent from the `docs/targets/index.md` Implementation Status table and from the `docs/.vitepress/config.ts` sidebar (Narrat appears once in index.md, not in the sidebar). The Planned Engines table above does list them. Open question: list them as Planned, or as a lower tier?
+- [ ] **GameMaker 5–8: frontend split and GM8 test game** ([gamemaker5.md](docs/targets/gamemaker5.md), [gamemaker8.md](docs/targets/gamemaker8.md) open-question callouts; 956de3c9). The docs plan two crates on a "GM5/6/7" vs "GM8" split. gm_reader treats GM 6.0–8.1 as one family and detects only 5.3/5.3A; OpenGMK reads 8.0/8.1 only. Which GameMaker version built Seiklus is not determined. Open questions: one frontend for the pre-Studio family, or several, and where does GM5 go? (The GML source parser would be shared either way.) Keep Hotline Miami as the GM8 test game (if so, which build: Windows exe or Linux `HotlineMiami_GL.wad`, whose contents are unknown), or choose another GM8.x game?
 - [ ] **Docs outside `docs/targets/` still describe per-engine, per-target-language runtimes**: `docs/architecture.md` ("Three-layer runtime architecture", "Runtime ownership") and the README "Runtimes" section assume `runtime/<engine>/ts|rs` API-shim layers. These conflict with the `attach_runtime_body` convention but are sequenced behind the M+N item in the cross-engine generalization debts (later in this file), so `docs/targets/index.md` ("Engine runtimes") only states the intended shape and points here. `docs/introduction.md` "Tier 1: Native Patching" was left unchanged and should be reviewed against the same rules.
 
 ---
@@ -1554,6 +1566,18 @@ deferred pending emitter changes". They are still module-level at HEAD:
 - [ ] **`flash/text.ts` — `_textState` singleton** (`text.ts:24`)
 - [ ] **`flash/deflate.ts` — `_deflateState` singleton** (`deflate.ts:119`)
 
+### TS backend emits mutable IR globals as module-level `let` (Law 5)
+
+- [ ] `emit_globals` (`crates/backends/reincarnate-backend-typescript/src/emit/mod.rs` ~623-641)
+  writes every `module.globals` entry as a top-level binding: `let` when `global.mutable` or
+  there is no initializer, else `const`. A mutable top-level `let` is module-level mutable
+  state, which CLAUDE.md Law 5 forbids ("No module-level mutable variables. Multiple game
+  instances must be able to coexist on one page"). Not previously tracked. Raised by the
+  `inform.md`/`director.md` global-variable mappings (see "Planned-engine lifting strategies").
+  Open question: where do mutable IR globals live in emitted code — fields on the root runtime
+  instance reached through `rt`, another per-instance holder, or something else — and does the
+  IR `Global` need to change for that?
+
 ### `flash/utils.ts` — module-level class registries (multi-instance, emitter change required)
 
 `_interfaceRegistry` (`Map<Function, Set<Function>>`, `utils.ts:78`) and `_traitRegistry`
@@ -1813,8 +1837,10 @@ the `datawin` crate:
   version major >= 2" (`:25`, `:82`, `:292`), which includes GMS2.0–2.2. If BC17 covers GMS2.0–2.2,
   the chknullish/pushref guards (`ops.rs:1265,1282`) and every "2.3+" claim misclassify pre-2.3
   GMS2 games. Open question: what is the authoritative GMS2.3 discriminator (a GEN8 field, a
-  chunk's presence, something else)? No engine source for the BC↔version mapping is cited in the
-  repo. Once settled, fix `version.rs`, the ksy and this section together.
+  chunk's presence, the IDE version string, something else)? No engine source for the BC↔version
+  mapping is cited in the repo; a primary source such as UndertaleModTool's version detection is
+  needed. Once settled, fix `version.rs`, the ksy, `docs/targets/gamemaker.md` and this section
+  together.
 
 - `translate/` (formerly `translate.rs`) — done items removed 2026-10-17: `bytecode_version` on
   `TranslateCtx` (constructed at HEAD `lib.rs:433, 965, 1094, 1215`, `object.rs:149`,
@@ -1986,6 +2012,13 @@ The `lib.rs` doc comment's "Name collisions are harmless in practice" is unsuppo
   be read; not yet done).
 
 Reference: UndertaleModTool `AdaptAssetType` / `AdaptAssetTypeId` in `UndertaleCode.cs`.
+
+- [ ] **Format spec and translator disagree on tag 0.** `crates/formats/datawin/gml_bytecode.ksy:237`
+  documents tag 0 as FUNC; the translator treats tag 0 as OBJT (`translate/ops.rs:1288` "Type 0 =
+  OBJT", :1319-1333; `translate/with_body.rs:160,172`; HEAD gamemaker `lib.rs` ~1618-1628). Tags 4
+  and 5 have no primary source. `docs/targets/gamemaker.md` carries an open-question bullet
+  (c42d6589). Open question: what is the authoritative tag table? Needs a primary source (UTMT's
+  `UndertaleInstruction` / GMS runner behaviour) checked against Dead Estate disassembly.
 
 ### New game inventory
 
@@ -2191,6 +2224,17 @@ correct, delete this entry; if not, it is a solver change, not a `GetField` arm.
   block (`logical_op.rs:134–146`). Whether the ternary still appears, and if so why, is unknown.
   [unverified — needs run: same command, `--dump-function StoreButton` (and TravelButton, TravelMain)]
 
+### GML `static` variables run their initialiser on every call (Law 3) (2026-10-17)
+
+- [ ] `isstaticok` (0xFFFA) is lowered to a constant `false` and `setstatic` (0xFFF9) is a no-op
+  (`crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` ~1250-1258;
+  `crates/formats/datawin/gml_bytecode.ksy:228` "pushes false (static init not yet done)"), so a
+  function's static initialiser block runs on every call. The GameMaker manual (Static_Variables)
+  says static initialisation runs once per function. `docs/targets/gamemaker.md` "Frontend
+  completeness — GMS2.3+" carries an open-question bullet. Open question: how does the IR
+  represent a per-function persistent static and its init-once guard? Law 5 bars module-level
+  mutable state, so the storage has to hang off the runtime instance somehow. No design exists.
+
 ### Boolean / Short-Circuit Detection (open)
 
 - [ ] **Numeric booleans: `=== 1` / `=== 0` instead of boolean tests** —
@@ -2339,6 +2383,15 @@ review these holistically rather than fixing them piecemeal:
   model, which conflicts with the CLAUDE.md goal that emitted code is the
   artifact. Phase 3 type inference and Phase B direct-call resolution below
   depend on this answer.
+  `<<script>>` takes the same route: `lower_script` emits `SugarCube.Engine.eval(code)`, run by
+  `engine.ts` `eval` (`new Function`) and `Scripting.evalJavaScript/evalTwineScript`; backend test
+  `rewrites/twine/sugarcube.rs` `passthrough_engine_eval` pins it. `docs/targets/index.md` "Rules
+  for Every Lifting Strategy" says source-language material, JavaScript included, is lowered into
+  the IR and never carried through; both index.md and `sugarcube.md` (Format, `<<script>>` row) now
+  mark this Open (705226be, 0ebb67a7). The same frontend already lowers `<<run>>` and expressions
+  with oxc (`lower_raw_statement_str`, `lower_oxc_expr`). Open question: tracked violation to be
+  removed, or accepted exception? If removed, is that oxc lowering route A of "JavaScript as a
+  source language" (Planned-engine lifting strategies)?
 
 ### SugarCube Translator Bugs
 
@@ -2365,6 +2418,42 @@ review these holistically rather than fixing them piecemeal:
   md5 helper. Fix: join with `self.fb.bool_or(prev, eq)` (`crates/reincarnate-core/src/ir/builder.rs:572`);
   the operands are already-evaluated `cmp_eq` Bools, so non-short-circuit evaluation is
   equivalent. Changes emit.
+
+- [ ] **Deferred macro bodies run once, inline, at render time (Law 3)** — `<<timed>>`,
+  `<<repeat>>`, `<<type>>`, `<<done>>`, `<<stop>>`. `sugarcube/translate.rs` `lower_timed_macro`,
+  `lower_done`, and the `"stop"` arm (`self.fb.ret(None)`); `runtime/twine/ts/sugarcube/output.ts`
+  `timed_*`/`repeat_*`/`type_*`; `engine.ts` `done_start`/`done_end` (`doneBuffering` is set and
+  never read; nothing pushes to `doneQueue`, so `flushDone` never runs anything);
+  `sugarcube/macros.rs` `clause_parent` (no `next` clause). SugarCube runs these bodies later
+  (after a delay, on each tick, or after the passage renders). `<<repeat>>` clones the rendered
+  DOM where SugarCube re-executes the contents; `<<stop>>` returns from the whole passage
+  function where SugarCube terminates the enclosing `<<repeat>>`; `<<next>>` is not a clause.
+  `sugarcube.md` Display/Miscellaneous rows and "Deferred macro bodies" are marked Open. Open
+  question: how is a deferred body represented in IR (callback function value? coroutine?), and
+  what does `<<stop>>` lower to?
+
+- [ ] **`undefined` lowered to `null` in `<<case>>` and other parseArgs positions (Law 3)** —
+  `sugarcube/translate.rs` `lower_case_arg` (`CaseArg::Null | CaseArg::Undefined => const_null`);
+  `crates/reincarnate-core/src/ir/value.rs` `Constant` has no undefined. `<<case>>` matches with
+  `===`, so `undefined` and `null` differ in SugarCube. Open question: does the IR get an
+  undefined constant, or does this become a runtime-library value? The answer must hold for all
+  frontends and backends (Law 2). Related: the GMS2.3+ missing-argument sentinel question under
+  "`GmlDefaultArgRecovery` doc comments contradict the code".
+
+- [ ] **`<<createplaylist>>` / `<<createaudiogroup>>` drop `<<track>>` children** —
+  `sugarcube/translate.rs` `lower_audio_macro` lowers only the macro's own args and ignores
+  clause bodies; `runtime/twine/ts/sugarcube/audio.ts` `createplaylist(name, ...tracks)` /
+  `createaudiogroup(name, ...tracks)` expect the tracks.
+
+- [ ] **Stale comment names removed `TypeInference::build_global_types`** —
+  `crates/frontends/reincarnate-frontend-twine/src/lib.rs:193-197` (line 195). `TypeInference` was
+  replaced by the HM solver in 485325d5. Comment-only fix: describe the current
+  `constraint_collect.rs` collection of `GlobalStore`/`ResolveGlobalType` constraints ([unverified]
+  exact current mechanism).
+
+- [ ] **`concatUnique(...items: any[])`** — `runtime/twine/ts/sugarcube/extensions.ts:49`; not
+  tracked under "Eliminate `any`". [unverified] whether this is the only remaining Twine runtime
+  `any`.
 
 ### SugarCube Type Inference (Root Cause of TS2571/TS18046)
 
@@ -2474,6 +2563,9 @@ statement parsing, trailing comma stripping in case values, `settings.x`/`setup.
   these macros have no `skipArgs`, so they use `parseArgs()` token semantics (discrete values:
   track ID, command string, volume). Fix: route them through the `split_case_values()` →
   `MacroArgs::CaseValues` path already used for case values and input macros. Changes emit.
+  Also (code reading, not run): the runtime `audio()` takes one track id and one action, where
+  SugarCube takes a track-id list and an action list; and `<<waitforaudio>>` lowers to a `Void`
+  call of a promise-returning method, so nothing waits on it.
 
 ### Harlowe Correctness Bugs
 
@@ -2482,6 +2574,65 @@ statement parsing, trailing comma stripping in case values, `settings.x`/`setup.
   property key inside a `via` lambda. Our translator lowers `(it)` as a variable
   reference. Need to verify `$dm's (it)` translates correctly in lambda context
   (should produce `get_property(dm, it)`).
+
+- [ ] **Story JavaScript silently dropped** — `crates/frontends/reincarnate-frontend-twine/src/lib.rs`
+  `extract_harlowe` never reads `story.user_scripts` (only HAL config passages via `hal_audio`), so
+  no `__user_script_*` function is emitted and `{userScripts}` in `runtime.harlowe.json`'s scaffold
+  is always empty. No diagnostic — contrary to "unresolved is LOUD" and "no consumer may drop
+  evidence". `harlowe.md` Format is marked Open (b95bc0da). Open question: emit a loud diagnostic
+  now? How Story JS is lowered depends on the SugarCube user-script question above and on
+  "JavaScript as a source language".
+
+- [ ] **Macro-name dash mismatch between frontend and runtime (F18)** — `harlowe/macros.rs`
+  `normalize_macro_name` (used at `parser.rs:211,574`) strips all non-alphanumerics, while the
+  runtime switches on dashed names: `runtime/twine/ts/harlowe/engine.ts` `value_macro`
+  (current-date, current-time, rotated-to, some-pass, all-pass, none-pass, sorted-by,
+  str-*/string-*, digit-format, dm-*/data-* dashed forms, saved-games), `click_macro`
+  (click-replace/-append/-prepend/-rerun), `input_macro` (input-box); `context.ts` `applyChanger`
+  (text-colour, text-color, text-style, text-size, text-rotate-z, hover-style, b4r-colour, b4r-color)
+  and `applyChangers` (transition-arrive/-depart/-time/-delay/-skip). `translate.rs`
+  `lower_changer_as_value` passes the normalized name to `create_changer` for every changer outside
+  its explicit builder list and every hook-less changer. Missing even after normalization: `bg`,
+  `size`, `t8narrive`, `t8ndepart`, and `rgb`/`rgba`/`hsl`/`hsla`/`text`/`hook`/`hooksnamed`/`gradient`
+  in `value_macro`. Effect: dashed changers do nothing when composed with `+`, stored, or passed
+  as arguments; top-level dashed value macros return `undefined`; `(input-box:)` renders nothing;
+  `click-*` variants act as plain `(click:)`. Blocker: needs one canonical name form shared by
+  frontend and runtime; which side owns it is a decision.
+
+- [ ] **Value macros in expression position fall to `Engine.call` (F19)** — `harlowe/translate.rs`
+  `lower_call` has no arms for visited, cond, nth, text, current-date, current-time, weekday,
+  monthday, monthname, yearday, passages, source, metadata, save-game, load-game, prompt, confirm;
+  `engine.ts` `call` warns and returns `undefined`. `(if: (visited: "X"))` is always false;
+  `(set: $n to (prompt: …))` sets undefined; `(if: (save-game: "A"))` is always false. The
+  `unknown_macro` counts in `harlowe.md` "Correctness status" do not count these. No known blocker:
+  `lower_call` should route Value-kind macros the way `lower_macro_as_value` does (subject to the
+  F18 naming fix).
+
+- [ ] **Smaller macro-semantics defects (docs/targets audit, code reading, not run).** Evidence is
+  the Harlowe 3.3.8 manual (audit's scratchpad `harlowe-manual.txt`):
+  - `(weekday:)` returns a number (`engine.ts` `value_macro` `getDay()+1`); manual: `(weekday: ) → String` (:3587).
+  - `(link-repeat:)` lowered as `(link-rerun:)` (`emit_macro`/`lower_macro_as_value`,
+    `"linkrerun" | "linkrepeat" => lower_link_rerun`; `engine.ts` `link_rerun` clears output before
+    each run). Manual: link-repeat appends the hook on each click; link-rerun replaces it.
+  - `(alert:)` lowered to `Engine.alert` (`window.alert`); manual lists `(alert:)` as an alias of
+    `(dialog:)`, which is lowered via `lower_dialog_macro`.
+  - `(source:)` returns the current passage's source (`engine.ts` `value_macro`); manual:
+    `(source: Any) → String`, the source code of its argument.
+  - `(hook:)` classified as Value (`harlowe/macros.rs`); manual: `(hook: String) → Changer`.
+    `value_macro` has no `hook` case. [unverified] `styled(undefined, …)` may throw in
+    `applyChangers` (`c.name` on undefined).
+  - `(transition-skip:)` argument passed as a hook child: builder `transitionSkip` is not in
+    `lower_changer_as_value`'s args-dropping list, so `[arg, ...children]` reaches `context.ts`
+    `transitionSkip(...children)`. Effect not run.
+  - `(b4r:)` called "third-party" in `harlowe/macros.rs` and `context.ts`; Harlowe 3.3.8 documents
+    `(border:)` as built-in with alias `(b4r:)`. `border`, `border-colour`, `border-color`,
+    `border-size`/`b4r-size`, `out`, `out-data`, `link-append`, `sequence-link`, `v6m` are missing
+    from `macros.rs`.
+
+- [ ] **`(action:)` sets a `data-action` attribute** — `context.ts` `applyChanger` `case "action"`
+  (comment: "post-populate wiring would be needed"). Possible conflict with the hard constraint "No
+  DOM data attributes as state-passing mechanism". [unverified] whether it counts as state passing,
+  since nothing reads the attribute yet.
 
 - [ ] **Unreachable code after `(goto:)`/`(stop:)` (equivalent-exchange, 8 errors)** —
   Code emitted after `goto`/`stop` IR returns is flagged as TS7027 unreachable by
