@@ -640,12 +640,20 @@ pub fn collect_function(
     // -----------------------------------------------------------------------
     // Build function name → FunctionSig map for MethodCall constraints.
     // MethodCall uses a string method name so a name-keyed map is still needed.
+    // A name shared by several functions is ambiguous: it is left out, so no
+    // constraint is taken from an arbitrary one of them.
     // -----------------------------------------------------------------------
-    let func_sigs: HashMap<&str, &FunctionSig> = module
-        .functions
-        .keys()
-        .map(|fid| (module.func_name(fid), &module.functions[fid].sig))
-        .collect();
+    let mut func_sigs: HashMap<&str, &FunctionSig> = HashMap::new();
+    let mut colliding_names: HashSet<&str> = HashSet::new();
+    for fid in module.functions.keys() {
+        let name = module.func_name(fid);
+        if func_sigs.insert(name, &module.functions[fid].sig).is_some() {
+            colliding_names.insert(name);
+        }
+    }
+    for name in &colliding_names {
+        func_sigs.remove(name);
+    }
 
     // Op::Call type-rule lookup: call FuncId → type rule.
     // Functions registered with `register_runtime` may carry a `type_rule`

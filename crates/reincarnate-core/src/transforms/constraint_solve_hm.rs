@@ -896,7 +896,8 @@ impl Transform for ConstraintSolveHM {
             // a caller naming a colliding function is attributed to only one of them, so
             // every same-named function has an under-enumerated caller set. Such
             // functions are marked incomplete below so they never narrow on partial
-            // evidence.
+            // evidence, and MethodCall / MakeClosure sites naming a colliding
+            // function emit no links at all (not to an arbitrary one of them).
             let mut name_to_idx: HashMap<&str, (usize, FuncId)> = HashMap::new();
             let mut name_seen: HashMap<&str, FuncId> = HashMap::new();
             let mut name_collisions: HashSet<&str> = HashSet::new();
@@ -1001,8 +1002,11 @@ impl Transform for ConstraintSolveHM {
                                 args,
                                 receiver,
                             } => {
-                                if let Some(&(callee_idx, callee_fid)) =
-                                    name_to_idx.get(method.as_str())
+                                // A colliding name is ambiguous: link nothing rather
+                                // than an arbitrary same-named function.
+                                if let Some(&(callee_idx, callee_fid)) = name_to_idx
+                                    .get(method.as_str())
+                                    .filter(|_| !name_collisions.contains(method.as_str()))
                                 {
                                     if callee_fid == caller_fid {
                                         continue;
@@ -1087,8 +1091,9 @@ impl Transform for ConstraintSolveHM {
                                 func: callee_name,
                                 captures,
                             } => {
-                                if let Some(&(callee_idx, callee_fid)) =
-                                    name_to_idx.get(callee_name.as_str())
+                                if let Some(&(callee_idx, callee_fid)) = name_to_idx
+                                    .get(callee_name.as_str())
+                                    .filter(|_| !name_collisions.contains(callee_name.as_str()))
                                 {
                                     let callee_func = &module.functions[callee_fid];
                                     let callee_data = &func_data[callee_idx];
@@ -2046,6 +2051,40 @@ mod tests {
         assert_eq!(
             result.module.functions[fid].value_types[elem],
             Type::Float(64)
+        );
+    }
+
+    /// A MethodCall naming a function name shared by several functions is
+    /// ambiguous and must not take its result type from an arbitrary one.
+    #[test]
+    fn colliding_method_name_links_nothing() {
+        let mut mb = ModuleBuilder::new("test");
+        for ret in [Type::Float(64), Type::String] {
+            let sig = FunctionSig {
+                params: vec![Type::fresh_var()],
+                return_ty: ret,
+                ..Default::default()
+            };
+            let mut fb = FunctionBuilder::new("dup", sig, Visibility::Public);
+            let _ = fb.param(0);
+            fb.ret(None);
+            mb.add_function(fb.build());
+        }
+        let sig = FunctionSig {
+            params: vec![Type::fresh_var()],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut cb = FunctionBuilder::new("caller", sig, Visibility::Public);
+        let recv = cb.param(0);
+        let r = cb.call_method(recv, "dup", &[], Type::fresh_var());
+        cb.ret(None);
+        let cid = mb.add_function(cb.build());
+        let result = ConstraintSolveHM.apply(mb.build(), None).unwrap();
+        let ty = &result.module.functions[cid].value_types[r];
+        assert!(
+            matches!(ty, Type::InferVar(_)),
+            "result of an ambiguous MethodCall must stay unresolved, got {ty:?}"
         );
     }
 }
