@@ -65,7 +65,7 @@ Map events are JSON arrays of command lists. The event command format is well-do
 
 ### Lifting Strategy
 
-Full recompilation (Tier 2): frontend → IR → any backend. The original engine JS is not kept, tree-shaken, patched or run behind a compatibility shim. That would only make sense if the browser were the only backend; reincarnate also targets Love2D/Lua, Bevy/Rust, Godot and Android/Kotlin, and an output that depends on the original JS engine gives those nothing.
+Full recompilation (Tier 2): frontend → IR → any backend. The original engine JS is not kept, tree-shaken, patched, shimmed or passed through to the output: the emitted code is the artifact (CLAUDE.md Goal), and the IR is the only channel between pipeline stages (Law 1).
 
 1. **Compile event scripts** — JSON event command lists → IR functions. The command-code format is documented and finite; each code lowers to IR ops or calls into the engine runtime.
 2. **Extract game data** — `data/*.json` → typed IR struct types and data.

@@ -23,7 +23,7 @@ The archive format is proprietary and undocumented, but has been reverse-enginee
 
 **SRPG Studio runs on NW.js (Node.js + Chromium) as a desktop application.** The engine code is JavaScript. Game logic is written in JavaScript and executed in NW.js. The engine exposes a plugin API — developers extend behavior by writing `.js` plugin files. The base engine code is bundled JS (obfuscated in most distributions but not compiled to native code).
 
-The engine being JavaScript does not change the strategy: reincarnate targets several backends (TypeScript, Love2D/Lua, Bevy/Rust, Godot, Android/Kotlin), so JavaScript source is lifted into the IR like any other source language, not carried over as-is. What it changes is the frontend's input: the engine's behavior and the game's plugin logic exist as JavaScript rather than bytecode.
+The engine being JavaScript does not change the strategy: JavaScript source is lifted into the IR like any other source language, never carried over as-is — the emitted code is the artifact (CLAUDE.md Goal), and the IR is the only channel between pipeline stages (Law 1). What it changes is the frontend's input: the engine's behavior and the game's plugin logic exist as JavaScript rather than bytecode.
 
 ## Lifting Strategy
 
