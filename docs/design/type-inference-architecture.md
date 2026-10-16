@@ -94,7 +94,7 @@ effect from the rest.
    scalar kinds. §12 has the per-construct, per-engine and per-backend verdicts, separated into
    what was checked and what was reasoned.
 
-The real branch points are the user's and are listed in §10 and §12.5.
+The decisions first listed as open in §10 and §12.5 are resolved in §13. §13.7 lists what remains open and why.
 
 ---
 
@@ -658,10 +658,11 @@ any global or field and define classes. §12.2 adds the boundary that requires.)
   declarations.
 - *Also needed*, and not yet designed: `Option`, `Tuple`, `Coroutine`, and bound methods
   (GML `method(inst, fn)`, which is a function value carrying a receiver set).
-- *Polyvariance breaks finiteness.* CPA-style context sensitivity (§10 O2) is bounded by
-  argument-type *tuples*. That is exponential, and unbounded if allocation sites are qualified
-  by context. Choosing it brings back widening or a cap, and a cap must then fail loudly
-  (§5: pytype and Julia fail silently at theirs).
+- *Polyvariance.* CPA-style context sensitivity keyed on argument-type tuples is exponential.
+  Context-qualified allocation sites are unbounded if contexts may recurse. §13.4 keeps both
+  finite: contexts are acyclic call paths, and recursive cycles are analysed monovariantly. That
+  is finite but potentially exponential, and its tractability is an open measurement (§13.7). A
+  cap, if one is ever needed, must fail loudly (§5: pytype and Julia fail silently at theirs).
 
 **R11 — One inference run, on final-shape IR.**
 - *Why:* §2.2's ordering problem. Passes that establish types must either be producers' transfer
@@ -731,13 +732,11 @@ no `Equal`.
 - **Field cells are per class.** A read on class C consults C's cell and its ancestors'.
 - **Declaration placement is extraction, not inference.** Inference never merges field cells
   across a hierarchy.
-  - Where to declare a field written on several classes is a target property. So is whether a
-    subclass may narrow it: TypeScript allows it, invariant targets don't.
-  - GML has no field declarations at all.
-  - Hoisting and merging (RPython `_generalize_attr`) therefore belong to the backend's
-    extraction from the per-class cells.
-  - The IR must carry the per-class cells for the backend to decide (L1). §10 O9 covers this
-    together with container variance.
+  - *Where* a field is declared is derived (§13.6 O9): on the maximal classes whose entire
+    instantiable cone receives it.
+  - *How* an override with a narrower type, or container variance, is expressed is per-backend
+    idiom. TypeScript allows narrowing; invariant targets don't.
+  - The IR carries the per-class cells (L1).
 - **Multiple interfaces (AS3)** only affect presentation and assignability. Inference works on
   concrete class sets, so there is no LCA-of-interfaces problem inside the solver. The prior
   design's D6 `Intersection` requirement was a consequence of collapsing to a single ancestor
@@ -771,7 +770,8 @@ After the fixpoint, each location's abstract value maps to an IR `Type`:
 | Container sites | `Array(T)` or `Map(K, V)` from the sites' cells, per §10 O9 |
 | Empty | stays `InferVar`, reported as RC0006 (R8) |
 
-Extraction is a pure function of the producer sets, except where §10 O1(b) is chosen. That makes
+Extraction of the IR fact is a pure function of the producer sets. Only the backend's choice
+among sound *presentations* (§13.3 option ii) consults uses, and it never changes the set. That makes
 L4a structural: no use can reach it. **[analysis]** The prior design claimed this property but
 violated it through invariant decomposition (§9). A draft of this document violated it the same
 way through cell merging (R5).
@@ -1071,10 +1071,11 @@ is a one-line follow-up the user may want.
 
 ---
 
-## 10. Open decisions (the user's call)
+## 10. Decisions (superseded: resolved in §13)
 
-Each item below is a real branch point the problem contains. The options are laid out with
-their costs and no preference is given.
+*Historical.* This section first presented these items as equally valid options. Most have a
+derivable correct answer, which §13 gives with its reasoning. The text below is kept so the
+derivations can be checked against it.
 
 **Options the laws already exclude.** These are recorded so they are not re-offered:
 - *Always emit the common ancestor for a class set.* It reproduces TS2339s (~4k on Undertale)
@@ -1371,14 +1372,15 @@ have more than one workable answer and are listed in §12.5.
     sets.
 23. **Rewrite R9** for statically typed sources: "anything declared" includes declared locals.
     The nullability of declared reference types and refinability are *open*.
-24. **Doc-level conflicts with the closed-world premise** (not inference issues; for the
+24. *(Stale: resolved by `8abc328c`, which rewrote the target docs; see §13.6.)*
+    **Doc-level conflicts with the closed-world premise** (not inference issues; for the
     user):
     - MV/MZ plugin shim (`rpgmaker.md:90`);
     - SRPG "no IR pass" (`srpg-studio.md:43`);
     - RAGS "directly to TypeScript" (`rags.md:40`);
     - possible wrong artifacts in `artemis.md`, `gamemaker8.md` and `construct.md`.
 
-### 12.5 New open decisions
+### 12.5 Further decisions (superseded: resolved in §13)
 
 **O12 — Policy for unknown code** (eval, `do`, `execute_string`, plugins, runtime-loaded code).
 
@@ -1409,3 +1411,380 @@ unions, Rust).
 - rest-param site granularity (#7);
 - scalar-kind extension mechanism (#15);
 - computed-address resolution versus index abstraction (#20).
+
+---
+
+## 13. Resolutions
+
+§10 and §12.5 presented most decisions as open tradeoffs. That was wrong. Most have a correct
+answer that follows from semantic correctness, behavioural equivalence (Law 3) and the laws.
+Each item below gives that answer with its derivation and evidence. An item is left open only
+with a stated reason why it can't be derived (§13.7).
+
+A refuter attacked the first draft of this section. Its findings are folded in, and the places
+where they changed the answer are noted.
+
+**User rulings** (2026-10-17, relayed by the coordinator; paraphrased closely):
+- **O12** — out of scope for now. The ideal is to be as fully native and type-safe as possible.
+- **O13** — emit whatever is idiomatic for the target.
+- **O14** — nullability depends on the language and project setup (especially C# nullable
+  contexts). A declared type is "obviously not" fixed, because a declaration is not
+  authoritative truth.
+- **O15** — recovering javac's inferred generics is allowed. The principle is semantic
+  correctness, not taking the type we have as exact semantic truth.
+- **O16b** — backends can't know an open set of scalar kinds. Apply the adjacent prior decision.
+- **The rest** — derive the correct answer.
+
+### 13.1 The governing principle, and the backward-propagation ban (O3)
+
+**Evidence.** The history agent traced the ban to one incident: the "memory coherence" block
+(`75de59e6`, session `033086a7`, 2026-03-21).
+- The block copied numeric types from arithmetic *uses* back onto stored `Unknown` values.
+- It sat in core and compensated for a GML gap, and it was justified by an error-count drop
+  (2085 → 1601).
+- The user's complaints were about the monkeypatching and the GML code in core ("grep for GML"),
+  and about "optimizing for the wrong metric for hundreds of commits". When the assistant
+  described the block as "backward inference from use to definition", the user said "that *is*
+  it".
+- The ban's wording (`4ead53cd`) was written by the assistant and accepted without comment.
+
+The user's later requests ask for use-adjacent information, and were never reconciled with the
+ban:
+- builtin signatures as "a source of type information … because bidirectional" (Mar 29);
+- "used in arithmetic → propagate the numeric constraint all the way back to the function", but
+  "it MUST be gml specific and therefore not in core" (Apr 10);
+- "supertype is okay IF the supertype passes all constraints" (Apr 25).
+
+**Derivation.** A type may be derived only from what the **source language's semantics
+guarantee** about a value, at the program point where it is guaranteed. That gives three
+consequences:
+
+1. **A use in a dynamically typed source guarantees nothing at the value's definition.**
+   - GML `string_length(x)` with a number `x` is a runtime error or a coercion. Typing `x` as a
+     string at its definition asserts something the program doesn't guarantee. It would also
+     erase the violation Law 4 requires to surface.
+   - So the use is a check. The target checker performs it (L4b).
+2. **A runtime-enforced check or coercion at a use types only what comes *after* it.**
+   - It types the receiving slot (a coercing store: an AS3 typed parameter or slot, a GML
+     builtin variable with an engine-enforced type). That is forward.
+   - It also types the value on the continuing path past a check that raises (a flow-sensitive
+     refinement, §7).
+   - It never types the value at its definition, because on the failing paths the error must be
+     preserved (Law 3).
+   - *(Corrected: the first draft allowed enforced checks "at a use" without this restriction,
+     which contradicted point 1.)*
+3. **A statically typed source's compiler-verified judgments may resolve *erased representation*,
+   never choose among producers.**
+   - Examples: javac's diamond and generic-method inference, and a `Z` descriptor saying a
+     JVM int is a boolean.
+   - These are facts about the source program, modulo unchecked operations. They may decide how
+     a value the producers already determine is *represented*: which generic argument to print,
+     whether an int-category local is a boolean.
+   - They may not narrow or widen the producer set:
+     - A use is an upper bound (`Derived` passed as `Base`), not the value's type.
+     - Under raw types and unchecked casts (heap pollution), cells hold what was actually
+       written, and the `checkcast` at the read stays a runtime check by point 2.
+   - This is O15's ruling.
+   - **AS3 is not in this category.** Non-strict ABC is not compile-checked, and the ABC doesn't
+     record the mode. So AS3 typed contexts fall under point 2 (coercion at the receiver), not
+     point 3. *(Corrected from the first draft.)*
+
+**Resolution.**
+- The ban stands for its actual purpose.
+- Removed for GML, since all of these are uses in a dynamic language:
+  - HasField single-owner narrowing;
+  - usage suppression;
+  - consumer typing;
+  - IntToBool demand tracing.
+- The Apr 10 "trailing return 0" stands, because it is GML fall-through *semantics*, a producer.
+- The Apr 10 use→definition propagation and the "bidirectional" builtin-signature-as-source
+  request are **declined**, even in the frontend. §13.8 explains why.
+- Proposed CLAUDE.md Law 4 text, for the user to adopt (this task does not edit CLAUDE.md):
+
+  > Prohibited: deriving a value's type at its definition from downstream uses. A runtime-enforced
+  > check or coercion types only the receiving slot or the continuing path. A statically checked
+  > source's compiler-verified judgments may resolve erased representation but never choose
+  > among or override the producer-derived type.
+
+### 13.2 Declarations in statically typed sources (O14, O15; rewrites R9)
+
+**Evidence** (nullability agent; fetched sources cited in its report):
+- **AS3/ABC.** No nullability recorded. Class-typed slots, `String` and `Object` hold null.
+  Storing null into `int`/`uint`/`Number`/`Boolean` *coerces* to 0/0/NaN/false (Adobe AS3
+  data-types docs). `Object` also coerces `undefined` to null **[own knowledge]**.
+- **Java.** Descriptors carry no nullability. Annotations exist only where the project used them.
+  Reference fields default to null.
+- **.NET.** C# 8+ emits `NullableAttribute`/`NullableContextAttribute` (0 oblivious, 1
+  not-annotated, 2 annotated; Roslyn `nullable-metadata.md`). These are not runtime-enforced.
+  Silverlight 5 (2011) predates C# 8 (2019), so its assemblies are oblivious **[own knowledge]**.
+- **VB6.** Object references can be `Nothing`. `Variant` can be `Empty`/`Null`/`Nothing`.
+  Nothing is recorded in the artifact.
+
+All of this is readable by the frontend. The IR can express it once `Null` (and `Undefined`,
+§13.6 O16b) are scalar producers and `Option`/`T | null` is an extraction form.
+
+**Derivation.** A declaration is split by what the runtime *enforces*:
+
+- **Enforced parts are transfer functions on incoming flows, by §13.1 point 2.**
+  - AS3 coercions on store: `"5"` passed to `x:int` *is* 5; null into `Number` is NaN;
+    `undefined` into `Object` is null.
+  - Class-type checks by the AS3 runtime and the CLR verifier/casts, and by the JVM for
+    *class* types.
+  - **Not** JVM interface types: the type-checking verifier treats them as `Object`.
+  - **Not** JVM boolean/char/short before SE 9: they are int-category.
+  - *(Corrected from the first draft, which overstated the JVM.)*
+  - Ignoring enforced coercions would infer the wrong type (`x: string`). That is why
+    declarations aren't simply discarded.
+- **Compiler-verified static judgments** resolve representation only (§13.1 point 3, O15).
+- **Unenforced parts are not type sources.** Nullability annotations, AS3 `*`, JVM interface
+  types and erased generic arguments beyond representation all fall here. Inside the closed
+  world, producers decide.
+  - An oblivious "nullable" field with no null producer is non-null for this program. That is
+    exact, because in oblivious code "nullable" was missing information, not a claim.
+- **Boundaries with no body.**
+  - A runtime-library function with an IR body: the body is the producer.
+  - A backend primitive: the signature is authored by the project from the API's documented
+    behaviour, nullability included (Flash `getChildByName` returns null on no match).
+  - An oblivious third-party declaration with neither: nullable, which is the sound reading.
+  - An annotated (C# 8+, JSpecify) third-party declaration: its annotation is that library's
+    contract and is used as the producer.
+- **Default-initialised fields.**
+  - The default (null, 0, NaN, false, undefined) is a producer exactly where a read can happen
+    before every write: lazy-init tests, virtual calls from base constructors, partially
+    written fields.
+  - Correct model: definite-initialisation analysis over constructor chains, with
+    "always a producer" as the sound fallback.
+  - That is design work, not a choice.
+  - The IR currently drops implicit defaults (`default: None`, flash `class.rs:246-249`). That
+    is a Law 3 defect.
+- **The `undefined`/`null` merge** (flash `translate.rs:647-650`, `class.rs:519`;
+  `sugarcube/translate.rs:253`) loses an observable value. It is a Law 3 defect, fixable now that
+  O16b includes `Undefined`.
+
+**R9, rewritten.** A declaration contributes:
+1. its runtime-enforced coercions and checks as transfer functions; and
+2. compiler-verified judgments as representation hints for statically checked sources.
+
+Nothing else. Boundary signatures without bodies are producers. Extraction may be narrower than
+the declaration.
+
+**O4 (AS3 `*`).** `*` enforces nothing, so the type is its producers. `cockArea(): *` returning
+products of numbers is `number`.
+
+### 13.3 Presenting class sets (O1)
+
+**IR fact.** The minimal cone cover of the producer class set. A class R's cone is "complete" when
+every *instantiable* class in cone(R) is in the set. A never-instantiated R counts as covered when
+all its instantiable descendants are. O9 placement (§13.6) uses the same definition.
+
+**Presentation, per the O13 ruling plus the user's Apr 25 rule.** The backend emits the most
+idiomatic type among the *sound* candidates:
+
+- **(i) The cover itself.** In TypeScript, the union of its roots.
+- **(ii) A strict common ancestor A.** Allowed exactly when every member the source accesses on
+  the value is declared on A under the O9 placement.
+  - That is the user's rule: "supertype is okay IF the supertype passes all constraints … field
+    types".
+  - It admits classes that are never produced, but those never flow, so there is no behavioural
+    difference.
+  - Uses select among sound *presentations*. They never change the producer set, so §13.1 is
+    not violated.
+- **(iii) Synthesised forms, for targets without unions** (a Kotlin sealed interface). These are
+  target idiom.
+
+*(Corrected: the first draft rejected (ii) as "subsumed", which overrode the user's rule. It also
+rejected (iii) while using it for Kotlin.)*
+
+**Exactness caveat.** Producer sets are per location and don't track correlations. A use
+guarded by an `object_index` test is valid at runtime but needs refinement nodes (§7) to typecheck
+on a union.
+
+Undertale's `scr_monstersetup` `self`: `myself` is placed on `Monsterparent` and `DoodlebugBody`.
+`GMLObject` fails (ii), so it is `Monsterparent | DoodlebugBody`.
+
+### 13.4 Polyvariance (O2)
+
+**Derivation.** Monovariance is sound but makes call-site results inexact. A helper called with
+numbers at one site and strings at another gets a `number | string` return everywhere. Callers
+then get target errors that are not source violations, and Law 4 requires that only source
+violations surface. So the result type at each call site must be exact.
+
+**Resolution.** Summary-based context sensitivity, made fully exact:
+- Each function gets a producer summary: return and effect cells as functions of its parameter
+  sets.
+- The summary is instantiated per call site.
+- **Allocation sites inside the callee are qualified by calling context** (heap cloning).
+  Without that, a `make()` returning `[]` that callers fill differently would still merge.
+  *(Corrected: the first draft missed this.)*
+- **Recursive call cycles are analysed monovariantly within the cycle.** That keeps the context
+  set finite: acyclic call paths, which can be exponential but are finite.
+- R10 is revised accordingly.
+
+**Emission (per backend, O13).**
+- A function is emitted **monomorphic** when every call site's instantiated signature equals the
+  join. Example: `f(x) { return x.hp }` emits as `(x: A | B): number`, as a human would write it.
+- Generic type parameters or overloads are used **only** where call sites' instantiated results
+  differ.
+- *(Corrected: the first draft's "generic if the summary depends on a parameter" over-generated.)*
+- Whether every such case can be *emitted* idiomatically is unproven (e.g. TS rejects `T + 1` in
+  a generic body). §13.7 lists it.
+
+### 13.5 Rest parameters (O16a)
+
+**Language facts.** In every language surveyed, each call creates a fresh rest collection **[own
+knowledge, not fetched]**:
+- JS `...rest` and `arguments`;
+- AS3 `...rest`;
+- Python `*args` (tuple) and `**kwargs` (dict);
+- Ruby `*args` and `**opts`;
+- C# `params` and Java varargs (unless the caller passes an array, which is then that array's own
+  site);
+- VB6 `ParamArray`;
+- GML `argument[]`;
+- Lua `...`, which is not an object: `{...}` and `table.pack` allocate in the callee.
+
+**Resolution.**
+- A rest collection is an allocation site **qualified by calling context**, exactly like any
+  other callee-internal allocation under §13.4. That covers both the caller-built (C#/Java) and
+  the callee-built (Lua) cases uniformly.
+- Rest parameters are never spelled `Array(Value)`.
+- The justification is §13.4's exactness, not R5. *(Corrected: R5 forbids merging sites, not
+  sharing one site among the runtime objects it stands for.)*
+
+### 13.6 Remaining decisions
+
+**O6 — Order of work.** This is a dependency order:
+1. Translation correctness and backend defects (§6 items 4–5), plus the var-0 aliasing. Every
+   measurement taken before these describes the wrong program.
+2. Contract items 1–3, so producers exist.
+3. The engine.
+
+The struct-literal self-typing (§8) lands in step 1, after F1 and the emitter fix.
+
+**O7 — GML scalars and references.**
+- **Rule:** the type is the *observable runtime kind* in that engine version (`typeof`/`is_*`),
+  not the VM storage format. This is Law 4 together with the user's Mar 28 ruling: "it could be
+  `, 16)` if it was semantically 16 bit".
+- Where a version gives `true` its own kind, it is `Bool`, and a location holding `false` and `0`
+  is `Bool | Float`.
+- Builtin variables with engine-enforced types coerce on store (§13.1 point 2).
+- Constant asset, script and object references carry referent sets in the abstract value, for
+  dispatch (R4). Their extracted type is the runtime kind.
+- `noone` is a value of whatever kind instance references have.
+- **The facts are not resolved.** Which versions give bool, int and refs distinct kinds is
+  **[unverified]**: a research task, not a decision. If a version has no boolean kind, Law 4's
+  example "a GML boolean is `Bool`, not `Float`" has nothing to apply to there (§13.8).
+
+**O8 — Cones.** In a closed world, a cone *means* its expansion. Representation is an
+implementation detail, so there is no decision.
+
+**O9 — Field placement and variance.**
+- **Placement is derived.** A field is declared on the maximal classes whose entire instantiable
+  cone receives it (the §13.3 definition). Declaring it elsewhere asserts a field on classes that
+  never have it.
+- A declaration's type is the join of the cells it covers. That join is over producers.
+- How an override's narrower type and container variance are expressed is per-backend idiom
+  (O13). The IR carries per-site and per-class cells (§12.4 #22).
+- §4.3 is revised to match.
+
+**O10 — Computed-name reads, writes and calls.**
+- Resolve the name set where it is constant or constant-derived. Otherwise:
+  - **A computed write** may hit any existing field of the receiver's classes, with coercion
+    into typed slots (AS3), or add a key. Adding a key applies only to classes that allow it:
+    AS3 *dynamic* classes, GML instances, JS objects. AS3 sealed classes throw `ReferenceError`.
+  - **A computed read** reads every field cell plus the dynamic bag where one exists.
+  - **A computed call** dispatches to every method *and* every closure-valued field or bag entry.
+- This is the sound rule. Ignoring the write is excluded. *(Refined per the refuter: sealed
+  classes, coercion, closure-valued fields.)*
+
+**O11 — Producer-less reads and RC0006.**
+- An empty producer set at a reachable read is **always RC0006 (loud)**.
+- *(Corrected: the first draft typed such reads `Never` as "source bugs". The analysis can't tell
+  a source read-before-write from a frontend that dropped the write, which is R8's F1 case.
+  Typing it `Never` would silently turn a frontend bug into "preserved behaviour".)*
+- A genuine GML read-of-unset will therefore surface as RC0006 and be investigated, which is
+  rare and correct.
+- Project settings that define such reads are producers (GM8's "treat uninitialised variables as
+  0" **[own knowledge; unverified for GMS1]**).
+- RC0006 is error severity: nonzero exit, with output still written. That satisfies both
+  "hard error" (CLAUDE.md) and "usable output for any arbitrary usable input" (user, Mar).
+
+**O13 — Scope notes.**
+- Idiom governs how a *type* is presented. It never licenses a behaviour change: Lua's truthy
+  `0` still needs an explicit compare.
+- GDScript `Variant` where it is the target's idiom is correct output, not L4c widening.
+
+**O16b — Scalar kinds.** The scalar-kinds agent searched docs, TODO.md, CLAUDE.md history,
+commits and 410 transcripts, and found no decision on "a kind the target lacks". The adjacent
+user-certified decisions are:
+- width follows source semantics, not encoding (Mar 28);
+- numeric conversion is a typed IR `Cast` that each backend emits natively (May 24);
+- core must not assume target equivalences (Mar 27);
+- the IR "MUST NOT acquire specific language semantics" but must represent what sources need
+  ("if we can't represent it in IR then what the fuck", about `Undefined`, May 25);
+- backends can't know an open set (this ruling).
+
+Together with the hard constraint that runtime library bodies are expressed in IR (the M×N rule):
+
+**Resolution.**
+- The core scalar set is **closed and language-neutral**: `Bool`, `Int(w)`, `UInt(w)`,
+  `Float(w)`, `String`, plus the lattice elements `Null`, `Undefined`, `Void` and `Never`.
+  *(Corrected: `Undefined` and `Void` were missing.)*
+- Every other source kind is a **runtime-library nominal type**, defined once per frontend in IR
+  via `attach_runtime_body`. That includes bigint, char, decimal, VB6 Currency and Date, Ruby
+  Symbol and ink LIST.
+- Every backend emits these types without knowing them. A backend may map one natively by name
+  (TS `bigint`) as idiom, the same way it already dispatches builtins.
+- Law 3 defects to track in TODO.md:
+  - TS `Int(64)` → `number` (`ast_printer.rs:1170`);
+  - `add_i32`/`add_f32` → plain `+` (`lower.rs:492`);
+  - SugarCube BigInt → float (`sugarcube/translate.rs:354-358`).
+
+**O16c — Computed addresses.**
+- Constant indices get per-index cells. A computed index may hit any index, so it reads or writes
+  the whole bank (the O10 rule).
+- Index constant-propagation or range analysis is a soundness-preserving refinement.
+
+**Doc-level conflicts (§12.4 #24).** Already resolved in `8abc328c`, which rewrote `rags.md`,
+`srpg-studio.md` and `rpgmaker.md` to go frontend → IR → any backend with no shims. §12.4's
+item is stale.
+
+### 13.7 Still open, with why
+
+1. **O12 — unknown code.** Out of scope by ruling.
+2. **O5 — emitting functions unreachable from every entry point.**
+   - Law 3 is indifferent: unreachable code is unobservable, *if* reachability is complete.
+     Under O12-type code it isn't, and omission would then fail silently.
+   - The preservation goal ("for preservation") favours keeping them. "Indistinguishable from a
+     skilled human port" favours dropping them.
+   - Types don't force it. Unreachable parameters have `Never` producer sets or enforced
+     declared types.
+   - So this is a genuine value call between two project goals. *(Corrected: the first draft
+     claimed it was forced.)*
+3. **GML runtime-kind facts (O7).** Research, not a decision.
+4. **CLAUDE.md Law 4 wording (§13.1).** The user's action to adopt; this task does not edit
+   CLAUDE.md.
+5. **Unproven, to be measured or prototyped, not decided:**
+   - whether context-qualified summary polyvariance (§13.4) is tractable at Undertale scale;
+   - whether every per-site-differing summary can be emitted idiomatically per backend
+     (TS generic bodies with arithmetic, overload resolution on unions);
+   - the definite-initialisation analysis for field defaults (§13.2).
+
+### 13.8 Where this disagrees with a ruling or a user request
+
+- **O14, "a declared type is obviously not fixed."** Agreed for the unenforced parts. But
+  runtime-enforced coercions and checks are semantics: AS3 `"5"` → `x:int` is 5, and null into
+  `Number` is NaN. Treating those as non-authoritative infers wrong types, so §13.2 keeps them.
+- **The Apr 10 request** ("used in arithmetic → propagate the numeric constraint all the way back
+  to the function", GML-specific) **and the Mar 29 "bidirectional" builtin-signature request are
+  declined**, even inside the frontend. GML is dynamically typed, so a use at an arithmetic op or
+  builtin parameter guarantees nothing at the definition. Typing from it would assert an
+  unguaranteed type and hide the violations Law 4 requires to surface (§13.1 point 1).
+  - What the requests were after is delivered on the producer side instead: builtin return
+    types, container cells, coercing stores and summary polyvariance.
+  - If the user wants use→definition typing for GML anyway, it requires changing Law 4, not
+    this design.
+- **The Apr 25 supertype rule is adopted**, as §13.3 option (ii). It is not overridden.
+- **Possible conflict with CLAUDE.md's Law 4 example** ("a GML boolean is `Bool`, not `Float`").
+  If a GML version has no distinct boolean runtime kind, §13.6 O7 types its `true` as the number
+  it observably is. Whether that holds for GMS1 is unverified.
