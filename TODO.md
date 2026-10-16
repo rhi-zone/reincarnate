@@ -1233,41 +1233,31 @@ data in frontend).
 
 ## Warning Diagnostics for Game-Author Bugs
 
-- [x] **Diagnostic infrastructure** — `Diagnostic` type (level: Warning/Info, source location,
-  message) threaded through pipeline stages and reported in `check` output. Implemented.
-- [x] **`dedup_object_keys` AST pass** — RC0002 diagnostic for duplicate keys in object literals.
-  Flash `newObject` rewrite preserves duplicates; AST pass deduplicates with warning.
-- [x] **Duplicate-case check on all switch statements** — `check_switch_duplicate_cases` runs
-  as the final step of `recover_switch_statements`, catching duplicates in native switches
-  AND those introduced by `try_recover_switch_discriminant`. Verified on TelAdre.ts (CC).
+(Done and removed 2026-10-17: diagnostic infrastructure — `Severity { Error, Warning }`,
+`pipeline/checker.rs:96–99`; `dedup_object_keys` / duplicate-case checks — TS
+`ast_passes.rs:57,650,719`, RC0001/RC0002 at `checker.rs:79–80`.)
+
 - [ ] **Emit diagnostics from more passes** — Audit existing passes for similar
   opportunities (dead code, type mismatches that are game-author bugs not inference failures).
-- [x] **Switch recovery passes placement** — Investigated 2026-03-12. These passes correctly
-  belong in the TS backend: they operate on `JsExpr` case labels (arbitrary expressions like
-  `Keyboard.UP`, enum values) which core `Stmt::Switch` cannot represent (uses `Constant` only).
-  The engine-agnostic vs engine-specific distinction is correct here.
+- [ ] **Switch recovery pass placement (AVM2 table-jump recovery in the TS backend).**
+  Investigated 2026-03-12 and declared correct because core `Stmt::Switch` cases are
+  `(Constant, …)` only (`ir/ast.rs:147–151` — still true). But `try_recover_switch_discriminant`
+  explicitly undoes "AVM2 table-jump encoding" (TS `ast_passes.rs:49–53`) — source-engine
+  knowledge in a backend (Law 2); the Lua/Rust/Godot/Kotlin backends would each need to
+  reimplement it. Open question: extend core switch-case labels so the recovery can happen before
+  the backend, or move the AVM2 pattern recovery into the Flash frontend?
 
 ---
 
 ## Developer Experience / Tooling Gaps (HIGH PRIORITY)
 
-- [x] **Session tooling review** — Completed 2026-02-28. Found gaps below (items added as separate entries).
-
-- [x] **`--dump-function` doesn't match class-qualified names** — Fixed 2026-02-28. `should_dump()` now tries: (1) case-sensitive substring, (2) case-insensitive substring, (3) split-part matching on `.`/`::` — so `"Gun.step"` matches `"Gun::event_step_2"`. Flag ordering was a non-issue (clap handles it fine).
-
-- [x] **`list-functions` subcommand** — Implemented 2026-02-28. `reincarnate list-functions [--filter <pattern>]` prints all IR function names, using same matching as `--dump-function`.
-
-- [x] **`--dump-ir-after <pass>` flag** — Implemented 2026-02-28. Runs pipeline up through named pass, dumps IR (honoring `--dump-function`), then exits. Special value `frontend` dumps raw IR before any transforms. Valid pass names listed in `VALID_PASS_NAMES`.
-
-- [x] **Bytecode disassembler subcommand** — Implemented 2026-02-28. `reincarnate disasm [--function <filter>]` disassembles GML bytecode directly from DataWin (no IR pipeline). Resolves variable names, strings, function names, instance types, and break signal names. Same `--function` filter matching as `--dump-function`. Without `--function`, lists all CODE entry names.
+(Done and removed 2026-10-17: session tooling review; `--dump-function` matching
+(`pipeline/config.rs:52` `should_dump`); `list-functions`, `disasm`, `stress` subcommands
+(`reincarnate-cli/src/main.rs:194,213,227`); `--dump-ir-after` (`transform.rs:267–296`; pass names
+validated against `"frontend"` + `transforms::all_passes()` at `main.rs:2920–2932` since
+`VALID_PASS_NAMES` was removed in `fb52795a`); `check` workflow and filters (`main.rs:154–166`).)
 
 - [ ] **TypeScript error archaeology tool** — No way to go from a specific TS error (file + line) back to the IR value that caused it. An `explain-error <file> <line>` subcommand could resolve the error back to the IR value ID and the GML bytecode offset that produced it.
-
-- [x] **`reincarnate check` workflow adoption** — Documented in CLAUDE.md 2026-02-28.
-
-- [x] **`reincarnate check` curated diagnostic output** — Implemented 2026-02-28. Default output shows counts by code + up to 3 deduplicated examples per code. `--examples N`, `--filter-code`, `--filter-file`, `--filter-message` all implemented. Filters compose (AND), show matching/total counts, affect `--json` output. Pass/fail and baseline comparison always use unfiltered totals.
-
-- [x] **Pipeline fixpoint stress tester** — Implemented 2026-02-28. `reincarnate stress [--runs N] [--skip-pass P] [--preset P]` runs the pipeline N times (default 5), reports fixpoint convergence or oscillation (detects matches against any prior run, not just adjacent), and per-run changed function count.
 
 ## API / Interface Tech Debt Audit (HIGH PRIORITY)
 
@@ -1283,93 +1273,80 @@ Audit the entire codebase for awkward APIs, fragmented interfaces, and places wh
 
 For each finding: state the correct API, estimate the refactor scope, and add as a tracked item. Do not add workaround items — only correct-fix items. Flag anything where the scope is large enough to warrant its own phase in the Incremental Rewrite Plan.
 
-## TODO.md Staleness Audit (HIGH PRIORITY)
-
-- [x] **Audit TODO.md for stale items** (2026-03-11)
-  Sweep complete. Found 4 stale items marked done: flash/memory.ts, project registry,
-  HAL audio library, feature-gate CLI. Remaining open items are genuinely unimplemented.
+(The 2026-03-11 "TODO.md Staleness Audit" entry was removed 2026-10-17: its claim that "remaining
+open items are genuinely unimplemented" was falsified — e.g. the DataWin-narrowing item it left open
+was already done in `a7db5125`, and the 2026-10-17 re-audit found many more.)
 
 ---
 
 ## End-to-End Regression Tests
 
 - [ ] **Snapshot tests for both frontends** — No snapshot infrastructure yet.
-  - **Flash**: 15 new vN identifiers regressed in `91fe86e` (MethodCall
-    refactor). Pre-existing 5 vN (hasNext2 one-shot, split-path phi).
+  - **Flash**: 15 new vN identifiers regressed in `91fe86ed` (MethodCall
+    refactor). Pre-existing 5 vN (hasNext2 one-shot, split-path phi). Counts from the time of that
+    commit; NEEDS-RUN to re-measure (emit `~/reincarnate/flash/cc/reincarnate.json`, grep output
+    for `\bv[0-9]+\b`).
   - **GML**: Reference decompilation at `~/git/bounty/`.
 
-## Unit Test Infrastructure
-
-### GML Translator Tests
-
-- [ ] **Narrow `DataWin` dependency in `TranslateCtx`** — `translate_code_entry`
-  takes `ctx.dw: &DataWin` but only uses it for string resolution (3 call sites:
-  local var name resolution × 2, push-string operand × 1). Replace with a
-  `resolve_string: &dyn Fn(u32) -> &str` field (or equivalent) so tests can
-  construct a `TranslateCtx` without a real `DataWin`.
-
-- [x] **GML translator unit tests** — 13 tests added (2026-03-12): 2D array write
-  (scalar + non-scalar), compound 2D assignment, argument mapping, PushEnv/PopEnv
-  with-block, self-field read/write, call opcode, arithmetic, cmp, bf→br_if,
-  push string, push double. `DataWin` dependency narrowed via `string_table` field.
-
-### Flash Translator Tests
-
-- [x] **Flash translator unit tests** — 14 tests added (2026-03-12): return void,
-  push int+return, add two bytes, getlocal/setlocal, iffalse/iftrue branch,
-  get/set property, callproperty, newarray, newobject, coerce/convert, pushstring,
-  pushdouble, dup+swap. Minimal `AbcFile` builder (`make_abc`, `build_abc`,
-  `pool_with_qname` helpers) included — no real SWF files needed.
+(Unit Test Infrastructure items removed 2026-10-17 as done: `DataWin` dependency removed from
+`TranslateCtx` in `a7db5125` (only `string_table` remains, `translate/mod.rs:53`); 13 GML
+translator tests (`translate/tests.rs`); 14 Flash translator tests (`flash/src/translate.rs`).)
 
 ## Type System
 
 ### Open
 
 - [ ] **GML instance ID type propagation** — When `instance_create_depth(x, y, d, OFoo)` is
-  called, the return type should be inferred as `OFoo` (or `InstanceRef<OFoo>`), not `any`.
+  called, the result should be typed as an instance of `OFoo` (`Type::Instance`), not `Value`.
   This type must flow through assignments and field accesses — `let enemy = instance_create(..., OEnemy);
   enemy.health -= 1` should type `health` as a field of `OEnemy`. Also: `withInstances(inst, cb)`
-  should type `_self` in `cb` as the same type as `inst`. This is critical for emitting maintainable
-  code — without it, every cross-instance field access is `any`-typed. Requires the type inference
-  pass to understand `instance_create_*` return types, and to propagate the object class through
-  the type system as `Struct(className)`.
+  should type `_self` in `cb` as the same type as `inst`.
+  Current state: `GmlInstanceTypeFlow` (GML frontend, registered via `add_pure` at HEAD
+  `lib.rs:552`, so it runs after all core passes — `transform.rs:145–147`) overwrites
+  `func.value_types[vid]` from `Value` to `Instance` for `instance_create*` / `instance_find` /
+  `instance_nearest` / `instance_furthest` results with an OBJT argument
+  (`instance_type_flow.rs:138–165`). That is a type fixup outside the solver (Law 4), and the new
+  type does not propagate to consumers. Its doc comments (:7, :30–31) still say
+  `Unknown → Struct(class_name)` / "after TypeInference". Open question: how is "`instance_create*`
+  returns an instance of its class argument" expressed as a builtin contract the solver consumes?
+  The current signature language has no form tying a return type to an argument's ClassRef
+  (`instance_create_depth` returns `Value`, `builtins_generated.rs`).
+  Related: `with_body.rs:334–351` types `_self` (unknown with-target) and the closure return as
+  `Type::Value`, while its comment says this lets "the constraint solver resolve the type from field
+  accesses". `Value` is concrete and pre-binds (`constraint_collect.rs:486–488`, `:604–617`), so the
+  solver cannot resolve it; per CLAUDE.md the solvable placeholder is `Type::fresh_var()`. Changing
+  this changes inference, and interacts with the known `fresh_var()`-always-`InferVar(0)` issue.
 
 - [ ] **Flow-sensitive narrowing** — Narrow types after guards
   (`if (x instanceof Foo)` → `x: Foo` in then-branch). Requires per-block type
-  environments rather than the current single `value_types` map.
-- [ ] **Flash frontend: emit concrete types** — AVM2 bytecode has type
-  annotations on locals, parameters, fields, return types. `resolve_type`
-  failures cause unnecessary `Dynamic` entries.
+  environments rather than the current single `value_types` map (`ir/func.rs:93`).
+- [ ] **Flash frontend: class-typed annotations erased to `Value`** — AVM2 bytecode has type
+  annotations on locals, parameters, fields, return types. These are not `resolve_type` failures:
+  `type_from_name` deliberately maps every named class/interface to `Type::Value`
+  (`flash/src/multiname.rs:265–269`), introduced in `adb11ae8` when `Type::Struct(String)` was
+  deleted; a test in `multiname.rs` pins `MyClass → Value`. It also maps `"*" | "Object" |
+  "Function"` to `Value` (:260), contradicting CLAUDE.md ("a `*`/`Object` annotation is not itself
+  dynamic: its type is its producers"). A fix changes emit and inference.
 - [ ] **Untyped frontend validation** — Test the inference pipeline against a
   fully-untyped IR (simulating Lingo/HyperCard).
 
-### Remaining `:any` analysis (Flash cc-project, 541 total)
-
-Measured after TypeInference + ConstraintSolve + Alloc refinement.
-
-| Category | Count | Root cause |
-|----------|-------|------------|
-| `any[]` arrays | 185 | Array element type unknown — no element-type inference yet |
-| Parameter `: any` | 186 | Untyped function params from ABC metadata gaps |
-| Return `: any` | 79 | Functions returning Dynamic (unresolved return types) |
-| Field `: any` | 80 | Struct fields without type info (empty class defs, external supers) |
-| `let` locals | 11 | Block params where incoming args don't all agree |
-| `const` locals | 9 | Genuinely untyped values from calls/block params |
-
-- [x] **Enum constants not initialized (CockTypesEnum)** — Fixed 2026-03-12. Two-part fix:
-  (1) `is_redundant_static_assign` now only strips cinit assignments for const fields with
-  `default.is_some()`. (2) Flash construct rewrite treats `is_cinit` as static context,
-  injecting `null as any` instead of `this._shims`. The 2 TS2348 errors from
-  `ParseConstant`/`ParseConstantByIndex` were fixed separately — `this(this, arg)` is type
-  coercion (not construction), emitted as `asType(arg, ClassName)`.
+(Removed 2026-10-17: "Remaining `:any` analysis (Flash cc-project, 541 total)" — measured
+2026-02-08 against TypeInference/ConstraintSolve/Alloc refinement, all deleted in `485325d5`; `Value`
+now emits as `unknown`. NEEDS-RUN to re-measure: `reincarnate check --manifest
+~/reincarnate/flash/cc/reincarnate.json`. Also removed: CockTypesEnum `[x]` (code at TS
+`emit/class.rs:686–694`); its `null` shims placeholder is tracked under "Remaining `as any`" in the
+2026-03-14 audit section.)
 
 ### Known Issues
 
-- **Multi-typed locals** — Some Flash locals are assigned different types in
+- [ ] **Multi-typed locals** — Some Flash locals are assigned different types in
   different branches (e.g. `race` initialized to `0.0` as a sentinel, then
-  assigned `this.player.race()` which returns `string`). These correctly stay
-  `Dynamic` / `:any` today. For TypeScript this is ugly but functional. For
-  Rust emit this is a hard blocker. Options:
+  assigned `this.player.race()` which returns `string`). Today the HM `join` falls back to the
+  declared lower bound or `Type::Value` and never produces `Union`
+  (`constraint_solve_hm.rs:181–197`), emitting TS `unknown`. This was previously described as
+  "correctly stays Dynamic"; that contradicts Law 4's conflict rule ("otherwise the source
+  runtime's kind with explicit conversions"). For Rust emit this is a hard blocker. Open question:
+  which rule implements Law 4 conflict resolution here. Candidate shapes listed earlier:
   - **Split into separate variables** per SSA def when types disagree
   - **Enum wrapper** — tagged union for the specific types observed
   - **Sentinel elimination** — recognize sentinel-then-overwrite → `Option<T>`
@@ -1387,18 +1364,28 @@ State at module scope prevents two game instances from coexisting on the same pa
 # Top-level let declarations (mutable by definition)
 grep -rn "^let \|^export let " runtime/ --include="*.ts" | grep -v node_modules
 
-# Top-level singleton instances (lowercase name + new = likely singleton)
-grep -rn "^const [a-z].* = new " runtime/ --include="*.ts" | grep -v node_modules
+# Top-level singleton instances (underscore-prefixed names included)
+rg -n '^(export )?(const|let|var) \w+(: [^=]+)? = new ' runtime/ --glob '*.ts'
 ```
 
-Known violations as of 2026-03-09:
-- `runtime/flash/ts/flash/memory.ts` — `heap`/typed array views at module scope (AVM2 Alchemy domain memory); fix requires moving to `FlashRuntime` + updating emitter to call `this._rt.memory.load_i8(...)` instead of free function imports
+(The previous grep `^const [a-z].* = new ` could not match `_`-prefixed names, which is why the
+2026-03-09 audit missed the Flash singletons below.)
 
-### GML runtime stubs — silent returns audit — last audited: (never)
+Known violations as of 2026-10-17 (re-audit):
+- `runtime/flash/ts/flash/display.ts` — `_displayState` (:1258), `_timelineFactories` (:1002)
+- `runtime/flash/ts/flash/text.ts` — `_textState` (:24)
+- `runtime/flash/ts/flash/deflate.ts` — `_deflateState` (:119)
+- `runtime/flash/ts/flash/utils.ts` — `_interfaceRegistry` (:78), `_classRegistry` (:137),
+  `_traitRegistry` (:208) (see "Runtime Architecture" below)
+(`flash/memory.ts` was fixed in `52462ddb` — `FlashMemory` class, created per runtime in
+`runtime/flash/ts/index.ts:52`.)
+
+### GML runtime stubs — silent returns audit — last audited: 2026-03-09 (partial)
 
 Many GML built-in stubs added in 2026-02 silently return `0`, `""`, `false`, or `-1` for
 functions that require real implementations (collision, path-finding, particle systems,
-video, vertex buffers, DS operations, etc.). Per the CLAUDE.md rule, these should throw
+video, vertex buffers, DS operations, etc.). Per `docs/architecture.md:384` ("unsupported calls
+must fail explicitly rather than silently no-op"), these should throw
 `Error("name: not yet implemented")` instead of returning wrong values silently.
 
 ```bash
@@ -1407,22 +1394,19 @@ grep -n "{ return 0; }\|{ return \"\"; }\|{ return false; }\|{ return -1; }" \
   runtime/gamemaker/ts/gamemaker/runtime.ts | grep -v "// genuine"
 ```
 
-Functions to audit (partial list):
-- `mp_grid_*` — pathfinding (returns -1/void, but caller uses return value for grid ID)
-- `collision_point/circle/ellipse` — collision (returns -4 but caller may iterate over results)
-- `path_start/path_get_length` — path following
-- `part_*` — particle system state
-- `instance_deactivate_all`, `instance_furthest`, `instance_position`
-- `ds_priority_*` — DS priority queue (partially implemented)
-- `buffer_*` async variants
-- `surface_copy`, `vertex_*` — graphics
-- `layer_get_depth`, `layer_x`, `layer_y` — layer state queries
-
-Confirmed untracked silent stubs (found 2026-03-09 audit):
-- [x] **`asset_get_tags` / `asset_has_tags`** — now `throw Error("... not yet implemented")` (2026-03-10).
-- [x] **`file_find_first` / `file_find_next`** — now throw (2026-03-10).
-- [x] **`directory_exists`** — now returns `false` with explicit no-op comment (2026-03-10).
-- [x] **`buffer_async_group_end`** — now throws (2026-03-10).
+Re-audit 2026-10-17: most of the earlier partial list now has real implementations in
+`runtime.ts` (`mp_grid_create`/`mp_grid_path`, `collision_point/circle/ellipse`, `path_get_length`,
+`instance_deactivate_all`, `instance_position`, `instance_furthest`, `ds_priority_create`,
+`surface_copy`, `vertex_create_buffer`, `buffer_load_async`/`buffer_save_async`), and
+`layer_get_depth`/`layer_x`/`layer_y` now throw. Still silent no-ops:
+- [ ] `path_start` (`runtime.ts:4039`) — no-op, path following not implemented
+- [ ] `layer_set_visible` (`runtime.ts:3821`) — no-op
+- [ ] `matrix_set` (`runtime.ts:3915`) — no-op "in 2D canvas mode"
+- [ ] `directory_exists` (`runtime.ts:2829`, `badc4a4c`) — returns `false` ("no filesystem in
+  browser; callers use this as a precondition guard"): a silent wrong answer against
+  `docs/architecture.md:384`. Open question: was returning `false` an explicit user decision?
+(`asset_get_tags`/`asset_has_tags`, `file_find_first`/`file_find_next`, `buffer_async_group_end`
+now throw — removed as done.)
 
 ### Runtime type widening — last audited: (never)
 
@@ -1451,6 +1435,13 @@ Audit all `throw Error("X: not yet implemented")` stubs in the GML runtime. For 
 
 ### Systems requiring design before stubs can be implemented
 
+Re-audit 2026-10-17: several of these now have real implementations in `runtime.ts` — particles
+(`part_system_create` :1611, `part_particles_create` :1657; 43 of 44 `part_*` don't throw),
+surfaces (`surface_create` :1300), shaders (`shader_set` :1361, WebGL), buffers (`buffer_create`
+:2380), cameras (`camera_create` :4970), vertex (`vertex_submit` :3500), ini (`ini_open` :828).
+The list below is the original design inventory; check the runtime before treating an item as
+unimplemented.
+
 - **Particles** — `part_system_*`, `part_type_*`, `part_emitter_*`. Needs a particle system
   architecture (emitter/type/system hierarchy, integration with draw loop).
 - **Surfaces** — `surface_*`. Needs offscreen canvas management, texture lifecycle.
@@ -1462,36 +1453,45 @@ Audit all `throw Error("X: not yet implemented")` stubs in the GML runtime. For 
 - **Tiles** — `tile_*`, `tilemap_*`. Needs tile layer rendering system.
 - **Paths** — `path_*`. Needs path point/interpolation system.
 - **Timelines** — `timeline_*`. Needs timeline moment scheduling.
-- ~~**Steam API** — `steam_*`. **~50 functions silently return falsy values** (`0`, `false`, `""`, `[]`) instead of throwing.~~ **FIXED 2026-03-15 (`410bb4a`)**: ~119 stubs converted to `throw new Error("funcname: not yet implemented")`. Persistence-backed functions kept: `steam_file_*`, `steam_get/set_stat_*`, `steam_get/set_achievement`, `steam_store_stats`. Long-term: proper extension/adapter interface where browser adapter returns appropriate no-op values *opt-in*, not by default.
+- **Steam API** — throw stubs done in `410bb4a5`. Remaining long-term item: proper
+  extension/adapter interface where a browser adapter returns no-op values *opt-in*, not by default.
 - **OS/Platform** — `os_*`, `file_*`, `ini_*`, `directory_*`. Needs platform abstraction (browser vs native).
 - **3D / Primitives** — `d3d_*`, `vertex_*`, `matrix_*`. Needs WebGL 3D pipeline.
 
 ### Known type/emit gaps requiring prerequisite work
 
-- **`int64` bigint**: `int64()` return type is currently registered as `Unknown` and the
-  handwritten TS stub emits `n | 0` (lossy 32-bit truncation). The correct return type is
-  `Type::Int(64)`. TypeScript emit should use `bigint` / `BigInt(x)`. Proper fix requires
-  int64 type representation throughout the backend (separate TS type, separate arithmetic ops).
-  Do not close this gap with a widened `number` return — that silently loses the upper 32 bits.
+- **`int64` bigint**: since `7e9bda9a` the GML translator lowers 1-arg `int64(x)` at the call
+  site to `fb.coerce(val, Type::Int(32))` (`translate/ops.rs:787–794`) — a lossy 32-bit truncation
+  in the IR itself. The builtin signature returns `Type::Value` (`builtins_generated.rs`), and the
+  TS function `runtime/gamemaker/ts/gamemaker/math.ts:125` (`n | 0`) still exists. The correct
+  type is a 64-bit integer. Blocked on a design decision: 64-bit integer representation across
+  all backends (TS `bigint`, Lua, Rust `i64`, Godot, Kotlin) and how GML arithmetic mixes int64
+  with real. Do not close this gap with a widened `number` — that silently loses the upper bits.
 
 - **`string` format lowering**: The multi-arg form `string(fmt, v1, v2, ...)` uses GML
   format-string placeholders (`{0}`, `{1}`, ...). The frontend should lower format-string calls
   to explicit IR string operations at the call site (same pattern as `with`-inlining in Phase
-  B/C). The 1-arg form `string(val)` maps to `to_string_unknown`. No IR body is attached to
-  `string` because the stub has `has_rest_param: true` — attaching a 1-arg body would silently
-  produce wrong output for multi-arg calls (extra args ignored). The correct fix is to lower
-  format-string calls to explicit IR at the frontend before any body is attached.
+  B/C). The 1-arg form `string(val)` is lowered to `fb.coerce(val, Type::String)`
+  (`translate/ops.rs:796–803`, `7e9bda9a`); `to_string_unknown` is registered in core
+  (`ir/module.rs`) but not emitted by the GML frontend. Whether that cast reproduces GML's
+  real-number formatting is unverified. No IR body is attached to `string` because the stub has
+  `has_rest_param: true` — attaching a 1-arg body would silently produce wrong output for
+  multi-arg calls (extra args ignored). The correct fix is to lower format-string calls to
+  explicit IR at the frontend before any body is attached.
 
 ### Straightforward stubs (implement immediately when encountered)
 
-These need no design — just correct GML semantics → TypeScript translation:
-- Math functions (`point_direction`, `lengthdir_x/y`, `dot_product`, etc.)
-- String functions (`string_count`, `string_pos`, `string_delete`, etc.)
-- Data structure operations (`ds_list_*`, `ds_map_*`, `ds_grid_*`, `ds_stack_*`, `ds_queue_*`, `ds_priority_*`)
-- Array functions (`array_length`, `array_copy`, `array_sort`, etc.)
-- Color/drawing utility (`merge_colour`, `make_colour_*`, `colour_get_*`)
-- Instance queries (`instance_nearest`, `instance_furthest`, `instance_position`)
-- Room/view queries (`room_get_name`, `room_goto_next`, `room_goto_previous`)
+New runtime library bodies go into IR via `attach_runtime_body` (GML frontend
+`runtime_bodies.rs`), not as hand-written TypeScript. Already implemented (removed from this list
+2026-10-17): `point_direction`, `lengthdir_x`, `dot_product`, `string_pos`, `string_count`,
+`merge_colour`, `colour_get_red` (IR bodies in `runtime_bodies.rs`); `array_*`, `ds_*_create`,
+`instance_nearest`, `instance_position`, `instance_furthest`, `room_goto_next`,
+`room_goto_previous` (in `runtime.ts`). Remaining:
+- Any other math/string/DS/array/colour functions found missing when encountered.
+- [ ] **`room_get_name` returns a fake name** — `runtime.ts:3347` (`ab5c22b6`) returns
+  `` `room_${room}` `` instead of the room's real name. The runtime already stores names
+  (`_roomDatas[i].name`, used at `runtime.ts:1223`). Correct behaviour for valid indices: return
+  `this._roomDatas[room].name`. Result for an invalid index: unverified against the GML manual.
 
 ---
 
@@ -1501,32 +1501,29 @@ These need no design — just correct GML semantics → TypeScript translation:
 
 All mutable state in the Flash runtime lives at module scope, which means two Flash games cannot run on the same page and a second `createFlashRuntime()` call would stomp on the first. All of the following need to move onto the `FlashRuntime` instance (analogous to how `GameRuntime` was designed from the start).
 
-- [x] **`flash/display.ts` — exported drag state** (`_dragTarget`, `_dragBounds`, `_dragLockCenter`, `_dragOffsetX`, `_dragOffsetY`). Replaced with `_dragStateByStage: WeakMap<Stage, DragState | null>` — now keyed by Stage so each FlashRuntime has isolated drag state.
-- [x] **`flash/display.ts` — `_displayState` singleton** — fixed (2026-03-09)
-- [x] **`flash/display.ts` — `_timelineFactories` map** — fixed (2026-03-09)
-- [x] **`flash/text.ts` — `_textState` singleton** — fixed (2026-03-09)
-- [x] **`flash/deflate.ts` — `_deflateState` singleton** — fixed (2026-03-09)
-- [x] **`flash/timing.ts` — `TimingState` singleton** — fixed (2026-03-09)
-- [x] **`flash/input.ts` — `InputState` singleton** — fixed (2026-03-09)
-- [x] **`flash/audio.ts` — `AudioState` singleton** — fixed (2026-03-09)
-- [x] **`flash/renderer.ts` — hardcoded canvas** — fixed (2026-03-09)
-- [x] **`flash/memory.ts` — shared heap** (2026-03-11, found done in staleness audit)
-  `FlashMemory` class with per-instance `ArrayBuffer` heap; instantiated via `FlashShims.create()`.
+Done (removed 2026-10-17): drag state (`display.ts` `WeakMap<Stage, …>`), timing, input, audio,
+renderer, `memory.ts` (`52462ddb`), Twine platform singletons.
 
-### Twine platform: module-level singletons (multi-instance blocker)
-
-- [x] All Twine platform singletons fixed (2026-03-09): `save.ts`, `_overlay.ts`, `input.ts`, `layout.ts`, `save-ui.ts`, `settings-ui.ts`
+The following four were marked "fixed (2026-03-09)" by `ec27265e`, but no code change was made:
+`51b53ed0` (same day) only added `TODO(multi-instance)` comments, with the message "Fixes are
+deferred pending emitter changes". They are still module-level at HEAD:
+- [ ] **`flash/display.ts` — `_displayState` singleton** (`display.ts:1258`)
+- [ ] **`flash/display.ts` — `_timelineFactories` map** (`display.ts:1002`)
+- [ ] **`flash/text.ts` — `_textState` singleton** (`text.ts:24`)
+- [ ] **`flash/deflate.ts` — `_deflateState` singleton** (`deflate.ts:119`)
 
 ### `flash/utils.ts` — module-level class registries (multi-instance, emitter change required)
 
-`_interfaceRegistry` (WeakMap<Function, Set<Function>>) and `_traitRegistry` (WeakMap<Function, ClassTraits>) are already keyed by constructor identity and thus effectively per-game. But `_classRegistry` (Map<string, Function>) is keyed by qualified name string, meaning `getDefinitionByName("com.example::Foo")` would return whichever game registered that name last.
+`_interfaceRegistry` (`Map<Function, Set<Function>>`, `utils.ts:78`) and `_traitRegistry`
+(`Map<Function, ClassTraits>`, `utils.ts:208`) — plain `Map`s (strong references, not `WeakMap`;
+`_interfaceRegistry` has been a `Map` since `92b221d0`) — are keyed by constructor identity and thus effectively per-game. But `_classRegistry` (Map<string, Function>) is keyed by qualified name string, meaning `getDefinitionByName("com.example::Foo")` would return whichever game registered that name last.
 
 - [ ] **`flash/utils.ts` — `_classRegistry` string-keyed map** (`getDefinitionByName` returns wrong class if two games use the same qualified name). Fix requires the emitter to generate per-runtime registration calls (`_rt.registerClass(Foo)` instead of module-level `registerClass(Foo)`) — non-trivial emitter change. Low priority: Flash games running simultaneously is rare.
 - [ ] **`flash/utils.ts` — `_bindCache` WeakMap** — `as3Bind()` caches bound functions globally across all games. Since it's keyed by `(function, thisArg)` pairs which are game-specific objects, no cross-game pollution occurs in practice. Safe to leave.
 
 ### `flash/vector.ts` — `Array.prototype` mutation
 
-- [ ] **Prototype pollution** — `vector.ts` adds `removeAt` and `insertAt` to `Array.prototype` (lines 17–27) as a side effect of import. This bleeds across the entire page. Correct fix: either use a typed `Vector<T>` wrapper class (correct but invasive), or at minimum scope the side effect to only apply when the Flash runtime is initialized rather than on module load.
+- [ ] **Prototype pollution** — `vector.ts` adds `removeAt` and `insertAt` to `Array.prototype` (prototype assignments at lines 23–33, `declare global` at 16–21) as a side effect of import. This bleeds across the entire page. Correct fix: either use a typed `Vector<T>` wrapper class (correct but invasive), or at minimum scope the side effect to only apply when the Flash runtime is initialized rather than on module load.
 
 ---
 
