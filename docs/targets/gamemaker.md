@@ -1,6 +1,6 @@
 # GameMaker (GML)
 
-**Status: Active** — one frontend (`reincarnate-frontend-gamemaker`) handles GMS1 and GMS2/GMS2.3+. Test projects: Bounty (GMS1) and Dead Estate (GMS2.3+). Current per-code diagnostic counts for both are in `scripts/corpus-baselines.txt`.
+**Status: Active** — one frontend (`reincarnate-frontend-gamemaker`) handles GMS1 and GMS2/GMS2.3+. Test projects: Bounty (GMS1) and Dead Estate (GMS2.3+).
 
 ## Format
 
@@ -64,7 +64,7 @@ These are TS backend rewrites and runtime mappings, not transform passes:
 Key remaining issues:
 - **Numeric booleans** — GML compiles `if (self.active)` as `push; pushi 1; cmp.eq; bf`. Lifted output compared the value against 1/0 instead of testing a boolean; whether this still occurs now that the frontend runs `IntToBoolPromotion` and `GmlBoolArithCoerce` is unverified. (An earlier note proposed identifying fields only assigned 0/1/true/false across all functions.)
 - **Enum detection** — Many GML games use string or numeric constants as enums. Could be lifted to named enum constants. Reference code uses `Advantages.none`, `MouseButtons.pressed`, etc.
-- **Type inference gaps** — unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type. Current per-code counts are in `scripts/corpus-baselines.txt`.
+- **Type inference gaps** — unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type.
 
 ### Runtime coverage
 

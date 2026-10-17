@@ -52,7 +52,7 @@ Remaining quality issues:
 
 ### Output quality
 
-Unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type. Current per-code counts for the `cc` test project are under `flashcc` in `scripts/corpus-baselines.txt`.
+Unresolved inference sites are reported as RC0006 diagnostics; values typed `Type::Value` emit as the target's dynamic type.
 
 ### Runtime coverage
 
@@ -75,7 +75,7 @@ High-level gaps:
 - **Stage3D** (GPU-accelerated 3D pipeline) requires a GPU-rendering platform capability — currently out of scope
 - **Streaming** — SWF streaming load semantics differ from static load; not modeled
 - **Pixel fonts** — Embedded bitmap fonts require glyph atlas extraction
-- **Multi-typed locals** — Some AS3 locals are assigned different types in different branches (e.g. sentinel `0.0` then `string`). How these are typed is open (the earlier note listed SSA splitting, union types, or sentinel elimination as candidates); see RC0006 counts in `scripts/corpus-baselines.txt`
+- **Multi-typed locals** — Some AS3 locals are assigned different types in different branches (e.g. sentinel `0.0` then `string`). How these are typed is open (the earlier note listed SSA splitting, union types, or sentinel elimination as candidates); see RC0006 diagnostics from `scripts/check-corpora.sh`
 
 ## References
 

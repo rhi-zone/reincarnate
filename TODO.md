@@ -237,8 +237,8 @@ contradicted by the 2026-10-17 CLAUDE.md wording and need a decision:
 unresolved cells across ~4,878 functions: `Call` 35,541, `GetField` 16,933, `GlobalRef`
 7,446, `CallIndirect` 4,478, `GetIndex` 1,616. The `Call` row's named cause, constructor
 erasure via `@@NewGMLObject@@`, was since fixed for GMS2.3+ named constructors (`13ba7f4a`;
-anonymous `___struct___` constructors still fall back to `new GMLObject()`). Current
-per-code counts are in `scripts/corpus-baselines.txt`; re-measuring cells per op needs the
+anonymous `___struct___` constructors still fall back to `new GMLObject()`). Re-measuring
+cells per op needs the
 validator to report every hit (see the `ValidateNoEscapedTypeVars` entry above).
 
 ---
@@ -313,8 +313,7 @@ every `Value`-typed value is pre-bound (`constraint_collect.rs:612-616`) and unr
 and check whether the RC1001 count is 0.
 
 Historical error counts and win logs that used to live here (March–April 2026, pre-HM
-and pre-split) were removed; current per-code counts are in `scripts/corpus-baselines.txt`
-and the history is in git.
+and pre-split) were removed; the history is in git.
 
 **BuiltinOverloadSelect is devirtualization, not inference.** It replaces `add_any(a, b)` —
 a real runtime dispatch — with the typed variant (e.g. `add_f64`) when static arg types
@@ -413,7 +412,7 @@ they should extend `GMLObject` (as `GmlConstructorParent` makes them do,
 (`x`, `sprite_index`, …) that GML constructor structs probably don't have — not checked
 against the GML manual.
 
-**Remaining known gaps** (Dead Estate per-code baselines in `scripts/corpus-baselines.txt`):
+**Remaining known gaps:**
 
 - **Array element types.** `HasIndex { container, index_ty, elem_ty }` exists (`d4b0dc36`;
   emitted for GetIndex/SetIndex in `constraint_collect.rs`, solved in
@@ -460,7 +459,7 @@ against the GML manual.
 
 Full design: `docs/rewrite.md` (on `rewrite-v1` branch). Executed incrementally — each phase completes fully before the next begins. No stubs. No deleting working code before its replacement is proven equivalent.
 
-**Quality gate:** `scripts/check-corpora.sh` against the per-code baselines in `scripts/corpus-baselines.txt` (see CLAUDE.md "Cross-corpus gate"); `--dump-function <name>` before/after diffs for emit-shape changes. (An earlier "Dead Estate must stay at 0 TS errors" gate is contradicted by the baselines — Dead Estate TOTAL 19627 — and by Phase 5a's own 21110 gate below.)
+**Quality gate:** zero errors on every corpus, reported by `scripts/check-corpora.sh` (see CLAUDE.md "Zero errors on every corpus"); `--dump-function <name>` before/after diffs for emit-shape changes.
 
 ### Three dimensions being addressed
 
@@ -868,8 +867,7 @@ The 2026-03-11..14 session logs that lived here ("Flash Output Quality", "Flash 
 Quality Audit", "Session 2026-03-12 (session 7)", "Undertale quality sweep") were mostly
 completed `[x]` items and were removed. Their TS error counts ("15 TS errors", "Flash 18,
 Bounty 0, Dead Estate 5, Undertale 8", "Remaining errors (8)") were March 2026 snapshots;
-current per-code counts are in `scripts/corpus-baselines.txt` (at `f67991f2`: flashcc
-TOTAL 79986, deadestate 19627, bounty 3311, undertale 94218). File:line citations below
+re-measure with `scripts/check-corpora.sh`. File:line citations below
 are from those March snapshots and were not re-measured. Several diagnoses there named
 passes deleted in `485325d5` (`TypeInference`, `CallSiteTypeFlow`; `string_method_return_type`
 in `type_infer.rs`). What is still open or unverified:
@@ -954,8 +952,7 @@ The session 25–30 logs that lived here were removed. What they recorded is now
   (sorted FUNC-index stub registration in gamemaker `lib.rs`, BTreeMaps in the solver);
   session 25 fixes (`try_promote_while`, `rewrite_global_assignments`,
   `coerce_noone_sentinel`). Bucket D (closure fields) addressed by `4ee2df5`.
-- Error counts quoted in those logs (16,501 / 17,235 / 21,156 / 24,249) are history; see
-  `scripts/corpus-baselines.txt`.
+- Error counts quoted in those logs (16,501 / 17,235 / 21,156 / 24,249) are history.
 
 Still open:
 
@@ -3628,6 +3625,5 @@ are by-construction (fewest decision points), not guards policing two things tha
 12. Replace `scripts/check-corpora.sh`'s awk parse of `check` stdout with structured
     output — `reincarnate-cli check` already has `--json` ("Output results as JSON.",
     `crates/reincarnate-cli/src/main.rs:136-138`, since `48d2ce6c`); have the script consume it
-    and delete the awk parser AND its sum-consistency assertion (the assertion is a stopgap
-    guarding a parse that shouldn't exist). [unverified: whether the `--json` output carries the
+    and delete the awk parser. [unverified: whether the `--json` output carries the
     per-code counts the script needs.]

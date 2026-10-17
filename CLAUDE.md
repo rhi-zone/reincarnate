@@ -63,7 +63,7 @@ cargo clippy --all-targets --all-features -- -D warnings && cargo test -q -- --i
 ```
 Always pass `--include-ignored`. Edit all files first, then build once.
 
-**Cross-corpus gate:** run `scripts/check-corpora.sh` after changes that affect emit or inference to catch outright breakage — crashes, panics, unparseable/invalid output; per-code count changes may be noted in the commit message but are never a reason to commit, revert, or hold a change; a change is justified only by being correct.
+**Zero errors on every corpus:** emitted code must have zero errors on every corpus. `scripts/check-corpora.sh` reports them (per-corpus counts by code; nonzero exit on any error or pipeline crash). Error-count changes are never a reason to commit, revert, or hold a change — a change is justified only by being correct.
 
 **Complexity ratchet:** after any change to `reincarnate-core/src/transforms/`, run `normalize ratchet check` to verify no file's cyclomatic complexity increased. An increase must be explained in the commit message.
 
