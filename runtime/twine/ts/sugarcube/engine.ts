@@ -26,7 +26,7 @@ import type { SugarCubeRuntime } from "./runtime";
 const RESOLVABLE_GLOBALS: ReadonlySet<string> = new Set([
   "Math", "Number", "String", "Array", "Object", "JSON", "Date", "RegExp",
   "isNaN", "isFinite", "parseInt", "parseFloat",
-  "visited", "lastVisited", "random", "either",
+  "visited",
 ]);
 
 // HANDWRITTEN
@@ -559,9 +559,6 @@ export class SCEngine {
   resolve(name: "parseInt"): typeof globalThis.parseInt;
   resolve(name: "parseFloat"): typeof globalThis.parseFloat;
   resolve(name: "visited"): (...passages: string[]) => number;
-  resolve(name: "lastVisited"): (...passages: string[]) => number;
-  resolve(name: "random"): (min: number, max?: number) => number;
-  resolve(name: "either"): <T>(...args: T[]) => T;
   resolve(name: string): never;
   resolve(name: string): unknown {
     if (!RESOLVABLE_GLOBALS.has(name)) {

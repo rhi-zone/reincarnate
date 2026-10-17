@@ -26,7 +26,7 @@ export class HarloweState implements SaveableState {
   // --- Variable accessors ---
 
   /** Get a story variable by name (without the $ prefix).
-   *  Uninitialized variables default to 0, matching Harlowe 2.x behavior. */
+   *  Unset story variables read as 0 (Harlowe 3.3.5 engine: variable lookup on the story store). */
   get(name: string): unknown {
     return name in this.storyVars ? this.storyVars[name] : 0;
   }
@@ -51,7 +51,13 @@ export class HarloweState implements SaveableState {
   bind_ref(name: string, isStory: boolean, twoWay: boolean): { get: () => unknown; set: (v: unknown) => void; twoWay: boolean } {
     const store = isStory ? this.storyVars : this.tempVars;
     return {
-      get: () => (isStory ? this.get(name) : (store[name] ?? 0)),
+      get: () => {
+        if (isStory) return this.get(name);
+        if (!(name in store)) {
+          throw new Error(`There isn't a temp variable named _${name} in this place.`);
+        }
+        return store[name];
+      },
       set: (v: unknown) => {
         if (isStory) { this.set(name, v); } else { store[name] = v; }
       },

@@ -37,6 +37,15 @@ export class SCDOM {
     return this.rt.Output.container ?? document.getElementById("passages");
   }
 
+  /** Elements matching `selector`; SugarCube errors when none match. */
+  private matched(selector: string): NodeListOf<Element> {
+    const targets = this.queryRoot().querySelectorAll(selector);
+    if (targets.length === 0) {
+      throw new Error(`no elements matched the selector "${selector}"`);
+    }
+    return targets;
+  }
+
   // --- Replace ---
 
   replace_start(selector: string): void {
@@ -47,9 +56,9 @@ export class SCDOM {
   replace_end(): void {
     const body = this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       while (target.firstChild) target.removeChild(target.firstChild);
       target.appendChild(body.cloneNode(true));
@@ -66,9 +75,9 @@ export class SCDOM {
   append_end(): void {
     const body = this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       target.appendChild(body.cloneNode(true));
     }
@@ -84,9 +93,9 @@ export class SCDOM {
   prepend_end(): void {
     const body = this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       target.insertBefore(body.cloneNode(true), target.firstChild);
     }
@@ -102,16 +111,14 @@ export class SCDOM {
   copy_end(): void {
     this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
 
-    const source = this.queryRoot().querySelector(ctx.selector);
-    if (!source) return;
+    const source = this.matched(ctx.selector)[0]!;
 
     const container = this.passagesContainer();
-    if (container) {
-      for (const child of Array.from(source.childNodes)) {
-        container.appendChild(child.cloneNode(true));
-      }
+    if (!container) throw new Error("[dom] no #passages container");
+    for (const child of Array.from(source.childNodes)) {
+      container.appendChild(child.cloneNode(true));
     }
   }
 
@@ -125,9 +132,9 @@ export class SCDOM {
   remove_end(): void {
     this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       target.remove();
     }
@@ -143,9 +150,10 @@ export class SCDOM {
   toggleclass_end(): void {
     this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx || !ctx.classes) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
+    if (!ctx.classes) throw new Error(`[dom] <<${ctx.operation}>> has no classes`);
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       for (const cls of ctx.classes) {
         target.classList.toggle(cls);
@@ -161,9 +169,10 @@ export class SCDOM {
   addclass_end(): void {
     this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx || !ctx.classes) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
+    if (!ctx.classes) throw new Error(`[dom] <<${ctx.operation}>> has no classes`);
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       for (const cls of ctx.classes) {
         target.classList.add(cls);
@@ -179,9 +188,10 @@ export class SCDOM {
   removeclass_end(): void {
     this.rt.Output.popBuffer();
     const ctx = this.domStack.pop();
-    if (!ctx || !ctx.classes) return;
+    if (!ctx) throw new Error("[dom] macro end without a matching start");
+    if (!ctx.classes) throw new Error(`[dom] <<${ctx.operation}>> has no classes`);
 
-    const targets = this.queryRoot().querySelectorAll(ctx.selector);
+    const targets = this.matched(ctx.selector);
     for (const target of targets) {
       for (const cls of ctx.classes) {
         target.classList.remove(cls);

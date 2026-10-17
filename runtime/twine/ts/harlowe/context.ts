@@ -123,7 +123,7 @@ function resolveAlign(value: string): string {
   if (s.endsWith("<=") && !s.startsWith("<=")) return "center";
   if (/^=+>$/.test(s)) return "right";
   if (/^<=+$/.test(s)) return "left";
-  return s;
+  throw new Error(`[harlowe] (align:) unknown alignment "${s}"`);
 }
 
 // --- Changer application ---
@@ -162,6 +162,7 @@ function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = 
         case "upside-down": el.style.transform = "scaleY(-1)"; el.style.display = "inline-block"; break;
         case "fade-in-out": el.style.animation = "fade-in-out 2s ease-in-out infinite"; break;
         case "rumble": el.style.animation = "rumble 0.1s infinite"; break;
+        default: throw new Error(`[harlowe] (text-style:) "${style}" is not implemented`);
       }
       break;
     }
@@ -232,11 +233,8 @@ function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = 
     case "b4r-color":
       el.style.borderColor = resolveColor(String(changer.args[0]));
       break;
-    // Harlowe 3.3+ (action:) — trigger link/content on a DOM event (mouseover, etc.)
-    // Mark the element; post-populate wiring would be needed for full support.
-    case "action":
-      el.setAttribute("data-action", String(changer.args[0]));
-      break;
+    default:
+      throw new Error(`[harlowe] changer "${changer.name}" is not implemented`);
   }
 }
 

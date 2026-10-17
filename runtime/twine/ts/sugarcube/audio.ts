@@ -36,6 +36,14 @@ function requireNumber(what: string, value: unknown): number {
   return value;
 }
 
+/** SugarCube v2.36.1's `<<audio>>` fades over 5 seconds unless `fadeoverto` gives another duration
+ *  (`fadeOver = 5` in the macro handler). The argument here is in milliseconds. */
+const SUGARCUBE_DEFAULT_FADE_MS = 5000;
+
+function fadeDuration(value: unknown): number {
+  return value === undefined ? SUGARCUBE_DEFAULT_FADE_MS : requireNumber("fade duration", value);
+}
+
 export class SCAudio {
   readonly audioCache: Map<string, AudioHandle> = new Map();
   readonly playlists: Map<string, Playlist> = new Map();
@@ -68,7 +76,7 @@ export class SCAudio {
         break;
       case "fadeIn":
       case "fadein": {
-        const duration = typeof args[0] === "number" ? args[0] : 5000;
+        const duration = fadeDuration(args[0]);
         setVolume(handle, 0);
         playAudio(handle);
         fadeAudio(handle, 1, duration);
@@ -76,14 +84,14 @@ export class SCAudio {
       }
       case "fadeOut":
       case "fadeout": {
-        const duration = typeof args[0] === "number" ? args[0] : 5000;
+        const duration = fadeDuration(args[0]);
         fadeAudio(handle, 0, duration).then(() => pauseAudio(handle));
         break;
       }
       case "fadeTo":
       case "fadeto": {
         const vol = requireNumber("volume", args[0]);
-        const duration = typeof args[1] === "number" ? args[1] : 5000;
+        const duration = fadeDuration(args[1]);
         fadeAudio(handle, vol, duration);
         break;
       }

@@ -202,7 +202,7 @@ export class SCOutput {
   link_block_end(): void {
     const body = this.popBuffer();
     const ctx = this.linkBlockStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[output] block end without a matching start");
 
     const wrapper = this.doc.createElement("span");
     wrapper.className = "link-block";
@@ -246,7 +246,7 @@ export class SCOutput {
   timed_end(): void {
     const body = this.popBuffer();
     const ctx = this.timedStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[output] block end without a matching start");
 
     const container = this.doc.createElement("span");
     container.className = "timed-content";
@@ -271,7 +271,7 @@ export class SCOutput {
   repeat_end(): void {
     const body = this.popBuffer();
     const ctx = this.repeatStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[output] block end without a matching start");
 
     const container = this.doc.createElement("span");
     container.className = "repeat-content";
@@ -294,7 +294,7 @@ export class SCOutput {
   type_end(): void {
     const body = this.popBuffer();
     const ctx = this.typeStack.pop();
-    if (!ctx) return;
+    if (!ctx) throw new Error("[output] block end without a matching start");
 
     const container = this.doc.createElement("span");
     container.className = "type-content";
@@ -321,7 +321,7 @@ export class SCOutput {
   /** Flush the output buffer to #passages. */
   flush(): void {
     const container = this.container ?? document.getElementById("passages");
-    if (!container) return;
+    if (!container) throw new Error("[output] no #passages container");
     while (this.bufferStack.length > 0) {
       const buf = this.bufferStack.shift()!;
       container.appendChild(buf);
@@ -351,8 +351,8 @@ export class SCOutput {
 /** Parse a delay value (number or string like "2s", "500ms"). */
 function parseDelay(value: string | number): number {
   if (typeof value === "number") return value;
-  const s = value.trim().toLowerCase();
-  if (s.endsWith("ms")) return parseFloat(s);
-  if (s.endsWith("s")) return parseFloat(s) * 1000;
-  return parseFloat(s) || 0;
+  const m = /^(\d*\.?\d+)(ms|s)?$/.exec(value.trim().toLowerCase());
+  if (!m) throw new Error(`[output] cannot parse delay "${value}"`);
+  const n = parseFloat(m[1]!);
+  return m[2] === "s" ? n * 1000 : n;
 }

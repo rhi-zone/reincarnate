@@ -44,9 +44,6 @@ const RUNTIME_GLOBALS: &[&str] = &[
     "parseInt",
     "parseFloat",
     "visited",
-    "lastVisited",
-    "random",
-    "either",
 ];
 
 /// Translation context for a single passage/widget function.

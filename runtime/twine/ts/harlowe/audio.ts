@@ -45,16 +45,20 @@ export class HarloweAudio {
     switch (key) {
       case "startingVol": {
         const vol = Number(value);
-        if (!isNaN(vol)) this.masterVolume = Math.min(1, Math.max(0, vol));
+        if (isNaN(vol)) throw new Error(`[harlowe-audio] startingVol must be a number, got ${String(value)}`);
+        this.masterVolume = Math.min(1, Math.max(0, vol));
         break;
       }
-      // muteOnBlur, showControls, preload, etc. — informational; no runtime effect
+      default:
+        throw new Error(`[harlowe-audio] hal.config key "${key}" is not implemented`);
     }
   }
 
   /** Register a track from `hal.tracks` or `(newtrack:)`. */
   define_track(name: string, ...urls: string[]): void {
-    if (!this.enabled || urls.length === 0 || this.tracks.has(name)) return;
+    if (!this.enabled) return;
+    if (urls.length === 0) throw new Error(`[harlowe-audio] track "${name}" has no sources`);
+    if (this.tracks.has(name)) return;
     const audio = new Audio();
     audio.preload = "auto";
     // Multi-format fallback via <source> elements
@@ -200,8 +204,11 @@ export class HarloweAudio {
         break;
       case "fade": {
         // fade(targetVol, durationSecs)
-        const target = Math.min(1, Math.max(0, Number(args[0] ?? 0)));
-        const duration = Number(args[1] ?? 1) * 1000;
+        if (typeof args[0] !== "number" || typeof args[1] !== "number") {
+          throw new Error("[harlowe-audio] fade requires a target volume and a duration in seconds");
+        }
+        const target = Math.min(1, Math.max(0, args[0]));
+        const duration = args[1] * 1000;
         const start = audio.volume;
         const t0 = performance.now();
         const step = (now: number): void => {
@@ -220,10 +227,11 @@ export class HarloweAudio {
   }
 
   private _playWhenPossible(audio: HTMLAudioElement): void {
-    audio.play().catch(() => {
+    audio.play().catch((err: unknown) => {
+      if (!(err instanceof DOMException) || err.name !== "NotAllowedError") throw err;
       // Autoplay blocked — wait for first user gesture
       const handler = (): void => {
-        audio.play().catch(() => {});
+        void audio.play();
       };
       document.addEventListener("click", handler, { once: true });
       document.addEventListener("keydown", handler, { once: true });

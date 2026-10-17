@@ -44,7 +44,7 @@ export class HarloweNavigation {
 
     const doc = this.doc;
     const story = this.container ?? document.querySelector("tw-story");
-    if (!story) return;
+    if (!story) throw new Error("[harlowe] no tw-story container");
 
     // Animate out old passage (or remove immediately if no depart transition).
     departOldPassage(story as Element, this.lastDepart, doc);
