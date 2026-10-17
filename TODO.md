@@ -2,48 +2,99 @@
 
 Every item here is open and was checked against the code or comes from a direct user statement. Anything not listed is not known to be true.
 
-## Native, strictly validated backend
+Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEAD 9cb6c231 and of the 2026-10-17 deletion arc (`6ace1554` through about `58b7da7d`). File:line references come from the audit's sub-agents, which read each site; they were not all re-read. Nothing in the audit built or ran the translators. `cargo test --workspace --offline -- --include-ignored` was run by an earlier session agent on 2026-10-18: 859 passed, 0 failed (reported, not re-run by the audit). Corpora: `scripts/check-corpora.sh` stops each corpus at its first refusal and no mode collects all refusals; `deadestate`, `bounty`, `undertale`, `dol` and `flashcc` each produced one refusal and no check summary.
+
+## Architecture and cross-cutting design
+
+### Native, strictly validated backend
 
 Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill-typed or incomplete code. User's rationale: "the typescript backend is an excuse for claude to be sloppy". Variant, representation of `Type::Value`, memory management and which runtime bodies must exist in IR first are undecided.
 
-## Type inference: implement `docs/design/type-inference.md`
+### Engine names in `reincarnate-core` (CLAUDE.md Law 2)
+
+Verified present in the working tree (2026-10-18):
+- `crates/reincarnate-core/src/ir/ast_passes/control_flow.rs` (`rewrite_minmax`, `:252`): emits the JavaScript names `Math.max` / `Math.min` (`:286-297`) (target-language knowledge in core).
+
+### Code violates the builtins-as-FuncIds rule
+
+CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate path. The Flash, SugarCube and Harlowe frontends still emit string-keyed `Op::SystemCall` (`system_call` in their `translate.rs`). The rule stands; the code is wrong.
+
+### Closures are refused end to end
+
+`crates/backends/reincarnate-backend-typescript/src/lower.rs:336` refuses every `MakeClosure`; `emit/mod.rs:143-157` (`refuse_closure_functions`, called at `:198` and `:1282`) refuses any module containing a `MethodKind::Closure` function. Everything that produces a closure is therefore refused or fails at emit:
+- GameMaker `with` bodies are extracted as `MethodKind::Closure` (`translate/with_body.rs:455`), so every `with` block is refused at emit (derived from the code, not run).
+- GameMaker `@@NewGMLObject@@` (`rewrites/gamemaker.rs:332`).
+- Harlowe hooks and lambdas (`harlowe/translate.rs:1030`, `:1089`, `:1235`, `:1280-1297`, `:1444`, `:1650`), SugarCube arrow functions (`sugarcube/translate.rs:532`), AVM2 `newfunction` (`flash/translate.rs:1043`).
+
+No design for closure lowering was found in `docs/`. The messages at `lower.rs:336` and `emit/mod.rs:143` state no dependency.
+
+### Coroutines are refused
+
+`crates/reincarnate-core/src/transforms/coroutine_lower.rs:39` returns `UnsupportedLowering` for every function with `coroutine` set. The earlier lowering was removed in `d5bb07ff`; `CoroutineCreate` and `CoroutineResume` callers are not rewritten. No dependency is stated.
+
+### Exception model: implement `docs/design/exceptions.md`
+
+Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMaker runtime faults (refusals in `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` that cite a GML runner error the IR cannot express: `Rem` at `:307-319`, `variable_operand_error` at `:393-398`, `cmp_refusal` at `:616-633`) and GMS 2.3+ `try` (no refusal site located; SPECULATION: `lib.rs:314-319`); Flash exception handlers.
+
+`docs/design/exceptions.md` lists open questions: reference runtime, stack traces, resource exhaustion, caught-value typing in the TypeScript and Kotlin backends.
+
+## Core IR, type system and type inference
+
+### Type inference: implement `docs/design/type-inference.md`
 
 The design is not implemented. The old inference engine is being deleted from `crates/` (see below). Owner answers to D1-D7 (2026-10-17) are in §10 of that document; its rule text is not yet revised to match. Only D5 (function duplication) is still marked `OPEN`.
 
-## `Op::ArrayInit` element type has no inference rule
+- Rule 2 does not specify how declaration evidence is weighed against other evidence (open).
 
-The GameMaker translator lowers `@@NewGMLArray@@` (array literal) to `Op::ArrayInit` typed `Array(InferVar)`, as the Twine frontend does for JS array literals. `docs/design/type-inference.md` does not yet state a rule joining the elements' types into that element variable. Until the solver exists, every such literal ends as an unresolved `InferVar` and stops the pipeline at `ValidateNoEscapedTypeVars` (RC0006).
+### `Op::ArrayInit` element type has no inference rule
 
-## Old inference engine, frontend guesses, silent fallbacks: deletion in progress
+The GameMaker translator lowers `@@NewGMLArray@@` (array literal) to `Op::ArrayInit` typed `Array(InferVar)`, as the Twine frontend does for JS array literals. `docs/design/type-inference.md` does not yet state a rule joining the elements' types into that element variable. Until the solver exists, every such literal ends as an unresolved `InferVar` and stops the pipeline at `ValidateNoEscapedTypeVars` (`CoreError::UnresolvedInference`, `crates/reincarnate-core/src/error.rs:23`).
 
-An agent is deleting them and replacing unhandled cases with hard errors. The workspace does not compile while this is in progress. Its list of unhandled cases has not been delivered yet; add it here when it is.
+### Old inference engine, frontend guesses, silent fallbacks: deletion in progress
 
-## Engine names in `reincarnate-core` (CLAUDE.md Law 2)
+An agent is deleting them and replacing unhandled cases with hard errors. `cargo check --workspace` succeeds (re-run 2026-10-18) and `cargo test --workspace --offline -- --include-ignored` passed, 859 passed and 0 failed (2026-10-18), while the deletion is in progress. Its list of unhandled cases has not been delivered yet; add it here when it is.
 
-Verified present in the working tree:
-- `crates/reincarnate-core/src/ir/linear/emit.rs`: `system == "Flash.Object"` dictionary rewrite.
-- `crates/reincarnate-core/src/ir/module.rs`: `typeof_gml` registered as a core builtin.
-- `crates/reincarnate-core/src/ir/ast_passes/control_flow.rs` (`rewrite_minmax`): emits the JavaScript names `Math.max` / `Math.min` (target-language knowledge in core).
-
-## SugarCube `clone` is refused
-
-SugarCube 2.36.1 `clone(orig)` (format.js, `Util.clone`): returns non-objects and `null` unchanged; `String`/`Number`/`Boolean` wrapper objects become the primitive (`String(orig)` etc., they do not throw); calls `orig.clone(true)` when `orig.clone` is a function; calls `orig.cloneNode(true)` for DOM nodes; otherwise builds an `Array`, `Date`, `Map` (values cloned, keys not), `RegExp`, `Set`, or `Object.create(Object.getPrototypeOf(orig))`, then assigns `clone(orig[name])` for every `Object.keys(orig)` name. It is not translated for two reasons, both verified against the code:
-- The IR has no generic types (`FunctionSig` has no type parameters), so "returns the type of its argument" cannot be declared; `(Value) -> Value` would drop the argument's type.
-- The body needs host operations the IR has no primitive for (own-key enumeration, `Object.create`/`getPrototypeOf`, `Map`/`Set`/`Date`/`RegExp` construction, DOM `cloneNode`, dynamic `typeof`/method probing). Each would be a new backend primitive; which ones and their signatures is a design decision that has not been made.
-
-## `instanceof_val` takes `Value` for the constructor
-
-`crates/frontends/reincarnate-frontend-twine/src/sugarcube/mod.rs` registers `instanceof_val(Value, Value) -> Bool`, emitted as `value instanceof constructor`. A right operand whose static type is `Value` makes TypeScript report TS2359 (the right-hand side must be `any` or a function type). Whether that is the intended surface of a source-level dynamic constructor, or the primitive needs a narrower parameter type, has not been decided.
-
-## `>>>` and `>>>=` on a non-`Int(32)` operand
+### `>>>` and `>>>=` on a non-`Int(32)` operand
 
 `FunctionBuilder::ushr` coerces each non-`Int(32)` operand with `Cast(Coerce)` to `Int(32)` (ToInt32; same bits as ToUint32). Whether the TypeScript emission of that cast from a `Value`/`InferVar` operand performs ToInt32 has not been checked end to end.
 
-## GameMaker bytecode operators refused because a source does not establish them
+### Block-param `ty` is not walked by `ValidateNoEscapedTypeVars`
+
+`validate_no_escaped_type_vars.rs:7-9` does not walk block-param `ty` fields. The code comment at `validate_no_escaped_type_vars.rs:12` adds that non-entry block-param `ty` is never synced from `value_types`; that was not re-checked.
+
+### The `literal` preset's pipeline is refused
+
+`pipeline/config.rs:288-295` and `transforms/mod.rs:189-199`: the `literal` preset disables dead-code elimination, which `validate-no-escaped-type-vars` requires, so the preset's pipeline is refused (`TransformPipeline::validate_ordering` returns the `requires` error). The code comment at `pipeline/config.rs:290` calls this a "Known defect".
+
+### Core gaps stated only by code comments (UNVERIFIED)
+
+Each is the claim of a comment that cites TODO.md; none was re-checked against the code on 2026-10-18.
+- `reincarnate-core/src/ir/ast_passes/variables.rs:38` (`fold_single_use_consts`): the order of the init relative to other side-effecting subexpressions evaluated before the read inside the use statement is not covered, because the AST defines no evaluation order.
+- `reincarnate-core/src/ir/linear/mod.rs:18` (phase 3, `emit`): remaining side-effecting single-use values are flushed only before control-flow statements, so a call can be moved past a later call or store.
+- `reincarnate-core/src/ir/module.rs:170`: `TypeDecl::Object.methods` is not populated; no frontend or core code pushes to it, so it is always empty.
+- `reincarnate-core/src/ir/module.rs:176`: `TypeDecl::Object.class_ref` is not populated; no frontend or core code sets it, so it is always `None`.
+- `reincarnate-core/src/ir/module.rs:339`: `Module::type_names` is not serialized and nothing rebuilds it after deserialization, so a deserialized module has an empty index.
+
+### Removed with no replacement and no refusal
+
+Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and nothing refuses its absence:
+- Narrowing `Value` to concrete types: no pass does it (`reincarnate-core/src/ir/ty.rs:59-62`).
+- Declaring struct fields seen only through constructor and method `SetField` (`ConstructorStructInfer`, `TypeDecl::inferred`). What declares GameMaker instance fields now is UNVERIFIED.
+- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`). No core check of call-argument types against signatures was found (UNVERIFIED; found by grep only).
+- `Module::external_function_sigs` and `external_type_defs` are still populated by the CLI (`reincarnate-cli/src/main.rs:723-724`, `:2202-2203`) and read by nothing.
+- `transforms/mem2reg.rs:405-411` leaves an alloc unpromoted without an error; the null-sentinel initial value for a load with no reaching store is gone.
+- The emit-time TypeScript-compile casts (`wrap_class_refs_as_any`, `cast_narrowed_syscall_results_for` and others) are gone; whether the output still typechecks is UNVERIFIED.
+- `foreach` to `for-of`, the XML index coercion and the struct-indexed-by-dynamic-key refusal were deleted from linear lowering (`ea89a140`); whether Flash still produces those ops is UNVERIFIED.
+- `ir/structurize.rs:5` says irreducible subgraphs are refused; no separate irreducibility check was found. Irreducible input reaches only the nesting-depth refusal (`:573`) or the non-loop-header refusal (`:1117`), or neither (UNVERIFIED).
+- `TypeConstraint` (`ir/ty.rs:150-152`) has no user besides its re-export (`ir/mod.rs:31`).
+
+## GameMaker
+
+### GameMaker bytecode operators refused because a source does not establish them
 
 Semantics were read from GameMaker-HTML5 (https://github.com/YoYoGames/GameMaker-HTML5, commit 60e51be5, `scripts/functions/Function_Maths.js`, `scripts/yyTypes.js`), UndertaleModTool (commit f43e12c4, `UndertaleModLib/Models/UndertaleCode.cs`) and Underanalyzer (commit 4ff50a86, `Underanalyzer/VMDataTypeExtensions.cs`, `Compiler/Nodes/BinaryChainNode.cs`, `Compiler/Bytecode/BytecodeContext.cs`). The HTML5 runner executes compiled JavaScript, not bytecode: it has no integer or single-precision stack types, so it cannot establish what the typed bytecode operations do. UndertaleModTool documents only the opcode mnemonics; Underanalyzer documents the stack result type of a binary operation (`BinaryResultWith`), which is what the `Double` with `Int32`/`Int16` promotion rests on. No source for the native VM/YYC runners was available; every rule translated from HTML5 is unverified against them. Translated: `Cmp` on two numbers (`Double`/`Int32`/`Int16`) or two strings, arithmetic on a `Double` with an `Int32`/`Int16`, `Conv` to Int32 from Double/Bool/Int32/Int16, to Bool from Double/Int32/Int16, to String from Int32/Int16. Refused, each with the reason in the translation error:
 
-- **Any operand of type `Variable` (`Cmp`, `Add`/`Sub`/`Mul`/`Div`/`Mod`, `Conv` to Int32/Bool/String).** For two values of the same kind (both numbers, both strings) every source agrees. For values of different kinds, HTML5 `yyCompareVal` coerces (a string is parsed as a number by a regular-expression prefix match, a boolean becomes 0 or 1) while its `yyfless` family contains a check meant to raise "unable to compare" that the paths read never reach; `yyfplus` raises "unable to add string to ..."; `yyGetInt32`/`yyGetBool`/`yyGetReal` raise "unable to convert ..."; comparing an array in an ordering raises "illegal array use". The native VM's rule for different kinds is not established, and the IR has no primitive that raises a GML error (a runtime body cannot refuse at run time). Both are needed before a `Value`-taking builtin can be written. This blocks `bounty` (`button_click`, `Cmp Equal` on `Int32` and `Variable`) and `undertale` (`SCR_TEXT`) at translation, as it did before.
+- **Any operand of type `Variable` (`Cmp`, `Add`/`Sub`/`Mul`/`Div`/`Mod`, `Conv` to Int32/Bool/String).** For two values of the same kind (both numbers, both strings) every source agrees. For values of different kinds, HTML5 `yyCompareVal` coerces (a string is parsed as a number by a regular-expression prefix match, a boolean becomes 0 or 1) while its `yyfless` family contains a check meant to raise "unable to compare" that the paths read never reach; `yyfplus` raises "unable to add string to ..."; `yyGetInt32`/`yyGetBool`/`yyGetReal` raise "unable to convert ..."; comparing an array in an ordering raises "illegal array use". The native VM's rule for different kinds is not established, and the IR has no primitive that raises a GML error (a runtime body cannot refuse at run time). Both are needed before a `Value`-taking builtin can be written. This blocks `bounty` (`button_click`, `Cmp Equal` on `Int32` and `Variable`) and `undertale` (`SCR_TEXT`) at translation, as it did before. User decision, 2026-10-18: operations with `Variable` (dynamic) operands stay refused for now.
 - **`Rem` (GML `div`, Underanalyzer `GMLDivRemainder`).** HTML5 `yyfdiv` raises "divide by zero" for a zero divisor and divides after truncating both operands to int32 (so `7 div 0.5` is 0, not an error); no other source confirms either for the native VM.
 - **Arithmetic on two `Int32`/`Int16` operands.** 32-bit wraparound and integer division are established by no source (HTML5 computes every number as a double). Also `Float` (no single-precision type in HTML5), `Int64` (the TypeScript backend represents it as a `number`) and `Bool` operands.
 - **`Conv` to Int64 and Int16, and from String/Int64/Variable to the other targets, and `Conv` of a non-whole Real or a Bool to String.** Int16 has no source. Int64: the compiler follows `Conv` to Int64 with 64-bit bitwise operations (`And`/`Or`/`Xor`/`Shl`/`Shr` with `Int64` operands), and `translate_bitwise_cmp_op` lowers those through the `*_i32` builtins, which is 32-bit; that existing path is wrong for values above 32 bits and is reachable from an `Int64` constant push today. Real to String: HTML5 `yyGetString` prints two decimals for a non-whole number, no other source states the format. String sources need HTML5's string-to-number parsing.
@@ -57,85 +108,13 @@ Unverified rules that are translated, taken from HTML5 only:
 - `array_equals` (`runtime_bodies.rs`) compares elements with strict `!=`; HTML5 `array_equals` compares two numbers with the comparison epsilon (`yyfequal`).
 - Several GameMaker 2.3+ games stop after translation with "call to `extension_stubfunc_real` has no entry in the function registry" (`deadestate`, `justhitthebutton`, `maxmanos`, `nubbys`, `schism`, ...); not investigated.
 
-## Flash/AVM2 operators: refused case and unverified rules
+Possibly wrong claim in the refused list above: it lists "`Conv` ... from String/Int64/Variable to the other targets" as refused. `translate/ops.rs:1334-1337` sends a `Conv` to Double or Float from any source to a plain `coerce` with no refusal, and a Float target is refused only for the single-precision operand rule (`translate/mod.rs:517`). So String, Variable and Bool to Double are not refused. Whether translating them is established by a source is not stated anywhere.
 
-Sources read: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (instructions `add`, `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i`, `bitand`, `bitor`, `bitxor`, `bitnot`, `lshift`, `rshift`, `urshift`, `equals`, `strictequals`, `lessthan`, `lessequals`, `greaterthan`, `greaterequals`, `not`, and the `if*` branches) and ECMA-262 3rd edition (sections 9.2, 9.5, 9.6, 11.4.8, 11.6.1, 11.7.1-3, 11.8.5, 11.9.3, 11.9.6, 11.10). Translated in `crates/frontends/reincarnate-frontend-flash/src/translate.rs`; the operators on arbitrary values are the registered primitives in `primitives.rs` (no IR body: ToPrimitive can run user code and the IR has no ToPrimitive), which the TypeScript backend lowers to the native operators. Another backend must implement them.
-
-- **`ifnlt` and `ifnle` are refused.** The Overview contradicts itself in each. `ifnlt`: the computation sentence says jump when `value1 < value2` is false (the same as `ifge`), while its Notes say "ifnlt will branch (undefined is not true), but ifge will not branch". `ifnle`: the computation sentence says jump when `value2 < value1` is true (the same as `ifgt`), while its Notes say "ifnle will branch (undefined is not false), but ifgt will not branch". `ifnge` and `ifngt` agree between sentence, Notes and name, and are translated as the negation of `ge`/`gt`. The likely intent of `ifnlt`/`ifnle` is the negation of `lt`/`le`; that is a reading of the Notes against the sentence, not an established rule.
-- **XML and XMLList operands of `add` and `equals`/`ifeq`/`ifne`.** The Overview extends them with ECMA-357 (11.4, 9.2.1.6, 11.5.1: XMLList append, XML equality). The native `+` and `==` do not implement that, and ECMA-357 was not read. Nothing in the translated subset produces an XML value today (E4X instructions and property accesses are refused), but a parameter can hold one.
-- **Conversion rules of the target.** `ToNumber`, `ToString`, `ToPrimitive` and `ToInt32` of a `Value` are the TypeScript target's (`Number(x)`, `(x) | 0`, `+`), assumed equal to ES3 9.x as the existing `convert_d`/`convert_i` translation already assumes; not checked against AVM2 for Date, XML or a numeric string's grammar.
-- **ToPrimitive order for `lessequals` and `greaterthan`.** The Overview computes `value2 < value1`, so ES3 11.8.5 converts `value2` first; the emitted `a <= b` and `a > b` convert `a` first (ES2015 and later). Observable only when both operands are objects whose `valueOf`/`toString` have side effects. The same holds for `ifle`, `ifgt` and `ifngt`.
-- **Overflow of the `_i` operations.** The Overview does not say what `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i` do when the exact result is outside the int32 range. They are translated as wrapping (two's complement) because the result is an `int`; no source states it.
-
-## Flash corpus `flashcc` refuses with SWF header having no IR representation
-
-Flash corpus `flashcc` refuses translation with the error `the SWF header (stage ..., 24 frames per second) has no IR representation`.
-
-## Exception model: implement `docs/design/exceptions.md`
-
-Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMaker runtime faults (refusal at `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` ~403-410) and GMS 2.3+ `try`; Flash exception handlers.
-
-## AVM2 `ifnlt` / `ifnle` refused on NaN ambiguity
-
-The AVM2 Overview is ambiguous on NaN for both (see the Flash/AVM2 section). Settle it from the Tamarin/avmplus source.
-
-## TypeScript backend branches on source engine
-
-`detect_engine` (`crates/backends/reincarnate-backend-typescript/src/emit/mod.rs`) finds GameMaker only by a `GameMaker.` system-module key prefix, which the GameMaker frontend no longer produces (per user: a dead stub prefix). A backend branching on source engine conflicts with Law 2. Undecided: delete the GameMaker backend path, or add a detection input to the IR.
-
-## Flash `Value`-operand primitives exist only in the TypeScript backend
-
-`loose_eq_val`, `lt_val`, `add_val`, ... (`crates/frontends/reincarnate-frontend-flash/src/primitives.rs`) have no IR body (ToPrimitive can run user code), so every other backend must reimplement them (M x N). Undecided.
-
-## Exception model open questions
-
-`docs/design/exceptions.md` lists open questions: reference runtime, stack traces, resource exhaustion, caught-value typing in the TypeScript and Kotlin backends.
-
-## SugarCube `clone`: undecided design
-
-Needs signature type parameters and new host primitives (see "SugarCube `clone` is refused"); neither is decided.
-
-## Twine corpus `dol` refuses with "story JavaScript is not supported"
-
-Twine corpus `dol` refuses translation with the error `user script 0: story JavaScript is not supported`.
-
-## Code violates the builtins-as-FuncIds rule
-
-CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate path. The Flash, SugarCube and Harlowe frontends still emit string-keyed `Op::SystemCall` (`system_call` in their `translate.rs`). The rule stands; the code is wrong.
-
-## Save editor, better than saveeditor.online (2026-10-17)
-
-General save editor supporting formats saveeditor.online lists (ren'py .save, unity .dat/.data and easy save 3 .es3, rpg maker mv .rpgsave / mz .rmmzsave / xp .rxdata / vx .rvdata / vx ace .rvdata2, wolf rpg editor .sav, naninovel .nson, tyranoscript .sav, unreal gvas .sav, twine/sugarcube .save, qsp .sav, pokémon gen 3 .sav/.srm, json and gzipped json).
-Criteria: not paywalled; editor is not just a list of fields. Lives in this repo: save-format readers as independent crates; editor/website as its own crate/app in workspace with per-crate CLAUDE.md.
-
-## Additional planned engines from ReVN (2026-10-17)
-
-Support for GSD, PJADV, and Valkyria engines, listed in github.com/Dir-A/ReVN as planned targets.
-
-- type-inference.md rule 2 does not specify how declaration evidence is weighed against other evidence (open).
-
-## Inventory of unimplemented work (2026-10-18)
-
-Recorded from a read-only audit of the sources at HEAD 9cb6c231 and of the 2026-10-17 deletion arc (`6ace1554` through about `58b7da7d`). File:line references come from the audit's sub-agents, which read each site; they were not all re-read. Nothing in the audit built or ran the translators. `cargo test --workspace --offline -- --include-ignored` was run by an earlier session agent on 2026-10-18: 859 passed, 0 failed (reported, not re-run by the audit). Corpora: `scripts/check-corpora.sh` stops each corpus at its first refusal and no mode collects all refusals; `deadestate`, `bounty`, `undertale`, `dol` and `flashcc` each produced one refusal and no check summary. The entries below do not repeat entries above.
-
-## Closures are refused end to end
-
-`crates/backends/reincarnate-backend-typescript/src/lower.rs:336` refuses every `MakeClosure`; `emit/mod.rs:143-157` (`refuse_closure_functions`, called at `:198` and `:1282`) refuses any module containing a `MethodKind::Closure` function. Everything that produces a closure is therefore refused or fails at emit:
-- GameMaker `with` bodies are extracted as `MethodKind::Closure` (`translate/with_body.rs:455`), so every `with` block is refused at emit (derived from the code, not run).
-- GameMaker `@@NewGMLObject@@` (`rewrites/gamemaker.rs:332`).
-- Harlowe hooks and lambdas (`harlowe/translate.rs:1030`, `:1089`, `:1235`, `:1280-1297`, `:1444`, `:1650`), SugarCube arrow functions (`sugarcube/translate.rs:532`), AVM2 `newfunction` (`flash/translate.rs:1043`).
-
-No design for closure lowering was found in `docs/`. The messages at `lower.rs:336` and `emit/mod.rs:143` state no dependency.
-
-## Coroutines are refused
-
-`crates/reincarnate-core/src/transforms/coroutine_lower.rs:39` returns `UnsupportedLowering` for every function with `coroutine` set. The earlier lowering was removed in `d5bb07ff`; `CoroutineCreate` and `CoroutineResume` callers are not rewritten. No dependency is stated.
-
-## GameMaker output has no program entry point
+### GameMaker output has no program entry point
 
 `runtime/gamemaker/ts/runtime.json` has no `scaffold.entry` (removed in `a2ecfd04`) and the GameMaker frontend never sets `entry_point` (agent grep). `crates/backends/reincarnate-backend-typescript/src/scaffold.rs:438-445` raises "no entry point".
 
-## GameMaker data, assets and rooms are not translated
+### GameMaker data, assets and rooms are not translated
 
 Deleted in `70e3d5c3`, `bbfa2200`, `4b6751c6`, `a2ecfd04` and `1f49fb10`, with nothing replacing them and no refusal:
 - `data/{textures,sprites,fonts,sounds,shaders,rooms,objects}.ts` and `asset_ids.d.ts`; `Sprites.Name` rewriting and import; `{initialRoom}` and `data_imports`. A `pushref` to a sprite, sound or room emits an undeclared bare identifier (`translate/ops.rs:1597`, backend `lower.rs:314`; `emit/imports.rs:947-948` does nothing for a non-class `GlobalRef`).
@@ -144,7 +123,7 @@ Deleted in `70e3d5c3`, `bbfa2200`, `4b6751c6`, `a2ecfd04` and `1f49fb10`, with n
 - Nothing in the tree writes `roomVariables`, `classes` or the instance lists (`.instances.push` was deleted in `1f49fb10`), while the backend still emits `Obj.instances[0]!`, `getInstances` and `withInstances` (`rewrites/gamemaker.rs:74-89`) and the runtime reads them (`runtime/gamemaker/ts/runtime.ts:84-86`, `:226-295`, `:866`, `:873`). SPECULATION: these always see empty lists.
 - External texture pages are not extracted (`assets.rs:31`). BGND and SEQN are parsed as names only (`datawin/src/chunks/bgnd.rs:12`, `seqn.rs:12`). The frontend translates nothing from ROOM, SPRT, FONT or SHDR beyond names (inferred from an accessor grep, SPECULATION).
 
-## GameMaker: 2036 registered runtime functions have no implementation
+### GameMaker: 2036 registered runtime functions have no implementation
 
 `register_gml_builtins` (`lib.rs:1445-1465`) registers every entry of `builtins_generated.rs` as a bodyless stub; a stub is implemented only if it has an `InlineHint::Always` IR body, takes `_rt: GameRuntime` as parameter 0, is a core builtin, or is declared backend-lowered (`refuse.rs:32-102`, called at `lib.rs:419`). Counts come from a regex over the sources and were not confirmed by running: 2270 table entries, 54 aliases, 70 distinct functions with a body, 164 stateful names in the table, 2036 bodyless. The largest groups by name prefix are `layer_*` 192, `audio_*` 103, `physics_*` 100, `draw_*` 94, `gpu_*` 89, `ds_*` 68, `flexpanel_*` 67, `part_*` 63, `sprite_*` 49, `skeleton_*` 44, `date_*` 42, `string_*` 39, `path_*` 37, `vertex_*` 37, `window_*` 37. Individually checked as bodyless: `round`, `random`, `irandom`, `random_range`, `irandom_range`, `string_length`, `string`, `real`, `chr`, `ord`, `choose`, `instance_create_layer`, `instance_create_depth`, `instance_find`, `instance_number`, `place_meeting`, `draw_sprite`, `draw_text`, `keyboard_check`, `audio_play_sound`, `room_goto`, `script_execute`, `array_push`, `variable_struct_get`, `json_encode`, `math_set_epsilon`, `median`. `median` has an implementation at `runtime/gamemaker/ts/math.ts:11`, but `is_implemented` does not consult `runtime.json` for non-stateful names.
 
@@ -156,22 +135,7 @@ Anomalies in the same mechanism:
 
 About 874 `runtime.json` stateful names and about 927 `runtime.ts` members were deleted on 2026-10-17 (`34e094e3`, `d78fb90c`, `1f49fb10`, `292b72ba`); counts by regex, approximate. 562 of those names are still bodyless table entries; 312 were never registered and now fall under the unknown-FUNC refusal at `lib.rs:314-319`. Also deleted: the platform files `shared/platform/{audio,graphics,images,index}.ts`, `shared/render-root.ts`, `gamemaker/webgl.ts`, and `gamemaker/{global,input,instance,particles,room,string}.ts`.
 
-## Removed with no replacement and no refusal: core and type system
-
-Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and nothing refuses its absence:
-- Narrowing `Value` to concrete types: no pass does it (`reincarnate-core/src/ir/ty.rs:59-62`).
-- Declaring struct fields seen only through constructor and method `SetField` (`ConstructorStructInfer`, `TypeDecl::inferred`). What declares GameMaker instance fields now is UNVERIFIED.
-- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`). No core check of call-argument types against signatures was found (UNVERIFIED; found by grep only).
-- `Module::external_function_sigs` and `external_type_defs` are still populated by the CLI (`reincarnate-cli/src/main.rs:723-724`, `:2202-2203`) and read by nothing.
-- `transforms/mem2reg.rs:405-411` leaves an alloc unpromoted without an error; the null-sentinel initial value for a load with no reaching store is gone.
-- The emit-time TypeScript-compile casts (`wrap_class_refs_as_any`, `cast_narrowed_syscall_results_for` and others) are gone; whether the output still typechecks is UNVERIFIED.
-- `foreach` to `for-of`, the XML index coercion and the struct-indexed-by-dynamic-key refusal were deleted from linear lowering (`ea89a140`); whether Flash still produces those ops is UNVERIFIED.
-- Block-param `ty` is not walked by `ValidateNoEscapedTypeVars` (`validate_no_escaped_type_vars.rs:7-9`).
-- `ir/structurize.rs:5` says irreducible subgraphs are refused; no separate irreducibility check was found. Irreducible input reaches only the nesting-depth refusal (`:573`) or the non-loop-header refusal (`:1117`), or neither (UNVERIFIED).
-- `pipeline/config.rs:288-295` and `transforms/mod.rs:189-199`: the `literal` preset disables dead-code elimination, which `validate-no-escaped-type-vars` requires, so the preset's pipeline is refused. The code comment calls this a "Known defect" and cites TODO.md, which had no entry for it.
-- `TypeConstraint` (`ir/ty.rs:150-152`) has no user besides its re-export (`ir/mod.rs:31`).
-
-## Removed with no replacement and no refusal: GameMaker
+### Removed with no replacement and no refusal
 
 - Call-site arity widening (`call_site_arity_widen`): the number of arguments at a call is not checked against the callee in core (only for `InlineHint::Always` callees, `transforms/inline.rs:86`). The frontend's own syscall intrinsics are registered with one parameter and called with 3-4 arguments (`lib.rs:1676-1699`, `translate/variable_access.rs`). Whether a later stage flags it is UNVERIFIED.
 - Optional-parameter default recovery (`default_arg`): `FunctionSig.defaults` is always `None` (`translate/mod.rs:316-318`, `:186`) and the `argumentN === undefined` body check stays in the output.
@@ -189,7 +153,27 @@ Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and no
 - `datawin`: `Error::UnsupportedVersion` is defined (`error.rs:30`) and never constructed; v13/v14 use a different opcode layout (`version.rs`, `has_new_instruction_format` is used nowhere) and decode wrongly (SPECULATION); `decode.rs:211` decodes a `PushI` with a type other than Int16/Int32 as Int16 without an error; `chunks/extn.rs:166-169`, `chunks/shdr.rs:81` and `chunks/font.rs:127` skip fields.
 - Not refused by any site although the operation is unestablished: Int64 bitwise operations go through the 32-bit `*_i32` builtins (`translate/ops.rs:468-556`, also recorded above for the constant push); bitwise operations on String or Variable operands pass `datatype_to_ir_type` (`translate/mod.rs:509`); `Conv` to Double or Float from String, Variable or Bool is not refused (`translate/ops.rs:1334-1337`); `max`, `min`, `mean` with zero arguments fall through to a registry call (`translate/ops.rs:979-1019`, not verified).
 
-## Removed with no replacement and no refusal: Flash
+## Flash / AVM2
+
+### Flash/AVM2 operators: refused case and unverified rules
+
+Sources read: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (instructions `add`, `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i`, `bitand`, `bitor`, `bitxor`, `bitnot`, `lshift`, `rshift`, `urshift`, `equals`, `strictequals`, `lessthan`, `lessequals`, `greaterthan`, `greaterequals`, `not`, and the `if*` branches) and ECMA-262 3rd edition (sections 9.2, 9.5, 9.6, 11.4.8, 11.6.1, 11.7.1-3, 11.8.5, 11.9.3, 11.9.6, 11.10). Translated in `crates/frontends/reincarnate-frontend-flash/src/translate.rs`; the operators on arbitrary values are the registered primitives in `primitives.rs` (no IR body: ToPrimitive can run user code and the IR has no ToPrimitive), which the TypeScript backend lowers to the native operators. Another backend must implement them.
+
+- **`ifnlt` and `ifnle` are refused.** The Overview contradicts itself in each. `ifnlt`: the computation sentence says jump when `value1 < value2` is false (the same as `ifge`), while its Notes say "ifnlt will branch (undefined is not true), but ifge will not branch". `ifnle`: the computation sentence says jump when `value2 < value1` is true (the same as `ifgt`), while its Notes say "ifnle will branch (undefined is not false), but ifgt will not branch". `ifnge` and `ifngt` agree between sentence, Notes and name, and are translated as the negation of `ge`/`gt`. The likely intent of `ifnlt`/`ifnle` is the negation of `lt`/`le`; that is a reading of the Notes against the sentence, not an established rule. The ambiguity concerns NaN operands; settle it from the Tamarin/avmplus source.
+- **XML and XMLList operands of `add` and `equals`/`ifeq`/`ifne`.** The Overview extends them with ECMA-357 (11.4, 9.2.1.6, 11.5.1: XMLList append, XML equality). The native `+` and `==` do not implement that, and ECMA-357 was not read. Nothing in the translated subset produces an XML value today (E4X instructions and property accesses are refused), but a parameter can hold one.
+- **Conversion rules of the target.** `ToNumber`, `ToString`, `ToPrimitive` and `ToInt32` of a `Value` are the TypeScript target's (`Number(x)`, `(x) | 0`, `+`), assumed equal to ES3 9.x as the existing `convert_d`/`convert_i` translation already assumes; not checked against AVM2 for Date, XML or a numeric string's grammar.
+- **ToPrimitive order for `lessequals` and `greaterthan`.** The Overview computes `value2 < value1`, so ES3 11.8.5 converts `value2` first; the emitted `a <= b` and `a > b` convert `a` first (ES2015 and later). Observable only when both operands are objects whose `valueOf`/`toString` have side effects. The same holds for `ifle`, `ifgt` and `ifngt`.
+- **Overflow of the `_i` operations.** The Overview does not say what `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i` do when the exact result is outside the int32 range. They are translated as wrapping (two's complement) because the result is an `int`; no source states it.
+
+### Flash corpus `flashcc` refuses with SWF header having no IR representation
+
+Flash corpus `flashcc` refuses translation with the error `the SWF header (stage ..., 24 frames per second) has no IR representation`.
+
+### Flash `Value`-operand primitives exist only in the TypeScript backend
+
+`loose_eq_val`, `lt_val`, `add_val`, ... (`crates/frontends/reincarnate-frontend-flash/src/primitives.rs`) have no IR body (ToPrimitive can run user code), so every other backend must reimplement them (M x N). Undecided.
+
+### Removed with no replacement and no refusal
 
 - Duplicate object-literal keys: `crates/backends/reincarnate-backend-typescript/src/rewrites/flash.rs:163-164` says duplicates are left for the `dedup_object_keys` pass, which was deleted in `6aa03edc`; `flash/translate.rs:1019-1034` checks only that keys are string constants other than `__proto__`. Duplicates reach the output. That this is a TypeScript error (TS1117) is SPECULATION.
 - A program-defined `implements` is validated and then dropped (`flash/class.rs:61-64`; `ClassDef.interfaces` was deleted in `ea89a140`). It is masked today because `is` and `as` to a program class are refused (`translate.rs:815-840`).
@@ -202,7 +186,25 @@ Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and no
 - Whether `ValidateNoEscapedTypeVars` stops nearly all Flash methods (any parameter, declared type or untyped local leaves an `InferVar`) is SPECULATION; nothing was run.
 - Whether any output still avoids TS2365 and TS1345 after `bool_coerce.rs` was deleted (`adf16660`) is UNVERIFIED.
 
-## Removed with no replacement and no refusal: Twine
+## Twine (SugarCube and Harlowe)
+
+### SugarCube `clone` is refused
+
+SugarCube 2.36.1 `clone(orig)` (format.js, `Util.clone`): returns non-objects and `null` unchanged; `String`/`Number`/`Boolean` wrapper objects become the primitive (`String(orig)` etc., they do not throw); calls `orig.clone(true)` when `orig.clone` is a function; calls `orig.cloneNode(true)` for DOM nodes; otherwise builds an `Array`, `Date`, `Map` (values cloned, keys not), `RegExp`, `Set`, or `Object.create(Object.getPrototypeOf(orig))`, then assigns `clone(orig[name])` for every `Object.keys(orig)` name. It is not translated for two reasons, both verified against the code:
+- The IR has no generic types (`FunctionSig` has no type parameters), so "returns the type of its argument" cannot be declared; `(Value) -> Value` would drop the argument's type.
+- The body needs host operations the IR has no primitive for (own-key enumeration, `Object.create`/`getPrototypeOf`, `Map`/`Set`/`Date`/`RegExp` construction, DOM `cloneNode`, dynamic `typeof`/method probing). Each would be a new backend primitive; which ones and their signatures is a design decision that has not been made.
+
+Neither is decided: whether `FunctionSig` gets type parameters, and which host primitives are added and with what signatures.
+
+### `instanceof_val` takes `Value` for the constructor
+
+`crates/frontends/reincarnate-frontend-twine/src/sugarcube/mod.rs` registers `instanceof_val(Value, Value) -> Bool`, emitted as `value instanceof constructor`. A right operand whose static type is `Value` makes TypeScript report TS2359 (the right-hand side must be `any` or a function type). Whether that is the intended surface of a source-level dynamic constructor, or the primitive needs a narrower parameter type, has not been decided.
+
+### Twine corpus `dol` refuses with "story JavaScript is not supported"
+
+Twine corpus `dol` refuses translation with the error `user script 0: story JavaScript is not supported`.
+
+### Removed with no replacement and no refusal
 
 - `<<return>>` has no runtime method: the frontend lowers `back` and `return` alike (`sugarcube/translate.rs:1537`, `lower_nav` at `:1846-1862`), and `SCNavigation.return` was deleted in `e41d1145`. Nothing refuses it at translate time.
 - Members the SugarCube runtime used to add to built-ins (`Array.prototype.count`, `includesAny`, `pluck`, `random`, `shuffle`; `Math.clamp`; `String.prototype.toUpperFirst`) have no refusal at a member-call site; `extensions.ts` was deleted in `a96ef27a` and its installer had no caller before the arc.
@@ -216,7 +218,13 @@ Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and no
 - Special passages (StoryInit, PassageReady, PassageDone, header, footer, startup and similar) were not found in the Twine frontend sources by grep (UNVERIFIED). SPECULATION: they translate as ordinary named passages and get no special semantics.
 - SugarCube `reject_wiki_markup` (`sugarcube/translate.rs:1362-1371`) and Harlowe `require_plain_text` (`harlowe/translate.rs:593`) refuse any text with a character outside a small set. SPECULATION: this refuses most real prose.
 
-## Removed with no replacement and no refusal: TypeScript backend, CLI, tooling
+## TypeScript backend, CLI, tooling
+
+### TypeScript backend branches on source engine
+
+`detect_engine` (`crates/backends/reincarnate-backend-typescript/src/emit/mod.rs:62`) finds GameMaker by a `GameMaker.` system-module key prefix. Earlier statement (per user): the GameMaker frontend no longer produces such a key and the prefix is a dead stub. `runtime/gamemaker/ts/runtime.json` still contains `system_modules."GameMaker.Argument"` (kept deliberately in `1f49fb10` for detection), so the two statements conflict and which is current is unresolved. A backend branching on source engine conflicts with Law 2. Undecided: delete the GameMaker backend path, or add a detection input to the IR.
+
+### Removed with no replacement and no refusal
 
 - Deleted AST passes with no replacement (`6aa03edc`): if-chain to `switch` recovery and the AVM2 ternary-discriminant form, `strip_redundant_casts`, `coalesce_text_calls`, `coalesce_array_strings`, `rewrite_compound_assign`, `rewrite_post_increment`, `promote_while_to_for`, stripping `return <expr>` in void functions, `dedup_object_keys`, `check_switch_duplicate_cases`. Only `simplify_boolean_returns` and `hoist_else_after_terminal` remain. `JsStmt::CompoundAssign` and `JsExpr::PostIncrement` are still printed and rewritten (`ast_printer.rs:562`, `emit/rewrites.rs:59`, `:69`, `rewrites/gamemaker.rs:188`, `rewrites/twine/mod.rs:42`) while their producers are gone (SPECULATION: from grepping constructors only).
 - `RcDiagnostic::DuplicateCase` and `DuplicateObjectKey` are still defined (`reincarnate-core/src/pipeline/checker.rs:38-40`, `:48-49`) with no producer.
@@ -228,27 +236,24 @@ Deleted by `6ace1554` and neighbours; nothing replaces the responsibility and no
 - The commit-time `rustfmt` and `clippy` gate was removed (`4362d5fe`); CI still runs both (`.github/workflows/ci.yml:27`, `:30`). The per-code count gate and `scripts/corpus-baselines.txt` were removed (`3678f38b`); `scripts/check-corpora.sh` is a local script over corpora under the home directory and CI does not run it.
 - The CLI flags `--dump-inference-failures` and `--show-specializations` and the functions behind them were deleted with the inference engine; whether clap rejects the old flags is UNVERIFIED (not run).
 
+## Planned work
+
+### Save editor, better than saveeditor.online (2026-10-17)
+
+General save editor supporting formats saveeditor.online lists (ren'py .save, unity .dat/.data and easy save 3 .es3, rpg maker mv .rpgsave / mz .rmmzsave / xp .rxdata / vx .rvdata / vx ace .rvdata2, wolf rpg editor .sav, naninovel .nson, tyranoscript .sav, unreal gvas .sav, twine/sugarcube .save, qsp .sav, pokémon gen 3 .sav/.srm, json and gzipped json).
+Criteria: not paywalled; editor is not just a list of fields. Lives in this repo: save-format readers as independent crates; editor/website as its own crate/app in workspace with per-crate CLAUDE.md.
+
+### Additional planned engines from ReVN (2026-10-17)
+
+Support for GSD, PJADV, and Valkyria engines, listed in github.com/Dir-A/ReVN as planned targets.
+
 ## Stale text that describes deleted behaviour
 
 Comments, messages and docs that still describe code removed in the arc. Recorded by file; the line numbers are the audit's.
-- `reincarnate-core/src/ir/ty.rs:52` and `ir/builder.rs:939`, `ir/module.rs:1009`, `pipeline/frontend.rs:36` (RC0006, see below); `ir/builder.rs:731-733`, `:875-877`, `:942`, `:986`, `:1118`, `:1147-1149` (a collector and an arena that no longer exist, "type inference resolves", `freshen_unknown_types_in_sig`, a solvable placeholder); `ir/ty.rs:150-152` (`TypeConstraint`); `ir/module.rs:259-268`, `:352` (`external_imports` "populated by frontends" with Flash examples), `:318-320` (`zero_initialized` true for AS3), `:625` (polymorphic `_any` stubs); `ir/structurize.rs:5` (irreducible subgraphs); `transforms/inline.rs:35` (runs after `builtin-overload-select`); `transforms/red_cast_elim.rs:15` ("after type inference refines types"); `transforms/mod.rs` and `pipeline/transform.rs:28` (type inference as an example transform); `project/runtime.rs:15`, `:34`, `:70`, `:84`, `:123`, `:154` (Flash system-module examples, "type inference will be incomplete", `ExternalTypeDef` "used by transforms to continue type inference"); `ir/ast_passes/control_flow.rs:512` (names `promote_while_to_for`).
-- `crates/backends/reincarnate-backend-typescript/src/`: `rewrites/gamemaker.rs:332` (message cites "TODO.md item 8"), `:598` (a `SugarCube.Engine.closure` rewrite to `ArrowFunction`), `:609`, `:747`, `:758` (statement-level `global.set` and `setOn` interception); `rewrites/flash.rs:164` (`dedup_object_keys`); `rewrites/mod.rs:5` (Flash rewrites activated when a Flash runtime is present); `emit/mod.rs:734` (`_traits.ts`); `types.rs:214` and `emit/imports.rs:1093` (`normalize_struct_types`).
+- The name "RC0006" does not exist: `RcDiagnostic` (`reincarnate-core/src/pipeline/checker.rs:34-51`) has only RC0001 to RC0003, and the failure `ValidateNoEscapedTypeVars` reports is `CoreError::UnresolvedInference` (`error.rs:23`). Sites that still say RC0006: `reincarnate-core/src/ir/ty.rs:52`, `ir/builder.rs:939`, `ir/module.rs:1009`, `pipeline/frontend.rs:36`, `crates/frontends/reincarnate-frontend-gamemaker/src/object.rs:70`, `CONTEXT.md:55`, `docs/design/type-inference.md:494`, `docs/design/exceptions.md:283`.
+- `reincarnate-core/src/ir/ty.rs:52` and `ir/builder.rs:939`, `ir/module.rs:1009`, `pipeline/frontend.rs:36` (RC0006, see the first bullet); `ir/builder.rs:731-733`, `:875-877`, `:942`, `:986`, `:1118`, `:1147-1149` (a collector and an arena that no longer exist, "type inference resolves", `freshen_unknown_types_in_sig`, a solvable placeholder); `ir/ty.rs:150-152` (`TypeConstraint`); `ir/module.rs:259-268`, `:352` (`external_imports` "populated by frontends" with Flash examples), `:318-320` (`zero_initialized` true for AS3), `:625` (polymorphic `_any` stubs); `ir/structurize.rs:5` (irreducible subgraphs); `transforms/inline.rs:35` (runs after `builtin-overload-select`); `transforms/red_cast_elim.rs:15` ("after type inference refines types"); `transforms/mod.rs` and `pipeline/transform.rs:28` (type inference as an example transform); `project/runtime.rs:15`, `:34`, `:70`, `:84`, `:123`, `:154` (Flash system-module examples, "type inference will be incomplete", `ExternalTypeDef` "used by transforms to continue type inference"); `ir/ast_passes/control_flow.rs:512` (names `promote_while_to_for`).
+- `crates/backends/reincarnate-backend-typescript/src/`: `rewrites/gamemaker.rs:598` (a `SugarCube.Engine.closure` rewrite to `ArrowFunction`), `:609`, `:747`, `:758` (statement-level `global.set` and `setOn` interception); `rewrites/flash.rs:164` (`dedup_object_keys`); `rewrites/mod.rs:5` (Flash rewrites activated when a Flash runtime is present); `emit/mod.rs:734` (`_traits.ts`); `types.rs:214` and `emit/imports.rs:1093` (`normalize_struct_types`).
 - `crates/frontends/reincarnate-frontend-twine/src/`: `sugarcube/translate.rs:1-14` (module header lists `eval` and `clone`), `:248-253` (bare names resolved through `globalThis`), `:1529-1532` (a sentinel the runtime throws), `:1634-1637` (offers a `Macro.add` registration), `:2026-2032` (`content_start`/`content_end`; the branch also looks unreachable because unknown macros parse with empty clauses, an inference from `sugarcube/parser.rs:285-296`); `sugarcube/macros.rs:37`, `sugarcube/ast.rs:141` (user-defined or custom macros); `harlowe/translate.rs:6` (the `h` parameter is `HarloweContext`); `harlowe/macros.rs:87-89` (`(output:)` inside `(macro:)` bodies), `harlowe/ast.rs:190-192` (callback takes `(item, acc)`).
 - `crates/frontends/reincarnate-frontend-gamemaker/src/`: `translate/ops.rs:1057-1059` ("solved from the elements"), `object.rs:68-70` (RC0006), `lib.rs:1496` (the `extension_stubfunc_*` names are "already in the runtime"; they are in no builtin table or runtime file), `lib.rs:66-69` and the other `is_gms23_plus` equivalence sites listed above; `tools/gen-gml-builtins/src/main.rs:261-263` ("typed by inference").
 - `runtime/`: `gamemaker/ts/runtime.ts:224-225`, `:256-257` (the emitter injects casts "type inference resolved via ResolveInstanceField constraints"; that constraint kind was in the deleted `constraint_collect.rs`); `flash/ts/flash/utils.ts:1-4` (points at a deleted `runtime_bodies.rs`); `twine/ts/index.ts:9-10` (a scaffold importing `startStory`, which does not exist; whether this predates the arc was not checked).
 - `docs/`: `docs/targets/sugarcube.md:44` (says the e2e tests "parse and translate"; `tests/sugarcube_e2e.rs` only parses); `docs/targets/harlowe.md:25` (dynamic `(macro:)` calls); `docs/adr/001-harlowe-h-parameter.md:66` (`h` is `HarloweContext`).
-
-## Dangling and stale references in TODO.md and code comments
-
-Each is a problem; none is changed by this entry.
-- `ValidateNoEscapedTypeVars` and the "RC0006" code: `RcDiagnostic` (`reincarnate-core/src/pipeline/checker.rs:34-51`) has only RC0001 to RC0003. The failure is `CoreError::UnresolvedInference` (`error.rs:23`). The name "RC0006" appears in the "`Op::ArrayInit` element type" section above and in the source comments listed in the previous section.
-- The "Engine names in `reincarnate-core`" section above (lines 21-25) lists `system == "Flash.Object"` in `ir/linear/emit.rs` and `typeof_gml` in `ir/module.rs` as verified present. A grep on 2026-10-18 finds no `Flash` in `ir/linear/emit.rs` and `typeof_gml` nowhere in `crates` (its builtin was deleted in `db510cce`). The third site (`rewrite_minmax` emitting `Math.max` and `Math.min`, `ir/ast_passes/control_flow.rs:245-267`) is present.
-- The "Exception model" section above (line 76) points to `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` "~403-410". Those lines are now `variable_operand_error` (`:393-398`) and the neighbouring `type_suffix_for`; the nearest runtime-fault refusals are `Rem` at `:307-319` and `:616-633`. The same section's "GMS 2.3+ `try`" has no located refusal site (SPECULATION: `lib.rs:314-319`).
-- The "TypeScript backend branches on source engine" section above says the GameMaker frontend no longer produces a `GameMaker.` system-module key. `runtime/gamemaker/ts/runtime.json` still contains `system_modules."GameMaker.Argument"` (kept deliberately in `1f49fb10` for detection) and `detect_engine` (`emit/mod.rs:62`) still keys on it.
-- `crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs:332` cites "TODO.md item 8", but TODO.md has no numbered items.
-- `reincarnate-core/src/pipeline/config.rs:290` cites a TODO.md entry for the `literal` preset defect and `reincarnate-core/src/transforms/validate_no_escaped_type_vars.rs:11-12` cites a TODO.md entry for block-param `ty` not being synced; neither entry existed (see "Removed with no replacement and no refusal: core and type system").
-- The "Old inference engine, frontend guesses, silent fallbacks: deletion in progress" section above says the workspace does not compile while the deletion is in progress; the audit's agents did not build it, and `cargo run` of the CLI and the earlier-session test run (859 passed, 0 failed) both worked on 2026-10-18. Whether that section is out of date is undecided.
-
-## `Conv` refusal claim in the GameMaker operator section looks wrong
-
-The section "GameMaker bytecode operators refused because a source does not establish them" (line 49) lists "`Conv` ... from String/Int64/Variable to the other targets" as refused. `translate/ops.rs:1334-1337` sends a `Conv` to Double or Float from any source to a plain `coerce` with no refusal, and a Float target is refused only for the single-precision operand rule (`translate/mod.rs:517`). So String, Variable and Bool to Double are not refused. Whether translating them is established by a source is not stated anywhere.

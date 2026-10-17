@@ -327,12 +327,12 @@ fn rewrite_expr(expr: &mut JsExpr, event_name: Option<&str>) -> Result<(), CoreE
                 // constructor reference reaches the backend as a closure
                 // reference, which the backend refuses, and substituting
                 // `new GMLObject()` would drop the constructor and its
-                // arguments (TODO.md item 8).
+                // arguments (TODO.md, "Closures are refused end to end").
                 "@@NewGMLObject@@" => {
                     return Err(CoreError::Project(
                         "@@NewGMLObject@@ is not lowered: a constructor reference is a closure \
                          reference, which the backend refuses, and an anonymous \
-                         GMS2.3+ struct literal has none (TODO.md item 8)"
+                         GMS2.3+ struct literal has none (TODO.md, \"Closures are refused end to end\")"
                             .into(),
                     ));
                 }
