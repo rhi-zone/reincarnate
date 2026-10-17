@@ -13,7 +13,6 @@ use reincarnate_core::ir::value::{Constant, ValueId};
 mod cfg;
 mod constants;
 mod ops;
-pub(crate) mod switch;
 #[cfg(test)]
 mod tests;
 mod variable_access;
@@ -21,7 +20,6 @@ pub(crate) mod with_body;
 
 use cfg::{get_branch_args, setup_blocks};
 use ops::translate_instruction;
-use switch::detect_switches;
 use with_body::{
     find_all_with_indices, find_classref_with_indices, find_self_with_indices, find_with_ranges,
     scan_body_argument_indices, scan_body_local_names, scan_body_uses_other, translate_with_body,
@@ -157,7 +155,8 @@ pub fn translate_code_entry(
     // sibling functions' code beyond this function's Ret/Exit. Without
     // filtering, their branches create spurious block starts that cause
     // stack underflows.
-    let instructions = cfg::filter_reachable(&all_instructions);
+    let instructions = cfg::filter_reachable(&all_instructions, bytecode.len())
+        .map_err(|e| format!("{func_name}: {e}"))?;
 
     // Pre-detect with-block ranges so we can exclude their blocks from the outer CFG.
     let with_ranges = find_with_ranges(&instructions)?;
@@ -169,6 +168,14 @@ pub fn translate_code_entry(
     // scan for implicit argument references to determine true arg count.
     let scan = scan_implicit_args(&instructions, ctx)?;
     let effective_arg_count = ctx.arg_count.max(scan.count).max(scan.global_arg_count);
+    // `argument[expr]` and `argument_count` index the whole argument list. The
+    // rest parameter holds only the arguments after the formal parameters, so
+    // with any formal parameter it is the wrong list.
+    if scan.uses_dynamic_args && effective_arg_count > 0 {
+        return Err(format!(
+            "{func_name}: reads argument_count or argument[expr] in a function with {effective_arg_count} formal argument parameter(s); the variadic argument list does not include them"
+        ));
+    }
     let global_arg_count = scan.global_arg_count;
     let mut sig = build_signature_with_args(ctx, effective_arg_count);
     // Scripts that read `argument_count` or use `argument[dynamic_idx]` are truly
@@ -233,7 +240,7 @@ pub fn translate_code_entry(
         ctx.func_ref_map,
         &all_with_indices,
         &classref_with_indices,
-    );
+    )?;
 
     // Allocate locals.
     let mut locals = allocate_locals(&mut fb, ctx);
@@ -269,10 +276,7 @@ pub fn translate_code_entry(
         fb.ret(None);
     }
 
-    let mut func = fb.build();
-    let cmp_eq_fid = ctx.registry.get("cmp_eq").copied();
-    detect_switches(&mut func, cmp_eq_fid);
-    Ok((func, extra_funcs))
+    Ok((fb.build(), extra_funcs))
 }
 
 // ---------------------------------------------------------------------------

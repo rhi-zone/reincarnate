@@ -30,7 +30,7 @@ pub fn translate_objects(
     registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
-) -> Result<(usize, usize), String> {
+) -> Result<usize, String> {
     let objt = dw.objt().map_err(|e| e.to_string())?;
     let mut translated = 0;
 
@@ -67,15 +67,15 @@ pub fn translate_objects(
         if obj.sprite_index >= 0 {
             fields.push(FieldDef {
                 name: "sprite_index".into(),
-                ty: Type::Int(32),
-                default: Some(Constant::Int(obj.sprite_index as i64)),
+                ty: Type::Float(64),
+                default: Some(Constant::Float(obj.sprite_index as f64)),
             });
         }
         if obj.depth != 0 {
             fields.push(FieldDef {
                 name: "depth".into(),
-                ty: Type::Int(32),
-                default: Some(Constant::Int(obj.depth as i64)),
+                ty: Type::Float(64),
+                default: Some(Constant::Float(obj.depth as f64)),
             });
         }
         if obj.persistent {
@@ -221,7 +221,7 @@ pub fn translate_objects(
         });
     }
 
-    Ok((translated, 0))
+    Ok(translated)
 }
 
 /// Resolve parent object index to a name.

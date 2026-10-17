@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use datawin::bytecode::decode::Instruction;
@@ -13,6 +14,10 @@ use datawin::bytecode::decode::Operand;
 use super::{
     is_2d_array_access, is_cross_obj_2d_read, is_next_stacktop_ref_access, is_stacktop_ref,
 };
+/// A `PopEnv` branch offset below this value is the exit sentinel (≈ -4194304)
+/// the compiler emits for `break`/`exit`/`return` inside a with-block, not a
+/// branch target.
+pub(super) const POPENV_EXIT_SENTINEL_BELOW: i32 = -1_000_000;
 
 /// Filter instructions to only those reachable from the entry point.
 ///
@@ -21,12 +26,35 @@ use super::{
 /// This function walks the control flow from instruction 0, following
 /// branches and fall-through, stopping at Ret/Exit. Only reachable
 /// instructions are returned.
-pub(super) fn filter_reachable(instructions: &[Instruction]) -> Vec<Instruction> {
+///
+/// A branch whose target is neither a decoded instruction nor `code_end` (the
+/// length of the code; a branch to it ends the function) is an error: the target's
+/// code cannot be followed, and ignoring the branch would silently drop it from
+/// the function. The exit `PopEnv` (see [`POPENV_EXIT_SENTINEL_BELOW`]) carries a
+/// sentinel instead of a target and only falls through.
+pub(super) fn filter_reachable(
+    instructions: &[Instruction],
+    code_end: usize,
+) -> Result<Vec<Instruction>, String> {
     let offset_to_idx: HashMap<usize, usize> = instructions
         .iter()
         .enumerate()
         .map(|(i, inst)| (inst.offset, i))
         .collect();
+
+    // `Ok(None)`: the branch targets the end of the code, where there is nothing to follow.
+    let branch_target_idx = |inst: &Instruction, offset: i32| -> Result<Option<usize>, String> {
+        let target = (inst.offset as i64 + offset as i64) as usize;
+        if target == code_end {
+            return Ok(None);
+        }
+        offset_to_idx.get(&target).copied().map(Some).ok_or_else(|| {
+            format!(
+                "{:#x}: {:?} branches to {target:#x}, which is neither a decoded instruction nor the end of the code ({code_end:#x})",
+                inst.offset, inst.opcode
+            )
+        })
+    };
 
     let mut visited = vec![false; instructions.len()];
     let mut worklist = vec![0usize]; // start at instruction index 0
@@ -40,18 +68,20 @@ pub(super) fn filter_reachable(instructions: &[Instruction]) -> Vec<Instruction>
 
         match inst.opcode {
             Opcode::B => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    if let Some(&ti) = offset_to_idx.get(&target) {
-                        worklist.push(ti);
-                    }
+                if let Operand::Branch(offset) = inst.operand {
+                    worklist.extend(branch_target_idx(inst, offset)?);
                 }
             }
-            Opcode::Bt | Opcode::Bf | Opcode::PushEnv | Opcode::PopEnv => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    if let Some(&ti) = offset_to_idx.get(&target) {
-                        worklist.push(ti);
+            Opcode::Bt | Opcode::Bf | Opcode::PushEnv => {
+                if let Operand::Branch(offset) = inst.operand {
+                    worklist.extend(branch_target_idx(inst, offset)?);
+                }
+                worklist.push(idx + 1);
+            }
+            Opcode::PopEnv => {
+                if let Operand::Branch(offset) = inst.operand {
+                    if offset >= POPENV_EXIT_SENTINEL_BELOW {
+                        worklist.extend(branch_target_idx(inst, offset)?);
                     }
                 }
                 worklist.push(idx + 1);
@@ -65,12 +95,12 @@ pub(super) fn filter_reachable(instructions: &[Instruction]) -> Vec<Instruction>
         }
     }
 
-    instructions
+    Ok(instructions
         .iter()
         .enumerate()
         .filter(|(i, _)| visited[*i])
         .map(|(_, inst)| inst.clone())
-        .collect()
+        .collect())
 }
 
 /// Pass 1: Identify basic block start offsets.
@@ -90,7 +120,10 @@ pub(super) fn find_block_starts(
             Opcode::B | Opcode::Bt | Opcode::Bf | Opcode::PushEnv | Opcode::PopEnv => {
                 if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
                     let target = (inst.offset as i64 + offset as i64) as usize;
-                    starts.insert(target);
+                    // The exit PopEnv carries a sentinel, not a target.
+                    if inst.opcode != Opcode::PopEnv || offset >= POPENV_EXIT_SENTINEL_BELOW {
+                        starts.insert(target);
+                    }
                 }
                 // Fall-through for conditional branches.
                 if matches!(
@@ -145,11 +178,14 @@ pub(super) fn setup_blocks(
     func_ref_map: &HashMap<usize, usize>,
     all_with_indices: &HashSet<usize>,
     classref_with_indices: &HashSet<usize>,
-) -> (
-    HashMap<usize, BlockId>,
-    HashMap<usize, Vec<ValueId>>,
-    HashMap<usize, usize>,
-) {
+) -> Result<
+    (
+        HashMap<usize, BlockId>,
+        HashMap<usize, Vec<ValueId>>,
+        HashMap<usize, usize>,
+    ),
+    String,
+> {
     let block_starts = find_block_starts(instructions, entry_offset);
     let block_entry_depths = compute_block_stack_depths(
         instructions,
@@ -158,7 +194,7 @@ pub(super) fn setup_blocks(
         bytecode_offset,
         func_ref_map,
         entry_offset,
-    );
+    )?;
 
     // Collect offsets that belong to with-body ranges (body + PopEnv).
     // Blocks at these offsets are owned by extracted closures, not the outer function.
@@ -189,7 +225,7 @@ pub(super) fn setup_blocks(
             }
         }
     }
-    (block_map, block_params, block_entry_depths)
+    Ok((block_map, block_params, block_entry_depths))
 }
 
 /// Return the GML stack slot size of a DataType in 4-byte units.
@@ -209,19 +245,39 @@ pub(super) fn gml_slot_units(dt: DataType) -> u8 {
     }
 }
 
-/// Pre-compute the operand stack depth at each block entry point.
-fn record_depth(depths: &mut HashMap<usize, usize>, offset: usize, depth: usize) {
-    // Use min across all predecessor paths — if paths disagree on depth, only the
-    // values present on every path can be safely passed as block args.
-    depths
-        .entry(offset)
-        .and_modify(|v| *v = (*v).min(depth))
-        .or_insert(depth);
+/// Record the operand stack depth on entry to the block at `offset`, as seen from
+/// one predecessor path. Two paths that disagree on the depth leave the block
+/// with no single set of block arguments, which is an error.
+fn record_depth(
+    depths: &mut HashMap<usize, usize>,
+    offset: usize,
+    depth: usize,
+) -> Result<(), String> {
+    match depths.entry(offset) {
+        Entry::Occupied(e) if *e.get() != depth => Err(format!(
+            "the operand stack depth on entry to the block at {offset:#x} is {} on one path and {depth} on another",
+            e.get()
+        )),
+        Entry::Occupied(_) => Ok(()),
+        Entry::Vacant(e) => {
+            e.insert(depth);
+            Ok(())
+        }
+    }
 }
 
-/// Pop `n` items from the width stack, clamping to avoid underflow.
-fn ws_pop(ws: &mut Vec<u8>, n: usize) {
-    ws.truncate(ws.len().saturating_sub(n));
+/// Pop `n` items from the width stack; popping more than it holds is an error.
+fn ws_pop(ws: &mut Vec<u8>, n: usize, inst: &Instruction) -> Result<(), String> {
+    if n > ws.len() {
+        return Err(format!(
+            "{:#x}: {:?} pops {n} operand stack items from a stack of depth {}",
+            inst.offset,
+            inst.opcode,
+            ws.len()
+        ));
+    }
+    ws.truncate(ws.len() - n);
+    Ok(())
 }
 
 /// Compute block entry depths using a width-aware stack simulation.
@@ -239,7 +295,7 @@ pub(super) fn compute_block_stack_depths(
     bytecode_offset: usize,
     func_ref_map: &HashMap<usize, usize>,
     entry_offset: usize,
-) -> HashMap<usize, usize> {
+) -> Result<HashMap<usize, usize>, String> {
     let mut depths: HashMap<usize, usize> = HashMap::new();
     depths.insert(entry_offset, 0);
 
@@ -256,7 +312,7 @@ pub(super) fn compute_block_stack_depths(
     for (i, inst) in instructions.iter().enumerate() {
         if block_starts.contains(&inst.offset) && i > 0 {
             if !terminated {
-                record_depth(&mut depths, inst.offset, ws.len());
+                record_depth(&mut depths, inst.offset, ws.len())?;
             }
             if let Some(&d) = depths.get(&inst.offset) {
                 // Reconstruct: block params are Variable-width (4 units each)
@@ -293,12 +349,12 @@ pub(super) fn compute_block_stack_depths(
                         Some(InstanceType::Stacktop)
                     ) || is_stacktop_ref(var_ref, *instance)
                     {
-                        ws_pop(&mut ws, 1); // pop instance
+                        ws_pop(&mut ws, 1, inst)?; // pop instance
                         ws.push(4); // push Variable-width result
                     } else if is_2d_array_access(var_ref, *instance)
                         || is_cross_obj_2d_read(var_ref, *instance, rest)
                     {
-                        ws_pop(&mut ws, 2); // pop dim1+dim2
+                        ws_pop(&mut ws, 2, inst)?; // pop dim1+dim2
                         ws.push(4); // push Variable-width result
                     } else {
                         ws.push(4); // variable access → Variable (4 units)
@@ -328,22 +384,22 @@ pub(super) fn compute_block_stack_depths(
             }
 
             Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod => {
-                ws_pop(&mut ws, 2);
+                ws_pop(&mut ws, 2, inst)?;
                 ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
             }
 
             Opcode::Neg | Opcode::Not => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
                 ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
             }
 
             Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr | Opcode::Cmp => {
-                ws_pop(&mut ws, 2);
+                ws_pop(&mut ws, 2, inst)?;
                 ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
             }
 
             Opcode::Conv => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
                 ws.push(gml_slot_units(inst.type2));
             }
 
@@ -383,7 +439,7 @@ pub(super) fn compute_block_stack_depths(
             }
 
             Opcode::Popz => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
             }
 
             Opcode::Pop => {
@@ -396,14 +452,14 @@ pub(super) fn compute_block_stack_depths(
                         Some(InstanceType::Stacktop)
                     ) || is_stacktop_ref(var_ref, *instance)
                     {
-                        ws_pop(&mut ws, 2); // value + instance
+                        ws_pop(&mut ws, 2, inst)?; // value + instance
                     } else if is_2d_array_access(var_ref, *instance) {
-                        ws_pop(&mut ws, 3); // value + 2D indices
+                        ws_pop(&mut ws, 3, inst)?; // value + 2D indices
                     } else {
-                        ws_pop(&mut ws, 1);
+                        ws_pop(&mut ws, 1, inst)?;
                     }
                 } else {
-                    ws_pop(&mut ws, 1);
+                    ws_pop(&mut ws, 1, inst)?;
                 }
             }
 
@@ -412,7 +468,7 @@ pub(super) fn compute_block_stack_depths(
                     function_id, argc, ..
                 } = inst.operand
                 {
-                    ws_pop(&mut ws, argc as usize);
+                    ws_pop(&mut ws, argc as usize, inst)?;
                     // Detect Call @@Global@@ (argc=0) to set global_scope_on_stack.
                     // Use func_ref_map (absolute address → FUNC index) for resolution,
                     // matching the translation path in translate_call_op.
@@ -433,22 +489,22 @@ pub(super) fn compute_block_stack_depths(
 
             Opcode::CallV => {
                 if let datawin::bytecode::decode::Operand::Call { argc, .. } = inst.operand {
-                    ws_pop(&mut ws, argc as usize + 2);
+                    ws_pop(&mut ws, argc as usize + 2, inst)?;
                 } else {
-                    ws_pop(&mut ws, 2);
+                    ws_pop(&mut ws, 2, inst)?;
                 }
                 ws.push(4); // return value = Variable
             }
 
             // Branch/terminator pops (pushes are always 0):
             Opcode::Bt | Opcode::Bf => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
             }
             Opcode::PushEnv => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
             }
             Opcode::Ret => {
-                ws_pop(&mut ws, 1);
+                ws_pop(&mut ws, 1, inst)?;
             }
             Opcode::B | Opcode::Exit | Opcode::PopEnv => {}
 
@@ -458,13 +514,13 @@ pub(super) fn compute_block_stack_depths(
                         0xFFFF => {} // chkindex
                         0xFFFC => {
                             // pushac — captures array index for upcoming popaf.
-                            ws_pop(&mut ws, 1);
+                            ws_pop(&mut ws, 1, inst)?;
                             pushac_pending = true;
                         }
-                        0xFFFB => ws_pop(&mut ws, 1), // setowner
+                        0xFFFB => ws_pop(&mut ws, 1, inst)?, // setowner
                         0xFFFE => {
                             // pushaf
-                            ws_pop(&mut ws, 2);
+                            ws_pop(&mut ws, 2, inst)?;
                             ws.push(4);
                         }
                         0xFFFD => {
@@ -473,10 +529,10 @@ pub(super) fn compute_block_stack_depths(
                             // Otherwise (simple or compound write), popaf pops 3
                             // (value + array + index).
                             if pushac_pending {
-                                ws_pop(&mut ws, 2);
+                                ws_pop(&mut ws, 2, inst)?;
                                 pushac_pending = false;
                             } else {
-                                ws_pop(&mut ws, 3);
+                                ws_pop(&mut ws, 3, inst)?;
                             }
                         }
                         0xFFF6 => ws.push(1), // chknullish (bool)
@@ -494,16 +550,16 @@ pub(super) fn compute_block_stack_depths(
             Opcode::B => {
                 if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
                     let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len());
+                    record_depth(&mut depths, target, ws.len())?;
                 }
                 terminated = true;
             }
             Opcode::Bt | Opcode::Bf => {
                 if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
                     let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len());
+                    record_depth(&mut depths, target, ws.len())?;
                     if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len());
+                        record_depth(&mut depths, next.offset, ws.len())?;
                     }
                 }
                 terminated = true;
@@ -511,9 +567,9 @@ pub(super) fn compute_block_stack_depths(
             Opcode::PushEnv => {
                 if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
                     let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len());
+                    record_depth(&mut depths, target, ws.len())?;
                     if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len());
+                        record_depth(&mut depths, next.offset, ws.len())?;
                     }
                 }
                 terminated = true;
@@ -521,9 +577,11 @@ pub(super) fn compute_block_stack_depths(
             Opcode::PopEnv => {
                 if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
                     let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len());
+                    if offset >= POPENV_EXIT_SENTINEL_BELOW {
+                        record_depth(&mut depths, target, ws.len())?;
+                    }
                     if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len());
+                        record_depth(&mut depths, next.offset, ws.len())?;
                     }
                 }
                 terminated = true;
@@ -535,7 +593,7 @@ pub(super) fn compute_block_stack_depths(
         }
     }
 
-    depths
+    Ok(depths)
 }
 
 /// Build branch arguments from the current stack based on target block's entry depth.

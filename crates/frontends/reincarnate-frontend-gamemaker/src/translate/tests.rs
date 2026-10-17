@@ -492,7 +492,13 @@ fn test_popenv_fall_through_reaches_post_with_code() {
             operand: Operand::None,
         },
     ];
-    let bytecode = encode(&instructions);
+    let mut bytecode = encode(&instructions);
+    // The encoder writes only the low 16 bits of a branch offset, so the backward
+    // PopEnv offset (-2 words) is not sign-extended to the 23 bits the decoder
+    // reads. Patch the PopEnv word (offset 16) to the real encoding.
+    let popenv_word = u32::from_le_bytes(bytecode[16..20].try_into().unwrap());
+    let popenv_word = (popenv_word & 0xFF80_0000) | (-2i32 as u32 & 0x007F_FFFF);
+    bytecode[16..20].copy_from_slice(&popenv_word.to_le_bytes());
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -1203,4 +1209,194 @@ fn test_unresolved_call_is_an_error() {
         exit_inst(),
     ]);
     assert!(err.contains("function id 7"), "{err}");
+}
+
+// -----------------------------------------------------------------------
+// Cases the translator refuses
+// -----------------------------------------------------------------------
+
+/// Translate `instructions` with the given variable / function tables and return the error.
+fn translate_tables_expecting_error(
+    instructions: Vec<Instruction>,
+    arg_count: u16,
+    vars: &[(String, i32)],
+    vari_ref_map: &HashMap<usize, usize>,
+    fn_names: &HashMap<u32, String>,
+    func_ref_map: &HashMap<usize, usize>,
+) -> String {
+    let bytecode = encode(&instructions);
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        false,
+        arg_count,
+        vars,
+        vari_ref_map,
+        func_ref_map,
+        &obj_names,
+        fn_names,
+        &script_names,
+        &GML_MODULE.runtime_registry,
+    );
+    match translate_code_entry(&bytecode, "test_error", &ctx) {
+        Ok(_) => panic!("translation must fail"),
+        Err(e) => e,
+    }
+}
+
+fn conv_inst(from: DataType, to: DataType) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Conv,
+        type1: from,
+        type2: to,
+        operand: Operand::None,
+    }
+}
+
+fn popz_any() -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Popz,
+        type1: DataType::Variable,
+        type2: DataType::Double,
+        operand: Operand::None,
+    }
+}
+
+/// Conversions to integer, boolean and string types truncate, apply truthiness
+/// and format respectively; a plain coerce does none of that.
+#[test]
+fn test_conv_to_int_bool_string_is_an_error() {
+    for target in [
+        DataType::Int32,
+        DataType::Int16,
+        DataType::Int64,
+        DataType::Bool,
+        DataType::String,
+    ] {
+        let err = translate_expecting_error(vec![
+            pushi(1),
+            conv_inst(DataType::Int16, target),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert!(err.contains("Conv to"), "{target:?}: {err}");
+    }
+}
+
+/// Arithmetic on a Variable-typed operand has no translation.
+#[test]
+fn test_variable_arithmetic_is_an_error() {
+    let err = translate_expecting_error(vec![
+        pushi(1),
+        pushi(2),
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Add,
+            type1: DataType::Variable,
+            type2: DataType::Variable,
+            operand: Operand::None,
+        },
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert!(err.contains("Variable-typed operand"), "{err}");
+}
+
+/// A branch to something that is not a decoded instruction is an error, not a
+/// branch that is dropped.
+#[test]
+fn test_branch_to_undecoded_target_is_an_error() {
+    let err = translate_expecting_error(vec![
+        Instruction {
+            offset: 0,
+            opcode: Opcode::B,
+            type1: DataType::Double,
+            type2: DataType::Double,
+            operand: Operand::Branch(4000),
+        },
+        exit_inst(),
+    ]);
+    assert!(err.contains("neither a decoded instruction"), "{err}");
+}
+
+/// `@@NewGMLArray@@` (array literal) is not translated.
+#[test]
+fn test_new_gml_array_is_an_error() {
+    let fn_names: HashMap<u32, String> = [(0, "@@NewGMLArray@@".to_string())].into_iter().collect();
+    // The Call instruction is at offset 0; its address resolves to FUNC entry 0.
+    let func_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let err = translate_tables_expecting_error(
+        vec![
+            Instruction {
+                offset: 0,
+                opcode: Opcode::Call,
+                type1: DataType::Int32,
+                type2: DataType::Double,
+                operand: Operand::Call {
+                    function_id: 0,
+                    argc: 0,
+                },
+            },
+            popz_any(),
+            exit_inst(),
+        ],
+        0,
+        &[],
+        &HashMap::new(),
+        &fn_names,
+        &func_ref_map,
+    );
+    assert!(err.contains("@@NewGMLArray@@"), "{err}");
+}
+
+/// A write to `argumentN` cannot be seen by later reads of the argument.
+#[test]
+fn test_argument_write_is_an_error() {
+    let vars: Vec<(String, i32)> = vec![("argument0".into(), -1)];
+    // pushi at offset 0 (4 bytes); the Pop.v.v is at offset 4.
+    let vari_ref_map: HashMap<usize, usize> = [(4, 0)].into_iter().collect();
+    let err = translate_tables_expecting_error(
+        vec![pushi(1), pop_var(-1, 0), exit_inst()],
+        1,
+        &vars,
+        &vari_ref_map,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert!(err.contains("assignment to a function argument"), "{err}");
+}
+
+/// `argument_count` indexes the whole argument list, which the rest parameter
+/// does not hold when the function has formal argument parameters.
+#[test]
+fn test_argument_count_with_formal_parameters_is_an_error() {
+    let vars: Vec<(String, i32)> = vec![("argument_count".into(), -1)];
+    let vari_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let err = translate_tables_expecting_error(
+        vec![push_var(-1, 0), popz_any(), exit_inst()],
+        1,
+        &vars,
+        &vari_ref_map,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert!(err.contains("variadic argument list"), "{err}");
+}
+
+/// A pointer constant has no IR representation.
+#[test]
+fn test_pointer_constant_is_an_error() {
+    let vars: Vec<(String, i32)> = vec![("pointer_null".into(), -1)];
+    let vari_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let err = translate_tables_expecting_error(
+        vec![push_var(-1, 0), popz_any(), exit_inst()],
+        0,
+        &vars,
+        &vari_ref_map,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert!(err.contains("pointer constant"), "{err}");
 }

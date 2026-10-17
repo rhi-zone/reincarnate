@@ -1,7 +1,5 @@
 mod assets;
 mod builtins_generated;
-mod data;
-pub(crate) mod naming;
 mod object;
 mod runtime_bodies;
 mod stateful_funs;
@@ -14,7 +12,7 @@ use std::path::Path;
 use datawin::DataWin;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
-use reincarnate_core::ir::func::{FuncId, Function, InlineHint, MethodKind, Visibility};
+use reincarnate_core::ir::func::{FuncId, MethodKind, Visibility};
 use reincarnate_core::ir::module::{FieldDef, Global, Module, StructDef};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
 use reincarnate_core::pipeline::{Frontend, FrontendInput, FrontendOutput};
@@ -146,13 +144,6 @@ impl Frontend for GameMakerFrontend {
             }
         }
 
-        // Register GML-specific polymorphic `_any` arithmetic stubs.
-        // The GML VM uses `DataType::Variable` for most arithmetic, so the
-        // translator emits `add_any` etc. when operand types are not
-        // known at translation time.  These stubs are not in
-        // `register_core_builtins()` because no other frontend needs them.
-        register_arithmetic_any_builtins(mb.module_mut());
-
         // Register GML syscall intrinsics as plain runtime functions.
         register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone());
 
@@ -170,25 +161,16 @@ impl Frontend for GameMakerFrontend {
             )?;
         }
 
-        // Register GML compiler-synthesized functions with correct return types before
-        // the stub-registration loop.  These appear as Call references in the FUNC
-        // chunk, so the loop below would otherwise register them as void stubs.
+        // Register the GML compiler-synthesized `@@NewGMLObject@@` before the
+        // stub-registration loop.  It appears as a Call reference in the FUNC
+        // chunk, so the loop below would otherwise register it as a void stub.
         //
-        // @@NewGMLArray@@(v0, v1, ...) — variadic array literal constructor.
-        // Return type is Array(Value): the same FunctionSig instance is shared
-        // across all call sites, so it cannot carry a per-literal element type.
-        //
-        // @@NewGMLObject@@() — anonymous struct constructor.
+        // @@NewGMLObject@@(ctor_ref, args...) — constructor call.
         // Return type is Instance(GMLObject).
-        mb.register_runtime(
-            "@@NewGMLArray@@".to_string(),
-            FunctionSig {
-                params: vec![],
-                return_ty: Type::Array(Box::new(Type::Value)),
-                has_rest_param: true,
-                ..Default::default()
-            },
-        );
+        //
+        // `@@NewGMLArray@@` is deliberately not registered: its array-literal
+        // element type is per-literal, which a single shared signature cannot
+        // carry, so the translator refuses it (translate/ops.rs).
         {
             let gml_object_id = mb.intern_type("GMLObject");
             mb.register_runtime(
@@ -256,7 +238,7 @@ impl Frontend for GameMakerFrontend {
         eprintln!("[gamemaker] translated {script_ok} scripts");
 
         // Translate objects → ClassDefs with event handler methods.
-        let (obj_ok, _) = object::translate_objects(
+        let obj_ok = object::translate_objects(
             &dw,
             code,
             &function_names,
@@ -371,7 +353,15 @@ impl Frontend for GameMakerFrontend {
                     .or_else(|| code_name_map.get(func_name.as_str()))
                 {
                     Some(&idx) => idx,
-                    None => continue,
+                    None if is_translator_handled_intrinsic(func_name) => continue,
+                    None => {
+                        return Err(translate_err(
+                            &input.source,
+                            format!(
+                                "FUNC entry {func_name} has no SCPT entry and no CODE entry, and is not a function the translator handles itself: its definition is unknown"
+                            ),
+                        ));
+                    }
                 };
                 let code_entry = code.entries.get(code_idx).ok_or_else(|| {
                     translate_err(
@@ -428,8 +418,10 @@ impl Frontend for GameMakerFrontend {
                     gms23_constructor_names: &gms23_constructor_names,
                 };
 
-                let (func, extra_funcs) = translate::translate_code_entry(bytecode, func_name, &ctx)
-                    .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
+                let (func, extra_funcs) =
+                    translate::translate_code_entry(bytecode, func_name, &ctx).map_err(|e| {
+                        translate_err(&input.source, format!("stub {func_name}: {e}"))
+                    })?;
                 mb.replace_function(*fid, func);
                 for extra in extra_funcs {
                     if let Some(&efid) = user_func_registry.get(&extra.name) {
@@ -447,30 +439,14 @@ impl Frontend for GameMakerFrontend {
 
         // Extract assets (textures, audio, icon from sibling .exe if present).
         let source_dir = input.source.parent().unwrap_or(std::path::Path::new("."));
-        let mut assets = assets::extract_assets(&dw, source_dir)
+        let assets = assets::extract_assets(&dw, source_dir)
             .map_err(|e| translate_err(&input.source, format!("extracting assets: {e}")))?;
         if !assets.assets.is_empty() {
             eprintln!("[gamemaker] extracted {} assets", assets.assets.len());
         }
 
-        // Generate data files (sprites, textures, fonts, rooms, objects).
-        data::generate_data_files(&dw, &mut assets, &obj_names)
-            .map_err(|e| translate_err(&input.source, format!("generating data files: {e}")))?;
-        eprintln!("[gamemaker] generated data files");
-
-        // Populate sprite names for constant resolution at emit time.
-        mb.set_sprite_names(
-            data::extract_sprite_names(&dw)
-                .map_err(|e| translate_err(&input.source, format!("extracting sprite names: {e}")))?,
-        );
         // Populate object names for backend rewrite resolution (int → class name).
         mb.set_object_names(obj_names.to_vec());
-        // Populate initial room name so the scaffold can emit `initialRoom: Rooms.<name>`.
-        if let Some(name) = data::extract_initial_room_name(&dw).map_err(|e| {
-            translate_err(&input.source, format!("extracting initial room name: {e}"))
-        })? {
-            mb.set_initial_room_name(name);
-        }
 
         let mut module = mb.build();
 
@@ -898,8 +874,9 @@ fn translate_scripts(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        let (mut func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
-            .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
+        let (mut func, extra_funcs) =
+            translate::translate_code_entry(bytecode, &func_name, &ctx)
+                .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
         // Tag GMS2.3+ constructors, but skip anonymous/nested ones
         // (names like `___struct___0_*`) whose names would be used as
         // TypeScript type annotations.
@@ -989,7 +966,7 @@ fn translate_global_inits(
         })?;
         let code_name = resolve_name(dw, code_entry.name, source, "CODE entry name")?;
         let clean_name = strip_script_prefix(&code_name);
-        let func_name = format!("_globalInit{}", naming::snake_to_pascal(clean_name));
+        let func_name = format!("_globalInit{clean_name}");
         let locals = code_locals_map.get(&code_name).copied();
         let local_names = resolve_local_names(locals, dw.data())
             .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
@@ -1066,7 +1043,7 @@ fn translate_room_creation(
     source: &Path,
 ) -> Result<(usize, BTreeMap<usize, String>), CoreError> {
     // A game without a ROOM chunk has no rooms, hence no room creation code
-    // (the same rule `data.rs` applies).
+    // (the same rule `assets.rs` applies).
     if !dw.has_chunk(b"ROOM") {
         return Ok((0, BTreeMap::new()));
     }
@@ -1111,7 +1088,7 @@ fn translate_room_creation(
             )
         })?;
         let code_name = resolve_name(dw, code_entry.name, source, "CODE entry name")?;
-        let func_name = format!("room{}Create", naming::room_name_to_pascal(&room_name));
+        let func_name = format!("room{room_name}Create");
         let locals = code_locals_map.get(&code_name).copied();
         let local_names = resolve_local_names(locals, dw.data())
             .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
@@ -1226,7 +1203,7 @@ fn script_owner_class(
     let Some(raw) = extract_script_owner(code_name, obj_name_set) else {
         return Ok(None);
     };
-    let owner = naming::object_name_to_pascal(raw);
+    let owner = raw.to_string();
     if !instance_types.contains_key(&owner) {
         return Err(format!(
             "CODE entry {code_name} names owner object {owner}, which has no instance type"
@@ -1440,7 +1417,7 @@ fn build_code_locals_map<'a>(
     Ok(map)
 }
 
-/// Resolve all object names from OBJT, converting to PascalCase.
+/// Resolve all object names from OBJT (the raw GML names).
 fn resolve_object_names(
     dw: &DataWin,
     objt: &datawin::chunks::objt::Objt,
@@ -1449,7 +1426,7 @@ fn resolve_object_names(
     let mut names = Vec::with_capacity(objt.objects.len());
     for (idx, obj) in objt.objects.iter().enumerate() {
         let raw = resolve_name(dw, obj.name, source, &format!("OBJT entry {idx} name"))?;
-        names.push(naming::object_name_to_pascal(&raw));
+        names.push(raw);
     }
     Ok(names)
 }
@@ -1482,16 +1459,9 @@ fn strip_script_prefix(name: &str) -> &str {
 /// Top-level scripts unrelated to an object return `None`.
 ///
 /// The owner substring in the CODE name is the raw GML object identifier
-/// (e.g. `oPlayer`). Callers pass an `obj_names` set keyed by whatever form
-/// they already have (usually the PascalCase post-normalization name); the
-/// helper applies `naming::object_name_to_pascal` internally before lookup so
-/// both camelCase and snake_case raw GML names match against the normalized
-/// table.
+/// (e.g. `oPlayer`); `obj_names` holds the raw OBJT names.
 fn extract_script_owner<'a>(code_name: &'a str, obj_names: &HashSet<&str>) -> Option<&'a str> {
-    let matches = |candidate: &str| -> bool {
-        obj_names.contains(candidate)
-            || obj_names.contains(naming::object_name_to_pascal(candidate).as_str())
-    };
+    let matches = |candidate: &str| -> bool { obj_names.contains(candidate) };
 
     // Event-scoped forms: the substring `gml_Object_<Owner>_<Event>_...` is
     // unambiguous. The owner is everything between `gml_Object_` and the next
@@ -1597,17 +1567,17 @@ fn build_asset_ref_names(
     let chunk_err = |magic: &str, e: datawin::Error| parse_failure(source, format!("{magic}: {e}"));
 
     // Type 0: objects (OBJT). Same in both layouts.
-    // Use PascalCase names (same as resolve_object_names) so that GlobalRef
-    // identifiers match the emitted TypeScript class names.
+    // Raw GML object names (same as resolve_object_names), so that GlobalRef
+    // identifiers match the object (class) names.
     let objt = dw.objt().map_err(|e| chunk_err("OBJT", e))?;
     for (i, entry) in objt.objects.iter().enumerate() {
         let name = resolve_name(dw, entry.name, source, &format!("OBJT entry {i} name"))?;
         // type_tag=0: (0 << 24) | i == i
-        map.insert(i as u32, naming::object_name_to_pascal(&name));
+        map.insert(i as u32, name);
     }
 
     // The remaining asset chunks are absent from games that have no assets of
-    // that kind (the same rule `data.rs` applies); a chunk that is present but
+    // that kind (the same rule `assets.rs` applies); a chunk that is present but
     // fails to parse is an error.
 
     // Types 1–3: sprites, sounds, rooms — same in both layouts.
@@ -1686,6 +1656,24 @@ fn build_asset_ref_names(
     Ok(map)
 }
 
+/// Whether `name` is a FUNC-chunk function with no definition anywhere in the
+/// game (no SCPT entry, no CODE entry) that the translator nonetheless handles
+/// itself, so no stub body is ever needed for it:
+///
+/// - `@@This@@` is replaced by the `self` value; `max`, `min` and `mean` are
+///   folded into typed binary calls (translate/ops.rs).
+/// - `@@Global@@` and `@@Other@@` are lowered by name by the TypeScript backend
+///   (`rewrites/gamemaker.rs`), which never calls the stub.
+///
+/// Any other FUNC name without a definition is a function whose behaviour is
+/// unknown.
+fn is_translator_handled_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "@@This@@" | "@@Global@@" | "@@Other@@" | "max" | "min" | "mean"
+    )
+}
+
 /// Add throw-stub IR functions for each extension function in the EXTN chunk.
 ///
 /// Extension functions (e.g. `FS_unique_fname`) are called by name in GML bytecode
@@ -1750,7 +1738,8 @@ fn add_extension_stubs(
         let mut fb = FunctionBuilder::new(&name, sig, Visibility::Public);
         fb.set_registry(mb.runtime_registry().clone());
         // Call the runtime throw-stub — causes `_rt` to be injected as first param at emit.
-        let result = fb.call_named(stub_call, &[], ret_ty);
+        // A stub function missing from the registry is an error, not a panic.
+        let result = fb.try_call_named(stub_call, &[], ret_ty)?;
         fb.ret(Some(result));
 
         mb.add_function(fb.build());
@@ -2021,223 +2010,6 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
     module.register_runtime("GameMaker.Global.set", setter);
 }
 
-/// Return the short suffix string used in builtin names for a given type.
-///
-/// Used to build names like `"add_f64"` or `"neg_i32"`.
-///
-/// # Panics
-/// Panics if `ty` is not one of the scalar types used by arithmetic builtins.
-fn type_suffix(ty: &Type) -> &'static str {
-    match ty {
-        Type::Float(64) => "f64",
-        Type::Float(32) => "f32",
-        Type::Int(32) => "i32",
-        Type::Int(64) => "i64",
-        Type::Bool => "bool",
-        Type::String => "str",
-        other => panic!("type_suffix: unsupported type {other:?}"),
-    }
-}
-
-/// Register polymorphic `_any` arithmetic builtins.
-///
-/// These stubs are used by the GML frontend when an arithmetic operand type is
-/// not known at translation time (GML `DataType::Variable`).  Each gets an IR
-/// dispatch body that checks the operand types at runtime and calls the typed
-/// variant (`_f64`, `_f32`, `_i32`, `_i64`).
-///
-/// The typed variants (`add_f64`, etc.) must already be present in
-/// `module.runtime_registry` — i.e., this must be called after `Module::new()`
-/// (which calls `register_core_builtins()`).
-fn register_arithmetic_any_builtins(module: &mut Module) {
-    let scalar_types = [
-        Type::Float(64),
-        Type::Float(32),
-        Type::Int(32),
-        Type::Int(64),
-    ];
-
-    let bin_any = FunctionSig {
-        params: vec![Type::Value, Type::Value],
-        return_ty: Type::Value,
-        ..Default::default()
-    };
-    let un_any = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Value,
-        ..Default::default()
-    };
-
-    for op in &["add", "sub", "mul", "div", "rem"] {
-        let func_name = format!("{op}_any");
-
-        let any_id = module.register_runtime(&func_name, bin_any.clone());
-
-        // Build dispatch chain for binary op: check each specialization type pair.
-        // Priority: Float(64) > Float(32) > Int(32) > Int(64), then String for add.
-        let mut dispatch_types: Vec<Type> = scalar_types.to_vec();
-        if *op == "add" {
-            // Insert String after Float(64) — numeric addition is more common.
-            dispatch_types.insert(1, Type::String);
-        }
-        let built = build_binary_any_dispatch(
-            &func_name,
-            &bin_any,
-            &dispatch_types,
-            op,
-            &module.runtime_registry,
-        );
-        module.functions[any_id].blocks = built.blocks;
-        module.functions[any_id].insts = built.insts;
-        module.functions[any_id].value_types = built.value_types;
-        module.functions[any_id].entry = built.entry;
-        module.functions[any_id].inline_hint = InlineHint::Always;
-    }
-
-    {
-        let func_name = "neg_any";
-
-        let any_id = module.register_runtime(func_name, un_any.clone());
-
-        // Build dispatch chain for unary neg: check each specialization type.
-        let dispatch_types: Vec<Type> = scalar_types.to_vec();
-        let built = build_unary_any_dispatch(
-            func_name,
-            &un_any,
-            &dispatch_types,
-            &module.runtime_registry,
-        );
-        module.functions[any_id].blocks = built.blocks;
-        module.functions[any_id].insts = built.insts;
-        module.functions[any_id].value_types = built.value_types;
-        module.functions[any_id].entry = built.entry;
-        module.functions[any_id].inline_hint = InlineHint::Always;
-    }
-}
-
-/// Build an IR dispatch body for a binary `_any` builtin (e.g. `add_any(a, b)`).
-///
-/// Produces a chain of nested `br_if` blocks that check `TypeCheck(a, ty)`,
-/// then `TypeCheck(b, ty)`, coerces both arguments, calls the typed variant,
-/// and returns the result.  Falls through to the next type on mismatch.
-/// The final fallback (operands match no dispatch type) returns void: GML raises
-/// a runtime error for such operands, and the IR has no throwing primitive to
-/// express that, so this does not yet match GML.
-fn build_binary_any_dispatch(
-    func_name: &str,
-    sig: &FunctionSig,
-    dispatch_types: &[Type],
-    op: &str,
-    registry: &HashMap<String, FuncId>,
-) -> Function {
-    let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public);
-    fb.set_registry(registry.clone());
-    let a = fb.param(0);
-    let b = fb.param(1);
-
-    // For each dispatch type, build: check_a -> check_b -> call -> return
-    // On failure, fall through to the next type's check_a block.
-    let fallback_block = fb.create_block();
-
-    let mut next_else_block = fallback_block;
-
-    // Build in reverse so we can set `next_else_block` correctly.
-    for ty in dispatch_types.iter().rev() {
-        let suffix = type_suffix(ty);
-        let variant_name = if *ty == Type::String {
-            "concat_str".to_string()
-        } else {
-            format!("{op}_{suffix}")
-        };
-
-        // Create blocks for this type's dispatch.
-        let check_b_block = fb.create_block();
-        let call_block = fb.create_block();
-        let check_a_block = fb.create_block();
-
-        // check_a_block: TypeCheck(a, ty) -> br_if to check_b or next
-        fb.switch_to_block(check_a_block);
-        let check_a = fb.type_check(a, ty.clone());
-        fb.br_if(check_a, check_b_block, &[], next_else_block, &[]);
-
-        // check_b_block: TypeCheck(b, ty) -> br_if to call or next
-        fb.switch_to_block(check_b_block);
-        let check_b = fb.type_check(b, ty.clone());
-        fb.br_if(check_b, call_block, &[], next_else_block, &[]);
-
-        // call_block: coerce, call, return
-        fb.switch_to_block(call_block);
-        let a_coerced = fb.coerce(a, ty.clone());
-        let b_coerced = fb.coerce(b, ty.clone());
-        let result = fb.call_named(&variant_name, &[a_coerced, b_coerced], ty.clone());
-        fb.ret(Some(result));
-
-        next_else_block = check_a_block;
-    }
-
-    // Entry block: branch to the first type check.
-    let entry = fb.entry_block();
-    fb.switch_to_block(entry);
-    fb.br(next_else_block, &[]);
-
-    // Fallback block: operands matched no dispatch type (see the function docs).
-    fb.switch_to_block(fallback_block);
-    fb.ret(None);
-
-    fb.build()
-}
-
-/// Build an IR dispatch body for a unary `_any` builtin (e.g. `neg_any(a)`).
-///
-/// Same structure as [`build_binary_any_dispatch`] but only checks one argument,
-/// with the same void fallback.
-fn build_unary_any_dispatch(
-    func_name: &str,
-    sig: &FunctionSig,
-    dispatch_types: &[Type],
-    registry: &HashMap<String, FuncId>,
-) -> Function {
-    let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public);
-    fb.set_registry(registry.clone());
-    let a = fb.param(0);
-
-    let fallback_block = fb.create_block();
-    let mut next_else_block = fallback_block;
-
-    // Build in reverse.
-    for ty in dispatch_types.iter().rev() {
-        let suffix = type_suffix(ty);
-        let variant_name = format!("neg_{suffix}");
-
-        let call_block = fb.create_block();
-        let check_block = fb.create_block();
-
-        // check_block: TypeCheck(a, ty) -> br_if to call or next
-        fb.switch_to_block(check_block);
-        let check = fb.type_check(a, ty.clone());
-        fb.br_if(check, call_block, &[], next_else_block, &[]);
-
-        // call_block: coerce, call, return
-        fb.switch_to_block(call_block);
-        let a_coerced = fb.coerce(a, ty.clone());
-        let result = fb.call_named(&variant_name, &[a_coerced], ty.clone());
-        fb.ret(Some(result));
-
-        next_else_block = check_block;
-    }
-
-    // Entry block: branch to first type check.
-    let entry = fb.entry_block();
-    fb.switch_to_block(entry);
-    fb.br(next_else_block, &[]);
-
-    // Fallback block: operand matched no dispatch type (see the function docs).
-    fb.switch_to_block(fallback_block);
-    fb.ret(None);
-
-    fb.build()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2280,7 +2052,7 @@ mod tests {
     #[test]
     fn extract_owner_anon_at_separator() {
         // Canonical GMS2.3+ form: anon parts separated by `@`, object/event by `_`.
-        let set = objs(&["OAnyaGalleryPaintingPuzzle"]);
+        let set = objs(&["oAnyaGalleryPaintingPuzzle"]);
         let name = "gml_Script_anon@11762@gml_Object_oAnyaGalleryPaintingPuzzle_Step_0";
         assert_eq!(
             extract_script_owner(name, &set),
@@ -2290,7 +2062,7 @@ mod tests {
 
     #[test]
     fn extract_owner_nested_anon_at_separator() {
-        let set = objs(&["OEnemy"]);
+        let set = objs(&["oEnemy"]);
         let name = "gml_Script_anon@4040@anon@3413@gml_Object_oEnemy_Step_0";
         assert_eq!(extract_script_owner(name, &set), Some("oEnemy"));
     }

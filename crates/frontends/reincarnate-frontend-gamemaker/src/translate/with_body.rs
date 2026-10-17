@@ -9,7 +9,6 @@ use reincarnate_core::ir::ty::{FunctionSig, Type};
 use reincarnate_core::ir::value::ValueId;
 
 use super::cfg::setup_blocks;
-use super::switch::detect_switches;
 use super::{
     allocate_locals, parse_argument_index, resolve_variable_name, run_translation_loop,
     TranslateCtx,
@@ -358,7 +357,7 @@ pub(super) fn translate_with_body(
         wctx.ctx.func_ref_map,
         &inner_all_with_indices,
         &inner_classref_with_indices,
-    );
+    )?;
 
     let ctx = wctx.ctx;
 
@@ -454,7 +453,5 @@ pub(super) fn translate_with_body(
 
     let mut func = fb.build();
     func.method_kind = MethodKind::Closure;
-    let cmp_eq_fid = wctx.ctx.registry.get("cmp_eq").copied();
-    detect_switches(&mut func, cmp_eq_fid);
     Ok(func)
 }

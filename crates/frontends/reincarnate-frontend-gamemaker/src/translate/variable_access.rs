@@ -7,8 +7,9 @@ use reincarnate_core::ir::ty::Type;
 use reincarnate_core::ir::value::{Constant, ValueId};
 
 use super::{
-    constants::gml_builtin_constant, is_2d_array_access, is_cross_obj_2d_read, is_stacktop_ref,
-    parse_argument_index, pop, resolve_variable_name, TranslateCtx,
+    constants::{gml_builtin_constant, is_pointer_constant},
+    is_2d_array_access, is_cross_obj_2d_read, is_stacktop_ref, parse_argument_index, pop,
+    resolve_variable_name, TranslateCtx,
 };
 
 /// Coerce a compile-time constant to an `i64` integer value.
@@ -116,25 +117,8 @@ pub(super) fn translate_push_variable(
     if is_stacktop_ref(var_ref, instance) {
         let raw_target = pop(stack, inst)?;
         // param 0 is _rt; param 1 is self (only when has_self).
-        let self_param = if ctx.has_self {
-            fb.param(1)
-        } else {
-            fb.param(0)
-        };
-        let target = if ctx.has_self {
-            if fb
-                .try_resolve_const(raw_target)
-                .and_then(|c| const_as_i64(&c))
-                == Some(-9)
-            {
-                self_param
-            } else {
-                raw_target
-            }
-        } else {
-            raw_target
-        };
-        if ctx.has_self && target == self_param {
+        let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
+        if self_param == Some(target) {
             let ty = fb.fresh_var();
             let val = fb.get_field(target, &var_name, ty);
             stack.push(val);
@@ -435,6 +419,11 @@ pub(super) fn translate_push_variable(
                     let param = fb.param(param_offset + arg_idx);
                     stack.push(param);
                 }
+            } else if is_pointer_constant(&var_name) {
+                return Err(format!(
+                    "{:#x}: the pointer constant {var_name} is not translated (the IR has no pointer type)",
+                    inst.offset
+                ));
             } else if let Some(constant) = gml_builtin_constant(&var_name) {
                 let val = match constant {
                     Constant::Null => fb.const_null(),
@@ -470,19 +459,11 @@ pub(super) fn translate_push_variable(
             // entry.  Rewrite to use the formal param directly.
             if global_arg_count > 0 {
                 if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    // If a previous write created a local alloc, read from that.
-                    let local_key = format!("argument{arg_idx}");
-                    if let Some(&slot) = locals.get(&local_key) {
-                        let ty = fb.fresh_var();
-                        stack.push(fb.load(slot, ty));
-                    } else {
-                        // +1 for _rt at param 0.
-                        let param_offset = 1
-                            + if ctx.has_self { 1 } else { 0 }
-                            + if ctx.has_other { 1 } else { 0 };
-                        let param = fb.param(param_offset + arg_idx);
-                        stack.push(param);
-                    }
+                    // +1 for _rt at param 0.
+                    let param_offset =
+                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
+                    let param = fb.param(param_offset + arg_idx);
+                    stack.push(param);
                     return Ok(());
                 }
             }
@@ -524,20 +505,7 @@ pub(super) fn translate_push_variable(
             // variable access is the "push current struct self" pattern.
             // Resolve to self parameter instead of emitting the literal -9.
             // param 0 is _rt; param 1 is self.
-            let self_param = fb.param(1);
-            let target = if ctx.has_self {
-                if fb
-                    .try_resolve_const(raw_target)
-                    .and_then(|c| const_as_i64(&c))
-                    == Some(-9)
-                {
-                    self_param
-                } else {
-                    raw_target
-                }
-            } else {
-                raw_target
-            };
+            let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
             if var_name == "argument" {
                 // argument[N] → function parameter access
                 if let Some(idx) = fb.try_get_const(target).and_then(const_as_i64) {
@@ -557,7 +525,7 @@ pub(super) fn translate_push_variable(
                         inst.offset
                     ));
                 }
-            } else if ctx.has_self && target == self_param {
+            } else if self_param == Some(target) {
                 // Self-field read in struct method — use get_field for clean output.
                 let ty = fb.fresh_var();
                 let val = fb.get_field(target, &var_name, ty);
@@ -658,18 +626,12 @@ pub(super) fn translate_push_variable(
                     }
                     // Direct function: rewrite to formal param.
                     if global_arg_count > 0 {
-                        let local_key = format!("argument{arg_idx}");
-                        if let Some(&slot) = locals.get(&local_key) {
-                            let ty = fb.fresh_var();
-                            stack.push(fb.load(slot, ty));
-                        } else {
-                            // +1 for _rt at param 0.
-                            let param_offset = 1
-                                + if ctx.has_self { 1 } else { 0 }
-                                + if ctx.has_other { 1 } else { 0 };
-                            let param = fb.param(param_offset + arg_idx);
-                            stack.push(param);
-                        }
+                        // +1 for _rt at param 0.
+                        let param_offset = 1
+                            + if ctx.has_self { 1 } else { 0 }
+                            + if ctx.has_other { 1 } else { 0 };
+                        let param = fb.param(param_offset + arg_idx);
+                        stack.push(param);
                         return Ok(());
                     }
                 }
@@ -692,7 +654,6 @@ pub(super) fn translate_pop(
     locals: &mut HashMap<String, ValueId>,
     ctx: &TranslateCtx,
     compound_2d_pending: &mut bool,
-    global_arg_count: u16,
     rt_val: ValueId,
 ) -> Result<(), String> {
     if let Operand::Variable { var_ref, instance } = &inst.operand {
@@ -706,25 +667,8 @@ pub(super) fn translate_pop(
             let raw_target = pop(stack, inst)?; // instance (top of stack)
             let value = pop(stack, inst)?; // value to store (below)
                                            // param 0 is _rt; param 1 is self (only when has_self).
-            let self_param = if ctx.has_self {
-                fb.param(1)
-            } else {
-                fb.param(0)
-            };
-            let target = if ctx.has_self {
-                if fb
-                    .try_resolve_const(raw_target)
-                    .and_then(|c| const_as_i64(&c))
-                    == Some(-9)
-                {
-                    self_param
-                } else {
-                    raw_target
-                }
-            } else {
-                raw_target
-            };
-            if ctx.has_self && target == self_param {
+            let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
+            if self_param == Some(target) {
                 fb.set_field(target, &var_name, value);
             } else if let Some(obj_idx) =
                 fb.try_resolve_const(target).and_then(|c| const_as_i64(&c))
@@ -789,42 +733,7 @@ pub(super) fn translate_pop(
                 (dim1, dim2, value)
             };
             if var_name == "argument" {
-                // argument[N] = value → store to function parameter slot (or captured slot).
-                if let Some(idx) = fb.try_get_const(dim1).and_then(const_as_i64) {
-                    if idx < 0 {
-                        return Err(format!(
-                            "{:#x}: write to argument[{idx}] (negative index)",
-                            inst.offset
-                        ));
-                    }
-                    let n = idx as usize;
-                    if let Some(&slot) = locals.get(&format!("_argument{n}")) {
-                        // Inside a with-body: update the captured argument slot.
-                        fb.store(slot, value);
-                    } else {
-                        // +1 for _rt at param 0.
-                        let param_offset = 1
-                            + if ctx.has_self { 1 } else { 0 }
-                            + if ctx.has_other { 1 } else { 0 };
-                        let abs_idx = param_offset + n;
-                        if abs_idx >= fb.param_count() {
-                            return Err(format!(
-                                "{:#x}: write to argument[{n}], which the function does not declare",
-                                inst.offset
-                            ));
-                        }
-                        let param = fb.param(abs_idx);
-                        let ty = fb.fresh_var();
-                        let slot = fb.alloc(ty);
-                        fb.store(slot, param);
-                        fb.store(slot, value);
-                    }
-                } else {
-                    return Err(format!(
-                        "{:#x}: write to argument[expr] (non-constant index) is not translated",
-                        inst.offset
-                    ));
-                }
+                return Err(argument_write_error(inst, "argument[]"));
             } else if var_ref.ref_type == 0 {
                 // In GMS1, dim2 encodes the scope for ref_type==0 array writes:
                 //   dim2 < 0  → self-array write
@@ -946,30 +855,8 @@ pub(super) fn translate_pop(
                 }
             }
             Some(InstanceType::Own) | Some(InstanceType::Builtin) => {
-                if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    // Implicit argument variable → store via local slot.
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    if let Some(&slot) = locals.get(&format!("_argument{arg_idx}")) {
-                        // Inside a with-body: update the captured argument slot.
-                        fb.store(slot, value);
-                    } else {
-                        let abs_idx = param_offset + arg_idx;
-                        if abs_idx >= fb.param_count() {
-                            return Err(format!(
-                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
-                                inst.offset
-                            ));
-                        }
-                        let param = fb.param(abs_idx);
-                        let ty = fb.fresh_var();
-                        let slot = fb.alloc(ty);
-                        fb.name_value(slot, var_name.clone());
-                        fb.store(slot, param);
-                        fb.store(slot, value);
-                        locals.insert(var_name, slot);
-                    }
+                if parse_argument_index(&var_name).is_some() {
+                    return Err(argument_write_error(inst, &var_name));
                 } else if ctx.has_self {
                     let self_val = if let Some(&slot) = locals.get("__with_self__") {
                         let ty = fb.fresh_var();
@@ -989,31 +876,8 @@ pub(super) fn translate_pop(
                 }
             }
             Some(InstanceType::Arg) => {
-                if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    // Formal-parameter write → create local slot seeded from the
-                    // param so subsequent reads see the updated value.
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    if let Some(&slot) = locals.get(&format!("_argument{arg_idx}")) {
-                        // Inside a with-body: update the captured argument slot.
-                        fb.store(slot, value);
-                    } else {
-                        let abs_idx = param_offset + arg_idx;
-                        if abs_idx >= fb.param_count() {
-                            return Err(format!(
-                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
-                                inst.offset
-                            ));
-                        }
-                        let param = fb.param(abs_idx);
-                        let ty = fb.fresh_var();
-                        let slot = fb.alloc(ty);
-                        fb.name_value(slot, var_name.clone());
-                        fb.store(slot, param);
-                        fb.store(slot, value);
-                        locals.insert(var_name, slot);
-                    }
+                if parse_argument_index(&var_name).is_some() {
+                    return Err(argument_write_error(inst, &var_name));
                 } else if ctx.has_self {
                     // Haxe-emitted `argument.field = ...` write on a struct
                     // constructor's class descriptor: self-field write on param(1) (after _rt).
@@ -1029,32 +893,9 @@ pub(super) fn translate_pop(
                 }
             }
             Some(InstanceType::Global) => {
-                // GMS2.3+: global.argumentN writes are really writes to this
-                // function's formal parameters.  Create an alloc slot so
-                // subsequent reads see the updated value.
-                if global_arg_count > 0 {
-                    if let Some(arg_idx) = parse_argument_index(&var_name) {
-                        // +1 for _rt at param 0.
-                        let param_offset = 1
-                            + if ctx.has_self { 1 } else { 0 }
-                            + if ctx.has_other { 1 } else { 0 };
-                        let abs_idx = param_offset + arg_idx;
-                        if abs_idx >= fb.param_count() {
-                            return Err(format!(
-                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
-                                inst.offset
-                            ));
-                        }
-                        let param = fb.param(abs_idx);
-                        let ty = fb.fresh_var();
-                        let slot = fb.alloc(ty);
-                        let name = format!("argument{arg_idx}");
-                        fb.name_value(slot, name.clone());
-                        fb.store(slot, param);
-                        fb.store(slot, value);
-                        locals.insert(name, slot);
-                        return Ok(());
-                    }
+                // GMS2.3+: global.argumentN is this function's formal parameter.
+                if parse_argument_index(&var_name).is_some() {
+                    return Err(argument_write_error(inst, &var_name));
                 }
                 let name_val = fb.const_string(&var_name);
                 fb.call_named(
@@ -1094,58 +935,10 @@ pub(super) fn translate_pop(
                 let raw_target = pop(stack, inst)?;
                 // In GMS2.3+ struct methods, -9 is the self-reference sentinel.
                 // param 0 is _rt; param 1 is self.
-                let self_param = fb.param(1);
-                let target = if ctx.has_self {
-                    if fb
-                        .try_resolve_const(raw_target)
-                        .and_then(|c| const_as_i64(&c))
-                        == Some(-9)
-                    {
-                        self_param
-                    } else {
-                        raw_target
-                    }
-                } else {
-                    raw_target
-                };
+                let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
                 if var_name == "argument" {
-                    // argument[N] = value → store to function parameter slot
-                    if let Some(idx) = fb.try_get_const(target).and_then(const_as_i64) {
-                        if idx < 0 {
-                            return Err(format!(
-                                "{:#x}: write to argument[{idx}] (negative index)",
-                                inst.offset
-                            ));
-                        }
-                        let n = idx as usize;
-                        // +1 for _rt at param 0.
-                        let param_offset = 1
-                            + if ctx.has_self { 1 } else { 0 }
-                            + if ctx.has_other { 1 } else { 0 };
-                        if let Some(&slot) = locals.get(&format!("_argument{n}")) {
-                            // Inside a with-body: update the captured argument slot.
-                            fb.store(slot, value);
-                        } else {
-                            let abs_idx = param_offset + n;
-                            if abs_idx >= fb.param_count() {
-                                return Err(format!(
-                                    "{:#x}: write to argument[{n}], which the function does not declare",
-                                    inst.offset
-                                ));
-                            }
-                            let param = fb.param(abs_idx);
-                            let ty = fb.fresh_var();
-                            let slot = fb.alloc(ty);
-                            fb.store(slot, param);
-                            fb.store(slot, value);
-                        }
-                    } else {
-                        return Err(format!(
-                            "{:#x}: write to argument[expr] (non-constant index) is not translated",
-                            inst.offset
-                        ));
-                    }
-                } else if ctx.has_self && target == self_param {
+                    return Err(argument_write_error(inst, "argument[]"));
+                } else if self_param == Some(target) {
                     // Self-field write in struct method — use set_field for clean output.
                     fb.set_field(target, &var_name, value);
                 } else if let Some(obj_idx) =
@@ -1195,37 +988,8 @@ pub(super) fn translate_pop(
                     );
                 } else {
                     // GMS2.3+ Static (-15) or other unknown negative instance.
-                    // Check for argumentN → captured slot or formal param rewrite.
-                    if let Some(arg_idx) = parse_argument_index(&var_name) {
-                        // With-body: store to captured outer argument slot.
-                        let captured_key = format!("_argument{arg_idx}");
-                        if let Some(&slot) = locals.get(&captured_key) {
-                            fb.store(slot, value);
-                            return Ok(());
-                        }
-                        // Direct function: rewrite to formal param alloc.
-                        if global_arg_count > 0 {
-                            // +1 for _rt at param 0.
-                            let param_offset = 1
-                                + if ctx.has_self { 1 } else { 0 }
-                                + if ctx.has_other { 1 } else { 0 };
-                            let abs_idx = param_offset + arg_idx;
-                            if abs_idx >= fb.param_count() {
-                                return Err(format!(
-                                    "{:#x}: write to argument{arg_idx}, which the function does not declare",
-                                    inst.offset
-                                ));
-                            }
-                            let param = fb.param(abs_idx);
-                            let ty = fb.fresh_var();
-                            let slot = fb.alloc(ty);
-                            let name = format!("argument{arg_idx}");
-                            fb.name_value(slot, name.clone());
-                            fb.store(slot, param);
-                            fb.store(slot, value);
-                            locals.insert(name, slot);
-                            return Ok(());
-                        }
+                    if parse_argument_index(&var_name).is_some() {
+                        return Err(argument_write_error(inst, &var_name));
                     }
                     return Err(format!(
                         "{:#x}: write to {var_name} with instance type {instance} is not translated",
@@ -1239,4 +1003,44 @@ pub(super) fn translate_pop(
         let _ = pop(stack, inst)?;
     }
     Ok(())
+}
+
+/// Error for a write to a function argument (`argumentN`, `argument[N]`).
+///
+/// An argument write replaces the value later reads of that argument must see,
+/// in this function and in the closures of its `with`-blocks. The read paths
+/// look an argument up as the formal parameter (or a closure-captured copy), so
+/// a write cannot be made visible to them and is not translated.
+fn argument_write_error(inst: &Instruction, name: &str) -> String {
+    format!(
+        "{:#x}: write to {name} (assignment to a function argument) is not translated",
+        inst.offset
+    )
+}
+
+/// Resolve the target instance of a stacktop variable access.
+///
+/// Returns the target and, when the code has a `self`, the `self` parameter
+/// (param 1, after `_rt`). The GMS2.3+ sentinel `-9` as the pushed target means
+/// the current struct `self`. Code without a `self` has no such parameter, so
+/// none is looked up.
+fn resolve_stacktop_target(
+    fb: &mut FunctionBuilder,
+    ctx: &TranslateCtx,
+    raw_target: ValueId,
+) -> (ValueId, Option<ValueId>) {
+    if !ctx.has_self {
+        return (raw_target, None);
+    }
+    let self_param = fb.param(1);
+    let is_self_sentinel = fb
+        .try_resolve_const(raw_target)
+        .and_then(|c| const_as_i64(&c))
+        == Some(-9);
+    let target = if is_self_sentinel {
+        self_param
+    } else {
+        raw_target
+    };
+    (target, Some(self_param))
 }

@@ -9,7 +9,7 @@ use reincarnate_core::ir::inst::CmpKind;
 use reincarnate_core::ir::ty::Type;
 use reincarnate_core::ir::value::ValueId;
 
-use super::cfg::{get_branch_args, gml_slot_units};
+use super::cfg::{get_branch_args, gml_slot_units, POPENV_EXIT_SENTINEL_BELOW};
 use super::variable_access::{translate_pop, translate_push};
 use super::{
     comparison_to_cmp_kind, datatype_to_ir_type, is_next_stacktop_ref_access, pop,
@@ -97,16 +97,7 @@ pub(super) fn translate_instruction(
 
         // Pop (variable store)
         Opcode::Pop => {
-            translate_pop(
-                inst,
-                fb,
-                stack,
-                locals,
-                ctx,
-                compound_2d_pending,
-                global_arg_count,
-                rt_val,
-            )?;
+            translate_pop(inst, fb, stack, locals, ctx, compound_2d_pending, rt_val)?;
         }
 
         // Function calls
@@ -353,7 +344,14 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
         DataType::Int64 => Ok("i64"),
         DataType::Bool => Ok("bool"),
         DataType::String => Ok("str"),
-        DataType::Variable => Ok("any"),
+        // Arithmetic on an operand whose type is only known at run time needs a
+        // dispatch on that type that raises a GML error for operand types the
+        // operation does not accept. The IR has no throwing primitive to express
+        // that, so such arithmetic is not translated.
+        DataType::Variable => Err(format!(
+            "{:#x}: {:?} on a Variable-typed operand (type only known at run time) is not translated",
+            inst.offset, inst.opcode
+        )),
         DataType::Raw(tag) => Err(format!(
             "{:#x}: {:?} has unknown data type tag {tag:#x}",
             inst.offset, inst.opcode
@@ -363,15 +361,11 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
 
 /// Build the full callee name for an arithmetic op and data-type suffix.
 ///
-/// All variants (typed and `_any`) follow the `{op}_{suffix}` naming pattern.
-/// The `_any` variants have dispatch bodies and are registered in the runtime
-/// registry so `FunctionBuilder::add()` (which generates `"add_any"`) resolves
-/// them from the core registry.
+/// All variants follow the `{op}_{suffix}` naming pattern.
 fn arith_callee(op: &str, suffix: &str) -> String {
     match (op, suffix) {
         // String "add" is concatenation, not arithmetic.
         ("add", "str") => "concat_str".to_string(),
-        // All other variants (typed and _any) use op_suffix naming.
         _ => format!("{op}_{suffix}"),
     }
 }
@@ -895,6 +889,17 @@ fn translate_call_op(
                     return Ok(());
                 }
 
+                // @@NewGMLArray@@(v0, v1, ...) — array literal. Its element type is
+                // per-literal, which a single shared function signature cannot
+                // carry, and typing it `Array(Value)` would discard the elements'
+                // types. Not translated.
+                if func_name == "@@NewGMLArray@@" {
+                    return Err(format!(
+                        "{:#x}: @@NewGMLArray@@ (array literal) is not translated",
+                        inst.offset
+                    ));
+                }
+
                 // @@NewGMLObject@@(ctor_ref, args...) — GMS2.3+ `new Ctor(args)`.
                 //
                 // The compiler pushes the constructor's function reference as the
@@ -1097,6 +1102,20 @@ fn translate_conv_op(
         stack.push(val);
         return Ok(());
     }
+    // The VM's conversion to an integer type truncates, to Bool applies GML
+    // truthiness, to String formats the value as `string()` does. A plain
+    // `coerce` to the IR type does none of these (an Int32/Int16 target is even
+    // typed Real, see `datatype_to_ir_type`), so these conversions are not
+    // translated.
+    if matches!(
+        inst.type2,
+        DataType::Int32 | DataType::Int16 | DataType::Int64 | DataType::Bool | DataType::String
+    ) {
+        return Err(format!(
+            "{:#x}: Conv to {:?} (truncation / truthiness / string formatting) is not translated",
+            inst.offset, inst.type2
+        ));
+    }
     let target_ty = datatype_to_ir_type(inst.type2, inst, fb)?;
     let coerced = fb.coerce(val, target_ty);
     gml_sizes.insert(coerced, gml_slot_units(inst.type2));
@@ -1140,7 +1159,7 @@ fn translate_env_op(
             // `return`/`exit` inside `with`. The compiler emits the continuation
             // (the break target, or the code that loads and returns the value)
             // right after it.
-            if off >= -1_000_000 {
+            if off >= POPENV_EXIT_SENTINEL_BELOW {
                 return Err(format!(
                     "{:#x}: PopEnv (branch offset {off}) is not the loop-back of a translated with-block",
                     inst.offset
@@ -1196,9 +1215,7 @@ fn translate_break_op(
             0xFFFE => {
                 // pushaf — array element get.
                 // Stack: [..., ARRAY, INDEX] with INDEX on top.
-                // Strip Conv.v.i32 from the index (VM artifact).
                 let index = pop(stack, inst)?;
-                let index = fb.try_peel_int_coerce(index);
                 let array = pop(stack, inst)?;
                 let ty = fb.fresh_var();
                 let val = fb.get_index(array, index, ty);
@@ -1246,12 +1263,7 @@ fn translate_break_op(
                 // reference and value are pushed onto the stack.  popaf
                 // then pops VALUE (top) and ARRAY (second), using the
                 // saved index: ARRAY[INDEX] = VALUE.
-                //
-                // The GML VM often emits Conv.v.i32 before pushac to
-                // ensure the index is an integer.  Strip the coerce so
-                // the index stays Unknown (JS arrays accept any key).
                 let idx = pop(stack, inst)?;
-                let idx = fb.try_peel_int_coerce(idx);
                 *pushac_array = Some(idx);
             }
             0xFFFB => {

@@ -9,8 +9,13 @@ pub(super) fn gml_builtin_constant(name: &str) -> Option<Constant> {
         "pi" => Some(Constant::Float(std::f64::consts::PI)),
         "inf" | "infinity" => Some(Constant::Float(f64::INFINITY)),
         "NaN" => Some(Constant::Float(f64::NAN)),
-        "pointer_null" => Some(Constant::Int(0)),
-        "pointer_invalid" => Some(Constant::Int(-1)),
         _ => None,
     }
+}
+
+/// Whether `name` is a GML constant of the `ptr` type (`pointer_null`,
+/// `pointer_invalid`). A pointer is a distinct source type, not a number, and
+/// the IR has no pointer type, so these constants are not translated.
+pub(super) fn is_pointer_constant(name: &str) -> bool {
+    matches!(name, "pointer_null" | "pointer_invalid")
 }
