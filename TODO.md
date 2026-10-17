@@ -66,3 +66,11 @@ Sources read: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (instructio
 - **Conversion rules of the target.** `ToNumber`, `ToString`, `ToPrimitive` and `ToInt32` of a `Value` are the TypeScript target's (`Number(x)`, `(x) | 0`, `+`), assumed equal to ES3 9.x as the existing `convert_d`/`convert_i` translation already assumes; not checked against AVM2 for Date, XML or a numeric string's grammar.
 - **ToPrimitive order for `lessequals` and `greaterthan`.** The Overview computes `value2 < value1`, so ES3 11.8.5 converts `value2` first; the emitted `a <= b` and `a > b` convert `a` first (ES2015 and later). Observable only when both operands are objects whose `valueOf`/`toString` have side effects. The same holds for `ifle`, `ifgt` and `ifngt`.
 - **Overflow of the `_i` operations.** The Overview does not say what `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i` do when the exact result is outside the int32 range. They are translated as wrapping (two's complement) because the result is an `int`; no source states it.
+
+## Exception model: implement `docs/design/exceptions.md`
+
+Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMaker runtime faults (refusal at `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` ~403-410) and GMS 2.3+ `try`; Flash exception handlers.
+
+## AVM2 `ifnlt` / `ifnle` refused on NaN ambiguity
+
+The AVM2 Overview is ambiguous on NaN for both (see the Flash/AVM2 section). Settle it from the Tamarin/avmplus source.
