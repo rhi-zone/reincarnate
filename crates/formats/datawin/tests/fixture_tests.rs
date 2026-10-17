@@ -14,119 +14,403 @@
 //! the same expected values in a cross-language format. The JSON files are
 //! read by `kaitai_validate.py` for automated Kaitai validation.
 //!
+//! Every fixture is loaded both through [`DataWin`] and through [`Form::parse`]
+//! (the tests at the top run on all of them), and [`Form::to_bytes`] must give the
+//! fixture's bytes back.
+//!
 //! See `src/bin/gen_fixtures.rs` for the generation workflow.
 
-use datawin::bytecode::decode::{self, Operand};
+use datawin::bytecode::decode::{self, Instruction, Operand};
+use datawin::bytecode::encode;
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::DataType;
+use datawin::bytecode::types::{ComparisonKind, DataType};
+use datawin::chunk::{ChunkData, ChunkSlice};
 use datawin::chunks::audo::Audo;
 use datawin::chunks::bgnd::Bgnd;
-use datawin::chunks::code::Code;
-use datawin::chunks::font::Font;
+use datawin::chunks::code::{Code, CodeBody, CodeRef};
+use datawin::chunks::extn::{ExtArgType, ExtKind, ExtOptionKind, Extn};
+use datawin::chunks::feat::Feat;
+use datawin::chunks::font::{Font, FontSize};
 use datawin::chunks::func::Func;
 use datawin::chunks::gen8::Gen8;
 use datawin::chunks::glob::Glob;
 use datawin::chunks::lang::Lang;
-use datawin::chunks::objt::Objt;
-use datawin::chunks::optn::Optn;
+use datawin::chunks::objt::{Objt, PhysicsShape};
+use datawin::chunks::optn::{OptionsFlags, Optn, OptnFormat};
 use datawin::chunks::room::Room;
 use datawin::chunks::scpt::Scpt;
-use datawin::chunks::seqn::Seqn;
-use datawin::chunks::shdr::Shdr;
-use datawin::chunks::sond::Sond;
-use datawin::chunks::sprt::Sprt;
+use datawin::chunks::seqn::{AnimSpeedType, PlaybackType, Seqn};
+use datawin::chunks::shdr::{ShaderType, Shdr};
+use datawin::chunks::sond::{Sond, SoundGroup, FLAG_REGULAR};
+use datawin::chunks::sprt::{SepMaskType, SpriteBody, Sprt};
+use datawin::chunks::strg::Strg;
 use datawin::chunks::tpag::Tpag;
-use datawin::chunks::txtr::Txtr;
+use datawin::chunks::txtr::{TextureData, TextureImage, Txtr};
 use datawin::chunks::vari::Vari;
+use datawin::context::ParseCx;
+use datawin::cursor::Cursor;
+use datawin::form::{Form, FormChunk};
 use datawin::reader::ChunkIndex;
-use datawin::string_table::StringTable;
-use datawin::version::BytecodeVersion;
+use datawin::version::{Branch, BytecodeVersion, FormatVersion, RuntimeVersion};
 use datawin::writer::{assemble_form, extract_chunks};
+use datawin::DataWin;
 
-// ── Fixture bytes ─────────────────────────────────────────────────────────────
+// ── Fixtures ──────────────────────────────────────────────────────────────────
 
-static MINIMAL: &[u8] = include_bytes!("fixtures/v15_minimal.bin");
-static VARIETY: &[u8] = include_bytes!("fixtures/v15_bytecode_variety.bin");
-static BREAK_SIGNALS: &[u8] = include_bytes!("fixtures/v15_break_signals.bin");
-static V14_MINIMAL: &[u8] = include_bytes!("fixtures/v14_minimal.bin");
-static VARI_FUNC: &[u8] = include_bytes!("fixtures/v15_vari_func.bin");
-static MORE_OPCODES: &[u8] = include_bytes!("fixtures/v15_more_opcodes.bin");
-static SCPT: &[u8] = include_bytes!("fixtures/v15_scpt.bin");
-static SHARED_BLOB: &[u8] = include_bytes!("fixtures/v15_shared_blob.bin");
-static SIMPLE_CHUNKS: &[u8] = include_bytes!("fixtures/v15_simple_chunks.bin");
-static SOND_AUDO: &[u8] = include_bytes!("fixtures/v15_sond_audo.bin");
-static SPRT_TPAG_TXTR: &[u8] = include_bytes!("fixtures/v15_sprt_tpag_txtr.bin");
-static OPTN: &[u8] = include_bytes!("fixtures/v15_optn.bin");
-static FONT_FIXTURE: &[u8] = include_bytes!("fixtures/v15_font.bin");
-static OBJT_FIXTURE: &[u8] = include_bytes!("fixtures/v15_objt.bin");
-static ROOM_FIXTURE: &[u8] = include_bytes!("fixtures/v15_room.bin");
-
-// ── JSON expected-value files ─────────────────────────────────────────────────
-
-static JSON_MINIMAL: &str = include_str!("fixtures/v15_minimal.json");
-static JSON_VARIETY: &str = include_str!("fixtures/v15_bytecode_variety.json");
-static JSON_BREAK_SIGNALS: &str = include_str!("fixtures/v15_break_signals.json");
-static JSON_V14_MINIMAL: &str = include_str!("fixtures/v14_minimal.json");
-static JSON_VARI_FUNC: &str = include_str!("fixtures/v15_vari_func.json");
-static JSON_MORE_OPCODES: &str = include_str!("fixtures/v15_more_opcodes.json");
-static JSON_SCPT: &str = include_str!("fixtures/v15_scpt.json");
-static JSON_SHARED_BLOB: &str = include_str!("fixtures/v15_shared_blob.json");
-static JSON_SIMPLE_CHUNKS: &str = include_str!("fixtures/v15_simple_chunks.json");
-static JSON_SOND_AUDO: &str = include_str!("fixtures/v15_sond_audo.json");
-static JSON_SPRT_TPAG_TXTR: &str = include_str!("fixtures/v15_sprt_tpag_txtr.json");
-static JSON_OPTN: &str = include_str!("fixtures/v15_optn.json");
-static JSON_FONT: &str = include_str!("fixtures/v15_font.json");
-static JSON_OBJT: &str = include_str!("fixtures/v15_objt.json");
-static JSON_ROOM: &str = include_str!("fixtures/v15_room.json");
-
-// ── JSON helper ───────────────────────────────────────────────────────────────
-
-/// Validate that the JSON file parses cleanly and its `file_size` field
-/// matches the actual binary size.
-fn check_json_file_size(json: &str, bin: &[u8], fixture_name: &str) {
-    let v: serde_json::Value = serde_json::from_str(json)
-        .unwrap_or_else(|e| panic!("{fixture_name}.json is invalid JSON: {e}"));
-    let expected = v["file_size"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("{fixture_name}.json missing 'file_size'"))
-        as usize;
-    assert_eq!(
-        bin.len(),
-        expected,
-        "{fixture_name}: binary size ({}) != JSON file_size ({})",
-        bin.len(),
-        expected
-    );
+/// A fixture: the file and its expected-value JSON.
+struct Fixture {
+    name: &'static str,
+    bin: &'static [u8],
+    json: serde_json::Value,
 }
 
-/// Extract a top-level u64 field from parsed JSON.
-fn json_u64(v: &serde_json::Value, path: &str) -> u64 {
-    v.pointer(path)
-        .and_then(|x| x.as_u64())
-        .unwrap_or_else(|| panic!("JSON path {path} missing or not u64"))
+macro_rules! fixture {
+    ($name:literal) => {
+        Fixture {
+            name: $name,
+            bin: include_bytes!(concat!("fixtures/", $name, ".bin")),
+            json: serde_json::from_str(include_str!(concat!("fixtures/", $name, ".json")))
+                .unwrap_or_else(|e| panic!("{}.json is invalid JSON: {e}", $name)),
+        }
+    };
+}
+
+/// Every committed fixture.
+fn all_fixtures() -> Vec<Fixture> {
+    vec![
+        fixture!("v15_minimal"),
+        fixture!("v15_bytecode_variety"),
+        fixture!("v17_break_signals"),
+        fixture!("v14_minimal"),
+        fixture!("v15_vari_func"),
+        fixture!("v15_more_opcodes"),
+        fixture!("v15_scpt"),
+        fixture!("v15_shared_blob"),
+        fixture!("v15_simple_chunks"),
+        fixture!("v17_seqn"),
+        fixture!("v15_sond_audo"),
+        fixture!("v15_sprt_tpag_txtr"),
+        fixture!("v15_optn"),
+        fixture!("v15_font"),
+        fixture!("v15_objt"),
+        fixture!("v15_room"),
+        fixture!("v15_extn"),
+        fixture!("v17_extn"),
+    ]
+}
+
+impl Fixture {
+    fn dw(&self) -> DataWin {
+        DataWin::parse(self.bin.to_vec())
+            .unwrap_or_else(|e| panic!("{}: DataWin::parse: {e}", self.name))
+    }
+
+    fn form(&self) -> Form {
+        Form::parse(self.bin).unwrap_or_else(|e| panic!("{}: Form::parse: {e}", self.name))
+    }
+
+    fn index(&self) -> ChunkIndex {
+        ChunkIndex::parse(self.bin).unwrap()
+    }
+
+    fn at(&self, path: &str) -> &serde_json::Value {
+        self.json
+            .pointer(path)
+            .unwrap_or_else(|| panic!("{}.json has no {path}", self.name))
+    }
+
+    fn u64(&self, path: &str) -> u64 {
+        self.at(path)
+            .as_u64()
+            .unwrap_or_else(|| panic!("{}.json {path} is not a u64", self.name))
+    }
+
+    fn i64(&self, path: &str) -> i64 {
+        self.at(path)
+            .as_i64()
+            .unwrap_or_else(|| panic!("{}.json {path} is not an i64", self.name))
+    }
+
+    fn str(&self, path: &str) -> &str {
+        self.at(path)
+            .as_str()
+            .unwrap_or_else(|| panic!("{}.json {path} is not a string", self.name))
+    }
+
+    fn magics(&self) -> Vec<String> {
+        self.index()
+            .chunks()
+            .iter()
+            .map(|c| c.magic_str().to_owned())
+            .collect()
+    }
+
+    /// The names the fixture's JSON gives its chunks, in order.
+    fn json_magics(&self) -> Vec<String> {
+        self.at("/chunks")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["magic"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// Parse chunk `T` of `fx` as it would parse under `version`, whatever version the file has.
+fn parse_under<T: ChunkData>(fx: &Fixture, version: FormatVersion) -> datawin::Result<T> {
+    let index = fx.index();
+    let e = index.find(&T::MAGIC).unwrap();
+    let cx = ParseCx::new(fx.bin, &index, version);
+    T::parse(
+        &cx,
+        ChunkSlice {
+            start: e.data_offset(),
+            end: e.data_offset() + e.size,
+        },
+    )
+}
+
+fn gms1(bytecode: u8) -> FormatVersion {
+    FormatVersion::new(
+        BytecodeVersion(bytecode),
+        RuntimeVersion::new(1, 0, 0, 0),
+        Branch::Pre2022,
+    )
+}
+
+fn runtime(v: FormatVersion) -> (u32, u32, u32, u32) {
+    (
+        v.runtime.major,
+        v.runtime.minor,
+        v.runtime.release,
+        v.runtime.build,
+    )
+}
+
+/// The instructions of code entry `index`.
+fn instructions(code: &Code, index: usize) -> Vec<Instruction> {
+    decode::decode(code.entry_bytecode(index).unwrap()).unwrap()
+}
+
+/// The entry's bytes decode and encode back to themselves.
+fn assert_bytecode_round_trip(code: &Code, index: usize) {
+    let bytes = code.entry_bytecode(index).unwrap();
+    let reencoded = encode::encode(&decode::decode(bytes).unwrap()).unwrap();
+    assert_eq!(bytes, reencoded.as_slice());
+}
+
+// ── Every fixture ─────────────────────────────────────────────────────────────
+
+/// The JSON describes the file: its size, and its chunks in order with their sizes.
+#[test]
+fn every_fixture_json_describes_the_file() {
+    for fx in all_fixtures() {
+        assert_eq!(
+            fx.bin.len() as u64,
+            fx.u64("/file_size"),
+            "{}: binary size != JSON file_size",
+            fx.name
+        );
+        let index = fx.index();
+        let json_chunks = fx.at("/chunks").as_array().unwrap();
+        assert_eq!(index.len(), json_chunks.len(), "{}: chunk count", fx.name);
+        for (entry, json) in index.chunks().iter().zip(json_chunks) {
+            assert_eq!(json["magic"], entry.magic_str(), "{}", fx.name);
+            assert_eq!(json["data_size"], entry.size, "{}", fx.name);
+        }
+        assert_eq!(fx.json_magics(), fx.magics(), "{}", fx.name);
+    }
+}
+
+/// `Form::parse` finds the format version the JSON states, and `Form::to_bytes`
+/// reproduces the fixture byte for byte.
+#[test]
+fn every_fixture_round_trips_through_form() {
+    for fx in all_fixtures() {
+        let form = fx.form();
+        assert_eq!(
+            form.to_bytes().unwrap(),
+            fx.bin,
+            "{}: Form::to_bytes differs from the fixture",
+            fx.name
+        );
+        assert_eq!(
+            u64::from(form.version.bytecode.0),
+            fx.u64("/_format_version/bytecode"),
+            "{}",
+            fx.name
+        );
+        let (a, b, c, d) = runtime(form.version);
+        assert_eq!(
+            format!("{a}.{b}.{c}.{d}"),
+            fx.str("/_format_version/runtime"),
+            "{}",
+            fx.name
+        );
+        assert_eq!(
+            format!("{:?}", form.version.branch),
+            fx.str("/_format_version/branch"),
+            "{}",
+            fx.name
+        );
+        assert_eq!(
+            form.chunk_alignment as u64,
+            fx.u64("/_format_version/chunk_alignment"),
+            "{}",
+            fx.name
+        );
+        let magics: Vec<String> = form
+            .chunks
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.magic()).into_owned())
+            .collect();
+        assert_eq!(magics, fx.magics(), "{}", fx.name);
+    }
+}
+
+/// The two loaders agree: `DataWin` detects the same version as `Form`, and each chunk it
+/// parses lazily is equal to the one in the `Form`.
+#[test]
+fn every_fixture_loads_through_datawin_like_form() {
+    fn same<T: ChunkData + FormChunk + PartialEq + std::fmt::Debug + 'static>(
+        name: &str,
+        dw: &DataWin,
+        form: &Form,
+    ) {
+        assert_eq!(
+            dw.chunk::<T>().unwrap(),
+            form.get::<T>(),
+            "{name}: {} differs between DataWin and Form",
+            String::from_utf8_lossy(&T::MAGIC)
+        );
+    }
+    for fx in all_fixtures() {
+        let (dw, form) = (fx.dw(), fx.form());
+        assert_eq!(dw.version().unwrap(), form.version, "{}", fx.name);
+        same::<Gen8>(fx.name, &dw, &form);
+        same::<Strg>(fx.name, &dw, &form);
+        same::<Code>(fx.name, &dw, &form);
+        same::<Vari>(fx.name, &dw, &form);
+        same::<Func>(fx.name, &dw, &form);
+        same::<Scpt>(fx.name, &dw, &form);
+        same::<Glob>(fx.name, &dw, &form);
+        same::<Lang>(fx.name, &dw, &form);
+        same::<Shdr>(fx.name, &dw, &form);
+        same::<Bgnd>(fx.name, &dw, &form);
+        same::<Seqn>(fx.name, &dw, &form);
+        same::<Sond>(fx.name, &dw, &form);
+        same::<Audo>(fx.name, &dw, &form);
+        same::<Txtr>(fx.name, &dw, &form);
+        same::<Tpag>(fx.name, &dw, &form);
+        same::<Sprt>(fx.name, &dw, &form);
+        same::<Optn>(fx.name, &dw, &form);
+        same::<Font>(fx.name, &dw, &form);
+        same::<Objt>(fx.name, &dw, &form);
+        same::<Room>(fx.name, &dw, &form);
+        same::<Extn>(fx.name, &dw, &form);
+        same::<Feat>(fx.name, &dw, &form);
+        // Every chunk of the file is one of those above.
+        let known = [
+            "GEN8", "STRG", "CODE", "VARI", "FUNC", "SCPT", "GLOB", "LANG", "SHDR", "BGND", "SEQN",
+            "SOND", "AUDO", "TXTR", "TPAG", "SPRT", "OPTN", "FONT", "OBJT", "ROOM", "EXTN", "FEAT",
+        ];
+        for magic in fx.magics() {
+            assert!(known.contains(&magic.as_str()), "{}: {magic}", fx.name);
+        }
+    }
+}
+
+/// The raw chunk envelope (`extract_chunks` and `assemble_form`) also reproduces every fixture.
+#[test]
+fn every_fixture_round_trips_through_the_raw_envelope() {
+    for fx in all_fixtures() {
+        let index = fx.index();
+        let chunks = extract_chunks(&index, fx.bin).unwrap();
+        assert_eq!(assemble_form(&chunks).unwrap(), fx.bin, "{}", fx.name);
+    }
+}
+
+/// GEN8 and STRG as the JSON states them, for every fixture.
+#[test]
+fn every_fixture_gen8_and_strings_match_json() {
+    for fx in all_fixtures() {
+        let dw = fx.dw();
+        let gen8 = dw.gen8().unwrap();
+        assert_eq!(
+            u64::from(gen8.bytecode_version.0),
+            fx.u64("/gen8/bytecode_version"),
+            "{}",
+            fx.name
+        );
+        assert_eq!(
+            gen8.is_debug_disabled,
+            fx.at("/gen8/is_debug_disabled").as_bool().unwrap(),
+            "{}",
+            fx.name
+        );
+        assert_eq!(
+            u64::from(gen8.game_id),
+            fx.u64("/gen8/game_id"),
+            "{}",
+            fx.name
+        );
+        assert_eq!(u64::from(gen8.major), fx.u64("/gen8/major"), "{}", fx.name);
+        assert_eq!(u64::from(gen8.minor), fx.u64("/gen8/minor"), "{}", fx.name);
+        assert_eq!(
+            gen8.room_order.len() as u64,
+            fx.u64("/gen8/room_count"),
+            "{}",
+            fx.name
+        );
+        for (field, r) in [
+            ("_filename", gen8.filename),
+            ("_config", gen8.config),
+            ("_name", gen8.name),
+            ("_display_name", gen8.display_name),
+        ] {
+            assert_eq!(
+                dw.string(r).unwrap(),
+                fx.str(&format!("/gen8/{field}")),
+                "{}: {field}",
+                fx.name
+            );
+        }
+        // A GameMaker 2 file stores 2.0.0.0 and has the GameMaker 2 tail.
+        assert_eq!(
+            gen8.gms2.is_some(),
+            dw.version().unwrap().is_gms2(),
+            "{}",
+            fx.name
+        );
+
+        let strg = dw.strings().unwrap();
+        assert_eq!(strg.len() as u64, fx.u64("/strg/count"), "{}", fx.name);
+        let expected: Vec<&str> = fx
+            .at("/strg/_strings")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        assert_eq!(strg.strings, expected, "{}", fx.name);
+    }
 }
 
 // ── v15_minimal ───────────────────────────────────────────────────────────────
 
 #[test]
-fn minimal_json_file_size() {
-    check_json_file_size(JSON_MINIMAL, MINIMAL, "v15_minimal");
-}
-
-#[test]
 fn minimal_chunk_index() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
+    let fx = fixture!("v15_minimal");
+    let index = fx.index();
     assert_eq!(index.len(), 3);
-    let magics: Vec<&str> = index.chunks().iter().map(|c| c.magic_str()).collect();
-    assert_eq!(magics, ["GEN8", "STRG", "CODE"]);
+    assert_eq!(fx.magics(), ["GEN8", "STRG", "CODE"]);
 }
 
 #[test]
 fn minimal_gen8() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"GEN8").unwrap();
-    let gen8 =
-        Gen8::parse(&MINIMAL[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
+    let fx = fixture!("v15_minimal");
+    let dw = fx.dw();
+    let gen8 = dw.gen8().unwrap();
 
     assert_eq!(gen8.bytecode_version, BytecodeVersion(15));
     assert_eq!(gen8.game_id, 1);
@@ -134,76 +418,59 @@ fn minimal_gen8() {
     assert_eq!(gen8.minor, 0);
     assert!(!gen8.is_debug_disabled);
     assert!(gen8.room_order.is_empty());
-    assert!(gen8.gms2_data.is_empty());
+    assert!(gen8.gms2.is_none());
+    assert_eq!(gen8.debugger_port, Some(0));
 
-    // Validate against JSON
-    let v: serde_json::Value = serde_json::from_str(JSON_MINIMAL).unwrap();
-    assert_eq!(json_u64(&v, "/gen8/bytecode_version"), 15);
-    assert_eq!(json_u64(&v, "/gen8/game_id"), 1);
-    assert_eq!(json_u64(&v, "/gen8/major"), 1);
-    assert_eq!(json_u64(&v, "/gen8/minor"), 0);
+    assert_eq!(fx.u64("/gen8/bytecode_version"), 15);
+    assert_eq!(fx.u64("/gen8/game_id"), 1);
+    assert_eq!(fx.u64("/gen8/major"), 1);
+    assert_eq!(fx.u64("/gen8/minor"), 0);
 }
 
 #[test]
 fn minimal_gen8_string_refs() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"GEN8").unwrap();
-    let gen8 =
-        Gen8::parse(&MINIMAL[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
+    let dw = fixture!("v15_minimal").dw();
+    let gen8 = dw.gen8().unwrap();
 
-    assert_eq!(gen8.filename.resolve(MINIMAL).unwrap(), "default");
-    assert_eq!(gen8.config.resolve(MINIMAL).unwrap(), "default");
-    assert_eq!(gen8.name.resolve(MINIMAL).unwrap(), "test_game");
-    assert_eq!(gen8.display_name.resolve(MINIMAL).unwrap(), "test_game");
+    assert_eq!(dw.string(gen8.filename).unwrap(), "default");
+    assert_eq!(dw.string(gen8.config).unwrap(), "default");
+    assert_eq!(dw.string(gen8.name).unwrap(), "test_game");
+    assert_eq!(dw.string(gen8.display_name).unwrap(), "test_game");
 }
 
 #[test]
 fn minimal_strg() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"STRG").unwrap();
-    let strg_abs = entry.data_offset();
-    let strg = StringTable::parse(&MINIMAL[strg_abs..strg_abs + entry.size], strg_abs).unwrap();
+    let dw = fixture!("v15_minimal").dw();
+    let strg = dw.strings().unwrap();
 
     assert_eq!(strg.len(), 4);
-    assert_eq!(strg.get(0, MINIMAL).unwrap(), "");
-    assert_eq!(strg.get(1, MINIMAL).unwrap(), "default");
-    assert_eq!(strg.get(2, MINIMAL).unwrap(), "test_game");
-    assert_eq!(strg.get(3, MINIMAL).unwrap(), "gml_Script_test");
+    assert_eq!(
+        strg.strings,
+        ["", "default", "test_game", "gml_Script_test"]
+    );
+    assert!(strg.aligned);
 }
 
 #[test]
 fn minimal_code_entry() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &MINIMAL[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_minimal").dw();
+    let code = dw.code().unwrap();
 
-    assert_eq!(code.entries.len(), 1);
-    let e = &code.entries[0];
-    assert_eq!(e.name.resolve(MINIMAL).unwrap(), "gml_Script_test");
-    assert_eq!(e.locals_count, 0);
-    assert_eq!(e.args_count, 0);
+    assert_eq!(code.entries().len(), 1);
+    let e = &code.entries()[0];
+    assert_eq!(dw.string(e.name).unwrap(), "gml_Script_test");
+    let header = e.header.unwrap();
+    assert_eq!(header.locals_count, 0);
+    assert_eq!(header.args_count, 0);
+    assert!(!header.weird_local_flag);
+    assert_eq!(header.offset, 0);
+    assert_eq!(code.entry_length(0), Some(8));
 }
 
 #[test]
 fn minimal_bytecode_decode() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &MINIMAL[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, MINIMAL).unwrap();
-    let instructions = decode::decode(bc).unwrap();
+    let dw = fixture!("v15_minimal").dw();
+    let instructions = instructions(dw.code().unwrap(), 0);
 
     assert_eq!(instructions.len(), 2);
     assert_eq!(instructions[0].opcode, Opcode::PushI);
@@ -215,51 +482,16 @@ fn minimal_bytecode_decode() {
 
 #[test]
 fn minimal_bytecode_round_trip() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &MINIMAL[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, MINIMAL).unwrap();
-    let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
-    assert_eq!(bc, reencoded.as_slice());
-}
-
-#[test]
-fn minimal_file_round_trip() {
-    let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let chunks = extract_chunks(&index, MINIMAL).unwrap();
-    let reassembled = assemble_form(&chunks).unwrap();
-    assert_eq!(MINIMAL, reassembled.as_slice());
+    let dw = fixture!("v15_minimal").dw();
+    assert_bytecode_round_trip(dw.code().unwrap(), 0);
 }
 
 // ── v15_bytecode_variety ──────────────────────────────────────────────────────
 
 #[test]
-fn variety_json_file_size() {
-    check_json_file_size(JSON_VARIETY, VARIETY, "v15_bytecode_variety");
-}
-
-#[test]
 fn variety_bytecode_decode() {
-    let index = ChunkIndex::parse(VARIETY).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &VARIETY[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, VARIETY).unwrap();
-    let instructions = decode::decode(bc).unwrap();
+    let dw = fixture!("v15_bytecode_variety").dw();
+    let instructions = instructions(dw.code().unwrap(), 0);
 
     assert_eq!(instructions.len(), 10);
 
@@ -288,7 +520,6 @@ fn variety_bytecode_decode() {
     assert_eq!(*instance, -1);
 
     assert_eq!(instructions[5].opcode, Opcode::Cmp);
-    use datawin::bytecode::types::ComparisonKind;
     assert!(matches!(
         instructions[5].operand,
         Operand::Comparison(ComparisonKind::Less)
@@ -314,60 +545,49 @@ fn variety_bytecode_decode() {
 
 #[test]
 fn variety_bytecode_round_trip() {
-    let index = ChunkIndex::parse(VARIETY).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &VARIETY[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, VARIETY).unwrap();
-    let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
-    assert_eq!(bc, reencoded.as_slice());
+    let dw = fixture!("v15_bytecode_variety").dw();
+    assert_bytecode_round_trip(dw.code().unwrap(), 0);
 }
 
 #[test]
 fn variety_code_name() {
-    let index = ChunkIndex::parse(VARIETY).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &VARIETY[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_bytecode_variety").dw();
+    let code = dw.code().unwrap();
     assert_eq!(
-        code.entries[0].name.resolve(VARIETY).unwrap(),
+        dw.string(code.entries()[0].name).unwrap(),
         "gml_Script_variety"
     );
 }
 
-// ── v15_break_signals ─────────────────────────────────────────────────────────
+// ── v17_break_signals ─────────────────────────────────────────────────────────
 
+/// A `break` with an Int32 argument makes the file GameMaker 2023.8
+/// (UndertaleCode.cs:904-909); below 2024 the branch is the 2022 LTS one.
 #[test]
-fn break_signals_json_file_size() {
-    check_json_file_size(JSON_BREAK_SIGNALS, BREAK_SIGNALS, "v15_break_signals");
+fn break_signals_file_is_gamemaker_2023_8() {
+    let fx = fixture!("v17_break_signals");
+    let dw = fx.dw();
+    let v = dw.version().unwrap();
+    assert_eq!(v.bytecode, BytecodeVersion(17));
+    assert_eq!(runtime(v), (2023, 8, 0, 0));
+    assert_eq!(v.branch, Branch::Lts2022);
+    assert_eq!(fx.form().chunk_alignment, 16);
+
+    let gen8 = dw.gen8().unwrap();
+    assert_eq!(
+        (gen8.major, gen8.minor, gen8.release, gen8.build),
+        (2, 0, 0, 0)
+    );
+    let tail = gen8.gms2.unwrap();
+    assert!(tail.info_timestamp_offset);
+    assert_eq!(tail.fps, 30.0);
+    assert!(!tail.allow_statistics);
 }
 
 #[test]
 fn break_signals_decode() {
-    let index = ChunkIndex::parse(BREAK_SIGNALS).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &BREAK_SIGNALS[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, BREAK_SIGNALS).unwrap();
-    let instructions = decode::decode(bc).unwrap();
+    let dw = fixture!("v17_break_signals").dw();
+    let instructions = instructions(dw.code().unwrap(), 0);
 
     assert_eq!(instructions.len(), 4);
 
@@ -399,405 +619,397 @@ fn break_signals_decode() {
 
 #[test]
 fn break_signals_round_trip() {
-    let index = ChunkIndex::parse(BREAK_SIGNALS).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &BREAK_SIGNALS[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
-
-    let bc = code.entry_bytecode(0, BREAK_SIGNALS).unwrap();
-    let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
-    assert_eq!(bc, reencoded.as_slice());
+    let dw = fixture!("v17_break_signals").dw();
+    assert_bytecode_round_trip(dw.code().unwrap(), 0);
 }
 
 // ── v14_minimal ───────────────────────────────────────────────────────────────
 
-#[test]
-fn v14_json_file_size() {
-    check_json_file_size(JSON_V14_MINIMAL, V14_MINIMAL, "v14_minimal");
-}
-
-/// BC=14: GEN8 reports bytecode_version = 14.
+/// BC=14: GEN8 reports bytecode_version = 14, and has the debugger port.
 #[test]
 fn v14_gen8() {
-    let index = ChunkIndex::parse(V14_MINIMAL).unwrap();
-    let entry = index.find(b"GEN8").unwrap();
-    let gen8 =
-        Gen8::parse(&V14_MINIMAL[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
+    let dw = fixture!("v14_minimal").dw();
+    let gen8 = dw.gen8().unwrap();
 
     assert_eq!(gen8.bytecode_version, BytecodeVersion(14));
     assert_eq!(gen8.game_id, 1);
     assert_eq!(gen8.major, 1);
-    assert_eq!(gen8.name.resolve(V14_MINIMAL).unwrap(), "v14_game");
+    assert_eq!(dw.string(gen8.name).unwrap(), "v14_game");
+    assert_eq!(gen8.debugger_port, Some(0));
 }
 
 /// BC=14: chunks in order GEN8, STRG, CODE, VARI, FUNC.
 #[test]
 fn v14_chunk_index() {
-    let index = ChunkIndex::parse(V14_MINIMAL).unwrap();
-    assert_eq!(index.len(), 5);
-    let magics: Vec<&str> = index.chunks().iter().map(|c| c.magic_str()).collect();
-    assert_eq!(magics, ["GEN8", "STRG", "CODE", "VARI", "FUNC"]);
+    let fx = fixture!("v14_minimal");
+    assert_eq!(fx.index().len(), 5);
+    assert_eq!(fx.magics(), ["GEN8", "STRG", "CODE", "VARI", "FUNC"]);
 }
 
-/// BC=14 CODE: simple format — bytecode immediately follows name+length header.
-///   - `locals_count = 0`, `args_count = 0` (v14 format has no such fields)
-///   - `bytecode_offset = ptr + 8`
+/// BC=14 CODE: simple format — `name, length, bytes` with no header fields
+/// (no locals count, argument count or offset).
 #[test]
 fn v14_code_entry() {
-    let index = ChunkIndex::parse(V14_MINIMAL).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &V14_MINIMAL[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(14),
-    )
-    .unwrap();
+    let dw = fixture!("v14_minimal").dw();
+    let code = dw.code().unwrap();
 
-    assert_eq!(code.entries.len(), 1);
-    let e = &code.entries[0];
-    assert_eq!(e.name.resolve(V14_MINIMAL).unwrap(), "gml_Script_init");
-    assert_eq!(e.locals_count, 0);
-    assert_eq!(e.args_count, 0);
-    assert_eq!(e.length, 4); // one 4-byte instruction
+    assert_eq!(code.entries().len(), 1);
+    let e = &code.entries()[0];
+    assert_eq!(dw.string(e.name).unwrap(), "gml_Script_init");
+    assert!(e.header.is_none());
+    assert_eq!(code.entry_length(0), Some(36)); // call.i, three push.v, ret
 
-    // Verify bytecode_offset points into the file and the raw bytes are correct.
-    let bc = code.entry_bytecode(0, V14_MINIMAL).unwrap();
-    assert_eq!(bc.len(), 4);
-    assert_eq!(bc[0], 0x9D, "expected v14 Ret opcode (0x9D)");
+    // The bytes are in the bytecode 14 numbering: `call` is 0xDA and `ret` 0x9D
+    // (UndertaleInstruction.ConvertOldKindToNewKind, UndertaleCode.cs:119-153).
+    let bc = code.entry_bytecode(0).unwrap();
+    assert_eq!(bc[3], 0xDA, "expected the bytecode 14 call opcode");
+    assert_eq!(bc[8 + 3], 0xC0, "expected push");
+    assert_eq!(bc[32 + 3], 0x9D, "expected the bytecode 14 ret opcode");
+    assert_eq!(Opcode::from_v14(bc[3]), Some(Opcode::Call));
+    assert_eq!(Opcode::from_v14(bc[32 + 3]), Some(Opcode::Ret));
 }
 
-/// BC=14 VARI: no header, 12-byte entries; `instance_type` and `var_id`
-/// default to 0 (not present in the format).
+/// BC=14 VARI: no header, 12-byte entries; there is no instance type or id, and the
+/// reference chain heads are positions in the one code entry.
 #[test]
 fn v14_vari() {
-    let index = ChunkIndex::parse(V14_MINIMAL).unwrap();
-    let entry = index.find(b"VARI").unwrap();
-    let vari = Vari::parse(
-        &V14_MINIMAL[entry.data_offset()..entry.data_offset() + entry.size],
-        BytecodeVersion(14),
-    )
-    .unwrap();
+    let fx = fixture!("v14_minimal");
+    let dw = fx.dw();
+    let vari = dw.vari().unwrap();
 
-    // v14 header fields default to 0.
-    assert_eq!(vari.instance_var_count, 0);
-    assert_eq!(vari.instance_var_count_max, 0);
-    assert_eq!(vari.max_local_var_count, 0);
+    // The header and the per-variable instance type and id do not exist.
+    assert!(vari.body.as_ref().unwrap().counts.is_none());
 
-    assert_eq!(vari.variables.len(), 2);
-    assert_eq!(vari.variables[0].name.resolve(V14_MINIMAL).unwrap(), "x");
-    assert_eq!(vari.variables[0].occurrences, 2);
-    assert_eq!(vari.variables[0].first_address, -1);
-    assert_eq!(vari.variables[1].name.resolve(V14_MINIMAL).unwrap(), "y");
-    assert_eq!(vari.variables[1].occurrences, 1);
+    assert_eq!(vari.variables().len(), 2);
+    let (x, y) = (&vari.variables()[0], &vari.variables()[1]);
+    assert_eq!(dw.string(x.name).unwrap(), "x");
+    assert!(x.scope.is_none());
+    let rx = x.references.unwrap();
+    assert_eq!(rx.occurrences, 2);
+    assert_eq!(
+        rx.head,
+        CodeRef {
+            entry: 0,
+            offset: 8
+        }
+    );
+    assert_eq!(dw.string(y.name).unwrap(), "y");
+    let ry = y.references.unwrap();
+    assert_eq!(ry.occurrences, 1);
+    assert_eq!(
+        ry.head,
+        CodeRef {
+            entry: 0,
+            offset: 24
+        }
+    );
+
+    // The chain: the first push of x names the second as the next occurrence (8 bytes on),
+    // the second ends the chain with 0, y's one push ends its own.
+    let code = dw.code().unwrap();
+    let word_after = |at: u32| {
+        let bytes = &code
+            .at(CodeRef {
+                entry: 0,
+                offset: at,
+            })
+            .unwrap()[4..8];
+        u32::from_le_bytes(bytes.try_into().unwrap())
+    };
+    assert_eq!(word_after(8), 8);
+    assert_eq!(word_after(16), 0);
+    assert_eq!(word_after(24), 0);
+
+    assert_eq!(fx.u64("/vari/count"), 2);
+    assert_eq!(fx.u64("/vari/entries/0/occurrences"), 2);
+    assert_eq!(fx.u64("/vari/entries/1/occurrences"), 1);
 }
 
 /// BC=14 FUNC: flat list (no count prefix); `code_locals` is empty.
 #[test]
 fn v14_func() {
-    let index = ChunkIndex::parse(V14_MINIMAL).unwrap();
-    let entry = index.find(b"FUNC").unwrap();
-    let func = Func::parse(
-        &V14_MINIMAL[entry.data_offset()..entry.data_offset() + entry.size],
-        BytecodeVersion(14),
-    )
-    .unwrap();
+    let dw = fixture!("v14_minimal").dw();
+    let func = dw.func().unwrap();
 
-    assert_eq!(func.functions.len(), 1);
+    assert_eq!(func.functions().len(), 1);
+    let f = &func.functions()[0];
+    assert_eq!(dw.string(f.name).unwrap(), "gml_Script_init");
+    let r = f.references.unwrap();
+    assert_eq!(r.occurrences, 1);
     assert_eq!(
-        func.functions[0].name.resolve(V14_MINIMAL).unwrap(),
-        "gml_Script_init"
+        r.head,
+        CodeRef {
+            entry: 0,
+            offset: 0
+        }
     );
-    assert_eq!(func.functions[0].occurrences, 1);
-    assert_eq!(func.functions[0].first_address, -1);
-    assert!(func.code_locals.is_empty());
+    assert!(func.code_locals().is_empty());
 }
 
 // ── v15_vari_func ─────────────────────────────────────────────────────────────
 
-#[test]
-fn vari_func_json_file_size() {
-    check_json_file_size(JSON_VARI_FUNC, VARI_FUNC, "v15_vari_func");
-}
-
 /// BC=15 VARI: 3-field header + 20-byte entries with instance_type and var_id.
 #[test]
 fn vari_func_vari_v15() {
-    let index = ChunkIndex::parse(VARI_FUNC).unwrap();
-    let entry = index.find(b"VARI").unwrap();
-    let vari = Vari::parse(
-        &VARI_FUNC[entry.data_offset()..entry.data_offset() + entry.size],
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_vari_func").dw();
+    let vari = dw.vari().unwrap();
 
-    assert_eq!(vari.instance_var_count, 1);
-    assert_eq!(vari.instance_var_count_max, 1);
-    assert_eq!(vari.max_local_var_count, 1);
+    let counts = vari.body.as_ref().unwrap().counts.unwrap();
+    assert_eq!(counts.instance_var_count, 1);
+    assert_eq!(counts.instance_var_count_max, 1);
+    assert_eq!(counts.max_local_var_count, 1);
 
-    assert_eq!(vari.variables.len(), 1);
-    let v = &vari.variables[0];
-    assert_eq!(v.name.resolve(VARI_FUNC).unwrap(), "x");
-    assert_eq!(v.instance_type, -1); // Own
-    assert_eq!(v.var_id, 0);
-    assert_eq!(v.occurrences, 1);
-    assert_eq!(v.first_address, -1);
+    assert_eq!(vari.variables().len(), 1);
+    let v = &vari.variables()[0];
+    assert_eq!(dw.string(v.name).unwrap(), "x");
+    let scope = v.scope.unwrap();
+    assert_eq!(scope.instance_type, -1); // Own
+    assert_eq!(scope.var_id, 0);
+    let r = v.references.unwrap();
+    assert_eq!(r.occurrences, 1);
+    assert_eq!(
+        r.head,
+        CodeRef {
+            entry: 0,
+            offset: 12
+        }
+    );
 }
 
 /// BC=15 FUNC: count-prefixed functions + CodeLocals section.
 #[test]
 fn vari_func_func_v15() {
-    let index = ChunkIndex::parse(VARI_FUNC).unwrap();
-    let entry = index.find(b"FUNC").unwrap();
-    let func = Func::parse(
-        &VARI_FUNC[entry.data_offset()..entry.data_offset() + entry.size],
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_vari_func").dw();
+    let func = dw.func().unwrap();
 
-    assert_eq!(func.functions.len(), 1);
+    assert_eq!(func.functions().len(), 1);
+    let f = &func.functions()[0];
+    assert_eq!(dw.string(f.name).unwrap(), "my_func");
+    let r = f.references.unwrap();
+    assert_eq!(r.occurrences, 1);
     assert_eq!(
-        func.functions[0].name.resolve(VARI_FUNC).unwrap(),
-        "my_func"
+        r.head,
+        CodeRef {
+            entry: 0,
+            offset: 0
+        }
     );
-    assert_eq!(func.functions[0].occurrences, 1);
-    assert_eq!(func.functions[0].first_address, -1);
 
-    assert_eq!(func.code_locals.len(), 1);
-    let cl = &func.code_locals[0];
-    assert_eq!(cl.name.resolve(VARI_FUNC).unwrap(), "gml_Script_vf");
+    assert_eq!(func.code_locals().len(), 1);
+    let cl = &func.code_locals()[0];
+    assert_eq!(dw.string(cl.name).unwrap(), "gml_Script_vf");
     assert_eq!(cl.locals.len(), 1);
     assert_eq!(cl.locals[0].index, 0);
-    assert_eq!(cl.locals[0].name.resolve(VARI_FUNC).unwrap(), "i");
+    assert_eq!(dw.string(cl.locals[0].name).unwrap(), "i");
+}
+
+/// The heads of the reference chains are the instructions that name the function and the
+/// variable, and the file addresses the writer resolved them to are those instructions'.
+#[test]
+fn vari_func_heads_are_the_referencing_instructions() {
+    let dw = fixture!("v15_vari_func").dw();
+    let code = dw.code().unwrap();
+    let instructions = instructions(code, 0);
+    let at = |offset: usize| instructions.iter().find(|i| i.offset == offset).unwrap();
+
+    let call = at(0);
+    assert_eq!(call.opcode, Opcode::Call);
+    assert!(matches!(
+        call.operand,
+        Operand::Call {
+            function_id: 0,
+            argc: 0
+        }
+    ));
+    let push = at(12);
+    assert_eq!(push.opcode, Opcode::Push);
+    assert_eq!(push.type1, DataType::Variable);
+
+    let cx = dw.cx().unwrap();
+    let func_head = dw.func().unwrap().functions()[0].references.unwrap().head;
+    let vari_head = dw.vari().unwrap().variables()[0].references.unwrap().head;
+    let blob = cx
+        .code_address(CodeRef {
+            entry: 0,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(cx.code_address(func_head).unwrap(), blob);
+    assert_eq!(cx.code_address(vari_head).unwrap(), blob + 12);
 }
 
 /// CODE entry in the vari_func fixture has locals_count = 1.
 #[test]
 fn vari_func_code_locals_count() {
-    let index = ChunkIndex::parse(VARI_FUNC).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &VARI_FUNC[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_vari_func").dw();
+    let code = dw.code().unwrap();
 
-    assert_eq!(code.entries.len(), 1);
-    let e = &code.entries[0];
-    assert_eq!(e.name.resolve(VARI_FUNC).unwrap(), "gml_Script_vf");
-    assert_eq!(e.locals_count, 1);
-    assert_eq!(e.args_count, 0);
+    assert_eq!(code.entries().len(), 1);
+    let e = &code.entries()[0];
+    assert_eq!(dw.string(e.name).unwrap(), "gml_Script_vf");
+    let header = e.header.unwrap();
+    assert_eq!(header.locals_count, 1);
+    assert_eq!(header.args_count, 0);
 }
 
 // ── v15_more_opcodes ──────────────────────────────────────────────────────────
 
-#[test]
-fn more_opcodes_json_file_size() {
-    check_json_file_size(JSON_MORE_OPCODES, MORE_OPCODES, "v15_more_opcodes");
-}
-
-/// Push.Float, Push.Int64, Push.Bool, PushLoc/Glb/Bltn, Pop.Variable,
-/// backward Bf branch — all decode correctly and round-trip.
+/// Push.Int64, PushLoc/Glb/Bltn, Pop.Variable, backward Bf branch — all decode correctly
+/// and round-trip.
 #[test]
 fn more_opcodes_decode() {
-    let index = ChunkIndex::parse(MORE_OPCODES).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &MORE_OPCODES[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_more_opcodes").dw();
+    let instructions = instructions(dw.code().unwrap(), 0);
 
-    let bc = code.entry_bytecode(0, MORE_OPCODES).unwrap();
-    let instructions = decode::decode(bc).unwrap();
+    assert_eq!(instructions.len(), 7);
 
-    assert_eq!(instructions.len(), 9);
-
-    // 0: Push.Float 2.5
+    // 0: Push.Int64 999
     assert_eq!(instructions[0].opcode, Opcode::Push);
-    assert_eq!(instructions[0].type1, DataType::Float);
-    assert!(matches!(instructions[0].operand, Operand::Float(v) if (v - 2.5_f32).abs() < 1e-6));
+    assert_eq!(instructions[0].type1, DataType::Int64);
+    assert!(matches!(instructions[0].operand, Operand::Int64(999)));
 
-    // 1: Push.Int64 999
-    assert_eq!(instructions[1].opcode, Opcode::Push);
-    assert_eq!(instructions[1].type1, DataType::Int64);
-    assert!(matches!(instructions[1].operand, Operand::Int64(999)));
-
-    // 2: Push.Bool true
-    assert_eq!(instructions[2].opcode, Opcode::Push);
-    assert_eq!(instructions[2].type1, DataType::Bool);
-    assert!(matches!(instructions[2].operand, Operand::Bool(true)));
-
-    // 3: PushLoc.Variable Own[0]
-    assert_eq!(instructions[3].opcode, Opcode::PushLoc);
-    assert_eq!(instructions[3].type1, DataType::Variable);
-    let Operand::Variable { var_ref, instance } = &instructions[3].operand else {
+    // 1: PushLoc.Variable Own[0]
+    assert_eq!(instructions[1].opcode, Opcode::PushLoc);
+    assert_eq!(instructions[1].type1, DataType::Variable);
+    let Operand::Variable { var_ref, instance } = &instructions[1].operand else {
         panic!("expected Variable");
     };
     assert_eq!(var_ref.variable_id, 0);
     assert_eq!(*instance, -1); // Own
 
-    // 4: PushGlb.Variable Global[0]
-    assert_eq!(instructions[4].opcode, Opcode::PushGlb);
-    let Operand::Variable { instance, .. } = &instructions[4].operand else {
+    // 2: PushGlb.Variable Global[0]
+    assert_eq!(instructions[2].opcode, Opcode::PushGlb);
+    let Operand::Variable { instance, .. } = &instructions[2].operand else {
         panic!("expected Variable");
     };
     assert_eq!(*instance, -5); // Global
 
-    // 5: PushBltn.Variable Builtin[0]
-    assert_eq!(instructions[5].opcode, Opcode::PushBltn);
-    let Operand::Variable { instance, .. } = &instructions[5].operand else {
+    // 3: PushBltn.Variable Builtin[0]
+    assert_eq!(instructions[3].opcode, Opcode::PushBltn);
+    let Operand::Variable { instance, .. } = &instructions[3].operand else {
         panic!("expected Variable");
     };
     assert_eq!(*instance, -6); // Builtin
 
-    // 6: Pop.Variable Own[1]
-    assert_eq!(instructions[6].opcode, Opcode::Pop);
-    let Operand::Variable { var_ref, instance } = &instructions[6].operand else {
+    // 4: Pop.Variable Own[1]
+    assert_eq!(instructions[4].opcode, Opcode::Pop);
+    let Operand::Variable { var_ref, instance } = &instructions[4].operand else {
         panic!("expected Variable");
     };
     assert_eq!(var_ref.variable_id, 1);
     assert_eq!(*instance, -1); // Own
 
-    // 7: Bf -60 (backward branch)
-    assert_eq!(instructions[7].opcode, Opcode::Bf);
-    assert!(matches!(instructions[7].operand, Operand::Branch(-60)));
+    // 5: Bf -44 (backward branch)
+    assert_eq!(instructions[5].opcode, Opcode::Bf);
+    assert!(matches!(instructions[5].operand, Operand::Branch(-44)));
 
-    // 8: Ret
-    assert_eq!(instructions[8].opcode, Opcode::Ret);
+    // 6: Ret
+    assert_eq!(instructions[6].opcode, Opcode::Ret);
 }
 
 #[test]
 fn more_opcodes_round_trip() {
-    let index = ChunkIndex::parse(MORE_OPCODES).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &MORE_OPCODES[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_more_opcodes").dw();
+    assert_bytecode_round_trip(dw.code().unwrap(), 0);
+}
 
-    let bc = code.entry_bytecode(0, MORE_OPCODES).unwrap();
-    let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
-    assert_eq!(bc, reencoded.as_slice());
+/// `Push.Float` and `Push.Bool` are not in a fixture file (CODE's instruction scan sizes a
+/// push of those types as the instruction word alone, so a file holding one does not
+/// parse; see `gen_fixtures.rs`), but the decoder reads and the encoder writes them with a
+/// 4-byte operand, which the former `v15_more_opcodes` fixture checked.
+#[test]
+fn push_float_and_bool_decode_and_encode() {
+    let push = |offset, type1, operand| Instruction {
+        offset,
+        opcode: Opcode::Push,
+        type1,
+        type2: DataType::Double,
+        operand,
+    };
+    let instructions = [
+        push(0, DataType::Float, Operand::Float(2.5)),
+        push(8, DataType::Bool, Operand::Bool(true)),
+    ];
+    let bytes = encode::encode(&instructions).unwrap();
+    assert_eq!(bytes.len(), 16);
+    let decoded = decode::decode(&bytes).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].opcode, Opcode::Push);
+    assert_eq!(decoded[0].type1, DataType::Float);
+    assert!(matches!(decoded[0].operand, Operand::Float(v) if (v - 2.5_f32).abs() < 1e-6));
+    assert_eq!(decoded[1].type1, DataType::Bool);
+    assert!(matches!(decoded[1].operand, Operand::Bool(true)));
+    assert_eq!(encode::encode(&decoded).unwrap(), bytes);
 }
 
 // ── v15_scpt ──────────────────────────────────────────────────────────────────
 
-#[test]
-fn scpt_json_file_size() {
-    check_json_file_size(JSON_SCPT, SCPT, "v15_scpt");
-}
-
 /// SCPT chunk: 1 script entry with name "Script_foo" mapping to code_id 0.
 #[test]
 fn scpt_parse() {
-    let index = ChunkIndex::parse(SCPT).unwrap();
-    assert_eq!(index.len(), 4);
-    let magics: Vec<&str> = index.chunks().iter().map(|c| c.magic_str()).collect();
-    assert_eq!(magics, ["GEN8", "STRG", "CODE", "SCPT"]);
+    let fx = fixture!("v15_scpt");
+    let dw = fx.dw();
+    assert_eq!(fx.magics(), ["GEN8", "STRG", "CODE", "SCPT"]);
 
-    let entry = index.find(b"SCPT").unwrap();
-    let scpt_abs = entry.data_offset();
-    let scpt = Scpt::parse(&SCPT[scpt_abs..scpt_abs + entry.size], scpt_abs, SCPT).unwrap();
-
+    let scpt = dw.scpt().unwrap();
     assert_eq!(scpt.scripts.len(), 1);
-    assert_eq!(scpt.scripts[0].name.resolve(SCPT).unwrap(), "Script_foo");
-    assert_eq!(scpt.scripts[0].code_id, 0);
+    let script = scpt.scripts[0].unwrap();
+    assert_eq!(dw.string(script.name).unwrap(), "Script_foo");
+    assert_eq!(script.code_id, 0);
+    assert!(!script.is_constructor);
+
+    assert_eq!(fx.u64("/scpt/count"), 1);
+    assert_eq!(fx.i64("/scpt/entries/0/code_id"), 0);
 }
 
 /// SCPT name is independent from the CODE entry name.
 #[test]
 fn scpt_code_entry_name() {
-    let index = ChunkIndex::parse(SCPT).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &SCPT[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_scpt").dw();
+    let code = dw.code().unwrap();
 
-    assert_eq!(code.entries.len(), 1);
-    assert_eq!(
-        code.entries[0].name.resolve(SCPT).unwrap(),
-        "gml_Script_foo"
-    );
+    assert_eq!(code.entries().len(), 1);
+    assert_eq!(dw.string(code.entries()[0].name).unwrap(), "gml_Script_foo");
 }
 
 // ── v15_shared_blob ───────────────────────────────────────────────────────────
 
-#[test]
-fn shared_blob_json_file_size() {
-    check_json_file_size(JSON_SHARED_BLOB, SHARED_BLOB, "v15_shared_blob");
-}
-
-/// GMS2.3+ shared blob: a child body nested inside its parent's blob.
+/// A child body nested inside its parent's blob.
 ///
 /// Blob layout: `B +8`, `Exit` (child), `PushI`, `Ret`.
 ///   - parent: spans the whole blob = 16 bytes (the child body is inside it)
-///   - child:  starts at blob offset 4, length 4 (target of the preceding `B`)
+///   - child:  starts at blob offset 4 and has no bytes of its own
 #[test]
 fn shared_blob_code_entries() {
-    let index = ChunkIndex::parse(SHARED_BLOB).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &SHARED_BLOB[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_shared_blob").dw();
+    let code = dw.code().unwrap();
 
-    assert_eq!(code.entries.len(), 2);
+    assert_eq!(code.entries().len(), 2);
 
-    let parent = &code.entries[0];
-    assert_eq!(
-        parent.name.resolve(SHARED_BLOB).unwrap(),
-        "gml_Script_parent"
-    );
-    assert_eq!(parent.length, 16); // whole blob, child body included
-    assert_eq!(parent.locals_count, 0);
+    let parent = &code.entries()[0];
+    assert_eq!(dw.string(parent.name).unwrap(), "gml_Script_parent");
+    assert!(matches!(&parent.body, CodeBody::Root(bytes) if bytes.len() == 16));
+    assert_eq!(code.entry_length(0), Some(16)); // whole blob, child body included
+    assert_eq!(parent.header.unwrap().locals_count, 0);
+    assert_eq!(parent.header.unwrap().offset, 0);
 
-    let child = &code.entries[1];
-    assert_eq!(child.name.resolve(SHARED_BLOB).unwrap(), "gml_Script_child");
-    assert_eq!(child.length, 4); // Exit = 4 bytes
-    assert_eq!(child.locals_count, 0);
-
-    // Parent and child have different bytecode offsets but the same blob.
-    assert_ne!(parent.bytecode_offset, child.bytecode_offset);
-    assert_eq!(child.bytecode_offset, parent.bytecode_offset + 4);
+    let child = &code.entries()[1];
+    assert_eq!(dw.string(child.name).unwrap(), "gml_Script_child");
+    assert!(matches!(child.body, CodeBody::Child));
+    // A child's length field is its root's: the whole blob.
+    assert_eq!(code.entry_length(1), Some(16));
+    assert_eq!(child.header.unwrap().locals_count, 0);
+    assert_eq!(child.header.unwrap().offset, 4);
 }
 
 /// Both shared-blob entries decode and round-trip correctly.
 #[test]
 fn shared_blob_bytecode_decode() {
-    let index = ChunkIndex::parse(SHARED_BLOB).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let code = Code::parse(
-        &SHARED_BLOB[code_abs..code_abs + entry.size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_shared_blob").dw();
+    let code = dw.code().unwrap();
 
     // Parent: B +8, Exit (nested child body), PushI Int16(1), Ret
-    let parent_bc = code.entry_bytecode(0, SHARED_BLOB).unwrap();
+    let parent_bc = code.entry_bytecode(0).unwrap();
     let parent_instrs = decode::decode(parent_bc).unwrap();
     assert_eq!(parent_instrs.len(), 4);
     assert_eq!(parent_instrs[0].opcode, Opcode::B);
@@ -807,328 +1019,404 @@ fn shared_blob_bytecode_decode() {
     assert!(matches!(parent_instrs[2].operand, Operand::Int16(1)));
     assert_eq!(parent_instrs[3].opcode, Opcode::Ret);
 
-    // Child: Exit (the parent's branch skips exactly this range)
-    let child_bc = code.entry_bytecode(1, SHARED_BLOB).unwrap();
+    // Child: starts at the Exit that the parent's branch skips. The model records no
+    // end for it (UMT's child length is the root's), so its bytes run to the end of the
+    // blob, from its offset.
+    let child_bc = code.entry_bytecode(1).unwrap();
+    assert_eq!(child_bc, &parent_bc[4..]);
     let child_instrs = decode::decode(child_bc).unwrap();
-    assert_eq!(child_instrs.len(), 1);
+    assert_eq!(child_instrs.len(), 3);
     assert_eq!(child_instrs[0].opcode, Opcode::Exit);
-    assert_eq!(child_bc, &parent_bc[4..8]);
+    // The Exit alone is the range the parent's branch skips.
+    let exit = encode::encode(&child_instrs[..1]).unwrap();
+    assert_eq!(exit, &parent_bc[4..8]);
 
     // Round-trips
-    let re_parent = datawin::bytecode::encode::encode(&parent_instrs).unwrap();
-    assert_eq!(parent_bc, re_parent.as_slice());
-    let re_child = datawin::bytecode::encode::encode(&child_instrs).unwrap();
-    assert_eq!(child_bc, re_child.as_slice());
+    assert_bytecode_round_trip(code, 0);
+    assert_bytecode_round_trip(code, 1);
 }
 
 // ── v15_simple_chunks ─────────────────────────────────────────────────────────
 
 #[test]
-fn simple_chunks_json_file_size() {
-    check_json_file_size(JSON_SIMPLE_CHUNKS, SIMPLE_CHUNKS, "v15_simple_chunks");
-}
-
-#[test]
 fn simple_chunks_glob() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"GLOB").unwrap();
-    let glob =
-        Glob::parse(&SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
-    assert_eq!(glob.script_ids.len(), 1);
-    assert_eq!(glob.script_ids[0], 0);
+    let fx = fixture!("v15_simple_chunks");
+    let dw = fx.dw();
+    let glob = dw.glob().unwrap().unwrap();
+    assert_eq!(glob.inits.len(), 1);
+    assert_eq!(glob.inits[0].code_id, 0);
 
-    let v: serde_json::Value = serde_json::from_str(JSON_SIMPLE_CHUNKS).unwrap();
-    assert_eq!(json_u64(&v, "/glob/count"), 1);
-    assert_eq!(json_u64(&v, "/glob/script_ids/0"), 0);
+    assert_eq!(fx.u64("/glob/count"), 1);
+    assert_eq!(fx.u64("/glob/script_ids/0"), 0);
 }
 
 #[test]
 fn simple_chunks_lang() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"LANG").unwrap();
-    let lang =
-        Lang::parse(&SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
-    assert_eq!(lang.entry_count, 1);
-    assert_eq!(lang.entries.len(), 1);
-    assert_eq!(
-        lang.entries[0].name.resolve(SIMPLE_CHUNKS).unwrap(),
-        "English"
-    );
-    assert_eq!(lang.entries[0].region.resolve(SIMPLE_CHUNKS).unwrap(), "en");
+    let fx = fixture!("v15_simple_chunks");
+    let dw = fx.dw();
+    let lang = dw.lang().unwrap().unwrap();
 
-    let v: serde_json::Value = serde_json::from_str(JSON_SIMPLE_CHUNKS).unwrap();
-    assert_eq!(json_u64(&v, "/lang/entry_count"), 1);
-    assert_eq!(json_u64(&v, "/lang/count"), 1);
+    assert_eq!(lang.unknown1, 1);
+    let ids: Vec<&str> = lang
+        .entry_ids
+        .iter()
+        .map(|&r| dw.string(r).unwrap())
+        .collect();
+    assert_eq!(ids, ["greeting", "farewell"]);
+    assert_eq!(lang.languages.len(), 2);
+    let language = |i: usize| {
+        let l = &lang.languages[i];
+        (
+            dw.string(l.name).unwrap(),
+            dw.string(l.region).unwrap(),
+            l.entries
+                .iter()
+                .map(|&r| dw.string(r).unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(language(0), ("English", "en", vec!["Hello", "Goodbye"]));
+    assert_eq!(
+        language(1),
+        ("Japanese", "ja", vec!["Konnichiwa", "Sayonara"])
+    );
+
+    assert_eq!(fx.u64("/lang/entry_count"), lang.entry_ids.len() as u64);
+    assert_eq!(fx.u64("/lang/count"), lang.languages.len() as u64);
+    assert_eq!(fx.u64("/lang/_unknown1"), u64::from(lang.unknown1));
 }
 
 #[test]
 fn simple_chunks_shdr() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"SHDR").unwrap();
-    let shdr = Shdr::parse(
-        &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size],
-        SIMPLE_CHUNKS,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let dw = fixture!("v15_simple_chunks").dw();
+    let shdr = dw.shdr().unwrap();
     assert_eq!(shdr.shaders.len(), 1);
     let s = shdr.shaders[0].as_ref().unwrap();
-    let r = |x: datawin::string_table::StringRef| x.resolve(SIMPLE_CHUNKS).unwrap();
+    let r = |x| dw.string(x).unwrap();
     assert_eq!(r(s.name), "shader_name");
-    assert_eq!(s.kind, 0x8000_0001);
+    assert_eq!(s.shader_type, ShaderType::GlslEs);
     assert_eq!(r(s.glsl_es_vertex), "glsl_es_vs");
     assert_eq!(r(s.glsl_es_fragment), "glsl_es_fs");
     assert_eq!(r(s.glsl_vertex), "glsl_vs");
     assert_eq!(r(s.glsl_fragment), "glsl_fs");
     assert_eq!(r(s.hlsl9_vertex), "hlsl9_vs");
     assert_eq!(r(s.hlsl9_fragment), "hlsl9_fs");
+    let attributes: Vec<&str> = s.vertex_attributes.iter().map(|&a| r(a)).collect();
+    assert_eq!(attributes, ["in_Position", "in_Colour"]);
+    assert_eq!(s.version, 2);
+    assert!(s.hlsl11_vertex.is_none() && s.cg_ps3_pixel.is_none());
 }
 
-/// Shader entries under a bytecode version whose layout is unverified are an error.
+/// Shader entries under a bytecode version whose layout no source establishes are an
+/// error (bytecode 13 and below have no PSSL/Cg fields, UndertaleShader.cs:248-256).
 #[test]
-fn shdr_unverified_version_is_error() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"SHDR").unwrap();
-    let chunk = &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size];
-    let err = Shdr::parse(chunk, SIMPLE_CHUNKS, BytecodeVersion(16)).unwrap_err();
-    assert!(err.to_string().contains("unverified"), "{err}");
+fn shdr_bytecode_13_is_unsupported() {
+    let fx = fixture!("v15_simple_chunks");
+    let err = parse_under::<Shdr>(&fx, gms1(13)).unwrap_err();
+    assert!(
+        matches!(err, datawin::Error::Unsupported { chunk: "SHDR", .. }),
+        "{err}"
+    );
 }
 
 #[test]
 fn simple_chunks_bgnd() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"BGND").unwrap();
-    let bgnd = Bgnd::parse(
-        &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size],
-        SIMPLE_CHUNKS,
-    )
-    .unwrap();
+    let dw = fixture!("v15_simple_chunks").dw();
+    let bgnd = dw.bgnd().unwrap();
     assert_eq!(bgnd.backgrounds.len(), 1);
-    assert_eq!(
-        bgnd.backgrounds[0].name.resolve(SIMPLE_CHUNKS).unwrap(),
-        "bg_name"
-    );
-}
-
-#[test]
-fn simple_chunks_seqn() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let entry = index.find(b"SEQN").unwrap();
-    let seqn = Seqn::parse(
-        &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size],
-        SIMPLE_CHUNKS,
-    )
-    .unwrap();
-    assert_eq!(seqn.sequences.len(), 1);
-    assert_eq!(
-        seqn.sequences[0].name.resolve(SIMPLE_CHUNKS).unwrap(),
-        "sequence_name"
-    );
-
-    let v: serde_json::Value = serde_json::from_str(JSON_SIMPLE_CHUNKS).unwrap();
-    assert_eq!(json_u64(&v, "/seqn/version"), 1);
+    let b = bgnd.backgrounds[0].as_ref().unwrap();
+    assert_eq!(dw.string(b.name).unwrap(), "bg_name");
+    assert!(!b.transparent && !b.smooth && !b.preload);
+    assert_eq!(b.texture, None);
+    assert!(b.tileset.is_none());
+    assert!(bgnd.aligned);
 }
 
 #[test]
 fn simple_chunks_chunk_list() {
-    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
-    let magics: Vec<&str> = index.chunks().iter().map(|c| c.magic_str()).collect();
+    let fx = fixture!("v15_simple_chunks");
     assert_eq!(
-        magics,
-        ["GEN8", "STRG", "GLOB", "LANG", "SHDR", "BGND", "SEQN"]
+        fx.magics(),
+        ["GEN8", "STRG", "GLOB", "LANG", "SHDR", "BGND"]
     );
+}
+
+// ── v17_seqn ──────────────────────────────────────────────────────────────────
+
+/// A SEQN chunk makes the file GameMaker 2.3; it has the GameMaker 2 GEN8 tail and 16-byte
+/// chunk alignment.
+#[test]
+fn seqn_file_is_gamemaker_2_3() {
+    let fx = fixture!("v17_seqn");
+    let dw = fx.dw();
+    let v = dw.version().unwrap();
+    assert_eq!(v.bytecode, BytecodeVersion(17));
+    assert_eq!(runtime(v), (2, 3, 0, 0));
+    assert_eq!(fx.form().chunk_alignment, 16);
+    assert!(dw.gen8().unwrap().gms2.is_some());
+    assert_eq!(fx.magics(), ["GEN8", "STRG", "SEQN"]);
+}
+
+#[test]
+fn seqn_sequence() {
+    let fx = fixture!("v17_seqn");
+    let dw = fx.dw();
+    let seqn = dw.seqn().unwrap().unwrap();
+    assert!(!seqn.empty_chunk);
+    assert_eq!(seqn.sequences.len(), 1);
+    let s = seqn.sequences[0].as_ref().unwrap();
+    assert_eq!(dw.string(s.name.unwrap()).unwrap(), "sequence_name");
+    assert_eq!(s.playback, PlaybackType::LOOP);
+    assert_eq!(s.playback_speed, 30.0);
+    assert_eq!(s.playback_speed_type, AnimSpeedType::FRAMES_PER_SECOND);
+    assert_eq!(s.length, 60.0);
+    assert_eq!((s.origin_x, s.origin_y), (0, 0));
+    assert_eq!(s.volume, 1.0);
+    assert!(s.size.is_none());
+    assert!(s.broadcast_messages.is_empty());
+    assert!(s.tracks.is_empty());
+    assert!(s.function_ids.is_empty());
+    assert!(s.moments.is_empty());
+
+    assert_eq!(fx.u64("/seqn/version"), 1);
+    assert_eq!(fx.u64("/seqn/count"), 1);
+    assert_eq!(
+        fx.u64("/seqn/_entries/0/_playback"),
+        u64::from(s.playback.0)
+    );
+}
+
+/// The version word is 1; SEQN refuses another (UndertaleChunks.cs:2508-2509).
+#[test]
+fn seqn_version_word_other_than_one_is_error() {
+    let fx = fixture!("v17_seqn");
+    let index = fx.index();
+    let e = index.find(b"SEQN").unwrap();
+    let mut bytes = fx.bin.to_vec();
+    // The chunk content starts 4-aligned, so the version word is its first.
+    assert_eq!(e.data_offset() % 4, 0);
+    bytes[e.data_offset()..e.data_offset() + 4].copy_from_slice(&2u32.to_le_bytes());
+    let err = Form::parse(&bytes).unwrap_err();
+    assert!(err.to_string().contains("SEQN"), "{err}");
 }
 
 // ── v15_sond_audo ─────────────────────────────────────────────────────────────
 
 #[test]
-fn sond_audo_json_file_size() {
-    check_json_file_size(JSON_SOND_AUDO, SOND_AUDO, "v15_sond_audo");
-}
-
-#[test]
 fn sond_audo_sond() {
-    let index = ChunkIndex::parse(SOND_AUDO).unwrap();
-    let entry = index.find(b"SOND").unwrap();
-    let sond = Sond::parse(
-        &SOND_AUDO[entry.data_offset()..entry.data_offset() + entry.size],
-        SOND_AUDO,
-    )
-    .unwrap();
+    let fx = fixture!("v15_sond_audo");
+    let dw = fx.dw();
+    // The build is Undertale's, 1539, for which the built-in audio group is 0.
+    assert_eq!(runtime(dw.version().unwrap()), (1, 0, 0, 1539));
+    assert_eq!(dw.version().unwrap().builtin_sound_group_id(), 0);
 
+    let sond = dw.sond().unwrap();
     assert_eq!(sond.sounds.len(), 1);
-    let s = &sond.sounds[0];
-    assert_eq!(s.name.resolve(SOND_AUDO).unwrap(), "explosion");
-    assert_eq!(s.flags, 0);
-    assert_eq!(s.type_name.resolve(SOND_AUDO).unwrap(), ".wav");
-    assert_eq!(s.file_name.resolve(SOND_AUDO).unwrap(), "explosion.wav");
+    let s = sond.sounds[0].as_ref().unwrap();
+    assert_eq!(dw.string(s.name.unwrap()).unwrap(), "explosion");
+    assert_eq!(s.flags, FLAG_REGULAR);
+    assert_eq!(dw.string(s.type_name.unwrap()).unwrap(), ".wav");
+    assert_eq!(dw.string(s.file_name.unwrap()).unwrap(), "explosion.wav");
     assert_eq!(s.effects, 0);
     assert!((s.volume - 1.0).abs() < 1e-6);
     assert!((s.pitch - 1.0).abs() < 1e-6);
-    assert_eq!(s.group_id, -1);
+    assert_eq!(s.group, SoundGroup::AudioGroup(0));
+    assert_eq!(s.group_id(), Some(0));
     assert_eq!(s.audio_id, 0);
+    assert_eq!(s.audio_length, None);
 
-    let v: serde_json::Value = serde_json::from_str(JSON_SOND_AUDO).unwrap();
-    assert_eq!(json_u64(&v, "/sond/count"), 1);
-    assert_eq!(json_u64(&v, "/sond/entries/0/flags"), 0);
-    assert_eq!(json_u64(&v, "/sond/entries/0/audio_id"), 0);
+    assert_eq!(fx.u64("/sond/count"), 1);
+    assert_eq!(fx.u64("/sond/entries/0/flags"), u64::from(FLAG_REGULAR));
+    assert_eq!(fx.i64("/sond/entries/0/group_id"), 0);
+    assert_eq!(fx.u64("/sond/entries/0/audio_id"), 0);
 }
 
 #[test]
 fn sond_audo_audo() {
-    let index = ChunkIndex::parse(SOND_AUDO).unwrap();
-    let entry = index.find(b"AUDO").unwrap();
-    let audo_abs = entry.data_offset();
-    let audo = Audo::parse(&SOND_AUDO[audo_abs..audo_abs + entry.size], audo_abs).unwrap();
+    let fx = fixture!("v15_sond_audo");
+    let dw = fx.dw();
+    let audo = dw.audo().unwrap();
 
     assert_eq!(audo.entries.len(), 1);
-    assert_eq!(audo.entries[0].length, 4);
+    let audio = audo.audio_data(0).unwrap();
+    // A mono 16-bit PCM WAV with eight samples.
+    assert_eq!(audio.len(), 44 + 16);
+    assert_eq!(&audio[..4], b"RIFF");
+    assert_eq!(&audio[8..12], b"WAVE");
+    assert_eq!(&audio[36..40], b"data");
+    assert_eq!(u32::from_le_bytes(audio[40..44].try_into().unwrap()), 16);
 
-    // Audio data is 4 zero bytes.
-    let audio = audo.audio_data(0, SOND_AUDO).unwrap();
-    assert_eq!(audio.len(), 4);
-    assert_eq!(audio, &[0u8, 0, 0, 0]);
-
-    let v: serde_json::Value = serde_json::from_str(JSON_SOND_AUDO).unwrap();
-    assert_eq!(json_u64(&v, "/audo/count"), 1);
-    assert_eq!(json_u64(&v, "/audo/entries/0/length"), 4);
+    assert_eq!(fx.u64("/audo/count"), 1);
+    assert_eq!(fx.u64("/audo/entries/0/length"), audio.len() as u64);
 }
 
 // ── v15_sprt_tpag_txtr ────────────────────────────────────────────────────────
 
 #[test]
-fn sprt_tpag_txtr_json_file_size() {
-    check_json_file_size(JSON_SPRT_TPAG_TXTR, SPRT_TPAG_TXTR, "v15_sprt_tpag_txtr");
-}
-
-#[test]
 fn sprt_tpag_txtr_txtr() {
-    let index = ChunkIndex::parse(SPRT_TPAG_TXTR).unwrap();
-    let entry = index.find(b"TXTR").unwrap();
-    let txtr = Txtr::parse(
-        &SPRT_TPAG_TXTR[entry.data_offset()..entry.data_offset() + entry.size],
-        SPRT_TPAG_TXTR,
-    )
-    .unwrap();
+    let fx = fixture!("v15_sprt_tpag_txtr");
+    let dw = fx.dw();
+    let txtr = dw.txtr().unwrap();
 
-    // 2 GMS1-format entries (pointer spacing = 8, not > 12 → is_gms2=false)
+    // Two GameMaker Studio 1 entries: no mips, no group slot, embedded PNG pages.
     assert_eq!(txtr.textures.len(), 2);
-    assert!(txtr.textures[0].gms2_fields.is_none());
-    assert!(txtr.textures[1].gms2_fields.is_none());
-    // data_offset values encoded in the fixture (0xDEAD and 0xBEEF)
-    assert_eq!(txtr.textures[0].data_offset, 0xDEAD);
-    assert_eq!(txtr.textures[1].data_offset, 0xBEEF);
+    for (i, (side, name)) in [(16u16, "page 0"), (8, "page 1")].into_iter().enumerate() {
+        let t = &txtr.textures[i];
+        assert_eq!(t.scaled, 0, "{name}");
+        assert!(
+            t.generated_mips.is_none() && t.group_slot.is_none(),
+            "{name}"
+        );
+        let TextureData::Embedded(TextureImage::Png(png)) = &t.data else {
+            panic!("{name} is an embedded PNG");
+        };
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR width and height.
+        assert_eq!(
+            u32::from_be_bytes(png[16..20].try_into().unwrap()),
+            u32::from(side)
+        );
+        assert_eq!(
+            u32::from_be_bytes(png[20..24].try_into().unwrap()),
+            u32::from(side)
+        );
+        assert_eq!(
+            fx.u64(&format!("/txtr/_entries/{i}/_image_bytes")),
+            png.len() as u64
+        );
+    }
+    assert_eq!(fx.u64("/txtr/count"), 2);
 }
 
 #[test]
 fn sprt_tpag_txtr_tpag() {
-    let index = ChunkIndex::parse(SPRT_TPAG_TXTR).unwrap();
-    let entry = index.find(b"TPAG").unwrap();
-    let tpag = Tpag::parse(
-        &SPRT_TPAG_TXTR[entry.data_offset()..entry.data_offset() + entry.size],
-        SPRT_TPAG_TXTR,
-    )
-    .unwrap();
+    let fx = fixture!("v15_sprt_tpag_txtr");
+    let dw = fx.dw();
+    let tpag = dw.tpag().unwrap();
 
     assert_eq!(tpag.items.len(), 1);
-    let item = &tpag.items[0];
+    let item = tpag.items[0].as_ref().unwrap();
+    assert_eq!(item.source_x, 0);
+    assert_eq!(item.source_y, 0);
     assert_eq!(item.source_width, 16);
     assert_eq!(item.source_height, 16);
+    assert_eq!(item.target_x, 0);
+    assert_eq!(item.target_y, 0);
+    assert_eq!(item.target_width, 16);
+    assert_eq!(item.target_height, 16);
     assert_eq!(item.render_width, 16);
     assert_eq!(item.render_height, 16);
     assert_eq!(item.texture_page_id, 0);
+    assert!(!tpag.padded_to_4);
 
-    let v: serde_json::Value = serde_json::from_str(JSON_SPRT_TPAG_TXTR).unwrap();
-    assert_eq!(json_u64(&v, "/tpag/count"), 1);
-    assert_eq!(json_u64(&v, "/tpag/entries/0/render_width"), 16);
-    assert_eq!(json_u64(&v, "/tpag/entries/0/texture_page_id"), 0);
+    assert_eq!(fx.u64("/tpag/count"), 1);
+    assert_eq!(fx.u64("/tpag/entries/0/render_width"), 16);
+    assert_eq!(fx.u64("/tpag/entries/0/texture_page_id"), 0);
 }
 
 #[test]
 fn sprt_tpag_txtr_sprt() {
-    let index = ChunkIndex::parse(SPRT_TPAG_TXTR).unwrap();
-    let entry = index.find(b"SPRT").unwrap();
-    let sprt = Sprt::parse(
-        &SPRT_TPAG_TXTR[entry.data_offset()..entry.data_offset() + entry.size],
-        SPRT_TPAG_TXTR,
-    )
-    .unwrap();
+    let fx = fixture!("v15_sprt_tpag_txtr");
+    let dw = fx.dw();
+    let sprt = dw.sprt().unwrap();
 
     assert_eq!(sprt.sprites.len(), 1);
-    let s = &sprt.sprites[0];
-    assert_eq!(s.name.resolve(SPRT_TPAG_TXTR).unwrap(), "spr_player");
+    let s = sprt.sprites[0].as_ref().unwrap();
+    assert_eq!(dw.string(s.name).unwrap(), "spr_player");
     assert_eq!(s.width, 16);
     assert_eq!(s.height, 16);
+    assert_eq!((s.bbox_left, s.bbox_right), (0, 16));
+    assert_eq!((s.bbox_bottom, s.bbox_top), (16, 0));
+    assert_eq!(s.sep_masks, SepMaskType::AxisAlignedRect);
     assert_eq!(s.origin_x, 8);
     assert_eq!(s.origin_y, 8);
-    assert_eq!(s.tpag_indices.len(), 1);
-    // tpag_indices stores absolute file offsets; the TPAG entry is at data_offset+8.
-    let tpag_entry = index.find(b"TPAG").unwrap();
-    let expected_tpag_abs = (tpag_entry.data_offset() + 8) as u32;
-    assert_eq!(s.tpag_indices[0], expected_tpag_abs);
+    let SpriteBody::Plain(frames) = &s.body else {
+        panic!("a GameMaker Studio 1 sprite is plain");
+    };
+    // The frame is TPAG item 0: the reference is the item's index, whatever its address.
+    assert_eq!(frames.tpag_indices, [Some(0)]);
+    assert_eq!(frames.masks, [vec![0xFF; 32]]);
 
-    let v: serde_json::Value = serde_json::from_str(JSON_SPRT_TPAG_TXTR).unwrap();
-    assert_eq!(json_u64(&v, "/sprt/count"), 1);
-    assert_eq!(json_u64(&v, "/sprt/entries/0/width"), 16);
-    assert_eq!(json_u64(&v, "/sprt/entries/0/tpag_count"), 1);
+    // The pointer in the file is the address of that item.
+    let cx = dw.cx().unwrap();
+    let item = cx.object_address(b"TPAG", 0).unwrap();
+    let index = fx.index();
+    assert_eq!(
+        item as usize,
+        index.find(b"TPAG").unwrap().data_offset() + 8 // after the count and one pointer
+    );
+
+    assert_eq!(fx.u64("/sprt/count"), 1);
+    assert_eq!(fx.u64("/sprt/entries/0/width"), 16);
+    assert_eq!(fx.u64("/sprt/entries/0/tpag_count"), 1);
 }
 
 // ── v15_optn ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn optn_json_file_size() {
-    check_json_file_size(JSON_OPTN, OPTN, "v15_optn");
-}
-
-#[test]
 fn optn_parse() {
-    let index = ChunkIndex::parse(OPTN).unwrap();
-    let entry = index.find(b"OPTN").unwrap();
-    let optn = Optn::parse(&OPTN[entry.data_offset()..entry.data_offset() + entry.size]).unwrap();
+    let fx = fixture!("v15_optn");
+    let dw = fx.dw();
+    let optn = dw.optn().unwrap();
 
-    assert_eq!(optn.flags, 0);
+    assert_eq!(
+        optn.format,
+        OptnFormat::Modern {
+            shader_extension_version: 2
+        }
+    );
+    assert_eq!(
+        optn.info,
+        OptionsFlags::INTERPOLATE_PIXELS | OptionsFlags::USE_NEW_AUDIO
+    );
+    assert_eq!(optn.scale, -1);
+    assert_eq!(optn.load_alpha, 255);
+    assert_eq!(optn.back_image, None);
     assert_eq!(optn.constants.len(), 1);
-    assert_eq!(optn.constants[0].name.resolve(OPTN).unwrap(), "my_const");
-    assert_eq!(optn.constants[0].value.resolve(OPTN).unwrap(), "42");
+    assert_eq!(dw.string(optn.constants[0].name).unwrap(), "my_const");
+    assert_eq!(dw.string(optn.constants[0].value).unwrap(), "42");
 
-    let v: serde_json::Value = serde_json::from_str(JSON_OPTN).unwrap();
-    assert_eq!(json_u64(&v, "/optn/flags"), 0);
-    assert_eq!(json_u64(&v, "/optn/constant_count"), 1);
+    // The first word of the chunk is `int.MinValue`, which the Kaitai spec reads as `flags`.
+    assert_eq!(fx.u64("/optn/flags"), 0x8000_0000);
+    let index = fx.index();
+    let start = index.find(b"OPTN").unwrap().data_offset();
+    assert_eq!(
+        u64::from(u32::from_le_bytes(
+            fx.bin[start..start + 4].try_into().unwrap()
+        )),
+        fx.u64("/optn/flags")
+    );
+    assert_eq!(fx.u64("/optn/constant_count"), 1);
+    // ... and the constant count is at byte 60.
+    assert_eq!(
+        u32::from_le_bytes(fx.bin[start + 60..start + 64].try_into().unwrap()),
+        1
+    );
 }
 
 // ── v15_font ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn font_json_file_size() {
-    check_json_file_size(JSON_FONT, FONT_FIXTURE, "v15_font");
-}
-
-#[test]
 fn font_parse() {
-    let index = ChunkIndex::parse(FONT_FIXTURE).unwrap();
-    let entry = index.find(b"FONT").unwrap();
-    let font = Font::parse(
-        &FONT_FIXTURE[entry.data_offset()..entry.data_offset() + entry.size],
-        entry.data_offset(),
-        FONT_FIXTURE,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let fx = fixture!("v15_font");
+    let dw = fx.dw();
+    let font = dw.font().unwrap();
 
     assert_eq!(font.fonts.len(), 1);
-    let f = &font.fonts[0];
-    assert_eq!(f.name.resolve(FONT_FIXTURE).unwrap(), "fnt_main");
-    assert_eq!(f.display_name.resolve(FONT_FIXTURE).unwrap(), "Arial");
-    assert_eq!(f.size, 12);
+    let f = font.fonts[0].as_ref().unwrap();
+    assert_eq!(dw.string(f.name).unwrap(), "fnt_main");
+    assert_eq!(dw.string(f.display_name).unwrap(), "Arial");
+    assert_eq!(f.size, FontSize::Integer(12));
     assert!(!f.bold);
     assert!(!f.italic);
     assert_eq!(f.range_start, 32);
     assert_eq!(f.charset, 0);
     assert_eq!(f.antialias, 2);
     assert_eq!(f.range_end, 127);
-    assert_eq!(f.tpag_ptr, 0);
+    assert_eq!(f.texture, None);
     assert!((f.scale_x - 1.0).abs() < 1e-6);
     assert!((f.scale_y - 1.0).abs() < 1e-6);
+    assert!(f.ascender_offset.is_none() && f.ascender.is_none());
 
     assert_eq!(f.glyphs.len(), 1);
     let g = &f.glyphs[0];
@@ -1139,37 +1427,34 @@ fn font_parse() {
     assert_eq!(g.height, 12);
     assert_eq!(g.shift, 9);
     assert_eq!(g.offset, 0);
+    assert!(g.kerning.is_empty());
 
-    let v: serde_json::Value = serde_json::from_str(JSON_FONT).unwrap();
-    assert_eq!(json_u64(&v, "/font/count"), 1);
-    assert_eq!(json_u64(&v, "/font/entries/0/size"), 12);
-    assert_eq!(json_u64(&v, "/font/entries/0/glyph_count"), 1);
-    assert_eq!(json_u64(&v, "/font/entries/0/glyphs/0/character"), 65);
+    // Before 2024.14 the chunk ends with 512 bytes of padding, which the model keeps
+    // as the default table when it is UndertaleModTool's.
+    let index = fx.index();
+    let chunk = index.find(b"FONT").unwrap();
+    assert!(chunk.size > datawin::chunks::font::PADDING_LEN);
+
+    assert_eq!(fx.u64("/font/count"), 1);
+    assert_eq!(fx.u64("/font/entries/0/size"), 12);
+    assert_eq!(fx.u64("/font/entries/0/glyph_count"), 1);
+    assert_eq!(fx.u64("/font/entries/0/glyphs/0/character"), 65);
 }
 
 // ── v15_objt ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn objt_json_file_size() {
-    check_json_file_size(JSON_OBJT, OBJT_FIXTURE, "v15_objt");
-}
-
-#[test]
 fn objt_parse() {
-    let index = ChunkIndex::parse(OBJT_FIXTURE).unwrap();
-    let entry = index.find(b"OBJT").unwrap();
-    let objt = Objt::parse(
-        &OBJT_FIXTURE[entry.data_offset()..entry.data_offset() + entry.size],
-        OBJT_FIXTURE,
-        BytecodeVersion(15),
-    )
-    .unwrap();
+    let fx = fixture!("v15_objt");
+    let dw = fx.dw();
+    let objt = dw.objt().unwrap();
 
     assert_eq!(objt.objects.len(), 1);
-    let o = &objt.objects[0];
-    assert_eq!(o.name.resolve(OBJT_FIXTURE).unwrap(), "obj_player");
+    let o = objt.objects[0].as_ref().unwrap();
+    assert_eq!(dw.string(o.name).unwrap(), "obj_player");
     assert_eq!(o.sprite_index, 0);
     assert!(o.visible);
+    assert!(o.managed.is_none());
     assert!(!o.solid);
     assert_eq!(o.depth, 0);
     assert!(!o.persistent);
@@ -1177,38 +1462,35 @@ fn objt_parse() {
     assert_eq!(o.mask_index, -1);
     assert!(!o.physics_enabled);
     assert!(!o.physics_sensor);
+    assert_eq!(o.physics_shape, PhysicsShape::Box);
+    assert!((o.physics_density - 0.5).abs() < f32::EPSILON);
+    assert!((o.physics_restitution - 0.1).abs() < f32::EPSILON);
+    assert_eq!(o.physics_group, 0);
+    assert!((o.physics_linear_damping - 0.1).abs() < f32::EPSILON);
+    assert!((o.physics_angular_damping - 0.1).abs() < f32::EPSILON);
+    assert!((o.physics_friction - 0.2).abs() < f32::EPSILON);
     assert_eq!(o.physics_vertices.len(), 0);
     assert!(!o.physics_kinematic);
     assert!(o.physics_awake);
     assert_eq!(o.events.len(), 0);
 
-    let v: serde_json::Value = serde_json::from_str(JSON_OBJT).unwrap();
-    assert_eq!(json_u64(&v, "/objt/count"), 1);
-    assert_eq!(json_u64(&v, "/objt/entries/0/sprite_index"), 0);
-    assert_eq!(json_u64(&v, "/objt/entries/0/event_type_count"), 0);
+    assert_eq!(fx.u64("/objt/count"), 1);
+    assert_eq!(fx.u64("/objt/entries/0/sprite_index"), 0);
+    assert_eq!(fx.u64("/objt/entries/0/event_type_count"), 0);
 }
 
 // ── v15_room ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn room_json_file_size() {
-    check_json_file_size(JSON_ROOM, ROOM_FIXTURE, "v15_room");
-}
-
-#[test]
 fn room_parse() {
-    let index = ChunkIndex::parse(ROOM_FIXTURE).unwrap();
-    let entry = index.find(b"ROOM").unwrap();
-    let room = Room::parse(
-        &ROOM_FIXTURE[entry.data_offset()..entry.data_offset() + entry.size],
-        ROOM_FIXTURE,
-    )
-    .unwrap();
+    let fx = fixture!("v15_room");
+    let dw = fx.dw();
+    let room = dw.room().unwrap();
 
     assert_eq!(room.rooms.len(), 1);
-    let r = &room.rooms[0];
-    assert_eq!(r.name.resolve(ROOM_FIXTURE).unwrap(), "rm_main");
-    assert_eq!(r.caption.resolve(ROOM_FIXTURE).unwrap(), "");
+    let r = room.rooms[0].as_ref().unwrap();
+    assert_eq!(dw.string(r.name).unwrap(), "rm_main");
+    assert_eq!(dw.string(r.caption.unwrap()).unwrap(), "");
     assert_eq!(r.width, 640);
     assert_eq!(r.height, 480);
     assert_eq!(r.speed, 60);
@@ -1217,38 +1499,22 @@ fn room_parse() {
     assert!(r.draw_background_color);
     assert_eq!(r.creation_code_id, -1);
     assert_eq!(r.flags, 0);
+    assert!(r.backgrounds.is_empty() && r.views.is_empty() && r.tiles.is_empty());
     assert_eq!(r.objects.len(), 0);
     assert!(!r.physics_world);
     assert!((r.physics_gravity_x - 0.0).abs() < 1e-6);
     assert!((r.physics_gravity_y - 10.0).abs() < 1e-6);
+    assert!((r.physics_pixels_to_meters - 0.1).abs() < 1e-6);
+    assert!(r.layers.is_none() && r.sequences.is_none());
 
-    let v: serde_json::Value = serde_json::from_str(JSON_ROOM).unwrap();
-    assert_eq!(json_u64(&v, "/room/count"), 1);
-    assert_eq!(json_u64(&v, "/room/entries/0/width"), 640);
-    assert_eq!(json_u64(&v, "/room/entries/0/height"), 480);
-    assert_eq!(json_u64(&v, "/room/entries/0/speed"), 60);
-    assert_eq!(json_u64(&v, "/room/entries/0/object_count"), 0);
+    assert_eq!(fx.u64("/room/count"), 1);
+    assert_eq!(fx.u64("/room/entries/0/width"), 640);
+    assert_eq!(fx.u64("/room/entries/0/height"), 480);
+    assert_eq!(fx.u64("/room/entries/0/speed"), 60);
+    assert_eq!(fx.u64("/room/entries/0/object_count"), 0);
 }
 
-/// A nested body not preceded by a `b` instruction is a hard error, not a guess.
-#[test]
-fn shared_blob_child_without_skip_branch_is_error() {
-    let mut bin = SHARED_BLOB.to_vec();
-    let index = ChunkIndex::parse(&bin).unwrap();
-    let entry = index.find(b"CODE").unwrap();
-    let code_abs = entry.data_offset();
-    let size = entry.size;
-    // Entry 0's blob starts right after the 4+2*4 byte list and 20-byte header.
-    let blob = code_abs + 12 + 20;
-    bin[blob + 3] = Opcode::Exit as u8; // overwrite the `B` at blob offset 0
-    let err = Code::parse(
-        &bin[code_abs..code_abs + size],
-        code_abs,
-        BytecodeVersion(15),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("not preceded by a `b`"), "{err}");
-}
+// ── Errors ────────────────────────────────────────────────────────────────────
 
 /// A null entry in a non-nullable pointer list is a hard error, not an entry at offset 0.
 #[test]
@@ -1257,100 +1523,131 @@ fn pointer_list_null_entry_is_error() {
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect();
-    let err = datawin::cursor::Cursor::new(&bytes)
-        .read_pointer_list()
-        .unwrap_err();
+    let err = Cursor::new(&bytes).read_pointer_list("TEST").unwrap_err();
     assert!(err.to_string().contains("entry 1"), "{err}");
 }
 
-static EXTN_V15: &[u8] = include_bytes!("fixtures/v15_extn.bin");
-static EXTN_V17: &[u8] = include_bytes!("fixtures/v17_extn.bin");
-static JSON_EXTN_V15: &str = include_str!("fixtures/v15_extn.json");
-static JSON_EXTN_V17: &str = include_str!("fixtures/v17_extn.json");
-
-fn parse_extn_fixture(bin: &[u8], bc: u8) -> datawin::Result<datawin::chunks::extn::Extn> {
-    let index = ChunkIndex::parse(bin).unwrap();
-    let entry = index.find(b"EXTN").unwrap();
-    let off = entry.data_offset();
-    datawin::chunks::extn::Extn::parse(&bin[off..off + entry.size], off, bin, BytecodeVersion(bc))
-}
-
-#[test]
-fn extn_json_file_sizes() {
-    check_json_file_size(JSON_EXTN_V15, EXTN_V15, "v15_extn");
-    check_json_file_size(JSON_EXTN_V17, EXTN_V17, "v17_extn");
-}
+// ── v15_extn / v17_extn ───────────────────────────────────────────────────────
 
 /// Both verified entry layouts decode to the same extension.
 #[test]
 fn extn_parse_both_layouts() {
-    use datawin::chunks::extn::ExtArgType;
-    for (bin, bc) in [(EXTN_V15, 15), (EXTN_V17, 17)] {
-        let extn = parse_extn_fixture(bin, bc).unwrap();
-        assert_eq!(extn.extensions.len(), 1);
-        let e = &extn.extensions[0];
-        assert_eq!(e.name.resolve(bin).unwrap(), "MyExt");
-        assert_eq!(e.class_name.resolve(bin).unwrap(), "");
+    for fx in [fixture!("v15_extn"), fixture!("v17_extn")] {
+        let dw = fx.dw();
+        let extn = dw.extn().unwrap().unwrap();
+        assert_eq!(extn.extensions.len(), 1, "{}", fx.name);
+        let e = extn.extensions[0].as_ref().unwrap();
+        assert_eq!(dw.string(e.name).unwrap(), "MyExt");
+        assert_eq!(dw.string(e.folder_name).unwrap(), "");
+        assert_eq!(dw.string(e.class_name).unwrap(), "");
         assert_eq!(e.includes.len(), 1);
-        let inc = &e.includes[0];
-        assert_eq!(inc.filename.resolve(bin).unwrap(), "my.dll");
-        assert_eq!(inc.kind, 1);
+        let inc = e.includes[0].as_ref().unwrap();
+        assert_eq!(dw.string(inc.filename).unwrap(), "my.dll");
+        assert_eq!(inc.kind, ExtKind::Dll);
         assert_eq!(inc.functions.len(), 1);
-        let f = &inc.functions[0];
-        assert_eq!(f.name.resolve(bin).unwrap(), "my_fn");
-        assert_eq!(f.external_name.resolve(bin).unwrap(), "my_native");
+        let f = inc.functions[0].as_ref().unwrap();
+        assert_eq!(dw.string(f.name).unwrap(), "my_fn");
+        assert_eq!(dw.string(f.external_name).unwrap(), "my_native");
+        assert_eq!(f.id, 1);
+        assert_eq!(f.kind, 11);
         assert_eq!(f.return_type, ExtArgType::Real);
         assert_eq!(f.args, vec![ExtArgType::String]);
+        assert_eq!(fx.u64("/extn/count"), 1);
+        assert_eq!(fx.u64("/extn/_entries/0/_includes/0/kind"), 1);
     }
 }
 
-/// The BC17 option list decodes in file order; the BC15 layout has none.
+/// The versions the two layouts belong to: the oldest layout is a GameMaker Studio 1 file's
+/// with no product id block; the one with the version string and options is 2023.4, which
+/// no field of the file states and EXTN's probes find (the FEAT chunk makes it 2022.8
+/// first), and has a product id block per extension.
+#[test]
+fn extn_layouts_and_their_versions() {
+    let v15 = fixture!("v15_extn");
+    let dw = v15.dw();
+    let v = dw.version().unwrap();
+    assert_eq!(v.bytecode, BytecodeVersion(15));
+    assert_eq!(runtime(v), (1, 0, 0, 0));
+    let extn = dw.extn().unwrap().unwrap();
+    assert!(extn.product_id_data.is_empty());
+    assert!(extn.extensions[0].as_ref().unwrap().version.is_none());
+
+    let v17 = fixture!("v17_extn");
+    let dw = v17.dw();
+    let v = dw.version().unwrap();
+    assert_eq!(v.bytecode, BytecodeVersion(17));
+    assert_eq!(runtime(v), (2023, 4, 0, 0));
+    assert_eq!(v.branch, Branch::Lts2022);
+    assert_eq!(v17.magics(), ["GEN8", "EXTN", "FEAT", "STRG"]);
+    let extn = dw.extn().unwrap().unwrap();
+    assert_eq!(extn.product_id_data, [[0u8; 16]]);
+    let e = extn.extensions[0].as_ref().unwrap();
+    assert_eq!(dw.string(e.version.unwrap()).unwrap(), "1.0.0");
+    assert_eq!(v17.str("/extn/_entries/0/_version"), "1.0.0");
+    assert!(v15.at("/extn/_entries/0/_version").is_null());
+}
+
+/// The 2023.4 option list decodes in file order; the oldest layout has none.
 #[test]
 fn extn_options() {
-    use datawin::chunks::extn::ExtOptionKind;
-    let v15 = parse_extn_fixture(EXTN_V15, 15).unwrap();
-    assert!(v15.extensions[0].options.is_empty());
+    let dw = fixture!("v15_extn").dw();
+    let extn = dw.extn().unwrap().unwrap();
+    assert!(extn.extensions[0].as_ref().unwrap().options.is_empty());
 
-    let extn = parse_extn_fixture(EXTN_V17, 17).unwrap();
-    let options = &extn.extensions[0].options;
+    let dw = fixture!("v17_extn").dw();
+    let extn = dw.extn().unwrap().unwrap();
+    let options = &extn.extensions[0].as_ref().unwrap().options;
     assert_eq!(options.len(), 2);
-    assert_eq!(options[0].name.resolve(EXTN_V17).unwrap(), "appID");
-    assert_eq!(options[0].value.resolve(EXTN_V17).unwrap(), "MTIzNDU=");
-    assert_eq!(options[0].kind, ExtOptionKind::String);
-    assert_eq!(options[1].name.resolve(EXTN_V17).unwrap(), "debug");
-    assert_eq!(options[1].value.resolve(EXTN_V17).unwrap(), "MA==");
-    assert_eq!(options[1].kind, ExtOptionKind::Boolean);
+    let (a, d) = (options[0].unwrap(), options[1].unwrap());
+    assert_eq!(dw.string(a.name).unwrap(), "appID");
+    assert_eq!(dw.string(a.value).unwrap(), "MTIzNDU=");
+    assert_eq!(a.kind, ExtOptionKind::String);
+    assert_eq!(dw.string(d.name).unwrap(), "debug");
+    assert_eq!(dw.string(d.value).unwrap(), "MA==");
+    assert_eq!(d.kind, ExtOptionKind::Boolean);
 }
 
 /// An option kind other than Boolean/Number/String is an error, not a guess.
 #[test]
 fn extn_unknown_option_kind_is_error() {
-    let extn = parse_extn_fixture(EXTN_V17, 17).unwrap();
-    let first = &extn.extensions[0].options[0];
-    // The option struct is `name, value, kind` (u32 each); find it and corrupt the kind.
-    let mut needle = first.name.0.to_le_bytes().to_vec();
-    needle.extend_from_slice(&first.value.0.to_le_bytes());
-    let at = EXTN_V17
+    let fx = fixture!("v17_extn");
+    let dw = fx.dw();
+    let cx = dw.cx().unwrap();
+    let extn = dw.extn().unwrap().unwrap();
+    let first = extn.extensions[0].as_ref().unwrap().options[0].unwrap();
+    // The option struct is `name, value, kind` (u32 each), the first two being string
+    // pointers; find it and corrupt the kind.
+    let mut needle = cx
+        .string_address(first.name)
+        .unwrap()
+        .to_le_bytes()
+        .to_vec();
+    needle.extend_from_slice(&cx.string_address(first.value).unwrap().to_le_bytes());
+    let at = fx
+        .bin
         .windows(needle.len())
         .position(|w| w == needle.as_slice())
         .unwrap()
         + needle.len();
-    let mut bytes = EXTN_V17.to_vec();
+    let mut bytes = fx.bin.to_vec();
     bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
-    let err = parse_extn_fixture(&bytes, 17).unwrap_err();
+    let err = Form::parse(&bytes).unwrap_err();
     assert!(err.to_string().contains("option kind 9"), "{err}");
 }
 
 /// Decoding one layout's bytes as the other is caught, not silently accepted.
 #[test]
 fn extn_wrong_layout_is_error() {
-    assert!(parse_extn_fixture(EXTN_V17, 15).is_err());
-    assert!(parse_extn_fixture(EXTN_V15, 17).is_err());
-}
-
-/// Entries under a bytecode version whose layout is unverified are an error.
-#[test]
-fn extn_unverified_version_is_error() {
-    let err = parse_extn_fixture(EXTN_V15, 16).unwrap_err();
-    assert!(err.to_string().contains("unverified"), "{err}");
+    let v15 = fixture!("v15_extn");
+    let v17 = fixture!("v17_extn");
+    let gms2 = FormatVersion::new(
+        BytecodeVersion(17),
+        RuntimeVersion::new(2023, 4, 0, 0),
+        Branch::Lts2022,
+    );
+    assert!(parse_under::<Extn>(&v17, gms1(15)).is_err());
+    assert!(parse_under::<Extn>(&v15, gms2).is_err());
+    // Under their own versions both parse.
+    assert!(parse_under::<Extn>(&v15, gms1(15)).is_ok());
+    assert!(parse_under::<Extn>(&v17, gms2).is_ok());
 }
