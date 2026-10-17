@@ -119,7 +119,7 @@ impl Frontend for GameMakerFrontend {
         // Intern the GameRuntime type up front; needed before the builtins loop
         // so the stateful-stub _rt-param injection below can reference it.
         let rt_type_id = mb.intern_type("GameRuntime");
-        let rt_ty = Type::Instance(rt_type_id);
+        let rt_ty = Type::Instance(rt_type_id, vec![]);
 
         register_gml_builtins(&mut mb, rt_type_id)?;
 
@@ -160,7 +160,7 @@ impl Frontend for GameMakerFrontend {
                 "@@NewGMLObject@@".to_string(),
                 FunctionSig {
                     params: vec![],
-                    return_ty: Type::Instance(gml_object_id),
+                    return_ty: Type::Instance(gml_object_id, vec![]),
                     ..Default::default()
                 },
             )?);
@@ -1467,7 +1467,7 @@ fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(
         mb.module_mut().functions[fid]
             .sig
             .params
-            .insert(0, Type::Instance(rt_type_id));
+            .insert(0, Type::Instance(rt_type_id, vec![]));
     }
     Ok(())
 }

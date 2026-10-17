@@ -35,7 +35,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
     source: &Path,
 ) -> Result<(), CoreError> {
     let runtime_fids: HashSet<FuncId> = module.runtime_registry.values().copied().collect();
-    let rt_ty = module.runtime_type_id.map(Type::Instance);
+    let rt_ty = module.runtime_type_id.map(|id| Type::Instance(id, vec![]));
 
     let is_implemented = |fid: FuncId| -> bool {
         let f = &module.functions[fid];
@@ -165,9 +165,9 @@ pub(crate) mod tests {
     #[test]
     fn ir_body_runtime_stateful_and_declared_functions_are_accepted() {
         let mut mb = ModuleBuilder::new("t");
-        let rt_ty = Type::Instance(mb.intern_type("GameRuntime"));
+        let rt_ty = Type::Instance(mb.intern_type("GameRuntime"), vec![]);
         mb.module_mut().runtime_type_id = Some(match &rt_ty {
-            Type::Instance(id) => *id,
+            Type::Instance(id, _) => *id,
             _ => unreachable!(),
         });
         mb.register_runtime("with_body".to_string(), void_sig())
@@ -225,14 +225,15 @@ pub(crate) mod tests {
     pub(crate) fn gml_module() -> (Module, HashSet<FuncId>) {
         let mut mb = ModuleBuilder::new("t");
         let rt_type_id = mb.intern_type("GameRuntime");
-        let rt_ty = Type::Instance(rt_type_id);
+        let rt_ty = Type::Instance(rt_type_id, vec![]);
         crate::register_gml_builtins(&mut mb, rt_type_id).unwrap();
         let mut declared: HashSet<FuncId> =
             crate::register_gml_syscall_intrinsics(mb.module_mut(), rt_ty)
                 .unwrap()
                 .into_iter()
                 .collect();
-        crate::register_gml_operator_builtins(mb.module_mut(), Type::Instance(rt_type_id)).unwrap();
+        crate::register_gml_operator_builtins(mb.module_mut(), Type::Instance(rt_type_id, vec![]))
+            .unwrap();
         let mut module = mb.build();
         declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
         crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();

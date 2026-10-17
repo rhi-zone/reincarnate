@@ -325,15 +325,15 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let foo_id = mb.intern_type("Foo");
         let sig = FunctionSig {
-            params: vec![Type::Instance(foo_id)],
-            return_ty: Type::Instance(foo_id),
+            params: vec![Type::Instance(foo_id, vec![])],
+            return_ty: Type::Instance(foo_id, vec![]),
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         // cast() produces NullableCoerce kind.
-        let cast = fb.cast(p, Type::Instance(foo_id));
+        let cast = fb.cast(p, Type::Instance(foo_id, vec![]));
         fb.ret(Some(cast));
 
         mb.add_function(fb.build()).unwrap();

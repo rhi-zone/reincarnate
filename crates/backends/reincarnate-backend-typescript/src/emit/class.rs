@@ -180,7 +180,7 @@ pub(super) fn emit_function(
             })?;
         // Runtime types are pre-interned by intern_runtime_types() in emit_module_to_string/dir.
         let rt_ty = find_type_id(module_types, rt_type_name)
-            .map(Type::Instance)
+            .map(|id| Type::Instance(id, vec![]))
             .ok_or_else(|| {
                 CoreError::Project(format!(
                     "runtime type `{rt_type_name}` is not interned in the module's type arena"

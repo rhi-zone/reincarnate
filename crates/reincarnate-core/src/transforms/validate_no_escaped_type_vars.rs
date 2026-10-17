@@ -57,6 +57,7 @@ fn contains_nonpersistable_typevar(ty: &Type) -> bool {
         Type::Option(inner) => contains_nonpersistable_typevar(inner),
         Type::Tuple(elems) => elems.iter().any(contains_nonpersistable_typevar),
         Type::Union(variants) => variants.iter().any(contains_nonpersistable_typevar),
+        Type::Instance(_, args) => args.iter().any(contains_nonpersistable_typevar),
         Type::Function(sig) => {
             sig.params.iter().any(contains_nonpersistable_typevar)
                 || contains_nonpersistable_typevar(&sig.return_ty)
@@ -75,7 +76,6 @@ fn contains_nonpersistable_typevar(ty: &Type) -> bool {
         | Type::UInt(_)
         | Type::Float(_)
         | Type::String
-        | Type::Instance(_)
         | Type::ClassRef(_)
         | Type::Value => false,
     }
@@ -346,5 +346,38 @@ mod tests {
         });
         let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
         assert!(locations.iter().any(|l| l.contains("leaky_global")));
+    }
+
+    /// An InferVar inside the type arguments of an `Instance` is a leak, in a
+    /// signature as much as anywhere else.
+    #[test]
+    fn infervar_in_instance_type_arguments_is_an_error() {
+        let mut mb = ModuleBuilder::new("test");
+        let boxed = mb.intern_type("Box");
+        let sig = FunctionSig {
+            params: vec![Type::Instance(boxed, vec![Type::Float(64)])],
+            return_ty: Type::Instance(boxed, vec![Type::Array(Box::new(mb.fresh_var()))]),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("generic_fn", sig, Visibility::Private, mb.type_vars());
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+        let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
+        assert!(
+            locations.iter().any(|l| l.contains("generic_fn")),
+            "{locations:?}"
+        );
+
+        let mut mb = ModuleBuilder::new("test");
+        let boxed = mb.intern_type("Box");
+        let sig = FunctionSig {
+            params: vec![Type::Instance(boxed, vec![Type::Float(64)])],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("ok_fn", sig, Visibility::Private, mb.type_vars());
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+        ValidateNoEscapedTypeVars.apply(mb.build(), None).unwrap();
     }
 }

@@ -40,7 +40,7 @@ static GML_MODULE: std::sync::LazyLock<Module> = std::sync::LazyLock::new(|| {
     use reincarnate_core::ir::module::Module;
     let mut m = Module::new("test_gml".to_string());
     let rt_type_id = m.intern_type("GameRuntime");
-    let rt_ty = reincarnate_core::ir::ty::Type::Instance(rt_type_id);
+    let rt_ty = reincarnate_core::ir::ty::Type::Instance(rt_type_id, vec![]);
     crate::register_gml_syscall_intrinsics(&mut m, rt_ty.clone()).unwrap();
     crate::register_gml_operator_builtins(&mut m, rt_ty).unwrap();
     m
@@ -104,7 +104,7 @@ fn make_ctx<'a>(
         user_func_names: &EMPTY_USER_FUNC_NAMES,
         // Tests use a dummy GameRuntime TypeId (0); the type is only used for
         // signature construction and will not be validated against a real module.
-        rt_ty: reincarnate_core::ir::ty::Type::Instance(TypeId::new(0)),
+        rt_ty: reincarnate_core::ir::ty::Type::Instance(TypeId::new(0), vec![]),
         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,
         gms23_constructor_names: &EMPTY_GMS23_CONSTRUCTOR_NAMES,
     }
@@ -761,7 +761,7 @@ fn test_call_opcode_emits_ir_call() {
     // `call_named("show_debug_message", ...)` can resolve it to a FuncId.
     let mut call_module = Module::new("test_call".to_string());
     let rt_type_id_call = call_module.intern_type("GameRuntime");
-    let rt_ty_call = reincarnate_core::ir::ty::Type::Instance(rt_type_id_call);
+    let rt_ty_call = reincarnate_core::ir::ty::Type::Instance(rt_type_id_call, vec![]);
     crate::register_gml_syscall_intrinsics(&mut call_module, rt_ty_call).unwrap();
     call_module
         .register_runtime(

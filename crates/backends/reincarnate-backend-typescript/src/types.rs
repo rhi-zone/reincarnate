@@ -56,14 +56,25 @@ pub fn ts_type_id(
 
 /// Map an IR [`Type`] to its TypeScript representation.
 ///
-/// For `Type::Instance(id)`, `module_types` is required to resolve the type name.
+/// For `Type::Instance`, `module_types` is required to resolve the type name.
 /// Use [`ts_type`] in contexts where `Instance` is guaranteed not to appear.
 pub fn ts_type_with_module(
     ty: &Type,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
 ) -> Result<String, CoreError> {
     Ok(match ty {
-        Type::Instance(id) => ts_type_id(*id, module_types)?,
+        Type::Instance(id, args) => {
+            let name = ts_type_id(*id, module_types)?;
+            if args.is_empty() {
+                name
+            } else {
+                let args = args
+                    .iter()
+                    .map(|a| ts_type_with_module(a, module_types))
+                    .collect::<Result<Vec<_>, CoreError>>()?;
+                format!("{name}<{}>", args.join(", "))
+            }
+        }
         // Recurse into composite types so nested Instance(id) references are resolved.
         Type::Array(elem) => format!("{}[]", ts_type_paren_with_module(elem, module_types)?),
         Type::Option(inner) => {
@@ -146,11 +157,9 @@ pub fn ts_type(ty: &Type) -> Result<String, CoreError> {
                 .collect::<Result<Vec<_>, CoreError>>()?;
             format!("[{}]", parts.join(", "))
         }
-        Type::Instance(id) => {
-            return Err(CoreError::Project(format!(
-                "Type::Instance({id:?}) printed without module_types; use ts_type_with_module"
-            )))
-        }
+        Type::Instance(id, _) => return Err(CoreError::Project(format!(
+            "Type::Instance({id:?}, vec![]) printed without module_types; use ts_type_with_module"
+        ))),
         Type::ClassRef(id) => {
             return Err(CoreError::Project(format!(
                 "Type::ClassRef({id:?}) has no defined TypeScript type"
@@ -219,7 +228,17 @@ pub fn ts_type_with_names_and_module(
     module_types: &PrimaryMap<TypeId, TypeDecl>,
 ) -> Result<String, CoreError> {
     match ty {
-        Type::Instance(id) => instance_name_with_names(*id, class_names, module_types),
+        Type::Instance(id, args) => {
+            let name = instance_name_with_names(*id, class_names, module_types)?;
+            if args.is_empty() {
+                return Ok(name);
+            }
+            let args = args
+                .iter()
+                .map(|a| ts_type_with_names_and_module(a, class_names, module_types))
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            Ok(format!("{name}<{}>", args.join(", ")))
+        }
         _ => ts_type_with_names(ty, class_names),
     }
 }
@@ -244,4 +263,91 @@ fn ts_type_paren(ty: &Type) -> Result<String, CoreError> {
         Type::Option(_) | Type::Function(_) | Type::Union(_) => format!("({})", ts_type(ty)?),
         _ => ts_type(ty)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reincarnate_core::ir::builder::ModuleBuilder;
+
+    #[test]
+    fn instance_without_args_prints_its_name() {
+        let mut mb = ModuleBuilder::new("t");
+        let monster = mb.intern_type("Monster");
+        let module = mb.build();
+        assert_eq!(
+            ts_type_with_module(&Type::Instance(monster, vec![]), &module.types).unwrap(),
+            "Monster"
+        );
+    }
+
+    #[test]
+    fn instance_args_print_in_angle_brackets() {
+        let mut mb = ModuleBuilder::new("t");
+        let boxed = mb.intern_type("Box");
+        let pair = mb.intern_type("Pair");
+        let module = mb.build();
+        let ty = Type::Instance(
+            pair,
+            vec![
+                Type::Float(64),
+                Type::Instance(boxed, vec![Type::Array(Box::new(Type::String))]),
+            ],
+        );
+        assert_eq!(
+            ts_type_with_module(&ty, &module.types).unwrap(),
+            "Pair<number, Box<string[]>>"
+        );
+        assert_eq!(
+            ts_type_with_names_and_module(&ty, &HashMap::new(), &module.types).unwrap(),
+            "Pair<number, Box<string[]>>"
+        );
+        // An argument is wrapped like any other type constructor operand.
+        let arr = Type::Array(Box::new(Type::Instance(boxed, vec![Type::Bool])));
+        assert_eq!(
+            ts_type_with_module(&arr, &module.types).unwrap(),
+            "Box<boolean>[]"
+        );
+        let union_arg = Type::Instance(
+            boxed,
+            vec![Type::Union(vec![Type::String, Type::Float(64)])],
+        );
+        assert_eq!(
+            ts_type_with_module(&union_arg, &module.types).unwrap(),
+            "Box<string | number>"
+        );
+    }
+
+    #[test]
+    fn disambiguated_class_names_apply_to_generic_instances() {
+        let mut mb = ModuleBuilder::new("t");
+        let boxed = mb.intern_type("a::Box");
+        let module = mb.build();
+        let names: HashMap<String, String> = [("a::Box".to_string(), "a_Box".to_string())].into();
+        let ty = Type::Instance(boxed, vec![Type::Bool]);
+        assert_eq!(
+            ts_type_with_names_and_module(&ty, &names, &module.types).unwrap(),
+            "a_Box<boolean>"
+        );
+    }
+
+    #[test]
+    fn unresolved_variable_inside_args_is_an_error() {
+        let mut mb = ModuleBuilder::new("t");
+        let boxed = mb.intern_type("Box");
+        let var = mb.fresh_var();
+        let module = mb.build();
+        let err = ts_type_with_module(&Type::Instance(boxed, vec![var]), &module.types)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("InferVar"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn instance_without_module_is_an_error_even_with_args() {
+        let mut mb = ModuleBuilder::new("t");
+        let boxed = mb.intern_type("Box");
+        let _ = mb.build();
+        assert!(ts_type(&Type::Instance(boxed, vec![Type::Bool])).is_err());
+    }
 }

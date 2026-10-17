@@ -20,7 +20,7 @@ pub fn collect_stateful_runtime_names(module: &Module) -> std::collections::BTre
     let Some(rt_tid) = module.runtime_type_id else {
         return Default::default();
     };
-    let rt_ty = Type::Instance(rt_tid);
+    let rt_ty = Type::Instance(rt_tid, vec![]);
     module
         .runtime_registry
         .iter()

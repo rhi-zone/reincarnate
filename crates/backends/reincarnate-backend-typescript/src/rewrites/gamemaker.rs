@@ -536,7 +536,7 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
             use_instanceof,
         } => {
             // GML: all objects are class instances — use `instanceof` for Instance checks.
-            if matches!(ty, reincarnate_core::ir::ty::Type::Instance(_)) {
+            if matches!(ty, reincarnate_core::ir::ty::Type::Instance(..)) {
                 *use_instanceof = true;
             }
             rewrite_expr(inner, event_name)?

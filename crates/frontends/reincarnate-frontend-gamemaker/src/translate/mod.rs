@@ -307,13 +307,16 @@ fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig 
         let self_ty = ctx
             .class_name
             .and_then(|name| ctx.instance_types.get(name).copied())
-            .map_or_else(|| ctx.type_vars.fresh_var(), Type::Instance);
+            .map_or_else(
+                || ctx.type_vars.fresh_var(),
+                |id| Type::Instance(id, vec![]),
+            );
         params.push(self_ty);
         defaults.push(None);
     }
     if ctx.has_other {
         // `other` is always a GML object instance (e.g. collision partner).
-        let other_ty = Type::Instance(ctx.gml_object_type_id);
+        let other_ty = Type::Instance(ctx.gml_object_type_id, vec![]);
         params.push(other_ty);
         defaults.push(None);
     }
@@ -863,7 +866,7 @@ fn run_translation_loop(
                     fb.name_value(counter_slot, "_with_i".to_string());
                     let i_init = fb.const_float(0.0);
                     fb.store(counter_slot, i_init);
-                    let gml_obj_ty = Type::Instance(ctx.gml_object_type_id);
+                    let gml_obj_ty = Type::Instance(ctx.gml_object_type_id, vec![]);
                     let self_slot = fb.alloc(gml_obj_ty.clone());
                     fb.name_value(self_slot, "_with_self".to_string());
                     let body_insts = &instructions[inst_idx + 1..popenv_idx];
@@ -872,7 +875,7 @@ fn run_translation_loop(
                         let outer_self_ty = ctx
                             .class_name
                             .and_then(|n| ctx.instance_types.get(n).copied())
-                            .map(Type::Instance)
+                            .map(|id| Type::Instance(id, vec![]))
                             .unwrap_or_else(|| fb.fresh_var());
                         let other_slot = fb.alloc(outer_self_ty);
                         fb.name_value(other_slot, "_with_other".to_string());
@@ -946,7 +949,7 @@ fn run_translation_loop(
                         .classref_types
                         .get(class_name.as_str())
                         .copied()
-                        .map(Type::Instance)
+                        .map(|id| Type::Instance(id, vec![]))
                         .ok_or_else(|| {
                             format!("{func_name}: with-target class {class_name} is not in OBJT")
                         })?;
@@ -970,7 +973,7 @@ fn run_translation_loop(
                         let outer_self_ty = ctx
                             .class_name
                             .and_then(|n| ctx.instance_types.get(n).copied())
-                            .map(Type::Instance)
+                            .map(|id| Type::Instance(id, vec![]))
                             .unwrap_or_else(|| fb.fresh_var());
                         let other_slot = fb.alloc(outer_self_ty);
                         fb.name_value(other_slot, "_with_other".to_string());

@@ -740,7 +740,7 @@ pub(super) fn collect_type_refs_from_function(
             // TypeCheck emits `isType()` — runtime value reference, collected
             // separately so circular imports can be detected and late-bound.
             Op::TypeCheck(_, ty) => {
-                let is_struct_or_enum = matches!(ty, Type::Instance(_) | Type::ClassRef(_));
+                let is_struct_or_enum = matches!(ty, Type::Instance(..) | Type::ClassRef(_));
                 if is_struct_or_enum {
                     collect_type_ref(
                         ty,
@@ -779,7 +779,7 @@ pub(super) fn collect_type_refs_from_function(
                 )?;
             }
             Op::Cast(_, ty, kind) => {
-                let is_struct_or_enum = matches!(ty, Type::Instance(_) | Type::ClassRef(_));
+                let is_struct_or_enum = matches!(ty, Type::Instance(..) | Type::ClassRef(_));
                 if is_struct_or_enum && *kind == CastKind::NullableCoerce {
                     // NullableCoerce needs runtime constructor — collected separately
                     // so circular imports can be detected and late-bound.
@@ -1092,7 +1092,7 @@ pub(super) fn collect_type_ref(
     match ty {
         // Instance(id) is the canonical IR form after normalize_struct_types.
         // Look up the name directly without constructing an intermediate Struct.
-        Type::Instance(id) => {
+        Type::Instance(id, args) => {
             let named = module_types
                 .get(*id)
                 .ok_or_else(|| invalid_type_id(self_name, *id))?;
@@ -1101,6 +1101,20 @@ pub(super) fn collect_type_ref(
                     name,
                     self_name,
                     self_ts_name,
+                    registry,
+                    external_imports,
+                    refs,
+                    ext_refs,
+                )?;
+            }
+            // The type arguments are printed beside the name, so they need
+            // their own imports.
+            for arg in args {
+                collect_type_ref(
+                    arg,
+                    self_name,
+                    self_ts_name,
+                    module_types,
                     registry,
                     external_imports,
                     refs,
@@ -1257,13 +1271,16 @@ pub(super) fn collect_global_type_imports(
     refs: &mut BTreeSet<String>,
 ) {
     match ty {
-        Type::Instance(id) => {
+        Type::Instance(id, args) => {
             if let Some(named) = module_types.get(*id) {
                 if let Some(name) = named.name() {
                     if let Some(entry) = registry.lookup(name) {
                         refs.insert(entry.short_name.clone());
                     }
                 }
+            }
+            for arg in args {
+                collect_global_type_imports(arg, module_types, registry, refs);
             }
         }
         Type::ClassRef(id) => {
@@ -1312,6 +1329,20 @@ pub(super) fn collect_global_type_imports(
     }
 }
 
+/// Insert the short name of `id`'s declaration, if it has one.
+fn collect_struct_name(
+    id: TypeId,
+    module_types: &PrimaryMap<TypeId, TypeDecl>,
+    refs: &mut BTreeSet<String>,
+) {
+    if let Some(named) = module_types.get(id) {
+        if let Some(name) = named.name() {
+            let short = name.rsplit("::").next().unwrap_or(name);
+            refs.insert(short.to_string());
+        }
+    }
+}
+
 /// Collect ALL struct/enum short names referenced by a type, regardless of registry membership.
 /// Used to detect runtime types (e.g. `GMLObject`) that are not in the emitted class registry.
 pub(super) fn collect_all_struct_names(
@@ -1320,14 +1351,13 @@ pub(super) fn collect_all_struct_names(
     refs: &mut BTreeSet<String>,
 ) {
     match ty {
-        Type::Instance(id) | Type::ClassRef(id) => {
-            if let Some(named) = module_types.get(*id) {
-                if let Some(name) = named.name() {
-                    let short = name.rsplit("::").next().unwrap_or(name);
-                    refs.insert(short.to_string());
-                }
+        Type::Instance(id, args) => {
+            collect_struct_name(*id, module_types, refs);
+            for arg in args {
+                collect_all_struct_names(arg, module_types, refs);
             }
         }
+        Type::ClassRef(id) => collect_struct_name(*id, module_types, refs),
         Type::Array(inner) | Type::Option(inner) => {
             collect_all_struct_names(inner, module_types, refs);
         }

@@ -1598,7 +1598,7 @@ fn type_check_struct_uses_is_type() {
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
-        let check = fb.type_check(x, Type::Instance(monster_id));
+        let check = fb.type_check(x, Type::Instance(monster_id, vec![]));
         fb.ret(Some(check));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1619,13 +1619,13 @@ fn cast_struct_uses_as_type() {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
             params: vec![Type::Value],
-            return_ty: Type::Instance(monster_id),
+            return_ty: Type::Instance(monster_id, vec![]),
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
-        let casted = fb.cast(x, Type::Instance(monster_id));
+        let casted = fb.cast(x, Type::Instance(monster_id, vec![]));
         fb.ret(Some(casted));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1756,13 +1756,13 @@ fn coerce_struct_emits_ts_assertion() {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
             params: vec![Type::Value],
-            return_ty: Type::Instance(monster_id),
+            return_ty: Type::Instance(monster_id, vec![]),
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
-        let coerced = fb.coerce(x, Type::Instance(monster_id));
+        let coerced = fb.coerce(x, Type::Instance(monster_id, vec![]));
         fb.ret(Some(coerced));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1783,15 +1783,15 @@ fn redundant_astype_eliminated() {
     let out = build_and_emit(|mb| {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
-            params: vec![Type::Instance(monster_id)],
-            return_ty: Type::Instance(monster_id),
+            params: vec![Type::Instance(monster_id, vec![])],
+            return_ty: Type::Instance(monster_id, vec![]),
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         // Cast to same type — should be eliminated by linear lowering.
-        let casted = fb.cast(x, Type::Instance(monster_id));
+        let casted = fb.cast(x, Type::Instance(monster_id, vec![]));
         fb.ret(Some(casted));
         mb.add_function(fb.build()).unwrap();
     });
@@ -2450,4 +2450,52 @@ fn strict_equality_with_null_stays_strict() {
         out.contains("return v0 === null;"),
         "expected `=== null`:\n{out}"
     );
+}
+
+#[test]
+fn generic_instances_print_their_arguments() {
+    let out = build_and_emit(|mb| {
+        let boxed = mb.intern_type("Box");
+        let pair = mb.intern_type("Pair");
+        let sig = FunctionSig {
+            params: vec![
+                Type::Instance(boxed, vec![Type::Float(64)]),
+                Type::Instance(
+                    pair,
+                    vec![Type::String, Type::Instance(boxed, vec![Type::Bool])],
+                ),
+            ],
+            return_ty: Type::Instance(boxed, vec![Type::Float(64)]),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+        let p = fb.param(0);
+        fb.ret(Some(p));
+        mb.add_function(fb.build()).unwrap();
+    });
+    assert!(
+        out.contains("f(v0: Box<number>, v1: Pair<string, Box<boolean>>): Box<number>"),
+        "type arguments must be printed:\n{out}"
+    );
+}
+
+#[test]
+fn global_type_imports_include_type_arguments() {
+    use reincarnate_core::ir::module::TypeDecl;
+    let mut mb = ModuleBuilder::new("test");
+    let boxed = mb.intern_type("Box");
+    let item = mb.intern_type("Item");
+    let module = mb.build();
+    let ty = Type::Instance(
+        boxed,
+        vec![Type::Array(Box::new(Type::Instance(item, vec![])))],
+    );
+    let mut names = std::collections::BTreeSet::new();
+    super::imports::collect_all_struct_names(&ty, &module.types, &mut names);
+    assert_eq!(
+        names.into_iter().collect::<Vec<_>>(),
+        ["Box".to_string(), "Item".to_string()]
+    );
+    // Both are named object types.
+    assert!(matches!(module.types[item], TypeDecl::Object { .. }));
 }

@@ -94,7 +94,7 @@ impl<'a> TypeInterner<'a> {
 
     /// Get or create and return `Type::Instance(id)`.
     pub fn instance(&mut self, name: &str) -> Type {
-        Type::Instance(self.intern(name))
+        Type::Instance(self.intern(name), vec![])
     }
 
     /// Get or create a `TypeDecl::Object` for the static side of a class, and
@@ -555,7 +555,7 @@ impl Module {
     ///
     /// Convenience wrapper around `intern_type`.
     pub fn intern_type_instance(&mut self, name: &str) -> Type {
-        Type::Instance(self.intern_type(name))
+        Type::Instance(self.intern_type(name), vec![])
     }
 
     /// Get or create a static-side `TypeDecl::Object` for a class and return

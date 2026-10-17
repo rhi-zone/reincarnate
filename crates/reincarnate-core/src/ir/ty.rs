@@ -104,12 +104,18 @@ pub enum Type {
     Option(Box<Type>),
     /// Tuple of types.
     Tuple(Vec<Type>),
-    /// Instance of a named type (struct/class or enum), referenced by stable ID.
+    /// Instance of a named type (struct/class or enum), referenced by stable ID,
+    /// with the type arguments of a generic class (type-inference.md section 3).
     ///
     /// This is the canonical interned form used throughout the IR and transforms.
-    /// Enum types are also represented as `Instance(TypeId)` pointing to a
+    /// Enum types are also represented as `Instance(TypeId, [])` pointing to a
     /// `TypeDecl::Enum` entry.
-    Instance(TypeId),
+    ///
+    /// The arguments are empty for a non-generic type. Two instances are equal
+    /// only if their ids and all their arguments are equal (arguments are not
+    /// compared up to subsumption). Nothing yet declares how many arguments a
+    /// `TypeDecl` takes, so the arity of `args` is not checked (TODO.md).
+    Instance(TypeId, Vec<Type>),
     /// Class constructor reference — the class itself, not an instance.
     /// TypeScript: `typeof ClassName`. The TypeId references a `TypeDecl::Object`
     /// entry in `module.types` that describes the static side.
@@ -145,7 +151,7 @@ impl Type {
     pub fn is_reference_type(&self) -> bool {
         matches!(
             self,
-            Type::Array(_) | Type::Map(_, _) | Type::Instance(_) | Type::Coroutine { .. }
+            Type::Array(_) | Type::Map(_, _) | Type::Instance(..) | Type::Coroutine { .. }
         )
     }
 }

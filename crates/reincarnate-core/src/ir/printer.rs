@@ -44,7 +44,20 @@ fn fmt_type(ty: &Type, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             write!(f, ")")
         }
-        Type::Instance(id) => write!(f, "type{}", id.index()),
+        Type::Instance(id, args) => {
+            write!(f, "type{}", id.index())?;
+            if !args.is_empty() {
+                write!(f, "<")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    fmt_type(arg, f)?;
+                }
+                write!(f, ">")?;
+            }
+            Ok(())
+        }
         Type::ClassRef(id) => write!(f, "classref(type{})", id.index()),
         Type::Function(sig) => {
             write!(f, "fn(")?;
@@ -626,6 +639,26 @@ mod tests {
         };
         assert_eq!(print(&a), "tvar0");
         assert_eq!(print(&b), "tvar1");
+    }
+
+    #[test]
+    fn instance_type_arguments_print_in_angle_brackets() {
+        use super::super::ty::TypeId;
+        use crate::entity::EntityRef;
+        struct T<'a>(&'a Type);
+        impl std::fmt::Display for T<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                super::fmt_type(self.0, f)
+            }
+        }
+        let boxed = TypeId::new(3);
+        let plain = Type::Instance(boxed, vec![]);
+        assert_eq!(T(&plain).to_string(), "type3");
+        let nested = Type::Instance(
+            boxed,
+            vec![Type::Float(64), Type::Instance(boxed, vec![Type::String])],
+        );
+        assert_eq!(T(&nested).to_string(), "type3<f64, type3<string>>");
     }
 
     #[test]

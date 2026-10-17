@@ -294,7 +294,7 @@ mod tests {
             .unwrap();
         mb_a.add_global(Global {
             name: "ORIGIN".into(),
-            ty: Type::Instance(point_id),
+            ty: Type::Instance(point_id, vec![]),
             visibility: Visibility::Public,
             mutable: false,
             init: None,

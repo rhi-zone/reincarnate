@@ -279,7 +279,10 @@ pub(super) fn translate_with_body(
     let self_ty = wctx
         .instance_class
         .and_then(|n| instance_types.get(n).copied())
-        .map_or_else(|| wctx.ctx.type_vars.fresh_var(), Type::Instance);
+        .map_or_else(
+            || wctx.ctx.type_vars.fresh_var(),
+            |id| Type::Instance(id, vec![]),
+        );
     let sig = FunctionSig {
         params: vec![self_ty], // _self
         return_ty: Type::Void,
@@ -301,7 +304,10 @@ pub(super) fn translate_with_body(
         .ctx
         .class_name
         .and_then(|n| instance_types.get(n).copied())
-        .map_or_else(|| wctx.ctx.type_vars.fresh_var(), Type::Instance);
+        .map_or_else(
+            || wctx.ctx.type_vars.fresh_var(),
+            |id| Type::Instance(id, vec![]),
+        );
     // Pre-allocate capture types before calling add_capture_params to avoid
     // double-borrowing fb inside the map closure.
     // captured_names[0] is always "_rt" (the runtime handle).

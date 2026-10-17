@@ -1136,7 +1136,7 @@ fn attach_body_ln(module: &mut Module) -> Result<(), CoreError> {
 fn attach_epsilon_comparisons(module: &mut Module) -> Result<(), CoreError> {
     let rt_ty = module
         .runtime_type_id
-        .map(Type::Instance)
+        .map(|id| Type::Instance(id, vec![]))
         .ok_or_else(|| CoreError::Project("runtime bodies: no GameRuntime type".to_string()))?;
     for kind in [
         CmpKind::Eq,

@@ -496,7 +496,7 @@ fn translate_class_method(
                     "{func_name}: class `{name}` has no interned TypeId for its `this` parameter"
                 )
             })?;
-            Type::Instance(id)
+            Type::Instance(id, vec![])
         }
         // Static methods and the static initializer: register 0 is the class/global
         // scope object, which has no declared type.

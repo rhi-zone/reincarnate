@@ -78,6 +78,25 @@ fn print_type_id(cx: &Printer<'_>, id: TypeId) -> String {
     ts_type_id(id, cx.module_types).unwrap_or_else(|e| print_failed(cx, e))
 }
 
+/// Record an error if a runtime test names type arguments.
+///
+/// `instanceof` and `asType` test the class only: the arguments of a generic
+/// class are erased at run time, so no emitted code can verify them. What the
+/// IR means by a check against `Instance(id, args)` with `args` non-empty is
+/// undecided (TODO.md), so this fails rather than testing the class and
+/// dropping the arguments.
+fn reject_erased_args(cx: &Printer<'_>, what: &str, id: TypeId, args: &[Type]) {
+    if args.is_empty() {
+        return;
+    }
+    print_failed(
+        cx,
+        CoreError::Project(format!(
+            "{what} against Type::Instance({id:?}) with type arguments cannot be emitted: the arguments are erased at run time, so only the class could be tested"
+        )),
+    );
+}
+
 /// Unwrap nested `Cast(x, T, Coerce)` when the inner is also a Coerce to the
 /// same type — collapses `String(String(x))` → `String(x)`, etc.
 /// Also unwraps `Call(Var("String"), [x])` / `Call(Var("Number"), [x])` /
@@ -487,7 +506,7 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                         // variable → TS2322.
                         let is_syscall_init = matches!(expr.as_ref(), JsExpr::SystemCall { .. });
                         let is_ts_assertion = matches!(kind, CastKind::NullableCoerce)
-                            && !matches!(ty, Type::Instance(_))
+                            && !matches!(ty, Type::Instance(..))
                             && !is_syscall_init;
                         if cast_ty == ty && is_ts_assertion {
                             let _ = writeln!(
@@ -518,7 +537,7 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                         // SystemCall inits must also NOT be stripped (see above comment).
                         let is_syscall_init = matches!(expr.as_ref(), JsExpr::SystemCall { .. });
                         let is_ts_assertion = matches!(kind, CastKind::NullableCoerce)
-                            && !matches!(ty, Type::Instance(_))
+                            && !matches!(ty, Type::Instance(..))
                             && !is_syscall_init;
                         if is_ts_assertion {
                             // Strip TS assertion, use type annotation + inner expr.
@@ -932,13 +951,14 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
                 // null is a runtime crash in AS3, just as `!` causes a runtime TypeError
                 // in TypeScript. Under strictNullChecks the result type is `T`
                 // (non-nullable) so it is usable in all value contexts.
-                (CastKind::NullableCoerce, Type::Instance(id)) => {
+                (CastKind::NullableCoerce, Type::Instance(id, args)) => {
+                    reject_erased_args(cx, "a checked cast", *id, args);
                     let ts_name = print_type_id(cx, *id);
                     format!("asType({}, {})!", print_expr(cx, inner), ts_name)
                 }
                 // Coerce + Instance → TS assertion (compiler-guaranteed).
-                (CastKind::Coerce, Type::Instance(id)) => {
-                    let ts_name = print_type_id(cx, *id);
+                (CastKind::Coerce, Type::Instance(..)) => {
+                    let ts_name = print_type(cx, ty);
                     format!("{} as {ts_name}", print_expr_operand(cx, inner))
                 }
                 // Coerce + Float → Number(x).
@@ -1149,9 +1169,9 @@ fn needs_parens(expr: &JsExpr) -> bool {
         // parens; `x as T` assertion forms and inline binary operators do.
         JsExpr::Cast { ty, kind, .. } => match (kind, ty) {
             // NullableCoerce + Instance → function call form (asType(x, Foo)!) — no parens needed.
-            (CastKind::NullableCoerce, Type::Instance(_)) => false,
+            (CastKind::NullableCoerce, Type::Instance(..)) => false,
             // Coerce + Instance → `x as Foo` assertion — needs parens as operand.
-            (CastKind::Coerce, Type::Instance(_)) => true,
+            (CastKind::Coerce, Type::Instance(..)) => true,
             // Coerce + Int(32)/UInt(32) → binary expression `(x) | 0` / `(x) >>> 0`.
             // These need parens when used as an operand (binary expr has lower precedence).
             (CastKind::Coerce, Type::Int(32) | Type::UInt(32)) => true,
@@ -1205,7 +1225,8 @@ fn print_type_check(cx: &Printer<'_>, expr: &JsExpr, ty: &Type, use_instanceof: 
         // TypeScript/JavaScript has no `typeof` value for arrays (they report
         // "object"); the only correct check is Array.isArray.
         Type::Array(_) => format!("Array.isArray({operand})"),
-        Type::Instance(id) => {
+        Type::Instance(id, args) => {
+            reject_erased_args(cx, "a type check", *id, args);
             let ts_name = print_type_id(cx, *id);
             if use_instanceof {
                 format!("{operand} instanceof {ts_name}")
@@ -1357,7 +1378,7 @@ mod tests {
         let module = mb.build();
         let cx = &Printer::new(&module.types);
         let expr = JsExpr::Var("v0".into());
-        let result = print_type_check(cx, &expr, &Type::Instance(monster_id), false);
+        let result = print_type_check(cx, &expr, &Type::Instance(monster_id, vec![]), false);
         assert_eq!(
             result, "isType(v0, Monster)",
             "Flash TypeCheck should use isType()"
@@ -1371,7 +1392,7 @@ mod tests {
         let module = mb.build();
         let cx = &Printer::new(&module.types);
         let expr = JsExpr::Var("v0".into());
-        let result = print_type_check(cx, &expr, &Type::Instance(enemy_id), true);
+        let result = print_type_check(cx, &expr, &Type::Instance(enemy_id, vec![]), true);
         assert_eq!(
             result, "v0 instanceof OEnemy",
             "use_instanceof TypeCheck should use instanceof"
@@ -1388,7 +1409,7 @@ mod tests {
         // `needs_parens` must return true for TypeCheck { use_instanceof: true }.
         let tc = JsExpr::TypeCheck {
             expr: Box::new(JsExpr::Var("v0".into())),
-            ty: Type::Instance(enemy_id),
+            ty: Type::Instance(enemy_id, vec![]),
             use_instanceof: true,
         };
         assert!(
@@ -1401,5 +1422,46 @@ mod tests {
             result, "!(v0 instanceof OEnemy)",
             "Not(TypeCheck) must add parens"
         );
+    }
+
+    #[test]
+    fn coerce_to_generic_instance_asserts_the_full_type() {
+        let mut mb = ModuleBuilder::new("test");
+        let boxed = mb.intern_type("Box");
+        let module = mb.build();
+        let cx = &Printer::new(&module.types);
+        let cast = JsExpr::Cast {
+            expr: Box::new(JsExpr::Var("v0".into())),
+            ty: Type::Instance(boxed, vec![Type::Bool]),
+            kind: CastKind::Coerce,
+        };
+        assert_eq!(print_expr(cx, &cast), "v0 as Box<boolean>");
+        assert!(cx.finish().is_ok());
+    }
+
+    /// The arguments of a generic class are erased at run time, so a test or a
+    /// checked cast cannot verify them. Printing only the class would drop them
+    /// silently; it is an error instead.
+    #[test]
+    fn runtime_checks_against_generic_instances_are_errors() {
+        let mut mb = ModuleBuilder::new("test");
+        let boxed = mb.intern_type("Box");
+        let module = mb.build();
+        let generic = Type::Instance(boxed, vec![Type::Bool]);
+        for use_instanceof in [false, true] {
+            let cx = &Printer::new(&module.types);
+            print_type_check(cx, &JsExpr::Var("v0".into()), &generic, use_instanceof);
+            let err = cx.finish().unwrap_err().to_string();
+            assert!(err.contains("erased"), "unexpected error: {err}");
+        }
+        let cx = &Printer::new(&module.types);
+        let cast = JsExpr::Cast {
+            expr: Box::new(JsExpr::Var("v0".into())),
+            ty: generic,
+            kind: CastKind::NullableCoerce,
+        };
+        print_expr(cx, &cast);
+        let err = cx.finish().unwrap_err().to_string();
+        assert!(err.contains("erased"), "unexpected error: {err}");
     }
 }
