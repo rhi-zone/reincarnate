@@ -338,10 +338,35 @@ fn translate_arithmetic_op(
         }
         Opcode::Not => {
             let a = pop(stack, inst)?;
-            // GML `!` always operates on Bool.
-            let r = fb
-                .try_call_named("not_bool", &[a], Type::Bool)
-                .map_err(|e| e.to_string())?;
+            // `Not` is the boolean `!` on a Bool operand and the bitwise `~`
+            // on any other (Underanalyzer `UnaryNode`: `BooleanNot` converts
+            // its operand to Boolean and emits `Not` with that type;
+            // `BitwiseNegate` emits `Not` with the operand's type).
+            let r = match inst.type1 {
+                DataType::Bool => fb
+                    .try_call_named("not_bool", &[a], Type::Bool)
+                    .map_err(|e| e.to_string())?,
+                // 64-bit complement (the manual: every bitwise operation
+                // returns a 64-bit integer).
+                DataType::Int64 => fb
+                    .try_call_named("bitnot_i64", &[a], Type::Int(64))
+                    .map_err(|e| e.to_string())?,
+                // A whole number in the range of a 32-bit integer: its
+                // complement is the same number at 32 and at 64 bits.
+                DataType::Int32 | DataType::Int16 => {
+                    let narrow = fb.coerce(a, Type::Int(32));
+                    let complement = fb
+                        .try_call_named("bitnot_i32", &[narrow], Type::Int(32))
+                        .map_err(|e| e.to_string())?;
+                    fb.coerce(complement, Type::Float(64))
+                }
+                dt => {
+                    return Err(format!(
+                        "{:#x}: Not on a {dt:?} operand (bitwise complement) is not translated: its conversion to 64 bits is not implemented",
+                        inst.offset
+                    ));
+                }
+            };
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -412,8 +437,9 @@ fn variable_operand_error(inst: &Instruction) -> String {
 ///   the stack result type. Emitted code would compute them as f64.
 /// - `Float`: GameMaker-HTML5 has no single-precision type, so no source
 ///   establishes f32 rounding.
-/// - `Int64`: the target represents it as a double (53-bit mantissa), so 64-bit
-///   arithmetic would not be preserved.
+/// - `Int64`: 64-bit arithmetic (wraparound, integer division) is established by
+///   no source, and the core has no 64-bit arithmetic builtin; only the bitwise
+///   operations are translated for it.
 fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
     match dt {
         DataType::Double => Ok("f64"),
@@ -426,7 +452,7 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
             inst.offset, inst.opcode
         )),
         DataType::Int64 => Err(format!(
-            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated: the target represents Int64 as a double",
+            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated: no source establishes its wraparound or division, and the core has no 64-bit arithmetic builtin",
             inst.offset, inst.opcode
         )),
         DataType::Bool => Err(format!(
@@ -457,15 +483,34 @@ fn arith_callee(op: &str, suffix: &str) -> String {
     }
 }
 
-/// Emit a binary bitwise builtin (`bitand`, `bitor`, `bitxor`, `shl`, `shr`)
-/// using the `_i32` core variant, inserting Float(64) ↔ Int(32) coercions when
-/// the GML source type is Real (Float64).
+/// Emit a binary bitwise operation (`bitand`, `bitor`, `bitxor`, `shl`, `shr`).
+///
+/// An instruction with an `Int64` operand type is a 64-bit operation
+/// ([`emit_gml_bitwise_int64`]). Any other is computed at 32 bits, through the
+/// `{op}_i32` core builtins (TODO.md: the manual says every bitwise operation
+/// returns a 64-bit integer, which this path does not honour).
+fn emit_gml_bitwise(
+    fb: &mut FunctionBuilder,
+    inst: &Instruction,
+    op: &str,
+    a: ValueId,
+    b: ValueId,
+) -> Result<ValueId, String> {
+    if inst.type1 == DataType::Int64 || inst.type2 == DataType::Int64 {
+        return emit_gml_bitwise_int64(fb, inst, op, a, b);
+    }
+    let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
+    emit_gml_bitwise_i32(fb, op, a, b, ret_ty)
+}
+
+/// Emit a binary bitwise builtin using the `_i32` core variant, inserting
+/// Float(64) <-> Int(32) coercions when the GML source type is Real (Float64).
 ///
 /// GML performs bitwise operations on Reals via implicit ToInt32 coercion:
 /// `a & b` is semantically `float((int(a)) & (int(b)))`.  The core IR only
 /// provides `{op}_i32` (integer semantics); the coercions are
 /// GML-specific and belong here in the frontend.
-fn emit_gml_bitwise_bin(
+fn emit_gml_bitwise_i32(
     fb: &mut FunctionBuilder,
     op: &str,
     a: ValueId,
@@ -486,6 +531,93 @@ fn emit_gml_bitwise_bin(
     } else {
         r_i
     })
+}
+
+/// An operand of a 64-bit bitwise instruction as an `Int(64)` value.
+///
+/// An `Int64` operand is one already. An `Int32` or `Int16` operand is a whole
+/// number in the range of a 32-bit integer (held in a Real-typed slot), so its
+/// conversion is exact. No other conversion is translated: a `Double`'s
+/// conversion to 64 bits (GameMaker-HTML5 `yyGetInt64`: `Long.fromValue`) is
+/// not implemented (TODO.md), and the rest are only known at run time or are
+/// not numbers.
+fn operand_as_int64(
+    fb: &mut FunctionBuilder,
+    val: ValueId,
+    dt: DataType,
+    inst: &Instruction,
+) -> Result<ValueId, String> {
+    match dt {
+        DataType::Int64 => Ok(val),
+        DataType::Int32 | DataType::Int16 => {
+            let narrow = fb.coerce(val, Type::Int(32));
+            Ok(fb.coerce(narrow, Type::Int(64)))
+        }
+        _ => Err(format!(
+            "{:#x}: {:?} with an Int64 and a {:?} operand is not translated: only an Int32, Int16 or Int64 operand converts to 64 bits exactly",
+            inst.offset, inst.opcode, dt
+        )),
+    }
+}
+
+/// Emit a 64-bit bitwise operation on `Int(64)` operands.
+///
+/// The manual (`Data_Types.htm`) says every bitwise operation returns a 64-bit
+/// integer, and GameMaker-HTML5 computes them with its `Long` class
+/// (`scripts/functions/Function_Maths.js`: `yyfbitand`, `yyfbitor`,
+/// `yyfbitxor`, `yyfbitshiftleft`).
+///
+/// - `bitand`, `bitor`, `bitxor`: the 64-bit builtin of the same name.
+/// - `shl`: a count of 64 or more gives 0 and any other count is masked to 6
+///   bits (`yyfbitshiftleft`: `if (shift >= 64) ret = 0 else shiftLeft`, where
+///   `Long.shiftLeft` masks the count with 63; Underanalyzer
+///   `BinaryChainNode` folds `<<` the same way: `(int)count >= 64 ? 0 : x << (int)count`).
+///   The count is first narrowed to 32 bits, as both do (`yyGetInt32`; the
+///   `(int)` cast). The `>= 64` test is the GML rule and stays here; the
+///   `shl_i64` builtin only masks.
+/// - `shr`: not translated. The sources disagree on a negative left operand
+///   (TODO.md).
+fn emit_gml_bitwise_int64(
+    fb: &mut FunctionBuilder,
+    inst: &Instruction,
+    op: &str,
+    a: ValueId,
+    b: ValueId,
+) -> Result<ValueId, String> {
+    // `Type1` is the right operand, `Type2` the left.
+    let left = operand_as_int64(fb, a, inst.type2, inst)?;
+    let right = operand_as_int64(fb, b, inst.type1, inst)?;
+    match op {
+        "bitand" | "bitor" | "bitxor" => fb
+            .try_call_named(&format!("{op}_i64"), &[left, right], Type::Int(64))
+            .map_err(|e| e.to_string()),
+        "shl" => {
+            // `(int)count`, as the low 32 bits of the count read as signed:
+            // it is at least 64 exactly when those bits, read as unsigned, are
+            // in [64, 2^31).
+            let low_32 = fb.const_int64(0xFFFF_FFFF);
+            let count_bits = fb
+                .try_call_named("bitand_i64", &[right, low_32], Type::Int(64))
+                .map_err(|e| e.to_string())?;
+            let sixty_four = fb.const_int64(64);
+            let at_least_64 = fb.cmp(CmpKind::Ge, count_bits, sixty_four);
+            let sign_bit = fb.const_int64(0x8000_0000);
+            let non_negative = fb.cmp(CmpKind::Lt, count_bits, sign_bit);
+            let too_large = fb
+                .try_call_named("and_bool", &[at_least_64, non_negative], Type::Bool)
+                .map_err(|e| e.to_string())?;
+            let shifted = fb
+                .try_call_named("shl_i64", &[left, right], Type::Int(64))
+                .map_err(|e| e.to_string())?;
+            let zero = fb.const_int64(0);
+            Ok(fb.select(too_large, zero, shifted, Type::Int(64)))
+        }
+        "shr" => Err(format!(
+            "{:#x}: Shr on an Int64 operand is not translated: the sources disagree on the result for a negative left operand (GameMaker-HTML5 gives -5 >> 1 = -2; avmplus-style Long.shiftRight and Underanalyzer's C# give -3)",
+            inst.offset
+        )),
+        _ => Err(format!("{:#x}: {op} is not a 64-bit bitwise operation", inst.offset)),
+    }
 }
 
 // ============================================================
@@ -514,8 +646,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("and_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-                emit_gml_bitwise_bin(fb, "bitand", a, b, ret_ty)?
+                emit_gml_bitwise(fb, inst, "bitand", a, b)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -528,8 +659,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("or_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-                emit_gml_bitwise_bin(fb, "bitor", a, b, ret_ty)?
+                emit_gml_bitwise(fb, inst, "bitor", a, b)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -537,24 +667,21 @@ fn translate_bitwise_cmp_op(
         Opcode::Xor => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "bitxor", a, b, ret_ty)?;
+            let r = emit_gml_bitwise(fb, inst, "bitxor", a, b)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shl => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "shl", a, b, ret_ty)?;
+            let r = emit_gml_bitwise(fb, inst, "shl", a, b)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shr => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "shr", a, b, ret_ty)?;
+            let r = emit_gml_bitwise(fb, inst, "shr", a, b)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -576,9 +703,8 @@ fn translate_bitwise_cmp_op(
             // `Type1` is the right operand, `Type2` the left (Underanalyzer
             // `BytecodeContext.Emit`: `rightType, leftType`); the left operand
             // was pushed first, so it is popped second.
-            let is_real = |dt: DataType| {
-                matches!(dt, DataType::Double | DataType::Int32 | DataType::Int16)
-            };
+            let is_real =
+                |dt: DataType| matches!(dt, DataType::Double | DataType::Int32 | DataType::Int16);
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let r = if is_real(inst.type1) && is_real(inst.type2) {
@@ -1281,6 +1407,14 @@ fn translate_conv_op(
     // have no Variable type — values carry their actual types — so this coerce
     // is a no-op.  Push the source value directly.
     if inst.type2 == DataType::Variable {
+        // A 64-bit integer is a bigint in the target, which does not mix with
+        // the numbers a variable holds, so it is stored as a Real (exact up to
+        // 2^53; the rounding of a larger one is not established, TODO.md).
+        let val = if inst.type1 == DataType::Int64 {
+            fb.coerce(val, Type::Float(64))
+        } else {
+            val
+        };
         let val_size = gml_sizes.get(&val).copied().unwrap_or(4);
         gml_sizes.insert(val, val_size);
         stack.push(val);
@@ -1325,6 +1459,11 @@ fn translate_conv_op(
         DataType::String if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
             fb.coerce(val, Type::String)
         }
+        // To Int64 from a whole number of at most 32 bits: exact.
+        DataType::Int64 if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
+            let narrow = fb.coerce(val, Type::Int(32));
+            fb.coerce(narrow, Type::Int(64))
+        }
         DataType::Int16 | DataType::Int64 | DataType::Bool | DataType::String => {
             return Err(conv_refusal(inst));
         }
@@ -1347,7 +1486,7 @@ fn conv_refusal(inst: &Instruction) -> String {
         }
         (_, DataType::Int16) => "no source defines a conversion to a 16-bit integer",
         (_, DataType::Int64) => {
-            "the target represents Int64 as a double and the 64-bit bitwise operations the compiler follows it with are emitted as 32-bit"
+            "only an Int32 or Int16 source converts to 64 bits exactly; the conversion of a Real (GameMaker-HTML5 yyGetInt64: Long.fromValue, which saturates and maps NaN to 0) is not implemented"
         }
         (DataType::String, _) => {
             "converting a string needs the runner's string-to-number parsing, which is specific to GameMaker-HTML5 (a prefix match of a regular expression)"

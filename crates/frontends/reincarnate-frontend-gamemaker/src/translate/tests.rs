@@ -1487,10 +1487,7 @@ fn test_conv_to_int32() {
             exit_inst(),
         ]);
         assert!(named_calls(&func).is_empty());
-        assert!(!func
-            .insts
-            .values()
-            .any(|i| matches!(i.op, Op::Cast(..))));
+        assert!(!func.insts.values().any(|i| matches!(i.op, Op::Cast(..))));
     }
 }
 
@@ -1543,17 +1540,13 @@ fn test_unestablished_conversions_are_errors() {
         (DataType::Int16, DataType::Int16),
         (DataType::Double, DataType::Int16),
         (DataType::Double, DataType::Int64),
-        (DataType::Int32, DataType::Int64),
+        (DataType::Variable, DataType::Int64),
         (DataType::Double, DataType::String),
         (DataType::Bool, DataType::String),
         (DataType::Bool, DataType::Bool),
     ] {
-        let err = translate_expecting_error(vec![
-            pushi(1),
-            conv_inst(from, to),
-            popz_any(),
-            exit_inst(),
-        ]);
+        let err =
+            translate_expecting_error(vec![pushi(1), conv_inst(from, to), popz_any(), exit_inst()]);
         assert!(
             err.contains(&format!("Conv {from:?} to {to:?} is not translated")),
             "{from:?}->{to:?}: {err}"
@@ -1671,8 +1664,16 @@ fn test_unestablished_arithmetic_operand_pairs_are_errors() {
     for (t1, t2, reason) in [
         (DataType::Int32, DataType::Int32, "wraparound"),
         (DataType::Int16, DataType::Int32, "mixed operand types"),
-        (DataType::Variable, DataType::Double, "Variable-typed operand"),
-        (DataType::Double, DataType::Variable, "Variable-typed operand"),
+        (
+            DataType::Variable,
+            DataType::Double,
+            "Variable-typed operand",
+        ),
+        (
+            DataType::Double,
+            DataType::Variable,
+            "Variable-typed operand",
+        ),
         (DataType::Int64, DataType::Int64, "Int64"),
         (DataType::Int64, DataType::Double, "mixed operand types"),
         (DataType::Float, DataType::Double, "mixed operand types"),
@@ -2034,8 +2035,8 @@ fn test_with_body_self_field_read_uses_iteration_target() {
         &script_names,
         &GML_MODULE.runtime_registry,
     );
-    let (_, extra) = translate_code_entry(&bytecode, "test_with_self", &ctx)
-        .expect("translation failed");
+    let (_, extra) =
+        translate_code_entry(&bytecode, "test_with_self", &ctx).expect("translation failed");
     assert_eq!(extra.len(), 1, "expected the with-body closure");
     let body = &extra[0];
     let object = body
@@ -2053,7 +2054,8 @@ fn test_with_body_self_field_read_uses_iteration_target() {
         "param 0 of a with-body closure is _self"
     );
     assert_eq!(
-        object, self_param,
+        object,
+        self_param,
         "self.hp inside a with-body must read the iteration target (param 0, _self), not {:?}",
         body.value_names.get(&object)
     );
@@ -2082,9 +2084,8 @@ fn test_function_reference_push_is_refused_not_a_float() {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
-    let fn_names: HashMap<u32, String> = [(0, "gml_Script_anon_f".to_string())]
-        .into_iter()
-        .collect();
+    let fn_names: HashMap<u32, String> =
+        [(0, "gml_Script_anon_f".to_string())].into_iter().collect();
     let func_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
@@ -2105,4 +2106,290 @@ fn test_function_reference_push_is_refused_not_a_float() {
         err.contains("gml_Script_anon_f") && err.contains("not translated"),
         "unexpected error: {err}"
     );
+}
+
+// -----------------------------------------------------------------------
+// 64-bit bitwise operations
+// -----------------------------------------------------------------------
+
+fn push_i64(v: i64) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Push,
+        type1: DataType::Int64,
+        type2: DataType::Double,
+        operand: Operand::Int64(v),
+    }
+}
+
+/// A bitwise instruction; `type1` is the right operand's type, `type2` the left's.
+fn bitwise_inst(opcode: Opcode, type1: DataType, type2: DataType) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode,
+        type1,
+        type2,
+        operand: Operand::None,
+    }
+}
+
+/// The result of the one call to the builtin `name` in `func`.
+fn call_result(func: &reincarnate_core::ir::func::Function, name: &str) -> ValueId {
+    let mut found = func.insts.values().filter_map(|i| match &i.op {
+        Op::Call { func: f, .. } if gml_func_name(*f) == name => i.result,
+        _ => None,
+    });
+    let result = found.next().unwrap_or_else(|| panic!("no call to {name}"));
+    assert!(found.next().is_none(), "more than one call to {name}");
+    result
+}
+
+fn int64_const_of(func: &reincarnate_core::ir::func::Function, v: ValueId) -> Option<i64> {
+    func.insts.values().find_map(|i| match (&i.op, i.result) {
+        (Op::Const(Constant::Int64(n)), Some(r)) if r == v => Some(*n),
+        _ => None,
+    })
+}
+
+fn coerce_targets(
+    func: &reincarnate_core::ir::func::Function,
+) -> Vec<reincarnate_core::ir::ty::Type> {
+    use reincarnate_core::ir::inst::CastKind;
+    func.insts
+        .values()
+        .filter_map(|i| match &i.op {
+            Op::Cast(_, ty, CastKind::Coerce) => Some(ty.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `And`, `Or` and `Xor` on two `Int64` operands are the 64-bit builtins: the
+/// operands keep all their bits (a value above 2^32 and one above 2^53), and
+/// the result is an `Int(64)`, not truncated through a 32-bit builtin.
+#[test]
+fn test_int64_and_or_xor_are_64_bit() {
+    use reincarnate_core::ir::ty::Type;
+    for (opcode, builtin) in [
+        (Opcode::And, "bitand_i64"),
+        (Opcode::Or, "bitor_i64"),
+        (Opcode::Xor, "bitxor_i64"),
+    ] {
+        let func = translate_gml(vec![
+            push_i64(0x1234_5678_9ABC_DEF0),
+            push_i64(0x00FF_00FF_00FF_00FF),
+            bitwise_inst(opcode, DataType::Int64, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]);
+        let calls = named_calls(&func);
+        assert_eq!(calls.len(), 1, "{opcode:?}: {calls:?}");
+        assert_eq!(calls[0].0, builtin);
+        assert_eq!(
+            int64_const_of(&func, calls[0].1[0]),
+            Some(0x1234_5678_9ABC_DEF0)
+        );
+        assert_eq!(
+            int64_const_of(&func, calls[0].1[1]),
+            Some(0x00FF_00FF_00FF_00FF)
+        );
+        assert_eq!(func.value_types[call_result(&func, builtin)], Type::Int(64));
+        assert!(coerce_targets(&func).is_empty());
+    }
+}
+
+/// `And Int32 Int64` (the right operand an Int32, the left an Int64 from a
+/// push): the Int64 left operand is not truncated, and the Int32 operand is
+/// widened exactly (ToInt32 of its whole value, then to 64 bits).
+#[test]
+fn test_int32_with_int64_operand_is_computed_at_64_bits() {
+    use reincarnate_core::ir::ty::Type;
+    let func = translate_gml(vec![
+        push_i64(0x1_0000_00FF),
+        pushi(0x0F),
+        bitwise_inst(Opcode::And, DataType::Int32, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "bitand_i64");
+    assert_eq!(int64_const_of(&func, calls[0].1[0]), Some(0x1_0000_00FF));
+    assert_eq!(coerce_targets(&func), vec![Type::Int(32), Type::Int(64)]);
+    assert_eq!(
+        func.value_types[calls[0].1[1]],
+        Type::Int(64),
+        "the Int32 operand is widened to Int(64)"
+    );
+    assert_eq!(
+        func.value_types[call_result(&func, "bitand_i64")],
+        Type::Int(64)
+    );
+
+    // The same with the operands the other way around.
+    let func = translate_gml(vec![
+        pushi(0x0F),
+        push_i64(0x1_0000_00FF),
+        bitwise_inst(Opcode::Or, DataType::Int64, DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "bitor_i64");
+    assert_eq!(func.value_types[calls[0].1[0]], Type::Int(64));
+    assert_eq!(int64_const_of(&func, calls[0].1[1]), Some(0x1_0000_00FF));
+}
+
+/// An operand that does not convert to 64 bits exactly is an error.
+#[test]
+fn test_int64_bitwise_with_a_real_operand_is_an_error() {
+    let err = translate_expecting_error(vec![
+        push_i64(1),
+        push_double(2.5),
+        bitwise_inst(Opcode::And, DataType::Double, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert!(
+        err.contains("only an Int32, Int16 or Int64 operand converts to 64 bits exactly"),
+        "{err}"
+    );
+}
+
+/// `Shl` on `Int64` operands: a count of 64 or more (as a 32-bit integer) gives
+/// 0, any other count is masked to 6 bits by `shl_i64` (GameMaker-HTML5
+/// `yyfbitshiftleft`; Underanalyzer `BinaryChainNode`).
+#[test]
+fn test_int64_shl_has_the_count_rule() {
+    use reincarnate_core::ir::ty::Type;
+    let func = translate_gml(vec![
+        push_i64(1),
+        push_i64(70),
+        bitwise_inst(Opcode::Shl, DataType::Int64, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    let names: Vec<_> = calls.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names,
+        vec![
+            "bitand_i64",
+            "cmp_ge",
+            "cmp_lt",
+            "and_bool",
+            "shl_i64",
+            "select"
+        ]
+    );
+    // The count is narrowed to its low 32 bits, and compared as a signed
+    // 32-bit integer: at least 64 and below 2^31 in the unsigned reading.
+    assert_eq!(int64_const_of(&func, calls[0].1[0]), Some(70));
+    assert_eq!(int64_const_of(&func, calls[0].1[1]), Some(0xFFFF_FFFF));
+    assert_eq!(int64_const_of(&func, calls[1].1[1]), Some(64));
+    assert_eq!(int64_const_of(&func, calls[2].1[1]), Some(0x8000_0000));
+    // The shift receives the whole count (it masks it), and its result is
+    // replaced by 0 when the count is too large.
+    assert_eq!(int64_const_of(&func, calls[4].1[0]), Some(1));
+    assert_eq!(int64_const_of(&func, calls[4].1[1]), Some(70));
+    assert_eq!(int64_const_of(&func, calls[5].1[1]), Some(0));
+    assert_eq!(calls[5].1[2], call_result(&func, "shl_i64"));
+    assert_eq!(
+        func.value_types[call_result(&func, "select")],
+        Type::Int(64)
+    );
+}
+
+/// `Shr` on `Int64` operands is not translated: the sources disagree on a
+/// negative left operand.
+#[test]
+fn test_int64_shr_is_an_error() {
+    let err = translate_expecting_error(vec![
+        push_i64(-5),
+        push_i64(1),
+        bitwise_inst(Opcode::Shr, DataType::Int64, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert!(
+        err.contains("Shr on an Int64 operand is not translated"),
+        "{err}"
+    );
+}
+
+/// `Not` is `!` on a Bool, the 64-bit complement on an Int64 and the
+/// complement of a whole number on an Int32; any other type is an error.
+#[test]
+fn test_not_by_operand_type() {
+    use reincarnate_core::ir::ty::Type;
+    let not = |dt| Instruction {
+        offset: 0,
+        opcode: Opcode::Not,
+        type1: dt,
+        type2: dt,
+        operand: Operand::None,
+    };
+    let func = translate_gml(vec![
+        push_i64(5),
+        not(DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "bitnot_i64");
+    assert_eq!(
+        func.value_types[call_result(&func, "bitnot_i64")],
+        Type::Int(64)
+    );
+
+    let func = translate_gml(vec![pushi(1), not(DataType::Bool), popz_any(), exit_inst()]);
+    assert_eq!(named_calls(&func)[0].0, "not_bool");
+
+    let func = translate_gml(vec![
+        pushi(1),
+        not(DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "bitnot_i32");
+    assert_eq!(coerce_targets(&func), vec![Type::Int(32), Type::Float(64)]);
+
+    let err = translate_expecting_error(vec![
+        push_double(1.5),
+        not(DataType::Double),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert!(err.contains("Not on a Double operand"), "{err}");
+}
+
+/// A whole number converts to `Int64` exactly; a Real does not translate.
+/// An `Int64` converts to a Real (and to a variable, which holds numbers).
+#[test]
+fn test_conv_with_int64() {
+    use reincarnate_core::ir::ty::Type;
+    for from in [DataType::Int32, DataType::Int16] {
+        let func = translate_gml(vec![
+            pushi(1),
+            conv_inst(from, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert_eq!(coerce_targets(&func), vec![Type::Int(32), Type::Int(64)]);
+    }
+    for to in [DataType::Double, DataType::Variable] {
+        let func = translate_gml(vec![
+            push_i64(5_000_000_000),
+            conv_inst(DataType::Int64, to),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert_eq!(
+            coerce_targets(&func),
+            vec![Type::Float(64)],
+            "Int64 to {to:?}"
+        );
+    }
 }
