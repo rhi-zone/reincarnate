@@ -1,18 +1,17 @@
 //! AVM2 class/instance → IR StructDef + method functions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use reincarnate_core::ir::{
-    AbstractMember, ClassDef, Constant, EntryPoint, ExternalImport, FieldDef, Function,
-    FunctionSig, Global, MethodKind, Module, ModuleBuilder, Op, StaticField, StructDef, Type,
-    TypeId, Visibility,
+    AbstractMember, ClassDef, Constant, EntryPoint, FieldDef, Function, FunctionSig, MethodKind,
+    Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, Visibility,
 };
 use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, Trait, TraitKind};
 
 use crate::multiname::{
     pool_string, resolve_multiname_index, resolve_multiname_structured, resolve_type, NsKind,
 };
-use crate::translate::translate_method_body;
+use crate::translate::{check_method_flags, translate_method_body};
 
 /// Information about a translated class.
 pub struct ClassInfo {
@@ -40,21 +39,14 @@ pub fn translate_class(
     let class = &abc.classes[class_idx];
     let pool = &abc.constant_pool;
 
-    // Resolve class name with structured namespace info.
-    let (class_short_name, class_ns) =
-        if let Some(qn) = resolve_multiname_structured(pool, &instance.name) {
-            (qn.name, qn.namespace)
-        } else {
-            (resolve_multiname_index(pool, &instance.name), Vec::new())
-        };
-
-    // Resolve the private namespace string for this class so we can strip
-    // redundant prefixes from trait names.
-    let class_private_ns = find_private_ns_string(pool, &instance.name);
+    // Class names are qualified names.
+    let class_qname = resolve_multiname_structured(pool, &instance.name)?;
+    let class_short_name = class_qname.name;
+    let class_ns = class_qname.namespace;
 
     // Resolve superclass name.
     let super_class = if instance.super_name.0 != 0 {
-        Some(resolve_multiname_index(pool, &instance.super_name))
+        Some(resolve_multiname_index(pool, &instance.super_name)?)
     } else {
         None
     };
@@ -65,12 +57,15 @@ pub fn translate_class(
         .interfaces
         .iter()
         .map(|idx| resolve_multiname_index(pool, idx))
-        .collect();
+        .collect::<Result<_, _>>()?;
+
+    // Trait names are reduced to their bare name, so two traits that differ
+    // only by namespace would collapse into one.
+    check_trait_names(pool, &instance.traits, "instance")?;
+    check_trait_names(pool, &class.traits, "static")?;
 
     // Build StructDef from instance Slot traits (mutable instance fields).
-    // Instance Const traits become static readonly fields on the class.
-    let (instance_fields, const_fields) =
-        extract_instance_fields(pool, &instance.traits, class_private_ns.as_deref())?;
+    let instance_fields = extract_instance_fields(pool, &instance.traits)?;
     let struct_def = StructDef {
         name: class_short_name.clone(),
         namespace: class_ns.clone(),
@@ -82,7 +77,7 @@ pub fn translate_class(
     let mut inner_functions = Vec::new();
 
     // Constructor: Instance.init_method
-    if let Some(mut func) = translate_class_method(
+    let ctor = translate_class_method(
         abc,
         &instance.init_method,
         &format!("{class_short_name}::new"),
@@ -90,22 +85,25 @@ pub fn translate_class(
         Some(&class_short_name),
         class_type_ids,
         &mut inner_functions,
-    )? {
+    )?;
+    if let Some(mut func) = ctor {
         func.namespace = class_ns.clone();
         func.class = Some(class_short_name.clone());
         func.method_kind = MethodKind::Constructor;
         functions.push(func);
+    } else if !is_interface {
+        return Err(format!(
+            "{class_short_name}::new: the constructor has no method body"
+        ));
     }
 
     // Instance methods from traits
     let mut abstract_members: Vec<AbstractMember> = Vec::new();
     for trait_ in &instance.traits {
-        if let Some(method_idx) = trait_method_index(trait_) {
-            let bare_name = resolve_trait_bare_name(pool, trait_, class_private_ns.as_deref());
-            let method_kind = trait_to_method_kind(&trait_.kind, false);
-            let prefix = method_prefix(&trait_.kind);
+        if let Some((method_idx, method_kind, prefix)) = trait_method(&trait_.kind, false) {
+            let bare_name = resolve_trait_bare_name(pool, trait_)?;
             let func_name = format!("{class_short_name}::{prefix}{bare_name}");
-            let visibility = trait_visibility(pool, trait_);
+            let visibility = trait_visibility(pool, trait_)?;
             if let Some(mut func) = translate_class_method(
                 abc,
                 &method_idx,
@@ -121,24 +119,31 @@ pub fn translate_class(
                 func.visibility = visibility;
                 functions.push(func);
             } else if is_interface {
-                // Interface methods have no body — extract the signature from the ABC
-                // method definition and record as an abstract member.
-                let idx = method_idx.0 as usize;
-                if idx < abc.methods.len() {
-                    let method = &abc.methods[idx];
-                    let return_ty = resolve_type(pool, &method.return_type);
-                    let params: Vec<Type> = method
-                        .params
-                        .iter()
-                        .map(|p| resolve_type(pool, &p.kind))
-                        .collect();
-                    abstract_members.push(AbstractMember {
-                        name: bare_name,
-                        return_ty,
-                        params,
-                        kind: method_kind,
-                    });
+                // Interface methods have no body: extract the signature from
+                // the ABC method definition and record it as an abstract member.
+                // `translate_class_method` already checked the index.
+                let method = &abc.methods[method_idx.0 as usize];
+                if method.flags.contains(MethodFlags::NEED_REST)
+                    || method.params.iter().any(|p| p.default_value.is_some())
+                {
+                    return Err(format!(
+                        "{func_name}: an abstract member cannot carry rest or optional parameters"
+                    ));
                 }
+                let return_ty = resolve_type(pool, &method.return_type)?;
+                let params: Vec<Type> = method
+                    .params
+                    .iter()
+                    .map(|p| resolve_type(pool, &p.kind))
+                    .collect::<Result<_, _>>()?;
+                abstract_members.push(AbstractMember {
+                    name: bare_name,
+                    return_ty,
+                    params,
+                    kind: method_kind,
+                });
+            } else {
+                return Err(format!("{func_name}: the method has no body"));
             }
         }
     }
@@ -146,7 +151,7 @@ pub fn translate_class(
     // Static initializer: Class.init_method
     // cinit receives the class/scope object as `this` (AVM2 register 0),
     // so has_self = true to ensure register 0 is initialized from param(0).
-    if let Some(mut func) = translate_class_method(
+    let cinit = translate_class_method(
         abc,
         &class.init_method,
         &format!("{class_short_name}::cinit"),
@@ -154,29 +159,31 @@ pub fn translate_class(
         None,
         class_type_ids,
         &mut inner_functions,
-    )? {
+    )?;
+    if let Some(mut func) = cinit {
         func.namespace = class_ns.clone();
         func.class = Some(class_short_name.clone());
         func.method_kind = MethodKind::StaticInit;
         func.visibility = Visibility::Private;
         functions.push(func);
+    } else if !is_interface {
+        return Err(format!(
+            "{class_short_name}::cinit: the static initializer has no method body"
+        ));
     }
 
-    // Extract static fields: class-level slot/const traits + promoted instance Const traits.
-    let mut static_fields = extract_fields(pool, &class.traits, class_private_ns.as_deref())?;
-    static_fields.extend(const_fields);
+    // Static fields: class-level slot/const traits.
+    let static_fields = extract_fields(pool, &class.traits)?;
 
     // Static methods from class traits.
     // AVM2 register 0 is always reserved (global scope for statics), so
     // has_self = true keeps locals[] aligned with AVM2 register numbering.
     for trait_ in &class.traits {
-        if let Some(method_idx) = trait_method_index(trait_) {
-            let bare_name = resolve_trait_bare_name(pool, trait_, class_private_ns.as_deref());
-            let method_kind = trait_to_method_kind(&trait_.kind, true);
-            let prefix = method_prefix(&trait_.kind);
+        if let Some((method_idx, method_kind, prefix)) = trait_method(&trait_.kind, true) {
+            let bare_name = resolve_trait_bare_name(pool, trait_)?;
             let func_name = format!("{class_short_name}::{prefix}{bare_name}");
-            let visibility = trait_visibility(pool, trait_);
-            if let Some(mut func) = translate_class_method(
+            let visibility = trait_visibility(pool, trait_)?;
+            let Some(mut func) = translate_class_method(
                 abc,
                 &method_idx,
                 &func_name,
@@ -184,13 +191,15 @@ pub fn translate_class(
                 None,
                 class_type_ids,
                 &mut inner_functions,
-            )? {
-                func.namespace = class_ns.clone();
-                func.class = Some(class_short_name.clone());
-                func.method_kind = method_kind;
-                func.visibility = visibility;
-                functions.push(func);
-            }
+            )?
+            else {
+                return Err(format!("{func_name}: the static method has no body"));
+            };
+            func.namespace = class_ns.clone();
+            func.class = Some(class_short_name.clone());
+            func.method_kind = method_kind;
+            func.visibility = visibility;
+            functions.push(func);
         }
     }
 
@@ -221,190 +230,161 @@ pub fn translate_class(
 
 type StructFieldVec = Vec<FieldDef>;
 
-/// Extract instance traits, splitting Slot (mutable fields) from Const (static readonly).
+/// The kinds of name a trait claims within its class side.
+const CLAIM_GETTER: u8 = 1;
+const CLAIM_SETTER: u8 = 2;
+const CLAIM_OTHER: u8 = 4;
+
+/// Reject traits whose bare names collide. IR member names drop the trait's
+/// namespace, so a collision would silently merge two distinct members. Also
+/// rejects trait kinds that have no place in a class.
+fn check_trait_names(pool: &ConstantPool, traits: &[Trait], side: &str) -> Result<(), String> {
+    let mut claimed: HashMap<String, u8> = HashMap::new();
+    for trait_ in traits {
+        let bit = match &trait_.kind {
+            TraitKind::Getter { .. } => CLAIM_GETTER,
+            TraitKind::Setter { .. } => CLAIM_SETTER,
+            TraitKind::Slot { .. } | TraitKind::Const { .. } | TraitKind::Method { .. } => {
+                CLAIM_OTHER
+            }
+            TraitKind::Function { .. } => {
+                return Err(format!(
+                    "{side} function trait: a function-valued slot is not a method and has no IR representation"
+                ));
+            }
+            TraitKind::Class { .. } => {
+                return Err(format!(
+                    "{side} class trait: classes are only defined by script traits"
+                ));
+            }
+        };
+        let name = resolve_trait_bare_name(pool, trait_)?;
+        let conflicts = if bit == CLAIM_OTHER {
+            CLAIM_GETTER | CLAIM_SETTER | CLAIM_OTHER
+        } else {
+            bit | CLAIM_OTHER
+        };
+        let entry = claimed.entry(name.clone()).or_insert(0);
+        if *entry & conflicts != 0 {
+            return Err(format!(
+                "{side} traits: more than one member is named `{name}` (they differ only by namespace)"
+            ));
+        }
+        *entry |= bit;
+    }
+    Ok(())
+}
+
+/// Extract instance Slot traits as struct fields.
 ///
-/// Returns `(slot_fields, const_fields)` — Slot fields stay on the struct,
-/// Const fields are promoted to `ClassDef.static_fields`.
+/// An instance `const` is a per-instance read-only slot, which the IR struct
+/// field cannot express (and which is not a class-level static), so it is an
+/// error.
 fn extract_instance_fields(
     pool: &ConstantPool,
     traits: &[Trait],
-    class_private_ns: Option<&str>,
-) -> Result<(StructFieldVec, Vec<StaticField>), String> {
+) -> Result<StructFieldVec, String> {
     let mut slots = Vec::new();
-    let mut consts = Vec::new();
     for trait_ in traits {
         match &trait_.kind {
             TraitKind::Slot {
                 type_name, value, ..
             } => {
-                let name = resolve_trait_bare_name(pool, trait_, class_private_ns);
-                let ty = resolve_type(pool, type_name);
+                let name = resolve_trait_bare_name(pool, trait_)?;
+                let ty = resolve_type(pool, type_name)?;
                 let default = value
                     .as_ref()
                     .map(|dv| convert_default_value(pool, dv))
                     .transpose()?;
                 slots.push(FieldDef { name, ty, default });
             }
-            TraitKind::Const {
-                type_name, value, ..
-            } => {
-                let name = resolve_trait_bare_name(pool, trait_, class_private_ns);
-                let ty = resolve_type(pool, type_name);
-                let default = value
-                    .as_ref()
-                    .map(|dv| convert_default_value(pool, dv))
-                    .transpose()?;
-                consts.push(StaticField {
-                    name,
-                    ty,
-                    default,
-                    is_const: true,
-                });
+            TraitKind::Const { .. } => {
+                let name = resolve_trait_bare_name(pool, trait_)?;
+                return Err(format!(
+                    "instance const `{name}`: a per-instance read-only slot has no IR representation"
+                ));
             }
-            _ => {}
+            TraitKind::Method { .. }
+            | TraitKind::Getter { .. }
+            | TraitKind::Setter { .. }
+            | TraitKind::Function { .. }
+            | TraitKind::Class { .. } => {}
         }
     }
-    Ok((slots, consts))
+    Ok(slots)
 }
 
-/// Extract slot/const trait fields as IR struct fields with optional default values.
-fn extract_fields(
-    pool: &ConstantPool,
-    traits: &[Trait],
-    class_private_ns: Option<&str>,
-) -> Result<Vec<StaticField>, String> {
+/// Extract class-level slot/const trait fields as static fields with optional default values.
+fn extract_fields(pool: &ConstantPool, traits: &[Trait]) -> Result<Vec<StaticField>, String> {
     let mut fields = Vec::new();
     for trait_ in traits {
-        match &trait_.kind {
+        let (type_name, value, is_const) = match &trait_.kind {
             TraitKind::Slot {
                 type_name, value, ..
-            } => {
-                let name = resolve_trait_bare_name(pool, trait_, class_private_ns);
-                let ty = resolve_type(pool, type_name);
-                let default = value
-                    .as_ref()
-                    .map(|dv| convert_default_value(pool, dv))
-                    .transpose()?;
-                fields.push(StaticField {
-                    name,
-                    ty,
-                    default,
-                    is_const: false,
-                });
-            }
+            } => (type_name, value, false),
             TraitKind::Const {
                 type_name, value, ..
-            } => {
-                let name = resolve_trait_bare_name(pool, trait_, class_private_ns);
-                let ty = resolve_type(pool, type_name);
-                let default = value
-                    .as_ref()
-                    .map(|dv| convert_default_value(pool, dv))
-                    .transpose()?;
-                fields.push(StaticField {
-                    name,
-                    ty,
-                    default,
-                    is_const: true,
-                });
-            }
-            _ => {}
-        }
+            } => (type_name, value, true),
+            TraitKind::Method { .. }
+            | TraitKind::Getter { .. }
+            | TraitKind::Setter { .. }
+            | TraitKind::Function { .. }
+            | TraitKind::Class { .. } => continue,
+        };
+        let name = resolve_trait_bare_name(pool, trait_)?;
+        let ty = resolve_type(pool, type_name)?;
+        let default = value
+            .as_ref()
+            .map(|dv| convert_default_value(pool, dv))
+            .transpose()?;
+        fields.push(StaticField {
+            name,
+            ty,
+            default,
+            is_const,
+        });
     }
     Ok(fields)
 }
 
-/// Get the method index from a trait that references a method.
-fn trait_method_index(trait_: &Trait) -> Option<Index<swf::avm2::types::Method>> {
-    match &trait_.kind {
-        TraitKind::Method { method, .. }
-        | TraitKind::Getter { method, .. }
-        | TraitKind::Setter { method, .. }
-        | TraitKind::Function {
-            function: method, ..
-        } => Some(*method),
-        _ => None,
-    }
-}
-
-/// Prefix for getter/setter methods in the function name.
-fn method_prefix(kind: &TraitKind) -> &'static str {
+/// The method of a method-like trait, with its IR kind and name prefix.
+/// Slots, consts and classes are not methods.
+fn trait_method(
+    kind: &TraitKind,
+    is_static: bool,
+) -> Option<(Index<swf::avm2::types::Method>, MethodKind, &'static str)> {
     match kind {
-        TraitKind::Getter { .. } => "get_",
-        TraitKind::Setter { .. } => "set_",
-        _ => "",
-    }
-}
-
-/// Convert a trait kind to an IR `MethodKind`.
-fn trait_to_method_kind(kind: &TraitKind, is_static: bool) -> MethodKind {
-    match kind {
-        TraitKind::Getter { .. } => MethodKind::Getter,
-        TraitKind::Setter { .. } => MethodKind::Setter,
-        TraitKind::Method { .. } | TraitKind::Function { .. } => {
+        TraitKind::Getter { method, .. } => Some((*method, MethodKind::Getter, "get_")),
+        TraitKind::Setter { method, .. } => Some((*method, MethodKind::Setter, "set_")),
+        TraitKind::Method { method, .. } => Some((
+            *method,
             if is_static {
                 MethodKind::Static
             } else {
                 MethodKind::Instance
-            }
-        }
-        _ => MethodKind::Free,
+            },
+            "",
+        )),
+        TraitKind::Slot { .. }
+        | TraitKind::Const { .. }
+        | TraitKind::Class { .. }
+        | TraitKind::Function { .. } => None,
     }
 }
 
-/// Resolve the bare name of a trait, stripping redundant private namespace
-/// prefixes that AVM2 duplicates from the class path.
-fn resolve_trait_bare_name(
-    pool: &ConstantPool,
-    trait_: &Trait,
-    class_private_ns: Option<&str>,
-) -> String {
-    // Try structured resolution first.
-    if let Some(qn) = resolve_multiname_structured(pool, &trait_.name) {
-        // If the trait's namespace is Private and matches the class's private
-        // namespace, just use the bare name (strips the redundant prefix).
-        if qn.ns_kind == NsKind::Private {
-            if let Some(cpns) = class_private_ns {
-                let trait_ns = qn.namespace.join(".");
-                if trait_ns == cpns {
-                    return qn.name;
-                }
-            }
-        }
-        return qn.name;
-    }
-    resolve_multiname_index(pool, &trait_.name)
+/// Resolve the bare name of a trait (its local name, without namespace).
+fn resolve_trait_bare_name(pool: &ConstantPool, trait_: &Trait) -> Result<String, String> {
+    Ok(resolve_multiname_structured(pool, &trait_.name)?.name)
 }
 
 /// Determine visibility from a trait's namespace kind.
-fn trait_visibility(pool: &ConstantPool, trait_: &Trait) -> Visibility {
-    if let Some(qn) = resolve_multiname_structured(pool, &trait_.name) {
-        match qn.ns_kind {
-            NsKind::Package | NsKind::PackageInternal | NsKind::Namespace => Visibility::Public,
-            NsKind::Protected | NsKind::StaticProtected => Visibility::Protected,
-            NsKind::Private | NsKind::Explicit => Visibility::Private,
-        }
-    } else {
-        Visibility::Public
-    }
-}
-
-/// Find the string of the private namespace associated with a class multiname.
-fn find_private_ns_string(
-    pool: &ConstantPool,
-    class_name_idx: &Index<swf::avm2::types::Multiname>,
-) -> Option<String> {
-    // The class name's QName uses its own namespace. Private namespaces on
-    // traits typically have the same string as the class's qualified path.
-    if let Some(qn) = resolve_multiname_structured(pool, class_name_idx) {
-        if qn.namespace.is_empty() {
-            Some(qn.name.clone())
-        } else {
-            Some(format!("{}.{}", qn.namespace.join("."), qn.name))
-        }
-    } else {
-        None
-    }
+fn trait_visibility(pool: &ConstantPool, trait_: &Trait) -> Result<Visibility, String> {
+    let qn = resolve_multiname_structured(pool, &trait_.name)?;
+    Ok(match qn.ns_kind {
+        NsKind::Package | NsKind::PackageInternal | NsKind::Namespace => Visibility::Public,
+        NsKind::Protected | NsKind::StaticProtected => Visibility::Protected,
+        NsKind::Private | NsKind::Explicit => Visibility::Private,
+    })
 }
 
 /// Translate a method (by its index) into an IR function.
@@ -430,6 +410,7 @@ fn translate_class_method(
     }
     let method = &abc.methods[idx];
     let pool = &abc.constant_pool;
+    check_method_flags(method.flags, func_name)?;
 
     // Find the method body
     let body = abc
@@ -437,7 +418,7 @@ fn translate_class_method(
         .iter()
         .find(|b| b.method.0 == method_idx.0);
     let Some(body) = body else {
-        return Ok(None); // Native method, no body
+        return Ok(None); // No body: native or abstract; the caller decides.
     };
 
     // Build parameter types and extract parameter names.
@@ -470,7 +451,7 @@ fn translate_class_method(
         defaults.push(None); // `this` has no default
     }
     for param in &method.params {
-        param_types.push(resolve_type(pool, &param.kind));
+        param_types.push(resolve_type(pool, &param.kind)?);
         param_names.push(None);
         defaults.push(
             param
@@ -495,7 +476,7 @@ fn translate_class_method(
         defaults.pop();
     }
 
-    let return_type = resolve_type(pool, &method.return_type);
+    let return_type = resolve_type(pool, &method.return_type)?;
 
     let sig = FunctionSig {
         params: param_types,
@@ -551,7 +532,7 @@ pub fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<C
                 )),
             }
         }
-        DefaultValue::String(idx) => Ok(Constant::String(pool_string(pool, idx))),
+        DefaultValue::String(idx) => Ok(Constant::String(pool_string(pool, idx)?)),
         DefaultValue::Namespace(_)
         | DefaultValue::Package(_)
         | DefaultValue::PackageInternal(_)
@@ -564,6 +545,15 @@ pub fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<C
     }
 }
 
+/// The dotted qualified name of a class, as `SymbolClass` spells it.
+fn dotted_name(namespace: &[String], name: &str) -> String {
+    if namespace.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}.{name}", namespace.join("."))
+    }
+}
+
 /// Translate all classes and scripts in an ABC file into an IR module.
 pub fn translate_abc_to_module(
     abc: &AbcFile,
@@ -571,20 +561,30 @@ pub fn translate_abc_to_module(
     document_class: Option<&str>,
 ) -> Result<Module, String> {
     let mut mb = ModuleBuilder::new(module_name);
+    let pool = &abc.constant_pool;
 
     // Pre-intern TypeIds for all class names so translate_class_method can type `self` params.
-    let class_type_ids: HashMap<String, TypeId> = (0..abc.instances.len())
-        .map(|i| {
-            let raw = resolve_multiname_index(&abc.constant_pool, &abc.instances[i].name);
-            let short = raw.rsplit("::").next().unwrap_or(&raw).to_string();
-            let id = mb.intern_type(&short);
-            (short, id)
-        })
-        .collect();
+    // Types are interned by short name, so two classes sharing one would be merged.
+    let mut class_type_ids: HashMap<String, TypeId> = HashMap::new();
+    for instance in &abc.instances {
+        let short = resolve_multiname_structured(pool, &instance.name)?.name;
+        if class_type_ids.contains_key(&short) {
+            return Err(format!(
+                "more than one class is named `{short}` (types are interned by short name)"
+            ));
+        }
+        let id = mb.intern_type(&short);
+        class_type_ids.insert(short, id);
+    }
 
     // Translate classes
+    let mut entry_class_found = false;
     for i in 0..abc.instances.len() {
-        let info = translate_class(abc, i, &class_type_ids)?;
+        let info =
+            translate_class(abc, i, &class_type_ids).map_err(|e| format!("class #{i}: {e}"))?;
+        if document_class == Some(dotted_name(&info.namespace, &info.name).as_str()) {
+            entry_class_found = true;
+        }
         let type_id = mb.add_struct(info.struct_def);
 
         let mut method_ids = Vec::new();
@@ -610,291 +610,23 @@ pub fn translate_abc_to_module(
         });
     }
 
-    // Extract package-level globals from script traits.
-    // Script Class traits duplicate class definitions — skip those.
-    let class_names: HashSet<String> = (0..abc.instances.len())
-        .map(|i| resolve_multiname_index(&abc.constant_pool, &abc.instances[i].name))
-        .collect();
-
-    for script in &abc.scripts {
-        for trait_ in &script.traits {
-            match &trait_.kind {
-                TraitKind::Slot {
-                    type_name, value, ..
-                } => {
-                    let name = resolve_trait_bare_name(&abc.constant_pool, trait_, None);
-                    if class_names.contains(&name) {
-                        continue;
-                    }
-                    let ty = resolve_type(&abc.constant_pool, type_name);
-                    let init = value
-                        .as_ref()
-                        .map(|dv| convert_default_value(&abc.constant_pool, dv))
-                        .transpose()?;
-                    mb.add_global(Global {
-                        name,
-                        ty,
-                        visibility: Visibility::Public,
-                        mutable: true,
-                        init,
-                    });
-                }
-                TraitKind::Const {
-                    type_name, value, ..
-                } => {
-                    let name = resolve_trait_bare_name(&abc.constant_pool, trait_, None);
-                    if class_names.contains(&name) {
-                        continue;
-                    }
-                    let ty = resolve_type(&abc.constant_pool, type_name);
-                    let init = value
-                        .as_ref()
-                        .map(|dv| convert_default_value(&abc.constant_pool, dv))
-                        .transpose()?;
-                    mb.add_global(Global {
-                        name,
-                        ty,
-                        visibility: Visibility::Public,
-                        mutable: false,
-                        init,
-                    });
-                }
-                _ => {}
-            }
-        }
+    // A script initializer runs class setup and package-level variable
+    // initializers. Neither has an IR form, and the script's package-level
+    // slots/consts and functions are only reachable through it, so a script
+    // cannot be dropped silently.
+    if let Some(script) = abc.scripts.first() {
+        return Err(format!(
+            "script #0: the script initializer (method {}) and its {} package-level traits are not translated; class setup and package-level initializers have no IR form",
+            script.init_method.0,
+            script.traits.len()
+        ));
     }
 
     if let Some(name) = document_class {
-        mb.set_entry_point(EntryPoint::ConstructClass(name.to_string()));
-    }
-
-    let mut module = mb.build();
-    populate_external_imports(&mut module);
-
-    Ok(module)
-}
-
-// ---------------------------------------------------------------------------
-// External import resolution
-// ---------------------------------------------------------------------------
-
-/// Flash package names that have runtime module implementations.
-const FLASH_PACKAGES: &[&str] = &[
-    "accessibility",
-    "desktop",
-    "display",
-    "events",
-    "filters",
-    "geom",
-    "media",
-    "net",
-    "security",
-    "system",
-    "text",
-    "text.ime",
-    "ui",
-    "utils",
-];
-
-/// Resolve a Flash qualified name to an `ExternalImport`, if it maps to a
-/// runtime module we implement.
-///
-/// Accepts fully-qualified names (`"flash.text::TextFormatAlign"`) and special
-/// runtime values (`"stage"`, `"flashTick"`).
-fn resolve_flash_external_import(name: &str) -> Option<ExternalImport> {
-    // Qualified name: "flash.text::TextFormatAlign" → ("TextFormatAlign", "flash/text")
-    if let Some(idx) = name.find("::") {
-        let ns = &name[..idx];
-        let short = &name[idx + 2..];
-        let pkg = ns.strip_prefix("flash.")?;
-        if !FLASH_PACKAGES.contains(&pkg) {
-            return None;
-        }
-        return Some(ExternalImport {
-            short_name: short.to_string(),
-            module_path: format!("flash/{}", pkg.replace('.', "/")),
-        });
-    }
-    // Special runtime values (not namespaced in IR).
-    match name {
-        // `stage` is accessed as `this.stage` (a DisplayObject property), never as a
-        // standalone import.  It appears as a GetField field name because AS3 `stage`
-        // inside a DisplayObject method compiles to `getproperty stage` on `this`, which
-        // the frontend lowers to `GetField { field: "stage" }`.  Do NOT import it.
-        "flashTick" => Some(ExternalImport {
-            short_name: name.to_string(),
-            module_path: "flash/runtime".to_string(),
-        }),
-        // AS3's Date type wraps JS's Date with AS3-compatible property names
-        // (fullYear, month, date, etc.) that map to JS getter methods.
-        "Date" => Some(ExternalImport {
-            short_name: "Date".to_string(),
-            module_path: "flash/date".to_string(),
-        }),
-        // AS3 E4X types — exported from the Flash XML module.
-        "XML" => Some(ExternalImport {
-            short_name: "XML".to_string(),
-            module_path: "flash/xml".to_string(),
-        }),
-        "XMLList" => Some(ExternalImport {
-            short_name: "XMLList".to_string(),
-            module_path: "flash/xml".to_string(),
-        }),
-        _ => None,
-    }
-}
-
-/// Register a name as an external import if it resolves to a Flash runtime module.
-fn try_register_external(name: &str, module: &mut Module) {
-    if !module.external_imports.contains_key(name) {
-        if let Some(import) = resolve_flash_external_import(name) {
-            module.external_imports.insert(name.to_string(), import);
+        if entry_class_found {
+            mb.set_entry_point(EntryPoint::ConstructClass(name.to_string()));
         }
     }
-}
 
-/// Collect a type's qualified names for external import registration.
-fn collect_type_names(ty: &Type, module: &mut Module) {
-    match ty {
-        Type::Instance(id) => {
-            // Resolve the qualified name from module.types to check for Flash stdlib imports.
-            // Clone the name to release the immutable borrow before the mutable call.
-            let name_opt = module
-                .types
-                .get(*id)
-                .and_then(|d| d.name().map(str::to_string));
-            if let Some(name) = name_opt {
-                try_register_external(&name, module);
-            }
-        }
-        Type::Array(inner) | Type::Option(inner) => {
-            collect_type_names(inner, module);
-        }
-        Type::Map(k, v) => {
-            collect_type_names(k, module);
-            collect_type_names(v, module);
-        }
-        Type::Tuple(elems) => {
-            for elem in elems {
-                collect_type_names(elem, module);
-            }
-        }
-        Type::Function(sig) => {
-            collect_type_names(&sig.return_ty, module);
-            for p in &sig.params {
-                collect_type_names(p, module);
-            }
-        }
-        Type::Coroutine {
-            yield_ty,
-            return_ty,
-        } => {
-            collect_type_names(yield_ty, module);
-            collect_type_names(return_ty, module);
-        }
-        Type::Union(types) => {
-            for t in types {
-                collect_type_names(t, module);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Scan the entire module for Flash stdlib references and populate
-/// `module.external_imports`.
-fn populate_external_imports(module: &mut Module) {
-    // Super class references.
-    let super_classes: Vec<String> = module
-        .classes
-        .iter()
-        .filter_map(|c| c.super_class.clone())
-        .collect();
-    for sc in &super_classes {
-        try_register_external(sc, module);
-    }
-
-    // Interface references.
-    let iface_names: Vec<String> = module
-        .classes
-        .iter()
-        .flat_map(|c| c.interfaces.iter().cloned())
-        .collect();
-    for iface in &iface_names {
-        try_register_external(iface, module);
-    }
-
-    // Struct fields (class instance fields + standalone structs) from module.types.
-    let field_types: Vec<Type> = module
-        .types
-        .values()
-        .flat_map(|td| td.fields().iter().map(|f| f.ty.clone()))
-        .collect();
-    for ty in &field_types {
-        collect_type_names(ty, module);
-    }
-
-    // Static fields.
-    let static_field_types: Vec<Type> = module
-        .classes
-        .iter()
-        .flat_map(|c| c.static_fields.iter().map(|f| f.ty.clone()))
-        .collect();
-    for ty in &static_field_types {
-        collect_type_names(ty, module);
-    }
-
-    // Function signatures, instructions, and value types.
-    let func_ids: Vec<_> = module.functions.keys().collect();
-    for fid in func_ids {
-        // Signature types.
-        let sig_types: Vec<Type> = {
-            let func = &module.functions[fid];
-            let mut types = vec![func.sig.return_ty.clone()];
-            types.extend(func.sig.params.iter().cloned());
-            types
-        };
-        for ty in &sig_types {
-            collect_type_names(ty, module);
-        }
-
-        // Instructions: TypeCheck, Alloc, Cast types and GetField names.
-        // GetField field names are scanned because scope lookups (AS3 `getlex ClassName`)
-        // are lowered to `GetField { object: scope, field: "ClassName" }` in the IR before
-        // the Flash backend rewrites them. Those class names need to generate imports.
-        let inst_refs: Vec<Either> = {
-            let func = &module.functions[fid];
-            func.insts
-                .iter()
-                .filter_map(|(_, inst)| match &inst.op {
-                    Op::TypeCheck(_, ty) | Op::Alloc(ty) | Op::Cast(_, ty, _) => {
-                        Some(Either::Ty(ty.clone()))
-                    }
-                    Op::GetField { field, .. } => Some(Either::Name(field.clone())),
-                    _ => None,
-                })
-                .collect()
-        };
-        for r in &inst_refs {
-            match r {
-                Either::Ty(ty) => collect_type_names(ty, module),
-                Either::Name(name) => try_register_external(name, module),
-            }
-        }
-
-        // Value types.
-        let val_types: Vec<Type> = {
-            let func = &module.functions[fid];
-            func.value_types.iter().map(|(_, ty)| ty.clone()).collect()
-        };
-        for ty in &val_types {
-            collect_type_names(ty, module);
-        }
-    }
-}
-
-/// Helper enum to avoid borrowing `module` while iterating its functions.
-enum Either {
-    Ty(Type),
-    Name(String),
+    Ok(mb.build())
 }

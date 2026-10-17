@@ -17,10 +17,22 @@ use crate::abc::{
 };
 use crate::class::convert_default_value;
 use crate::multiname::{
-    classify_multiname, pool_string, resolve_multiname_index, resolve_type, type_from_name,
-    MultinameKind,
+    classify_multiname, pool_string, resolve_multiname_index, resolve_type, MultinameKind,
 };
 use crate::scope::ScopeStack;
+
+/// Reject method flags whose behaviour the translation does not implement.
+///
+/// `NEED_ARGUMENTS` makes the VM build an `arguments` object in the register
+/// after the declared parameters; nothing here creates it.
+pub fn check_method_flags(flags: MethodFlags, func_name: &str) -> Result<(), String> {
+    if flags.contains(MethodFlags::NEED_ARGUMENTS) {
+        return Err(format!(
+            "{func_name}: NEED_ARGUMENTS (the `arguments` object) has no IR representation"
+        ));
+    }
+    Ok(())
+}
 
 /// Translate a single method body into an IR function.
 ///
@@ -42,6 +54,17 @@ pub fn translate_method_body(
     }
     let ops = parse_bytecode(&body.code)?;
     let offset_map = offset_to_index_map(&ops);
+    // Control must not run off the end of the code: a missing terminator would
+    // otherwise become the IR's default `return`.
+    match ops.last().map(|loc| &loc.op) {
+        Some(Op::Jump { .. } | Op::ReturnValue | Op::ReturnVoid | Op::LookupSwitch(_)) => {}
+        Some(other) => {
+            return Err(format!(
+                "{func_name}: the code ends with {other:?}, not a jump, switch or return"
+            ));
+        }
+        None => return Err(format!("{func_name}: the method body has no code")),
+    }
 
     // Pass 1: Find block boundaries.
     let mut block_starts = find_block_starts(&ops, &offset_map);
@@ -110,25 +133,48 @@ pub fn translate_method_body(
     let debug_reg_offset: usize = if has_self { 1 } else { 0 };
 
     let mut stack: Vec<ValueId> = Vec::new();
-    let mut scope_stack = ScopeStack::new();
+    let mut scope_stack = ScopeStack::new(body.init_scope_depth as usize);
 
     // Track block params we've already created for merge points (op_idx → Vec<ValueId>).
     let mut block_param_values: HashMap<usize, Vec<ValueId>> = HashMap::new();
 
     // Map activation object slot IDs to their real variable names from body traits.
     // AVM2 MethodBody.traits maps slot IDs to variable names for activation objects.
-    let activation_slot_names: HashMap<u32, String> = body
-        .traits
-        .iter()
-        .filter_map(|t| {
-            let slot_id = match &t.kind {
-                TraitKind::Slot { slot_id, .. } | TraitKind::Const { slot_id, .. } => *slot_id,
-                _ => return None,
-            };
-            let name = resolve_multiname_index(&abc.constant_pool, &t.name);
-            Some((slot_id, name))
-        })
-        .collect();
+    let mut activation_slot_names: HashMap<u32, String> = HashMap::new();
+    for t in &body.traits {
+        let slot_id = match &t.kind {
+            TraitKind::Slot {
+                slot_id,
+                value: None,
+                ..
+            }
+            | TraitKind::Const {
+                slot_id,
+                value: None,
+                ..
+            } => *slot_id,
+            TraitKind::Slot { .. } | TraitKind::Const { .. } => {
+                return Err(format!(
+                    "{func_name}: an activation slot with an initial value has no IR representation"
+                ));
+            }
+            TraitKind::Method { .. }
+            | TraitKind::Getter { .. }
+            | TraitKind::Setter { .. }
+            | TraitKind::Class { .. }
+            | TraitKind::Function { .. } => {
+                return Err(format!(
+                    "{func_name}: a method body trait that is not a slot or const has no IR representation"
+                ));
+            }
+        };
+        let name = resolve_multiname_index(&abc.constant_pool, &t.name)?;
+        if activation_slot_names.insert(slot_id, name).is_some() {
+            return Err(format!(
+                "{func_name}: activation slot id {slot_id} is declared twice"
+            ));
+        }
+    }
 
     // Only emit Alloc per activation slot for functions WITHOUT closures.
     // Functions with closures (NewFunction opcodes) still need the activation
@@ -162,32 +208,27 @@ pub fn translate_method_body(
         // Check if we're at a new block boundary.
         if block_starts.contains(&op_idx) && op_idx != current_block_start {
             // If we haven't terminated the previous block, insert an implicit fall-through.
-            if !is_terminated(&ops, op_idx, &block_starts, current_block_start) {
-                if let Some(&target_block) = block_map.get(&op_idx) {
-                    let args = prepare_branch_args(
-                        &mut fb,
-                        &stack,
-                        target_block,
-                        op_idx,
-                        &mut block_param_values,
-                    );
-                    fb.br(target_block, &args);
-                }
+            let block = *block_map.get(&op_idx).ok_or_else(|| {
+                format!("{func_name}: block start at op {op_idx} has no IR block")
+            })?;
+            if !is_terminated(&ops, op_idx, current_block_start) {
+                let args =
+                    prepare_branch_args(&mut fb, &stack, block, op_idx, &mut block_param_values)
+                        .map_err(|e| format!("{func_name}: {e}"))?;
+                fb.br(block, &args);
             }
 
             current_block_start = op_idx;
-            if let Some(&block) = block_map.get(&op_idx) {
-                fb.switch_to_block(block);
-                // Restore stack from block params.
-                stack.clear();
-                if let Some(param_vals) = block_param_values.get(&op_idx) {
-                    stack.extend_from_slice(param_vals);
-                }
-                // Note: scope_stack is NOT cleared here. Scope values are set up in
-                // the entry block (which dominates all others) and their SSA ValueIds
-                // remain valid across block boundaries. Clearing them caused
-                // GetScopeObject to return null in non-entry blocks.
-            }
+            fb.switch_to_block(block);
+            // Restore stack from block params. A block that no earlier branch
+            // reached is entered with an empty stack, and any later branch to
+            // it must agree.
+            stack.clear();
+            stack.extend_from_slice(block_param_values.entry(op_idx).or_default());
+            // Note: scope_stack is NOT cleared here. Scope values are set up in
+            // the entry block (which dominates all others) and their SSA ValueIds
+            // remain valid across block boundaries. Clearing them caused
+            // GetScopeObject to return null in non-entry blocks.
         } else if op_idx == 0 {
             // Entry block — stack starts empty, just locals.
             current_block_start = 0;
@@ -212,7 +253,8 @@ pub fn translate_method_body(
             &activation_slot_names,
             &activation_allocs,
             &mut activation_vid,
-        )?;
+        )
+        .map_err(|e| format!("{func_name}: {e}"))?;
     }
 
     // Name parameters that Op::Debug did not name (methods without Op::Debug info).
@@ -248,12 +290,7 @@ pub fn translate_method_body(
 }
 
 /// Check if the block ending just before `op_idx` has already been terminated.
-fn is_terminated(
-    ops: &[LocatedOp],
-    op_idx: usize,
-    _block_starts: &BTreeSet<usize>,
-    current_block_start: usize,
-) -> bool {
+fn is_terminated(ops: &[LocatedOp], op_idx: usize, current_block_start: usize) -> bool {
     if op_idx == 0 {
         return false;
     }
@@ -269,7 +306,6 @@ fn is_terminated(
         Op::Jump { .. }
             | Op::ReturnValue
             | Op::ReturnVoid
-            | Op::Throw
             | Op::LookupSwitch(_)
             | Op::IfTrue { .. }
             | Op::IfFalse { .. }
@@ -343,8 +379,8 @@ fn find_block_starts(ops: &[LocatedOp], offset_map: &HashMap<usize, usize>) -> B
                     starts.insert(i + 1);
                 }
             }
-            // Return/throw terminators
-            Op::ReturnValue | Op::ReturnVoid | Op::Throw => {
+            // Return terminators
+            Op::ReturnValue | Op::ReturnVoid => {
                 if i + 1 < ops.len() {
                     starts.insert(i + 1);
                 }
@@ -359,21 +395,29 @@ fn find_block_starts(ops: &[LocatedOp], offset_map: &HashMap<usize, usize>) -> B
 /// Prepare arguments for a branch to `target_block`.
 ///
 /// On first visit, creates block params from the current stack types.
-/// On subsequent visits, reuses the existing params.
+/// On subsequent visits, reuses the existing params; the operand stack depth
+/// must match, as the AVM2 verifier requires at every merge point.
 fn prepare_branch_args(
     fb: &mut FunctionBuilder,
     stack: &[ValueId],
     target_block: BlockId,
     target_op_idx: usize,
     block_param_values: &mut HashMap<usize, Vec<ValueId>>,
-) -> Vec<ValueId> {
-    block_param_values.entry(target_op_idx).or_insert_with(|| {
+) -> Result<Vec<ValueId>, String> {
+    let params = block_param_values.entry(target_op_idx).or_insert_with(|| {
         // First time branching to this block — create params from stack types.
         let types: Vec<Type> = stack.iter().map(|v| fb.value_type(*v)).collect();
         fb.add_block_params(target_block, &types)
     });
+    if params.len() != stack.len() {
+        return Err(format!(
+            "operand stack depth {} at a branch to op {target_op_idx} does not match the target's depth {}",
+            stack.len(),
+            params.len()
+        ));
+    }
     // Return the current stack values as branch arguments.
-    stack.to_vec()
+    Ok(stack.to_vec())
 }
 
 /// Resolved property access — either a compile-time name or a runtime index.
@@ -390,7 +434,7 @@ fn resolve_property(
     stack: &mut Vec<ValueId>,
     loc: &LocatedOp,
 ) -> Result<PropertyAccess, String> {
-    match classify_multiname(pool, index) {
+    match classify_multiname(pool, index)? {
         MultinameKind::Named(name) => Ok(PropertyAccess::Named(name)),
         MultinameKind::RuntimeNs | MultinameKind::RuntimeBoth => Err(unrepresentable(
             loc,
@@ -453,7 +497,7 @@ fn translate_op(
             stack.push(v);
         }
         Op::PushString { value } => {
-            let s = pool_string(pool, value);
+            let s = pool_string(pool, value)?;
             let v = fb.const_string(s);
             stack.push(v);
         }
@@ -512,8 +556,8 @@ fn translate_op(
         }
         Op::AddI => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = fb.cast(a, Type::Int(32));
-            let b = fb.cast(b, Type::Int(32));
+            let a = to_int32(fb, a);
+            let b = to_int32(fb, b);
             let v = fb.add(a, b);
             stack.push(v);
         }
@@ -529,8 +573,8 @@ fn translate_op(
         }
         Op::SubtractI => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = fb.cast(a, Type::Int(32));
-            let b = fb.cast(b, Type::Int(32));
+            let a = to_int32(fb, a);
+            let b = to_int32(fb, b);
             let v = fb.sub(a, b);
             stack.push(v);
         }
@@ -543,8 +587,8 @@ fn translate_op(
         }
         Op::MultiplyI => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = fb.cast(a, Type::Int(32));
-            let b = fb.cast(b, Type::Int(32));
+            let a = to_int32(fb, a);
+            let b = to_int32(fb, b);
             let v = fb.mul(a, b);
             stack.push(v);
         }
@@ -570,7 +614,7 @@ fn translate_op(
         }
         Op::NegateI => {
             let a = pop1(stack, loc)?;
-            let a = fb.cast(a, Type::Int(32));
+            let a = to_int32(fb, a);
             let v = fb.neg(a);
             stack.push(v);
         }
@@ -583,7 +627,7 @@ fn translate_op(
         }
         Op::IncrementI => {
             let a = pop1(stack, loc)?;
-            let a = fb.cast(a, Type::Int(32));
+            let a = to_int32(fb, a);
             let one = fb.const_int(1, 64);
             let v = fb.add(a, one);
             stack.push(v);
@@ -597,7 +641,7 @@ fn translate_op(
         }
         Op::DecrementI => {
             let a = pop1(stack, loc)?;
-            let a = fb.cast(a, Type::Int(32));
+            let a = to_int32(fb, a);
             let one = fb.const_int(1, 64);
             let v = fb.sub(a, one);
             stack.push(v);
@@ -619,7 +663,7 @@ fn translate_op(
 
             let ty = fb.fresh_var();
             let val = fb.load(locals[idx], ty);
-            let val = fb.cast(val, Type::Int(32));
+            let val = to_int32(fb, val);
             let one = fb.const_int(1, 64);
             let inc = fb.add(val, one);
             fb.store(locals[idx], inc);
@@ -641,7 +685,7 @@ fn translate_op(
 
             let ty = fb.fresh_var();
             let val = fb.load(locals[idx], ty);
-            let val = fb.cast(val, Type::Int(32));
+            let val = to_int32(fb, val);
             let one = fb.const_int(1, 64);
             let dec = fb.sub(val, one);
             fb.store(locals[idx], dec);
@@ -652,49 +696,58 @@ fn translate_op(
         // ====================================================================
         Op::BitAnd => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
             let v = fb.bit_and(a, b);
             stack.push(v);
         }
         Op::BitOr => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
             let v = fb.bit_or(a, b);
             stack.push(v);
         }
         Op::BitXor => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
             let v = fb.bit_xor(a, b);
             stack.push(v);
         }
         Op::BitNot => {
             let a = pop1(stack, loc)?;
+            let a = to_int32(fb, a);
             let v = fb.bit_not(a);
             stack.push(v);
         }
+        // The shift builtins take the count already reduced to its low five
+        // bits by the builtin itself, so converting both operands with
+        // ToInt32 is exactly `ToInt32(a) << (ToUint32(b) & 0x1F)`.
         Op::LShift => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
             let v = fb.shl(a, b);
             stack.push(v);
         }
         Op::RShift => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
             let v = fb.shr(a, b);
             stack.push(v);
         }
         Op::URShift => {
-            // Unsigned right shift — cast to uint first.
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = fb.cast(a, Type::UInt(32));
-            let v = fb.shr(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "the IR has no unsigned right shift with a defined uint result",
+            ));
         }
 
         // ====================================================================
         // Comparison
         // ====================================================================
         Op::Equals => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let v = fb.cmp(CmpKind::Eq, a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 equals is abstract (type-converting) equality and the IR has no such comparison",
+            ));
         }
         Op::StrictEquals => {
             return Err(unrepresentable(
@@ -724,6 +777,7 @@ fn translate_op(
         }
         Op::Not => {
             let a = pop1(stack, loc)?;
+            let a = fb.coerce(a, Type::Bool);
             let v = fb.not(a);
             stack.push(v);
         }
@@ -760,9 +814,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::CoerceO | Op::ConvertO => {
-            let a = pop1(stack, loc)?;
-            let v = fb.coerce(a, type_from_name("Object"));
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "the target type `Object` has no IR type, and convert_o's null check has no IR form",
+            ));
         }
         Op::Coerce { index } => {
             let a = pop1(stack, loc)?;
@@ -828,8 +883,10 @@ fn translate_op(
             scope_stack.push(val);
         }
         Op::PushWith => {
-            let val = pop1(stack, loc)?;
-            scope_stack.push(val);
+            return Err(unrepresentable(
+                loc,
+                "a with-scope also searches dynamic properties, which the scope lookups do not model",
+            ));
         }
         Op::PopScope => {
             scope_stack.pop().ok_or_else(|| underflow(loc))?;
@@ -844,8 +901,11 @@ fn translate_op(
             stack.push(v);
         }
         Op::GetGlobalScope => {
-            let v = scope_stack.get(0).ok_or_else(|| {
-                unrepresentable(loc, "global scope is not in the method's own scope stack")
+            let v = scope_stack.global().ok_or_else(|| {
+                unrepresentable(
+                    loc,
+                    "global scope is not in the method's own scope stack (it is empty or captured outer scopes sit below it)",
+                )
             })?;
             stack.push(v);
         }
@@ -899,32 +959,44 @@ fn translate_op(
         Op::GetSlot { index } => {
             let obj = pop1(stack, loc)?;
             let ty = fb.fresh_var();
-            if *activation_vid == Some(obj) {
+            if *activation_vid != Some(obj) {
+                return Err(unrepresentable(
+                    loc,
+                    "slot ids are only resolved on the method's activation object",
+                ));
+            }
+            if activation_allocs.is_empty() {
+                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not a trait of the activation object")
+                })?;
+                let v = fb.get_field(obj, slot_name, ty);
+                stack.push(v);
+            } else {
                 let alloc = activation_allocs.get(index).ok_or_else(|| {
                     unrepresentable(loc, "slot id is not a trait of the activation object")
                 })?;
                 let v = fb.load(*alloc, ty);
                 stack.push(v);
-            } else {
-                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not resolved to a trait name")
-                })?;
-                let v = fb.get_field(obj, slot_name, ty);
-                stack.push(v);
             }
         }
         Op::SetSlot { index } => {
             let (val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            if *activation_vid == Some(obj) {
+            if *activation_vid != Some(obj) {
+                return Err(unrepresentable(
+                    loc,
+                    "slot ids are only resolved on the method's activation object",
+                ));
+            }
+            if activation_allocs.is_empty() {
+                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not a trait of the activation object")
+                })?;
+                fb.set_field(obj, slot_name, val);
+            } else {
                 let alloc = activation_allocs.get(index).ok_or_else(|| {
                     unrepresentable(loc, "slot id is not a trait of the activation object")
                 })?;
                 fb.store(*alloc, val);
-            } else {
-                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not resolved to a trait name")
-                })?;
-                fb.set_field(obj, slot_name, val);
             }
         }
         Op::GetGlobalSlot { .. } => {
@@ -963,7 +1035,7 @@ fn translate_op(
         }
         Op::GetLex { index } => {
             // GetLex is always statically named (AVM2 spec: no runtime multinames).
-            let name = resolve_multiname_index(pool, index);
+            let name = resolve_multiname_index(pool, index)?;
             let name_val = fb.const_string(&name);
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Scope", "findPropStrict", &[name_val], ty);
@@ -996,7 +1068,7 @@ fn translate_op(
             stack.push(v);
         }
         Op::FindDef { index } => {
-            let name = resolve_multiname_index(pool, index);
+            let name = resolve_multiname_index(pool, index)?;
             let name_val = fb.const_string(&name);
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Scope", "findDef", &[name_val], ty);
@@ -1186,10 +1258,11 @@ fn translate_op(
             // (PushScope/GetScopeObject/GetProperty) still works.
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Scope", "newActivation", &[], ty);
-            if !activation_allocs.is_empty() {
-                // No closures: GetSlot/SetSlot will use per-slot Allocs instead.
-                // Track the activation ValueId so we can intercept those ops.
-                *activation_vid = Some(v);
+            if activation_vid.replace(v).is_some() {
+                return Err(unrepresentable(
+                    loc,
+                    "a second activation object in one method is not tracked",
+                ));
             }
             stack.push(v);
         }
@@ -1203,6 +1276,7 @@ fn translate_op(
                 .methods
                 .get(method_idx)
                 .ok_or_else(|| unrepresentable(loc, "closure method index is out of range"))?;
+            check_method_flags(closure_method.flags, &closure_name)?;
             let closure_body = abc
                 .method_bodies
                 .iter()
@@ -1213,7 +1287,7 @@ fn translate_op(
             let mut closure_param_names: Vec<Option<String>> = vec![None];
             let mut closure_defaults: Vec<Option<Constant>> = vec![None];
             for param in &closure_method.params {
-                closure_params.push(resolve_type(pool, &param.kind));
+                closure_params.push(resolve_type(pool, &param.kind)?);
                 closure_param_names.push(None);
                 closure_defaults.push(
                     param
@@ -1226,7 +1300,7 @@ fn translate_op(
             while closure_defaults.last() == Some(&None) {
                 closure_defaults.pop();
             }
-            let closure_return = resolve_type(pool, &closure_method.return_type);
+            let closure_return = resolve_type(pool, &closure_method.return_type)?;
             let has_rest = closure_method.flags.contains(MethodFlags::NEED_REST);
             if has_rest {
                 closure_params.push(Type::Array(Box::new(fb.fresh_var())));
@@ -1277,7 +1351,8 @@ fn translate_op(
         Op::Jump { offset } => {
             let (target_idx, target_block) =
                 branch_target(ops, offset_map, block_map, op_idx, *offset, loc)?;
-            let args = prepare_branch_args(fb, stack, target_block, target_idx, block_param_values);
+            let args =
+                prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
             fb.br(target_block, &args);
         }
         Op::IfTrue { offset } => {
@@ -1290,7 +1365,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-                |_fb, val| val,
+                |fb, val| fb.coerce(val, Type::Bool),
             )?;
         }
         Op::IfFalse { offset } => {
@@ -1303,34 +1378,17 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-                |fb, val| fb.not(val),
+                |fb, val| {
+                    let b = fb.coerce(val, Type::Bool);
+                    fb.not(b)
+                },
             )?;
         }
-        Op::IfEq { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Eq,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
-        }
-        Op::IfNe { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Ne,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
+        Op::IfEq { .. } | Op::IfNe { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 equality is abstract (type-converting) equality and the IR has no such comparison",
+            ));
         }
         Op::IfLt { offset } => {
             emit_comparison_branch(
@@ -1416,7 +1474,7 @@ fn translate_op(
                 let (target_idx, target_block) =
                     switch_target(ops, offset_map, block_map, op_idx, case_offset, loc)?;
                 let args =
-                    prepare_branch_args(fb, stack, target_block, target_idx, block_param_values);
+                    prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
                 cases.push((Constant::Int(i as i64), target_block, args));
             }
             let (default_idx, default_block) = switch_target(
@@ -1428,7 +1486,7 @@ fn translate_op(
                 loc,
             )?;
             let default_args =
-                prepare_branch_args(fb, stack, default_block, default_idx, block_param_values);
+                prepare_branch_args(fb, stack, default_block, default_idx, block_param_values)?;
             fb.switch(value, cases, (default_block, default_args));
         }
 
@@ -1440,8 +1498,10 @@ fn translate_op(
             fb.ret(None);
         }
         Op::Throw => {
-            let val = pop1(stack, loc)?;
-            fb.system_call("Flash.Exception", "throw", &[val], Type::Void);
+            return Err(unrepresentable(
+                loc,
+                "the IR has no throw terminator, so control would fall through",
+            ));
         }
 
         // ====================================================================
@@ -1527,24 +1587,19 @@ fn translate_op(
             stack.push(v);
         }
         Op::Si8 => {
-            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            fb.system_call("Flash.Memory", "store_i8", &[addr, val], Type::Void);
+            return Err(unrepresentable(loc, STORE_OPERAND_ORDER));
         }
         Op::Si16 => {
-            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            fb.system_call("Flash.Memory", "store_i16", &[addr, val], Type::Void);
+            return Err(unrepresentable(loc, STORE_OPERAND_ORDER));
         }
         Op::Si32 => {
-            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            fb.system_call("Flash.Memory", "store_i32", &[addr, val], Type::Void);
+            return Err(unrepresentable(loc, STORE_OPERAND_ORDER));
         }
         Op::Sf32 => {
-            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            fb.system_call("Flash.Memory", "store_f32", &[addr, val], Type::Void);
+            return Err(unrepresentable(loc, STORE_OPERAND_ORDER));
         }
         Op::Sf64 => {
-            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            fb.system_call("Flash.Memory", "store_f64", &[addr, val], Type::Void);
+            return Err(unrepresentable(loc, STORE_OPERAND_ORDER));
         }
         Op::Sxi1 => {
             let val = pop1(stack, loc)?;
@@ -1593,7 +1648,7 @@ fn translate_op(
             stack.push(v);
         }
         Op::Dxns { index } => {
-            let ns = pool_string(pool, index);
+            let ns = pool_string(pool, index)?;
             let ns_val = fb.const_string(&ns);
             fb.system_call("Flash.XML", "setDefaultNamespace", &[ns_val], Type::Void);
         }
@@ -1610,24 +1665,26 @@ fn translate_op(
             register_name,
             register,
         } => {
-            if *is_local_register && named_registers.insert(*register) {
-                let name = pool_string(pool, register_name);
-                if !name.is_empty() {
-                    // Op::Debug registers skip `this`: register 0 = first
-                    // actual parameter.  Apply offset to align with our
-                    // locals[] array which includes `this` at index 0.
-                    let idx = *register as usize + debug_reg_offset;
-                    if idx < locals.len() {
-                        if idx < num_params {
-                            // Name the param value for the function signature,
-                            // AND name the alloc slot so Mem2Reg can transfer
-                            // the name to phi values when the param is reassigned.
-                            fb.name_value(fb.param(idx), name.clone());
-                            fb.name_value(locals[idx], name);
-                        } else {
-                            fb.name_value(locals[idx], name);
-                        }
+            // Only DI_LOCAL debug entries name a register; other kinds carry
+            // no register.
+            if *is_local_register {
+                // Op::Debug registers skip `this`: register 0 = first
+                // actual parameter.  Apply offset to align with our
+                // locals[] array which includes `this` at index 0.
+                let idx = *register as usize + debug_reg_offset;
+                check_local(locals, idx, loc)?;
+                // AVM2 reuses registers for unrelated local variables later
+                // in the method body; keep only the first name so earlier
+                // variables are not mislabelled.
+                if named_registers.insert(*register) {
+                    let name = pool_string(pool, register_name)?;
+                    if idx < num_params {
+                        // Name the param value for the function signature,
+                        // AND name the alloc slot so Mem2Reg can transfer
+                        // the name to phi values when the param is reassigned.
+                        fb.name_value(fb.param(idx), name.clone());
                     }
+                    fb.name_value(locals[idx], name);
                 }
             }
         }
@@ -1644,6 +1701,15 @@ fn translate_op(
         }
     }
     Ok(())
+}
+
+const STORE_OPERAND_ORDER: &str =
+    "the operand order of the domain-memory store (value and address) is not verified against the AVM2 specification";
+
+/// ToInt32 of an operand, the conversion AVM2 applies to bitwise and `_i`
+/// operands: the same explicit coercion `convert_i` performs.
+fn to_int32(fb: &mut FunctionBuilder, value: ValueId) -> ValueId {
+    fb.coerce(value, Type::Int(32))
 }
 
 /// Pop one value from the operand stack; underflow is a translation error.
@@ -1736,7 +1802,7 @@ fn typed_operand(
     index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
     loc: &LocatedOp,
 ) -> Result<Type, String> {
-    let ty = resolve_type(pool, index);
+    let ty = resolve_type(pool, index)?;
     if is_untyped(&ty) {
         return Err(unrepresentable(
             loc,
@@ -1800,8 +1866,9 @@ fn emit_branch_on(
     let else_block = *block_map.get(&fallthrough_idx).ok_or_else(|| {
         unrepresentable(loc, "conditional branch has no fall-through instruction")
     })?;
-    let then_args = prepare_branch_args(fb, stack, then_block, target_idx, block_param_values);
-    let else_args = prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values);
+    let then_args = prepare_branch_args(fb, stack, then_block, target_idx, block_param_values)?;
+    let else_args =
+        prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values)?;
     fb.br_if(cond, then_block, &then_args, else_block, &else_args);
     Ok(())
 }
@@ -2383,5 +2450,91 @@ mod tests {
         let output = format!("{func}");
         assert!(output.contains("mul "), "expected mul in:\n{output}");
         assert!(output.contains("sub "), "expected sub in:\n{output}");
+    }
+
+    /// Translate raw code expecting a hard error; returns the message.
+    fn translate_err(code: Vec<u8>, num_locals: u32) -> String {
+        let (abc, body) = build_abc(empty_pool(), code, num_locals, 2);
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::fresh_var(),
+            ..Default::default()
+        };
+        translate_method_body(&abc, &body, "err_test", sig, &[], false, &mut vec![]).unwrap_err()
+    }
+
+    #[test]
+    fn equals_is_rejected() {
+        // pushbyte 1, pushbyte 2, equals, returnvalue
+        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xAB, 0x48], 1);
+        assert!(err.contains("abstract"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn ifeq_is_rejected() {
+        // pushbyte 1, pushbyte 2, ifeq +0, returnvoid
+        let err = translate_err(vec![0x24, 1, 0x24, 2, 0x13, 0, 0, 0, 0x47], 1);
+        assert!(err.contains("abstract"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn throw_is_rejected() {
+        // pushbyte 1, throw, returnvoid
+        let err = translate_err(vec![0x24, 1, 0x03, 0x47], 1);
+        assert!(err.contains("throw"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn urshift_is_rejected() {
+        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xA7, 0x48], 1);
+        assert!(err.contains("unsigned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn pushwith_is_rejected() {
+        let err = translate_err(vec![0x24, 1, 0x1C, 0x47], 1);
+        assert!(err.contains("with-scope"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn code_must_end_in_a_terminator() {
+        // pushbyte 1, pop (falls off the end)
+        let err = translate_err(vec![0x24, 1, 0x29], 1);
+        assert!(err.contains("ends with"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn debug_register_out_of_range_is_rejected() {
+        let mut pool = empty_pool();
+        pool.strings.push(b"x".to_vec());
+        // debug 1, name 1, register 5, extra 0; returnvoid
+        let code = vec![0xEF, 1, 1, 5, 0, 0x47];
+        let (abc, body) = build_abc(pool, code, 1, 1);
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let err =
+            translate_method_body(&abc, &body, "dbg", sig, &[], false, &mut vec![]).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bitand_converts_operands_with_toint32() {
+        // pushdouble 1.5, pushbyte 3, bitand, returnvalue
+        let mut pool = empty_pool();
+        pool.doubles.push(1.5);
+        let (abc, body) = build_abc(pool, vec![0x2F, 1, 0x24, 3, 0xA8, 0x48], 1, 2);
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Int(32),
+            ..Default::default()
+        };
+        let func =
+            translate_method_body(&abc, &body, "bitand", sig, &[], false, &mut vec![]).unwrap();
+        let output = format!("{func}");
+        assert_eq!(output.matches("coerce").count(), 2, "in:\n{output}");
+        assert!(output.contains("bitand v3, v4"), "in:\n{output}");
     }
 }

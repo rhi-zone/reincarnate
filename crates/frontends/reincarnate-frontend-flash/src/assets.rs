@@ -4,50 +4,34 @@ use reincarnate_core::project::{Asset, AssetCatalog, AssetKind};
 
 /// Walk SWF tags and extract assets into the catalog.
 ///
-/// Fails on assets whose SWF metadata cannot be carried by the catalog
-/// (lossless bitmaps, JPEG alpha channels, non-MP3/AAC sounds) instead of
-/// writing undecodable or lossy data.
-pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String> {
+/// Fails on assets whose SWF payload cannot be written out as the standalone
+/// file the catalog implies: JPEG data split from its shared `JpegTables`,
+/// lossless bitmaps, JPEG alpha channels and deblocking, and sounds (the
+/// payload is not a standalone file and its format and sample count are not
+/// carried). Tags that are not assets are classified by the caller, so this
+/// function ignores them.
+pub fn extract_assets(tags: &[swf::Tag<'_>]) -> Result<AssetCatalog, String> {
     let mut catalog = AssetCatalog::new();
-
-    // Collect JPEG tables (shared across DefineBits tags).
-    let jpeg_tables: Option<&[u8]> = tags.iter().find_map(|tag| match tag {
-        swf::Tag::JpegTables(data) => Some(*data),
-        _ => None,
-    });
 
     for tag in tags {
         match tag {
-            // JPEG images (v1 — needs JPEG tables prepended).
-            swf::Tag::DefineBits { id, jpeg_data } => {
-                let data = match jpeg_tables {
-                    Some(tables) => {
-                        let mut combined = tables.to_vec();
-                        combined.extend_from_slice(jpeg_data);
-                        combined
-                    }
-                    None => jpeg_data.to_vec(),
-                };
-                let size = data.len() as u64;
-                catalog.add(Asset {
-                    id: format!("char_{id}"),
-                    kind: AssetKind::Image,
-                    original_name: format!("char_{id}"),
-                    path: format!("assets/image_{id}.jpg").into(),
-                    size,
-                    data,
-                });
+            swf::Tag::DefineBits { id, .. } => {
+                return Err(format!(
+                    "DefineBits character {id}: the JPEG data is split from the shared JpegTables and joining them is not implemented"
+                ));
             }
 
-            // JPEG images (v2 — self-contained).
+            // JPEG images (v2 — self-contained; may also hold PNG or GIF).
             swf::Tag::DefineBitsJpeg2 { id, jpeg_data } => {
                 let data = jpeg_data.to_vec();
                 let size = data.len() as u64;
+                let ext = detect_image_ext(&data)
+                    .map_err(|e| format!("DefineBitsJpeg2 character {id}: {e}"))?;
                 catalog.add(Asset {
                     id: format!("char_{id}"),
                     kind: AssetKind::Image,
                     original_name: format!("char_{id}"),
-                    path: format!("assets/image_{id}.jpg").into(),
+                    path: format!("assets/image_{id}.{ext}").into(),
                     size,
                     data,
                 });
@@ -61,9 +45,16 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String>
                         jpeg3.id
                     ));
                 }
+                if !jpeg3.deblocking.is_zero() {
+                    return Err(format!(
+                        "DefineBitsJpeg3 character {}: the deblocking filter is not carried",
+                        jpeg3.id
+                    ));
+                }
                 let data = jpeg3.data.to_vec();
                 let size = data.len() as u64;
-                let ext = detect_image_ext(&data);
+                let ext = detect_image_ext(&data)
+                    .map_err(|e| format!("DefineBitsJpeg3 character {}: {e}", jpeg3.id))?;
                 catalog.add(Asset {
                     id: format!("char_{}", jpeg3.id),
                     kind: AssetKind::Image,
@@ -81,24 +72,11 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String>
                 ));
             }
 
-            // Sound assets.
             swf::Tag::DefineSound(sound) => {
-                let data = sound.data.to_vec();
-                let size = data.len() as u64;
-                let ext = sound_ext(&sound.format.compression).ok_or_else(|| {
-                    format!(
-                        "DefineSound character {}: compression {:?} is not extracted",
-                        sound.id, sound.format.compression
-                    )
-                })?;
-                catalog.add(Asset {
-                    id: format!("char_{}", sound.id),
-                    kind: AssetKind::Audio,
-                    original_name: format!("char_{}", sound.id),
-                    path: format!("assets/sound_{}.{ext}", sound.id).into(),
-                    size,
-                    data,
-                });
+                return Err(format!(
+                    "DefineSound character {}: the payload ({:?}) is not a standalone audio file (MP3 data is preceded by SeekSamples) and its format and sample count are not carried",
+                    sound.id, sound.format.compression
+                ));
             }
 
             // Binary data blobs.
@@ -115,6 +93,7 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String>
                 });
             }
 
+            // Not an asset; `check_tags` has already classified it.
             _ => {}
         }
     }
@@ -122,22 +101,19 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String>
     Ok(catalog)
 }
 
-/// Detect image format from magic bytes.
-fn detect_image_ext(data: &[u8]) -> &'static str {
+/// Detect image format from magic bytes (JPEG, PNG or GIF); anything else is
+/// not image data.
+fn detect_image_ext(data: &[u8]) -> Result<&'static str, String> {
     if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "png"
+        Ok("png")
     } else if data.starts_with(b"GIF") {
-        "gif"
+        Ok("gif")
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        Ok("jpg")
     } else {
-        "jpg"
-    }
-}
-
-/// Map SWF audio compression to a file extension.
-fn sound_ext(compression: &swf::AudioCompression) -> Option<&'static str> {
-    match compression {
-        swf::AudioCompression::Mp3 => Some("mp3"),
-        swf::AudioCompression::Aac => Some("aac"),
-        _ => None,
+        Err(
+            "image data is not JPEG, PNG or GIF (it may start with the erroneous SOI header)"
+                .to_string(),
+        )
     }
 }

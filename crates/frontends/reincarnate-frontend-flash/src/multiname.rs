@@ -8,7 +8,7 @@ pub enum ResolvedName {
     /// Fully resolved at compile time: `"ns::name"` or just `"name"`.
     Static(String),
     /// Name is known but namespace comes from the runtime stack.
-    RuntimeQualified(String),
+    RuntimeQualified,
     /// Both name and namespace come from the runtime stack.
     RuntimeLate,
 }
@@ -37,16 +37,26 @@ pub struct QualifiedName {
 }
 
 /// Look up a string in the constant pool by index.
-pub fn pool_string(pool: &ConstantPool, index: &Index<String>) -> String {
+///
+/// The ABC constant pool does not store entry 0, so index 0 and any index
+/// past the pool are errors, as is a string that is not valid UTF-8.
+pub fn pool_string(pool: &ConstantPool, index: &Index<String>) -> Result<String, String> {
     let i = index.0 as usize;
-    if i == 0 || i > pool.strings.len() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&pool.strings[i - 1]).into_owned()
+    let bytes = i
+        .checked_sub(1)
+        .and_then(|i| pool.strings.get(i))
+        .ok_or_else(|| {
+            format!(
+                "string constant-pool index {i} is out of range ({} strings)",
+                pool.strings.len()
+            )
+        })?;
+    String::from_utf8(bytes.clone())
+        .map_err(|e| format!("string constant-pool entry {i} is not valid UTF-8: {e}"))
 }
 
 /// Resolve a namespace to its string representation.
-pub fn resolve_namespace(pool: &ConstantPool, ns: &Namespace) -> String {
+pub fn resolve_namespace(pool: &ConstantPool, ns: &Namespace) -> Result<String, String> {
     let idx = match ns {
         Namespace::Namespace(i)
         | Namespace::Package(i)
@@ -72,118 +82,145 @@ pub fn namespace_kind(ns: &Namespace) -> NsKind {
     }
 }
 
-/// Look up a namespace from the constant pool by index.
-fn pool_namespace<'a>(pool: &'a ConstantPool, index: &Index<Namespace>) -> Option<&'a Namespace> {
+/// Look up a namespace from the constant pool by index. Index 0 is the "any
+/// namespace" wildcard, which has no resolved name, so it is an error here.
+fn pool_namespace<'a>(
+    pool: &'a ConstantPool,
+    index: &Index<Namespace>,
+) -> Result<&'a Namespace, String> {
     let i = index.0 as usize;
-    if i == 0 || i > pool.namespaces.len() {
-        return None;
-    }
-    Some(&pool.namespaces[i - 1])
+    i.checked_sub(1)
+        .and_then(|i| pool.namespaces.get(i))
+        .ok_or_else(|| {
+            format!(
+                "namespace constant-pool index {i} is out of range ({} namespaces) or the any-namespace wildcard",
+                pool.namespaces.len()
+            )
+        })
 }
 
 /// Look up a multiname from the constant pool by index.
 pub fn pool_multiname<'a>(
     pool: &'a ConstantPool,
     index: &Index<Multiname>,
-) -> Option<&'a Multiname> {
+) -> Result<&'a Multiname, String> {
     let i = index.0 as usize;
-    if i == 0 || i > pool.multinames.len() {
-        return None;
+    i.checked_sub(1)
+        .and_then(|i| pool.multinames.get(i))
+        .ok_or_else(|| {
+            format!(
+                "multiname constant-pool index {i} is out of range ({} multinames) or the any-name wildcard",
+                pool.multinames.len()
+            )
+        })
+}
+
+/// The single namespace of a multiname's namespace set.
+///
+/// A multiname lookup searches every namespace in the set, so only a set with
+/// exactly one member is equivalent to a qualified name.
+fn single_namespace<'a>(
+    pool: &'a ConstantPool,
+    set: &Index<swf::avm2::types::NamespaceSet>,
+) -> Result<&'a Namespace, String> {
+    let i = set.0 as usize;
+    let members = i
+        .checked_sub(1)
+        .and_then(|i| pool.namespace_sets.get(i))
+        .ok_or_else(|| {
+            format!(
+                "namespace-set constant-pool index {i} is out of range ({} sets)",
+                pool.namespace_sets.len()
+            )
+        })?;
+    match members.as_slice() {
+        [only] => pool_namespace(pool, only),
+        _ => Err(format!(
+            "namespace set {i} has {} namespaces; a lookup across several namespaces has no single resolved name",
+            members.len()
+        )),
     }
-    Some(&pool.multinames[i - 1])
+}
+
+fn qualify(ns_str: String, name_str: String) -> String {
+    if ns_str.is_empty() {
+        name_str
+    } else {
+        format!("{ns_str}::{name_str}")
+    }
 }
 
 /// Resolve a multiname to a string suitable for IR names.
-pub fn resolve_multiname(pool: &ConstantPool, mn: &Multiname) -> ResolvedName {
+pub fn resolve_multiname(pool: &ConstantPool, mn: &Multiname) -> Result<ResolvedName, String> {
     match mn {
-        Multiname::QName { namespace, name } | Multiname::QNameA { namespace, name } => {
-            let name_str = pool_string(pool, name);
-            if let Some(ns) = pool_namespace(pool, namespace) {
-                let ns_str = resolve_namespace(pool, ns);
-                if ns_str.is_empty() {
-                    ResolvedName::Static(name_str)
-                } else {
-                    ResolvedName::Static(format!("{ns_str}::{name_str}"))
-                }
-            } else {
-                ResolvedName::Static(name_str)
-            }
+        Multiname::QName { namespace, name } => {
+            let name_str = pool_string(pool, name)?;
+            let ns_str = resolve_namespace(pool, pool_namespace(pool, namespace)?)?;
+            Ok(ResolvedName::Static(qualify(ns_str, name_str)))
         }
-        Multiname::RTQName { name } | Multiname::RTQNameA { name } => {
-            ResolvedName::RuntimeQualified(pool_string(pool, name))
+        Multiname::QNameA { .. } | Multiname::MultinameA { .. } | Multiname::MultinameLA { .. } => {
+            Err("attribute multinames (`@name`) have no IR representation".to_string())
         }
-        Multiname::RTQNameL | Multiname::RTQNameLA => ResolvedName::RuntimeLate,
+        Multiname::RTQNameA { .. } | Multiname::RTQNameLA => {
+            Err("attribute multinames (`@name`) have no IR representation".to_string())
+        }
+        Multiname::RTQName { name } => {
+            pool_string(pool, name)?;
+            Ok(ResolvedName::RuntimeQualified)
+        }
+        Multiname::RTQNameL => Ok(ResolvedName::RuntimeLate),
         Multiname::Multiname {
             namespace_set,
             name,
-        }
-        | Multiname::MultinameA {
-            namespace_set,
-            name,
         } => {
-            let name_str = pool_string(pool, name);
-            let i = namespace_set.0 as usize;
-            if i > 0 && i <= pool.namespace_sets.len() {
-                let ns_set = &pool.namespace_sets[i - 1];
-                if let Some(first_ns_idx) = ns_set.first() {
-                    if let Some(ns) = pool_namespace(pool, first_ns_idx) {
-                        let ns_str = resolve_namespace(pool, ns);
-                        if !ns_str.is_empty() {
-                            return ResolvedName::Static(format!("{ns_str}::{name_str}"));
-                        }
-                    }
-                }
-            }
-            ResolvedName::Static(name_str)
+            let name_str = pool_string(pool, name)?;
+            let ns_str = resolve_namespace(pool, single_namespace(pool, namespace_set)?)?;
+            Ok(ResolvedName::Static(qualify(ns_str, name_str)))
         }
-        Multiname::MultinameL { .. } | Multiname::MultinameLA { .. } => ResolvedName::RuntimeLate,
+        Multiname::MultinameL { .. } => Ok(ResolvedName::RuntimeLate),
         Multiname::TypeName {
             base_type,
             parameters,
         } => {
-            let base = if let Some(base_mn) = pool_multiname(pool, base_type) {
-                match resolve_multiname(pool, base_mn) {
-                    ResolvedName::Static(s) => s,
-                    _ => "?".to_string(),
+            let static_name = |idx: &Index<Multiname>| -> Result<String, String> {
+                match resolve_multiname(pool, pool_multiname(pool, idx)?)? {
+                    ResolvedName::Static(s) => Ok(s),
+                    _ => Err("a generic type argument is a runtime multiname".to_string()),
                 }
-            } else {
-                "?".to_string()
             };
-            let params: Vec<String> = parameters
+            let base = static_name(base_type)?;
+            let params = parameters
                 .iter()
-                .map(|p| {
-                    if let Some(pmn) = pool_multiname(pool, p) {
-                        match resolve_multiname(pool, pmn) {
-                            ResolvedName::Static(s) => s,
-                            _ => "?".to_string(),
-                        }
-                    } else {
-                        "?".to_string()
-                    }
-                })
-                .collect();
-            ResolvedName::Static(format!("{}.<{}>", base, params.join(", ")))
+                .map(static_name)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ResolvedName::Static(format!(
+                "{}.<{}>",
+                base,
+                params.join(", ")
+            )))
         }
     }
 }
 
-/// Resolve a multiname index to a static string, falling back to `"?"`.
-pub fn resolve_multiname_index(pool: &ConstantPool, index: &Index<Multiname>) -> String {
-    if let Some(mn) = pool_multiname(pool, index) {
-        match resolve_multiname(pool, mn) {
-            ResolvedName::Static(s) => s,
-            ResolvedName::RuntimeQualified(s) => format!("rt:{s}"),
-            ResolvedName::RuntimeLate => "rt:?".to_string(),
-        }
-    } else {
-        "*".to_string()
+/// Resolve a multiname index to a static string. A runtime multiname, the
+/// any-name wildcard or a bad index is an error.
+pub fn resolve_multiname_index(
+    pool: &ConstantPool,
+    index: &Index<Multiname>,
+) -> Result<String, String> {
+    match resolve_multiname(pool, pool_multiname(pool, index)?)? {
+        ResolvedName::Static(s) => Ok(s),
+        ResolvedName::RuntimeQualified | ResolvedName::RuntimeLate => Err(format!(
+            "multiname {} has runtime name components where a static name is required",
+            index.0
+        )),
     }
 }
 
 /// How a multiname's runtime components should be handled.
 #[derive(Debug, Clone)]
 pub enum MultinameKind {
-    /// Fully resolved at compile time — no extra stack pops.
+    /// Fully resolved at compile time, no extra stack pops.
     Named(String),
     /// Name is known but the namespace comes from the runtime stack.
     RuntimeNs,
@@ -195,50 +232,62 @@ pub enum MultinameKind {
 
 /// Classify a multiname for property access: how many values to pop from the
 /// runtime stack, and whether the access is named or indexed.
-pub fn classify_multiname(pool: &ConstantPool, index: &Index<Multiname>) -> MultinameKind {
-    let Some(mn) = pool_multiname(pool, index) else {
-        return MultinameKind::Named("*".to_string());
-    };
-    match mn {
-        Multiname::QName { .. }
-        | Multiname::QNameA { .. }
-        | Multiname::Multiname { .. }
+///
+/// A runtime-name multiname (`MultinameL`) searches its namespace set for the
+/// runtime name, so the set must have exactly one member for the access to be
+/// equivalent to an unqualified indexed access.
+pub fn classify_multiname(
+    pool: &ConstantPool,
+    index: &Index<Multiname>,
+) -> Result<MultinameKind, String> {
+    match pool_multiname(pool, index)? {
+        Multiname::QName { .. } | Multiname::Multiname { .. } | Multiname::TypeName { .. } => {
+            Ok(MultinameKind::Named(resolve_multiname_index(pool, index)?))
+        }
+        Multiname::QNameA { .. }
         | Multiname::MultinameA { .. }
-        | Multiname::TypeName { .. } => MultinameKind::Named(resolve_multiname_index(pool, index)),
-        Multiname::RTQName { .. } | Multiname::RTQNameA { .. } => MultinameKind::RuntimeNs,
-        Multiname::RTQNameL | Multiname::RTQNameLA => MultinameKind::RuntimeBoth,
-        Multiname::MultinameL { .. } | Multiname::MultinameLA { .. } => MultinameKind::RuntimeName,
+        | Multiname::RTQNameA { .. }
+        | Multiname::RTQNameLA
+        | Multiname::MultinameLA { .. } => {
+            Err("attribute multinames (`@name`) have no IR representation".to_string())
+        }
+        Multiname::RTQName { .. } => Ok(MultinameKind::RuntimeNs),
+        Multiname::RTQNameL => Ok(MultinameKind::RuntimeBoth),
+        Multiname::MultinameL { namespace_set } => {
+            single_namespace(pool, namespace_set)?;
+            Ok(MultinameKind::RuntimeName)
+        }
     }
 }
 
 /// Resolve a multiname index to a structured `QualifiedName`.
 ///
-/// Returns `None` for runtime-late or unresolvable names.
+/// Class and trait names are always qualified names; anything else, an
+/// unresolvable index or a bad pool entry is an error.
 pub fn resolve_multiname_structured(
     pool: &ConstantPool,
     index: &Index<Multiname>,
-) -> Option<QualifiedName> {
-    let mn = pool_multiname(pool, index)?;
-    match mn {
-        Multiname::QName { namespace, name } | Multiname::QNameA { namespace, name } => {
-            let name_str = pool_string(pool, name);
-            let (ns_str, ns_kind) = if let Some(ns) = pool_namespace(pool, namespace) {
-                (resolve_namespace(pool, ns), namespace_kind(ns))
-            } else {
-                (String::new(), NsKind::Package)
-            };
+) -> Result<QualifiedName, String> {
+    match pool_multiname(pool, index)? {
+        Multiname::QName { namespace, name } => {
+            let name_str = pool_string(pool, name)?;
+            let ns = pool_namespace(pool, namespace)?;
+            let ns_str = resolve_namespace(pool, ns)?;
             let namespace_segments = if ns_str.is_empty() {
                 Vec::new()
             } else {
                 ns_str.split('.').map(String::from).collect()
             };
-            Some(QualifiedName {
+            Ok(QualifiedName {
                 namespace: namespace_segments,
                 name: name_str,
-                ns_kind,
+                ns_kind: namespace_kind(ns),
             })
         }
-        _ => None,
+        other => Err(format!(
+            "multiname {} is {other:?}, not a qualified name",
+            index.0
+        )),
     }
 }
 
@@ -259,40 +308,45 @@ pub fn type_from_name(name: &str) -> reincarnate_core::ir::Type {
         "String" => Type::String,
         "void" => Type::Void,
         "Array" => Type::Array(Box::new(Type::fresh_var())),
-        "flash.utils::Dictionary" | "Dictionary" => {
+        "flash.utils::Dictionary" => {
             Type::Map(Box::new(Type::fresh_var()), Box::new(Type::fresh_var()))
         }
         _ => Type::fresh_var(),
     }
 }
 
-/// Resolve a multiname index to an IR `Type`.
-pub fn resolve_type(pool: &ConstantPool, index: &Index<Multiname>) -> reincarnate_core::ir::Type {
+/// Resolve a multiname index to an IR `Type`. Index 0 is the `*` type.
+pub fn resolve_type(
+    pool: &ConstantPool,
+    index: &Index<Multiname>,
+) -> Result<reincarnate_core::ir::Type, String> {
     use reincarnate_core::ir::Type;
 
     if index.0 == 0 {
-        return Type::fresh_var();
+        return Ok(Type::fresh_var());
     }
 
     // Inspect the raw multiname for generic types (Vector.<T>) before
     // flattening to a string.
-    if let Some(Multiname::TypeName {
+    if let Multiname::TypeName {
         base_type,
         parameters,
-    }) = pool_multiname(pool, index)
+    } = pool_multiname(pool, index)?
     {
-        let base_name = resolve_multiname_index(pool, base_type);
-        if base_name == "__AS3__.vec::Vector" || base_name == "Vector" {
-            let elem = parameters
-                .first()
-                .map(|p| resolve_type(pool, p))
-                .unwrap_or_else(Type::fresh_var);
-            return Type::Array(Box::new(elem));
+        let base_name = resolve_multiname_index(pool, base_type)?;
+        if base_name == "__AS3__.vec::Vector" {
+            let [param] = parameters.as_slice() else {
+                return Err(format!(
+                    "Vector type {} has {} type arguments, expected 1",
+                    index.0,
+                    parameters.len()
+                ));
+            };
+            return Ok(Type::Array(Box::new(resolve_type(pool, param)?)));
         }
     }
 
-    let name = resolve_multiname_index(pool, index);
-    type_from_name(&name)
+    Ok(type_from_name(&resolve_multiname_index(pool, index)?))
 }
 
 #[cfg(test)]
@@ -324,7 +378,7 @@ mod tests {
             name: Index::new(2),
         };
 
-        match resolve_multiname(&pool, &mn) {
+        match resolve_multiname(&pool, &mn).unwrap() {
             ResolvedName::Static(s) => assert_eq!(s, "myFunc"),
             other => panic!("expected Static, got {other:?}"),
         }
@@ -342,7 +396,7 @@ mod tests {
             name: Index::new(2),
         };
 
-        match resolve_multiname(&pool, &mn) {
+        match resolve_multiname(&pool, &mn).unwrap() {
             ResolvedName::Static(s) => assert_eq!(s, "flash.display::Sprite"),
             other => panic!("expected Static, got {other:?}"),
         }
@@ -357,8 +411,8 @@ mod tests {
             name: Index::new(1),
         };
 
-        match resolve_multiname(&pool, &mn) {
-            ResolvedName::RuntimeQualified(s) => assert_eq!(s, "dynProp"),
+        match resolve_multiname(&pool, &mn).unwrap() {
+            ResolvedName::RuntimeQualified => {}
             other => panic!("expected RuntimeQualified, got {other:?}"),
         }
     }
@@ -374,9 +428,10 @@ mod tests {
         pool.strings.push(b"String".to_vec()); // 4
         pool.strings.push(b"void".to_vec()); // 5
         pool.strings.push(b"MyClass".to_vec()); // 6
+        pool.strings.push(b"".to_vec()); // 7: empty (public) namespace name
 
         // QNames with empty namespace (public)
-        pool.namespaces.push(Namespace::Package(Index::new(0))); // ns 1 with empty string
+        pool.namespaces.push(Namespace::Package(Index::new(7))); // ns 1 with empty string
 
         pool.multinames.push(Multiname::QName {
             namespace: Index::new(1),
@@ -403,14 +458,66 @@ mod tests {
             name: Index::new(6),
         }); // mn 6 = MyClass
 
-        assert_eq!(resolve_type(&pool, &Index::new(0)), Type::fresh_var()); // index 0 = *
-                                                                            // Every InferVar placeholder compares equal (id 0); this pins "untyped", not a shared variable.
-        assert_eq!(resolve_type(&pool, &Index::new(1)), Type::Int(32));
-        assert_eq!(resolve_type(&pool, &Index::new(2)), Type::Float(64));
-        assert_eq!(resolve_type(&pool, &Index::new(3)), Type::Bool);
-        assert_eq!(resolve_type(&pool, &Index::new(4)), Type::String);
-        assert_eq!(resolve_type(&pool, &Index::new(5)), Type::Void);
+        let ty = |i| resolve_type(&pool, &Index::new(i)).unwrap();
+        // Every InferVar placeholder compares equal (id 0); this pins "untyped", not a shared variable.
+        assert_eq!(ty(0), Type::fresh_var()); // index 0 = *
+        assert_eq!(ty(1), Type::Int(32));
+        assert_eq!(ty(2), Type::Float(64));
+        assert_eq!(ty(3), Type::Bool);
+        assert_eq!(ty(4), Type::String);
+        assert_eq!(ty(5), Type::Void);
         // Named class types are left untyped.
-        assert_eq!(resolve_type(&pool, &Index::new(6)), Type::fresh_var());
+        assert_eq!(ty(6), Type::fresh_var());
+        // A bad multiname index is an error, not an untyped value.
+        assert!(resolve_type(&pool, &Index::new(7)).is_err());
+    }
+
+    #[test]
+    fn pool_string_rejects_bad_indices() {
+        let mut pool = empty_pool();
+        pool.strings.push(b"a".to_vec());
+        assert_eq!(pool_string(&pool, &Index::new(1)).unwrap(), "a");
+        assert!(pool_string(&pool, &Index::new(0)).is_err());
+        assert!(pool_string(&pool, &Index::new(2)).is_err());
+        pool.strings.push(vec![0xff, 0xfe]);
+        assert!(pool_string(&pool, &Index::new(2)).is_err());
+    }
+
+    #[test]
+    fn namespace_set_multiname_needs_a_single_namespace() {
+        let mut pool = empty_pool();
+        pool.strings.push(b"".to_vec()); // 1
+        pool.strings.push(b"pkg".to_vec()); // 2
+        pool.strings.push(b"foo".to_vec()); // 3
+        pool.namespaces.push(Namespace::Package(Index::new(1))); // ns 1
+        pool.namespaces.push(Namespace::Package(Index::new(2))); // ns 2
+        pool.namespace_sets.push(vec![Index::new(2)]); // set 1: one namespace
+        pool.namespace_sets.push(vec![Index::new(1), Index::new(2)]); // set 2: two
+        pool.namespace_sets.push(vec![]); // set 3: empty
+
+        let mn = |set| Multiname::Multiname {
+            namespace_set: Index::new(set),
+            name: Index::new(3),
+        };
+        match resolve_multiname(&pool, &mn(1)).unwrap() {
+            ResolvedName::Static(s) => assert_eq!(s, "pkg::foo"),
+            other => panic!("expected Static, got {other:?}"),
+        }
+        assert!(resolve_multiname(&pool, &mn(2)).is_err());
+        assert!(resolve_multiname(&pool, &mn(3)).is_err());
+        assert!(resolve_multiname(&pool, &mn(4)).is_err());
+    }
+
+    #[test]
+    fn attribute_multinames_are_rejected() {
+        let mut pool = empty_pool();
+        pool.strings.push(b"".to_vec());
+        pool.strings.push(b"attr".to_vec());
+        pool.namespaces.push(Namespace::Package(Index::new(1)));
+        let mn = Multiname::QNameA {
+            namespace: Index::new(1),
+            name: Index::new(2),
+        };
+        assert!(resolve_multiname(&pool, &mn).is_err());
     }
 }
