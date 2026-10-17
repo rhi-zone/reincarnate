@@ -996,20 +996,10 @@ export class GameRuntime {
   is_undefined(val: unknown): val is undefined { return val === undefined; }
   is_nan(val: unknown): boolean { return typeof val === 'number' && isNaN(val); }
   is_infinity(val: unknown): boolean { return val === Infinity || val === -Infinity; }
-  is_numeric(val: unknown): boolean { return !isNaN(Number(val)); }
+  is_numeric(_val: unknown): boolean { throw new Error("gamemaker runtime: is_numeric is not implemented"); }
 
-  // GML typeof() — returns the GML type name string for a value.
   // Sanitized to _typeof because `typeof` is a JS/TS reserved word.
-  _typeof(val: unknown): string {
-    if (val === undefined) return "undefined";
-    if (val === null) return "null";
-    if (typeof val === 'boolean') return "bool";
-    if (typeof val === 'string') return "string";
-    if (Array.isArray(val)) return "array";
-    if (typeof val === 'number') return "number";
-    if (typeof val === 'object') return "struct";
-    return "unknown";
-  }
+  _typeof(_val: unknown): string { throw new Error("gamemaker runtime: typeof is not implemented"); }
 
   // GML try/catch mechanism — stubs; GML try blocks are emitted as plain
   // sequential code and these hooks have no observable effect in the emitted TS.
@@ -1732,26 +1722,7 @@ export class GameRuntime {
   }
 
   // ---- Color helpers ----
-  make_color_hsv(h: number, s: number, v: number): number {
-    // h: 0-255, s: 0-255, v: 0-255  →  BGR packed int (GML color format)
-    const hf = (h / 255) * 360;
-    const sf = s / 255;
-    const vf = v / 255;
-    const c = vf * sf;
-    const x = c * (1 - Math.abs(((hf / 60) % 2) - 1));
-    const m = vf - c;
-    let r = 0, g = 0, b = 0;
-    if (hf < 60)       { r = c; g = x; b = 0; }
-    else if (hf < 120) { r = x; g = c; b = 0; }
-    else if (hf < 180) { r = 0; g = c; b = x; }
-    else if (hf < 240) { r = 0; g = x; b = c; }
-    else if (hf < 300) { r = x; g = 0; b = c; }
-    else               { r = c; g = 0; b = x; }
-    const ri = Math.round((r + m) * 255);
-    const gi = Math.round((g + m) * 255);
-    const bi = Math.round((b + m) * 255);
-    return (bi << 16) | (gi << 8) | ri; // GML: BGR packed
-  }
+  make_color_hsv(_h: number, _s: number, _v: number): number { throw new Error("gamemaker runtime: make_color_hsv is not implemented"); }
 
   // ---- String helpers ----
   string_width(_str: number | string): number {
@@ -2787,7 +2758,7 @@ export class GameRuntime {
   show_message_async(_str: string): void { console.log("GML show_message_async:", _str); }
   sprite_get_name(_spr: number): string { return `sprite_${_spr}`; }
   room_exists(_room: number): boolean { return _room >= 0 && _room < this._roomInstances.length; }
-  string_byte_at(str: string, n: number): number { return str.charCodeAt(n - 1) || 0; }
+  string_byte_at(_str: string, _n: number): number { throw new Error("gamemaker runtime: string_byte_at is not implemented"); }
 
   // ---- GMS2.3+ self reference sentinel ----
   // @@This@@ is a pushref to the current instance; in our model it's always `self`.
@@ -3299,9 +3270,7 @@ export class GameRuntime {
   ord(char: string): number { return char.charCodeAt(0) || 0; }
 
   // ---- Type checks ----
-  is_struct(val: any): boolean {
-    return val !== null && typeof val === "object" && !Array.isArray(val) && !(val instanceof Object.getPrototypeOf(Object).constructor);
-  }
+  is_struct(_val: any): boolean { throw new Error("gamemaker runtime: is_struct is not implemented"); }
   is_method(val: any): boolean { return typeof val === "function"; }
   _instanceof(val: any, constructor?: any): any {
     if (constructor === undefined) {

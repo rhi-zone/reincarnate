@@ -110,7 +110,7 @@ impl Frontend for GameMakerFrontend {
         let code_name_map = build_code_name_map(&dw, code, &input.source)?;
 
         // Build GMS2.3+ pushref asset name map: (type_tag << 24) | idx → raw GML name.
-        let asset_ref_names = build_asset_ref_names(&dw, scpt, &input.source)?;
+        let asset_ref_names = build_asset_ref_names(&dw, &input.source)?;
 
         // === Register all builtins BEFORE translation so FuncIds exist for Op::Call ===
 
@@ -1541,115 +1541,63 @@ fn extract_script_owner<'a>(code_name: &'a str, obj_names: &HashSet<&str>) -> Op
 ///   Type 11 → SEQN sequences       Type 12 → AnimCurve
 ///   Type 13 → ParticleSystem       Type 14 → RoomInstance
 ///
-/// The game's IDE version is not trivially extractable from the data file, so
-/// both layouts are registered simultaneously for each chunk. Types 0–3 are
-/// identical across layouts. For types that shift between layouts, both the
-/// old and new type tags are inserted for the same chunk, so games compiled
-/// with either layout resolve correctly. Name collisions are harmless in
-/// practice (AnimCurve/TMLN/PATH assets are rarely referenced via pushref and
-/// have distinct naming conventions from SHDR/FONT/BGND/SEQN).
+/// Nothing selects the layout, so only types 0–3, which mean the same chunk in
+/// both layouts, are resolved here. Every other type tag is left out of the map:
+/// its meaning depends on the layout.
 ///
 /// Returns a map of `(type_tag << 24) | asset_index → raw GML asset name`.
 fn build_asset_ref_names(
     dw: &DataWin,
-    scpt: &datawin::chunks::scpt::Scpt,
     source: &Path,
 ) -> Result<HashMap<u32, String>, CoreError> {
     let mut map = HashMap::new();
-
-    // Inline helper: insert at (type_tag << 24) | i.
-    macro_rules! reg {
-        ($type_tag:expr, $i:expr, $name:expr) => {
-            map.insert(($type_tag << 24) | $i as u32, $name);
-        };
-    }
-
     let chunk_err = |magic: &str, e: datawin::Error| parse_failure(source, format!("{magic}: {e}"));
 
-    // Type 0: objects (OBJT). Same in both layouts.
+    // Insert at (type_tag << 24) | i; a key that is already present is an error.
+    let mut reg = |type_tag: u32, i: usize, name: String| -> Result<(), CoreError> {
+        let key = (type_tag << 24) | i as u32;
+        if let Some(prev) = map.insert(key, name) {
+            return Err(parse_failure(
+                source,
+                format!("asset reference key {key:#x} registered twice (`{prev}`, then `{}`)", map[&key]),
+            ));
+        }
+        Ok(())
+    };
+
+    // Type 0: objects (OBJT).
     // Raw GML object names (same as resolve_object_names), so that GlobalRef
     // identifiers match the object (class) names.
     let objt = dw.objt().map_err(|e| chunk_err("OBJT", e))?;
     for (i, entry) in objt.objects.iter().enumerate() {
         let name = resolve_name(dw, entry.name, source, &format!("OBJT entry {i} name"))?;
-        // type_tag=0: (0 << 24) | i == i
-        map.insert(i as u32, name);
+        reg(0, i, name)?;
     }
 
     // The remaining asset chunks are absent from games that have no assets of
     // that kind (the same rule `assets.rs` applies); a chunk that is present but
     // fails to parse is an error.
 
-    // Types 1–3: sprites, sounds, rooms — same in both layouts.
+    // Types 1–3: sprites, sounds, rooms.
     if dw.has_chunk(b"SPRT") {
         let sprt = dw.sprt().map_err(|e| chunk_err("SPRT", e))?;
         for (i, e) in sprt.sprites.iter().enumerate() {
             let n = resolve_name(dw, e.name, source, &format!("SPRT entry {i} name"))?;
-            reg!(1u32, i, n);
+            reg(1, i, n)?;
         }
     }
     if dw.has_chunk(b"SOND") {
         let sond = dw.sond().map_err(|e| chunk_err("SOND", e))?;
         for (i, e) in sond.sounds.iter().enumerate() {
             let n = resolve_name(dw, e.name, source, &format!("SOND entry {i} name"))?;
-            reg!(2u32, i, n);
+            reg(2, i, n)?;
         }
     }
     if dw.has_chunk(b"ROOM") {
         let room = dw.room().map_err(|e| chunk_err("ROOM", e))?;
         for (i, e) in room.rooms.iter().enumerate() {
             let n = resolve_name(dw, e.name, source, &format!("ROOM entry {i} name"))?;
-            reg!(3u32, i, n);
-        }
-    }
-
-    // BGND: type 4 (pre-2024.4) and type 13 (2024.4+).
-    if dw.has_chunk(b"BGND") {
-        let bgnd = dw.bgnd().map_err(|e| chunk_err("BGND", e))?;
-        for (i, e) in bgnd.backgrounds.iter().enumerate() {
-            let n = resolve_name(dw, e.name, source, &format!("BGND entry {i} name"))?;
-            reg!(4u32, i, n.clone());
-            reg!(13u32, i, n);
-        }
-    }
-
-    // SCPT: type 5 (2024.4+) and type 6 (pre-2024.4).
-    for (i, entry) in scpt.scripts.iter().enumerate() {
-        let name = resolve_name(dw, entry.name, source, &format!("SCPT entry {i} name"))?;
-        let clean = strip_script_prefix(&name).to_string();
-        reg!(5u32, i, clean.clone());
-        reg!(6u32, i, clean);
-    }
-
-    // FONT: type 6 (2024.4+) and type 7 (pre-2024.4).
-    if dw.has_chunk(b"FONT") {
-        let font = dw.font().map_err(|e| chunk_err("FONT", e))?;
-        for (i, e) in font.fonts.iter().enumerate() {
-            let n = resolve_name(dw, e.name, source, &format!("FONT entry {i} name"))?;
-            reg!(6u32, i, n.clone());
-            reg!(7u32, i, n);
-        }
-    }
-
-    // SHDR: type 8 (2024.4+) and type 10 (pre-2024.4).
-    if dw.has_chunk(b"SHDR") {
-        let shdr = dw.shdr().map_err(|e| chunk_err("SHDR", e))?;
-        // A `None` slot is a shader id with no data: it gets no name, so a
-        // pushref to it finds no entry in the map.
-        for (i, e) in shdr.shaders.iter().enumerate() {
-            let Some(e) = e else { continue };
-            let n = resolve_name(dw, e.name, source, &format!("SHDR entry {i} name"))?;
-            reg!(8u32, i, n.clone());
-            reg!(10u32, i, n);
-        }
-    }
-
-    // SEQN: type 9 (2024.4+) and type 11 (pre-2024.4).
-    if let Some(seqn) = dw.seqn().map_err(|e| chunk_err("SEQN", e))? {
-        for (i, e) in seqn.sequences.iter().enumerate() {
-            let n = resolve_name(dw, e.name, source, &format!("SEQN entry {i} name"))?;
-            reg!(9u32, i, n.clone());
-            reg!(11u32, i, n);
+            reg(3, i, n)?;
         }
     }
 
@@ -1754,16 +1702,6 @@ fn add_extension_stubs(
 /// must exist in the runtime registry so that IR body builders can reference
 /// them via `try_call_named`.
 fn register_gml_backend_primitives(module: &mut Module) {
-    // string_byte_at_rt: (String, Float64) -> Float64
-    // Emitted as: str.charCodeAt(index) || 0
-    module.register_runtime(
-        "string_byte_at_rt",
-        FunctionSig {
-            params: vec![Type::String, Type::Float(64)],
-            return_ty: Type::Float(64),
-            ..Default::default()
-        },
-    );
     // string_digits_rt: (String) -> String
     // Emitted as: str.replace(/\D/g, "")
     module.register_runtime(

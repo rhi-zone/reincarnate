@@ -123,7 +123,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_abs(module)?;
     attach_body_floor(module)?;
     attach_body_ceil(module)?;
-    attach_body_round(module)?;
     attach_body_sign(module)?;
     attach_body_sqrt(module)?;
     attach_body_arctan(module)?;
@@ -150,27 +149,22 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
         "make_colour_rgb",
         module.lookup_runtime("make_color_rgb").unwrap(),
     );
-    attach_body_merge_color(module)?;
     module.register_alias(
         "merge_colour",
         module.lookup_runtime("merge_color").unwrap(),
     );
-    attach_body_color_get_value(module)?;
     module.register_alias(
         "colour_get_value",
         module.lookup_runtime("color_get_value").unwrap(),
     );
-    attach_body_color_get_saturation(module)?;
     module.register_alias(
         "colour_get_saturation",
         module.lookup_runtime("color_get_saturation").unwrap(),
     );
-    attach_body_color_get_hue(module)?;
     module.register_alias(
         "colour_get_hue",
         module.lookup_runtime("color_get_hue").unwrap(),
     );
-    attach_body_make_color_hsv(module)?;
     module.register_alias(
         "make_colour_hsv",
         module.lookup_runtime("make_color_hsv").unwrap(),
@@ -180,7 +174,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_string_lower(module)?;
     attach_body_string_char_at(module)?;
     attach_body_string_copy(module)?;
-    attach_body_string_pos(module)?;
     attach_body_string_delete(module)?;
     attach_body_string_insert(module)?;
     attach_body_string_replace_all(module)?;
@@ -198,7 +191,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_arcsin(module)?;
     attach_body_arccos(module)?;
     attach_body_ord(module)?;
-    attach_body_string_byte_at(module)?;
     attach_body_string_digits(module)?;
     attach_body_string_letters(module)?;
     attach_body_string_format(module)?;
@@ -849,23 +841,6 @@ fn attach_body_ceil(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// round(x: f64) -> f64  =  round(x)
-//
-// GML round uses round-half-away-from-zero, same as Math.round for positive
-// values and mirrored for negative.  round_f64 maps to Math.round.
-// ---------------------------------------------------------------------------
-
-fn attach_body_round(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("round", &[Type::Float(64)], Type::Float(64), |b| {
-        let x = b.param(0);
-        let result = b.try_call_named("round_f64", &[x], Type::Float(64))?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // sign(x: f64) -> f64  =  sign(x)  [returns -1, 0, or 1]
 // ---------------------------------------------------------------------------
 
@@ -1079,424 +1054,6 @@ fn attach_body_make_color_rgb(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// merge_color(col1: f64, col2: f64, amount: f64) -> f64
-//
-// Blend two BGR colors by linearly interpolating each channel:
-//   make_color_rgb(
-//     round(red(col1)*(1-amount) + red(col2)*amount),
-//     round(green(col1)*(1-amount) + green(col2)*amount),
-//     round(blue(col1)*(1-amount) + blue(col2)*amount),
-//   )
-// ---------------------------------------------------------------------------
-
-fn attach_body_merge_color(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "merge_color",
-        &[Type::Float(64), Type::Float(64), Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let col1 = b.param(0);
-            let col2 = b.param(1);
-            let amt = b.param(2);
-
-            let one = b.const_float(1.0);
-            let one_minus_amt = b.sub(one, amt);
-
-            // Red channel
-            let r1 = b.try_call_named("color_get_red", &[col1], Type::Float(64))?;
-            let r2 = b.try_call_named("color_get_red", &[col2], Type::Float(64))?;
-            let r1_part = b.mul(r1, one_minus_amt);
-            let r2_part = b.mul(r2, amt);
-            let r_blend = b.add(r1_part, r2_part);
-            let r_out = b.try_call_named("round_f64", &[r_blend], Type::Float(64))?;
-
-            // Green channel
-            let g1 = b.try_call_named("color_get_green", &[col1], Type::Float(64))?;
-            let g2 = b.try_call_named("color_get_green", &[col2], Type::Float(64))?;
-            let g1_part = b.mul(g1, one_minus_amt);
-            let g2_part = b.mul(g2, amt);
-            let g_blend = b.add(g1_part, g2_part);
-            let g_out = b.try_call_named("round_f64", &[g_blend], Type::Float(64))?;
-
-            // Blue channel
-            let b1 = b.try_call_named("color_get_blue", &[col1], Type::Float(64))?;
-            let b2 = b.try_call_named("color_get_blue", &[col2], Type::Float(64))?;
-            let b1_part = b.mul(b1, one_minus_amt);
-            let b2_part = b.mul(b2, amt);
-            let b_blend = b.add(b1_part, b2_part);
-            let bv_out = b.try_call_named("round_f64", &[b_blend], Type::Float(64))?;
-
-            let result =
-                b.try_call_named("make_color_rgb", &[r_out, g_out, bv_out], Type::Float(64))?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// color_get_value(color: f64) -> f64
-//
-// Returns the HSV "value" (brightness) of a GML BGR color in the range 0–255:
-//   r = (color & 0xFF) / 255
-//   g = ((color >> 8) & 0xFF) / 255
-//   b = (color >> 16) / 255
-//   round(max(r, g, b) * 255)
-// ---------------------------------------------------------------------------
-
-fn attach_body_color_get_value(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "color_get_value",
-        &[Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let color = b.param(0);
-
-            let c255 = b.const_float(255.0);
-
-            let r_raw = b.try_call_named("color_get_red", &[color], Type::Float(64))?;
-            let g_raw = b.try_call_named("color_get_green", &[color], Type::Float(64))?;
-            let bv_raw = b.try_call_named("color_get_blue", &[color], Type::Float(64))?;
-            let r = b.div(r_raw, c255);
-            let g = b.div(g_raw, c255);
-            let bv = b.div(bv_raw, c255);
-
-            let max_rg = b.try_call_named("max_f64", &[r, g], Type::Float(64))?;
-            let max_rgb = b.try_call_named("max_f64", &[max_rg, bv], Type::Float(64))?;
-
-            let scaled = b.mul(max_rgb, c255);
-            let result = b.try_call_named("round_f64", &[scaled], Type::Float(64))?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// color_get_saturation(color: f64) -> f64
-//
-// Returns the HSV saturation in 0–255:
-//   r = (color & 0xFF) / 255
-//   g = ((color >> 8) & 0xFF) / 255
-//   b = (color >> 16) / 255
-//   max = max(r, g, b);  min = min(r, g, b)
-//   if max <= 0 { return 0 }   [max >= 0 always, so this equals max === 0]
-//   round(((max - min) / max) * 255)
-// ---------------------------------------------------------------------------
-
-fn attach_body_color_get_saturation(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "color_get_saturation",
-        &[Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let color = b.param(0);
-
-            let c255 = b.const_float(255.0);
-            let zero = b.const_float(0.0);
-
-            let r_raw = b.try_call_named("color_get_red", &[color], Type::Float(64))?;
-            let g_raw = b.try_call_named("color_get_green", &[color], Type::Float(64))?;
-            let bv_raw = b.try_call_named("color_get_blue", &[color], Type::Float(64))?;
-            let r = b.div(r_raw, c255);
-            let g = b.div(g_raw, c255);
-            let bv = b.div(bv_raw, c255);
-
-            let max_rg = b.try_call_named("max_f64", &[r, g], Type::Float(64))?;
-            let max_rgb = b.try_call_named("max_f64", &[max_rg, bv], Type::Float(64))?;
-            let min_rg = b.try_call_named("min_f64", &[r, g], Type::Float(64))?;
-            let min_rgb = b.try_call_named("min_f64", &[min_rg, bv], Type::Float(64))?;
-
-            // if max <= 0 { return 0 }  (max >= 0 always, so this equals max === 0)
-            let max_le_zero = b.cmp(CmpKind::Le, max_rgb, zero);
-            let ret_zero_block = b.create_block();
-            let cont_block = b.create_block();
-            b.br_if(max_le_zero, ret_zero_block, &[], cont_block, &[]);
-
-            b.switch_to_block(ret_zero_block);
-            b.ret(Some(zero));
-
-            b.switch_to_block(cont_block);
-            let d = b.sub(max_rgb, min_rgb);
-            let sat = b.div(d, max_rgb);
-            let scaled = b.mul(sat, c255);
-            let result = b.try_call_named("round_f64", &[scaled], Type::Float(64))?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// color_get_hue(color: f64) -> f64
-//
-// Returns the HSV hue in 0–255 (GML maps 0–360° to 0–255).
-//
-//   r = (color & 0xFF) / 255
-//   g = ((color >> 8) & 0xFF) / 255
-//   b = (color >> 16) / 255
-//   max = max(r, g, b);  min = min(r, g, b);  d = max - min
-//   if d <= 0 { return 0 }
-//   // 3-way select (avoid CmpKind::Eq on floats derived from bitwise ops):
-//   if r >= g && r >= b: h = ((g - b) / d) % 6
-//   else if g >= b:      h = (b - r) / d + 2
-//   else:                h = (r - g) / d + 4
-//   h = round(h * 255 / 6)
-//   if h < 0 { h += 255 }
-//   return h
-// ---------------------------------------------------------------------------
-
-fn attach_body_color_get_hue(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("color_get_hue", &[Type::Float(64)], Type::Float(64), |b| {
-        let color = b.param(0);
-
-        let c255 = b.const_float(255.0);
-        let zero = b.const_float(0.0);
-
-        // Extract r, g, b as fractions in [0, 1].
-        let r_raw = b.try_call_named("color_get_red", &[color], Type::Float(64))?;
-        let g_raw = b.try_call_named("color_get_green", &[color], Type::Float(64))?;
-        let bv_raw = b.try_call_named("color_get_blue", &[color], Type::Float(64))?;
-        let r = b.div(r_raw, c255);
-        let g = b.div(g_raw, c255);
-        let bv = b.div(bv_raw, c255);
-
-        let max_rg = b.try_call_named("max_f64", &[r, g], Type::Float(64))?;
-        let max_rgb = b.try_call_named("max_f64", &[max_rg, bv], Type::Float(64))?;
-        let min_rg = b.try_call_named("min_f64", &[r, g], Type::Float(64))?;
-        let min_rgb = b.try_call_named("min_f64", &[min_rg, bv], Type::Float(64))?;
-        let d = b.sub(max_rgb, min_rgb);
-
-        // if d <= 0 { return 0 }  (d >= 0 always, so this equals d === 0)
-        let d_le_zero = b.cmp(CmpKind::Le, d, zero);
-        let ret_zero_block = b.create_block();
-        let branch_r_check = b.create_block();
-        b.br_if(d_le_zero, ret_zero_block, &[], branch_r_check, &[]);
-
-        b.switch_to_block(ret_zero_block);
-        b.ret(Some(zero));
-
-        // 3-way branch: is r the maximum channel?
-        b.switch_to_block(branch_r_check);
-        let r_ge_g = b.cmp(CmpKind::Ge, r, g);
-        let r_ge_b = b.cmp(CmpKind::Ge, r, bv);
-        let r_is_max = b.try_call_named("and_bool", &[r_ge_g, r_ge_b], Type::Bool)?;
-
-        let (merge_block, h_params) = b.create_block_with_params(&[Type::Float(64)]);
-        let block_r = b.create_block();
-        let block_not_r = b.create_block();
-        b.br_if(r_is_max, block_r, &[], block_not_r, &[]);
-
-        // Branch: r is max → h = ((g - b) / d) % 6
-        b.switch_to_block(block_r);
-        let c6 = b.const_float(6.0);
-        let g_minus_b = b.sub(g, bv);
-        let h_r_raw = b.div(g_minus_b, d);
-        let h_r = b.rem(h_r_raw, c6);
-        b.br(merge_block, &[h_r]);
-
-        // Branch: r is not max — is g the max? (check g >= b)
-        b.switch_to_block(block_not_r);
-        let g_ge_b = b.cmp(CmpKind::Ge, g, bv);
-        let block_g = b.create_block();
-        let block_bv = b.create_block();
-        b.br_if(g_ge_b, block_g, &[], block_bv, &[]);
-
-        // Branch: g is max → h = (b - r) / d + 2
-        b.switch_to_block(block_g);
-        let two = b.const_float(2.0);
-        let bv_minus_r = b.sub(bv, r);
-        let h_g_div = b.div(bv_minus_r, d);
-        let h_g = b.add(h_g_div, two);
-        b.br(merge_block, &[h_g]);
-
-        // Branch: b is max → h = (r - g) / d + 4
-        b.switch_to_block(block_bv);
-        let four = b.const_float(4.0);
-        let r_minus_g = b.sub(r, g);
-        let h_bv_div = b.div(r_minus_g, d);
-        let h_bv = b.add(h_bv_div, four);
-        b.br(merge_block, &[h_bv]);
-
-        // Merge: h_raw is the block param from whichever branch.
-        b.switch_to_block(merge_block);
-        let h_raw = h_params[0];
-
-        // h = round(h_raw * 255 / 6)
-        let c255_over_6 = b.const_float(255.0 / 6.0);
-        let h_scaled = b.mul(h_raw, c255_over_6);
-        let h_rounded = b.try_call_named("round_f64", &[h_scaled], Type::Float(64))?;
-
-        // if h < 0 { h += 255 }
-        let h_lt_zero = b.cmp(CmpKind::Lt, h_rounded, zero);
-        let (final_block, final_params) = b.create_block_with_params(&[Type::Float(64)]);
-        let add_255_block = b.create_block();
-        b.br_if(h_lt_zero, add_255_block, &[], final_block, &[h_rounded]);
-
-        b.switch_to_block(add_255_block);
-        let h_plus_255 = b.add(h_rounded, c255);
-        b.br(final_block, &[h_plus_255]);
-
-        b.switch_to_block(final_block);
-        let result = final_params[0];
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// make_color_hsv(h: f64, s: f64, v: f64) -> f64
-//
-// Converts HSV (0–255 each) to a GML BGR color.
-//   hf = (h / 255) * 6    — hue in [0, 6)
-//   sf = s / 255
-//   vf = v / 255
-//   c  = vf * sf           — chroma
-//   x  = c * (1 - |hf % 2 - 1|)
-//   m  = vf - c
-//   6-way branch on hf:
-//     hf < 1 → (r=c, g=x, b=0)
-//     hf < 2 → (r=x, g=c, b=0)
-//     hf < 3 → (r=0, g=c, b=x)
-//     hf < 4 → (r=0, g=x, b=c)
-//     hf < 5 → (r=x, g=0, b=c)
-//     else   → (r=c, g=0, b=x)
-//   return make_color_rgb(round((r+m)*255), round((g+m)*255), round((b+m)*255))
-// ---------------------------------------------------------------------------
-
-fn attach_body_make_color_hsv(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "make_color_hsv",
-        &[Type::Float(64), Type::Float(64), Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let h = b.param(0);
-            let s = b.param(1);
-            let v = b.param(2);
-
-            let c255 = b.const_float(255.0);
-            let c6 = b.const_float(6.0);
-
-            // Normalize inputs.
-            let h_div = b.div(h, c255);
-            let hf = b.mul(h_div, c6);
-            let sf = b.div(s, c255);
-            let vf = b.div(v, c255);
-
-            // c = vf * sf;  x = c * (1 - |hf % 2 - 1|);  m = vf - c
-            let cv = b.mul(vf, sf);
-            let c2_hsv = b.const_float(2.0);
-            let hf_mod2 = b.rem(hf, c2_hsv);
-            let c1_hsv = b.const_float(1.0);
-            let hf_mod2_m1 = b.sub(hf_mod2, c1_hsv);
-            let abs_val = b.try_call_named("abs_f64", &[hf_mod2_m1], Type::Float(64))?;
-            let c1_hsv2 = b.const_float(1.0);
-            let one_minus_abs = b.sub(c1_hsv2, abs_val);
-            let x = b.mul(cv, one_minus_abs);
-            let m = b.sub(vf, cv);
-
-            // Merge block collects (r, g, b) from the 6 branches.
-            let (merge_block, rgb_params) =
-                b.create_block_with_params(&[Type::Float(64), Type::Float(64), Type::Float(64)]);
-
-            let c1 = b.const_float(1.0);
-            let c2 = b.const_float(2.0);
-            let c3 = b.const_float(3.0);
-            let c4 = b.const_float(4.0);
-            let c5 = b.const_float(5.0);
-            let zero = b.const_float(0.0);
-
-            // hf < 1?
-            let hf_lt1 = b.cmp(CmpKind::Lt, hf, c1);
-            let blk0 = b.create_block();
-            let blk_ge1 = b.create_block();
-            b.br_if(hf_lt1, blk0, &[], blk_ge1, &[]);
-
-            // Branch 0: hf < 1 → r=c, g=x, b=0
-            b.switch_to_block(blk0);
-            b.br(merge_block, &[cv, x, zero]);
-
-            // hf >= 1: hf < 2?
-            b.switch_to_block(blk_ge1);
-            let hf_lt2 = b.cmp(CmpKind::Lt, hf, c2);
-            let blk1 = b.create_block();
-            let blk_ge2 = b.create_block();
-            b.br_if(hf_lt2, blk1, &[], blk_ge2, &[]);
-
-            // Branch 1: 1 <= hf < 2 → r=x, g=c, b=0
-            b.switch_to_block(blk1);
-            b.br(merge_block, &[x, cv, zero]);
-
-            // hf >= 2: hf < 3?
-            b.switch_to_block(blk_ge2);
-            let hf_lt3 = b.cmp(CmpKind::Lt, hf, c3);
-            let blk2 = b.create_block();
-            let blk_ge3 = b.create_block();
-            b.br_if(hf_lt3, blk2, &[], blk_ge3, &[]);
-
-            // Branch 2: 2 <= hf < 3 → r=0, g=c, b=x
-            b.switch_to_block(blk2);
-            b.br(merge_block, &[zero, cv, x]);
-
-            // hf >= 3: hf < 4?
-            b.switch_to_block(blk_ge3);
-            let hf_lt4 = b.cmp(CmpKind::Lt, hf, c4);
-            let blk3 = b.create_block();
-            let blk_ge4 = b.create_block();
-            b.br_if(hf_lt4, blk3, &[], blk_ge4, &[]);
-
-            // Branch 3: 3 <= hf < 4 → r=0, g=x, b=c
-            b.switch_to_block(blk3);
-            b.br(merge_block, &[zero, x, cv]);
-
-            // hf >= 4: hf < 5?
-            b.switch_to_block(blk_ge4);
-            let hf_lt5 = b.cmp(CmpKind::Lt, hf, c5);
-            let blk4 = b.create_block();
-            let blk5 = b.create_block();
-            b.br_if(hf_lt5, blk4, &[], blk5, &[]);
-
-            // Branch 4: 4 <= hf < 5 → r=x, g=0, b=c
-            b.switch_to_block(blk4);
-            b.br(merge_block, &[x, zero, cv]);
-
-            // Branch 5: hf >= 5 → r=c, g=0, b=x
-            b.switch_to_block(blk5);
-            b.br(merge_block, &[cv, zero, x]);
-
-            // Merge: apply m offset and pack into BGR.
-            b.switch_to_block(merge_block);
-            let r_out = rgb_params[0];
-            let g_out = rgb_params[1];
-            let bv_out = rgb_params[2];
-
-            let r_plus_m = b.add(r_out, m);
-            let r_scaled = b.mul(r_plus_m, c255);
-            let r_final = b.try_call_named("round_f64", &[r_scaled], Type::Float(64))?;
-            let g_plus_m = b.add(g_out, m);
-            let g_scaled = b.mul(g_plus_m, c255);
-            let g_final = b.try_call_named("round_f64", &[g_scaled], Type::Float(64))?;
-            let bv_plus_m = b.add(bv_out, m);
-            let bv_scaled = b.mul(bv_plus_m, c255);
-            let b_final = b.try_call_named("round_f64", &[bv_scaled], Type::Float(64))?;
-
-            let result = b.try_call_named(
-                "make_color_rgb",
-                &[r_final, g_final, b_final],
-                Type::Float(64),
-            )?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // string_length(s: String) -> Float(64)  =  s.length
 // ---------------------------------------------------------------------------
 
@@ -1581,33 +1138,6 @@ fn attach_body_string_copy(module: &mut Module) -> Result<(), CoreError> {
             let start = b.sub(index, one); // index - 1  (0-based start)
             let end = b.add(start, count); // start + count  (0-based exclusive end)
             let result = b.try_call_named("string_slice_str", &[s, start, end], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_pos(substr: String, s: String) -> Float(64)
-//   Returns 1-based position, 0 if not found.
-//   JS indexOf returns 0-based (-1 if not found); adding 1 gives GML semantics:
-//   -1 + 1 = 0 (not found), n + 1 = 1-based position.
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_pos(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_pos",
-        &[Type::String, Type::String],
-        Type::Float(64),
-        |b| {
-            let substr = b.param(0);
-            let s = b.param(1);
-
-            // string_index_of_str(needle, haystack) -> 0-based index or -1
-            let idx = b.try_call_named("string_index_of_str", &[substr, s], Type::Float(64))?;
-            let one = b.const_float(1.0);
-            let result = b.add(idx, one);
             b.ret(Some(result));
             Ok(())
         },
@@ -1979,34 +1509,6 @@ fn attach_body_ord(module: &mut Module) -> Result<(), CoreError> {
         b.ret(Some(result));
         Ok(())
     })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_byte_at(s: String, pos: Float(64)) -> Float(64)
-//   GML: returns the byte value of the character at 1-based position pos.
-//   JS: s.charCodeAt(pos - 1)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_byte_at(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_byte_at",
-        &[Type::String, Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let s = b.param(0);
-            let pos = b.param(1);
-
-            let one = b.const_float(1.0);
-            let pos_minus_1 = b.sub(pos, one); // convert 1-based GML index to 0-based JS
-                                               // string_byte_at_rt emits `str.charCodeAt(pos0) || 0`; the || 0 maps
-                                               // charCodeAt's NaN (out-of-range) to the GML-specified 0 return value.
-            let result =
-                b.try_call_named("string_byte_at_rt", &[s, pos_minus_1], Type::Float(64))?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
     Ok(())
 }
 

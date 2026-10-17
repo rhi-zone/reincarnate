@@ -492,13 +492,7 @@ fn test_popenv_fall_through_reaches_post_with_code() {
             operand: Operand::None,
         },
     ];
-    let mut bytecode = encode(&instructions);
-    // The encoder writes only the low 16 bits of a branch offset, so the backward
-    // PopEnv offset (-2 words) is not sign-extended to the 23 bits the decoder
-    // reads. Patch the PopEnv word (offset 16) to the real encoding.
-    let popenv_word = u32::from_le_bytes(bytecode[16..20].try_into().unwrap());
-    let popenv_word = (popenv_word & 0xFF80_0000) | (-2i32 as u32 & 0x007F_FFFF);
-    bytecode[16..20].copy_from_slice(&popenv_word.to_le_bytes());
+    let bytecode = encode(&instructions);
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();

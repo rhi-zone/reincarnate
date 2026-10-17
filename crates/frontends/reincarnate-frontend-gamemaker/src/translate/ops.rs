@@ -355,7 +355,10 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
     match dt {
         DataType::Double | DataType::Int32 | DataType::Int16 => Ok("f64"),
         DataType::Float => Ok("f32"),
-        DataType::Int64 => Ok("i64"),
+        DataType::Int64 => Err(format!(
+            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated",
+            inst.offset, inst.opcode
+        )),
         DataType::Bool => Ok("bool"),
         DataType::String => Ok("str"),
         // Arithmetic on an operand whose type is only known at run time needs a

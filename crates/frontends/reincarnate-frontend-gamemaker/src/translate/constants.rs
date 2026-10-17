@@ -7,7 +7,7 @@ pub(super) fn gml_builtin_constant(name: &str) -> Option<Constant> {
         "undefined" => Some(Constant::Null),
         "noone" => Some(Constant::Float(-4.0)),
         "pi" => Some(Constant::Float(std::f64::consts::PI)),
-        "inf" | "infinity" => Some(Constant::Float(f64::INFINITY)),
+        "infinity" => Some(Constant::Float(f64::INFINITY)),
         "NaN" => Some(Constant::Float(f64::NAN)),
         _ => None,
     }
