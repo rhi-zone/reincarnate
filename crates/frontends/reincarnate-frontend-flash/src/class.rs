@@ -3,14 +3,15 @@
 use std::collections::{HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    AbstractMember, ClassDef, Constant, EntryPoint, FieldDef, Function, FunctionSig, MethodKind,
-    Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, Visibility,
+    AbstractMember, ClassDef, Constant, EntryPoint, FieldDef, FuncId, Function, FunctionSig,
+    MethodKind, Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, Visibility,
 };
 use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, Trait, TraitKind};
 
 use crate::multiname::{
     pool_string, resolve_class_ref, resolve_multiname_structured, resolve_type, NsKind,
 };
+use crate::primitives;
 use crate::translate::{check_method_flags, translate_method_body, MethodContext};
 
 /// Information about a translated class.
@@ -34,6 +35,7 @@ pub fn translate_class(
     class_idx: usize,
     class_type_ids: &HashMap<String, TypeId>,
     program_classes: &HashSet<String>,
+    registry: &HashMap<String, FuncId>,
 ) -> Result<ClassInfo, String> {
     let instance = &abc.instances[class_idx];
     let class = &abc.classes[class_idx];
@@ -95,6 +97,7 @@ pub fn translate_class(
         Some(&class_short_name),
         class_type_ids,
         program_classes,
+        registry,
     )?;
     if let Some(mut func) = ctor {
         func.namespace = class_ns.clone();
@@ -122,6 +125,7 @@ pub fn translate_class(
                 Some(&class_short_name),
                 class_type_ids,
                 program_classes,
+                registry,
             )? {
                 func.namespace = class_ns.clone();
                 func.class = Some(class_short_name.clone());
@@ -169,6 +173,7 @@ pub fn translate_class(
         None,
         class_type_ids,
         program_classes,
+        registry,
     )?;
     if let Some(mut func) = cinit {
         func.namespace = class_ns.clone();
@@ -201,6 +206,7 @@ pub fn translate_class(
                 None,
                 class_type_ids,
                 program_classes,
+                registry,
             )?
             else {
                 return Err(format!("{func_name}: the static method has no body"));
@@ -447,6 +453,7 @@ fn translate_class_method(
     class_name: Option<&str>,
     class_type_ids: &HashMap<String, TypeId>,
     program_classes: &HashSet<String>,
+    registry: &HashMap<String, FuncId>,
 ) -> Result<Option<Function>, String> {
     let idx = method_idx.0 as usize;
     if idx >= abc.methods.len() {
@@ -528,6 +535,7 @@ fn translate_class_method(
         true,
         context,
         program_classes,
+        registry,
     )?;
     Ok(Some(func))
 }
@@ -643,6 +651,8 @@ pub fn translate_abc_to_module(
     program_classes: &HashSet<String>,
 ) -> Result<Module, String> {
     let mut mb = ModuleBuilder::new(module_name);
+    primitives::register_primitives(&mut mb).map_err(|e| e.to_string())?;
+    let registry = mb.runtime_registry().clone();
     let pool = &abc.constant_pool;
 
     // Pre-intern TypeIds for all class names so translate_class_method can type `self` params.
@@ -669,7 +679,7 @@ pub fn translate_abc_to_module(
     // Translate classes
     let mut entry_class_found = false;
     for i in 0..abc.instances.len() {
-        let info = translate_class(abc, i, &class_type_ids, program_classes)
+        let info = translate_class(abc, i, &class_type_ids, program_classes, &registry)
             .map_err(|e| format!("class #{i}: {e}"))?;
         if document_class == Some(dotted_name(&info.namespace, &info.name).as_str()) {
             entry_class_found = true;

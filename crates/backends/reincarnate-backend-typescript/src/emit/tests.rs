@@ -2207,3 +2207,121 @@ fn instanceof_val_emits_native_instanceof() {
         "expected a native `instanceof`:\n{out}"
     );
 }
+
+/// Emit one function of two `Int(32)` parameters that calls the core builtin `name`.
+fn emit_int32_builtin(name: &'static str) -> String {
+    build_and_emit(|mb| {
+        let sig = FunctionSig {
+            params: vec![Type::Int(32), Type::Int(32)],
+            return_ty: Type::Int(32),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("op", sig, Visibility::Public);
+        fb.set_registry(mb.runtime_registry().clone());
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let r = fb.try_call_named(name, &[a, b], Type::Int(32)).unwrap();
+        fb.ret(Some(r));
+        mb.add_function(fb.build()).unwrap();
+    })
+}
+
+/// `sub_i32` is the double difference wrapped by ToInt32, like `add_i32`.
+#[test]
+fn sub_i32_emits_a_wrapped_difference() {
+    let out = emit_int32_builtin("sub_i32");
+    assert!(
+        out.contains("return (v0 - v1) | 0;"),
+        "expected a wrapped difference:\n{out}"
+    );
+}
+
+/// `mul_i32` is `Math.imul`: a double product of two int32 values is not exact.
+#[test]
+fn mul_i32_emits_math_imul() {
+    let out = emit_int32_builtin("mul_i32");
+    assert!(
+        out.contains("return Math.imul(v0, v1);"),
+        "expected Math.imul:\n{out}"
+    );
+}
+
+/// The dynamic-value primitives emit the native operators.
+#[test]
+fn dynamic_value_primitives_emit_native_operators() {
+    let cases = [
+        ("add_val", Type::Value, "return v0 + v1;"),
+        ("loose_eq_val", Type::Bool, "return v0 == v1;"),
+        ("loose_ne_val", Type::Bool, "return v0 != v1;"),
+        ("strict_eq_val", Type::Bool, "return v0 === v1;"),
+        ("strict_ne_val", Type::Bool, "return v0 !== v1;"),
+        ("lt_val", Type::Bool, "return v0 < v1;"),
+        ("le_val", Type::Bool, "return v0 <= v1;"),
+        ("gt_val", Type::Bool, "return v0 > v1;"),
+        ("ge_val", Type::Bool, "return v0 >= v1;"),
+    ];
+    for (name, ret, expected) in cases {
+        let out = build_and_emit(|mb| {
+            mb.register_runtime(
+                name,
+                FunctionSig {
+                    params: vec![Type::Value, Type::Value],
+                    return_ty: ret.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sig = FunctionSig {
+                params: vec![Type::Value, Type::Value],
+                return_ty: ret.clone(),
+                ..Default::default()
+            };
+            let mut fb = FunctionBuilder::new("op", sig, Visibility::Public);
+            fb.set_registry(mb.runtime_registry().clone());
+            let a = fb.param(0);
+            let b = fb.param(1);
+            let r = fb.try_call_named(name, &[a, b], ret.clone()).unwrap();
+            fb.ret(Some(r));
+            mb.add_function(fb.build()).unwrap();
+        });
+        assert!(
+            out.contains(expected),
+            "{name}: expected `{expected}`:\n{out}"
+        );
+    }
+}
+
+/// Strict equality against `null` stays `===`: `undefined === null` is false,
+/// unlike the `== null` the core `cmp_eq` prints for a null operand.
+#[test]
+fn strict_equality_with_null_stays_strict() {
+    let out = build_and_emit(|mb| {
+        mb.register_runtime(
+            "strict_eq_val",
+            FunctionSig {
+                params: vec![Type::Value, Type::Value],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sig = FunctionSig {
+            params: vec![Type::Value],
+            return_ty: Type::Bool,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("is_null", sig, Visibility::Public);
+        fb.set_registry(mb.runtime_registry().clone());
+        let a = fb.param(0);
+        let n = fb.const_null();
+        let r = fb
+            .try_call_named("strict_eq_val", &[a, n], Type::Bool)
+            .unwrap();
+        fb.ret(Some(r));
+        mb.add_function(fb.build()).unwrap();
+    });
+    assert!(
+        out.contains("return v0 === null;"),
+        "expected `=== null`:\n{out}"
+    );
+}

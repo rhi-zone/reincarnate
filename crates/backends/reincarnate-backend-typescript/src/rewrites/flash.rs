@@ -281,6 +281,14 @@ fn rewrite_expr(expr: JsExpr, has_super: bool) -> Result<JsExpr, String> {
             lhs: b(lhs)?,
             rhs: b(rhs)?,
         },
+        JsExpr::StrictEq { lhs, rhs } => JsExpr::StrictEq {
+            lhs: b(lhs)?,
+            rhs: b(rhs)?,
+        },
+        JsExpr::StrictNe { lhs, rhs } => JsExpr::StrictNe {
+            lhs: b(lhs)?,
+            rhs: b(rhs)?,
+        },
         JsExpr::NonNull(e) => JsExpr::NonNull(b(e)?),
         JsExpr::NullCoalesceAssign { target, value } => JsExpr::NullCoalesceAssign {
             target: b(target)?,

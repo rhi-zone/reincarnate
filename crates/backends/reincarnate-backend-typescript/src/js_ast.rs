@@ -155,6 +155,11 @@ pub enum JsExpr {
     /// Loose inequality: `lhs != rhs` (JavaScript coercing inequality).
     /// Lowered from `SugarCube.Engine.loose_ne` SystemCall.
     LooseNe { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
+    /// Strict equality: `lhs === rhs`. Unlike [`JsExpr::Cmp`] with
+    /// `CmpKind::Eq`, it is never printed as `==` when an operand is `null`.
+    StrictEq { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
+    /// Strict inequality: `lhs !== rhs` (see [`JsExpr::StrictEq`]).
+    StrictNe { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
     /// Non-null assertion: `expr!`.
     NonNull(Box<JsExpr>),
     /// A regex literal, emitted as-is: `/pattern/flags`.

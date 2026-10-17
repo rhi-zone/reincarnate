@@ -851,6 +851,20 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
                 print_expr_operand(cx, rhs),
             )
         }
+        JsExpr::StrictEq { lhs, rhs } => {
+            format!(
+                "{} === {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
+        }
+        JsExpr::StrictNe { lhs, rhs } => {
+            format!(
+                "{} !== {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
+        }
 
         JsExpr::Field { object, field } => {
             let obj_str = print_expr_operand(cx, object);
@@ -1159,6 +1173,8 @@ fn needs_parens(expr: &JsExpr) -> bool {
         | JsExpr::Cmp { .. }
         | JsExpr::LooseEq { .. }
         | JsExpr::LooseNe { .. }
+        | JsExpr::StrictEq { .. }
+        | JsExpr::StrictNe { .. }
         | JsExpr::Ternary { .. }
         | JsExpr::LogicalOr { .. }
         | JsExpr::LogicalAnd { .. }

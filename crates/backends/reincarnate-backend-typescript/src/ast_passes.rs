@@ -177,7 +177,10 @@ fn hoist_else_in_expr(expr: &mut JsExpr) {
         JsExpr::ArrowFunction { body, .. } => {
             hoist_else_after_terminal(body);
         }
-        JsExpr::Binary { lhs, rhs, .. } | JsExpr::Cmp { lhs, rhs, .. } => {
+        JsExpr::Binary { lhs, rhs, .. }
+        | JsExpr::Cmp { lhs, rhs, .. }
+        | JsExpr::StrictEq { lhs, rhs }
+        | JsExpr::StrictNe { lhs, rhs } => {
             hoist_else_in_expr(lhs);
             hoist_else_in_expr(rhs);
         }
@@ -265,6 +268,8 @@ fn is_boolean_expr(expr: &JsExpr) -> bool {
     matches!(
         expr,
         JsExpr::Cmp { .. }
+            | JsExpr::StrictEq { .. }
+            | JsExpr::StrictNe { .. }
             | JsExpr::Not(_)
             | JsExpr::Literal(Constant::Bool(_))
             | JsExpr::In { .. }
@@ -387,7 +392,9 @@ fn check_expr(
         | JsExpr::LogicalAnd { lhs, rhs }
         | JsExpr::Assign { lhs, rhs }
         | JsExpr::LooseEq { lhs, rhs }
-        | JsExpr::LooseNe { lhs, rhs } => {
+        | JsExpr::LooseNe { lhs, rhs }
+        | JsExpr::StrictEq { lhs, rhs }
+        | JsExpr::StrictNe { lhs, rhs } => {
             each(lhs)?;
             each(rhs)
         }

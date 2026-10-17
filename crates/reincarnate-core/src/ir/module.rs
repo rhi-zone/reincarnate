@@ -621,9 +621,10 @@ impl Module {
     /// expresses structurally is a Law 2 violation.
     /// select = 1 (select) → 44.
     /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 50.
+    /// Wrapping 32-bit `sub_i32` and `mul_i32` → 52.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 50;
+    pub const NUM_CORE_BUILTINS: u32 = 52;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -690,6 +691,11 @@ impl Module {
         // Wrapping 32-bit addition: only called explicitly by name (the
         // arithmetic helpers refuse Int(32) operands).
         reg(self, "add_i32", bin(Type::Int(32)));
+        // Wrapping 32-bit subtraction and multiplication: the two's-complement
+        // result modulo 2^32 of two int32 operands (the multiplication is exact
+        // in 32 bits, not a double product rounded and then wrapped).
+        reg(self, "sub_i32", bin(Type::Int(32)));
+        reg(self, "mul_i32", bin(Type::Int(32)));
         // String concatenation
         reg(self, "concat_str", bin(Type::String));
 

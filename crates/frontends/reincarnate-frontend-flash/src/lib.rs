@@ -8,6 +8,7 @@ pub(crate) mod abc;
 pub(crate) mod assets;
 pub(crate) mod class;
 pub(crate) mod multiname;
+pub(crate) mod primitives;
 pub(crate) mod scope;
 pub(crate) mod translate;
 

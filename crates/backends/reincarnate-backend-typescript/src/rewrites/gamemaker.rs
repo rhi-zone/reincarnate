@@ -468,7 +468,9 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
-        | JsExpr::LooseNe { lhs, rhs } => {
+        | JsExpr::LooseNe { lhs, rhs }
+        | JsExpr::StrictEq { lhs, rhs }
+        | JsExpr::StrictNe { lhs, rhs } => {
             rewrite_expr(lhs, event_name)?;
             rewrite_expr(rhs, event_name)?;
         }

@@ -570,6 +570,19 @@ fn lower_builtin_opt(
                 0,
             ))),
         }),
+        // Wrapping 32-bit subtraction: the exact double difference of two
+        // int32 values wrapped back to int32 by ToInt32.
+        "sub_i32" => Some(JsExpr::Binary {
+            op: BinOp::BitOr,
+            lhs: Box::new(bin_op(op_name, BinOp::Sub, args, ctx)?),
+            rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(
+                0,
+            ))),
+        }),
+        // Wrapping 32-bit multiplication: the product of two int32 values can
+        // exceed 2^53, so `a * b` rounded and then wrapped is not the wrapped
+        // product; `Math.imul` is exactly the low 32 bits.
+        "mul_i32" => Some(math_call_2(op_name, "imul", args, ctx)?),
         "sub_f64" => Some(bin_op(op_name, BinOp::Sub, args, ctx)?),
         "mul_f64" => Some(bin_op(op_name, BinOp::Mul, args, ctx)?),
         "div_f64" => Some(bin_op(op_name, BinOp::Div, args, ctx)?),
@@ -583,6 +596,39 @@ fn lower_builtin_opt(
         // --- instanceof (registered by the SugarCube frontend) ---
         // `instanceof_val(value, constructor)` -> `value instanceof constructor`
         "instanceof_val" => Some(bin_op(op_name, BinOp::Instanceof, args, ctx)?),
+
+        // --- Dynamic-value operators (registered by the Flash frontend) ---
+        // Each is the target's native operator, whose semantics on arbitrary
+        // values are the ECMAScript abstract operations the registering
+        // frontend names in its contract (ToPrimitive may run user code, so
+        // none of them has an IR body).
+        "add_val" => Some(bin_op(op_name, BinOp::Add, args, ctx)?),
+        "loose_eq_val" => Some(JsExpr::LooseEq {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        }),
+        "loose_ne_val" => Some(JsExpr::LooseNe {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        }),
+        "strict_eq_val" => Some(JsExpr::StrictEq {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        }),
+        "strict_ne_val" => Some(JsExpr::StrictNe {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        }),
+        "lt_val" | "le_val" | "gt_val" | "ge_val" => Some(JsExpr::Cmp {
+            kind: match op_name {
+                "lt_val" => CmpKind::Lt,
+                "le_val" => CmpKind::Le,
+                "gt_val" => CmpKind::Gt,
+                _ => CmpKind::Ge,
+            },
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        }),
         "bitand_i32" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
         "bitor_i32" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
         "bitxor_i32" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),

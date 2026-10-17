@@ -8,7 +8,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    BlockId, Constant, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
+    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type, ValueId,
+    Visibility,
 };
 use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op};
 
@@ -16,6 +17,7 @@ use crate::abc::{
     offset_to_index_map, parse_bytecode, resolve_branch_target, resolve_switch_target, LocatedOp,
 };
 use crate::multiname::{pool_string, resolve_class_ref, resolve_type};
+use crate::primitives;
 use crate::scope::ScopeStack;
 
 /// Reject method flags whose behaviour the translation does not implement.
@@ -95,6 +97,7 @@ pub fn translate_method_body(
     has_self: bool,
     context: MethodContext,
     program_classes: &HashSet<String>,
+    registry: &HashMap<String, FuncId>,
 ) -> Result<Function, String> {
     check_declared_types(abc, body, func_name)?;
     if !body.exceptions.is_empty() {
@@ -137,6 +140,7 @@ pub fn translate_method_body(
 
     // Pass 2: Create IR blocks.
     let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public);
+    fb.set_registry(registry.clone());
 
     // Map from op index → BlockId.
     let mut block_map: HashMap<usize, BlockId> = HashMap::new();
@@ -537,16 +541,25 @@ fn translate_op(
         }
 
         Op::Add => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 add is the ECMAScript + operator, whose ToPrimitive dispatch has no IR body",
-            ));
+            // AVM2 `add` (AVM2 Overview, `add`; ES3 11.6.1): numeric addition
+            // when both operands are Numbers, concatenation when both are
+            // Strings; every other pair needs ToPrimitive, so it is the
+            // `add_val` primitive and the result is a Number or a String.
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let (ta, tb) = (fb.value_type(a), fb.value_type(b));
+            let v = if is_number(&ta) && is_number(&tb) {
+                let a = to_f64(fb, a);
+                let b = to_f64(fb, b);
+                fb.add(a, b).map_err(|e| e.to_string())?
+            } else if ta == Type::String && tb == Type::String {
+                call_named(fb, "concat_str", &[a, b], Type::String)?
+            } else {
+                call_named(fb, primitives::ADD, &[a, b], Type::Value)?
+            };
+            stack.push(v);
         }
         Op::AddI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            int_binary(fb, stack, loc, "add_i32")?;
         }
         Op::Subtract => {
             // AVM2 `subtract` applies ToNumber to both operands (same
@@ -559,10 +572,7 @@ fn translate_op(
             stack.push(v);
         }
         Op::SubtractI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            int_binary(fb, stack, loc, "sub_i32")?;
         }
         Op::Multiply => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
@@ -572,10 +582,7 @@ fn translate_op(
             stack.push(v);
         }
         Op::MultiplyI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            int_binary(fb, stack, loc, "mul_i32")?;
         }
         Op::Divide => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
@@ -598,10 +605,13 @@ fn translate_op(
             stack.push(v);
         }
         Op::NegateI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            // `negate_i`: ToInt32 and then the int negation, which is
+            // `0 - value` in wrapping 32-bit arithmetic.
+            let a = pop1(stack, loc)?;
+            let a = to_int32(fb, a);
+            let zero = fb.const_int(0, 32);
+            let v = call_named(fb, "sub_i32", &[zero, a], Type::Int(32))?;
+            stack.push(v);
         }
         Op::Increment => {
             let a = pop1(stack, loc)?;
@@ -611,10 +621,11 @@ fn translate_op(
             stack.push(v);
         }
         Op::IncrementI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            let a = pop1(stack, loc)?;
+            let a = to_int32(fb, a);
+            let one = fb.const_int(1, 32);
+            let v = call_named(fb, "add_i32", &[a, one], Type::Int(32))?;
+            stack.push(v);
         }
         Op::Decrement => {
             let a = pop1(stack, loc)?;
@@ -624,10 +635,11 @@ fn translate_op(
             stack.push(v);
         }
         Op::DecrementI => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+            let a = pop1(stack, loc)?;
+            let a = to_int32(fb, a);
+            let one = fb.const_int(1, 32);
+            let v = call_named(fb, "sub_i32", &[a, one], Type::Int(32))?;
+            stack.push(v);
         }
         Op::IncLocal { index } => {
             let idx = *index as usize;
@@ -640,11 +652,15 @@ fn translate_op(
             let inc = fb.add(val, one).map_err(|e| e.to_string())?;
             fb.store(locals[idx], inc);
         }
-        Op::IncLocalI { .. } => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+        Op::IncLocalI { index } => {
+            let idx = *index as usize;
+            check_local(locals, idx, loc)?;
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = to_int32(fb, val);
+            let one = fb.const_int(1, 32);
+            let inc = call_named(fb, "add_i32", &[val, one], Type::Int(32))?;
+            fb.store(locals[idx], inc);
         }
         Op::DecLocal { index } => {
             let idx = *index as usize;
@@ -657,106 +673,90 @@ fn translate_op(
             let dec = fb.sub(val, one).map_err(|e| e.to_string())?;
             fb.store(locals[idx], dec);
         }
-        Op::DecLocalI { .. } => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
-            ));
+        Op::DecLocalI { index } => {
+            let idx = *index as usize;
+            check_local(locals, idx, loc)?;
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = to_int32(fb, val);
+            let one = fb.const_int(1, 32);
+            let dec = call_named(fb, "sub_i32", &[val, one], Type::Int(32))?;
+            fb.store(locals[idx], dec);
         }
 
         // ====================================================================
         // Bitwise
         // ====================================================================
         Op::BitAnd => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            int_binary(fb, stack, loc, "bitand_i32")?;
         }
         Op::BitOr => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            int_binary(fb, stack, loc, "bitor_i32")?;
         }
         Op::BitXor => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            int_binary(fb, stack, loc, "bitxor_i32")?;
         }
         Op::BitNot => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            let a = pop1(stack, loc)?;
+            let a = to_int32(fb, a);
+            let v = call_named(fb, "bitnot_i32", &[a], Type::Int(32))?;
+            stack.push(v);
         }
         // The shift builtins take the count already reduced to its low five
         // bits by the builtin itself, so converting both operands with
         // ToInt32 is exactly `ToInt32(a) << (ToUint32(b) & 0x1F)`.
         Op::LShift => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            int_binary(fb, stack, loc, "shl_i32")?;
         }
         Op::RShift => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
-            ));
+            int_binary(fb, stack, loc, "shr_i32")?;
         }
         Op::URShift => {
-            return Err(unrepresentable(
-                loc,
-                "the IR has no unsigned right shift with a defined uint result",
-            ));
+            // The result is the unsigned 32-bit value (AVM2 Overview, `urshift`).
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.ushr(a, b);
+            stack.push(v);
         }
 
         // ====================================================================
         // Comparison
         // ====================================================================
         Op::Equals => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 equals is abstract (type-converting) equality and the IR has no such comparison",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = equality(fb, a, b, false, false)?;
+            stack.push(v);
         }
         Op::StrictEquals => {
-            return Err(unrepresentable(
-                loc,
-                "the IR has no strict-equality comparison",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = equality(fb, a, b, true, false)?;
+            stack.push(v);
         }
         Op::LessThan => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = relational(fb, CmpKind::Lt, a, b)?;
+            stack.push(v);
         }
         Op::LessEquals => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = relational(fb, CmpKind::Le, a, b)?;
+            stack.push(v);
         }
         Op::GreaterThan => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = relational(fb, CmpKind::Gt, a, b)?;
+            stack.push(v);
         }
         Op::GreaterEquals => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = relational(fb, CmpKind::Ge, a, b)?;
+            stack.push(v);
         }
         Op::Not => {
-            return Err(unrepresentable(
-                loc,
-                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
-            ));
+            // ToBoolean and then negation (AVM2 Overview, `not`; ES3 9.2).
+            let a = pop1(stack, loc)?;
+            let a = to_bool(fb, a);
+            let v = fb.not(a);
+            stack.push(v);
         }
 
         // ====================================================================
@@ -1062,71 +1062,198 @@ fn translate_op(
                 prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
             fb.br(target_block, &args).map_err(|e| e.to_string())?;
         }
-        Op::IfTrue { .. } => {
-            return Err(unrepresentable(
+        Op::IfTrue { offset } => {
+            let a = pop1(stack, loc)?;
+            let cond = to_bool(fb, a);
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfFalse { .. } => {
-            return Err(unrepresentable(
+        Op::IfFalse { offset } => {
+            let a = pop1(stack, loc)?;
+            let cond = to_bool(fb, a);
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
-            ));
+                cond,
+                false,
+            )?;
         }
-        Op::IfEq { .. } | Op::IfNe { .. } => {
-            return Err(unrepresentable(
+        Op::IfEq { offset } | Op::IfNe { offset } => {
+            let negate = matches!(loc.op, Op::IfNe { .. });
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = equality(fb, a, b, false, negate)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 equality is abstract (type-converting) equality and the IR has no such comparison",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfLt { .. } => {
-            return Err(unrepresentable(
+        Op::IfLt { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = relational(fb, CmpKind::Lt, a, b)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfLe { .. } => {
-            return Err(unrepresentable(
+        Op::IfLe { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = relational(fb, CmpKind::Le, a, b)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfGt { .. } => {
-            return Err(unrepresentable(
+        Op::IfGt { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = relational(fb, CmpKind::Gt, a, b)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfGe { .. } => {
-            return Err(unrepresentable(
+        Op::IfGe { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = relational(fb, CmpKind::Ge, a, b)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfStrictEq { .. } => {
-            return Err(unrepresentable(
+        Op::IfStrictEq { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = equality(fb, a, b, true, false)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "the IR has no strict-equality comparison",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfStrictNe { .. } => {
-            return Err(unrepresentable(
+        Op::IfStrictNe { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let cond = equality(fb, a, b, true, true)?;
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
                 loc,
-                "the IR has no strict-equality comparison",
-            ));
+                cond,
+                true,
+            )?;
         }
-        Op::IfNge { .. } => {
-            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
+        Op::IfNge { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let ge = relational(fb, CmpKind::Ge, a, b)?;
+            let cond = fb.not(ge);
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
+                loc,
+                cond,
+                true,
+            )?;
         }
-        Op::IfNgt { .. } => {
-            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
+        Op::IfNgt { offset } => {
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let gt = relational(fb, CmpKind::Gt, a, b)?;
+            let cond = fb.not(gt);
+            conditional_branch(
+                fb,
+                ops,
+                offset_map,
+                block_map,
+                stack,
+                block_param_values,
+                op_idx,
+                *offset,
+                loc,
+                cond,
+                true,
+            )?;
         }
-        Op::IfNle { .. } => {
-            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
-        }
-        Op::IfNlt { .. } => {
-            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
+        Op::IfNle { .. } | Op::IfNlt { .. } => {
+            return Err(unrepresentable(loc, NEGATED_RELATIONAL));
         }
 
         Op::LookupSwitch(switch) => {
@@ -1314,6 +1441,166 @@ fn pop1(stack: &mut Vec<ValueId>, loc: &LocatedOp) -> Result<ValueId, String> {
     })
 }
 
+/// Whether a type is a Number in the ES3 sense: `int`, `uint` and `Number` are
+/// one type, so their pairs compare and add as numbers.
+fn is_number(ty: &Type) -> bool {
+    matches!(ty, Type::Int(_) | Type::UInt(_) | Type::Float(_))
+}
+
+/// `ToInt32` (ES3 9.5): a no-op for a value that is already an `Int(32)`.
+fn to_int32(fb: &mut FunctionBuilder, v: ValueId) -> ValueId {
+    if fb.value_type(v) == Type::Int(32) {
+        v
+    } else {
+        fb.coerce(v, Type::Int(32))
+    }
+}
+
+/// `ToNumber` (ES3 9.3) of a value of a Number type.
+fn to_f64(fb: &mut FunctionBuilder, v: ValueId) -> ValueId {
+    if fb.value_type(v) == Type::Float(64) {
+        v
+    } else {
+        fb.coerce(v, Type::Float(64))
+    }
+}
+
+/// `ToBoolean` (ES3 9.2): a no-op for a `Bool`.
+fn to_bool(fb: &mut FunctionBuilder, v: ValueId) -> ValueId {
+    if fb.value_type(v) == Type::Bool {
+        v
+    } else {
+        fb.coerce(v, Type::Bool)
+    }
+}
+
+/// Call a registered function by name.
+fn call_named(
+    fb: &mut FunctionBuilder,
+    name: &str,
+    args: &[ValueId],
+    ty: Type,
+) -> Result<ValueId, String> {
+    fb.try_call_named(name, args, ty).map_err(|e| e.to_string())
+}
+
+/// A binary operation on two `Int(32)` operands: `add_i`, `subtract_i` and
+/// `multiply_i` convert both with ToInt32 and use the wrapping 32-bit
+/// operation (AVM2 Overview, `add_i`, `subtract_i`, `multiply_i`; ES3 9.5).
+/// `bitand`, `bitor`, `bitxor`, `lshift` and `rshift` convert `value1` with
+/// ToInt32 and `value2` with ToInt32 (bitwise, ES3 11.10) or ToUint32 (shifts,
+/// AVM2 Overview `lshift`, `rshift`; ES3 11.7); ToUint32 and ToInt32 give the
+/// same 32 bits and the shift builtins reduce the count to its low five bits,
+/// so ToInt32 on both is exact. The result is an `Int(32)`.
+fn int_binary(
+    fb: &mut FunctionBuilder,
+    stack: &mut Vec<ValueId>,
+    loc: &LocatedOp,
+    builtin: &str,
+) -> Result<(), String> {
+    let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+    let a = to_int32(fb, a);
+    let b = to_int32(fb, b);
+    let v = call_named(fb, builtin, &[a, b], Type::Int(32))?;
+    stack.push(v);
+    Ok(())
+}
+
+/// `value1 < value2` and its siblings (AVM2 Overview, `lessthan`, `lessequals`,
+/// `greaterthan`, `greaterequals`; ES3 11.8.5). `Lt` is true only when the
+/// abstract relational comparison yields true; `Ge` is true when `value1 <
+/// value2` yields false; `Gt` is `value2 < value1` yielding true; `Le` is
+/// `value2 < value1` yielding false. An undefined result (a NaN operand) is
+/// therefore false for all four.
+///
+/// Two Numbers or two Strings are compared directly (a Number comparison
+/// follows IEEE 754 and a String comparison is by UTF-16 code unit, as
+/// 11.8.5 steps 4-15 and 16-21 say); every other pair needs ToPrimitive and
+/// is the primitive.
+fn relational(
+    fb: &mut FunctionBuilder,
+    kind: CmpKind,
+    a: ValueId,
+    b: ValueId,
+) -> Result<ValueId, String> {
+    let (ta, tb) = (fb.value_type(a), fb.value_type(b));
+    if (is_number(&ta) && is_number(&tb)) || (ta == Type::String && tb == Type::String) {
+        return Ok(fb.cmp(kind, a, b));
+    }
+    let name = match kind {
+        CmpKind::Lt => primitives::LT,
+        CmpKind::Le => primitives::LE,
+        CmpKind::Gt => primitives::GT,
+        CmpKind::Ge => primitives::GE,
+        CmpKind::Eq | CmpKind::Ne => unreachable!("relational is only called with ordered kinds"),
+    };
+    call_named(fb, name, &[a, b], Type::Bool)
+}
+
+/// Abstract equality (AVM2 Overview, `equals`, `ifeq`, `ifne`; ES3 11.9.3) or
+/// strict equality (`strictequals`, `ifstricteq`, `ifstrictne`; ES3 11.9.6),
+/// optionally negated. Two Numbers, two Strings or two Booleans have the same
+/// type, where both algorithms are the same value comparison (11.9.3 step 1
+/// and 11.9.6 steps 4-12); every other pair is the primitive.
+fn equality(
+    fb: &mut FunctionBuilder,
+    a: ValueId,
+    b: ValueId,
+    strict: bool,
+    negate: bool,
+) -> Result<ValueId, String> {
+    let (ta, tb) = (fb.value_type(a), fb.value_type(b));
+    let same_type = (is_number(&ta) && is_number(&tb))
+        || (ta == Type::String && tb == Type::String)
+        || (ta == Type::Bool && tb == Type::Bool);
+    if same_type {
+        return Ok(fb.cmp(if negate { CmpKind::Ne } else { CmpKind::Eq }, a, b));
+    }
+    let name = match (strict, negate) {
+        (false, false) => primitives::LOOSE_EQ,
+        (false, true) => primitives::LOOSE_NE,
+        (true, false) => primitives::STRICT_EQ,
+        (true, true) => primitives::STRICT_NE,
+    };
+    call_named(fb, name, &[a, b], Type::Bool)
+}
+
+/// End the current block with a conditional branch: to the branch target when
+/// `cond == jump_if`, otherwise to the next instruction. The operand stack
+/// (already popped) is passed along both edges.
+#[allow(clippy::too_many_arguments)]
+fn conditional_branch(
+    fb: &mut FunctionBuilder,
+    ops: &[LocatedOp],
+    offset_map: &HashMap<usize, usize>,
+    block_map: &HashMap<usize, BlockId>,
+    stack: &[ValueId],
+    block_param_values: &mut HashMap<usize, Vec<ValueId>>,
+    op_idx: usize,
+    offset: i32,
+    loc: &LocatedOp,
+    cond: ValueId,
+    jump_if: bool,
+) -> Result<(), String> {
+    let (target_idx, target_block) =
+        branch_target(ops, offset_map, block_map, op_idx, offset, loc)?;
+    let next_idx = op_idx + 1;
+    let next_block = *block_map.get(&next_idx).ok_or_else(|| {
+        unrepresentable(
+            loc,
+            "a conditional branch has no next instruction to fall through to",
+        )
+    })?;
+    let taken = prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
+    let fall = prepare_branch_args(fb, stack, next_block, next_idx, block_param_values)?;
+    let result = if jump_if {
+        fb.br_if(cond, target_block, &taken, next_block, &fall)
+    } else {
+        fb.br_if(cond, next_block, &fall, target_block, &taken)
+    };
+    result.map_err(|e| e.to_string())
+}
+
 /// Pop N values from the stack (in stack order, so last popped = deepest).
 fn pop_n(stack: &mut Vec<ValueId>, n: usize, loc: &LocatedOp) -> Result<Vec<ValueId>, String> {
     if stack.len() < n {
@@ -1336,6 +1623,7 @@ fn unrepresentable(loc: &LocatedOp, why: &str) -> String {
     )
 }
 
+const NEGATED_RELATIONAL: &str = "the AVM2 Overview contradicts itself for this branch: its computation sentence (`ifnlt`: jump when `value1 < value2` is false; `ifnle`: jump when `value2 < value1` is true) makes it the same as `ifge`/`ifgt`, while its own Notes say it jumps when the comparison is undefined, so the jump condition is not established";
 const TYPEOF: &str = "AVM2 typeof returns \"xml\" for XML and \"object\" for a Class, and the target's typeof returns \"function\" for a class constructor and has no \"xml\"";
 const OUTER_SCOPE: &str = "the captured outer scope has no IR value";
 const DELETE_PROPERTY: &str =
@@ -1524,6 +1812,13 @@ mod tests {
     use super::*;
     use swf::avm2::types::*;
 
+    /// The runtime registry of a module with the Flash primitives registered.
+    fn registry() -> HashMap<String, FuncId> {
+        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
+        primitives::register_primitives(&mut mb).unwrap();
+        mb.runtime_registry().clone()
+    }
+
     fn empty_pool() -> ConstantPool {
         ConstantPool {
             ints: vec![],
@@ -1588,6 +1883,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -1632,6 +1928,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -1640,29 +1937,6 @@ mod tests {
             "expected const 42 in:\n{output}"
         );
         assert!(output.contains("return"), "expected return in:\n{output}");
-    }
-
-    #[test]
-    fn translate_add_is_rejected() {
-        // pushbyte 3, pushbyte 4, add, returnvalue
-        let (abc, body) = build_abc(empty_pool(), vec![0x24, 3, 0x24, 4, 0xA0, 0x48], 2, 1);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
-            ..Default::default()
-        };
-        let err = translate_method_body(
-            &abc,
-            &body,
-            "add_test",
-            sig,
-            &[],
-            false,
-            MethodContext::Static,
-            &HashSet::new(),
-        )
-        .unwrap_err();
-        assert!(err.contains("add"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1683,6 +1957,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("underflow"), "unexpected error: {err}");
@@ -1714,6 +1989,7 @@ mod tests {
             true,
             context,
             &HashSet::new(),
+            &registry(),
         )
     }
 
@@ -1799,29 +2075,6 @@ mod tests {
     }
 
     #[test]
-    fn iffalse_is_rejected() {
-        // pushbyte 1, iffalse +3, pushbyte 10, returnvalue, pushbyte 20, returnvalue
-        let err = translate_err(
-            vec![
-                0x24, 1, 0x12, 0x03, 0x00, 0x00, 0x24, 10, 0x48, 0x24, 20, 0x48,
-            ],
-            1,
-        );
-        assert!(err.contains("ToBoolean"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn iftrue_is_rejected() {
-        let err = translate_err(
-            vec![
-                0x24, 1, 0x11, 0x03, 0x00, 0x00, 0x24, 10, 0x48, 0x24, 20, 0x48,
-            ],
-            1,
-        );
-        assert!(err.contains("ToBoolean"), "unexpected error: {err}");
-    }
-
-    #[test]
     fn property_accesses_are_rejected() {
         // (code, expected fragment)
         let cases: Vec<Vec<u8>> = vec![
@@ -1887,6 +2140,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -1931,6 +2185,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output_bool = format!("{func_bool}");
@@ -1949,6 +2204,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output_i32 = format!("{func_i32}");
@@ -1982,6 +2238,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -2016,6 +2273,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -2049,6 +2307,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
         let output = format!("{func}");
@@ -2073,22 +2332,9 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err()
-    }
-
-    #[test]
-    fn equals_is_rejected() {
-        // pushbyte 1, pushbyte 2, equals, returnvalue
-        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xAB, 0x48], 1);
-        assert!(err.contains("abstract"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn ifeq_is_rejected() {
-        // pushbyte 1, pushbyte 2, ifeq +0, returnvoid
-        let err = translate_err(vec![0x24, 1, 0x24, 2, 0x13, 0, 0, 0, 0x47], 1);
-        assert!(err.contains("abstract"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2096,12 +2342,6 @@ mod tests {
         // pushbyte 1, throw, returnvoid
         let err = translate_err(vec![0x24, 1, 0x03, 0x47], 1);
         assert!(err.contains("throw"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn urshift_is_rejected() {
-        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xA7, 0x48], 1);
-        assert!(err.contains("unsigned"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2138,30 +2378,10 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("out of range"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn bitand_is_rejected() {
-        // pushbyte 1, pushbyte 3, bitand, returnvalue
-        let err = translate_err(vec![0x24, 1, 0x24, 3, 0xA8, 0x48], 1);
-        assert!(err.contains("ToInt32"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn relational_compare_is_rejected() {
-        // pushbyte 1, pushbyte 2, lessthan, returnvalue
-        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xAD, 0x48], 1);
-        assert!(err.contains("relational"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn add_i_is_rejected() {
-        // pushbyte 1, pushbyte 2, add_i, returnvalue
-        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xC5, 0x48], 1);
-        assert!(err.contains("ToInt32"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2208,6 +2428,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("type assertion"), "unexpected error: {err}");
@@ -2236,6 +2457,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("__proto__"), "unexpected error: {err}");
@@ -2353,6 +2575,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &registry(),
         )
     }
 
@@ -2387,6 +2610,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("declared `void`"), "{err}");
@@ -2402,6 +2626,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap();
     }
@@ -2429,8 +2654,378 @@ mod tests {
             true,
             MethodContext::Static,
             &HashSet::new(),
+            &registry(),
         )
         .unwrap_err();
         assert!(err.contains("registers"), "unexpected error: {err}");
+    }
+
+    // ------------------------------------------------------------------
+    // Arithmetic, bitwise, comparison and conditional-branch operations.
+    // Sources: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (the
+    // instruction named in each test) and ECMA-262 3rd edition (the section
+    // named in each test).
+    // ------------------------------------------------------------------
+
+    /// Translate `code` for a method with the given parameter types (no
+    /// `this`); a parameter read is an untyped (dynamic) value.
+    fn translate_with(code: Vec<u8>, params: Vec<Type>) -> Result<Function, String> {
+        let (abc, body) = build_abc(empty_pool(), code, params.len().max(1) as u32, 4);
+        let sig = FunctionSig {
+            params,
+            return_ty: Type::fresh_var(),
+            ..Default::default()
+        };
+        translate_method_body(
+            &abc,
+            &body,
+            "op_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+            &registry(),
+        )
+    }
+
+    /// Two dynamic parameters.
+    fn dynamic2() -> Vec<Type> {
+        vec![Type::Value, Type::Value]
+    }
+
+    /// The calls a function makes, in order, with their result types.
+    fn calls(func: &Function) -> Vec<(String, Type)> {
+        let names: HashMap<FuncId, String> = registry().into_iter().map(|(n, f)| (f, n)).collect();
+        let mut out = Vec::new();
+        for block in func.blocks.values() {
+            for &id in &block.insts {
+                let inst = &func.insts[id];
+                if let reincarnate_core::ir::Op::Call { func: f, .. } = &inst.op {
+                    let ty = inst.result.map(|r| func.value_types[r].clone());
+                    out.push((names[f].clone(), ty.unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    /// How many `Coerce` casts to `ty` the function contains.
+    fn coerces_to(func: &Function, ty: &Type) -> usize {
+        func.insts
+            .values()
+            .filter(|i| {
+                matches!(&i.op, reincarnate_core::ir::Op::Cast(_, t, reincarnate_core::ir::CastKind::Coerce) if t == ty)
+            })
+            .count()
+    }
+
+    fn named(name: &str, ty: Type) -> (String, Type) {
+        (name.to_string(), ty)
+    }
+
+    /// `add_i`, `subtract_i`, `multiply_i` (Overview: ToInt32 of both operands,
+    /// then the int operation; ES3 9.5) call the wrapping 32-bit builtin and
+    /// yield an `Int(32)`.
+    #[test]
+    fn int_binary_arithmetic_converts_with_toint32_and_wraps() {
+        for (opcode, builtin) in [(0xC5, "add_i32"), (0xC6, "sub_i32"), (0xC7, "mul_i32")] {
+            // getlocal 0, getlocal 1, <op>, returnvalue
+            let func = translate_with(vec![0x62, 0, 0x62, 1, opcode, 0x48], dynamic2()).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named(builtin, Type::Int(32))],
+                "{builtin}"
+            );
+            assert_eq!(coerces_to(&func, &Type::Int(32)), 2, "{builtin}");
+        }
+    }
+
+    /// An operand that is already an `Int(32)` is not converted again.
+    #[test]
+    fn int_arithmetic_does_not_reconvert_an_int32() {
+        // getlocal 0, convert_i, getlocal 1, convert_i, add_i, returnvalue
+        let func =
+            translate_with(vec![0x62, 0, 0x73, 0x62, 1, 0x73, 0xC5, 0x48], dynamic2()).unwrap();
+        assert_eq!(coerces_to(&func, &Type::Int(32)), 2);
+        assert_eq!(calls(&func), vec![named("add_i32", Type::Int(32))]);
+    }
+
+    /// `negate_i`, `increment_i`, `decrement_i` convert with ToInt32 and use the
+    /// wrapping subtraction/addition.
+    #[test]
+    fn int_unary_arithmetic_converts_with_toint32_and_wraps() {
+        for (opcode, builtin) in [(0xC4, "sub_i32"), (0xC0, "add_i32"), (0xC1, "sub_i32")] {
+            // getlocal 0, <op>, returnvalue
+            let func = translate_with(vec![0x62, 0, opcode, 0x48], vec![Type::Value]).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named(builtin, Type::Int(32))],
+                "{opcode:#x}"
+            );
+            assert_eq!(coerces_to(&func, &Type::Int(32)), 1, "{opcode:#x}");
+        }
+    }
+
+    /// `inclocal_i` and `declocal_i` convert the register with ToInt32 and store
+    /// the wrapped int back.
+    #[test]
+    fn int_local_arithmetic_stores_the_wrapped_int() {
+        for (opcode, builtin) in [(0xC2, "add_i32"), (0xC3, "sub_i32")] {
+            // <op> 0, returnvoid
+            let func = translate_with(vec![opcode, 0, 0x47], vec![Type::Value]).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named(builtin, Type::Int(32))],
+                "{opcode:#x}"
+            );
+            assert_eq!(coerces_to(&func, &Type::Int(32)), 1, "{opcode:#x}");
+        }
+    }
+
+    /// `bitand`, `bitor`, `bitxor`, `lshift`, `rshift` (Overview; ES3 11.10,
+    /// 11.7.1, 11.7.2) apply ToInt32 to both operands and yield an `Int(32)`.
+    #[test]
+    fn bitwise_and_signed_shift_operations_yield_int32() {
+        for (opcode, builtin) in [
+            (0xA8, "bitand_i32"),
+            (0xA9, "bitor_i32"),
+            (0xAA, "bitxor_i32"),
+            (0xA5, "shl_i32"),
+            (0xA6, "shr_i32"),
+        ] {
+            let func = translate_with(vec![0x62, 0, 0x62, 1, opcode, 0x48], dynamic2()).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named(builtin, Type::Int(32))],
+                "{builtin}"
+            );
+            assert_eq!(coerces_to(&func, &Type::Int(32)), 2, "{builtin}");
+        }
+    }
+
+    /// `bitnot` (Overview; ES3 11.4.8) applies ToInt32 and yields an `Int(32)`.
+    #[test]
+    fn bitnot_yields_int32() {
+        let func = translate_with(vec![0x62, 0, 0x97, 0x48], vec![Type::Value]).unwrap();
+        assert_eq!(calls(&func), vec![named("bitnot_i32", Type::Int(32))]);
+        assert_eq!(coerces_to(&func, &Type::Int(32)), 1);
+    }
+
+    /// `urshift` (Overview; ES3 11.7.3) yields an unsigned 32-bit integer.
+    #[test]
+    fn urshift_yields_uint32() {
+        let func = translate_with(vec![0x62, 0, 0x62, 1, 0xA7, 0x48], dynamic2()).unwrap();
+        assert_eq!(calls(&func), vec![named("lshr_i32", Type::UInt(32))]);
+    }
+
+    /// `add` (Overview; ES3 11.6.1): two Numbers add as numbers, two Strings
+    /// concatenate, and any other pair is the dynamic primitive.
+    #[test]
+    fn add_is_typed_by_its_operands() {
+        // pushbyte 3, pushbyte 4, add, returnvalue
+        let func = translate_with(vec![0x24, 3, 0x24, 4, 0xA0, 0x48], vec![]).unwrap();
+        assert_eq!(calls(&func), vec![named("add_f64", Type::Float(64))]);
+
+        let mut pool = empty_pool();
+        pool.strings.push(b"a".to_vec());
+        pool.strings.push(b"b".to_vec());
+        let (abc, body) = build_abc(
+            pool,
+            vec![0x2C, 1, 0x2C, 2, 0xA0, 0x48], // pushstring 1, pushstring 2, add
+            1,
+            2,
+        );
+        let sig = FunctionSig {
+            return_ty: Type::fresh_var(),
+            ..Default::default()
+        };
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "t",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+            &registry(),
+        )
+        .unwrap();
+        assert_eq!(calls(&func), vec![named("concat_str", Type::String)]);
+
+        // A dynamic operand: the result is a Number or a String.
+        let func = translate_with(vec![0x62, 0, 0x62, 1, 0xA0, 0x48], dynamic2()).unwrap();
+        assert_eq!(calls(&func), vec![named("add_val", Type::Value)]);
+        // A Number with a dynamic operand is still dynamic.
+        let func = translate_with(vec![0x62, 0, 0x24, 1, 0xA0, 0x48], vec![Type::Value]).unwrap();
+        assert_eq!(calls(&func), vec![named("add_val", Type::Value)]);
+    }
+
+    /// `equals`, `strictequals` (Overview; ES3 11.9.3, 11.9.6): operands of one
+    /// known type compare directly; anything else is the dynamic primitive.
+    #[test]
+    fn equality_is_typed_by_its_operands() {
+        // pushbyte 1, pushbyte 2, <op>, returnvalue
+        for opcode in [0xAB, 0xAC] {
+            let func = translate_with(vec![0x24, 1, 0x24, 2, opcode, 0x48], vec![]).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named("cmp_eq", Type::Bool)],
+                "{opcode:#x}"
+            );
+        }
+        for (opcode, builtin) in [(0xAB, "loose_eq_val"), (0xAC, "strict_eq_val")] {
+            let func = translate_with(vec![0x62, 0, 0x62, 1, opcode, 0x48], dynamic2()).unwrap();
+            assert_eq!(calls(&func), vec![named(builtin, Type::Bool)]);
+        }
+        // `x == null` is a dynamic comparison: undefined == null.
+        let func = translate_with(vec![0x62, 0, 0x20, 0xAB, 0x48], vec![Type::Value]).unwrap();
+        assert_eq!(calls(&func), vec![named("loose_eq_val", Type::Bool)]);
+    }
+
+    /// `lessthan`, `lessequals`, `greaterthan`, `greaterequals` (Overview; ES3
+    /// 11.8.5): two Numbers compare directly; anything else is the primitive.
+    #[test]
+    fn relational_comparison_is_typed_by_its_operands() {
+        for (opcode, builtin) in [
+            (0xAD, "cmp_lt"),
+            (0xAE, "cmp_le"),
+            (0xAF, "cmp_gt"),
+            (0xB0, "cmp_ge"),
+        ] {
+            let func = translate_with(vec![0x24, 1, 0x24, 2, opcode, 0x48], vec![]).unwrap();
+            assert_eq!(calls(&func), vec![named(builtin, Type::Bool)], "{builtin}");
+        }
+        for (opcode, builtin) in [
+            (0xAD, "lt_val"),
+            (0xAE, "le_val"),
+            (0xAF, "gt_val"),
+            (0xB0, "ge_val"),
+        ] {
+            let func = translate_with(vec![0x62, 0, 0x62, 1, opcode, 0x48], dynamic2()).unwrap();
+            assert_eq!(calls(&func), vec![named(builtin, Type::Bool)], "{builtin}");
+        }
+    }
+
+    /// `not` (Overview; ES3 9.2): ToBoolean then negation.
+    #[test]
+    fn not_applies_toboolean() {
+        let func = translate_with(vec![0x62, 0, 0x96, 0x48], vec![Type::Value]).unwrap();
+        assert_eq!(calls(&func), vec![named("not_bool", Type::Bool)]);
+        assert_eq!(coerces_to(&func, &Type::Bool), 1);
+        // pushtrue, not: already a Boolean.
+        let func = translate_with(vec![0x26, 0x96, 0x48], vec![]).unwrap();
+        assert_eq!(calls(&func), vec![named("not_bool", Type::Bool)]);
+        assert_eq!(coerces_to(&func, &Type::Bool), 0);
+    }
+
+    /// The code of a conditional branch followed by `pushbyte 10; returnvalue`
+    /// (fall through) and `pushbyte 20; returnvalue` (the branch target).
+    fn branch_code(prefix: &[u8], opcode: u8) -> Vec<u8> {
+        let mut code = prefix.to_vec();
+        code.extend_from_slice(&[opcode, 0x03, 0x00, 0x00, 0x24, 10, 0x48, 0x24, 20, 0x48]);
+        code
+    }
+
+    /// The integer a block returns (its `Const`), if any.
+    fn block_const(func: &Function, block: reincarnate_core::ir::BlockId) -> Option<i64> {
+        func.blocks[block]
+            .insts
+            .iter()
+            .find_map(|&id| match &func.insts[id].op {
+                reincarnate_core::ir::Op::Const(Constant::Int(n)) => Some(*n),
+                _ => None,
+            })
+    }
+
+    /// The (then, else) constants returned by the entry block's `br_if`.
+    fn branch_outcomes(func: &Function) -> (Option<i64>, Option<i64>) {
+        match &func.blocks[func.entry].terminator {
+            reincarnate_core::ir::Terminator::BrIf {
+                then_target,
+                else_target,
+                ..
+            } => (
+                block_const(func, *then_target),
+                block_const(func, *else_target),
+            ),
+            other => panic!("expected br_if, got {other:?}"),
+        }
+    }
+
+    /// `iftrue` and `iffalse` (Overview): ToBoolean, then jump when true / false.
+    #[test]
+    fn iftrue_and_iffalse_branch_on_toboolean() {
+        let prefix = [0x62, 0];
+        let func = translate_with(branch_code(&prefix, 0x11), vec![Type::Value]).unwrap();
+        assert_eq!(coerces_to(&func, &Type::Bool), 1);
+        assert_eq!(branch_outcomes(&func), (Some(20), Some(10)));
+        let func = translate_with(branch_code(&prefix, 0x12), vec![Type::Value]).unwrap();
+        assert_eq!(branch_outcomes(&func), (Some(10), Some(20)));
+    }
+
+    /// `ifeq`/`ifne`/`ifstricteq`/`ifstrictne` (Overview): jump when the
+    /// (abstract or strict) equality is true / false.
+    #[test]
+    fn equality_branches_jump_on_the_comparison() {
+        let prefix = [0x62, 0, 0x62, 1];
+        for (opcode, builtin) in [
+            (0x13, "loose_eq_val"),
+            (0x14, "loose_ne_val"),
+            (0x19, "strict_eq_val"),
+            (0x1A, "strict_ne_val"),
+        ] {
+            let func = translate_with(branch_code(&prefix, opcode), dynamic2()).unwrap();
+            assert_eq!(calls(&func), vec![named(builtin, Type::Bool)], "{builtin}");
+            assert_eq!(branch_outcomes(&func), (Some(20), Some(10)), "{builtin}");
+        }
+    }
+
+    /// `iflt`/`ifle`/`ifgt`/`ifge` (Overview) jump when the comparison is true.
+    #[test]
+    fn relational_branches_jump_on_the_comparison() {
+        let prefix = [0x62, 0, 0x62, 1];
+        for (opcode, builtin) in [
+            (0x15, "lt_val"),
+            (0x16, "le_val"),
+            (0x17, "gt_val"),
+            (0x18, "ge_val"),
+        ] {
+            let func = translate_with(branch_code(&prefix, opcode), dynamic2()).unwrap();
+            assert_eq!(calls(&func), vec![named(builtin, Type::Bool)], "{builtin}");
+            assert_eq!(branch_outcomes(&func), (Some(20), Some(10)), "{builtin}");
+        }
+    }
+
+    /// `ifnge` and `ifngt` (Overview): jump when `ge` / `gt` is false, which
+    /// includes the undefined result of a NaN operand, so it is the negation
+    /// of the comparison and not the inverse comparison.
+    #[test]
+    fn negated_branches_jump_when_the_comparison_is_not_true() {
+        let prefix = [0x62, 0, 0x62, 1];
+        for (opcode, builtin) in [(0x0F, "ge_val"), (0x0E, "gt_val")] {
+            let func = translate_with(branch_code(&prefix, opcode), dynamic2()).unwrap();
+            assert_eq!(
+                calls(&func),
+                vec![named(builtin, Type::Bool), named("not_bool", Type::Bool)],
+                "{builtin}"
+            );
+            assert_eq!(branch_outcomes(&func), (Some(20), Some(10)), "{builtin}");
+        }
+    }
+
+    /// `ifnlt` and `ifnle` stay refused: the Overview's computation sentence
+    /// and its Notes disagree about the undefined case.
+    #[test]
+    fn ifnlt_and_ifnle_are_rejected() {
+        for opcode in [0x0C, 0x0D] {
+            let err =
+                translate_with(branch_code(&[0x62, 0, 0x62, 1], opcode), dynamic2()).unwrap_err();
+            assert!(
+                err.contains("contradicts itself"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

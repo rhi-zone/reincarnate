@@ -117,7 +117,9 @@ fn rewrite_expr_children(expr: &mut JsExpr) -> Result<(), CoreError> {
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
-        | JsExpr::LooseNe { lhs, rhs } => {
+        | JsExpr::LooseNe { lhs, rhs }
+        | JsExpr::StrictEq { lhs, rhs }
+        | JsExpr::StrictNe { lhs, rhs } => {
             rewrite_expr(lhs)?;
             rewrite_expr(rhs)?;
         }
