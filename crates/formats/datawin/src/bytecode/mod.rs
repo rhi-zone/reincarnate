@@ -7,6 +7,49 @@ use crate::error::{Error, Result};
 use opcode::Opcode;
 use types::DataType;
 
+/// Whether `opcode` is one of the five push opcodes.
+pub(crate) fn is_push_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI
+    )
+}
+
+/// The refusal for a push whose third byte has bits outside its low nibble (`type2 != 0`)
+/// unless the low nibble is Int16, or `None`. This is the single definition of that
+/// condition and its message: `decode`, `encode` and the instruction scan in
+/// `chunks/code.rs` (which would otherwise follow UndertaleModTool's reader and disagree
+/// with `decode` about where instructions start) all call it. See
+/// [`push_without_agreed_size`] for the evidence.
+pub(crate) fn push_high_nibble_conflict(
+    opcode: Opcode,
+    type1: DataType,
+    type2: DataType,
+    context: &'static str,
+    offset: Option<usize>,
+) -> Option<Error> {
+    if is_push_opcode(opcode) && type2.as_u8() != 0 && !matches!(type1, DataType::Int16) {
+        let at = offset.map_or(String::new(), |o| format!(" at offset {o:#x}"));
+        return Some(Error::Parse {
+            context,
+            message: format!(
+                "{opcode:?}{at} with type nibbles {:#x}/{:#x}: the third byte has bits outside \
+                 its low nibble and its operand size is unestablished. UndertaleModTool f43e12c4 \
+                 contradicts itself: its reader types a push by the whole byte \
+                 (`(DataType)b2`, UndertaleCode.cs:745), which matches no case, so it reads no \
+                 operand (cases at :750-766), while its writer switches on `Type1`, the low \
+                 nibble (UndertaleCode.cs:267-271, :562-596), and CalculateInstructionSize \
+                 counts by `Type1` too (:1165-1185). Only a low nibble of Int16 (0xf) has the \
+                 same answer, no operand, on all three sides. Refused until real-runner \
+                 evidence settles it (TODO.md)",
+                type1.as_u8(),
+                type2.as_u8()
+            ),
+        });
+    }
+    None
+}
+
 /// Refuse a push whose data type has no operand size on which UndertaleModTool (commit
 /// f43e12c445c37d50dc6244caa12ccab232983f3f) agrees with itself: Float, Boolean, and a
 /// nibble that is no data type at all.
@@ -35,28 +78,9 @@ pub(crate) fn push_without_agreed_size(
     context: &'static str,
     offset: Option<usize>,
 ) -> Option<Error> {
-    let is_push = matches!(
-        opcode,
-        Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI
-    );
-    if is_push && type2.as_u8() != 0 && !matches!(type1, DataType::Int16) {
-        let at = offset.map_or(String::new(), |o| format!(" at offset {o:#x}"));
-        return Some(Error::Parse {
-            context,
-            message: format!(
-                "{opcode:?}{at} with type nibbles {:#x}/{:#x}: the third byte has bits outside \
-                 its low nibble and its operand size is unestablished. UndertaleModTool f43e12c4 \
-                 contradicts itself: its reader types a push by the whole byte \
-                 (`(DataType)b2`, UndertaleCode.cs:745), which matches no case, so it reads no \
-                 operand (cases at :750-766), while its writer switches on `Type1`, the low \
-                 nibble (UndertaleCode.cs:267-271, :562-596), and CalculateInstructionSize \
-                 counts by `Type1` too (:1165-1185). Only a low nibble of Int16 (0xf) has the \
-                 same answer, no operand, on all three sides. Refused until real-runner \
-                 evidence settles it (TODO.md)",
-                type1.as_u8(),
-                type2.as_u8()
-            ),
-        });
+    let is_push = is_push_opcode(opcode);
+    if let Some(err) = push_high_nibble_conflict(opcode, type1, type2, context, offset) {
+        return Some(err);
     }
     let type_name = match type1 {
         DataType::Float => "Float".to_string(),

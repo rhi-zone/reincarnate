@@ -1972,3 +1972,60 @@ fn func_probe_2024_8() {
         (2, 3, 0, 0)
     );
 }
+
+/// A bytecode 15 CODE chunk with one root entry holding `bytecode`, laid out like
+/// `code_v15`'s entries: count at 136, pointer 140, blob at 144, entry at 144 + len.
+fn code_with_bytecode(bytecode: &[u8]) -> Vec<u8> {
+    let len = bytecode.len() as u32;
+    let entry = 144 + len;
+    let mut out = words(&[1, entry]);
+    out.extend_from_slice(bytecode);
+    out.extend(words(&[P_A, len, 0, neg(144 - (entry as i32 + 12)), 0]));
+    out
+}
+
+/// Run CODE's instruction scan (both UMT passes) over `bytecode`.
+fn scan_bytecode(bytecode: &[u8]) -> datawin::Result<()> {
+    let file = raw_file(&[(b"CODE", code_with_bytecode(bytecode))]);
+    let index = ChunkIndex::parse(&file).unwrap();
+    let cx = ParseCx::new(&file, &index, v15());
+    Code::detect_version(&cx, slice_of(&index, b"CODE"))
+}
+
+/// The instruction scan refuses exactly what `bytecode::decode` refuses: a push whose third
+/// byte has bits outside its low nibble unless the low nibble is Int16. UndertaleModTool's
+/// reader (UndertaleCode.cs:745) would read no operand for it where its writer and size
+/// (:562-596, :1165-1185) count one, so following it would put the scan's instruction
+/// starts somewhere `decode` does not.
+#[test]
+fn scan_refuses_pushes_with_high_nibble_bits_unless_int16() {
+    for kind in [0xC0u32, 0xC1, 0xC2, 0xC3, 0x84] {
+        for low in [0u32, 2, 3, 5, 6] {
+            for high in [2u32, 8] {
+                let word = (kind << 24) | (((high << 4) | low) << 16);
+                let mut bytes = words(&[word]);
+                bytes.extend_from_slice(&[0; 8]);
+                let err = scan_bytecode(&bytes).unwrap_err().to_string();
+                assert!(
+                    err.contains("offset 0x90")
+                        && err.contains(":745")
+                        && err.contains(":562-596")
+                        && err.contains("1165-1185"),
+                    "{kind:#x} {high:#x}{low:x}: {err}"
+                );
+                // The same bytes through `decode` give the same refusal.
+                let derr = datawin::bytecode::decode::decode(&bytes)
+                    .unwrap_err()
+                    .to_string();
+                let cited = |s: &str| s.split("contradicts itself").nth(1).map(str::to_owned);
+                assert_eq!(cited(&err), cited(&derr), "{kind:#x} {high:#x}{low:x}");
+            }
+        }
+        // Int16 with high bits: no operand on any side, so the scan accepts it.
+        let word = (kind << 24) | (0x2F << 16) | 0x1234;
+        scan_bytecode(&words(&[word])).unwrap();
+        // A plain push of a Variable (high nibble 0) still scans with its operand.
+        let word = (kind << 24) | (0x05 << 16);
+        scan_bytecode(&words(&[word, 0])).unwrap();
+    }
+}
