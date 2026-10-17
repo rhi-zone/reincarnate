@@ -31,8 +31,13 @@ thread_local! {
     /// print time.
     ///
     /// # Safety
-    /// The scope that sets the pointer borrows the `PrimaryMap` for its whole
-    /// lifetime and clears the pointer when dropped, so it is never dangled.
+    /// The pointer is only ever written by [`ModuleTypesScope`], which is
+    /// private to this module and never leaked. The scope carries the lifetime
+    /// of the `&PrimaryMap` it was built from, so that borrow lasts at least
+    /// as long as the scope, and dropping the scope restores the previous
+    /// pointer (null at the outermost level). Scopes nest strictly (they are
+    /// locals dropped in reverse order), so every pointer a reader sees is the
+    /// innermost live scope's, which points at a map that is still borrowed.
     static MODULE_TYPES: Cell<*const PrimaryMap<TypeId, TypeDecl>> =
         const { Cell::new(std::ptr::null()) };
 
@@ -44,15 +49,22 @@ thread_local! {
     static PRINT_ERROR: RefCell<Option<CoreError>> = const { RefCell::new(None) };
 }
 
-/// Sets [`MODULE_TYPES`] for the duration of one print call and clears it, and
-/// any pending [`PRINT_ERROR`], on entry and on drop.
-struct ModuleTypesScope;
+/// Sets [`MODULE_TYPES`] for the duration of one print call, clears any
+/// pending [`PRINT_ERROR`] on entry, and restores the previous pointer on drop.
+struct ModuleTypesScope<'a> {
+    previous: *const PrimaryMap<TypeId, TypeDecl>,
+    /// Ties the scope to the borrow of the map its pointer was made from.
+    _borrow: std::marker::PhantomData<&'a PrimaryMap<TypeId, TypeDecl>>,
+}
 
-impl ModuleTypesScope {
-    fn enter(module_types: &PrimaryMap<TypeId, TypeDecl>) -> Self {
-        MODULE_TYPES.with(|cell| cell.set(module_types as *const _));
+impl<'a> ModuleTypesScope<'a> {
+    fn enter(module_types: &'a PrimaryMap<TypeId, TypeDecl>) -> Self {
+        let previous = MODULE_TYPES.with(|cell| cell.replace(module_types as *const _));
         PRINT_ERROR.with(|e| *e.borrow_mut() = None);
-        Self
+        Self {
+            previous,
+            _borrow: std::marker::PhantomData,
+        }
     }
 
     /// The error recorded while printing, if any.
@@ -64,11 +76,17 @@ impl ModuleTypesScope {
     }
 }
 
-impl Drop for ModuleTypesScope {
+impl Drop for ModuleTypesScope<'_> {
     fn drop(&mut self) {
-        MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+        MODULE_TYPES.with(|cell| cell.set(self.previous));
         BARE_RETURN_UNDEFINED.set(false);
     }
+}
+
+/// Sanitize a name into an identifier; an unsanitizable name records the error
+/// (the first one wins) and prints nothing.
+fn ident(name: &str) -> String {
+    sanitize_ident(name).unwrap_or_else(print_failed)
 }
 
 /// Record a type-printing error (the first one wins) and print nothing.
@@ -287,7 +305,7 @@ pub fn print_function(
     let scope = ModuleTypesScope::enter(module_types);
     let vis = visibility_prefix(js.visibility);
     let star = if js.is_generator { "*" } else { "" };
-    let sanitized_name = sanitize_ident(&js.name);
+    let sanitized_name = ident(&js.name);
 
     let params = print_params(&js.params, &js.param_defaults, js.has_rest_param, false);
     let (ret_ty, bare_undefined) = effective_return_type(js);
@@ -359,14 +377,14 @@ pub fn print_class_method(
             let _ = writeln!(
                 out,
                 "  static {ov}{star}{}({params_str}): {ret_ty} {{",
-                sanitize_ident(raw_name),
+                ident(raw_name),
             );
         }
         _ => {
             let _ = writeln!(
                 out,
                 "  {ov}{star}{}({params_str}): {ret_ty} {{",
-                sanitize_ident(raw_name),
+                ident(raw_name),
             );
         }
     }
@@ -410,7 +428,7 @@ fn print_params(
             // TypeScript can contextually infer the type from the call site.
             let is_rest = has_rest_param && i == params.len() - 1;
             if infer_dynamic && matches!(ty, Type::Value) {
-                format!("{prefix}{}{default_suffix}", sanitize_ident(name))
+                format!("{prefix}{}{default_suffix}", ident(name))
             } else if is_rest {
                 // Rest parameters must be array types: `...args: T[]`.
                 // Wrap the effective type in `[]` unless it is already an array.
@@ -419,11 +437,11 @@ fn print_params(
                     Type::Array(_) => print_type(ty),
                     other => format!("{}[]", print_type(other)),
                 };
-                format!("{prefix}{}: {}", sanitize_ident(name), rest_ty)
+                format!("{prefix}{}: {}", ident(name), rest_ty)
             } else {
                 format!(
                     "{prefix}{}: {}{default_suffix}",
-                    sanitize_ident(name),
+                    ident(name),
                     print_type(ty)
                 )
             }
@@ -493,7 +511,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             mutable,
         } => {
             let kw = if *mutable { "let" } else { "const" };
-            let name_str = sanitize_ident(name);
+            let name_str = ident(name);
             match (ty, init) {
                 (Some(ty), Some(init)) => {
                     let type_str = print_type(ty);
@@ -611,7 +629,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             } = expr
             {
                 let args_str: Vec<_> = args.iter().map(print_expr).collect();
-                let sys_ident = sanitize_ident(system);
+                let sys_ident = ident(system);
                 let safe_method = if is_valid_js_ident(method) {
                     format!(".{method}")
                 } else {
@@ -708,7 +726,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             let _ = writeln!(
                 out,
                 "{indent}for ({decl}{} of {iterable_str}) {{",
-                sanitize_ident(binding),
+                ident(binding),
             );
             print_stmts(body, out, &inner);
             let _ = writeln!(out, "{indent}}}");
@@ -782,7 +800,7 @@ fn print_for_init(stmt: &JsStmt) -> Option<String> {
             mutable,
         } => {
             let kw = if *mutable { "let" } else { "const" };
-            let name_str = sanitize_ident(name);
+            let name_str = ident(name);
             match ty {
                 Some(ty) => Some(format!(
                     "{kw} {name_str}: {} = {}",
@@ -824,7 +842,7 @@ fn print_expr(expr: &JsExpr) -> String {
     match expr {
         JsExpr::Literal(c) => emit_constant(c),
 
-        JsExpr::Var(name) => sanitize_ident(name),
+        JsExpr::Var(name) => ident(name),
 
         JsExpr::Regex(pattern) => pattern.clone(),
 
@@ -1014,7 +1032,7 @@ fn print_expr(expr: &JsExpr) -> String {
 
         JsExpr::GeneratorCreate { func: fname, args } => {
             let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("{}({})", sanitize_ident(fname), args_str.join(", "))
+            format!("{}({})", ident(fname), args_str.join(", "))
         }
 
         JsExpr::GeneratorResume(inner) => {
@@ -1068,15 +1086,15 @@ fn print_expr(expr: &JsExpr) -> String {
 
         JsExpr::SuperMethodCall { method, args } => {
             let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("super.{}({})", sanitize_ident(method), args_str.join(", "))
+            format!("super.{}({})", ident(method), args_str.join(", "))
         }
 
         JsExpr::SuperGet(prop) => {
-            format!("super.{}", sanitize_ident(prop))
+            format!("super.{}", ident(prop))
         }
 
         JsExpr::SuperSet { prop, value } => {
-            format!("(super.{} = {})", sanitize_ident(prop), print_expr(value),)
+            format!("(super.{} = {})", ident(prop), print_expr(value),)
         }
 
         JsExpr::Assign { lhs, rhs } => {
@@ -1119,7 +1137,7 @@ fn print_expr(expr: &JsExpr) -> String {
             args,
         } => {
             let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            let sys_ident = sanitize_ident(system);
+            let sys_ident = ident(system);
             let safe_method = if is_valid_js_ident(method) {
                 format!(".{method}")
             } else {
@@ -1350,10 +1368,10 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let monster_id = mb.intern_type("Monster");
         let module = mb.build();
-        MODULE_TYPES.with(|cell| cell.set(&module.types as *const _));
+        let scope = ModuleTypesScope::enter(&module.types);
         let expr = JsExpr::Var("v0".into());
         let result = print_type_check(&expr, &Type::Instance(monster_id), false);
-        MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+        drop(scope);
         assert_eq!(
             result, "isType(v0, Monster)",
             "Flash TypeCheck should use isType()"
@@ -1365,10 +1383,10 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let enemy_id = mb.intern_type("OEnemy");
         let module = mb.build();
-        MODULE_TYPES.with(|cell| cell.set(&module.types as *const _));
+        let scope = ModuleTypesScope::enter(&module.types);
         let expr = JsExpr::Var("v0".into());
         let result = print_type_check(&expr, &Type::Instance(enemy_id), true);
-        MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+        drop(scope);
         assert_eq!(
             result, "v0 instanceof OEnemy",
             "use_instanceof TypeCheck should use instanceof"
@@ -1380,7 +1398,7 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let enemy_id = mb.intern_type("OEnemy");
         let module = mb.build();
-        MODULE_TYPES.with(|cell| cell.set(&module.types as *const _));
+        let scope = ModuleTypesScope::enter(&module.types);
         // `!x instanceof T` is wrong — TypeScript parses as `(!x) instanceof T`.
         // `needs_parens` must return true for TypeCheck { use_instanceof: true }.
         let tc = JsExpr::TypeCheck {
@@ -1394,7 +1412,7 @@ mod tests {
         );
         let not_tc = JsExpr::Not(Box::new(tc));
         let result = print_expr(&not_tc);
-        MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+        drop(scope);
         assert_eq!(
             result, "!(v0 instanceof OEnemy)",
             "Not(TypeCheck) must add parens"
