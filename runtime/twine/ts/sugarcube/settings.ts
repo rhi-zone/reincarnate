@@ -7,6 +7,10 @@
  *
  * Manages user-configurable settings registered by story authors.
  * Settings are persisted to localStorage via the platform layer.
+ *
+ * `onInit` and `onChange` callbacks are refused: 2.36.1 invokes them with a
+ * `this` of `{ name, value, default, list? }` (`onInit` on load, `onChange`
+ * only from the settings dialog), which this runtime does not provide.
  */
 
 import { loadLocal, saveLocal, removeLocal, type SettingUIEntry } from "../platform";
@@ -20,7 +24,6 @@ interface ToggleDef {
   label: string;
   default: boolean;
   desc?: string;
-  onChange?: (value: boolean) => void;
 }
 
 interface ListDef {
@@ -29,7 +32,6 @@ interface ListDef {
   default: string;
   list: string[];
   desc?: string;
-  onChange?: (value: string) => void;
 }
 
 interface RangeDef {
@@ -40,16 +42,44 @@ interface RangeDef {
   max: number;
   step: number;
   desc?: string;
-  onChange?: (value: number) => void;
 }
 
 type SettingDef = ToggleDef | ListDef | RangeDef;
+
+function rejectCallbacks(name: string, def: object): void {
+  if ("onInit" in def || "onChange" in def) {
+    throw new Error(`[settings] "${name}": onInit/onChange callbacks are not supported`);
+  }
+}
+
+function requireFiniteNumber(name: string, what: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`[settings] "${name}": ${what} must be a finite number`);
+  }
+  return value;
+}
+
+/** `label` and `desc` are trimmed; an empty `desc` is dropped. */
+function describe(def: { label: string; desc?: string }): { label: string; desc?: string } {
+  const label = def.label.trim();
+  const desc = def.desc?.trim();
+  return desc ? { label, desc } : { label };
+}
 
 // HANDWRITTEN
 export class SCSettings {
   private definitions: Map<string, SettingDef> = new Map();
   private values: Record<string, boolean | number | string> = {};
-  private register: ((id: string, binding: string, handler: () => void) => void) | null = null;
+
+  private define(name: string, setting: SettingDef): void {
+    if (this.definitions.has(name)) {
+      throw new Error(`[settings] cannot clobber existing setting "${name}"`);
+    }
+    this.definitions.set(name, setting);
+    if (!(name in this.values)) {
+      this.values[name] = setting.default;
+    }
+  }
 
   // --- Registration ---
 
@@ -58,25 +88,9 @@ export class SCSettings {
     label: string;
     default?: boolean;
     desc?: string;
-    onChange?: (value: boolean) => void;
   }): void {
-    const setting: ToggleDef = {
-      type: "toggle",
-      label: def.label,
-      default: def.default ?? false,
-      ...(def.desc !== undefined ? { desc: def.desc } : {}),
-      ...(def.onChange !== undefined ? { onChange: def.onChange } : {}),
-    };
-    this.definitions.set(name, setting);
-    if (!(name in this.values)) {
-      this.values[name] = setting.default;
-    }
-    if (this.register) {
-      this.register(`toggle-${name}`, "", () => {
-        this.set(name, !this.get(name));
-        this.save();
-      });
-    }
+    rejectCallbacks(name, def);
+    this.define(name, { type: "toggle", ...describe(def), default: !!def.default });
   }
 
   /** Register a list (select) setting. */
@@ -85,28 +99,17 @@ export class SCSettings {
     list: string[];
     default?: string;
     desc?: string;
-    onChange?: (value: string) => void;
   }): void {
-    const setting: ListDef = {
-      type: "list",
-      label: def.label,
-      default: def.default ?? def.list[0]!,
-      list: def.list,
-      ...(def.desc !== undefined ? { desc: def.desc } : {}),
-      ...(def.onChange !== undefined ? { onChange: def.onChange } : {}),
-    };
-    this.definitions.set(name, setting);
-    if (!(name in this.values)) {
-      this.values[name] = setting.default;
+    rejectCallbacks(name, def);
+    if (!Array.isArray(def.list)) throw new TypeError(`[settings] "${name}": list must be an array`);
+    if (def.list.length === 0) throw new Error(`[settings] "${name}": list must not be empty`);
+    let defaultValue = def.list[0]!;
+    if (def.default != null) {
+      const index = def.list.indexOf(def.default);
+      if (index === -1) throw new Error(`[settings] "${name}": list does not contain default`);
+      defaultValue = def.list[index]!;
     }
-    if (this.register) {
-      for (const opt of def.list) {
-        this.register(`set-${name}-${opt}`, "", () => {
-          this.set(name, opt);
-          this.save();
-        });
-      }
-    }
+    this.define(name, { type: "list", ...describe(def), default: defaultValue, list: def.list });
   }
 
   /** Register a range (slider) setting. */
@@ -117,22 +120,19 @@ export class SCSettings {
     step: number;
     default?: number;
     desc?: string;
-    onChange?: (value: number) => void;
   }): void {
-    const setting: RangeDef = {
-      type: "range",
-      label: def.label,
-      default: def.default ?? def.min,
-      min: def.min,
-      max: def.max,
-      step: def.step,
-      ...(def.desc !== undefined ? { desc: def.desc } : {}),
-      ...(def.onChange !== undefined ? { onChange: def.onChange } : {}),
-    };
-    this.definitions.set(name, setting);
-    if (!(name in this.values)) {
-      this.values[name] = setting.default;
+    rejectCallbacks(name, def);
+    const min = requireFiniteNumber(name, "min", def.min);
+    const max = requireFiniteNumber(name, "max", def.max);
+    const step = requireFiniteNumber(name, "step", def.step);
+    if (step <= 0) throw new TypeError(`[settings] "${name}": step must be greater than zero`);
+    let defaultValue = max;
+    if (def.default != null) {
+      defaultValue = requireFiniteNumber(name, "default", def.default);
+      if (defaultValue < min) throw new RangeError(`[settings] "${name}": default (${defaultValue}) is less than min (${min})`);
+      if (defaultValue > max) throw new RangeError(`[settings] "${name}": default (${defaultValue}) is greater than max (${max})`);
     }
+    this.define(name, { type: "range", ...describe(def), default: defaultValue, min, max, step });
   }
 
   // --- Value access ---
@@ -142,13 +142,12 @@ export class SCSettings {
     return this.values[name];
   }
 
-  /** Set a setting value and fire its onChange callback. */
+  /** Set the value of a registered setting. */
   set(name: string, value: boolean | number | string): void {
-    this.values[name] = value;
-    const def = this.definitions.get(name);
-    if (def?.onChange) {
-      (def.onChange as (v: boolean | number | string) => void)(value);
+    if (!this.definitions.has(name)) {
+      throw new Error(`[settings] nonexistent setting "${name}"`);
     }
+    this.values[name] = value;
   }
 
   // --- Persistence ---
@@ -159,9 +158,7 @@ export class SCSettings {
     if (raw) {
       const saved = JSON.parse(raw);
       for (const [key, val] of Object.entries(saved)) {
-        if (this.definitions.has(key)) {
-          this.values[key] = val as boolean | number | string;
-        }
+        this.values[key] = val as boolean | number | string;
       }
     }
   }
@@ -180,11 +177,7 @@ export class SCSettings {
   /** Reset all settings to their defaults. */
   reset(): void {
     for (const [key, def] of this.definitions) {
-      const prev = this.values[key];
       this.values[key] = def.default;
-      if (def.onChange && prev !== def.default) {
-        (def.onChange as (v: boolean | number | string) => void)(def.default);
-      }
     }
     removeLocal(STORAGE_KEY);
   }
@@ -194,7 +187,7 @@ export class SCSettings {
     return this.definitions;
   }
 
-  /** Register commands for settings management. */
+  /** Register the command that opens the settings dialog. */
   initCommands(
     registerCommand: (id: string, binding: string, handler: () => void) => void,
     showSettingsUI: (
@@ -203,7 +196,6 @@ export class SCSettings {
       onReset: () => void,
     ) => void,
   ): void {
-    this.register = registerCommand;
     registerCommand("open-settings", "", () => {
       const entries: SettingUIEntry[] = [];
       for (const [name, def] of this.definitions) {
@@ -223,6 +215,5 @@ export class SCSettings {
         () => this.reset(),
       );
     });
-    registerCommand("reset-settings", "", () => this.reset());
   }
 }

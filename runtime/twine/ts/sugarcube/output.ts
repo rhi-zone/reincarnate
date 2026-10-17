@@ -20,23 +20,17 @@ import type { PassageFn } from "./navigation";
 // --- Interfaces ---
 
 interface LinkBlockContext {
-  variant: string;
+  variant: "link";
   text: string;
   passage?: string;
 }
 
 interface TimedContext {
   delay: number;
-  transition?: string;
 }
 
 interface RepeatContext {
   interval: number;
-  transition?: string;
-}
-
-interface TypeContext {
-  speed: number;
 }
 
 // HANDWRITTEN
@@ -48,7 +42,6 @@ export class SCOutput {
   private timedStack: TimedContext[] = [];
   private activeTimers: number[] = [];
   private repeatStack: RepeatContext[] = [];
-  private typeStack: TypeContext[] = [];
   /** Document factory — defaults to global document. */
   doc: DocumentFactory = document;
   /** Passages container element — defaults to document.getElementById("passages"). */
@@ -85,7 +78,9 @@ export class SCOutput {
 
   /** Pop and return the top buffer. */
   popBuffer(): DocumentFragment {
-    return this.bufferStack.pop() || this.doc.createDocumentFragment();
+    const frag = this.bufferStack.pop();
+    if (frag === undefined) throw new Error("[output] popBuffer without a matching pushBuffer");
+    return frag;
   }
 
   // --- Element stack ---
@@ -145,9 +140,8 @@ export class SCOutput {
       const buf = this.currentBuffer();
       el = buf.lastElementChild;
     }
-    if (el) {
-      el.setAttribute(name, String(value));
-    }
+    if (!el) throw new Error(`[output] set_attribute "${name}" without an element to apply it to`);
+    el.setAttribute(name, String(value));
   }
 
   /** Emit a line break. Suppressed when nobr tag is active. */
@@ -176,69 +170,50 @@ export class SCOutput {
 
   // --- Images ---
 
-  /** Emit an inline image, optionally wrapped in a link. */
+  /** Emit an inline image. */
   image(src: string, link?: string): void {
+    if (link !== undefined) {
+      throw new Error("[output] linked images are not supported (2.36 distinguishes passage and external links)");
+    }
     const img = this.doc.createElement("img") as HTMLImageElement;
     img.src = src;
-    if (link) {
-      const a = this.doc.createElement("a") as HTMLAnchorElement;
-      a.href = link;
-      a.appendChild(img);
-      this.appendNode(a);
-    } else {
-      this.appendNode(img);
-    }
+    this.appendNode(img);
   }
 
   // --- Link blocks (<<link>> with body) ---
 
-  /** Start a link block — push buffer for body content. */
+  /** Start a `<<link>>` block — push buffer for body content. Other variants differ from 2.36 and are refused. */
   link_block_start(variant: string, text: string, passage?: string): void {
-    this.linkBlockStack.push({ variant, text, ...(passage !== undefined ? { passage } : {}) });
+    if (variant !== "link") {
+      throw new Error(`[output] <<${variant}>> is not supported`);
+    }
+    this.linkBlockStack.push({ variant: "link", text, ...(passage !== undefined ? { passage } : {}) });
     this.pushBuffer();
   }
 
-  /** End a link block — pop buffer, wrap in link element. */
+  /** End a `<<link>>` block. 2.36 evaluates the body on click for its effects only and discards its output. */
   link_block_end(): void {
-    const body = this.popBuffer();
+    this.popBuffer();
     const ctx = this.linkBlockStack.pop();
     if (!ctx) throw new Error("[output] block end without a matching start");
-
-    const wrapper = this.doc.createElement("span");
-    wrapper.className = "link-block";
 
     const a = this.doc.createElement("a");
     a.textContent = ctx.text;
     a.addEventListener("click", (e) => {
       e.preventDefault();
-      const parent = a.parentElement;
-      if (parent) {
-        if (ctx.variant === "linkreplace") {
-          while (parent.firstChild) parent.removeChild(parent.firstChild);
-        } else if (ctx.variant === "linkprepend") {
-          parent.insertBefore(body.cloneNode(true), a);
-        } else {
-          parent.appendChild(body.cloneNode(true));
-        }
-        if (ctx.variant !== "link") {
-          a.remove();
-        }
-      }
       if (ctx.passage) {
         this.rt.Navigation.goto(ctx.passage);
       }
     });
-
-    wrapper.appendChild(a);
-    this.appendNode(wrapper);
+    this.appendNode(a);
   }
 
-  // --- Timed/Repeat/Type blocks ---
+  // --- Timed/Repeat blocks ---
 
   /** Start a timed block. */
-  timed_start(delay: string | number, transition?: string): void {
-    const ms = parseDelay(delay);
-    this.timedStack.push({ delay: ms, ...(transition !== undefined ? { transition } : {}) });
+  timed_start(delay: string, transition?: string): void {
+    if (transition !== undefined) throw new Error("[output] <<timed>> transition argument is not supported");
+    this.timedStack.push({ delay: parseDelay(delay) });
     this.pushBuffer();
   }
 
@@ -249,7 +224,7 @@ export class SCOutput {
     if (!ctx) throw new Error("[output] block end without a matching start");
 
     const container = this.doc.createElement("span");
-    container.className = "timed-content";
+    container.className = "macro-timed";
     container.style.display = "none";
     container.appendChild(body);
     this.appendNode(container);
@@ -261,9 +236,9 @@ export class SCOutput {
   }
 
   /** Start a repeat block. */
-  repeat_start(interval: string | number, transition?: string): void {
-    const ms = parseDelay(interval);
-    this.repeatStack.push({ interval: ms, ...(transition !== undefined ? { transition } : {}) });
+  repeat_start(interval: string, transition?: string): void {
+    if (transition !== undefined) throw new Error("[output] <<repeat>> transition argument is not supported");
+    this.repeatStack.push({ interval: parseDelay(interval) });
     this.pushBuffer();
   }
 
@@ -274,7 +249,7 @@ export class SCOutput {
     if (!ctx) throw new Error("[output] block end without a matching start");
 
     const container = this.doc.createElement("span");
-    container.className = "repeat-content";
+    container.className = "macro-repeat";
     this.appendNode(container);
 
     const id = scheduleInterval(() => {
@@ -283,37 +258,9 @@ export class SCOutput {
     this.activeTimers.push(id);
   }
 
-  /** Start a type (typewriter) block. */
-  type_start(speed: string | number): void {
-    const ms = parseDelay(speed);
-    this.typeStack.push({ speed: ms });
-    this.pushBuffer();
-  }
-
-  /** End a type block — reveal characters one at a time. */
-  type_end(): void {
-    const body = this.popBuffer();
-    const ctx = this.typeStack.pop();
-    if (!ctx) throw new Error("[output] block end without a matching start");
-
-    const container = this.doc.createElement("span");
-    container.className = "type-content";
-    this.appendNode(container);
-
-    const fullText = body.textContent || "";
-    let charIndex = 0;
-
-    const id = scheduleInterval(() => {
-      if (charIndex < fullText.length) {
-        container.textContent = fullText.substring(0, charIndex + 1);
-        charIndex++;
-      } else {
-        while (container.firstChild) container.removeChild(container.firstChild);
-        container.appendChild(body);
-        cancelInterval(id);
-      }
-    }, ctx.speed);
-    this.activeTimers.push(id);
+  /** `<<type>>` differs from 2.36 (cursor, skip key, per-character wikification) and is refused. */
+  type_start(_speed: string): never {
+    throw new Error("[output] <<type>> is not supported");
   }
 
   // --- Flush/Clear ---
@@ -331,10 +278,9 @@ export class SCOutput {
   /** Clear the #passages container and cancel any active timers. */
   clear(): void {
     const container = this.container ?? document.getElementById("passages");
-    if (container) {
-      while (container.firstChild) {
-        container.removeChild(container.firstChild);
-      }
+    if (!container) throw new Error("[output] no #passages container");
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
     }
     for (const id of this.activeTimers) {
       cancelTimeout(id);
@@ -348,11 +294,14 @@ export class SCOutput {
 
 // --- Helpers ---
 
-/** Parse a delay value (number or string like "2s", "500ms"). */
-function parseDelay(value: string | number): number {
-  if (typeof value === "number") return value;
-  const m = /^(\d*\.?\d+)(ms|s)?$/.exec(value.trim().toLowerCase());
-  if (!m) throw new Error(`[output] cannot parse delay "${value}"`);
-  const n = parseFloat(m[1]!);
-  return m[2] === "s" ? n * 1000 : n;
+/** SugarCube 2.36 `Util.fromCssTime`: a CSS time (`<number>s` or `<number>ms`), at least `Engine.minDomActionDelay` (40ms) for `<<timed>>`/`<<repeat>>`. */
+const MIN_DOM_ACTION_DELAY_MS = 40;
+
+function parseDelay(value: unknown): number {
+  const m = /^([+-]?(?:\d*\.)?\d+)([Mm]?[Ss])$/.exec(String(value));
+  if (!m) throw new SyntaxError(`invalid time value syntax: "${String(value)}"`);
+  let ms = Number(m[1]);
+  if (m[2]!.length === 1) ms *= 1000;
+  if (!Number.isFinite(ms)) throw new RangeError(`invalid time value: "${String(value)}"`);
+  return Math.max(MIN_DOM_ACTION_DELAY_MS, ms);
 }

@@ -6,9 +6,13 @@
 /** SugarCube-specific jQuery prototype extensions.
  *
  * Patches $.fn with methods that SugarCube adds to jQuery:
- * - .wiki(markup) — parse SugarCube markup and append to each element
- * - .wikiWithOptions(opts, markup) — same with options
- * - .ariaClick(options, handler) — accessible click + keypress handler
+ * - .wiki(...markup) — wikify each source into a fragment and append it
+ * - .wikiWithOptions(opts, ...markup) — same with Wikifier options
+ *
+ * `.ariaClick()`, `.ariaDisabled()`, `.ariaIsDisabled()` and the static
+ * `$.wiki()`/`$.wikiWithOptions()` are not installed: the previous
+ * `.ariaClick()` diverged from 2.36.1 (option set, namespaced delegated
+ * jQuery handlers, `one`, disabled handling, `aria-pressed` toggling).
  *
  * Call installExtensions() after jQuery is on globalThis.
  */
@@ -18,56 +22,21 @@ import { Wikifier, type WikifierOptions } from "./wikifier";
 // HANDWRITTEN
 export function installExtensions(): void {
   const $ = (globalThis as any).jQuery;
-  if (!$ || !$.fn) return;
+  if (!$ || !$.fn) {
+    throw new Error("[jquery-extensions] jQuery is not available on globalThis");
+  }
 
-  $.fn.wiki = function (this: any, markup: string) {
-    return this.each(function (this: HTMLElement) {
-      const frag = Wikifier.wikifyEval(markup);
-      this.appendChild(frag);
-    });
-  };
-
-  $.fn.wikiWithOptions = function (this: any, opts: WikifierOptions, markup: string) {
-    return this.each(function (this: HTMLElement) {
-      const frag = Wikifier.wikifyEval(markup, opts);
-      this.appendChild(frag);
-    });
-  };
-
-  /** Add click + keypress(Enter/Space) handler with ARIA attributes. */
-  $.fn.ariaClick = function (this: any, optionsOrHandler: any, handler?: Function) {
-    let opts: any = {};
-    let fn: Function;
-
-    if (typeof optionsOrHandler === "function") {
-      fn = optionsOrHandler;
-    } else {
-      opts = optionsOrHandler || {};
-      fn = handler!;
+  $.fn.wikiWithOptions = function (this: any, options: WikifierOptions | undefined, ...sources: string[]) {
+    if (this.length === 0 || sources.length === 0) return this;
+    const frag = Wikifier.rt.Output.doc.createDocumentFragment();
+    for (const content of sources) {
+      new Wikifier(frag, content, options);
     }
+    this.append(frag);
+    return this;
+  };
 
-    return this.each(function (this: HTMLElement) {
-      const el = this;
-
-      // Set ARIA attributes
-      if (!el.hasAttribute("tabindex")) {
-        el.setAttribute("tabindex", "0");
-      }
-      if (!el.hasAttribute("role")) {
-        el.setAttribute("role", opts.role || "button");
-      }
-
-      el.addEventListener("click", (e: Event) => {
-        e.preventDefault();
-        fn.call(el, e);
-      });
-
-      el.addEventListener("keypress", (e: KeyboardEvent) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          fn.call(el, e);
-        }
-      });
-    });
+  $.fn.wiki = function (this: any, ...sources: string[]) {
+    return this.wikiWithOptions(undefined, ...sources);
   };
 }

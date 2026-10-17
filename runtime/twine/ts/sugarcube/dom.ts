@@ -12,6 +12,26 @@
 
 import type { SugarCubeRuntime } from "./runtime";
 
+/** 2.36 `<<replace>>`/`<<append>>`/`<<prepend>>` take an optional `transition`/`t8n` keyword, which is not implemented. */
+function rejectExtraArgs(op: string, rest: unknown[]): void {
+  if (rest.length > 0) {
+    throw new Error(`[dom] <<${op}>> transition argument is not supported`);
+  }
+}
+
+/** 2.36 passes the trimmed class-name string to jQuery, which splits it on whitespace; only a single class name is implemented.
+ *  `<<removeclass>>` without class names (removing every class) is not implemented. */
+function singleClass(op: string, classes: string[]): string {
+  if (classes.length !== 1) {
+    throw new Error(`[dom] <<${op}>> requires exactly one class name argument, got ${classes.length}`);
+  }
+  const cls = classes[0]!.trim();
+  if (cls === "" || /\s/.test(cls)) {
+    throw new Error(`[dom] <<${op}>> supports a single class name without whitespace, got "${classes[0]}"`);
+  }
+  return cls;
+}
+
 // --- DOM macro context stack ---
 
 interface DomMacroContext {
@@ -33,10 +53,6 @@ export class SCDOM {
     return this.rt.Output.container ?? document;
   }
 
-  private passagesContainer(): Element | null {
-    return this.rt.Output.container ?? document.getElementById("passages");
-  }
-
   /** Elements matching `selector`; SugarCube errors when none match. */
   private matched(selector: string): NodeListOf<Element> {
     const targets = this.queryRoot().querySelectorAll(selector);
@@ -48,7 +64,8 @@ export class SCDOM {
 
   // --- Replace ---
 
-  replace_start(selector: string): void {
+  replace_start(selector: string, ...rest: unknown[]): void {
+    rejectExtraArgs("replace", rest);
     this.domStack.push({ selector, operation: "replace" });
     this.rt.Output.pushBuffer();
   }
@@ -67,7 +84,8 @@ export class SCDOM {
 
   // --- Append ---
 
-  append_start(selector: string): void {
+  append_start(selector: string, ...rest: unknown[]): void {
+    rejectExtraArgs("append", rest);
     this.domStack.push({ selector, operation: "append" });
     this.rt.Output.pushBuffer();
   }
@@ -85,7 +103,8 @@ export class SCDOM {
 
   // --- Prepend ---
 
-  prepend_start(selector: string): void {
+  prepend_start(selector: string, ...rest: unknown[]): void {
+    rejectExtraArgs("prepend", rest);
     this.domStack.push({ selector, operation: "prepend" });
     this.rt.Output.pushBuffer();
   }
@@ -98,27 +117,6 @@ export class SCDOM {
     const targets = this.matched(ctx.selector);
     for (const target of targets) {
       target.insertBefore(body.cloneNode(true), target.firstChild);
-    }
-  }
-
-  // --- Copy ---
-
-  copy_start(selector: string): void {
-    this.domStack.push({ selector, operation: "copy" });
-    this.rt.Output.pushBuffer();
-  }
-
-  copy_end(): void {
-    this.rt.Output.popBuffer();
-    const ctx = this.domStack.pop();
-    if (!ctx) throw new Error("[dom] macro end without a matching start");
-
-    const source = this.matched(ctx.selector)[0]!;
-
-    const container = this.passagesContainer();
-    if (!container) throw new Error("[dom] no #passages container");
-    for (const child of Array.from(source.childNodes)) {
-      container.appendChild(child.cloneNode(true));
     }
   }
 
@@ -143,7 +141,7 @@ export class SCDOM {
   // --- Toggle/Add/Remove class ---
 
   toggleclass_start(selector: string, ...classes: string[]): void {
-    this.domStack.push({ selector, operation: "toggleclass", classes });
+    this.domStack.push({ selector, operation: "toggleclass", classes: [singleClass("toggleclass", classes)] });
     this.rt.Output.pushBuffer();
   }
 
@@ -162,7 +160,7 @@ export class SCDOM {
   }
 
   addclass_start(selector: string, ...classes: string[]): void {
-    this.domStack.push({ selector, operation: "addclass", classes });
+    this.domStack.push({ selector, operation: "addclass", classes: [singleClass("addclass", classes)] });
     this.rt.Output.pushBuffer();
   }
 
@@ -181,7 +179,7 @@ export class SCDOM {
   }
 
   removeclass_start(selector: string, ...classes: string[]): void {
-    this.domStack.push({ selector, operation: "removeclass", classes });
+    this.domStack.push({ selector, operation: "removeclass", classes: [singleClass("removeclass", classes)] });
     this.rt.Output.pushBuffer();
   }
 

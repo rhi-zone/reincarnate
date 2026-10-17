@@ -1403,10 +1403,12 @@ impl TranslateCtx {
                     );
                 }
                 let src_val = self.fb.const_string(src.as_str());
-                let mut args = vec![src_val];
+                let args = vec![src_val];
                 if let Some(link_target) = link {
-                    let link_val = self.fb.const_string(link_target.as_str());
-                    args.push(link_val);
+                    self.unhandled(format!(
+                        "`[img[...][{link_target}]]` linked image (the runtime does not tell \
+                         passage links from external links)"
+                    ));
                 }
                 self.fb
                     .system_call("SugarCube.Output", "image", &args, Type::Void);
@@ -1584,8 +1586,13 @@ impl TranslateCtx {
             "back" | "return" => self.lower_nav(mac),
 
             // Link/button block macros
-            "link" | "linkappend" | "linkprepend" | "linkreplace" | "button" => {
-                self.lower_link_macro(mac);
+            "link" => self.lower_link_macro(mac),
+            "linkappend" | "linkprepend" | "linkreplace" | "button" => {
+                self.unhandled(format!(
+                    "`<<{}>>` (the runtime does not implement it; 2.36 keeps or removes the link \
+                     text and inserts the body differently from the link block)",
+                    mac.name
+                ));
             }
 
             // Include
@@ -1620,28 +1627,46 @@ impl TranslateCtx {
             }
 
             // Audio macros
-            "audio" | "masteraudio" | "cacheaudio" | "waitforaudio" | "removeaudiogroup"
-            | "removeplaylist" | "playlist" | "createplaylist" | "createaudiogroup" => {
-                self.lower_audio_macro(mac);
+            "audio" | "masteraudio" | "cacheaudio" => self.lower_audio_macro(mac),
+            "waitforaudio" | "removeaudiogroup" | "removeplaylist" | "playlist"
+            | "createplaylist" | "createaudiogroup" => {
+                self.unhandled(format!(
+                    "`<<{}>>` (the runtime does not implement track groups, playlists or \
+                     `<<waitforaudio>>`; `<<track>>` payloads are not lowered)",
+                    mac.name
+                ));
             }
 
             // DOM macros
-            "replace" | "append" | "prepend" | "remove" | "copy" | "addclass" | "removeclass"
+            "replace" | "append" | "prepend" | "remove" | "addclass" | "removeclass"
             | "toggleclass" => {
                 self.lower_dom_macro(mac);
+            }
+            "copy" => {
+                self.unhandled(
+                    "`<<copy>>` (2.36 appends the first match's HTML at the current output \
+                     position; the runtime does not implement it)",
+                );
             }
 
             // Interactive element macros
             "textbox" | "textarea" | "numberbox" | "radiobutton" | "checkbox" | "listbox"
             | "cycle" => {
-                self.lower_input_macro(mac);
+                self.unhandled(format!(
+                    "`<<{}>>` (the runtime does not implement the SugarCube input macros)",
+                    mac.name
+                ));
             }
 
             // Timed/repeat macros
             "timed" | "repeat" => self.lower_timed_macro(mac),
 
             // type macro (animated typing)
-            "type" => self.lower_timed_macro(mac),
+            "type" => {
+                self.unhandled(
+                    "`<<type>>` (the runtime does not implement the typing effect, cursor or skip key)",
+                );
+            }
 
             // done macro (deferred execution)
             "done" => self.lower_done(mac),
@@ -2003,17 +2028,6 @@ impl TranslateCtx {
 
         self.fb
             .system_call("SugarCube.DOM", format!("{method}_end"), &[], Type::Void);
-    }
-
-    fn lower_input_macro(&mut self, mac: &MacroNode) {
-        let method = mac.name.as_str();
-        let args = self.collect_macro_args(mac);
-        self.fb
-            .system_call("SugarCube.Input", method, &args, Type::Void);
-
-        for clause in &mac.clauses {
-            self.lower_nodes(&clause.body);
-        }
     }
 
     fn lower_timed_macro(&mut self, mac: &MacroNode) {
