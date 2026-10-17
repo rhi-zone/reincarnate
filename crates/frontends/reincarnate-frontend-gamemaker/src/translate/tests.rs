@@ -1537,6 +1537,50 @@ fn test_non_double_arithmetic_is_an_error() {
     assert!(err.contains("is not translated"), "{err}");
 }
 
+/// A Double combined with an Int32 or Int16 operand (either order) is f64
+/// arithmetic: the whole number is promoted (Underanalyzer `BinaryResultWith`).
+#[test]
+fn test_double_with_whole_number_operands_is_f64_arithmetic() {
+    for (op, name) in [
+        (Opcode::Add, "add_f64"),
+        (Opcode::Sub, "sub_f64"),
+        (Opcode::Mul, "mul_f64"),
+        (Opcode::Div, "div_f64"),
+        (Opcode::Mod, "rem_f64"),
+    ] {
+        for (t1, t2) in [
+            (DataType::Double, DataType::Int32),
+            (DataType::Int32, DataType::Double),
+            (DataType::Double, DataType::Int16),
+            (DataType::Int16, DataType::Double),
+        ] {
+            let func = translate_gml(binary_arith(op, t1, t2));
+            let calls = named_calls(&func);
+            assert_eq!(calls.len(), 1, "{op:?} {t1:?} {t2:?}");
+            assert_eq!(calls[0].0, name, "{op:?} {t1:?} {t2:?}");
+        }
+    }
+}
+
+/// Two whole numbers, and anything with a Variable, Float, Int64 or Bool, stay
+/// refused with a message naming the reason.
+#[test]
+fn test_unestablished_arithmetic_operand_pairs_are_errors() {
+    for (t1, t2, reason) in [
+        (DataType::Int32, DataType::Int32, "wraparound"),
+        (DataType::Int16, DataType::Int32, "mixed operand types"),
+        (DataType::Variable, DataType::Double, "Variable-typed operand"),
+        (DataType::Double, DataType::Variable, "Variable-typed operand"),
+        (DataType::Int64, DataType::Int64, "Int64"),
+        (DataType::Int64, DataType::Double, "mixed operand types"),
+        (DataType::Float, DataType::Double, "mixed operand types"),
+        (DataType::Bool, DataType::Double, "mixed operand types"),
+    ] {
+        let err = translate_expecting_error(binary_arith(Opcode::Add, t1, t2));
+        assert!(err.contains(reason), "{t1:?}/{t2:?}: {err}");
+    }
+}
+
 /// The emitted code has no single-precision rounding, so Float (f32)
 /// operations are not translated.
 #[test]
@@ -1554,7 +1598,7 @@ fn test_rem_is_an_error() {
         DataType::Double,
         DataType::Double,
     ));
-    assert!(err.contains("Rem is not translated"), "{err}");
+    assert!(err.contains("Rem (GML `div`) is not translated"), "{err}");
 }
 
 /// A branch to something that is not a decoded instruction is an error, not a

@@ -267,78 +267,62 @@ fn translate_arithmetic_op(
     gml_sizes: &mut HashMap<ValueId, u8>,
 ) -> Result<(), String> {
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
-    // Derive the return type from type1 (primary type tag on the instruction).
-    let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-    // The callee and result type are chosen from type1 alone, so a binary
-    // operation is translated only when type2 selects the same callee. An
-    // operand whose type is only known at run time (Variable), or any other
-    // pairing, would have its operation decided by type1 regardless of what the
-    // second operand is at run time.
-    if matches!(
+    // The callee and result type are chosen from the operand types: a binary
+    // operation is translated only for operand type pairs whose operation is
+    // established (see `binary_arith_suffix`). The result is a Real except for
+    // String `+`, which concatenates.
+    let binary_suffix = if matches!(
         inst.opcode,
         Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod
-    ) && type_suffix_for(inst.type1, inst)? != type_suffix_for(inst.type2, inst)?
-    {
-        return Err(format!(
-            "{:#x}: {:?} with operand types {:?} and {:?} (mixed operand types) is not translated",
-            inst.offset, inst.opcode, inst.type1, inst.type2
-        ));
-    }
+    ) {
+        Some(binary_arith_suffix(inst)?)
+    } else {
+        None
+    };
+    let binary_ret_ty = |suffix: &str| {
+        if suffix == "str" {
+            Type::String
+        } else {
+            Type::Float(64)
+        }
+    };
 
     match inst.opcode {
-        Opcode::Add => {
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+            let suffix = binary_suffix.expect("binary opcode has a suffix");
+            let name = match inst.opcode {
+                Opcode::Add => "add",
+                Opcode::Sub => "sub",
+                Opcode::Mul => "mul",
+                _ => "div",
+            };
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            // Use the explicit type suffix from the GML instruction type tag.
-            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb
-                .try_call_named(&arith_callee("add", suffix), &[a, b], ret_ty)
-                .map_err(|e| e.to_string())?;
-            gml_sizes.insert(r, result_units);
-            stack.push(r);
-        }
-        Opcode::Sub => {
-            let b = pop(stack, inst)?;
-            let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb
-                .try_call_named(&arith_callee("sub", suffix), &[a, b], ret_ty)
-                .map_err(|e| e.to_string())?;
-            gml_sizes.insert(r, result_units);
-            stack.push(r);
-        }
-        Opcode::Mul => {
-            let b = pop(stack, inst)?;
-            let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb
-                .try_call_named(&arith_callee("mul", suffix), &[a, b], ret_ty)
-                .map_err(|e| e.to_string())?;
-            gml_sizes.insert(r, result_units);
-            stack.push(r);
-        }
-        Opcode::Div => {
-            let b = pop(stack, inst)?;
-            let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb
-                .try_call_named(&arith_callee("div", suffix), &[a, b], ret_ty)
+                .try_call_named(&arith_callee(name, suffix), &[a, b], binary_ret_ty(suffix))
                 .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Rem => {
+            // `Rem` is GML `div` (UndertaleModTool `UndertaleInstruction.Opcode`
+            // comments; Underanalyzer `Opcode.GMLDivRemainder`, decompiled as
+            // ` div `). Its definition in GameMaker-HTML5
+            // (scripts/functions/Function_Maths.js, `yyfdiv`) raises a GML error
+            // ("divide by zero") for a zero divisor, which the IR cannot express,
+            // and truncates both operands to int32 before dividing, which no
+            // other source confirms for the native VM.
             return Err(format!(
-                "{:#x}: Rem is not translated (its semantics, distinct from Mod, are not established)",
+                "{:#x}: Rem (GML `div`) is not translated: GameMaker-HTML5 yyfdiv raises a GML error for a zero divisor (the IR cannot express one) and truncates both operands to int32, which is not established for the native VM",
                 inst.offset
             ));
         }
         Opcode::Mod => {
+            let suffix = binary_suffix.expect("binary opcode has a suffix");
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb
-                .try_call_named(&arith_callee("rem", suffix), &[a, b], ret_ty)
+                .try_call_named(&arith_callee("rem", suffix), &[a, b], binary_ret_ty(suffix))
                 .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -347,7 +331,7 @@ fn translate_arithmetic_op(
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb
-                .try_call_named(&arith_callee("neg", suffix), &[a], ret_ty)
+                .try_call_named(&arith_callee("neg", suffix), &[a], Type::Float(64))
                 .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -366,29 +350,83 @@ fn translate_arithmetic_op(
     Ok(())
 }
 
-/// Return the type suffix used in builtin names for a given GML DataType.
+/// The builtin suffix of a binary arithmetic instruction, from its two operand
+/// types (`Type1` is the right operand, `Type2` the left; see Underanalyzer
+/// `BytecodeContext.Emit`, which emits `rightType, leftType`).
 ///
-/// Only the operand types whose semantics the repo establishes are translated:
-/// `Double` (IEEE 754 f64 arithmetic) and `String` (`+` concatenation, the only
-/// string operation, checked by the caller). `Int32`/`Int16` are refused: the
-/// manual states that integer operands divide as integers (with a zero check)
-/// and the VM's 32-bit wraparound is not established by the repo, while the
-/// emitted code would compute them as f64.
+/// Translated operand pairs:
+/// - `Double` with `Double`, `Int32` or `Int16` (either order): IEEE 754 f64
+///   arithmetic. The `Int32`/`Int16` operand is promoted to the `Double`: the
+///   stack type of a binary operation on a `Double` and an `Int32` is `Double`
+///   (Underanalyzer `VMDataTypeExtensions.BinaryResultWith`: the type with the
+///   higher bias wins, `Double` 1, `Int32` 0), so the operation is carried out
+///   on doubles.
+/// - `String` with `String` for `Add`: concatenation (GameMaker-HTML5
+///   scripts/functions/Function_Maths.js `yyfplus`).
+///
+/// Everything else is refused, each for a stated reason (see
+/// [`type_suffix_for`] and the `Variable` arm below).
+fn binary_arith_suffix(inst: &Instruction) -> Result<&'static str, String> {
+    let promotable = |dt: DataType| matches!(dt, DataType::Int32 | DataType::Int16);
+    match (inst.type1, inst.type2) {
+        (DataType::Double, DataType::Double) => Ok("f64"),
+        (DataType::Double, other) | (other, DataType::Double) if promotable(other) => Ok("f64"),
+        (a, b) if a == b => type_suffix_for(a, inst),
+        (a, b) if a == DataType::Variable || b == DataType::Variable => {
+            Err(variable_operand_error(inst))
+        }
+        (a, b) => Err(format!(
+            "{:#x}: {:?} with operand types {a:?} and {b:?} (mixed operand types) is not translated: no source establishes the operation for this pair",
+            inst.offset, inst.opcode
+        )),
+    }
+}
+
+/// Why an operand whose type is only known at run time (`Variable`) is refused.
+///
+/// GameMaker-HTML5 (scripts/functions/Function_Maths.js: `yyfplus`, `yyfminus`,
+/// `yyftime`, `yyfdivide`, `yyfmod`, via `yyGetReal` in scripts/yyTypes.js)
+/// raises a GML error for operand types the operation does not accept (a string
+/// added to a number, a string that does not parse as a number, an array). Which
+/// of those a `Variable` holds is only known at run time, and the IR has no
+/// primitive that raises one.
+fn variable_operand_error(inst: &Instruction) -> String {
+    format!(
+        "{:#x}: {:?} on a Variable-typed operand (type only known at run time) is not translated: the runner raises a GML error for operand types the operation does not accept, which the IR cannot express",
+        inst.offset, inst.opcode
+    )
+}
+
+/// Return the type suffix used in builtin names for one GML operand type, where
+/// both operands of the instruction have that type (and for the single operand
+/// of `Neg`).
+///
+/// - `Double`: IEEE 754 f64 arithmetic.
+/// - `String`: `+` concatenation, the only string operation that is not an
+///   error or a repetition (GameMaker-HTML5 `yyfplus`, `yyftime`).
+///
+/// Refused:
+/// - `Int32`/`Int16`: the sources do not establish 32-bit wraparound or integer
+///   division. GameMaker-HTML5 has no integer stack types and evaluates every
+///   number as an IEEE double; UndertaleModTool and Underanalyzer document only
+///   the stack result type. Emitted code would compute them as f64.
+/// - `Float`: GameMaker-HTML5 has no single-precision type, so no source
+///   establishes f32 rounding.
+/// - `Int64`: the target represents it as a double (53-bit mantissa), so 64-bit
+///   arithmetic would not be preserved.
 fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
     match dt {
         DataType::Double => Ok("f64"),
         DataType::Int32 | DataType::Int16 => Err(format!(
-            "{:#x}: {:?} on an {:?} operand (32-bit integer arithmetic: wraparound and integer division) is not translated",
+            "{:#x}: {:?} on {:?} operands (32-bit integer arithmetic: wraparound and integer division) is not translated: no source establishes them (GameMaker-HTML5 evaluates every number as a double)",
             inst.offset, inst.opcode, dt
         )),
-        // The emitted code has no single-precision rounding, so a Float
-        // (f32) operation would compute in double precision.
         DataType::Float => Err(format!(
-            "{:#x}: {:?} on a Float (single-precision) operand is not translated",
+            "{:#x}: {:?} on a Float (single-precision) operand is not translated: no source establishes single-precision rounding",
             inst.offset, inst.opcode
         )),
         DataType::Int64 => Err(format!(
-            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated",
+            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated: the target represents Int64 as a double",
             inst.offset, inst.opcode
         )),
         DataType::Bool => Err(format!(
@@ -400,14 +438,7 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
             "{:#x}: {:?} on a String operand is not translated (only `+` concatenation is defined)",
             inst.offset, inst.opcode
         )),
-        // Arithmetic on an operand whose type is only known at run time needs a
-        // dispatch on that type that raises a GML error for operand types the
-        // operation does not accept. The IR has no throwing primitive to express
-        // that, so such arithmetic is not translated.
-        DataType::Variable => Err(format!(
-            "{:#x}: {:?} on a Variable-typed operand (type only known at run time) is not translated",
-            inst.offset, inst.opcode
-        )),
+        DataType::Variable => Err(variable_operand_error(inst)),
         DataType::Raw(tag) => Err(format!(
             "{:#x}: {:?} has unknown data type tag {tag:#x}",
             inst.offset, inst.opcode
