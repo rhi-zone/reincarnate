@@ -2029,3 +2029,30 @@ fn scan_refuses_pushes_with_high_nibble_bits_unless_int16() {
         scan_bytecode(&words(&[word, 0])).unwrap();
     }
 }
+
+/// The scan refuses a push of Float, Boolean or a nibble that is no data type, as
+/// `bytecode::decode` does: UndertaleModTool's reader and writer write no operand for them
+/// while `CalculateInstructionSize` counts two words (UndertaleCode.cs:742-770, :549-599,
+/// :1165-1185).
+#[test]
+fn scan_refuses_pushes_without_agreed_size() {
+    for kind in [0xC0u32, 0xC1, 0xC2, 0xC3, 0x84] {
+        // Float 1, Boolean 4, and unknown nibbles 7 and 0xE.
+        for low in [1u32, 4, 7, 0xE] {
+            let word = (kind << 24) | (low << 16);
+            let bytes = words(&[word, 0, 0]);
+            let err = scan_bytecode(&bytes).unwrap_err().to_string();
+            assert!(
+                err.contains("offset 0x90")
+                    && err.contains("1165-1185")
+                    && err.contains("unestablished"),
+                "{kind:#x} {low:x}: {err}"
+            );
+            let derr = datawin::bytecode::decode::decode(&bytes)
+                .unwrap_err()
+                .to_string();
+            let cited = |s: &str| s.split("contradicts itself").nth(1).map(str::to_owned);
+            assert_eq!(cited(&err), cited(&derr), "{kind:#x} {low:x}");
+        }
+    }
+}

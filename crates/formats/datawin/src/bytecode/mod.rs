@@ -17,9 +17,10 @@ pub(crate) fn is_push_opcode(opcode: Opcode) -> bool {
 
 /// The refusal for a push whose third byte has bits outside its low nibble (`type2 != 0`)
 /// unless the low nibble is Int16, or `None`. This is the single definition of that
-/// condition and its message: `decode`, `encode` and the instruction scan in
-/// `chunks/code.rs` (which would otherwise follow UndertaleModTool's reader and disagree
-/// with `decode` about where instructions start) all call it. See
+/// condition and its message; [`push_without_agreed_size`] calls it, and `decode`, `encode`
+/// and the instruction scan in `chunks/code.rs` (which would otherwise follow
+/// UndertaleModTool's reader and disagree with `decode` about where instructions start)
+/// all call that. See
 /// [`push_without_agreed_size`] for the evidence.
 pub(crate) fn push_high_nibble_conflict(
     opcode: Opcode,

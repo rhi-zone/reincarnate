@@ -107,7 +107,7 @@
 use std::collections::HashSet;
 
 use crate::bytecode::opcode::Opcode;
-use crate::bytecode::push_high_nibble_conflict;
+use crate::bytecode::refuse_push_without_agreed_size;
 use crate::bytecode::types::DataType;
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
@@ -913,20 +913,18 @@ pub(crate) fn read_instruction(
             }
         }
         Format::Push => {
-            // Like `bytecode::decode` and `encode`, refuse the third bytes on which UMT's
-            // reader (whole byte, no operand) and its writer and size (low nibble) disagree,
-            // instead of silently following the reader.
+            // Like `bytecode::decode` and `encode`, refuse every push on whose operand size
+            // UMT's reader and its writer and size disagree (Float, Boolean, an unknown
+            // nibble, bits outside the low nibble) instead of silently following the reader.
             let opcode = Opcode::from_u8(kind)
                 .ok_or_else(|| parse_err(format!("push opcode {kind:#04x} is unknown")))?;
-            if let Some(err) = push_high_nibble_conflict(
+            refuse_push_without_agreed_size(
                 opcode,
                 DataType::from_u8(b2 & 0x0F),
                 DataType::from_u8(b2 >> 4),
                 "CODE",
                 Some(at),
-            ) {
-                return Err(err);
-            }
+            )?;
             match typed(b2) {
                 TYPE_DOUBLE | TYPE_INT64 => end += 8,
                 TYPE_INT32 | TYPE_VARIABLE | TYPE_STRING => end += 4,
