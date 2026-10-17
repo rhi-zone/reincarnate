@@ -7,7 +7,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::module::SystemCallTypeRule;
 use reincarnate_core::ir::{
     EntryPoint, Function, FunctionBuilder, FunctionSig, ModuleBuilder, Type, Visibility,
 };
@@ -35,6 +34,15 @@ fn source_context_snippet(source: &str, start: usize, end: usize) -> String {
         format!("{}…", &line[..80])
     } else {
         line.to_string()
+    }
+}
+
+/// The error for a function whose translation hit constructs this frontend does not
+/// implement. `location` names the function; `errors` names each unhandled construct.
+pub(crate) fn translation_error(location: &str, errors: &[String]) -> CoreError {
+    CoreError::Translate {
+        file: PathBuf::from(location),
+        message: errors.join("; "),
     }
 }
 
@@ -125,7 +133,7 @@ impl TwineFrontend {
 
             let func_name = translate::passage_func_name(&passage.name);
             let result =
-                translate::translate_passage(&passage.name, &ast, Some(&custom_macro_registry));
+                translate::translate_passage(&passage.name, &ast, Some(&custom_macro_registry))?;
             let func_id = mb.add_function(result.func);
 
             // Register passage name → function name mapping for the passage registry
@@ -149,7 +157,7 @@ impl TwineFrontend {
                     widget_body,
                     widget_source,
                     Some(&custom_macro_registry),
-                );
+                )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
                 mb.add_function(widget_func);
@@ -188,70 +196,7 @@ impl TwineFrontend {
             mb.set_entry_point(EntryPoint::CallFunction(fid));
         }
 
-        let mut module = mb.build();
-
-        // Register SystemCall type inference rules for SugarCube story variables.
-        // `State.set(name, value)` is a global store; `State.get(name)` resolves
-        // the inferred type.  TypeInference::build_global_types scans all set
-        // call sites cross-passage to build the name→type map, then
-        // ResolveGlobalType looks up each get call site in that map.
-        module.system_call_type_rules.insert(
-            ("SugarCube.State".into(), "get".into()),
-            SystemCallTypeRule::ResolveGlobalType,
-        );
-        module.system_call_type_rules.insert(
-            ("SugarCube.State".into(), "set".into()),
-            SystemCallTypeRule::GlobalStore {
-                name_arg: 0,
-                value_arg: 1,
-            },
-        );
-        // `setup.X` accesses are rewritten by the translator to
-        // `SugarCube.Setup.get/set` SystemCalls, allowing type inference to
-        // infer each property's type from its assignment sites.
-        module.system_call_type_rules.insert(
-            ("SugarCube.Setup".into(), "get".into()),
-            SystemCallTypeRule::ResolveGlobalType,
-        );
-        module.system_call_type_rules.insert(
-            ("SugarCube.Setup".into(), "set".into()),
-            SystemCallTypeRule::GlobalStore {
-                name_arg: 0,
-                value_arg: 1,
-            },
-        );
-        // `Engine.resolve(name)` is generated for bare identifier references in
-        // SugarCube expressions.  Story variables accessed this way should be
-        // narrowed to their inferred struct type, but JS built-in lookups must
-        // not get a Phase 2 (Function/Array) type — that would shadow the named
-        // TypeScript overloads in engine.ts.  ResolveGlobalTypeStructOnly
-        // participates in Phase 3 (struct schemas) but skips Phase 2.
-        //
-        // skip_names mirrors the named overloads declared in engine.ts so that
-        // those names are never typed as `_SC_*` interfaces.
-        module.system_call_type_rules.insert(
-            ("SugarCube.Engine".into(), "resolve".into()),
-            SystemCallTypeRule::ResolveGlobalTypeStructOnly {
-                skip_names: vec![
-                    "Math".into(),
-                    "Number".into(),
-                    "String".into(),
-                    "Array".into(),
-                    "Object".into(),
-                    "JSON".into(),
-                    "Date".into(),
-                    "RegExp".into(),
-                    "isNaN".into(),
-                    "isFinite".into(),
-                    "parseInt".into(),
-                    "parseFloat".into(),
-                    "visited".into(),
-                    "lastVisited".into(),
-                    "random".into(),
-                    "either".into(),
-                ],
-            },
-        );
+        let module = mb.build();
 
         Ok(FrontendOutput {
             modules: vec![module],
@@ -338,7 +283,7 @@ impl TwineFrontend {
 
             let func_name = harlowe::translate::passage_func_name(&passage.name);
             let result =
-                harlowe::translate::translate_passage(&passage.name, &ast, &passage.source);
+                harlowe::translate::translate_passage(&passage.name, &ast, &passage.source)?;
             let func_id = mb.add_function(result.func);
 
             // Register passage name → function name mapping
@@ -512,7 +457,6 @@ fn generate_hal_init_function(
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut fb = FunctionBuilder::new("__user_script_hal_init", sig, Visibility::Public);
 

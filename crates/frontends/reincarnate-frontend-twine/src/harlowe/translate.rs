@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
     BlockId, CaptureMode, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type,
     ValueId, Visibility,
@@ -30,7 +31,7 @@ pub struct TranslateResult {
     /// Callback functions generated for link hooks, live intervals, etc.
     pub callbacks: Vec<Function>,
     /// Optional storylet condition function generated from `(storylet: when expr)`.
-    /// Standalone exported function `(_rt) -> bool` for the storylet system.
+    /// Standalone exported function `(_rt) -> condition` for the storylet system.
     pub storylet_cond: Option<Function>,
 }
 
@@ -50,16 +51,19 @@ pub fn passage_func_name(name: &str) -> String {
 }
 
 /// Translate a parsed Harlowe passage AST into an IR Function.
-pub fn translate_passage(name: &str, ast: &PassageAst, source: &str) -> TranslateResult {
+pub fn translate_passage(
+    name: &str,
+    ast: &PassageAst,
+    source: &str,
+) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    // The h param is the Harlowe renderer — type defined by the TypeScript
-    // runtime, not inferable from passage source.  Genuine opacity → Unknown.
+    // The h param is the Harlowe renderer — supplied by the TypeScript runtime,
+    // not by passage source.
     let sig = FunctionSig {
         params: vec![Type::Value],
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut fb = FunctionBuilder::new(&func_name, sig, Visibility::Public);
     let h_param = fb.param(0);
@@ -75,19 +79,24 @@ pub fn translate_passage(name: &str, ast: &PassageAst, source: &str) -> Translat
         source: source.to_string(),
         storylet_cond: None,
         in_macro_body: false,
+        errors: Vec::new(),
     };
 
     ctx.emit_content(&ast.body);
     ctx.fb.ret(None);
 
+    if !ctx.errors.is_empty() {
+        return Err(crate::translation_error(&func_name, &ctx.errors));
+    }
+
     let callbacks = std::mem::take(&mut ctx.callbacks);
     let storylet_cond = ctx.storylet_cond.take();
 
-    TranslateResult {
+    Ok(TranslateResult {
         func: ctx.fb.build(),
         callbacks,
         storylet_cond,
-    }
+    })
 }
 
 struct TranslateCtx {
@@ -108,6 +117,9 @@ struct TranslateCtx {
     /// True when lowering inside a `(macro:)` body.
     /// In this context, `(output: value)` emits `Op::Return(value)` rather than printing.
     in_macro_body: bool,
+    /// Constructs this translator does not implement, one message each. Any entry
+    /// makes translation of the passage fail.
+    errors: Vec<String>,
 }
 
 /// Extract a short snippet of source text around a span for diagnostic messages.
@@ -136,6 +148,20 @@ fn source_context(source: &str, start: usize, end: usize) -> String {
 }
 
 impl TranslateCtx {
+    /// Record a construct that has no faithful lowering. The returned value is a
+    /// placeholder for the caller's data flow; it is never emitted, because a
+    /// recorded error makes the enclosing translation fail.
+    fn unhandled(&mut self, what: impl std::fmt::Display) -> ValueId {
+        self.errors.push(format!("in passage '{}': {what}", self.passage_name));
+        self.fb.const_null()
+    }
+
+    /// `unhandled` for a macro call, with the source text of the call.
+    fn unhandled_macro(&mut self, mac: &MacroNode, what: &str) -> ValueId {
+        let snippet = source_context(&self.source, mac.span.start, mac.span.end);
+        self.unhandled(format!("({}:) {what}\n  {snippet}", mac.name))
+    }
+
     // ── Content emission (side-effect only) ─────────────────────────
 
     /// Emit content nodes as h.* calls in sequence. Side-effect only.
@@ -733,13 +759,9 @@ impl TranslateCtx {
 
             // Storylet system (Harlowe 3.3+)
             "storylet" => self.lower_storylet_macro(mac),
-            "exclusivity" => {
-                // No-op for decompilation: exclusivity affects storylet scheduling,
-                // not individual passage rendering.
+            "exclusivity" | "iconundo" | "iconredo" | "iconrestart" => {
+                self.unhandled_macro(mac, "has no runtime implementation");
             }
-
-            // Sidebar icon macros (Harlowe 3.3+) — no-op: sidebar already works
-            "iconundo" | "iconredo" | "iconrestart" => {}
 
             // HAL (Harlowe Audio Library) macros
             "track" | "playlist" | "group" => self.lower_hal_named_command(mac),
@@ -778,16 +800,10 @@ impl TranslateCtx {
             // Cycling/sequence links — interactive links that rotate through choices
             "cyclinglink" | "seqlink" => self.lower_cycling_link(mac),
 
-            // else-if / elseif appearing standalone (outside an if-chain) — treat as if
-            "elseif" => {
-                self.emit_if(mac);
-            }
-
-            // else appearing standalone (outside an if-chain) — emit hook unconditionally
-            "else" => {
-                if let Some(ref hook) = mac.hook {
-                    self.emit_content(hook);
-                }
+            // `(else-if:)` / `(else:)` outside an if-chain depend on the state of the
+            // previous hook, which is not modelled.
+            "elseif" | "else" => {
+                self.unhandled_macro(mac, "outside an if-chain");
             }
 
             // Columns layout
@@ -833,7 +849,9 @@ impl TranslateCtx {
                 MacroKind::Value => {
                     self.emit_value_macro_standalone(mac);
                 }
-                _ => self.lower_unknown_macro(mac),
+                _ => {
+                    self.unhandled_macro(mac, "is not a macro this translator implements");
+                }
             },
         }
     }
@@ -1036,7 +1054,7 @@ impl TranslateCtx {
 
         // Main condition
         let cond = if mac.args.is_empty() {
-            self.fb.const_bool(true)
+            self.unhandled_macro(mac, "without a condition")
         } else {
             let raw_cond = self.lower_expr(&mac.args[0]);
             if mac.name == "unless" {
@@ -1085,7 +1103,7 @@ impl TranslateCtx {
         let cond = if let Some(ref cond_expr) = clause.cond {
             self.lower_expr(cond_expr)
         } else {
-            self.fb.const_bool(true)
+            self.unhandled(format!("`{}` clause without a condition", clause.kind))
         };
 
         let then_block = self.fb.create_block();
@@ -1106,21 +1124,19 @@ impl TranslateCtx {
     fn emit_for(&mut self, mac: &MacroNode) {
         let hook = match &mac.hook {
             Some(h) => h.clone(),
-            None => return,
+            None => {
+                self.unhandled_macro(mac, "without a hook");
+                return;
+            }
         };
 
         // First arg must be a lambda: `each _var [where cond]`
-        let (loop_var, filter) = if let Some(first) = mac.args.first() {
-            match &first.kind {
-                ExprKind::Lambda { var, filter } => (var.clone(), filter.as_deref().cloned()),
-                _ => {
-                    self.lower_unknown_macro(mac);
-                    return;
-                }
+        let (loop_var, filter) = match mac.args.first().map(|a| &a.kind) {
+            Some(ExprKind::Lambda { var, filter }) => (var.clone(), filter.as_deref().cloned()),
+            _ => {
+                self.unhandled_macro(mac, "without a lambda as its first argument");
+                return;
             }
-        } else {
-            self.lower_unknown_macro(mac);
-            return;
         };
 
         // Remaining args are the iterable values (each optionally wrapped in Spread).
@@ -1162,19 +1178,16 @@ impl TranslateCtx {
         );
     }
 
-    /// Build a predicate/transform callback for collection ops.
+    /// Build a lambda callback for collection ops.
     ///
-    /// `param_ty` is the inferred element type of the collection (Unknown if unknown).
-    /// `return_ty` is the callback return type (Bool for predicates, Unknown for transforms).
-    ///
-    /// Binds `_var` to the item parameter and evaluates `filter_expr`, or returns
-    /// `true` (for Bool returns) / the item (for Unknown returns) if no filter.
+    /// Binds `_var` to the item parameter and evaluates `filter_expr`. A lambda
+    /// with no `where`/`via` clause is only meaningful to a predicate op, where it
+    /// matches every item (`predicate`); anywhere else it is unhandled.
     fn build_lambda_callback(
         &mut self,
         var: &str,
         filter: Option<&Expr>,
-        param_ty: Type,
-        return_ty: Type,
+        predicate: bool,
         with_pos: bool,
     ) -> ValueId {
         let cb_name = self.make_callback_name("lambda");
@@ -1186,23 +1199,19 @@ impl TranslateCtx {
         // --- 2. Build the closure FunctionBuilder ---
         // Only include the position param for macros that actually pass it (e.g. `altered`).
         // For key-extractor lambdas (`sorted-by`) and filter lambdas (`find`, `some-pass`, etc.),
-        // the caller only passes the item — a 2-param lambda would cause TS2345.
-        let sig = if with_pos {
-            FunctionSig {
-                params: vec![param_ty.clone(), Type::Int(32)],
-                return_ty: return_ty.clone(),
-                defaults: vec![],
-                has_rest_param: false,
-                param_lower_bounds: vec![],
-            }
+        // the caller only passes the item.
+        let param_ty = self.fb.fresh_var();
+        let return_ty = self.fb.fresh_var();
+        let params = if with_pos {
+            vec![param_ty.clone(), self.fb.fresh_var()]
         } else {
-            FunctionSig {
-                params: vec![param_ty.clone()],
-                return_ty: return_ty.clone(),
-                defaults: vec![],
-                has_rest_param: false,
-                param_lower_bounds: vec![],
-            }
+            vec![param_ty.clone()]
+        };
+        let sig = FunctionSig {
+            params,
+            return_ty,
+            defaults: vec![],
+            has_rest_param: false,
         };
         let mut cb_fb = FunctionBuilder::new(&cb_name, sig, Visibility::Public);
         cb_fb.set_method_kind(MethodKind::Closure);
@@ -1227,7 +1236,8 @@ impl TranslateCtx {
         // Bind `pos` to the 1-based position parameter so `pos` inside the body resolves.
         if with_pos {
             let pos_param = self.fb.param(1);
-            let pos_alloc = self.fb.alloc(Type::Int(32));
+            let pos_ty = self.fb.fresh_var();
+            let pos_alloc = self.fb.alloc(pos_ty);
             self.fb.name_value(pos_alloc, "_pos".to_string());
             self.fb.store(pos_alloc, pos_param);
             self.temp_vars.insert("pos".to_string(), pos_alloc);
@@ -1235,16 +1245,13 @@ impl TranslateCtx {
 
         let result = if let Some(filter_expr) = filter {
             self.lower_expr(filter_expr)
+        } else if predicate {
+            // No `where` clause: the lambda matches every item.
+            self.fb.const_bool(true)
         } else {
-            // No filter: pass all items.
-            match return_ty {
-                Type::Bool => self.fb.const_bool(true),
-                _ => {
-                    // Identity transform: return the item unchanged.
-                    let ty = self.fb.fresh_var();
-                    self.fb.load(alloc, ty)
-                }
-            }
+            self.unhandled(format!(
+                "lambda `each _{var}` without a `where`/`via` clause outside a predicate macro"
+            ))
         };
         self.fb.ret(Some(result));
 
@@ -1276,7 +1283,6 @@ impl TranslateCtx {
             return_ty: self.fb.fresh_var(),
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut cb_fb = FunctionBuilder::new(&cb_name, sig, Visibility::Public);
         cb_fb.set_method_kind(MethodKind::Closure);
@@ -1321,59 +1327,31 @@ impl TranslateCtx {
         self.fb.make_closure(&cb_name, &capture_vals, ty)
     }
 
-    /// Infer the element type from a list of lowered collection values.
-    ///
-    /// If any value has type `Array(T)`, returns `T`. Otherwise returns `Unknown`.
-    /// Used to give lambda parameters a more precise type than `Unknown`.
-    fn infer_element_type(&mut self, item_vals: &[ValueId]) -> Type {
-        for &val in item_vals {
-            if let Type::Array(elem_ty) = self.fb.value_type(val) {
-                return *elem_ty;
-            }
-        }
-        self.fb.fresh_var()
-    }
-
-    /// Lower a collection op whose first argument is a predicate lambda.
-    ///
-    /// Items (args[1..]) are lowered first so their types are known, then the
-    /// element type is inferred and the lambda is built with that param type.
-    fn lower_predicate_collection_op(
-        &mut self,
-        name: &str,
-        args: &[Expr],
-        pred_return_ty: Type,
-    ) -> ValueId {
-        // Lower items first to learn element type.
+    /// Lower a collection op whose first argument is a lambda.
+    fn lower_predicate_collection_op(&mut self, name: &str, args: &[Expr]) -> ValueId {
         let item_vals: Vec<ValueId> = args
             .get(1..)
             .unwrap_or_default()
             .iter()
             .map(|a| self.lower_expr(a))
             .collect();
-        let elem_ty = self.infer_element_type(&item_vals);
 
-        // `altered` passes `(item, pos)` to the lambda; all other predicate ops pass only `(item)`.
+        // `altered` passes `(item, pos)` to the lambda; all other ops pass only `(item)`.
         let with_pos = name == "altered";
+        // A lambda without a `where`/`via` clause matches every item for these ops.
+        let predicate = matches!(name, "find" | "somepass" | "allpass" | "nonepass" | "count");
 
-        // Lower the predicate, inlining lambda type information if available.
         let pred_val = match args.first() {
             Some(pred_expr) => {
                 if let ExprKind::Lambda { var, filter } = &pred_expr.kind {
-                    self.build_lambda_callback(
-                        var,
-                        filter.as_deref(),
-                        elem_ty,
-                        pred_return_ty,
-                        with_pos,
-                    )
+                    self.build_lambda_callback(var, filter.as_deref(), predicate, with_pos)
                 } else if let ExprKind::ViaLambda(body) = &pred_expr.kind {
-                    self.build_lambda_callback("it", Some(body), elem_ty, pred_return_ty, with_pos)
+                    self.build_lambda_callback("it", Some(body), predicate, with_pos)
                 } else {
                     self.lower_expr(pred_expr)
                 }
             }
-            None => self.fb.const_bool(true),
+            None => self.unhandled(format!("({name}:) without a lambda argument")),
         };
 
         let n = self.fb.const_string(name);
@@ -1401,7 +1379,6 @@ impl TranslateCtx {
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut cb_fb = FunctionBuilder::new(name, sig, Visibility::Public);
         cb_fb.set_method_kind(MethodKind::Closure);
@@ -1459,6 +1436,8 @@ impl TranslateCtx {
             let target = self.lower_expr(arg);
             self.fb
                 .system_call("Harlowe.Navigation", "goto", &[target], Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1469,6 +1448,8 @@ impl TranslateCtx {
             let target = self.lower_expr(arg);
             self.fb
                 .system_call("Harlowe.H", "displayPassage", &[target], Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1479,6 +1460,8 @@ impl TranslateCtx {
             let val = self.lower_expr(arg);
             let ty = self.fb.fresh_var();
             self.fb.system_call("Harlowe.H", "printVal", &[val], ty);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1503,8 +1486,7 @@ impl TranslateCtx {
                 self.fb.system_call("Harlowe.H", "printVal", &[text], ty)
             }
         } else {
-            // No args — emit nothing, return a dummy
-            self.fb.const_bool(false)
+            self.unhandled_macro(mac, "without an argument")
         }
     }
 
@@ -1524,7 +1506,7 @@ impl TranslateCtx {
             let ty = self.fb.fresh_var();
             self.fb.system_call("Harlowe.H", "link", &[text, text], ty)
         } else {
-            self.fb.const_bool(false)
+            self.unhandled_macro(mac, "without arguments")
         }
     }
 
@@ -1749,7 +1731,7 @@ impl TranslateCtx {
         let interval = if let Some(arg) = mac.args.first() {
             self.lower_expr(arg)
         } else {
-            self.fb.const_float(1.0)
+            self.unhandled_macro(mac, "without an interval")
         };
 
         if let Some(ref hook) = mac.hook {
@@ -1759,7 +1741,7 @@ impl TranslateCtx {
             self.fb
                 .system_call("Harlowe.H", "live", &[interval, cb_ref], ty)
         } else {
-            self.fb.const_bool(false)
+            self.unhandled_macro(mac, "without a hook")
         }
     }
 
@@ -1803,6 +1785,8 @@ impl TranslateCtx {
             let ty = self.fb.fresh_var();
             self.fb
                 .system_call("Harlowe.Engine", "save_game", &[slot], ty);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1811,6 +1795,8 @@ impl TranslateCtx {
             let slot = self.lower_expr(arg);
             self.fb
                 .system_call("Harlowe.Engine", "load_game", &[slot], Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1869,6 +1855,8 @@ impl TranslateCtx {
             call_args.push(cb_ref);
             self.fb
                 .system_call("Harlowe.Engine", "columns_macro", &call_args, Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without a hook");
         }
     }
 
@@ -1904,6 +1892,8 @@ impl TranslateCtx {
             call_args.push(cb_ref);
             self.fb
                 .system_call("Harlowe.Engine", "dialog_macro", &call_args, Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without a hook");
         }
     }
 
@@ -1921,6 +1911,8 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 self.fb.system_call("Harlowe.H", "printVal", &[text], ty);
             }
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -1939,21 +1931,21 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 self.fb.system_call("Harlowe.H", "printVal", &[text], ty);
             }
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
     /// `(link-reveal-goto: text, passage)[hook]` — link that reveals hook content then navigates.
     fn lower_link_reveal_goto(&mut self, mac: &MacroNode) {
-        let text = mac
-            .args
-            .first()
-            .map(|a| self.lower_expr(a))
-            .unwrap_or_else(|| self.fb.const_string(""));
-        let passage = mac
-            .args
-            .get(1)
-            .map(|a| self.lower_expr(a))
-            .unwrap_or_else(|| self.fb.const_string(""));
+        let text = match mac.args.first() {
+            Some(a) => self.lower_expr(a),
+            None => self.unhandled_macro(mac, "without a link text"),
+        };
+        let passage = match mac.args.get(1) {
+            Some(a) => self.lower_expr(a),
+            None => self.unhandled_macro(mac, "without a passage name"),
+        };
         if let Some(ref hook) = mac.hook {
             let cb_name = self.make_callback_name("link_reveal_goto");
             let cb_ref = self.build_callback(&cb_name, hook);
@@ -1975,11 +1967,10 @@ impl TranslateCtx {
 
     /// `(link-undo: text)` — link that undoes the last turn.
     fn lower_link_undo(&mut self, mac: &MacroNode) {
-        let text = mac
-            .args
-            .first()
-            .map(|a| self.lower_expr(a))
-            .unwrap_or_else(|| self.fb.const_string("Undo"));
+        let text = match mac.args.first() {
+            Some(a) => self.lower_expr(a),
+            None => self.unhandled_macro(mac, "without a link text"),
+        };
         self.fb
             .system_call("Harlowe.Engine", "link_undo", &[text], Type::Void);
     }
@@ -1990,6 +1981,8 @@ impl TranslateCtx {
             let url = self.lower_expr(arg);
             self.fb
                 .system_call("Harlowe.Engine", "goto_url", &[url], Type::Void);
+        } else {
+            self.unhandled_macro(mac, "without an argument");
         }
     }
 
@@ -2014,13 +2007,15 @@ impl TranslateCtx {
 
     /// `(storylet: when expr)` — marks this passage as a storylet.
     ///
-    /// Builds a standalone condition function `storylet_cond_<passage>(_rt) -> bool`
-    /// and stores it in `self.storylet_cond` for export.  Also emits a runtime
-    /// registration call so late (post-first-render) checks still work.
+    /// Builds a standalone condition function `storylet_cond_<passage>(_rt)`
+    /// and stores it in `self.storylet_cond` for export.
     fn lower_storylet_macro(&mut self, mac: &MacroNode) {
         let cond_arg = match mac.args.first() {
             Some(a) => a.clone(),
-            None => return,
+            None => {
+                self.unhandled_macro(mac, "without a condition");
+                return;
+            }
         };
 
         // Build a standalone condition function (no `h` param — only `_rt` via
@@ -2028,10 +2023,9 @@ impl TranslateCtx {
         let cond_name = format!("storylet_cond_{}", self.func_name);
         let cond_sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Bool,
+            return_ty: self.fb.fresh_var(),
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let cond_fb = FunctionBuilder::new(&cond_name, cond_sig, Visibility::Public);
 
@@ -2054,7 +2048,7 @@ impl TranslateCtx {
         let delay = if let Some(arg) = mac.args.first() {
             self.lower_expr(arg)
         } else {
-            self.fb.const_float(0.0)
+            self.unhandled_macro(mac, "without a delay")
         };
         if let Some(ref hook) = mac.hook {
             let cb_name = self.make_callback_name("after");
@@ -2065,6 +2059,8 @@ impl TranslateCtx {
                 &[delay, cb_ref],
                 Type::Void,
             );
+        } else {
+            self.unhandled_macro(mac, "without a hook");
         }
     }
 
@@ -2119,29 +2115,6 @@ impl TranslateCtx {
             .system_call("Harlowe.Audio", method, &args, Type::Void);
     }
 
-    // ── Unknown macros ─────────────────────────────────────────────
-
-    fn lower_unknown_macro(&mut self, mac: &MacroNode) {
-        // Emit a diagnostic with surrounding source context.
-        let ctx_snippet = source_context(&self.source, mac.span.start, mac.span.end);
-        eprintln!(
-            "warning: unknown macro '({:}:)' in passage '{}'\n  {}",
-            mac.name, self.passage_name, ctx_snippet
-        );
-
-        let name = self.fb.const_string(&mac.name);
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        let mut call_args = vec![name];
-        call_args.extend(args);
-        let ty = self.fb.fresh_var();
-        self.fb
-            .system_call("Harlowe.Engine", "unknown_macro", &call_args, ty);
-
-        if let Some(ref hook) = mac.hook {
-            self.emit_content(hook);
-        }
-    }
-
     // ── Callback building ──────────────────────────────────────────
 
     fn make_callback_name(&mut self, kind: &str) -> String {
@@ -2162,7 +2135,6 @@ impl TranslateCtx {
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut cb_fb = FunctionBuilder::new(name, sig, Visibility::Public);
         cb_fb.set_method_kind(MethodKind::Closure);
@@ -2217,7 +2189,7 @@ impl TranslateCtx {
         self.build_macro_closure(&cb_name, &params, body)
     }
 
-    /// Build a closure for a `(macro:)` body: takes `params` as arguments, returns `Unknown`.
+    /// Build a closure for a `(macro:)` body: takes `params` as arguments.
     /// Inside the body, `(output:)` emits `Op::Return(value)` via the `in_macro_body` flag.
     fn build_macro_closure(&mut self, name: &str, params: &[String], body: &[Node]) -> ValueId {
         // --- 1. Capture outer temp vars ---
@@ -2232,7 +2204,6 @@ impl TranslateCtx {
             return_ty,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut cb_fb = FunctionBuilder::new(name, sig, Visibility::Public);
         cb_fb.set_method_kind(MethodKind::Closure);
@@ -2263,7 +2234,6 @@ impl TranslateCtx {
 
         self.emit_content(body);
         // Implicit return void if no (output:) was reached.
-        // Using ret(None) prevents IntToBoolPromotion from inferring Bool return type.
         self.fb.ret(None);
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
@@ -2383,13 +2353,14 @@ impl TranslateCtx {
                         let ty = self.fb.fresh_var();
                         self.fb.system_call("Harlowe.State", "turns", &[], ty)
                     }
-                    // `pos` — 1-based position inside lambda callbacks (via, for, enchant).
-                    // When we're inside a lambda, it's bound in temp_vars as "pos".
+                    // `pos` — position inside a lambda that is passed one. Bound in
+                    // temp_vars as "pos" by `build_lambda_callback`.
                     "pos" => {
                         if let Some(&alloc) = self.temp_vars.get("pos") {
-                            self.fb.load(alloc, Type::Int(32))
+                            let ty = self.fb.fresh_var();
+                            self.fb.load(alloc, ty)
                         } else {
-                            self.fb.const_string("pos")
+                            self.unhandled("`pos` outside a lambda that is passed a position")
                         }
                     }
                     _ => self.fb.const_string(name.as_str()),
@@ -2429,22 +2400,15 @@ impl TranslateCtx {
             // Spread: strip the wrapper and lower the inner expression.
             // (for:) handles Spread explicitly before calling lower_expr.)
             ExprKind::Spread(inner) => self.lower_expr(inner),
-            // Lambda: build a predicate callback `(item) => filter_expr`.
-            // When a lambda appears as an argument to a predicate collection op,
-            // `lower_predicate_collection_op` handles it directly with inferred types.
-            // This fallback handles lambdas in other contexts (e.g. `(altered:)`,
-            // dynamic macro args) where no context type is available.
+            // Lambda in a context other than a collection op's first argument
+            // (which `lower_predicate_collection_op` handles): `(item) => filter_expr`.
             ExprKind::Lambda { var, filter } => {
-                // Generic context: no positional index available (use `with_pos: false`).
-                let item_ty = self.fb.fresh_var();
-                let ret_ty = self.fb.fresh_var();
-                self.build_lambda_callback(var, filter.as_deref(), item_ty, ret_ty, false)
+                // No positional index available (`with_pos: false`).
+                self.build_lambda_callback(var, filter.as_deref(), false, false)
             }
             ExprKind::ViaLambda(body) => {
                 // `via expr` — key-extractor lambda: `(it) => expr`. No position param.
-                let item_ty = self.fb.fresh_var();
-                let ret_ty = self.fb.fresh_var();
-                self.build_lambda_callback("it", Some(body), item_ty, ret_ty, false)
+                self.build_lambda_callback("it", Some(body), false, false)
             }
             ExprKind::FoldLambda {
                 item_var,
@@ -2485,8 +2449,7 @@ impl TranslateCtx {
                     ExprKind::StoryVar(n) => n.clone(),
                     ExprKind::TempVar(n) => format!("_{n}"),
                     _ => {
-                        // Unusual: fall back to just reading the target value.
-                        return self.lower_expr(target);
+                        return self.unhandled("`bind` of something other than a variable");
                     }
                 };
                 let name_val = self.fb.const_string(&name);
@@ -2502,7 +2465,7 @@ impl TranslateCtx {
                     ty,
                 )
             }
-            ExprKind::Error(_) => self.fb.const_bool(false),
+            ExprKind::Error(msg) => self.unhandled(format!("expression that failed to parse: {msg:?}")),
         }
     }
 
@@ -2537,9 +2500,8 @@ impl TranslateCtx {
         match op {
             BinaryOp::And => return self.lower_logical_and(left, right),
             BinaryOp::Or => return self.lower_logical_or(left, right),
-            // `is odd` / `is even` — Harlowe datatype-check shorthand (no article).
-            // These identifiers become string constants when lowered normally, producing
-            // `value === "odd"` which TypeScript correctly flags as a type error.
+            // `is odd` / `is even` — Harlowe datatype-check shorthand (no article):
+            // a datatype test, not an equality test against a string.
             BinaryOp::Is | BinaryOp::IsNot if matches!(&right.kind, ExprKind::Ident(n) if n == "odd" || n == "even") =>
             {
                 let lhs = self.lower_expr(left);
@@ -2668,17 +2630,10 @@ impl TranslateCtx {
             name
         };
 
-        // Predicate collection ops: lower items FIRST to infer element type, then
-        // build the lambda callback with the inferred param type.
-        // This is IR-level type inference — the lambda's FunctionSig gets the right
-        // param type regardless of backend.
+        // Collection ops whose first argument is a lambda.
         match name {
-            "find" | "somepass" | "allpass" | "nonepass" | "count" => {
-                return self.lower_predicate_collection_op(name, args, Type::Bool);
-            }
-            "altered" | "sortedby" => {
-                let ty = self.fb.fresh_var();
-                return self.lower_predicate_collection_op(name, args, ty);
+            "find" | "somepass" | "allpass" | "nonepass" | "count" | "altered" | "sortedby" => {
+                return self.lower_predicate_collection_op(name, args);
             }
             _ => {}
         }
@@ -2777,10 +2732,9 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "color_op", &call_args, ty)
             }
-            // `(macro:)` without a hook body in expression position — should not happen
-            // if the expression parser correctly captures `[body]` via `ExprKind::MacroDef`.
-            // Emit a no-op closure that returns false as a safe fallback.
-            "macro" => self.fb.const_bool(false),
+            // `(macro:)` in expression position is `ExprKind::MacroDef`; a `Call` named
+            // `macro` is a `(macro:)` without a hook body.
+            "macro" => self.unhandled("(macro:) without a hook body"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
@@ -2789,14 +2743,7 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "create_changer", &call_args, ty)
             }
-            _ => {
-                let n = self.fb.const_string(name);
-                let mut call_args = vec![n];
-                call_args.extend(lowered_args);
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.Engine", "call", &call_args, ty)
-            }
+            _ => self.unhandled(format!("function call `({name}:)`")),
         }
     }
 }
@@ -2809,9 +2756,9 @@ mod tests {
     #[test]
     fn test_plain_text_emits_h_text() {
         let ast = parser::parse("Hello world");
-        let result = translate_passage("test", &ast, "");
+        let result = translate_passage("test", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test");
-        // Passage takes h param (Unknown), returns void
+        // Passage takes the h param, returns void
         assert_eq!(result.func.sig.params.len(), 1);
         assert_eq!(result.func.sig.params[0], Type::Value);
         assert_eq!(result.func.sig.return_ty, Type::Void);
@@ -2821,7 +2768,7 @@ mod tests {
     fn test_h_text_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello");
-        let result = translate_passage("test_text", &ast, "");
+        let result = translate_passage("test_text", &ast, "").unwrap();
         let func = &result.func;
         let has_h_text = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2835,14 +2782,14 @@ mod tests {
     #[test]
     fn test_set_produces_state_set() {
         let ast = parser::parse("(set: $x to 1)");
-        let result = translate_passage("test_set", &ast, "");
+        let result = translate_passage("test_set", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_set");
     }
 
     #[test]
     fn test_if_creates_blocks() {
         let ast = parser::parse("(if: $x is 1)[yes](else:)[no]");
-        let result = translate_passage("test_if", &ast, "");
+        let result = translate_passage("test_if", &ast, "").unwrap();
         // Should have multiple blocks for the if/else
         assert!(result.func.blocks.len() >= 3);
     }
@@ -2851,7 +2798,7 @@ mod tests {
     fn test_link_produces_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("[[Start->Begin]]");
-        let result = translate_passage("test_link", &ast, "");
+        let result = translate_passage("test_link", &ast, "").unwrap();
         let func = &result.func;
         let has_h_link = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2865,9 +2812,9 @@ mod tests {
     #[test]
     fn test_link_macro_creates_callback() {
         let ast = parser::parse("(link: \"Continue\")[(goto: \"Next\")]");
-        let result = translate_passage("test_link_macro", &ast, "");
+        let result = translate_passage("test_link_macro", &ast, "").unwrap();
         assert_eq!(result.callbacks.len(), 1);
-        // Callback takes h param (Unknown), returns void
+        // Callback takes the h param, returns void
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
         assert_eq!(result.callbacks[0].sig.params[0], Type::Value);
         assert_eq!(result.callbacks[0].sig.return_ty, Type::Void);
@@ -2876,7 +2823,7 @@ mod tests {
     #[test]
     fn test_goto_produces_navigation() {
         let ast = parser::parse("(goto: \"Some Passage\")");
-        let result = translate_passage("test_goto", &ast, "");
+        let result = translate_passage("test_goto", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_goto");
     }
 
@@ -2884,7 +2831,7 @@ mod tests {
     fn test_color_changer() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(color: green)[Hello]");
-        let result = translate_passage("test_color", &ast, "");
+        let result = translate_passage("test_color", &ast, "").unwrap();
         let func = &result.func;
         let has_h_color = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2908,16 +2855,16 @@ You're at the **plaza**
 
 (if: $fearStat < 70)[Normal text.](else:)[(color: magenta+white)[Spooked text.]]"#;
         let ast = parser::parse(src);
-        let result = translate_passage("complex", &ast, src);
+        let result = translate_passage("complex", &ast, src).unwrap();
         assert!(!result.func.blocks.is_empty());
     }
 
     #[test]
     fn test_live_creates_callback() {
         let ast = parser::parse("(live: 2s)[(stop:)]");
-        let result = translate_passage("test_live", &ast, "");
+        let result = translate_passage("test_live", &ast, "").unwrap();
         assert_eq!(result.callbacks.len(), 1);
-        // Callback takes h param (Unknown)
+        // Callback takes the h param
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
         assert_eq!(result.callbacks[0].sig.params[0], Type::Value);
     }
@@ -2926,7 +2873,7 @@ You're at the **plaza**
     fn test_live_emits_syscall_with_interval() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(live: 2s)[hello]");
-        let result = translate_passage("test_live_syscall", &ast, "");
+        let result = translate_passage("test_live_syscall", &ast, "").unwrap();
         let func = &result.func;
         let has_live = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2941,7 +2888,7 @@ You're at the **plaza**
     fn test_stop_emits_request_stop_in_callback() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(live: 1s)[(stop:)]");
-        let result = translate_passage("test_stop_syscall", &ast, "");
+        let result = translate_passage("test_stop_syscall", &ast, "").unwrap();
         // (stop:) must appear inside the callback, not the main function
         assert_eq!(result.callbacks.len(), 1);
         let cb = &result.callbacks[0];
@@ -2958,23 +2905,12 @@ You're at the **plaza**
     }
 
     #[test]
-    fn test_live_without_hook_produces_no_callback() {
-        let ast = parser::parse("(live: 1s)");
-        let result = translate_passage("test_live_no_hook", &ast, "");
-        assert_eq!(
-            result.callbacks.len(),
-            0,
-            "(live:) without a hook should produce no callback"
-        );
-    }
-
-    #[test]
     fn test_changer_plus_uses_engine_plus_syscall() {
         use reincarnate_core::ir::inst::Op;
         // (color: red) + (text-style: "bold") must route through Harlowe.Engine.plus(),
         // not JS `+`. Changer composition is type-dispatched at runtime.
         let ast = parser::parse("(set: $ch to (color: red) + (text-style: \"bold\"))");
-        let result = translate_passage("test_changer_plus", &ast, "");
+        let result = translate_passage("test_changer_plus", &ast, "").unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2992,7 +2928,7 @@ You're at the **plaza**
     fn test_it_in_set_reads_target_variable() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(set: $x to it + 1)");
-        let result = translate_passage("test_it_set", &ast, "");
+        let result = translate_passage("test_it_set", &ast, "").unwrap();
         let func = &result.func;
         let has_get_it = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -3014,11 +2950,10 @@ You're at the **plaza**
     fn test_lambda_in_find_builds_callback() {
         use reincarnate_core::ir::inst::Op;
         // (find: each _x where _x > 5, ...$arr) should produce:
-        // - a lambda callback: open type-var param (elem type unknown, solver may infer)
-        //   but Bool return type (inferred because `find` is a predicate op)
+        // - a lambda callback with an untyped item param
         // - a collection_op("find", ...) syscall in the main func
         let ast = parser::parse("(set: $found to (find: each _x where _x > 5, ...$arr))");
-        let result = translate_passage("test_lambda_find", &ast, "");
+        let result = translate_passage("test_lambda_find", &ast, "").unwrap();
         // Exactly one callback: the lambda predicate
         assert_eq!(
             result.callbacks.len(),
@@ -3032,16 +2967,12 @@ You're at the **plaza**
             1,
             "find lambda takes only (item) param, no pos"
         );
-        // Elem type is an unresolved inference gap — a J0 solvable placeholder
-        // (`fresh_var()` → `InferVar`), not a genuinely-dynamic `Value`. The
-        // constraint collector frees it into an arena var and the solver infers
-        // the concrete element type from collection constraints.
+        // The source does not type the item: it is left untyped.
         assert!(
             matches!(cb.sig.params[0], Type::InferVar(_)),
-            "find lambda elem type should be a solvable InferVar placeholder, got {:?}",
+            "find lambda item param should be untyped, got {:?}",
             cb.sig.params[0]
         );
-        assert_eq!(cb.sig.return_ty, Type::Bool);
         // Main func should have a collection_op("find", ...) call
         let func = &result.func;
         let has_find = func.blocks.values().any(|block| {
@@ -3054,40 +2985,12 @@ You're at the **plaza**
     }
 
     #[test]
-    fn test_sorted_by_produces_callback() {
-        use reincarnate_core::ir::inst::Op;
-        // (sorted-by: each _x via _x, 3, 1, 2) — produces a collection_op call with a callback
-        let ast = parser::parse("(set: $r to (sorted-by: each _x via _x, 3, 1, 2))");
-        let result = translate_passage("test_sorted_by", &ast, "");
-        // Should produce at least one callback (the via lambda)
-        assert!(
-            !result.callbacks.is_empty(),
-            "sorted-by should produce a lambda callback"
-        );
-        // Should have a collection_op syscall
-        let all_ops: Vec<_> = result
-            .func
-            .blocks
-            .values()
-            .flat_map(|b| b.insts.iter().map(|&id| &result.func.insts[id].op))
-            .collect();
-        let has_collection_op = all_ops.iter().any(|op| {
-            matches!(op, Op::SystemCall { system, method, .. }
-                if system == "Harlowe.Engine" && method == "collection_op")
-        });
-        assert!(
-            has_collection_op,
-            "sorted-by should emit collection_op call"
-        );
-    }
-
-    #[test]
     fn test_folded_produces_two_param_callback() {
         // (folded: each _x making _acc via _x + _acc, 0, 1, 2, 3)
         // The fold callback takes two params (item, acc)
         let ast =
             parser::parse("(set: $r to (folded: each _x making _acc via _x + _acc, 0, 1, 2, 3))");
-        let result = translate_passage("test_folded", &ast, "");
+        let result = translate_passage("test_folded", &ast, "").unwrap();
         assert!(
             !result.callbacks.is_empty(),
             "folded should produce a fold callback"
@@ -3111,7 +3014,7 @@ You're at the **plaza**
             ("(set: $r to (repeated: 3, \"x\"))", "repeated"),
         ] {
             let ast = parser::parse(macro_call);
-            let result = translate_passage(label, &ast, "");
+            let result = translate_passage(label, &ast, "").unwrap();
             let has_collection_op = result.func.blocks.values().any(|b| {
                 b.insts.iter().any(|&id| {
                     matches!(&result.func.insts[id].op, Op::SystemCall { system, method, .. }
@@ -3126,7 +3029,7 @@ You're at the **plaza**
     fn test_no_content_array_in_ir() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello **world**");
-        let result = translate_passage("test_no_array", &ast, "");
+        let result = translate_passage("test_no_array", &ast, "").unwrap();
         let func = &result.func;
         // Should NOT have content_array, new_buffer, push, text_node
         let has_old_output = func.blocks.values().any(|block| {
@@ -3150,7 +3053,7 @@ You're at the **plaza**
         // the two changers must be composed via Harlowe.Engine.plus() and the result
         // applied to a styled() call. The "+" between them is changer composition, not text.
         let ast = parser::parse("(align: \"=><=\")+(color: red)[hello]");
-        let result = translate_passage("test_chain", &ast, "");
+        let result = translate_passage("test_chain", &ast, "").unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {

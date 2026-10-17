@@ -121,12 +121,6 @@ pub enum MacroArgs {
         cond: Option<Box<Expr>>,
         update: Option<Box<Expr>>,
     },
-    /// Range for: `<<for _var range start end>>` (rare, SC2 addition).
-    ForRange {
-        var: String,
-        start: Box<Expr>,
-        end: Box<Expr>,
-    },
     /// For-in/of: `<<for _val, _key range collection>>`.
     ForIn {
         value_var: String,

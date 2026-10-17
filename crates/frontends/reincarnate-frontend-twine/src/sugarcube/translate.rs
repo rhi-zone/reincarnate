@@ -18,8 +18,9 @@ use std::collections::{HashMap, HashSet};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_parser::Parser as OxcParser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
     BlockId, CaptureMode, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type,
     ValueId, Visibility,
@@ -66,6 +67,9 @@ pub struct TranslateCtx {
     /// When a built-in macro name appears here, it is lowered as an unknown macro
     /// (i.e. `SugarCube.Widget.call`) rather than using built-in lowering logic.
     overridden_macros: HashSet<String>,
+    /// Constructs this translator does not implement, one message each. Any entry
+    /// makes translation of the enclosing function fail.
+    errors: Vec<String>,
 }
 
 impl TranslateCtx {
@@ -83,7 +87,6 @@ impl TranslateCtx {
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let fb = FunctionBuilder::new(name, sig, Visibility::Public);
         Self {
@@ -100,6 +103,24 @@ impl TranslateCtx {
             setter_callbacks: Vec::new(),
             source: source.to_string(),
             overridden_macros,
+            errors: Vec::new(),
+        }
+    }
+
+    /// Record a construct that has no faithful lowering. The returned value is a
+    /// placeholder for the caller's data flow; it is never emitted, because a
+    /// recorded error makes the enclosing translation fail.
+    fn unhandled(&mut self, what: impl std::fmt::Display) -> ValueId {
+        self.errors.push(what.to_string());
+        self.fb.const_null()
+    }
+
+    /// Fail with every recorded error, or succeed.
+    fn check(&self) -> Result<(), CoreError> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::translation_error(&self.func_name, &self.errors))
         }
     }
 
@@ -338,8 +359,7 @@ impl TranslateCtx {
     /// Walk an oxc AST expression and produce IR.
     fn lower_oxc_expr(&mut self, expr: &js::Expression<'_>, pp: &Preprocessed) -> ValueId {
         // Rewrite `setup.X` → `SugarCube.Setup.get("X")` at the call site rather
-        // than going through `Engine.resolve("setup")` first. This lets type
-        // inference treat each property independently via GlobalStore/ResolveGlobalType.
+        // than going through `Engine.resolve("setup")` first.
         if let js::Expression::StaticMemberExpression(mem) = expr {
             if is_setup_ident(&mem.object) {
                 return self.setup_get(mem.property.name.as_str());
@@ -350,9 +370,7 @@ impl TranslateCtx {
             js::Expression::NullLiteral(_) => self.fb.const_null(),
             js::Expression::NumericLiteral(lit) => self.fb.const_float(lit.value),
             js::Expression::BigIntLiteral(lit) => {
-                // Approximate as float
-                let val: f64 = lit.raw.as_ref().and_then(|r| r.parse().ok()).unwrap_or(0.0);
-                self.fb.const_float(val)
+                self.unhandled(format!("BigInt literal `{}`", lit.value))
             }
             js::Expression::StringLiteral(lit) => self.fb.const_string(lit.value.as_str()),
             js::Expression::RegExpLiteral(lit) => {
@@ -405,17 +423,35 @@ impl TranslateCtx {
                 self.fb.system_call("SugarCube.Engine", "resolve", &[n], ty)
             }
             js::Expression::StaticMemberExpression(mem) => {
+                if mem.optional {
+                    return self.unhandled(
+                        "optional chaining link that is not the tail of its chain \
+                         (short-circuit of the rest of the chain is not lowered)",
+                    );
+                }
                 let obj = self.lower_oxc_expr(&mem.object, pp);
                 let ty = self.fb.fresh_var();
                 self.fb.get_field(obj, mem.property.name.as_str(), ty)
             }
             js::Expression::ComputedMemberExpression(mem) => {
+                if mem.optional {
+                    return self.unhandled(
+                        "optional chaining link that is not the tail of its chain \
+                         (short-circuit of the rest of the chain is not lowered)",
+                    );
+                }
                 let obj = self.lower_oxc_expr(&mem.object, pp);
                 let idx = self.lower_oxc_expr(&mem.expression, pp);
                 let ty = self.fb.fresh_var();
                 self.fb.get_index(obj, idx, ty)
             }
             js::Expression::CallExpression(call) => {
+                if call.optional {
+                    return self.unhandled(
+                        "optional chaining link that is not the tail of its chain \
+                         (short-circuit of the rest of the chain is not lowered)",
+                    );
+                }
                 let args: Vec<ValueId> = call
                     .arguments
                     .iter()
@@ -457,7 +493,9 @@ impl TranslateCtx {
                             let val = self.lower_oxc_expr(&spread.argument, pp);
                             self.fb.spread(val)
                         }
-                        js::ArrayExpressionElement::Elision(_) => self.fb.const_null(),
+                        js::ArrayExpressionElement::Elision(_) => {
+                            self.unhandled("array elision (hole) in array literal")
+                        }
                         _ => self.lower_oxc_expr(e.to_expression(), pp),
                     })
                     .collect();
@@ -474,9 +512,9 @@ impl TranslateCtx {
                             let val = self.lower_oxc_expr(&p.value, pp);
                             (key, val)
                         }
-                        js::ObjectPropertyKind::SpreadProperty(spread) => {
-                            let val = self.lower_oxc_expr(&spread.argument, pp);
-                            ("__spread__".to_string(), self.fb.spread(val))
+                        js::ObjectPropertyKind::SpreadProperty(_) => {
+                            let v = self.unhandled("object spread in object literal");
+                            (String::new(), v)
                         }
                     })
                     .collect();
@@ -515,10 +553,9 @@ impl TranslateCtx {
             | js::Expression::JSXElement(_)
             | js::Expression::JSXFragment(_)
             | js::Expression::V8IntrinsicExpression(_) => {
-                // Unsupported expression types — emit error
-                let m = self.fb.const_string("unsupported expression");
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("SugarCube.Engine", "error", &[m], ty)
+                let span = expr.span();
+                let text = &pp.js[span.start as usize..span.end as usize];
+                self.unhandled(format!("JavaScript expression `{text}`"))
             }
         }
     }
@@ -599,7 +636,7 @@ impl TranslateCtx {
                         let ty = self.fb.fresh_var();
                         self.fb.load(alloc, ty)
                     } else {
-                        self.fb.const_null()
+                        self.unhandled("update expression on the bare identifier `_`")
                     }
                 } else if let Some(&param_val) = self.local_params.get(name) {
                     param_val
@@ -626,10 +663,10 @@ impl TranslateCtx {
                             let ty = self.fb.fresh_var();
                             self.fb.get_index(obj, idx, ty)
                         }
-                        _ => self.fb.const_null(),
+                        _ => self.unhandled("update expression on a private field"),
                     }
                 } else {
-                    self.fb.const_null()
+                    self.unhandled("update expression on an unsupported assignment target")
                 }
             }
         }
@@ -667,8 +704,7 @@ impl TranslateCtx {
         let ty = self.fb.fresh_var();
 
         match bin.operator {
-            // JavaScript arithmetic is dynamically typed — use engine system calls
-            // so the IR doesn't assume concrete operand types before inference.
+            // JavaScript arithmetic is dynamically typed — use engine system calls.
             js::BinaryOperator::Addition => {
                 self.fb
                     .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
@@ -864,11 +900,11 @@ impl TranslateCtx {
             js::AssignmentOperator::LogicalAnd
             | js::AssignmentOperator::LogicalOr
             | js::AssignmentOperator::LogicalNullish => {
-                // These are handled as logical short-circuit patterns,
-                // but for compound assign just apply naively
-                lhs // fallback
+                self.unhandled("logical assignment operator (`&&=`, `||=`, `??=`)")
             }
-            js::AssignmentOperator::Assign => rhs, // shouldn't reach here
+            js::AssignmentOperator::Assign => {
+                unreachable!("plain assignment is not a compound operator")
+            }
         }
     }
 
@@ -890,7 +926,7 @@ impl TranslateCtx {
                         let ty = self.fb.fresh_var();
                         self.fb.load(alloc, ty)
                     } else {
-                        self.fb.const_null()
+                        self.unhandled("compound assignment to the bare identifier `_`")
                     }
                 } else {
                     let n = self.fb.const_string(name);
@@ -912,7 +948,7 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 self.fb.get_index(obj, idx, ty)
             }
-            _ => self.fb.const_null(),
+            _ => self.unhandled("compound assignment to a destructuring or private-field target"),
         }
     }
 
@@ -933,10 +969,13 @@ impl TranslateCtx {
                     if !stripped.is_empty() {
                         let alloc = self.get_or_create_temp(stripped);
                         self.fb.store(alloc, value);
+                    } else {
+                        self.unhandled("assignment to the bare identifier `_`");
                     }
                 } else {
-                    // Bare identifier assignment — unsupported, eval as side effect
-                    let _ = value;
+                    self.unhandled(format!(
+                        "assignment to the bare identifier `{name}` (not a `$story` or `_temp` variable)"
+                    ));
                 }
             }
             js::AssignmentTarget::StaticMemberExpression(mem) => {
@@ -953,7 +992,7 @@ impl TranslateCtx {
                 self.fb.set_index(obj, idx, value);
             }
             _ => {
-                // Destructuring etc — unsupported
+                self.unhandled("assignment to a destructuring or private-field target");
             }
         }
     }
@@ -976,7 +1015,13 @@ impl TranslateCtx {
                     if !stripped.is_empty() {
                         let alloc = self.get_or_create_temp(stripped);
                         self.fb.store(alloc, value);
+                    } else {
+                        self.unhandled("update expression on the bare identifier `_`");
                     }
+                } else {
+                    self.unhandled(format!(
+                        "update expression on the bare identifier `{name}` (not a `$story` or `_temp` variable)"
+                    ));
                 }
             }
             js::SimpleAssignmentTarget::StaticMemberExpression(mem) => {
@@ -992,7 +1037,9 @@ impl TranslateCtx {
                 let idx = self.lower_oxc_expr(&mem.expression, pp);
                 self.fb.set_index(obj, idx, value);
             }
-            _ => {}
+            _ => {
+                self.unhandled("update expression on a private-field target");
+            }
         }
     }
 
@@ -1040,18 +1087,18 @@ impl TranslateCtx {
         self.arrow_count += 1;
 
         // Regular parameters from the arrow signature.
-        let params: Vec<String> = arrow
-            .params
-            .items
-            .iter()
-            .filter_map(|p| {
-                if let js::BindingPattern::BindingIdentifier(ident) = &p.pattern {
-                    Some(ident.name.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut params: Vec<String> = Vec::new();
+        for p in &arrow.params.items {
+            if let js::BindingPattern::BindingIdentifier(ident) = &p.pattern {
+                params.push(ident.name.to_string());
+            } else {
+                self.unhandled("arrow function parameter that is not a plain identifier");
+                params.push(String::new());
+            }
+        }
+        if arrow.params.rest.is_some() {
+            self.unhandled("arrow function rest parameter");
+        }
 
         // --- 1. Collect outer temp vars to capture by value ---
         //
@@ -1079,7 +1126,6 @@ impl TranslateCtx {
             return_ty: ret_ty,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut arrow_fb = FunctionBuilder::new(&arrow_name, sig, Visibility::Private);
 
@@ -1130,6 +1176,7 @@ impl TranslateCtx {
                 let result = self.lower_oxc_expr(&es.expression, pp);
                 self.fb.ret(Some(result));
             } else {
+                self.unhandled("arrow function with an expression body that is not an expression");
                 self.fb.ret(None);
             }
         } else {
@@ -1163,17 +1210,8 @@ impl TranslateCtx {
                 let val = ret.argument.as_ref().map(|e| self.lower_oxc_expr(e, pp));
                 self.fb.ret(val);
             }
-            js::Statement::VariableDeclaration(decl) => {
-                for d in &decl.declarations {
-                    if let Some(init) = &d.init {
-                        let val = self.lower_oxc_expr(init, pp);
-                        if let js::BindingPattern::BindingIdentifier(ident) = &d.id {
-                            let name = ident.name.as_str();
-                            let alloc = self.get_or_create_temp(name);
-                            self.fb.store(alloc, val);
-                        }
-                    }
-                }
+            js::Statement::VariableDeclaration(_) => {
+                self.unhandled("JavaScript local variable declaration (`var`/`let`/`const`)");
             }
             js::Statement::IfStatement(if_stmt) => {
                 let cond = self.lower_oxc_expr(&if_stmt.test, pp);
@@ -1194,17 +1232,10 @@ impl TranslateCtx {
             js::Statement::ForStatement(for_stmt) => {
                 if let Some(init) = &for_stmt.init {
                     match init {
-                        js::ForStatementInit::VariableDeclaration(decl) => {
-                            for d in &decl.declarations {
-                                if let Some(init_expr) = &d.init {
-                                    let val = self.lower_oxc_expr(init_expr, pp);
-                                    if let js::BindingPattern::BindingIdentifier(ident) = &d.id {
-                                        let name = ident.name.as_str();
-                                        let alloc = self.get_or_create_temp(name);
-                                        self.fb.store(alloc, val);
-                                    }
-                                }
-                            }
+                        js::ForStatementInit::VariableDeclaration(_) => {
+                            self.unhandled(
+                                "JavaScript local variable declaration (`var`/`let`/`const`)",
+                            );
                         }
                         _ => {
                             self.lower_oxc_expr(init.to_expression(), pp);
@@ -1233,64 +1264,8 @@ impl TranslateCtx {
                 self.fb.br(header, &[]);
                 self.fb.switch_to_block(exit);
             }
-            js::Statement::ForInStatement(for_in) => {
-                let right = self.lower_oxc_expr(&for_in.right, pp);
-                let iter_ty = self.fb.fresh_var();
-                let iter = self
-                    .fb
-                    .system_call("SugarCube.Engine", "iterate", &[right], iter_ty);
-                let header = self.fb.create_block();
-                let body_block = self.fb.create_block();
-                let exit = self.fb.create_block();
-                self.fb.br(header, &[]);
-                self.fb.switch_to_block(header);
-                let has_next = self.fb.system_call(
-                    "SugarCube.Engine",
-                    "iterator_has_next",
-                    &[iter],
-                    Type::Bool,
-                );
-                self.fb.br_if(has_next, body_block, &[], exit, &[]);
-                self.fb.switch_to_block(body_block);
-                let next_ty = self.fb.fresh_var();
-                let next_key =
-                    self.fb
-                        .system_call("SugarCube.Engine", "iterator_next_key", &[iter], next_ty);
-                self.store_for_binding(&for_in.left, next_key, pp);
-                self.lower_oxc_statement(&for_in.body, pp);
-                self.fb.br(header, &[]);
-                self.fb.switch_to_block(exit);
-            }
-            js::Statement::ForOfStatement(for_of) => {
-                let right = self.lower_oxc_expr(&for_of.right, pp);
-                let iter_ty = self.fb.fresh_var();
-                let iter = self
-                    .fb
-                    .system_call("SugarCube.Engine", "iterate", &[right], iter_ty);
-                let header = self.fb.create_block();
-                let body_block = self.fb.create_block();
-                let exit = self.fb.create_block();
-                self.fb.br(header, &[]);
-                self.fb.switch_to_block(header);
-                let has_next = self.fb.system_call(
-                    "SugarCube.Engine",
-                    "iterator_has_next",
-                    &[iter],
-                    Type::Bool,
-                );
-                self.fb.br_if(has_next, body_block, &[], exit, &[]);
-                self.fb.switch_to_block(body_block);
-                let next_ty = self.fb.fresh_var();
-                let next_val = self.fb.system_call(
-                    "SugarCube.Engine",
-                    "iterator_next_value",
-                    &[iter],
-                    next_ty,
-                );
-                self.store_for_binding(&for_of.left, next_val, pp);
-                self.lower_oxc_statement(&for_of.body, pp);
-                self.fb.br(header, &[]);
-                self.fb.switch_to_block(exit);
+            js::Statement::ForInStatement(_) | js::Statement::ForOfStatement(_) => {
+                self.unhandled("JavaScript `for...in` / `for...of` statement");
             }
             js::Statement::ThrowStatement(throw) => {
                 let val = self.lower_oxc_expr(&throw.argument, pp);
@@ -1302,42 +1277,10 @@ impl TranslateCtx {
                     self.lower_oxc_statement(s, pp);
                 }
             }
-            js::Statement::SwitchStatement(switch) => {
-                let disc = self.lower_oxc_expr(&switch.discriminant, pp);
-                let exit = self.fb.create_block();
-                let mut case_blocks: Vec<(Option<ValueId>, BlockId)> = Vec::new();
-                for case in &switch.cases {
-                    let block = self.fb.create_block();
-                    let val = case.test.as_ref().map(|e| self.lower_oxc_expr(e, pp));
-                    case_blocks.push((val, block));
-                }
-                // Build chain of comparisons
-                let default_block = case_blocks
-                    .iter()
-                    .find(|(v, _)| v.is_none())
-                    .map(|(_, b)| *b)
-                    .unwrap_or(exit);
-                for (i, (val, target)) in case_blocks.iter().enumerate() {
-                    if let Some(v) = val {
-                        let eq = self.fb.cmp(CmpKind::Eq, disc, *v);
-                        let next = self.fb.create_block();
-                        self.fb.br_if(eq, *target, &[], next, &[]);
-                        self.fb.switch_to_block(next);
-                    } else if i == case_blocks.len() - 1 {
-                        // default as last case
-                    }
-                }
-                self.fb.br(default_block, &[]);
-                // Lower case bodies
-                for (i, case) in switch.cases.iter().enumerate() {
-                    let (_, block) = case_blocks[i];
-                    self.fb.switch_to_block(block);
-                    for s in &case.consequent {
-                        self.lower_oxc_statement(s, pp);
-                    }
-                    self.fb.br(exit, &[]);
-                }
-                self.fb.switch_to_block(exit);
+            js::Statement::SwitchStatement(_) => {
+                self.unhandled(
+                    "JavaScript `switch` statement (fallthrough and `break` are not lowered)",
+                );
             }
             js::Statement::WhileStatement(while_stmt) => {
                 let header = self.fb.create_block();
@@ -1363,26 +1306,10 @@ impl TranslateCtx {
                 self.fb.switch_to_block(exit);
             }
             js::Statement::EmptyStatement(_) => {}
-            _ => {
-                // Unsupported statement — eval as string
-            }
-        }
-    }
-
-    /// Store a value into a for-in/for-of loop variable binding.
-    fn store_for_binding(
-        &mut self,
-        left: &js::ForStatementLeft<'_>,
-        value: ValueId,
-        _pp: &Preprocessed,
-    ) {
-        if let js::ForStatementLeft::VariableDeclaration(decl) = left {
-            if let Some(d) = decl.declarations.first() {
-                if let js::BindingPattern::BindingIdentifier(ident) = &d.id {
-                    let name = ident.name.as_str();
-                    let alloc = self.get_or_create_temp(name);
-                    self.fb.store(alloc, value);
-                }
+            other => {
+                let span = other.span();
+                let text = &pp.js[span.start as usize..span.end as usize];
+                self.unhandled(format!("JavaScript statement `{text}`"));
             }
         }
     }
@@ -1475,13 +1402,10 @@ impl TranslateCtx {
                 }
             }
             js::ChainElement::PrivateFieldExpression(_) => {
-                let m = self.fb.const_string("unsupported: private field");
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("SugarCube.Engine", "error", &[m], ty)
+                self.unhandled("private field access in optional chain")
             }
-            js::ChainElement::TSNonNullExpression(e) => {
-                // TypeScript non-null assertion (x!) — just lower the inner expression
-                self.lower_oxc_expr(&e.expression, pp)
+            js::ChainElement::TSNonNullExpression(_) => {
+                self.unhandled("TypeScript non-null assertion in optional chain")
             }
         }
     }
@@ -1492,8 +1416,8 @@ impl TranslateCtx {
             js::PropertyKey::StringLiteral(s) => s.value.to_string(),
             js::PropertyKey::NumericLiteral(n) => format!("{}", n.value),
             _ => {
-                // Computed property — emit as __computed__
-                "__computed__".to_string()
+                self.unhandled("computed property key in object literal");
+                String::new()
             }
         }
     }
@@ -1574,7 +1498,6 @@ impl TranslateCtx {
                 return_ty: Type::Void,
                 defaults: vec![],
                 has_rest_param: false,
-                param_lower_bounds: vec![],
             };
             let setter_fb = FunctionBuilder::new(&setter_name, sig, Visibility::Public);
 
@@ -1634,7 +1557,11 @@ impl TranslateCtx {
             // Control flow
             "if" => self.lower_if(mac),
             "for" => self.lower_for(mac),
-            "switch" => self.lower_switch(mac),
+            "switch" => {
+                self.unhandled(
+                    "`<<switch>>` (clause-to-body lowering was incorrect and has been removed)",
+                );
+            }
             "break" => {
                 self.fb
                     .system_call("SugarCube.Engine", "break", &[], Type::Void);
@@ -1696,9 +1623,9 @@ impl TranslateCtx {
             // done macro (deferred execution)
             "done" => self.lower_done(mac),
 
-            // stop macro
+            // `<<stop>>` terminates the enclosing `<<repeat>>`, not the passage.
             "stop" => {
-                self.fb.ret(None);
+                self.unhandled("`<<stop>>` (lowering returned from the passage function)");
             }
 
             // Unknown → widget invocation
@@ -1716,7 +1643,9 @@ impl TranslateCtx {
             MacroArgs::Expr(expr) => {
                 self.lower_expr(expr);
             }
-            _ => {}
+            other => {
+                self.unhandled(format!("`<<set>>` with arguments {other:?}"));
+            }
         }
     }
 
@@ -1730,7 +1659,9 @@ impl TranslateCtx {
             MacroArgs::Expr(expr) => {
                 self.lower_unset_expr(expr);
             }
-            _ => {}
+            other => {
+                self.unhandled(format!("`<<unset>>` with arguments {other:?}"));
+            }
         }
     }
 
@@ -1757,6 +1688,8 @@ impl TranslateCtx {
             let src = self.source.clone();
             let text = &src[expr.start..expr.end];
             self.lower_raw_statement_str(text);
+        } else {
+            self.unhandled(format!("`<<run>>` with arguments {:?}", mac.args));
         }
     }
 
@@ -1764,11 +1697,14 @@ impl TranslateCtx {
         if let MacroArgs::Expr(expr) = &mac.args {
             let val = self.lower_expr(expr);
             self.emit_print(val);
+        } else {
+            self.unhandled(format!("`<<{}>>` with arguments {:?}", mac.name, mac.args));
         }
     }
 
     fn lower_if(&mut self, mac: &MacroNode) {
         if mac.clauses.is_empty() {
+            self.unhandled("`<<if>>` without clauses");
             return;
         }
 
@@ -1793,7 +1729,10 @@ impl TranslateCtx {
 
         let cond = match &clause.args {
             MacroArgs::Expr(expr) => self.lower_expr(expr),
-            _ => self.fb.const_bool(true),
+            other => self.unhandled(format!(
+                "`<<{}>>` clause condition {other:?}",
+                clause.kind
+            )),
         };
 
         let then_block = self.fb.create_block();
@@ -1815,9 +1754,6 @@ impl TranslateCtx {
             MacroArgs::ForCStyle { init, cond, update } => {
                 self.lower_for_cstyle(init, cond, update, &mac.clauses);
             }
-            MacroArgs::ForRange { var, start, end } => {
-                self.lower_for_range(var, start, end, &mac.clauses);
-            }
             MacroArgs::ForIn {
                 value_var,
                 key_var,
@@ -1825,10 +1761,8 @@ impl TranslateCtx {
             } => {
                 self.lower_for_in(value_var, key_var.as_deref(), collection, &mac.clauses);
             }
-            _ => {
-                for clause in &mac.clauses {
-                    self.lower_nodes(&clause.body);
-                }
+            other => {
+                self.unhandled(format!("`<<for>>` with arguments {other:?}"));
             }
         }
     }
@@ -1869,43 +1803,6 @@ impl TranslateCtx {
         if let Some(update_expr) = update {
             self.lower_expr(update_expr);
         }
-        self.fb.br(header_block, &[]);
-
-        self.fb.switch_to_block(exit_block);
-    }
-
-    fn lower_for_range(&mut self, var: &str, start: &Expr, end: &Expr, clauses: &[MacroClause]) {
-        let start_val = self.lower_expr(start);
-        let end_val = self.lower_expr(end);
-        let alloc = self.get_or_create_temp(var);
-        self.fb.store(alloc, start_val);
-
-        let header_block = self.fb.create_block();
-        let body_block = self.fb.create_block();
-        let latch_block = self.fb.create_block();
-        let exit_block = self.fb.create_block();
-
-        self.fb.br(header_block, &[]);
-
-        self.fb.switch_to_block(header_block);
-        let ty = self.fb.fresh_var();
-        let current = self.fb.load(alloc, ty);
-        let cond = self.fb.cmp(CmpKind::Lt, current, end_val);
-        self.fb.br_if(cond, body_block, &[], exit_block, &[]);
-
-        self.fb.switch_to_block(body_block);
-        for clause in clauses {
-            self.lower_nodes(&clause.body);
-        }
-        self.fb.br(latch_block, &[]);
-
-        self.fb.switch_to_block(latch_block);
-        // SugarCube numeric for-loops use Float(64) counters — the `to` keyword
-        // increments a numeric value.
-        let cur = self.fb.load(alloc, Type::Float(64));
-        let one = self.fb.const_float(1.0);
-        let next = self.fb.add(cur, one);
-        self.fb.store(alloc, next);
         self.fb.br(header_block, &[]);
 
         self.fb.switch_to_block(exit_block);
@@ -1962,94 +1859,6 @@ impl TranslateCtx {
         self.fb.switch_to_block(exit_block);
     }
 
-    fn lower_switch(&mut self, mac: &MacroNode) {
-        let args = self.primary_args(mac).clone();
-        let switch_val = match &args {
-            MacroArgs::Switch(expr) => self.lower_expr(expr),
-            _ => self.fb.const_null(),
-        };
-
-        let exit_block = self.fb.create_block();
-        let mut case_blocks: Vec<(Vec<ValueId>, BlockId)> = Vec::new();
-        let mut default_block: Option<BlockId> = None;
-
-        for clause in &mac.clauses {
-            let block = self.fb.create_block();
-            match clause.kind.as_str() {
-                "case" => {
-                    let vals = match &clause.args {
-                        MacroArgs::CaseValues(args) => {
-                            args.iter().map(|a| self.lower_case_arg(a)).collect()
-                        }
-                        _ => vec![],
-                    };
-                    case_blocks.push((vals, block));
-                }
-                "default" => {
-                    default_block = Some(block);
-                }
-                _ => {
-                    if !clause.body.is_empty() {
-                        case_blocks.push((vec![], block));
-                    }
-                }
-            }
-        }
-
-        let default = default_block.unwrap_or(exit_block);
-        self.lower_switch_chain(&case_blocks, switch_val, default, 0);
-
-        for (i, clause) in mac.clauses.iter().enumerate() {
-            let block = if clause.kind == "default" {
-                default_block.unwrap()
-            } else if let Some((_, b)) = case_blocks.get(i) {
-                *b
-            } else {
-                continue;
-            };
-
-            self.fb.switch_to_block(block);
-            self.lower_nodes(&clause.body);
-            self.fb.br(exit_block, &[]);
-        }
-
-        self.fb.switch_to_block(exit_block);
-    }
-
-    fn lower_switch_chain(
-        &mut self,
-        cases: &[(Vec<ValueId>, BlockId)],
-        switch_val: ValueId,
-        default_block: BlockId,
-        index: usize,
-    ) {
-        if index >= cases.len() {
-            self.fb.br(default_block, &[]);
-            return;
-        }
-
-        let (vals, target) = &cases[index];
-        if vals.is_empty() {
-            self.lower_switch_chain(cases, switch_val, default_block, index + 1);
-            return;
-        }
-
-        let mut combined: Option<ValueId> = None;
-        for &v in vals {
-            let eq = self.fb.cmp(CmpKind::Eq, switch_val, v);
-            combined = Some(match combined {
-                Some(prev) => self.fb.bit_or(prev, eq),
-                None => eq,
-            });
-        }
-
-        let cond = combined.unwrap();
-        let next_block = self.fb.create_block();
-        self.fb.br_if(cond, *target, &[], next_block, &[]);
-        self.fb.switch_to_block(next_block);
-        self.lower_switch_chain(cases, switch_val, default_block, index + 1);
-    }
-
     fn lower_goto(&mut self, mac: &MacroNode) {
         match &mac.args {
             MacroArgs::Expr(expr) => {
@@ -2062,7 +1871,9 @@ impl TranslateCtx {
                 self.fb
                     .system_call("SugarCube.Navigation", "goto", &[target], Type::Void);
             }
-            _ => {}
+            other => {
+                self.unhandled(format!("`<<goto>>` with arguments {other:?}"));
+            }
         }
     }
 
@@ -2109,8 +1920,8 @@ impl TranslateCtx {
                 let t = self.fb.const_string(s.trim());
                 (t, None)
             }
-            _ => {
-                let t = self.fb.const_string("");
+            other => {
+                let t = self.unhandled(format!("`<<{variant}>>` with arguments {other:?}"));
                 (t, None)
             }
         };
@@ -2144,7 +1955,9 @@ impl TranslateCtx {
                 self.fb
                     .system_call("SugarCube.Navigation", "include", &[target], Type::Void);
             }
-            _ => {}
+            other => {
+                self.unhandled(format!("`<<include>>` with arguments {other:?}"));
+            }
         }
     }
 
@@ -2181,6 +1994,8 @@ impl TranslateCtx {
             }
             self.widgets
                 .push((name.clone(), body_nodes, self.source.clone()));
+        } else {
+            self.unhandled(format!("`<<widget>>` with arguments {args:?}"));
         }
     }
 
@@ -2328,12 +2143,6 @@ impl TranslateCtx {
                 }
                 args
             }
-            MacroArgs::ForRange { var, start, end } => {
-                let v = self.fb.const_string(var.as_str());
-                let s = self.lower_expr(start);
-                let e = self.lower_expr(end);
-                vec![v, s, e]
-            }
             MacroArgs::ForIn {
                 value_var,
                 key_var,
@@ -2434,15 +2243,14 @@ pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     registry: Option<&super::custom_macros::CustomMacroRegistry>,
-) -> TranslateResult {
+) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
     let overrides = registry
         .map(|r| r.keys().cloned().collect())
         .unwrap_or_default();
     let mut ctx = TranslateCtx::new_with_overrides(&func_name, &ast.source, overrides);
 
-    // Initialise temp vars from State before body translation so that reads
-    // inside conditional blocks get a reaching definition (not a null sentinel).
+    // Initialise temp vars from State before body translation.
     // We're still in block0 here so stores go into the entry block.
     let temp_names = scan_temp_var_names(&ast.source);
     init_temp_vars_from_state(&mut ctx, &temp_names);
@@ -2451,14 +2259,15 @@ pub fn translate_passage(
 
     // Terminate the function if not already terminated
     ctx.fb.ret(None);
+    ctx.check()?;
 
     let widgets = std::mem::take(&mut ctx.widgets);
     let setter_callbacks = std::mem::take(&mut ctx.setter_callbacks);
-    TranslateResult {
+    Ok(TranslateResult {
         func: ctx.fb.build(),
         widgets,
         setter_callbacks,
-    }
+    })
 }
 
 /// Translate a widget body into an IR Function plus any auxiliary functions.
@@ -2467,7 +2276,7 @@ pub fn translate_widget(
     body: &[Node],
     source: &str,
     registry: Option<&super::custom_macros::CustomMacroRegistry>,
-) -> (Function, Vec<Function>) {
+) -> Result<(Function, Vec<Function>), CoreError> {
     let func_name = format!("widget_{name}");
     let overrides = registry
         .map(|r| r.keys().cloned().collect())
@@ -2484,15 +2293,16 @@ pub fn translate_widget(
     ctx.fb.store(alloc, args_val);
 
     // Initialise all other temp vars referenced in the body from State, while
-    // still in block0, so reads inside conditional blocks have a reaching def.
+    // still in block0.
     let temp_names = scan_temp_var_names(source);
     init_temp_vars_from_state(&mut ctx, &temp_names);
 
     ctx.lower_nodes(body);
     ctx.fb.ret(None);
+    ctx.check()?;
 
     let callbacks = std::mem::take(&mut ctx.setter_callbacks);
-    (ctx.fb.build(), callbacks)
+    Ok((ctx.fb.build(), callbacks))
 }
 
 /// Translate a user `<script>` block into an IR Function that evals the code.
@@ -2530,7 +2340,7 @@ mod tests {
     fn translate(source: &str) -> Function {
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None);
+        let result = translate_passage("test", &ast, None).unwrap();
         result.func
     }
 
@@ -2604,7 +2414,7 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage("test", &ast, None);
+        let result = translate_passage("test", &ast, None).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2614,7 +2424,7 @@ mod tests {
         let source = "<<run [1,2].forEach((x) => x + 1)>>";
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None);
+        let result = translate_passage("test", &ast, None).unwrap();
 
         for cb in &result.setter_callbacks {
             for block in cb.blocks.values() {
@@ -2659,7 +2469,7 @@ mod tests {
         let source = "<<run [1,2].forEach(x => x + 1)>>";
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None);
+        let result = translate_passage("test", &ast, None).unwrap();
 
         let arrow_cbs: Vec<_> = result
             .setter_callbacks
@@ -2706,10 +2516,10 @@ mod tests {
         let source = "<<widget \"myWidget\">><<print _x>><</widget>>";
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None);
+        let result = translate_passage("test", &ast, None).unwrap();
         assert_eq!(result.widgets.len(), 1);
         let (_, body_nodes, body_src) = &result.widgets[0];
-        let (widget_func, _) = translate_widget("myWidget", body_nodes, body_src, None);
+        let (widget_func, _) = translate_widget("myWidget", body_nodes, body_src, None).unwrap();
 
         // Collect all ops in the widget function
         let all_ops: Vec<&Op> = widget_func.insts.values().map(|inst| &inst.op).collect();
