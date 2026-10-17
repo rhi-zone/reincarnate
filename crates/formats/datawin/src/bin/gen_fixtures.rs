@@ -2765,14 +2765,10 @@ fn instr(
     }
 }
 
-/// Build a branch instruction with the correct type1/type2 nibbles for the
-/// given signed byte offset. For backward (negative) branches the upper bits
-/// of the 23-bit two's-complement offset overflow into the type nibbles.
+/// Build a branch instruction; the encoder derives the offset bits from the
+/// operand alone, so the type nibbles are arbitrary.
 fn backward_branch_instr(offset: usize, opcode: Opcode, byte_offset: i32) -> Instruction {
-    let offset_words = byte_offset / 4;
-    let raw23 = (offset_words as u32) & 0x007F_FFFF;
-    let type1 = DataType::from_u8(((raw23 >> 16) & 0xF) as u8);
-    let type2 = DataType::from_u8(((raw23 >> 20) & 0xF) as u8);
+    let (type1, type2) = (DataType::Double, DataType::Double);
     Instruction {
         offset,
         opcode,

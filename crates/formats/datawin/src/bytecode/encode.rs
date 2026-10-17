@@ -29,13 +29,23 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) {
 
     match &inst.operand {
         Operand::Branch(byte_offset) => {
-            // Branch offset is a 23-bit signed value in 4-byte units (bits 0-22).
-            // Bit 23 is not part of the offset; it's preserved via the type fields
-            // (type2 occupies bits 20-23, so its high bit is bit 23).
+            // Branch word: [31-24: opcode] [23: flag] [22-0: signed offset in
+            // 4-byte units]. Bits 16-22 belong to the offset, not to type1/type2
+            // (the decoder only surfaces them there), so the offset operand is
+            // authoritative for bits 0-22. Bit 23 is not part of the offset; it
+            // is carried only by the high bit of type2 (e.g. the PopEnv exit
+            // flag) and is preserved from there.
+            assert!(
+                byte_offset % 4 == 0,
+                "branch offset {byte_offset} is not a multiple of 4 bytes"
+            );
             let offset_words = byte_offset / 4;
-            let lower16 = (offset_words as u32) & 0x0000_FFFF;
-            let word =
-                ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16) | lower16;
+            assert!(
+                (-0x40_0000..0x40_0000).contains(&offset_words),
+                "branch offset {byte_offset} does not fit in 23 signed bits of 4-byte words"
+            );
+            let flag23 = ((type2 as u32) & 0x8) << 20;
+            let word = ((opcode as u32) << 24) | flag23 | ((offset_words as u32) & 0x007F_FFFF);
             out.extend_from_slice(&word.to_le_bytes());
         }
 
@@ -157,4 +167,62 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) {
 pub fn verify_round_trip(original: &[u8], instructions: &[Instruction]) -> bool {
     let encoded = encode(instructions);
     original == encoded.as_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::decode::decode;
+    use crate::bytecode::types::DataType;
+
+    fn branch(opcode: Opcode, byte_offset: i32) -> Instruction {
+        // Unrelated type nibbles: the offset operand alone must determine the
+        // offset bits.
+        Instruction {
+            offset: 0,
+            opcode,
+            type1: DataType::Double,
+            type2: DataType::Double,
+            operand: Operand::Branch(byte_offset),
+        }
+    }
+
+    #[test]
+    fn negative_branch_offsets_round_trip() {
+        for opcode in [
+            Opcode::B,
+            Opcode::Bt,
+            Opcode::Bf,
+            Opcode::PushEnv,
+            Opcode::PopEnv,
+        ] {
+            for off in [-4, -8, -60, -0x1_0000 * 4, -0x40_0000 * 4, 0x3F_FFFF * 4] {
+                let bytes = encode(&[branch(opcode, off)]);
+                let decoded = decode(&bytes).unwrap();
+                assert!(matches!(decoded[0].operand, Operand::Branch(o) if o == off));
+            }
+        }
+    }
+
+    /// Real bytes from a shipped data.win: `b` with offset -0xDE words.
+    #[test]
+    fn real_negative_branch_word() {
+        let real = 0xb67f_ff22u32.to_le_bytes();
+        let decoded = decode(&real).unwrap();
+        assert!(matches!(decoded[0].operand, Operand::Branch(-888)));
+        assert_eq!(encode(&decoded), real);
+        assert_eq!(encode(&[branch(Opcode::B, -0xDE * 4)]), real);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 23 signed bits")]
+    fn unrepresentable_branch_offset_is_refused() {
+        encode(&[branch(Opcode::B, 0x40_0000 * 4)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a multiple of 4")]
+    fn misaligned_branch_offset_is_refused() {
+        encode(&[branch(Opcode::B, 6)]);
+    }
 }
