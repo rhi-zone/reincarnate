@@ -419,7 +419,7 @@ allocation sites becomes a class type parameter, instantiated at construction.
 
 A parameter whose body inspects the value is a single location. Callers that
 disagree pay conversions, or the parameter becomes a union. Inference never
-duplicates functions (see §9, item 5).
+duplicates functions [design rule].
 
 ### 4.7 Physical locations and aliasing
 
@@ -578,19 +578,7 @@ Each of these remains open because it cannot be derived from what is known now.
      than a human port.
 4. **Exact solving within budget at corpus scale.** This is performance, not
    semantics.
-5. **Function duplication.** Whether splitting one source function into
-   per-type copies is ever more idiomatic than a single function with a union or
-   converted parameter. This is a question about the shape of the output, which
-   semantics does not decide. In plain terms: should the emitted program
-   contain one copy of a function per argument type, or one function that
-   handles several types? **OPEN (D5, owner decision; the owner asked what
-   this meant and has not answered):** the owner has
-   stated a leaning toward monomorphization for builtin overloads (2026-03-28:
-   "at least on paper i think, monomorphization would be the 'right' call for
-   handwritten-looking code?"; "but even TS benefits from monomorphization...").
-   Does that preference extend to program functions? Until it is decided,
-   inference does not duplicate [design rule].
-6. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
+5. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
    This is out of scope [user, 2026-10-16: "out of scope but ideally we should
    be purely 'native'/type-safe as much as possible"]. Builtins and the runtime
    library are not outside the program: their types are written from their known
@@ -636,8 +624,6 @@ The owner's replies to open decisions D1 to D7, in their words.
 - **D3 (rule-5 tie: warning or error) and D4 (is fewest-conversions what
   "majority wins" meant).** Owner: "think about semantics" and "some of these
   questions are very concerning, why are they even questions".
-- **D5 (duplicate functions per type).** The owner asked what it meant. Not
-  answered; remains open in §9 item 5, with a plain explanation there.
 - **D6 (`noone`: `Null` or numeric sentinel).** Owner: "think about semantics".
   Reading: decided by what `noone` means, like `0`/`false`, not a standalone
   choice.
