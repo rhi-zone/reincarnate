@@ -67,6 +67,10 @@ Sources read: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (instructio
 - **ToPrimitive order for `lessequals` and `greaterthan`.** The Overview computes `value2 < value1`, so ES3 11.8.5 converts `value2` first; the emitted `a <= b` and `a > b` convert `a` first (ES2015 and later). Observable only when both operands are objects whose `valueOf`/`toString` have side effects. The same holds for `ifle`, `ifgt` and `ifngt`.
 - **Overflow of the `_i` operations.** The Overview does not say what `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i` do when the exact result is outside the int32 range. They are translated as wrapping (two's complement) because the result is an `int`; no source states it.
 
+## Flash corpus `flashcc` refuses with SWF header having no IR representation
+
+Flash corpus `flashcc` refuses translation with the error `the SWF header (stage ..., 24 frames per second) has no IR representation`.
+
 ## Exception model: implement `docs/design/exceptions.md`
 
 Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMaker runtime faults (refusal at `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` ~403-410) and GMS 2.3+ `try`; Flash exception handlers.
@@ -90,6 +94,10 @@ The AVM2 Overview is ambiguous on NaN for both (see the Flash/AVM2 section). Set
 ## SugarCube `clone`: undecided design
 
 Needs signature type parameters and new host primitives (see "SugarCube `clone` is refused"); neither is decided.
+
+## Twine corpus `dol` refuses with "story JavaScript is not supported"
+
+Twine corpus `dol` refuses translation with the error `user script 0: story JavaScript is not supported`.
 
 ## Code violates the builtins-as-FuncIds rule
 
