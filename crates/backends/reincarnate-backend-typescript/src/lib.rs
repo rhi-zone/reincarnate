@@ -24,15 +24,17 @@ impl Backend for TypeScriptBackend {
     fn emit(&self, mut input: BackendInput) -> Result<BackendOutput, CoreError> {
         fs::create_dir_all(&input.output_dir)?;
 
-        if let Some(ref runtime_pkg) = input.runtime {
-            runtime::emit_runtime(
-                &input.output_dir,
-                &runtime_pkg.source_dir,
-                &runtime_pkg.config,
-            )?;
-        }
-
-        let runtime_config = input.runtime.as_ref().map(|p| &p.config);
+        // The engine being emitted is detected from the runtime config; without
+        // one there is no engine to emit for.
+        let runtime_pkg = input.runtime.as_ref().ok_or_else(|| {
+            CoreError::Project("the TypeScript backend needs a runtime package".into())
+        })?;
+        runtime::emit_runtime(
+            &input.output_dir,
+            &runtime_pkg.source_dir,
+            &runtime_pkg.config,
+        )?;
+        let runtime_config = Some(&runtime_pkg.config);
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
         // Collect any IR-level diagnostics from transforms.
