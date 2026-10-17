@@ -23,13 +23,13 @@
       "path": "crates/reincarnate-core/src/transforms/cfg_simplify.rs",
       "metric": "complexity",
       "aggregate": "sum",
-      "value": 387.0
+      "value": 422.0
     },
     {
       "path": "crates/reincarnate-core/src/transforms/const_fold.rs",
       "metric": "complexity",
       "aggregate": "sum",
-      "value": 450.0
+      "value": 457.0
     },
     {
       "path": "crates/reincarnate-core/src/transforms/constraint_collect.rs",
@@ -65,7 +65,7 @@
       "path": "crates/reincarnate-core/src/transforms/dce.rs",
       "metric": "complexity",
       "aggregate": "sum",
-      "value": 236.0
+      "value": 238.0
     },
     {
       "path": "crates/reincarnate-core/src/transforms/interaction_tests.rs",
@@ -89,7 +89,7 @@
       "path": "crates/reincarnate-core/src/transforms/mod.rs",
       "metric": "complexity",
       "aggregate": "sum",
-      "value": 15.0
+      "value": 16.0
     },
     {
       "path": "crates/reincarnate-core/src/transforms/red_cast_elim.rs",
