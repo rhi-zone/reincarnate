@@ -465,17 +465,19 @@ fn translate_op(
         // Constants
         // ====================================================================
         Op::PushByte { value } => {
-            // AVM2 pushbyte sign-extends: 0xFF is -1, not 255
-            let v = fb.const_int(*value as i8 as i64, 64);
+            // AVM2 pushbyte sign-extends: 0xFF is -1, not 255. The pushed
+            // value is an AVM2 `int` (Overview, `pushbyte`), 32 bits wide.
+            let v = fb.const_int(i32::from(*value as i8));
             stack.push(v);
         }
         Op::PushShort { value } => {
-            let v = fb.const_int(*value as i64, 64);
+            // An AVM2 `int` (Overview, `pushshort`), 32 bits wide.
+            let v = fb.const_int(i32::from(*value));
             stack.push(v);
         }
         Op::PushInt { value } => {
-            let val = pool_const(&pool.ints, value.0, "int", loc)? as i64;
-            let v = fb.const_int(val, 64);
+            let val = pool_const(&pool.ints, value.0, "int", loc)?;
+            let v = fb.const_int(val);
             stack.push(v);
         }
         Op::PushUint { value } => {
@@ -612,7 +614,7 @@ fn translate_op(
             // `0 - value` in wrapping 32-bit arithmetic.
             let a = pop1(stack, loc)?;
             let a = to_int32(fb, a);
-            let zero = fb.const_int(0, 32);
+            let zero = fb.const_int(0);
             let v = call_named(fb, "sub_i32", &[zero, a], Type::Int(32))?;
             stack.push(v);
         }
@@ -626,7 +628,7 @@ fn translate_op(
         Op::IncrementI => {
             let a = pop1(stack, loc)?;
             let a = to_int32(fb, a);
-            let one = fb.const_int(1, 32);
+            let one = fb.const_int(1);
             let v = call_named(fb, "add_i32", &[a, one], Type::Int(32))?;
             stack.push(v);
         }
@@ -640,7 +642,7 @@ fn translate_op(
         Op::DecrementI => {
             let a = pop1(stack, loc)?;
             let a = to_int32(fb, a);
-            let one = fb.const_int(1, 32);
+            let one = fb.const_int(1);
             let v = call_named(fb, "sub_i32", &[a, one], Type::Int(32))?;
             stack.push(v);
         }
@@ -661,7 +663,7 @@ fn translate_op(
             let ty = fb.fresh_var();
             let val = fb.load(locals[idx], ty);
             let val = to_int32(fb, val);
-            let one = fb.const_int(1, 32);
+            let one = fb.const_int(1);
             let inc = call_named(fb, "add_i32", &[val, one], Type::Int(32))?;
             fb.store(locals[idx], inc);
         }
@@ -682,7 +684,7 @@ fn translate_op(
             let ty = fb.fresh_var();
             let val = fb.load(locals[idx], ty);
             let val = to_int32(fb, val);
-            let one = fb.const_int(1, 32);
+            let one = fb.const_int(1);
             let dec = call_named(fb, "sub_i32", &[val, one], Type::Int(32))?;
             fb.store(locals[idx], dec);
         }
@@ -1267,7 +1269,13 @@ fn translate_op(
                     switch_target(ops, offset_map, block_map, op_idx, case_offset, loc)?;
                 let args =
                     prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
-                cases.push((Constant::Int(i as i64), target_block, args));
+                let case = i32::try_from(i).map_err(|_| {
+                    unrepresentable(
+                        loc,
+                        "a lookupswitch case index outside the range of an AVM2 `int`",
+                    )
+                })?;
+                cases.push((Constant::Int(case), target_block, args));
             }
             let (default_idx, default_block) = switch_target(
                 ops,
@@ -2971,7 +2979,7 @@ mod tests {
     }
 
     /// The integer a block returns (its `Const`), if any.
-    fn block_const(func: &Function, block: reincarnate_core::ir::BlockId) -> Option<i64> {
+    fn block_const(func: &Function, block: reincarnate_core::ir::BlockId) -> Option<i32> {
         func.blocks[block]
             .insts
             .iter()
@@ -2982,7 +2990,7 @@ mod tests {
     }
 
     /// The (then, else) constants returned by the entry block's `br_if`.
-    fn branch_outcomes(func: &Function) -> (Option<i64>, Option<i64>) {
+    fn branch_outcomes(func: &Function) -> (Option<i32>, Option<i32>) {
         match &func.blocks[func.entry].terminator {
             reincarnate_core::ir::Terminator::BrIf {
                 then_target,

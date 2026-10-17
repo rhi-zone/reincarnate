@@ -196,11 +196,11 @@ fn build_bool_return() -> crate::ir::Function {
     fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
     fb.switch_to_block(then_b);
-    let one = fb.const_int(1, 64);
+    let one = fb.const_int64(1);
     fb.ret(Some(one));
 
     fb.switch_to_block(else_b);
-    let zero = fb.const_int(0, 64);
+    let zero = fb.const_int64(0);
     fb.ret(Some(zero));
 
     fb.build()
@@ -237,7 +237,7 @@ fn build_diamond_chain(depth: usize) -> crate::ir::Function {
         fb.switch_to_block(merge);
     }
 
-    let val = fb.const_int(42, 64);
+    let val = fb.const_int64(42);
     fb.ret(Some(val));
     fb.build()
 }

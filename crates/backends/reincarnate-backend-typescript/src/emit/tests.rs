@@ -183,9 +183,10 @@ fn global_variables() {
         });
     });
 
-    assert!(out.contains("export let counter: number;"));
+    // A 64-bit integer is a bigint.
+    assert!(out.contains("export let counter: bigint;"));
     // const without init demoted to let
-    assert!(out.contains("let MAX_SIZE: number;"));
+    assert!(out.contains("let MAX_SIZE: bigint;"));
 }
 
 #[test]
@@ -255,7 +256,7 @@ fn constants_all_types() {
         fb.try_call_named("use_val", &[b], Type::Void).unwrap();
         let c = fb.const_bool(false);
         fb.try_call_named("use_val", &[c], Type::Void).unwrap();
-        let d = fb.const_int(42, 64);
+        let d = fb.const_int64(42);
         fb.try_call_named("use_val", &[d], Type::Void).unwrap();
         let e = fb.const_float(3.125);
         fb.try_call_named("use_val", &[e], Type::Void).unwrap();
@@ -298,8 +299,8 @@ fn array_and_struct_init() {
             FunctionBuilder::new("init", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
 
-        let a = fb.const_int(1, 64);
-        let b = fb.const_int(2, 64);
+        let a = fb.const_int64(1);
+        let b = fb.const_int64(2);
         let arr = fb.array_init(&[a, b], Type::Int(64));
         fb.try_call_named("use_val", &[arr], Type::Void).unwrap();
 
@@ -314,7 +315,7 @@ fn array_and_struct_init() {
 
     // Constants are inlined into the aggregate expressions.
     assert!(
-        out.contains("[1, 2]"),
+        out.contains("[1n, 2n]"),
         "Should inline consts into array:\n{out}"
     );
     assert!(
@@ -2045,7 +2046,7 @@ fn closure_reference_is_refused() {
         Visibility::Public,
         &TypeVarAllocator::new(),
     );
-    let c = fb.const_int(1, 64);
+    let c = fb.const_int64(1);
     let f = fb.make_closure("inner", &[c], Type::Value);
     fb.ret(Some(f));
     mb.add_function(fb.build()).unwrap();
@@ -2498,4 +2499,149 @@ fn global_type_imports_include_type_arguments() {
     );
     // Both are named object types.
     assert!(matches!(module.types[item], TypeDecl::Object { .. }));
+}
+
+/// Emit a function over `params` whose body is built by `body`.
+fn emit_int64_function(
+    params: Vec<Type>,
+    return_ty: Type,
+    body: impl FnOnce(&mut FunctionBuilder),
+) -> Result<String, reincarnate_core::error::CoreError> {
+    let mut mb = ModuleBuilder::new("test");
+    let sig = FunctionSig {
+        params,
+        return_ty,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+    fb.set_registry(mb.runtime_registry().clone());
+    body(&mut fb);
+    mb.add_function(fb.build()).unwrap();
+    emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+}
+
+/// A 64-bit integer is a `bigint`: its type, its literals and its bitwise
+/// operators (which keep every bit, unlike the 32-bit `number` operators).
+#[test]
+fn int64_is_a_bigint_with_64_bit_bitwise_operators() {
+    let out = emit_int64_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let and = fb
+            .try_call_named("bitand_i64", &[a, b], Type::Int(64))
+            .unwrap();
+        let big = fb.const_int64(0x1_0000_0000);
+        let or = fb
+            .try_call_named("bitor_i64", &[and, big], Type::Int(64))
+            .unwrap();
+        let xor = fb
+            .try_call_named("bitxor_i64", &[or, b], Type::Int(64))
+            .unwrap();
+        let not = fb
+            .try_call_named("bitnot_i64", &[xor], Type::Int(64))
+            .unwrap();
+        fb.ret(Some(not));
+    })
+    .unwrap();
+    assert!(
+        out.contains("export function f(v0: bigint, v1: bigint): bigint {"),
+        "{out}"
+    );
+    assert!(
+        out.contains("return ~(((v0 & v1) | 4294967296n) ^ v1);"),
+        "{out}"
+    );
+}
+
+/// `shl_i64` masks the count to 6 bits and wraps the result to 64 bits.
+#[test]
+fn int64_shl_wraps_to_64_bits() {
+    let out = emit_int64_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let shl = fb
+            .try_call_named("shl_i64", &[a, b], Type::Int(64))
+            .unwrap();
+        fb.ret(Some(shl));
+    })
+    .unwrap();
+    assert!(
+        out.contains("return BigInt.asIntN(64, v0 << (v1 & 63n));"),
+        "{out}"
+    );
+}
+
+/// Conversions between a bigint and a number are explicit, and the one that
+/// narrows is exact in the low bits (`asIntN`) rather than going through a
+/// double.
+#[test]
+fn int64_conversions_are_explicit() {
+    // Int(32) -> Int(64) -> Int(32) and Int(64) -> Float(64).
+    let out = emit_int64_function(vec![Type::Int(32)], Type::Float(64), |fb| {
+        let x = fb.param(0);
+        let wide = fb.coerce(x, Type::Int(64));
+        let narrow = fb.coerce(wide, Type::Int(32));
+        let sum = fb.coerce(wide, Type::Float(64));
+        let both = fb.coerce(narrow, Type::Float(64));
+        let r = fb.add(sum, both).unwrap();
+        fb.ret(Some(r));
+    })
+    .unwrap();
+    assert!(out.contains("BigInt(v0)"), "{out}");
+    assert!(out.contains("Number(BigInt.asIntN(32, "), "{out}");
+    assert!(out.contains("Number("), "{out}");
+    assert!(!out.contains(") | 0"), "no ToInt32 of a bigint:\n{out}");
+
+    // Int(64) -> UInt(32).
+    let out = emit_int64_function(vec![Type::Int(64)], Type::UInt(32), |fb| {
+        let x = fb.param(0);
+        let r = fb.coerce(x, Type::UInt(32));
+        fb.ret(Some(r));
+    })
+    .unwrap();
+    assert!(
+        out.contains("return Number(BigInt.asUintN(32, v0));"),
+        "{out}"
+    );
+}
+
+/// A conversion to `Int(64)` the IR does not define is an error, not a
+/// guess: `BigInt` throws on a fractional number.
+#[test]
+fn float_to_int64_is_an_error() {
+    let err = emit_int64_function(vec![Type::Float(64)], Type::Int(64), |fb| {
+        let x = fb.param(0);
+        let r = fb.coerce(x, Type::Int(64));
+        fb.ret(Some(r));
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("has no defined emission"), "{err}");
+
+    // Narrowing a bigint to a 16-bit integer is not defined either.
+    let err = emit_int64_function(vec![Type::Int(64)], Type::Int(16), |fb| {
+        let x = fb.param(0);
+        let r = fb.coerce(x, Type::Int(16));
+        fb.ret(Some(r));
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("has no defined emission"), "{err}");
+}
+
+/// A run-time type test for a 64-bit integer tests for `bigint`.
+#[test]
+fn int64_type_check_is_bigint() {
+    let out = emit_int64_function(vec![Type::Value], Type::Bool, |fb| {
+        let x = fb.param(0);
+        let r = fb.type_check(x, Type::Int(64));
+        fb.ret(Some(r));
+    })
+    .unwrap();
+    assert!(out.contains("typeof v0 === \"bigint\""), "{out}");
 }

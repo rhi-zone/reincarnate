@@ -82,7 +82,7 @@ fn linearize_constant_def() {
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
-    let c = fb.const_int(42, 64);
+    let c = fb.const_int64(42);
     fb.ret(Some(c));
     let func = fb.build();
 
@@ -98,8 +98,8 @@ fn linearize_constant_def() {
     }]
     .op
     {
-        Op::Const(Constant::Int(42)) => {}
-        other => panic!("Expected Const(Int(42)), got {other:?}"),
+        Op::Const(Constant::Int64(42)) => {}
+        other => panic!("Expected Const(Int64(42)), got {other:?}"),
     }
 }
 
@@ -524,12 +524,12 @@ fn loop_init_assigns_emitted() {
     let body_block = fb.create_block();
     let exit = fb.create_block();
 
-    let v_init = fb.const_int(0, 64);
+    let v_init = fb.const_int64(0);
     fb.br(header, &[v_init]).unwrap();
 
     fb.switch_to_block(header);
     let v_i = header_vals[0];
-    let v_ten = fb.const_int(10, 64);
+    let v_ten = fb.const_int64(10);
     let v_cond = fb.cmp(CmpKind::Lt, v_i, v_ten);
     fb.br_if(v_cond, body_block, &[], exit, &[]).unwrap();
 
@@ -1026,7 +1026,7 @@ fn flush_scoped_to_prevent_use_before_def() {
     fb.br_if(cond, then_block, &[], merge, &[]).unwrap();
 
     fb.switch_to_block(then_block);
-    let zero = fb.const_int(0, 64);
+    let zero = fb.const_int64(0);
     fb.set_field(obj, "x", zero);
     fb.br(merge, &[]).unwrap();
 
@@ -1140,7 +1140,7 @@ fn inverted_cmp_not_wrapped_in_not() {
 
     fb.switch_to_block(else_block);
     let ptr = fb.alloc(Type::Int(64));
-    let val = fb.const_int(1, 64);
+    let val = fb.const_int64(1);
     fb.store(ptr, val);
     fb.br(merge, &[]).unwrap();
 
@@ -1329,7 +1329,7 @@ fn while_loop_condition_hoisted() {
     fb.br(header, &[]).unwrap();
 
     fb.switch_to_block(header);
-    let ten = fb.const_int(10, 64);
+    let ten = fb.const_int64(10);
     let v_cond = fb.cmp(CmpKind::Lt, n, ten);
     fb.br_if(v_cond, body_block, &[], exit, &[]).unwrap();
 
@@ -1635,13 +1635,13 @@ fn logical_or_in_branch_no_duplicate_decl() {
 
     // block_or_head: first part of logical OR
     fb.switch_to_block(block_or_head);
-    let five = fb.const_int(5, 64);
+    let five = fb.const_int64(5);
     let v_a = fb.cmp(CmpKind::Lt, p0, five);
     fb.br_if(v_a, merge, &[v_a], block_or_rhs, &[]).unwrap();
 
     // block_or_rhs: second part of logical OR
     fb.switch_to_block(block_or_rhs);
-    let five2 = fb.const_int(5, 64);
+    let five2 = fb.const_int64(5);
     let v_b = fb.cmp(CmpKind::Lt, p1, five2);
     fb.br(merge, &[v_b]).unwrap();
 

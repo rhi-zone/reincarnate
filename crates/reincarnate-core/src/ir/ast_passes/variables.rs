@@ -728,7 +728,7 @@ mod tests {
         Expr::Var(name.to_string())
     }
 
-    fn int(n: i64) -> Expr {
+    fn int(n: i32) -> Expr {
         Expr::Literal(Constant::Int(n))
     }
 

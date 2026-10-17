@@ -145,6 +145,9 @@ pub fn ts_type(ty: &Type) -> Result<String, CoreError> {
     Ok(match ty {
         Type::Void => "void".into(),
         Type::Bool => "boolean".into(),
+        // A 64-bit integer is held exactly only by a bigint: a number loses
+        // precision above 2^53.
+        Type::Int(64) => "bigint".into(),
         Type::Int(_) | Type::UInt(_) | Type::Float(_) => "number".into(),
         Type::String => "string".into(),
         Type::Array(elem) => format!("{}[]", ts_type_paren(elem)?),
@@ -157,9 +160,11 @@ pub fn ts_type(ty: &Type) -> Result<String, CoreError> {
                 .collect::<Result<Vec<_>, CoreError>>()?;
             format!("[{}]", parts.join(", "))
         }
-        Type::Instance(id, _) => return Err(CoreError::Project(format!(
+        Type::Instance(id, _) => {
+            return Err(CoreError::Project(format!(
             "Type::Instance({id:?}, vec![]) printed without module_types; use ts_type_with_module"
-        ))),
+        )))
+        }
         Type::ClassRef(id) => {
             return Err(CoreError::Project(format!(
                 "Type::ClassRef({id:?}) has no defined TypeScript type"

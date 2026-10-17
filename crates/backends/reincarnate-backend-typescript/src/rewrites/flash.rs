@@ -221,8 +221,14 @@ fn rewrite_expr(expr: JsExpr, has_super: bool) -> Result<JsExpr, String> {
             lhs: b(lhs)?,
             rhs: b(rhs)?,
         },
-        JsExpr::Cast { expr, ty, kind } => JsExpr::Cast {
+        JsExpr::Cast {
+            expr,
+            from,
+            ty,
+            kind,
+        } => JsExpr::Cast {
             expr: b(expr)?,
+            from,
             ty,
             kind,
         },

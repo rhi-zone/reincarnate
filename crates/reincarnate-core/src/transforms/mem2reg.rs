@@ -730,7 +730,7 @@ mod tests {
         let param = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         fb.store(ptr, param);
-        let two = fb.const_int(2, 64);
+        let two = fb.const_int64(2);
         fb.store(ptr, two);
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
@@ -741,7 +741,7 @@ mod tests {
         // Plus the initial Const(Null) inserted by multi-store at entry start.
         // But we should check the Return references the const 2.
         if let Terminator::Return(Some(v)) = &func.blocks[entry].terminator {
-            // Should reference the const_int(2, 64) value, not the param.
+            // Should reference the const_int64(2) value, not the param.
             assert_eq!(*v, two, "return should reference const 2");
         } else {
             panic!("expected Return");
@@ -779,12 +779,12 @@ mod tests {
         fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
-        let ten = fb.const_int(10, 64);
+        let ten = fb.const_int64(10);
         fb.store(ptr, ten);
         fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(else_block);
-        let twenty = fb.const_int(20, 64);
+        let twenty = fb.const_int64(20);
         fb.store(ptr, twenty);
         fb.br(merge_block, &[]).unwrap();
 
@@ -956,9 +956,9 @@ mod tests {
         );
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
-        let one = fb.const_int(1, 64);
+        let one = fb.const_int64(1);
         fb.store(ptr, one);
-        let two = fb.const_int(2, 64);
+        let two = fb.const_int64(2);
         fb.store(ptr, two);
         // Pass the alloc ptr to a call — this escapes it.
         let _call_result = fb.try_call_named("consume", &[ptr], Type::Void).unwrap();
@@ -1091,11 +1091,11 @@ mod tests {
         let mut fb =
             FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let ptr = fb.alloc(Type::Int(64));
-        let a = fb.const_int(10, 64);
+        let a = fb.const_int64(10);
         fb.store(ptr, a);
-        let b = fb.const_int(20, 64);
+        let b = fb.const_int64(20);
         fb.store(ptr, b);
-        let c = fb.const_int(30, 64);
+        let c = fb.const_int64(30);
         fb.store(ptr, c);
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
@@ -1134,7 +1134,7 @@ mod tests {
             FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
-        let one = fb.const_int(1, 64);
+        let one = fb.const_int64(1);
         fb.store(ptr, one);
         let _call = fb.try_call_named("escape", &[ptr], Type::Void).unwrap();
         let loaded = fb.load(ptr, Type::Int(64));
@@ -1161,7 +1161,7 @@ mod tests {
             FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
-        let init = fb.const_int(0, 64);
+        let init = fb.const_int64(0);
         fb.store(ptr, init);
 
         let then_b = fb.create_block();
@@ -1171,12 +1171,12 @@ mod tests {
         fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         fb.switch_to_block(then_b);
-        let ten = fb.const_int(10, 64);
+        let ten = fb.const_int64(10);
         fb.store(ptr, ten);
         fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(else_b);
-        let twenty = fb.const_int(20, 64);
+        let twenty = fb.const_int64(20);
         fb.store(ptr, twenty);
         fb.br(merge, &[]).unwrap();
 
@@ -1232,7 +1232,7 @@ mod tests {
         fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
-        let val = fb.const_int(42, 64);
+        let val = fb.const_int64(42);
         fb.store(ptr, val);
         fb.br(header, &[]).unwrap();
 
@@ -1268,7 +1268,7 @@ mod tests {
             FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
-        let init = fb.const_int(0, 64);
+        let init = fb.const_int64(0);
         fb.store(ptr, init);
 
         let header = fb.create_block();
@@ -1281,7 +1281,7 @@ mod tests {
         fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
-        let one = fb.const_int(1, 64);
+        let one = fb.const_int64(1);
         fb.store(ptr, one);
         fb.br(header, &[]).unwrap();
 

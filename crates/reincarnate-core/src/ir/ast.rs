@@ -61,9 +61,12 @@ pub enum Expr {
     LogicalOr { lhs: Box<Expr>, rhs: Box<Expr> },
     /// Short-circuit AND: `lhs && rhs`.
     LogicalAnd { lhs: Box<Expr>, rhs: Box<Expr> },
-    /// Type cast.
+    /// Type cast. `from` is the type of `expr`: what a conversion does depends
+    /// on both types (a 64-bit integer and a double narrow differently to
+    /// 32 bits).
     Cast {
         expr: Box<Expr>,
+        from: Type,
         ty: Type,
         kind: CastKind,
     },

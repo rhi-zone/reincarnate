@@ -2220,11 +2220,11 @@ mod tests {
         fb.br_if(cond, then_mid, &[], else_mid, &[]).unwrap();
 
         fb.switch_to_block(then_mid);
-        let v1 = fb.const_int(1, 64);
+        let v1 = fb.const_int64(1);
         fb.br(merge, &[v1]).unwrap();
 
         fb.switch_to_block(else_mid);
-        let v2 = fb.const_int(2, 64);
+        let v2 = fb.const_int64(2);
         fb.br(merge, &[v2]).unwrap();
 
         fb.switch_to_block(merge);
@@ -2410,9 +2410,9 @@ mod tests {
         let x = fb.param(0);
         let y = fb.param(1);
 
-        let zero = fb.const_int(0, 64);
+        let zero = fb.const_int64(0);
         let v_ge = fb.cmp(CmpKind::Ge, x, zero);
-        let zero2 = fb.const_int(0, 64);
+        let zero2 = fb.const_int64(0);
         let v_lt = fb.cmp(CmpKind::Lt, x, zero2);
 
         let rhs_block = fb.create_block();
@@ -2422,7 +2422,7 @@ mod tests {
         fb.br_if(v_lt, merge, &[v_ge], rhs_block, &[]).unwrap();
 
         fb.switch_to_block(rhs_block);
-        let sixty = fb.const_int(60, 64);
+        let sixty = fb.const_int64(60);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
         fb.br(merge, &[v_rhs]).unwrap();
 
@@ -2503,9 +2503,9 @@ mod tests {
         let x = fb.param(0);
         let y = fb.param(1);
 
-        let zero = fb.const_int(0, 64);
+        let zero = fb.const_int64(0);
         let v_lt = fb.cmp(CmpKind::Lt, x, zero);
-        let zero2 = fb.const_int(0, 64);
+        let zero2 = fb.const_int64(0);
         let v_ge = fb.cmp(CmpKind::Ge, x, zero2);
 
         let rhs_block = fb.create_block();
@@ -2515,7 +2515,7 @@ mod tests {
         fb.br_if(v_lt, rhs_block, &[], merge, &[v_ge]).unwrap();
 
         fb.switch_to_block(rhs_block);
-        let sixty = fb.const_int(60, 64);
+        let sixty = fb.const_int64(60);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
         fb.br(merge, &[v_rhs]).unwrap();
 
@@ -2597,7 +2597,7 @@ mod tests {
         let x = fb.param(0);
         let y = fb.param(1);
 
-        let zero = fb.const_int(0, 64);
+        let zero = fb.const_int64(0);
         let v_bool = fb.cmp(CmpKind::Ge, x, zero);
         let v_not = fb.not(v_bool);
 
@@ -2607,7 +2607,7 @@ mod tests {
         fb.br_if(v_not, merge, &[v_bool], rhs_block, &[]).unwrap();
 
         fb.switch_to_block(rhs_block);
-        let sixty = fb.const_int(60, 64);
+        let sixty = fb.const_int64(60);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
         fb.br(merge, &[v_rhs]).unwrap();
 
@@ -2689,7 +2689,7 @@ mod tests {
         // exit_path: store something, then br exit
         fb.switch_to_block(exit_path);
         let ptr = fb.alloc(Type::Int(64));
-        let val = fb.const_int(42, 64);
+        let val = fb.const_int64(42);
         fb.store(ptr, val);
         fb.br(exit, &[]).unwrap();
 
@@ -2778,15 +2778,15 @@ mod tests {
         .unwrap();
 
         fb.switch_to_block(case0);
-        let v1 = fb.const_int(10, 64);
+        let v1 = fb.const_int64(10);
         fb.br(merge, &[v1]).unwrap();
 
         fb.switch_to_block(case1);
-        let v2 = fb.const_int(20, 64);
+        let v2 = fb.const_int64(20);
         fb.br(merge, &[v2]).unwrap();
 
         fb.switch_to_block(default_blk);
-        let v3 = fb.const_int(30, 64);
+        let v3 = fb.const_int64(30);
         fb.br(merge, &[v3]).unwrap();
 
         fb.switch_to_block(merge);
@@ -2875,12 +2875,12 @@ mod tests {
 
         fb.switch_to_block(exit_prep);
         let ptr = fb.alloc(Type::Int(64));
-        let val = fb.const_int(99, 64);
+        let val = fb.const_int64(99);
         fb.store(ptr, val);
         fb.br(post_loop, &[]).unwrap();
 
         fb.switch_to_block(post_loop);
-        let result = fb.const_int(42, 64);
+        let result = fb.const_int64(42);
         fb.ret(Some(result));
 
         let mut func = fb.build();

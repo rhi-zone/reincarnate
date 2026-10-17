@@ -108,6 +108,7 @@ fn unwrap_coerce<'a>(expr: &'a JsExpr, target_ty: &Type) -> &'a JsExpr {
             expr: inner,
             ty,
             kind: CastKind::Coerce,
+            ..
         } if ty == target_ty => unwrap_coerce(inner, target_ty),
         JsExpr::Call { callee, args } if args.len() == 1 => {
             let wrapper_name = match target_ty {
@@ -124,6 +125,67 @@ fn unwrap_coerce<'a>(expr: &'a JsExpr, target_ty: &Type) -> &'a JsExpr {
             expr
         }
         _ => expr,
+    }
+}
+
+/// The operand of a `Coerce` to `target_ty` with nested `Coerce`s to the same
+/// type collapsed, and the type that operand has.
+///
+/// The conversion that remains is from the operand's own type, not from the
+/// type of an intermediate conversion that is dropped.
+fn peel_coerce<'a>(inner: &'a JsExpr, from: &'a Type, target_ty: &Type) -> (&'a JsExpr, &'a Type) {
+    match inner {
+        JsExpr::Cast {
+            expr,
+            from,
+            ty,
+            kind: CastKind::Coerce,
+        } if ty == target_ty => peel_coerce(expr, from, target_ty),
+        _ => (inner, from),
+    }
+}
+
+/// Whether the target represents a value of this type as a `bigint`.
+fn is_bigint(ty: &Type) -> bool {
+    matches!(ty, Type::Int(64))
+}
+
+/// Print `Coerce` of `inner` (of type `from`) to an integer type.
+///
+/// A 64-bit integer is a `bigint` and every other integer a `number`, and
+/// the two do not mix in an arithmetic operator, so each conversion between
+/// them is explicit. A conversion the IR does not define is an error, not a
+/// guess:
+/// - to `Int(64)` from anything but an integer of at most 32 bits or a `Bool`
+///   (a `Float` has no defined rounding and overflow for 64 bits, a dynamic
+///   value has no known representation);
+/// - from `Int(64)` to an integer type other than `Int(32)` and `UInt(32)`.
+fn print_int_coerce(cx: &Printer<'_>, inner: &JsExpr, from: &Type, ty: &Type) -> String {
+    let (inner, from) = peel_coerce(inner, from, ty);
+    let unsupported = || {
+        print_failed(
+            cx,
+            CoreError::Project(format!(
+                "conversion from {from:?} to {ty:?} has no defined emission (a 64-bit integer is a bigint, every other number a number)"
+            )),
+        )
+    };
+    match (from, ty) {
+        (Type::Int(64), Type::Int(64)) => print_expr(cx, inner),
+        (Type::Int(8 | 16 | 32) | Type::UInt(8 | 16 | 32) | Type::Bool, Type::Int(64)) => {
+            format!("BigInt({})", print_expr(cx, inner))
+        }
+        (_, Type::Int(64)) => unsupported(),
+        (Type::Int(64), Type::Int(32)) => {
+            format!("Number(BigInt.asIntN(32, {}))", print_expr(cx, inner))
+        }
+        (Type::Int(64), Type::UInt(32)) => {
+            format!("Number(BigInt.asUintN(32, {}))", print_expr(cx, inner))
+        }
+        (Type::Int(64), _) => unsupported(),
+        (_, Type::Int(32)) => format!("({}) | 0", print_expr(cx, inner)),
+        (_, Type::UInt(32)) => format!("({}) >>> 0", print_expr(cx, inner)),
+        _ => print_expr(cx, inner),
     }
 }
 
@@ -488,6 +550,7 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                         expr,
                         ty: cast_ty,
                         kind,
+                        ..
                     } = init
                     {
                         // Only strip NullableCoerce (scalar) casts: `expr as number`
@@ -529,7 +592,7 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                 (None, Some(init)) => {
                     // Cast → determine if the cast form is a TS assertion (strippable
                     // to type annotation) or a runtime call (must keep in expr).
-                    if let JsExpr::Cast { expr, ty, kind } = init {
+                    if let JsExpr::Cast { expr, ty, kind, .. } = init {
                         // Only strip NullableCoerce (scalar) casts — see comment in
                         // the (Some(ty), Some(init)) branch above.  Coerce (struct/
                         // enum TS assertions) must keep the `as T` in the expression
@@ -942,6 +1005,7 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
 
         JsExpr::Cast {
             expr: inner,
+            from,
             ty,
             kind,
         } => {
@@ -965,17 +1029,16 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
                 (CastKind::Coerce, Type::Float(_)) => {
                     format!("Number({})", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
-                // Coerce + Int(64) → Number(x).  GML's i64 maps to TS `number`.
-                (CastKind::Coerce, Type::Int(64)) => {
-                    format!("Number({})", print_expr(cx, unwrap_coerce(inner, ty)))
+                // Coerce + Int(64) → BigInt(x): a 64-bit integer is a bigint.
+                // Coerce + Int(32) → (x) | 0, or from a bigint
+                // Number(BigInt.asIntN(32, x)); likewise UInt(32).
+                (CastKind::Coerce, Type::Int(64) | Type::Int(32) | Type::UInt(32)) => {
+                    print_int_coerce(cx, inner, from, ty)
                 }
-                // Coerce + Int(32) → (x) | 0.
-                (CastKind::Coerce, Type::Int(32)) => {
-                    format!("({}) | 0", print_expr(cx, unwrap_coerce(inner, ty)))
-                }
-                // Coerce + UInt(32) → (x) >>> 0.
-                (CastKind::Coerce, Type::UInt(32)) => {
-                    format!("({}) >>> 0", print_expr(cx, unwrap_coerce(inner, ty)))
+                // A bigint converted to another integer type has no
+                // conversion defined for it.
+                (CastKind::Coerce, Type::Int(_) | Type::UInt(_)) if is_bigint(from) => {
+                    print_int_coerce(cx, inner, from, ty)
                 }
                 // Coerce + String → String(x).
                 (CastKind::Coerce, Type::String) => {
@@ -1167,21 +1230,30 @@ fn needs_parens(expr: &JsExpr) -> bool {
     match expr {
         // Cast expressions: function-call forms (asType, Number, etc.) don't need
         // parens; `x as T` assertion forms and inline binary operators do.
-        JsExpr::Cast { ty, kind, .. } => match (kind, ty) {
+        JsExpr::Cast { from, ty, kind, .. } => match (kind, ty) {
             // NullableCoerce + Instance → function call form (asType(x, Foo)!) — no parens needed.
             (CastKind::NullableCoerce, Type::Instance(..)) => false,
             // Coerce + Instance → `x as Foo` assertion — needs parens as operand.
             (CastKind::Coerce, Type::Instance(..)) => true,
             // Coerce + Int(32)/UInt(32) → binary expression `(x) | 0` / `(x) >>> 0`.
             // These need parens when used as an operand (binary expr has lower precedence).
-            (CastKind::Coerce, Type::Int(32) | Type::UInt(32)) => true,
-            (CastKind::Coerce, Type::Float(_) | Type::Int(64) | Type::String | Type::Bool) => false,
+            (CastKind::Coerce, Type::Int(32) | Type::UInt(32)) if !is_bigint(from) => true,
+            (
+                CastKind::Coerce,
+                Type::Int(32)
+                | Type::UInt(32)
+                | Type::Float(_)
+                | Type::Int(64)
+                | Type::String
+                | Type::Bool,
+            ) => false,
             (CastKind::Coerce, _) => false,        // passthrough
             (CastKind::NullableCoerce, _) => true, // `x as T`
         },
         // Negative numeric literals need parens to allow member access:
         //   (-4).length  not  -4.length  (TS1351: identifier after numeric literal)
         JsExpr::Literal(Constant::Int(n)) if *n < 0 => true,
+        JsExpr::Literal(Constant::Int64(n)) if *n < 0 => true,
         JsExpr::Literal(Constant::Float(f)) if *f < 0.0 => true,
         // `x instanceof T` is a binary expression — needs parens in unary context,
         // e.g. `!(x instanceof T)` not `!x instanceof T` (wrong precedence).
@@ -1216,6 +1288,7 @@ fn print_type_check(cx: &Printer<'_>, expr: &JsExpr, ty: &Type, use_instanceof: 
     match ty {
         Type::Void => format!("typeof {operand} === \"undefined\""),
         Type::Bool => format!("typeof {operand} === \"boolean\""),
+        Type::Int(64) => format!("typeof {operand} === \"bigint\""),
         Type::Int(_) | Type::UInt(_) | Type::Float(_) => {
             format!("typeof {operand} === \"number\"")
         }
@@ -1297,6 +1370,8 @@ pub(crate) fn emit_constant(c: &Constant) -> String {
         Constant::Null => "null".into(),
         Constant::Bool(b) => b.to_string(),
         Constant::Int(n) => n.to_string(),
+        // A 64-bit integer is a bigint.
+        Constant::Int64(n) => format!("{n}n"),
         Constant::UInt(n) => n.to_string(),
         Constant::Float(f) => format_float(*f),
         Constant::String(s) => {
@@ -1432,6 +1507,7 @@ mod tests {
         let cx = &Printer::new(&module.types);
         let cast = JsExpr::Cast {
             expr: Box::new(JsExpr::Var("v0".into())),
+            from: Type::Value,
             ty: Type::Instance(boxed, vec![Type::Bool]),
             kind: CastKind::Coerce,
         };
@@ -1457,6 +1533,7 @@ mod tests {
         let cx = &Printer::new(&module.types);
         let cast = JsExpr::Cast {
             expr: Box::new(JsExpr::Var("v0".into())),
+            from: Type::Value,
             ty: generic,
             kind: CastKind::NullableCoerce,
         };

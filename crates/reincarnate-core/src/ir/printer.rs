@@ -113,6 +113,7 @@ fn fmt_constant(c: &Constant, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Constant::Null => write!(f, "null"),
         Constant::Bool(b) => write!(f, "{b}"),
         Constant::Int(n) => write!(f, "{n}"),
+        Constant::Int64(n) => write!(f, "{n}"),
         Constant::UInt(n) => write!(f, "{n}"),
         Constant::Float(v) => {
             if v.fract() == 0.0 && v.is_finite() {
@@ -879,7 +880,7 @@ pub fn add(v0: f64, v1: f64) -> f64 {
         };
         let mut fb =
             FunctionBuilder::new("consts", sig, Visibility::Private, &TypeVarAllocator::new());
-        fb.const_int(42, 64);
+        fb.const_int64(42);
         fb.const_string("hello");
         fb.const_bool(true);
         fb.const_null();
@@ -937,8 +938,8 @@ fn consts() -> void {
         };
         let mut fb =
             FunctionBuilder::new("draw", sig, Visibility::Private, &TypeVarAllocator::new());
-        let x = fb.const_int(10, 64);
-        let y = fb.const_int(20, 64);
+        let x = fb.const_int64(10);
+        let y = fb.const_int64(20);
         fb.system_call("Graphics", "drawRect", &[x, y], Type::Void);
         fb.ret(None);
         let func = fb.build();

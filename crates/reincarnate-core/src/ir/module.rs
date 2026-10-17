@@ -626,9 +626,10 @@ impl Module {
     /// select = 1 (select) → 44.
     /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 50.
     /// Wrapping 32-bit `sub_i32` and `mul_i32` → 52.
+    /// 64-bit `bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `bitnot_i64` → 57.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 52;
+    pub const NUM_CORE_BUILTINS: u32 = 57;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -736,6 +737,17 @@ impl Module {
 
         // Bitwise NOT — i32 only (same rationale as above).
         let bitnot = reg(self, "bitnot_i32", un(Type::Int(32)));
+
+        // 64-bit bitwise operations on `Int(64)` operands, exact in the full
+        // 64 bits (no ToInt32 narrowing). `shl_i64` takes the count as the
+        // low 6 bits of its right operand (two's complement, so a negative
+        // count is masked too) and wraps the result to 64 bits. Right shifts
+        // have no 64-bit builtin yet (TODO.md).
+        reg(self, "bitand_i64", bin(Type::Int(64)));
+        reg(self, "bitor_i64", bin(Type::Int(64)));
+        reg(self, "bitxor_i64", bin(Type::Int(64)));
+        reg(self, "shl_i64", bin(Type::Int(64)));
+        reg(self, "bitnot_i64", un(Type::Int(64)));
 
         // Math: single-argument f64 → f64.
         for op in &[

@@ -565,7 +565,7 @@ fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<Const
         DefaultValue::Int(idx) => {
             let i = idx.0 as usize;
             match i.checked_sub(1).and_then(|i| pool.ints.get(i)) {
-                Some(v) => Ok(Constant::Int(*v as i64)),
+                Some(v) => Ok(Constant::Int(*v)),
                 None => Err(format!("default value: int pool index {i} is out of range")),
             }
         }

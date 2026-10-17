@@ -34,6 +34,7 @@ fn is_truthy(c: &Constant) -> bool {
     match c {
         Constant::Bool(b) => *b,
         Constant::Int(n) => *n != 0,
+        Constant::Int64(n) => *n != 0,
         Constant::UInt(n) => *n != 0,
         Constant::Float(f) => *f != 0.0,
         Constant::String(s) => !s.is_empty(),
@@ -608,12 +609,12 @@ mod tests {
 
         // then_block returns 1
         fb.switch_to_block(then_block);
-        let one = fb.const_int(1, 64);
+        let one = fb.const_int64(1);
         fb.ret(Some(one));
 
         // else_block returns 2 — should be unreachable
         fb.switch_to_block(else_block);
-        let two = fb.const_int(2, 64);
+        let two = fb.const_int64(2);
         fb.ret(Some(two));
 
         let (func, _module) = apply_dce(fb.build());
@@ -666,8 +667,8 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let _a = fb.const_int(1, 64);
-        let _b = fb.const_int(2, 64);
+        let _a = fb.const_int64(1);
+        let _b = fb.const_int64(2);
         fb.ret(None);
         assert_idempotent(&DeadCodeElimination, fb.build());
     }
@@ -689,7 +690,7 @@ mod tests {
 
         // Put some instructions in the dead block.
         fb.switch_to_block(dead_block);
-        let a = fb.const_int(42, 64);
+        let a = fb.const_int64(42);
         fb.ret(Some(a));
 
         let (func, _module) = apply_dce(fb.build());
@@ -708,7 +709,7 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let _dead = fb.const_int(99, 64); // unused
+        let _dead = fb.const_int64(99); // unused
         fb.ret(None);
 
         let (func, _module) = apply_dce(fb.build());
@@ -813,7 +814,7 @@ mod tests {
         };
         let mut fb = fb_with_registry("test", sig);
         let cond = fb.param(0);
-        let val = fb.const_int(42, 64);
+        let val = fb.const_int64(42);
 
         // Build 4 sequential merge blocks, forwarding `val` through each.
         // entry → if/else → merge1(val) → if/else → merge2(val) → ... → ret

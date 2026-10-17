@@ -27,15 +27,19 @@ fn strip_int_coerce(expr: JsExpr) -> JsExpr {
     use reincarnate_core::ir::{CastKind, Type};
     if let JsExpr::Cast {
         expr: inner,
+        from,
         ty,
         kind: CastKind::Coerce,
     } = expr
     {
-        if matches!(ty, Type::Int(32) | Type::Value) {
+        // A conversion from a 64-bit integer is not the identity: it is
+        // printed as a conversion, so it is not stripped.
+        if matches!(ty, Type::Int(32) | Type::Value) && from != Type::Int(64) {
             return *inner;
         }
         JsExpr::Cast {
             expr: inner,
+            from,
             ty,
             kind: CastKind::Coerce,
         }
@@ -50,7 +54,7 @@ fn strip_int_coerce(expr: JsExpr) -> JsExpr {
 fn resolve_instance_target(expr: JsExpr) -> Result<JsExpr, CoreError> {
     if let JsExpr::Literal(Constant::Int(idx)) = &expr {
         if *idx >= 0 {
-            return Err(unresolved_object_index(*idx));
+            return Err(unresolved_object_index(i64::from(*idx)));
         }
     }
     Ok(expr)

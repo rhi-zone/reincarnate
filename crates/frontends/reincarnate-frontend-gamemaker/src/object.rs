@@ -73,14 +73,14 @@ pub fn translate_objects(
             fields.push(FieldDef {
                 name: "sprite_index".into(),
                 ty: mb.fresh_var(),
-                default: Some(Constant::Int(i64::from(obj.sprite_index))),
+                default: Some(Constant::Int(obj.sprite_index)),
             });
         }
         if obj.depth != 0 {
             fields.push(FieldDef {
                 name: "depth".into(),
                 ty: mb.fresh_var(),
-                default: Some(Constant::Int(i64::from(obj.depth))),
+                default: Some(Constant::Int(obj.depth)),
             });
         }
         // datawin reduces the u32 `persistent` and `visible` words to bool, so the

@@ -148,26 +148,34 @@ fn fold_binary_arith(op_name: &str, a: &Constant, b: &Constant) -> Option<Consta
 fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Constant> {
     match (op_name, a, b) {
         ("and", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x & y)),
+        ("and", Constant::Int64(x), Constant::Int64(y)) => Some(Constant::Int64(x & y)),
         ("and", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x & y)),
 
         ("or", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x | y)),
+        ("or", Constant::Int64(x), Constant::Int64(y)) => Some(Constant::Int64(x | y)),
         ("or", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x | y)),
 
         ("xor", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x ^ y)),
+        ("xor", Constant::Int64(x), Constant::Int64(y)) => Some(Constant::Int64(x ^ y)),
         ("xor", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x ^ y)),
 
         // The only core shift builtins are `shl_i32`/`shr_i32`: shift as a
         // 32-bit integer (count masked to 5 bits, result wrapped to i32).
-        ("shl", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(i64::from(
-            (*x as i32).wrapping_shl(*y as u32),
-        ))),
+        ("shl", Constant::Int(x), Constant::Int(y)) => {
+            Some(Constant::Int(x.wrapping_shl(*y as u32)))
+        }
+        // `shl_i64`: the count is the low 6 bits of the right operand and the
+        // result wraps to 64 bits.
+        ("shl", Constant::Int64(x), Constant::Int64(y)) => {
+            Some(Constant::Int64(x.wrapping_shl(*y as u32)))
+        }
         ("shl", Constant::UInt(x), Constant::UInt(y)) => {
             Some(Constant::UInt(x.wrapping_shl(*y as u32)))
         }
 
-        ("shr", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(i64::from(
-            (*x as i32).wrapping_shr(*y as u32),
-        ))),
+        ("shr", Constant::Int(x), Constant::Int(y)) => {
+            Some(Constant::Int(x.wrapping_shr(*y as u32)))
+        }
         ("shr", Constant::UInt(x), Constant::UInt(y)) => {
             Some(Constant::UInt(x.wrapping_shr(*y as u32)))
         }
@@ -175,9 +183,9 @@ fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Cons
         // `lshr_i32`: both operands are int32 bit patterns, the count is the
         // low 5 bits of the right operand, the result is the unsigned 32-bit
         // value (`-1 >>> 0` is 4294967295, `1 >>> 32` is 1).
-        ("lshr", Constant::Int(x), Constant::Int(y)) => Some(Constant::UInt(u64::from(
-            (*x as i32 as u32) >> (*y as u32 & 31),
-        ))),
+        ("lshr", Constant::Int(x), Constant::Int(y)) => {
+            Some(Constant::UInt(u64::from((*x as u32) >> (*y as u32 & 31))))
+        }
 
         _ => None,
     }
@@ -192,8 +200,10 @@ fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Cons
 fn fold_bitwise_absorbing(op_name: &str, known: &Constant) -> Option<Constant> {
     match (op_name, known) {
         ("and", Constant::Int(0)) => Some(Constant::Int(0)),
+        ("and", Constant::Int64(0)) => Some(Constant::Int64(0)),
         ("and", Constant::UInt(0)) => Some(Constant::UInt(0)),
         ("or", Constant::Int(-1)) => Some(Constant::Int(-1)),
+        ("or", Constant::Int64(-1)) => Some(Constant::Int64(-1)),
         _ => None,
     }
 }
@@ -201,6 +211,14 @@ fn fold_bitwise_absorbing(op_name: &str, known: &Constant) -> Option<Constant> {
 /// Try to fold a comparison of two constants.
 fn fold_cmp(kind: CmpKind, a: &Constant, b: &Constant) -> Option<Constant> {
     let result = match (a, b) {
+        (Constant::Int64(x), Constant::Int64(y)) => match kind {
+            CmpKind::Eq => x == y,
+            CmpKind::Ne => x != y,
+            CmpKind::Lt => x < y,
+            CmpKind::Le => x <= y,
+            CmpKind::Gt => x > y,
+            CmpKind::Ge => x >= y,
+        },
         (Constant::Int(x), Constant::Int(y)) => match kind {
             CmpKind::Eq => x == y,
             CmpKind::Ne => x != y,
@@ -238,29 +256,40 @@ fn fold_cmp(kind: CmpKind, a: &Constant, b: &Constant) -> Option<Constant> {
     Some(Constant::Bool(result))
 }
 
+/// The integer constant of `Type::Int(bits)` that holds the low `bits` bits of
+/// `x` as a two's-complement value (the wrap of a narrowing, the sign
+/// extension of a widening).
+///
+/// `None` for a width that has no constant (only 8, 16, 32 and 64 do).
+fn fold_int_cast(x: i64, bits: u8) -> Option<Constant> {
+    match bits {
+        64 => Some(Constant::Int64(x)),
+        8 => Some(Constant::Int(i32::from(x as i8))),
+        16 => Some(Constant::Int(i32::from(x as i16))),
+        32 => Some(Constant::Int(x as i32)),
+        _ => None,
+    }
+}
+
+/// ECMAScript `ToInt32` of a double.
+fn float_to_int32(x: f64) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    // The truncated value modulo 2^32, exact in f64 arithmetic.
+    let wrapped = x.trunc().rem_euclid(4_294_967_296.0);
+    wrapped as u32 as i32
+}
+
 /// Try to fold a cast from a constant to a target type.
 fn fold_cast(c: &Constant, ty: &Type) -> Option<Constant> {
     match (c, ty) {
         // Identity: same-type coercion is always a no-op.
         (Constant::Bool(_), Type::Bool) => Some(c.clone()),
         (Constant::String(_), Type::String) => Some(c.clone()),
-        // Same-family: truncate/widen within the stored representation.
-        (Constant::Int(x), Type::Int(bits)) => {
-            let bits = *bits as u32;
-            if bits >= 64 {
-                Some(Constant::Int(*x))
-            } else {
-                // Truncate and sign-extend from bit (bits-1).
-                let mask = (1i64 << bits) - 1;
-                let truncated = *x & mask;
-                let sign_bit = 1i64 << (bits - 1);
-                if truncated & sign_bit != 0 {
-                    Some(Constant::Int(truncated | !mask))
-                } else {
-                    Some(Constant::Int(truncated))
-                }
-            }
-        }
+        // Same-family: wrap to the target width, or widen.
+        (Constant::Int(x), Type::Int(bits)) => fold_int_cast(i64::from(*x), *bits),
+        (Constant::Int64(x), Type::Int(bits)) => fold_int_cast(*x, *bits),
         (Constant::UInt(x), Type::UInt(bits)) => {
             let bits = *bits as u32;
             if bits >= 64 {
@@ -271,17 +300,24 @@ fn fold_cast(c: &Constant, ty: &Type) -> Option<Constant> {
         }
         (Constant::Float(_), Type::Float(_)) => Some(c.clone()),
         // Cross-family conversions.
-        (Constant::Int(x), Type::Float(_)) => Some(Constant::Float(*x as f64)),
+        (Constant::Int(x), Type::Float(_)) => Some(Constant::Float(f64::from(*x))),
+        (Constant::Int64(x), Type::Float(_)) => Some(Constant::Float(*x as f64)),
         (Constant::Int(x), Type::UInt(_)) => Some(Constant::UInt(*x as u64)),
         (Constant::UInt(x), Type::Float(_)) => Some(Constant::Float(*x as f64)),
-        (Constant::UInt(x), Type::Int(_)) => Some(Constant::Int(*x as i64)),
-        (Constant::Float(x), Type::Int(_)) => Some(Constant::Int(*x as i64)),
+        (Constant::UInt(x), Type::Int(bits)) => fold_int_cast(*x as i64, *bits),
+        // A Float narrows to a 32-bit integer by ToInt32 (NaN and the
+        // infinities are 0, otherwise the truncated value modulo 2^32). Its
+        // conversion to 64 bits is not defined by the IR.
+        (Constant::Float(x), Type::Int(bits)) if *bits <= 32 => {
+            fold_int_cast(float_to_int32(*x).into(), *bits)
+        }
         (Constant::Float(x), Type::UInt(_)) => Some(Constant::UInt(*x as u64)),
         // Conversions to/from Bool: non-zero is truthy (matches GML semantics).
         (Constant::Int(x), Type::Bool) => Some(Constant::Bool(*x != 0)),
+        (Constant::Int64(x), Type::Bool) => Some(Constant::Bool(*x != 0)),
         (Constant::UInt(x), Type::Bool) => Some(Constant::Bool(*x != 0)),
         (Constant::Float(x), Type::Bool) => Some(Constant::Bool(*x != 0.0 && !x.is_nan())),
-        (Constant::Bool(b), Type::Int(_)) => Some(Constant::Int(*b as i64)),
+        (Constant::Bool(b), Type::Int(bits)) => fold_int_cast(i64::from(*b), *bits),
         (Constant::Bool(b), Type::UInt(_)) => Some(Constant::UInt(*b as u64)),
         (Constant::Bool(b), Type::Float(_)) => Some(Constant::Float(*b as u8 as f64)),
         _ => None,
@@ -410,6 +446,7 @@ fn fold_core_call(
                     let c = consts.get(a)?;
                     match c {
                         Constant::Int(x) => Some(Constant::Int(!x)),
+                        Constant::Int64(x) => Some(Constant::Int64(!x)),
                         Constant::UInt(x) => Some(Constant::UInt(!x)),
                         _ => None,
                     }
@@ -419,6 +456,7 @@ fn fold_core_call(
                 ("not", [a]) => match consts.get(a)? {
                     Constant::Bool(v) => Some(Constant::Bool(!v)),
                     Constant::Int(v) => Some(Constant::Bool(*v == 0)),
+                    Constant::Int64(v) => Some(Constant::Bool(*v == 0)),
                     Constant::UInt(v) => Some(Constant::Bool(*v == 0)),
                     Constant::Float(v) => Some(Constant::Bool(*v == 0.0)),
                     Constant::String(s) => Some(Constant::Bool(s.is_empty())),
@@ -592,6 +630,7 @@ fn is_constant_truthy(c: &Constant) -> Option<bool> {
     match c {
         Constant::Bool(b) => Some(*b),
         Constant::Int(x) => Some(*x != 0),
+        Constant::Int64(x) => Some(*x != 0),
         Constant::UInt(x) => Some(*x != 0),
         Constant::Float(x) => Some(*x != 0.0 && !x.is_nan()),
         Constant::String(s) => Some(!s.is_empty()),
@@ -772,8 +811,8 @@ mod tests {
             Visibility::Public,
             &TypeVarAllocator::new(),
         );
-        let a = fb.const_int(2, 64);
-        let b = fb.const_int(3, 64);
+        let a = fb.const_int64(2);
+        let b = fb.const_int64(3);
         let sum = fb.call(add_x, &[a, b], Type::Int(64));
         let s = fb.const_string("abc");
         let up = fb.call(string_upper, &[s], Type::String);
@@ -814,8 +853,8 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(5, 64);
-        let b = fb.const_int(10, 64);
+        let a = fb.const_int64(5);
+        let b = fb.const_int64(10);
         let cmp = fb.cmp(CmpKind::Lt, a, b);
         fb.ret(Some(cmp));
 
@@ -899,7 +938,7 @@ mod tests {
         };
         let mut fb = fb_with_registry("test", sig);
         let param = fb.param(0);
-        let one = fb.const_int(1, 64);
+        let one = fb.const_int64(1);
         let cmp = fb.cmp(CmpKind::Ge, param, one);
         let result = fb.not(cmp);
         fb.ret(Some(result));
@@ -956,9 +995,9 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let one = fb.const_int(1, 32);
-        let c31 = fb.const_int(31, 32);
-        let c32 = fb.const_int(32, 32);
+        let one = fb.const_int(1);
+        let c31 = fb.const_int(31);
+        let c32 = fb.const_int(32);
         let a = fb.shl(one, c31);
         let b = fb.shl(one, c32);
         let sum = fb.bit_or(a, b);
@@ -985,12 +1024,12 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let m1 = fb.const_int(-1, 32);
-        let m8 = fb.const_int(-8, 32);
-        let one = fb.const_int(1, 32);
-        let c0 = fb.const_int(0, 32);
-        let c28 = fb.const_int(28, 32);
-        let c32 = fb.const_int(32, 32);
+        let m1 = fb.const_int(-1);
+        let m8 = fb.const_int(-8);
+        let one = fb.const_int(1);
+        let c0 = fb.const_int(0);
+        let c28 = fb.const_int(28);
+        let c32 = fb.const_int(32);
         let a = fb.ushr(m1, c0);
         let b = fb.ushr(one, c32);
         let c = fb.ushr(m8, c28);
@@ -1084,12 +1123,12 @@ mod tests {
     fn bitwise_and() {
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Int(32),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(0xFF, 64);
-        let b = fb.const_int(0x0F, 64);
+        let a = fb.const_int(0xFF);
+        let b = fb.const_int(0x0F);
         let result = fb.bit_and(a, b);
         fb.ret(Some(result));
 
@@ -1339,7 +1378,7 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let c = fb.const_int(16777215, 64);
+        let c = fb.const_int64(16777215);
         let n = fb.not(c);
         fb.ret(Some(n));
 
@@ -1359,7 +1398,7 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let c = fb.const_int(0, 64);
+        let c = fb.const_int64(0);
         let n = fb.not(c);
         fb.ret(Some(n));
 
@@ -1379,7 +1418,7 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let c = fb.const_int(42, 64);
+        let c = fb.const_int64(42);
         let n1 = fb.not(c);
         let n2 = fb.not(n1);
         fb.ret(Some(n2));
@@ -1389,5 +1428,127 @@ mod tests {
             &find_inst_for(&func, n2).op,
             Op::Const(Constant::Bool(true))
         ));
+    }
+
+    /// Fold one instruction built by `build` over `args` and return the constant.
+    fn folded(ret: Type, build: impl FnOnce(&mut FunctionBuilder) -> ValueId) -> Constant {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: ret,
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let result = build(&mut fb);
+        fb.ret(Some(result));
+        let (func, _module) = apply_fold(fb.build());
+        match &find_inst_for(&func, result).op {
+            Op::Const(c) => c.clone(),
+            other => panic!("not folded: {other:?}"),
+        }
+    }
+
+    fn call64(fb: &mut FunctionBuilder, name: &str, args: &[ValueId]) -> ValueId {
+        fb.try_call_named(name, args, Type::Int(64)).unwrap()
+    }
+
+    /// The 64-bit builtins fold in all 64 bits, with the result an `Int64`.
+    #[test]
+    fn int64_bitwise_folds_in_64_bits() {
+        let x = 0x1234_5678_9ABC_DEF0_i64;
+        let y = 0x00FF_00FF_00FF_00FF_i64;
+        for (name, expected) in [
+            ("bitand_i64", x & y),
+            ("bitor_i64", x | y),
+            ("bitxor_i64", x ^ y),
+        ] {
+            let c = folded(Type::Int(64), |fb| {
+                let a = fb.const_int64(x);
+                let b = fb.const_int64(y);
+                call64(fb, name, &[a, b])
+            });
+            assert_eq!(c, Constant::Int64(expected), "{name}");
+        }
+        let c = folded(Type::Int(64), |fb| {
+            let a = fb.const_int64(x);
+            call64(fb, "bitnot_i64", &[a])
+        });
+        assert_eq!(c, Constant::Int64(!x));
+        // Absorbing elements keep the 64-bit type.
+        let c = folded(Type::Int(64), |fb| {
+            let zero = fb.const_int64(0);
+            let a = fb.const_int64(x);
+            call64(fb, "bitand_i64", &[a, zero])
+        });
+        assert_eq!(c, Constant::Int64(0));
+    }
+
+    /// `shl_i64` masks the count to 6 bits (a negative count too) and wraps.
+    #[test]
+    fn int64_shl_masks_the_count_and_wraps() {
+        for (value, count, expected) in [
+            (1_i64, 63_i64, i64::MIN),
+            (1, 64, 1),
+            (1, -1, i64::MIN),
+            (3, 62, 3_i64.wrapping_shl(62)),
+            (1, 40, 1 << 40),
+        ] {
+            let c = folded(Type::Int(64), |fb| {
+                let a = fb.const_int64(value);
+                let b = fb.const_int64(count);
+                call64(fb, "shl_i64", &[a, b])
+            });
+            assert_eq!(c, Constant::Int64(expected), "{value} << {count}");
+        }
+    }
+
+    /// Conversions between the integer widths wrap to the target width.
+    #[test]
+    fn integer_casts_wrap_to_the_target_width() {
+        let cast = |c: Constant, ty: Type| fold_cast(&c, &ty);
+        assert_eq!(
+            cast(Constant::Int(-1), Type::Int(64)),
+            Some(Constant::Int64(-1))
+        );
+        assert_eq!(
+            cast(Constant::Int64(0x1_8000_0000), Type::Int(32)),
+            Some(Constant::Int(i32::MIN))
+        );
+        assert_eq!(
+            cast(Constant::Int64(0x1_0000_0001), Type::Int(32)),
+            Some(Constant::Int(1))
+        );
+        assert_eq!(
+            cast(Constant::Int(0x1_8000_i32), Type::Int(16)),
+            Some(Constant::Int(i32::from(0x1_8000_i32 as i16)))
+        );
+        assert_eq!(
+            cast(Constant::Int64(i64::MAX), Type::Float(64)),
+            Some(Constant::Float(i64::MAX as f64))
+        );
+        assert_eq!(
+            cast(Constant::Int64(0), Type::Bool),
+            Some(Constant::Bool(false))
+        );
+        // A Float narrows by ToInt32; its conversion to 64 bits is undefined.
+        assert_eq!(
+            cast(Constant::Float(3_000_000_000.0), Type::Int(32)),
+            Some(Constant::Int(-1_294_967_296))
+        );
+        assert_eq!(
+            cast(Constant::Float(f64::NAN), Type::Int(32)),
+            Some(Constant::Int(0))
+        );
+        assert_eq!(
+            cast(Constant::Float(-1.9), Type::Int(32)),
+            Some(Constant::Int(-1))
+        );
+        assert_eq!(cast(Constant::Float(1.0), Type::Int(64)), None);
+    }
+
+    /// `Constant::Int` is a 32-bit and `Constant::Int64` a 64-bit integer.
+    #[test]
+    fn integer_constants_have_their_width_as_type() {
+        assert_eq!(Constant::Int(1).ty(), Type::Int(32));
+        assert_eq!(Constant::Int64(1).ty(), Type::Int(64));
     }
 }

@@ -91,6 +91,8 @@ pub enum JsExpr {
     /// Type cast: `expr as Type`.
     Cast {
         expr: Box<JsExpr>,
+        /// The type of `expr`.
+        from: Type,
         ty: Type,
         kind: CastKind,
     },

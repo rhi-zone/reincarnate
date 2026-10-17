@@ -69,7 +69,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("gen", sig, Visibility::Public, &TypeVarAllocator::new());
         for i in 0..yields {
-            let v = fb.const_int(i as i64, 64);
+            let v = fb.const_int64(i as i64);
             let _ = fb.yield_(Some(v), Type::Value);
         }
         fb.ret(None);

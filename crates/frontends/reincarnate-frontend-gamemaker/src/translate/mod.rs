@@ -1113,7 +1113,8 @@ fn run_translation_loop(
                 if instance_class.is_none() {
                     let target_const = fb.try_resolve_const(target_obj);
                     let target_i64 = target_const.as_ref().and_then(|c| match c {
-                        Constant::Int(n) => Some(*n),
+                        Constant::Int(n) => Some(i64::from(*n)),
+                        Constant::Int64(n) => Some(*n),
                         Constant::Float(f) => {
                             let i = *f as i64;
                             if i as f64 == *f {

@@ -285,10 +285,12 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
 
         Expr::Cast {
             expr: inner,
+            from,
             ty,
             kind,
         } => JsExpr::Cast {
             expr: Box::new(lower_expr(inner, ctx)?),
+            from: from.clone(),
             ty: ty.clone(),
             kind: *kind,
         },
@@ -632,6 +634,41 @@ fn lower_builtin_opt(
         "bitand_i32" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
         "bitor_i32" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
         "bitxor_i32" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
+
+        // --- 64-bit bitwise (bigint operands) ---
+        // `&`, `|`, `^` and `~` on two in-range signed bigints stay in the
+        // signed 64-bit range, so they need no wrapping.
+        "bitand_i64" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
+        "bitor_i64" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
+        "bitxor_i64" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
+        "bitnot_i64" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),
+        // `BigInt.asIntN(64, a << (count & 63n))`: a bigint shift does not
+        // wrap, so the result is wrapped to 64 bits, and the count is the low
+        // 6 bits of the right operand (a bigint is two's complement for `&`,
+        // so a negative count is masked too).
+        "shl_i64" => {
+            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
+            let masked = JsExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(count),
+                rhs: Box::new(JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::Int64(63),
+                )),
+            };
+            let shifted = JsExpr::Binary {
+                op: BinOp::Shl,
+                lhs: Box::new(value),
+                rhs: Box::new(masked),
+            };
+            Some(JsExpr::Call {
+                callee: Box::new(build_dotted_path("BigInt.asIntN")),
+                args: vec![
+                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
+                    shifted,
+                ],
+            })
+        }
 
         // --- Unary ops ---
         "neg_f64" => Some(unary_op(op_name, UnaryOp::Neg, args, ctx)?),

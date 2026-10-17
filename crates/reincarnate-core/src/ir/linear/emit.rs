@@ -611,17 +611,16 @@ impl<'a> EmitCtx<'a> {
             },
 
             Op::Cast(v, ty, kind) => {
-                if self
-                    .func
-                    .value_types
-                    .get(*v)
-                    .map(|t| t == ty)
-                    .unwrap_or(false)
-                {
+                // Every value a function uses has a recorded type (the builder
+                // records one when it creates the value).
+                let from = &self.func.value_types[*v];
+                if from == ty {
                     self.build_val(*v)
                 } else {
+                    let from = from.clone();
                     Expr::Cast {
                         expr: Box::new(self.build_val(*v)),
+                        from,
                         ty: ty.clone(),
                         kind: *kind,
                     }

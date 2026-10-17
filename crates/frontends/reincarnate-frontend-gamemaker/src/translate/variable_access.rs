@@ -22,7 +22,8 @@ use super::{
 /// both forms so that downstream pattern-matching is forward-compatible.
 fn const_as_i64(c: &Constant) -> Option<i64> {
     match c {
-        Constant::Int(n) => Some(*n),
+        Constant::Int(n) => Some(i64::from(*n)),
+        Constant::Int64(n) => Some(*n),
         Constant::Float(f) => {
             let i = *f as i64;
             if i as f64 == *f {
@@ -33,6 +34,27 @@ fn const_as_i64(c: &Constant) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+/// The constant that stands for an instance or object index of a variable
+/// access.
+///
+/// The index is a selector the instruction encodes (the instruction's 16-bit
+/// instance field, or an object index of the OBJT chunk), not a GML value, so
+/// it is a 32-bit integer; one outside that range does not occur in a
+/// well-formed data file and is refused.
+fn const_instance_id(
+    fb: &mut FunctionBuilder,
+    id: i64,
+    inst: &Instruction,
+) -> Result<ValueId, String> {
+    let id = i32::try_from(id).map_err(|_| {
+        format!(
+            "{:#x}: instance or object index {id} does not fit in 32 bits",
+            inst.offset
+        )
+    })?;
+    Ok(fb.const_int(id))
 }
 
 /// The name of the function a `Push` refers to, when the instruction's own
@@ -93,7 +115,7 @@ pub(super) fn translate_push(
             }
             stack.push(fb.const_float(*v as f64));
         }
-        Operand::Int64(v) => stack.push(fb.const_int(*v, 64)),
+        Operand::Int64(v) => stack.push(fb.const_int64(*v)),
         Operand::Double(v) => stack.push(fb.const_float(*v)),
         Operand::Float(v) => stack.push(fb.const_float(*v as f64)),
         Operand::Bool(v) => stack.push(fb.const_bool(*v)), // Push.Bool: valid per spec, not emitted by real GML compilers
@@ -170,7 +192,7 @@ pub(super) fn translate_push_variable(
                 let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                     fb.const_string(name)
                 } else {
-                    fb.const_int(obj_idx, 64)
+                    const_instance_id(fb, obj_idx, inst)?
                 };
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
@@ -222,7 +244,7 @@ pub(super) fn translate_push_variable(
         let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
             fb.const_string(name)
         } else {
-            fb.const_int(instance as i64, 64)
+            const_instance_id(fb, instance as i64, inst)?
         };
         let name_val = fb.const_string(&var_name);
         let args: Vec<ValueId> = if is_scalar {
@@ -345,7 +367,7 @@ pub(super) fn translate_push_variable(
                 let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                     fb.const_string(name)
                 } else {
-                    fb.const_int(obj_idx, 64)
+                    const_instance_id(fb, obj_idx, inst)?
                 };
                 let name_val = fb.const_string(&var_name);
                 let args: Vec<ValueId> = if is_scalar {
@@ -381,7 +403,7 @@ pub(super) fn translate_push_variable(
             let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
                 fb.const_string(name)
             } else {
-                fb.const_int(instance as i64, 64)
+                const_instance_id(fb, instance as i64, inst)?
             };
             let name_val = fb.const_string(&var_name);
             let args: Vec<ValueId> = if is_scalar {
@@ -485,7 +507,8 @@ pub(super) fn translate_push_variable(
                 let val = match constant {
                     Constant::Null => fb.const_null(),
                     Constant::Bool(b) => fb.const_bool(b),
-                    Constant::Int(n) => fb.const_int(n, 64),
+                    Constant::Int(n) => fb.const_int(n),
+                    Constant::Int64(n) => fb.const_int64(n),
                     Constant::UInt(n) => fb.const_uint(n),
                     Constant::Float(f) => fb.const_float(f),
                     Constant::String(s) => fb.const_string(s),
@@ -603,7 +626,7 @@ pub(super) fn translate_push_variable(
                     let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                         fb.const_string(name)
                     } else {
-                        fb.const_int(obj_idx, 64)
+                        const_instance_id(fb, obj_idx, inst)?
                     };
                     let name_val = fb.const_string(&var_name);
                     let ty = fb.fresh_var();
@@ -675,7 +698,7 @@ pub(super) fn translate_push_variable(
                 let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
                     fb.const_string(name)
                 } else {
-                    fb.const_int(instance as i64, 64)
+                    const_instance_id(fb, instance as i64, inst)?
                 };
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
@@ -817,7 +840,7 @@ pub(super) fn translate_pop(
                     let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                         fb.const_string(name)
                     } else {
-                        fb.const_int(obj_idx, 64)
+                        const_instance_id(fb, obj_idx, inst)?
                     };
                     let name_val = fb.const_string(&var_name);
                     fb.try_call_named(
@@ -909,7 +932,7 @@ pub(super) fn translate_pop(
                         }
                     } else {
                         // No self param (e.g. room creation code): use setField syscall.
-                        let self_id = fb.const_int(-1, 64);
+                        let self_id = fb.const_int(-1);
                         let name_val = fb.const_string(&var_name);
                         let args: Vec<ValueId> = if is_scalar {
                             vec![rt_val, self_id, name_val, value]
@@ -924,7 +947,7 @@ pub(super) fn translate_pop(
                     let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                         fb.const_string(name)
                     } else {
-                        fb.const_int(obj_idx, 64)
+                        const_instance_id(fb, obj_idx, inst)?
                     };
                     let name_val = fb.const_string(&var_name);
                     let args: Vec<ValueId> = if is_scalar {
@@ -952,7 +975,7 @@ pub(super) fn translate_pop(
                 let obj_id = if let Some(name) = ctx.obj_names.get(*instance as usize) {
                     fb.const_string(name)
                 } else {
-                    fb.const_int(*instance as i64, 64)
+                    const_instance_id(fb, *instance as i64, inst)?
                 };
                 let name_val = fb.const_string(&var_name);
                 let args: Vec<ValueId> = if is_scalar {
@@ -1094,7 +1117,7 @@ pub(super) fn translate_pop(
                         let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
                             fb.const_string(name)
                         } else {
-                            fb.const_int(obj_idx, 64)
+                            const_instance_id(fb, obj_idx, inst)?
                         };
                         let name_val = fb.const_string(&var_name);
                         fb.try_call_named(
@@ -1127,7 +1150,7 @@ pub(super) fn translate_pop(
                     let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
                         fb.const_string(name)
                     } else {
-                        fb.const_int(instance as i64, 64)
+                        const_instance_id(fb, instance as i64, inst)?
                     };
                     let name_val = fb.const_string(&var_name);
                     fb.try_call_named(

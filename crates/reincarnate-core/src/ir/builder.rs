@@ -384,8 +384,18 @@ impl FunctionBuilder {
         self.emit(Op::Const(c), ty)
     }
 
-    pub fn const_int(&mut self, value: i64, bits: u8) -> ValueId {
-        self.emit(Op::Const(Constant::Int(value)), Type::Int(bits))
+    /// A 32-bit integer constant (`Type::Int(32)`).
+    pub fn const_int(&mut self, value: i32) -> ValueId {
+        let c = Constant::Int(value);
+        let ty = c.ty();
+        self.emit(Op::Const(c), ty)
+    }
+
+    /// A 64-bit integer constant (`Type::Int(64)`).
+    pub fn const_int64(&mut self, value: i64) -> ValueId {
+        let c = Constant::Int64(value);
+        let ty = c.ty();
+        self.emit(Op::Const(c), ty)
     }
 
     pub fn const_uint(&mut self, value: u64) -> ValueId {
@@ -1273,7 +1283,7 @@ mod tests {
         let (bad, _) = fb.create_block_with_params(&[Type::Float(64)]);
         let c = fb.const_bool(true);
         assert!(fb.br_if(c, ok, &[], bad, &[]).is_err());
-        let v = fb.const_int(0, 32);
+        let v = fb.const_int(0);
         assert!(fb
             .switch(v, vec![(Constant::Int(0), bad, vec![])], (ok, vec![]))
             .is_err());
@@ -1481,8 +1491,8 @@ mod tests {
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
-        let a = fb.const_int(1, 32);
-        let b = fb.const_int(2, 32);
+        let a = fb.const_int(1);
+        let b = fb.const_int(2);
         assert!(matches!(
             fb.add(a, b),
             Err(crate::error::CoreError::UnsupportedOperandType { .. })
