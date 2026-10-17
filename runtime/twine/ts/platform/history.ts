@@ -21,12 +21,6 @@ export interface HistoryStrategy {
   titles(): string[];
   /** Count how many times a passage appears in history. */
   countVisits(title: string): number;
-  /** Check if a passage has ever been visited (across all history, including popped). */
-  hasVisited(title: string): boolean;
-  /** Forget the n most recent undos. -1 forgets all (keep only current). */
-  forgetUndos(n: number): void;
-  /** Clear the visited set. */
-  forgetVisits(): void;
 }
 
 /** JSON.stringify that refuses values the JSON round trip would silently
@@ -65,11 +59,9 @@ interface Moment {
 // HANDWRITTEN
 export function snapshotHistory(): HistoryStrategy {
   const history: Moment[] = [];
-  const visited = new Set<string>();
 
   return {
     push(title: string, vars: Record<string, any>) {
-      visited.add(title);
       history.push({
         title,
         variables: cloneStrict(vars),
@@ -104,28 +96,6 @@ export function snapshotHistory(): HistoryStrategy {
       }
       return count;
     },
-
-    hasVisited(title: string): boolean {
-      return visited.has(title);
-    },
-
-    forgetUndos(n: number): void {
-      if (n < -1) throw new Error(`[platform] forgetUndos(${n}) is not defined (only -1 and non-negative counts)`);
-      if (n < 0) {
-        if (history.length > 1) {
-          const current = history[history.length - 1]!;
-          history.length = 0;
-          history.push(current);
-        }
-      } else {
-        const keep = Math.max(1, history.length - n);
-        history.splice(0, history.length - keep);
-      }
-    },
-
-    forgetVisits(): void {
-      visited.clear();
-    },
   };
 }
 
@@ -143,13 +113,11 @@ interface Diff {
 export function diffHistory(): HistoryStrategy {
   // The first moment is a full snapshot; subsequent moments store diffs.
   const history: Array<{ title: string; snapshot?: Record<string, any>; diff?: Diff }> = [];
-  const visited = new Set<string>();
   // Cache of the current variables state (the latest snapshot, with all diffs applied).
   let currentVars: Record<string, any> = {};
 
   return {
     push(title: string, vars: Record<string, any>) {
-      visited.add(title);
       if (history.length === 0) {
         // First moment — full snapshot
         currentVars = cloneStrict(vars);
@@ -229,25 +197,6 @@ export function diffHistory(): HistoryStrategy {
         if (m.title === title) count++;
       }
       return count;
-    },
-
-    hasVisited(title: string): boolean {
-      return visited.has(title);
-    },
-
-    forgetUndos(n: number): void {
-      if (n < -1) throw new Error(`[platform] forgetUndos(${n}) is not defined (only -1 and non-negative counts)`);
-      if (n >= 0) throw new Error("[platform] diffHistory.forgetUndos(n >= 0) is not implemented");
-      if (history.length > 1) {
-        // Collapse to a single snapshot of current state
-        const current = history[history.length - 1]!;
-        history.length = 0;
-        history.push({ title: current.title, snapshot: cloneStrict(currentVars) });
-      }
-    },
-
-    forgetVisits(): void {
-      visited.clear();
     },
   };
 }

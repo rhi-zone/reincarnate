@@ -7,7 +7,6 @@
     "SugarCube.Engine": { "path": "sugarcube/engine", "stateful": true },
     "SugarCube.Audio": { "path": "sugarcube/audio", "stateful": true },
     "SugarCube.DOM": { "path": "sugarcube/dom", "stateful": true },
-    "SugarCube.Input": { "path": "sugarcube/input", "stateful": true },
     "SugarCube.Widget": { "path": "sugarcube/widget", "stateful": true }
   },
   "runtime_type": {
@@ -18,8 +17,7 @@
     "imports": [{ "names": ["createSugarCubeRuntime"], "path": "sugarcube/runtime" }],
     "entry": "const _rt = createSugarCubeRuntime();\n{userScripts}\n_rt.start({passages}, {startPassage}, {passageTags}, { persistence: {persistence} });",
     "dependencies": {
-      "jquery": "3.6.0",
-      "keybinds": "github:pterror/keybinds"
+      "jquery": "3.6.0"
     },
     "dev_dependencies": {
       "@types/jquery": "^3.5.0"

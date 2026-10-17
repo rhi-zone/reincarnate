@@ -1227,25 +1227,18 @@ impl TranslateCtx {
         var: &str,
         filter: Option<&Expr>,
         predicate: bool,
-        with_pos: bool,
     ) -> ValueId {
         let cb_name = self.make_callback_name("lambda");
 
         self.refuse_outer_temps();
 
         // --- 2. Build the closure FunctionBuilder ---
-        // Only include the position param for macros that actually pass it (e.g. `altered`).
-        // For key-extractor lambdas (`sorted-by`) and filter lambdas (`find`, `some-pass`, etc.),
-        // the caller only passes the item.
+        // The caller passes only the item, to key-extractor lambdas (`sorted-by`) and
+        // filter lambdas (`find`, `some-pass`, etc.) alike.
         let param_ty = self.fb.fresh_var();
         let return_ty = self.fb.fresh_var();
-        let params = if with_pos {
-            vec![param_ty.clone(), self.fb.fresh_var()]
-        } else {
-            vec![param_ty.clone()]
-        };
         let sig = FunctionSig {
-            params,
+            params: vec![param_ty.clone()],
             return_ty,
             defaults: vec![],
             has_rest_param: false,
@@ -1264,16 +1257,6 @@ impl TranslateCtx {
         self.fb.name_value(alloc, format!("_{var}"));
         self.fb.store(alloc, item_param);
         self.temp_vars.insert(var.to_string(), alloc);
-
-        // Bind `pos` to the 1-based position parameter so `pos` inside the body resolves.
-        if with_pos {
-            let pos_param = self.fb.param(1);
-            let pos_ty = self.fb.fresh_var();
-            let pos_alloc = self.fb.alloc(pos_ty);
-            self.fb.name_value(pos_alloc, "_pos".to_string());
-            self.fb.store(pos_alloc, pos_param);
-            self.temp_vars.insert("pos".to_string(), pos_alloc);
-        }
 
         let result = if let Some(filter_expr) = filter {
             self.lower_expr(filter_expr)
@@ -1364,17 +1347,15 @@ impl TranslateCtx {
             .map(|a| self.lower_expr(a))
             .collect();
 
-        // `altered` passes `(item, pos)` to the lambda; all other ops pass only `(item)`.
-        let with_pos = name == "altered";
         // A lambda without a `where`/`via` clause matches every item for these ops.
         let predicate = matches!(name, "find" | "somepass" | "allpass" | "nonepass" | "count");
 
         let pred_val = match args.first() {
             Some(pred_expr) => {
                 if let ExprKind::Lambda { var, filter } = &pred_expr.kind {
-                    self.build_lambda_callback(var, filter.as_deref(), predicate, with_pos)
+                    self.build_lambda_callback(var, filter.as_deref(), predicate)
                 } else if let ExprKind::ViaLambda(body) = &pred_expr.kind {
-                    self.build_lambda_callback("it", Some(body), predicate, with_pos)
+                    self.build_lambda_callback("it", Some(body), predicate)
                 } else {
                     self.lower_expr(pred_expr)
                 }
@@ -2109,16 +2090,6 @@ impl TranslateCtx {
                         let ty = self.fb.fresh_var();
                         self.fb.system_call("Harlowe.State", "turns", &[], ty)
                     }
-                    // `pos` — position inside a lambda that is passed one. Bound in
-                    // temp_vars as "pos" by `build_lambda_callback`.
-                    "pos" => {
-                        if let Some(&alloc) = self.temp_vars.get("pos") {
-                            let ty = self.fb.fresh_var();
-                            self.fb.load(alloc, ty)
-                        } else {
-                            self.unhandled("`pos` outside a lambda that is passed a position")
-                        }
-                    }
                     _ => self.unhandled(format!("bareword `{name}`")),
                 }
             }
@@ -2168,12 +2139,11 @@ impl TranslateCtx {
             // Lambda in a context other than a collection op's first argument
             // (which `lower_predicate_collection_op` handles): `(item) => filter_expr`.
             ExprKind::Lambda { var, filter } => {
-                // No positional index available (`with_pos: false`).
-                self.build_lambda_callback(var, filter.as_deref(), false, false)
+                self.build_lambda_callback(var, filter.as_deref(), false)
             }
             ExprKind::ViaLambda(body) => {
                 // `via expr` — key-extractor lambda: `(it) => expr`. No position param.
-                self.build_lambda_callback("it", Some(body), false, false)
+                self.build_lambda_callback("it", Some(body), false)
             }
             ExprKind::FoldLambda {
                 item_var,
