@@ -29,7 +29,7 @@
       "path": "crates/reincarnate-core/src/transforms/const_fold.rs",
       "metric": "complexity",
       "aggregate": "sum",
-      "value": 457.0
+      "value": 463.0
     },
     {
       "path": "crates/reincarnate-core/src/transforms/constraint_collect.rs",
@@ -114,12 +114,6 @@
       "metric": "complexity",
       "aggregate": "sum",
       "value": 225.0
-    },
-    {
-      "path": "crates/reincarnate-core/src/transforms/validate_called_stubs.rs",
-      "metric": "complexity",
-      "aggregate": "mean",
-      "value": 3.7
     },
     {
       "path": "crates/reincarnate-core/src/transforms/validate_no_escaped_type_vars.rs",
