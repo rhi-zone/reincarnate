@@ -8,7 +8,6 @@ Frontend: `crates/frontends/reincarnate-frontend-twine/src/harlowe/`. Runtime: `
 - Passages tagged `Twine.private` or `annotation` are skipped.
 - Parse errors are printed as warnings and the passage is still translated.
 - The story's `user_scripts` are not read by `extract_harlowe` (they are read only by the SugarCube path).
-- Passage source strings for `(source:)` are embedded according to the `source_strings` option (`always`, `gamewide` (default), `conservative`, `never`).
 - The `hal_audio` option (default `true`) enables reading the `hal.tracks` and `hal.config` passages (Harlowe Audio Library setup); they are turned into a `__user_script_hal_init` function of `Harlowe.Audio.configure` / `define_track` calls.
 - Passages with the `storylet` macro get a condition function registered with `add_passage_storylet`.
 - The format CSS and the user stylesheets are emitted as stylesheet assets.

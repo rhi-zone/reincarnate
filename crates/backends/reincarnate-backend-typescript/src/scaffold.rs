@@ -235,27 +235,6 @@ fn build_passage_tags(modules: &[Module]) -> String {
     }
 }
 
-/// Build passage source map: `{ "Name": "source text", ... }`.
-fn build_passage_sources(modules: &[Module]) -> String {
-    let mut entries = Vec::new();
-    for module in modules {
-        for (display_name, source) in &module.passage_sources {
-            let key = display_name.replace('\\', "\\\\").replace('"', "\\\"");
-            let val = source
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r");
-            entries.push(format!("  \"{key}\": \"{val}\""));
-        }
-    }
-    if entries.is_empty() {
-        "{}".to_string()
-    } else {
-        format!("{{\n{}\n}}", entries.join(",\n"))
-    }
-}
-
 /// Find the root class name from `EntryPoint::ConstructClass` metadata.
 ///
 /// Returns the sanitized short class name (e.g. "CoC"). It is an error if no
@@ -439,7 +418,6 @@ fn generate_main(
         let class_list = class_names.join(", ");
         let passage_map = build_passage_map(modules)?;
         let passage_tags = build_passage_tags(modules);
-        let passage_sources = build_passage_sources(modules);
         let start_passage = if entry.contains("{startPassage}") {
             find_start_passage(modules)?
         } else {
@@ -454,7 +432,6 @@ fn generate_main(
             .replace("{classes}", &class_list)
             .replace("{passages}", &passage_map)
             .replace("{passageTags}", &passage_tags)
-            .replace("{passageSources}", &passage_sources)
             .replace("{startPassage}", &start_passage)
             .replace("{rootClass}", &root_class);
         let _ = writeln!(out, "{}", expanded);

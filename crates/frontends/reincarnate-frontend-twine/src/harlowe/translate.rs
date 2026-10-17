@@ -720,8 +720,7 @@ impl TranslateCtx {
                 self.emit_live(mac);
             }
             "stop" => {
-                self.fb
-                    .system_call("Harlowe.H", "requestStop", &[], Type::Void);
+                self.unhandled_macro(mac, "has no lowering");
             }
 
             // Value macros — print result
@@ -859,11 +858,7 @@ impl TranslateCtx {
 
             "live" => Some(self.lower_live_as_value(mac)),
 
-            "stop" => {
-                self.fb
-                    .system_call("Harlowe.H", "requestStop", &[], Type::Void);
-                None
-            }
+            "stop" => Some(self.unhandled_macro(mac, "has no lowering")),
 
             "str" | "string" | "num" | "number" | "random" | "either" | "a" | "array" | "dm"
             | "datamap" | "ds" | "dataset" => Some(self.lower_value_macro_as_value(mac)),

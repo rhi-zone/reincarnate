@@ -1160,10 +1160,6 @@ impl ModuleBuilder {
         }
     }
 
-    pub fn add_passage_source(&mut self, display_name: String, source: String) {
-        self.module.passage_sources.insert(display_name, source);
-    }
-
     pub fn build(self) -> Module {
         let mut module = self.module;
         // All structs are already registered in `module.types` by `add_struct`.

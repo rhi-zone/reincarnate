@@ -24,31 +24,18 @@ export interface PassageInfo {
 // HANDWRITTEN
 export class HarloweEngine {
   private rt: HarloweRuntime;
-  /** Map from passage name to its raw source text, for `(passage:)'s source`. */
-  passageSources: Map<string, string> = new Map();
 
   constructor(rt: HarloweRuntime) {
     this.rt = rt;
   }
 
-  /** Passage info whose `source` throws when read for a passage with no recorded source
-   *  (sources are only emitted when the compile mode asks for them). */
+  /** Passage info whose `source` throws when read: no passage source is recorded. */
   private passageInfo(name: string, tags: string[]): PassageInfo {
-    const sourceOf = (n: string) => this.sourceOf(n);
     return {
       name,
-      get source() { return sourceOf(name); },
+      get source(): string { throw new Error(`[harlowe] no source recorded for passage "${name}"`); },
       tags,
     };
-  }
-
-  /** Raw source of a passage; a passage with no recorded source is an error. */
-  private sourceOf(name: string): string {
-    const src = this.passageSources.get(name);
-    if (src === undefined) {
-      throw new Error(`[harlowe] no source recorded for passage "${name}"`);
-    }
-    return src;
   }
 
   // --- Changers ---

@@ -272,9 +272,6 @@ export class HarloweContext {
   /** Depart transition set by (transition-depart:) changers during this render. */
   departTransition?: { name: string };
 
-  /** When true, signals the enclosing (live:) interval to stop. */
-  stopLive = false;
-
   constructor(container: Element | DocumentFragment, rt: HarloweRuntime, doc?: DocumentFactory) {
     this.containerStack = [container];
     this.rt = rt;
@@ -490,12 +487,5 @@ export class HarloweContext {
   }
   hoverStyle(v: Changer, ...children: Child[]): Node {
     return this.styled({ name: "hover-style", args: [v] }, ...children);
-  }
-
-  // --- Control flow ---
-
-  /** Signal the enclosing (live:) interval to stop after this tick. */
-  requestStop(): void {
-    this.stopLive = true;
   }
 }

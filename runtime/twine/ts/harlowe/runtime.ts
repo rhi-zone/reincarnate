@@ -40,7 +40,7 @@ export class HarloweRuntime {
     _passageMap: Record<string, PassageFn>,
     _startPassage: string,
     _tagMap?: Record<string, string[]>,
-    _opts?: { root?: RenderRoot; sourceMap?: Record<string, string> | undefined },
+    _opts?: { root?: RenderRoot },
   ): never {
     throw new Error("[harlowe] starting is not supported: Harlowe resumes its session from sessionStorage on later loads in the same tab, which this runtime does not implement");
   }
