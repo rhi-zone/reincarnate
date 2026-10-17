@@ -17,118 +17,65 @@ use crate::js_ast::{BinOp, UnaryOp};
 
 use crate::emit::sanitize_ident;
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
-use crate::types::{ts_type, ts_type_id, ts_type_with_module};
+use crate::types::{ts_type_id, ts_type_with_module};
 
-thread_local! {
-    /// When true, bare `return;` is printed as `return undefined;` to satisfy
+/// Per-call printing context, created by `print_function` / `print_class_method`
+/// and passed to every helper that prints a type or an identifier.
+struct Printer<'a> {
+    /// Resolves `Instance(id)` to its short name at print time.
+    module_types: &'a PrimaryMap<TypeId, TypeDecl>,
+    /// When set, bare `return;` is printed as `return undefined;` to satisfy
     /// `noImplicitReturns` in non-void functions (AS3 `returnvoid` in typed functions).
-    static BARE_RETURN_UNDEFINED: Cell<bool> = const { Cell::new(false) };
-
-    /// Pointer to the current `module_types` map, set around each call to
-    /// `print_function` / `print_class_method` by a [`ModuleTypesScope`].  All
-    /// internal helpers use `print_type` (which reads this) instead of calling
-    /// `ts_type` directly, so `Instance(id)` is resolved to its short name at
-    /// print time.
-    ///
-    /// # Safety
-    /// The pointer is only ever written by [`ModuleTypesScope`], which is
-    /// private to this module and never leaked. The scope carries the lifetime
-    /// of the `&PrimaryMap` it was built from, so that borrow lasts at least
-    /// as long as the scope, and dropping the scope restores the previous
-    /// pointer (null at the outermost level). Scopes nest strictly (they are
-    /// locals dropped in reverse order), so every pointer a reader sees is the
-    /// innermost live scope's, which points at a map that is still borrowed.
-    static MODULE_TYPES: Cell<*const PrimaryMap<TypeId, TypeDecl>> =
-        const { Cell::new(std::ptr::null()) };
-
-    /// The first type-printing error of the current `print_function` /
-    /// `print_class_method` call. The expression printers build `String`s and
-    /// have no error channel; a type that cannot be printed records its error
-    /// here, prints as nothing, and the entry point returns the error (the
-    /// output is then discarded).
-    static PRINT_ERROR: RefCell<Option<CoreError>> = const { RefCell::new(None) };
+    bare_return_undefined: Cell<bool>,
+    /// The first type-printing error of this call. The expression printers
+    /// build `String`s and have no error channel; a type that cannot be printed
+    /// records its error here, prints as nothing, and the entry point returns
+    /// the error (the output is then discarded).
+    error: RefCell<Option<CoreError>>,
 }
 
-/// Sets [`MODULE_TYPES`] for the duration of one print call, clears any
-/// pending [`PRINT_ERROR`] on entry, and restores the previous pointer on drop.
-struct ModuleTypesScope<'a> {
-    previous: *const PrimaryMap<TypeId, TypeDecl>,
-    /// Ties the scope to the borrow of the map its pointer was made from.
-    _borrow: std::marker::PhantomData<&'a PrimaryMap<TypeId, TypeDecl>>,
-}
-
-impl<'a> ModuleTypesScope<'a> {
-    fn enter(module_types: &'a PrimaryMap<TypeId, TypeDecl>) -> Self {
-        let previous = MODULE_TYPES.with(|cell| cell.replace(module_types as *const _));
-        PRINT_ERROR.with(|e| *e.borrow_mut() = None);
+impl<'a> Printer<'a> {
+    fn new(module_types: &'a PrimaryMap<TypeId, TypeDecl>) -> Self {
         Self {
-            previous,
-            _borrow: std::marker::PhantomData,
+            module_types,
+            bare_return_undefined: Cell::new(false),
+            error: RefCell::new(None),
         }
     }
 
     /// The error recorded while printing, if any.
-    fn finish(self) -> Result<(), CoreError> {
-        match PRINT_ERROR.with(|e| e.borrow_mut().take()) {
+    fn finish(&self) -> Result<(), CoreError> {
+        match self.error.borrow_mut().take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
 }
 
-impl Drop for ModuleTypesScope<'_> {
-    fn drop(&mut self) {
-        MODULE_TYPES.with(|cell| cell.set(self.previous));
-        BARE_RETURN_UNDEFINED.set(false);
-    }
-}
-
 /// Sanitize a name into an identifier; an unsanitizable name records the error
 /// (the first one wins) and prints nothing.
-fn ident(name: &str) -> String {
-    sanitize_ident(name).unwrap_or_else(print_failed)
+fn ident(cx: &Printer<'_>, name: &str) -> String {
+    sanitize_ident(name).unwrap_or_else(|e| print_failed(cx, e))
 }
 
 /// Record a type-printing error (the first one wins) and print nothing.
-fn print_failed(e: CoreError) -> String {
-    PRINT_ERROR.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(e);
-        }
-    });
+fn print_failed(cx: &Printer<'_>, e: CoreError) -> String {
+    let mut slot = cx.error.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(e);
+    }
     String::new()
 }
 
-/// Format an IR `Type` for TypeScript output, resolving `Instance(id)` via the
-/// thread-local `module_types` set by `print_function` / `print_class_method`.
-fn print_type(ty: &Type) -> String {
-    MODULE_TYPES.with(|cell| {
-        let ptr = cell.get();
-        let printed = if ptr.is_null() {
-            ts_type(ty)
-        } else {
-            // SAFETY: pointer is set from a `&PrimaryMap` that outlives the call.
-            let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-            ts_type_with_module(ty, module_types)
-        };
-        printed.unwrap_or_else(print_failed)
-    })
+/// Format an IR `Type` for TypeScript output, resolving `Instance(id)` via
+/// the context's `module_types`.
+fn print_type(cx: &Printer<'_>, ty: &Type) -> String {
+    ts_type_with_module(ty, cx.module_types).unwrap_or_else(|e| print_failed(cx, e))
 }
 
-/// Format a `TypeId` to its short TypeScript name via thread-local `module_types`.
-fn print_type_id(id: TypeId) -> String {
-    MODULE_TYPES.with(|cell| {
-        let ptr = cell.get();
-        if ptr.is_null() {
-            return print_failed(CoreError::Project(format!(
-                "Instance({id:?}) printed with no module_types set"
-            )));
-        }
-        // SAFETY: pointer is set from a `&PrimaryMap` that outlives the call.
-        let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-        ts_type_id(id, module_types).unwrap_or_else(print_failed)
-    })
+/// Format a `TypeId` to its short TypeScript name via the context's `module_types`.
+fn print_type_id(cx: &Printer<'_>, id: TypeId) -> String {
+    ts_type_id(id, cx.module_types).unwrap_or_else(|e| print_failed(cx, e))
 }
 
 /// Unwrap nested `Cast(x, T, Coerce)` when the inner is also a Coerce to the
@@ -281,8 +228,8 @@ fn has_bare_return(stmts: &[JsStmt]) -> bool {
 /// If the function has a concrete non-void return type but also contains bare
 /// `return;` statements, the type is widened to `T | undefined` to satisfy
 /// `noImplicitReturns`. (AS3 functions can `returnvoid` from typed functions.)
-fn effective_return_type(js: &JsFunction) -> (String, bool) {
-    let ret_ty = print_type(&js.return_ty);
+fn effective_return_type(cx: &Printer<'_>, js: &JsFunction) -> (String, bool) {
+    let ret_ty = print_type(cx, &js.return_ty);
     let needs_undefined =
         !matches!(js.return_ty, Type::Void | Type::Value) && has_bare_return(&js.body);
     if needs_undefined {
@@ -302,13 +249,13 @@ pub fn print_function(
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
 ) -> Result<(), CoreError> {
-    let scope = ModuleTypesScope::enter(module_types);
+    let cx = &Printer::new(module_types);
     let vis = visibility_prefix(js.visibility);
     let star = if js.is_generator { "*" } else { "" };
-    let sanitized_name = ident(&js.name);
+    let sanitized_name = ident(cx, &js.name);
 
-    let params = print_params(&js.params, &js.param_defaults, js.has_rest_param, false);
-    let (ret_ty, bare_undefined) = effective_return_type(js);
+    let params = print_params(cx, &js.params, &js.param_defaults, js.has_rest_param, false);
+    let (ret_ty, bare_undefined) = effective_return_type(cx, js);
 
     let _ = writeln!(
         out,
@@ -319,11 +266,11 @@ pub fn print_function(
         let _ = writeln!(out, "  {pre}");
     }
 
-    BARE_RETURN_UNDEFINED.set(bare_undefined);
-    print_stmts(&js.body, out, "  ");
+    cx.bare_return_undefined.set(bare_undefined);
+    print_stmts(cx, &js.body, out, "  ");
 
     let _ = writeln!(out, "}}\n");
-    scope.finish()
+    cx.finish()
 }
 
 /// Print a class method.
@@ -337,7 +284,7 @@ pub fn print_class_method(
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
 ) -> Result<(), CoreError> {
-    let scope = ModuleTypesScope::enter(module_types);
+    let cx = &Printer::new(module_types);
     let skip = skip_count.min(js.params.len());
     let (params, param_defaults) = if skip > 0 {
         let defaults_offset = js
@@ -348,16 +295,16 @@ pub fn print_class_method(
     } else {
         (&js.params[..], &js.param_defaults[..])
     };
-    let params_str = print_params(params, param_defaults, js.has_rest_param, false);
-    let (ret_ty, bare_undefined) = effective_return_type(js);
+    let params_str = print_params(cx, params, param_defaults, js.has_rest_param, false);
+    let (ret_ty, bare_undefined) = effective_return_type(cx, js);
     let star = if js.is_generator { "*" } else { "" };
 
     // cinit → static initializer block
     if raw_name == "cinit" && matches!(js.method_kind, MethodKind::StaticInit) {
         let _ = writeln!(out, "  static {{");
-        print_stmts(&js.body, out, "    ");
+        print_stmts(cx, &js.body, out, "    ");
         let _ = writeln!(out, "  }}\n");
-        return scope.finish();
+        return cx.finish();
     }
 
     let ov = if is_override { "override " } else { "" };
@@ -366,25 +313,25 @@ pub fn print_class_method(
             let _ = writeln!(out, "  constructor({params_str}) {{");
         }
         MethodKind::Getter => {
-            let name = ident(raw_name.strip_prefix("get_").unwrap_or(raw_name));
+            let name = ident(cx, raw_name.strip_prefix("get_").unwrap_or(raw_name));
             let _ = writeln!(out, "  {ov}get {name}(): {ret_ty} {{");
         }
         MethodKind::Setter => {
-            let name = ident(raw_name.strip_prefix("set_").unwrap_or(raw_name));
+            let name = ident(cx, raw_name.strip_prefix("set_").unwrap_or(raw_name));
             let _ = writeln!(out, "  {ov}set {name}({params_str}) {{");
         }
         MethodKind::Static => {
             let _ = writeln!(
                 out,
                 "  static {ov}{star}{}({params_str}): {ret_ty} {{",
-                ident(raw_name),
+                ident(cx, raw_name),
             );
         }
         _ => {
             let _ = writeln!(
                 out,
                 "  {ov}{star}{}({params_str}): {ret_ty} {{",
-                ident(raw_name),
+                ident(cx, raw_name),
             );
         }
     }
@@ -397,14 +344,15 @@ pub fn print_class_method(
     if let Some(pre) = preamble {
         let _ = writeln!(out, "{indent}{pre}");
     }
-    BARE_RETURN_UNDEFINED.set(bare_undefined);
-    print_stmts(&js.body, out, indent);
+    cx.bare_return_undefined.set(bare_undefined);
+    print_stmts(cx, &js.body, out, indent);
 
     let _ = writeln!(out, "  }}");
-    scope.finish()
+    cx.finish()
 }
 
 fn print_params(
+    cx: &Printer<'_>,
     params: &[(String, Type)],
     defaults: &[Option<Constant>],
     has_rest_param: bool,
@@ -428,21 +376,21 @@ fn print_params(
             // TypeScript can contextually infer the type from the call site.
             let is_rest = has_rest_param && i == params.len() - 1;
             if infer_dynamic && matches!(ty, Type::Value) {
-                format!("{prefix}{}{default_suffix}", ident(name))
+                format!("{prefix}{}{default_suffix}", ident(cx, name))
             } else if is_rest {
                 // Rest parameters must be array types: `...args: T[]`.
                 // Wrap the effective type in `[]` unless it is already an array.
                 // TS/JS forbid a default value on a rest parameter — suppress it.
                 let rest_ty = match ty {
-                    Type::Array(_) => print_type(ty),
-                    other => format!("{}[]", print_type(other)),
+                    Type::Array(_) => print_type(cx, ty),
+                    other => format!("{}[]", print_type(cx, other)),
                 };
-                format!("{prefix}{}: {}", ident(name), rest_ty)
+                format!("{prefix}{}: {}", ident(cx, name), rest_ty)
             } else {
                 format!(
                     "{prefix}{}: {}{default_suffix}",
-                    ident(name),
-                    print_type(ty)
+                    ident(cx, name),
+                    print_type(cx, ty)
                 )
             }
         })
@@ -479,9 +427,9 @@ fn body_has_reachable_break(stmts: &[JsStmt]) -> bool {
     false
 }
 
-fn print_stmts(stmts: &[JsStmt], out: &mut String, indent: &str) {
+fn print_stmts(cx: &Printer<'_>, stmts: &[JsStmt], out: &mut String, indent: &str) {
     for stmt in stmts {
-        print_stmt(stmt, out, indent);
+        print_stmt(cx, stmt, out, indent);
         // Stop after a terminal statement — anything that follows is unreachable
         // and would trigger TS7027. Throw and Return are always unconditional exits.
         // A `while(true)` with no reachable break is also an unconditional infinite
@@ -502,7 +450,7 @@ fn print_stmts(stmts: &[JsStmt], out: &mut String, indent: &str) {
     }
 }
 
-fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
+fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
     match stmt {
         JsStmt::VarDecl {
             name,
@@ -511,10 +459,10 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             mutable,
         } => {
             let kw = if *mutable { "let" } else { "const" };
-            let name_str = ident(name);
+            let name_str = ident(cx, name);
             match (ty, init) {
                 (Some(ty), Some(init)) => {
-                    let type_str = print_type(ty);
+                    let type_str = print_type(cx, ty);
                     // Cast to the same type: strip TS assertion forms and use type
                     // annotation. Keep function-call forms (asType, Number, int, etc.).
                     if let JsExpr::Cast {
@@ -545,7 +493,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                             let _ = writeln!(
                                 out,
                                 "{indent}{kw} {name_str}: {type_str} = {};",
-                                print_expr(expr),
+                                print_expr(cx, expr),
                             );
                             return;
                         }
@@ -553,11 +501,11 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                     let _ = writeln!(
                         out,
                         "{indent}{kw} {name_str}: {type_str} = {};",
-                        print_expr(init),
+                        print_expr(cx, init),
                     );
                 }
                 (Some(ty), None) => {
-                    let _ = writeln!(out, "{indent}{kw} {name_str}: {};", print_type(ty));
+                    let _ = writeln!(out, "{indent}{kw} {name_str}: {};", print_type(cx, ty));
                 }
                 (None, Some(init)) => {
                     // Cast → determine if the cast form is a TS assertion (strippable
@@ -577,8 +525,8 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                             let _ = writeln!(
                                 out,
                                 "{indent}{kw} {name_str}: {} = {};",
-                                print_type(ty),
-                                print_expr(expr),
+                                print_type(cx, ty),
+                                print_expr(cx, expr),
                             );
                         } else {
                             // Keep the cast form (runtime call or Coerce assertion),
@@ -586,12 +534,13 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                             let _ = writeln!(
                                 out,
                                 "{indent}{kw} {name_str}: {} = {};",
-                                print_type(ty),
-                                print_expr(init),
+                                print_type(cx, ty),
+                                print_expr(cx, init),
                             );
                         }
                     } else {
-                        let _ = writeln!(out, "{indent}{kw} {name_str} = {};", print_expr(init));
+                        let _ =
+                            writeln!(out, "{indent}{kw} {name_str} = {};", print_expr(cx, init));
                     }
                 }
                 (None, None) => {
@@ -601,8 +550,8 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
         }
 
         JsStmt::Assign { target, value } => {
-            let tgt = print_expr(target);
-            let val = print_expr(value);
+            let tgt = print_expr(cx, target);
+            let val = print_expr(cx, value);
             if tgt.starts_with('{') {
                 let _ = writeln!(out, "{indent}({tgt}) = {val};");
             } else {
@@ -611,8 +560,8 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
         }
 
         JsStmt::CompoundAssign { target, op, value } => {
-            let tgt = print_expr(target);
-            let val = print_expr(value);
+            let tgt = print_expr(cx, target);
+            let val = print_expr(cx, value);
             let op_str = binop_str(*op);
             if tgt.starts_with('{') {
                 let _ = writeln!(out, "{indent}({tgt}) {op_str}= {val};");
@@ -628,8 +577,8 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                 args,
             } = expr
             {
-                let args_str: Vec<_> = args.iter().map(print_expr).collect();
-                let sys_ident = ident(system);
+                let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+                let sys_ident = ident(cx, system);
                 let safe_method = if is_valid_js_ident(method) {
                     format!(".{method}")
                 } else {
@@ -637,7 +586,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                 };
                 format!("{sys_ident}{safe_method}({})", args_str.join(", "))
             } else {
-                print_expr(expr)
+                print_expr(cx, expr)
             };
             if s.starts_with('{') {
                 let _ = writeln!(out, "{indent}({s});");
@@ -656,22 +605,22 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             }
             let inner = format!("{indent}  ");
             if else_body.is_empty() {
-                let _ = writeln!(out, "{indent}if ({}) {{", print_expr(cond));
-                print_stmts(then_body, out, &inner);
+                let _ = writeln!(out, "{indent}if ({}) {{", print_expr(cx, cond));
+                print_stmts(cx, then_body, out, &inner);
                 let _ = writeln!(out, "{indent}}}");
             } else {
-                let _ = writeln!(out, "{indent}if ({}) {{", print_expr(cond));
-                print_stmts(then_body, out, &inner);
+                let _ = writeln!(out, "{indent}if ({}) {{", print_expr(cx, cond));
+                print_stmts(cx, then_body, out, &inner);
                 let _ = writeln!(out, "{indent}}} else {{");
-                print_stmts(else_body, out, &inner);
+                print_stmts(cx, else_body, out, &inner);
                 let _ = writeln!(out, "{indent}}}");
             }
         }
 
         JsStmt::While { cond, body } => {
-            let _ = writeln!(out, "{indent}while ({}) {{", print_expr(cond));
+            let _ = writeln!(out, "{indent}while ({}) {{", print_expr(cx, cond));
             let inner = format!("{indent}  ");
-            print_stmts(body, out, &inner);
+            print_stmts(cx, body, out, &inner);
             let _ = writeln!(out, "{indent}}}");
         }
 
@@ -685,31 +634,32 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             // Try to emit as proper `for (init; cond; update)` syntax when
             // init is a single VarDecl and update is a single statement.
             if init.len() == 1 && update.len() == 1 {
-                if let (Some(init_str), Some(update_str)) =
-                    (print_for_init(&init[0]), print_for_update(&update[0]))
-                {
+                if let (Some(init_str), Some(update_str)) = (
+                    print_for_init(cx, &init[0]),
+                    print_for_update(cx, &update[0]),
+                ) {
                     let _ = writeln!(
                         out,
                         "{indent}for ({init_str}; {}; {update_str}) {{",
-                        print_expr(cond),
+                        print_expr(cx, cond),
                     );
-                    print_stmts(body, out, &inner);
+                    print_stmts(cx, body, out, &inner);
                     let _ = writeln!(out, "{indent}}}");
                     return;
                 }
             }
             // Fallback: emit as `init; while (cond) { body; update; }`.
-            print_stmts(init, out, indent);
-            let _ = writeln!(out, "{indent}while ({}) {{", print_expr(cond));
-            print_stmts(body, out, &inner);
-            print_stmts(update, out, &inner);
+            print_stmts(cx, init, out, indent);
+            let _ = writeln!(out, "{indent}while ({}) {{", print_expr(cx, cond));
+            print_stmts(cx, body, out, &inner);
+            print_stmts(cx, update, out, &inner);
             let _ = writeln!(out, "{indent}}}");
         }
 
         JsStmt::Loop { body } => {
             let _ = writeln!(out, "{indent}while (true) {{");
             let inner = format!("{indent}  ");
-            print_stmts(body, out, &inner);
+            print_stmts(cx, body, out, &inner);
             let _ = writeln!(out, "{indent}}}");
         }
 
@@ -722,20 +672,20 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
         } => {
             let inner = format!("{indent}  ");
             let decl = if *declare { "const " } else { "" };
-            let iterable_str = print_expr(iterable);
+            let iterable_str = print_expr(cx, iterable);
             let _ = writeln!(
                 out,
                 "{indent}for ({decl}{} of {iterable_str}) {{",
-                ident(binding),
+                ident(cx, binding),
             );
-            print_stmts(body, out, &inner);
+            print_stmts(cx, body, out, &inner);
             let _ = writeln!(out, "{indent}}}");
         }
 
         JsStmt::Return(expr) => {
             if let Some(e) = expr {
-                let _ = writeln!(out, "{indent}return {};", print_expr(e));
-            } else if BARE_RETURN_UNDEFINED.get() {
+                let _ = writeln!(out, "{indent}return {};", print_expr(cx, e));
+            } else if cx.bare_return_undefined.get() {
                 let _ = writeln!(out, "{indent}return undefined;");
             } else {
                 let _ = writeln!(out, "{indent}return;");
@@ -759,14 +709,14 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             cases,
             default_body,
         } => {
-            let _ = writeln!(out, "{indent}switch ({}) {{", print_expr(value));
+            let _ = writeln!(out, "{indent}switch ({}) {{", print_expr(cx, value));
             let case_indent = format!("{indent}  ");
             for (case_expr, case_stmts) in cases {
-                let _ = writeln!(out, "{indent}  case {}:", print_expr(case_expr));
+                let _ = writeln!(out, "{indent}  case {}:", print_expr(cx, case_expr));
                 if case_stmts.is_empty() {
                     // Fall-through: no body, no break.
                 } else {
-                    print_stmts(case_stmts, out, &case_indent);
+                    print_stmts(cx, case_stmts, out, &case_indent);
                     if !ends_with_terminal(case_stmts) {
                         let _ = writeln!(out, "{indent}    break;");
                     }
@@ -774,14 +724,14 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             }
             if !default_body.is_empty() {
                 let _ = writeln!(out, "{indent}  default:");
-                print_stmts(default_body, out, &case_indent);
+                print_stmts(cx, default_body, out, &case_indent);
             }
             let _ = writeln!(out, "{indent}}}");
         }
 
         // --- JS-specific statements ---
         JsStmt::Throw(expr) => {
-            let _ = writeln!(out, "{indent}throw {};", print_expr(expr));
+            let _ = writeln!(out, "{indent}throw {};", print_expr(cx, expr));
         }
     }
 }
@@ -791,7 +741,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
 // ---------------------------------------------------------------------------
 
 /// Print a single init statement for a `for` header (no trailing semicolon).
-fn print_for_init(stmt: &JsStmt) -> Option<String> {
+fn print_for_init(cx: &Printer<'_>, stmt: &JsStmt) -> Option<String> {
     match stmt {
         JsStmt::VarDecl {
             name,
@@ -800,36 +750,40 @@ fn print_for_init(stmt: &JsStmt) -> Option<String> {
             mutable,
         } => {
             let kw = if *mutable { "let" } else { "const" };
-            let name_str = ident(name);
+            let name_str = ident(cx, name);
             match ty {
                 Some(ty) => Some(format!(
                     "{kw} {name_str}: {} = {}",
-                    print_type(ty),
-                    print_expr(init)
+                    print_type(cx, ty),
+                    print_expr(cx, init)
                 )),
-                None => Some(format!("{kw} {name_str} = {}", print_expr(init))),
+                None => Some(format!("{kw} {name_str} = {}", print_expr(cx, init))),
             }
         }
-        JsStmt::Assign { target, value } => {
-            Some(format!("{} = {}", print_expr(target), print_expr(value)))
-        }
+        JsStmt::Assign { target, value } => Some(format!(
+            "{} = {}",
+            print_expr(cx, target),
+            print_expr(cx, value)
+        )),
         _ => None,
     }
 }
 
 /// Print a single update statement for a `for` header (no trailing semicolon).
-fn print_for_update(stmt: &JsStmt) -> Option<String> {
+fn print_for_update(cx: &Printer<'_>, stmt: &JsStmt) -> Option<String> {
     match stmt {
         JsStmt::CompoundAssign { target, op, value } => Some(format!(
             "{} {}= {}",
-            print_expr(target),
+            print_expr(cx, target),
             binop_str(*op),
-            print_expr(value),
+            print_expr(cx, value),
         )),
-        JsStmt::Assign { target, value } => {
-            Some(format!("{} = {}", print_expr(target), print_expr(value)))
-        }
-        JsStmt::Expr(expr) => Some(print_expr(expr)),
+        JsStmt::Assign { target, value } => Some(format!(
+            "{} = {}",
+            print_expr(cx, target),
+            print_expr(cx, value)
+        )),
+        JsStmt::Expr(expr) => Some(print_expr(cx, expr)),
         _ => None,
     }
 }
@@ -838,11 +792,11 @@ fn print_for_update(stmt: &JsStmt) -> Option<String> {
 // Expression printing
 // ---------------------------------------------------------------------------
 
-fn print_expr(expr: &JsExpr) -> String {
+fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
     match expr {
         JsExpr::Literal(c) => emit_constant(c),
 
-        JsExpr::Var(name) => ident(name),
+        JsExpr::Var(name) => ident(cx, name),
 
         JsExpr::Regex(pattern) => pattern.clone(),
 
@@ -851,9 +805,9 @@ fn print_expr(expr: &JsExpr) -> String {
         JsExpr::Binary { op, lhs, rhs } => {
             format!(
                 "{} {} {}",
-                print_expr_operand(lhs),
+                print_expr_operand(cx, lhs),
                 binop_str(*op),
-                print_expr_operand(rhs),
+                print_expr_operand(cx, rhs),
             )
         }
 
@@ -862,7 +816,7 @@ fn print_expr(expr: &JsExpr) -> String {
                 UnaryOp::Neg => "-",
                 UnaryOp::BitNot => "~",
             };
-            format!("{op_str}{}", print_expr_operand(inner))
+            format!("{op_str}{}", print_expr_operand(cx, inner))
         }
 
         JsExpr::Cmp { kind, lhs, rhs } => {
@@ -878,20 +832,28 @@ fn print_expr(expr: &JsExpr) -> String {
             };
             format!(
                 "{} {op_str} {}",
-                print_expr_operand(lhs),
-                print_expr_operand(rhs),
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
             )
         }
 
         JsExpr::LooseEq { lhs, rhs } => {
-            format!("{} == {}", print_expr_operand(lhs), print_expr_operand(rhs),)
+            format!(
+                "{} == {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
         }
         JsExpr::LooseNe { lhs, rhs } => {
-            format!("{} != {}", print_expr_operand(lhs), print_expr_operand(rhs),)
+            format!(
+                "{} != {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
         }
 
         JsExpr::Field { object, field } => {
-            let obj_str = print_expr_operand(object);
+            let obj_str = print_expr_operand(cx, object);
             if is_valid_js_ident(field) {
                 format!("{obj_str}.{field}")
             } else {
@@ -900,12 +862,20 @@ fn print_expr(expr: &JsExpr) -> String {
         }
 
         JsExpr::Index { collection, index } => {
-            format!("{}[{}]", print_expr_operand(collection), print_expr(index))
+            format!(
+                "{}[{}]",
+                print_expr_operand(cx, collection),
+                print_expr(cx, index)
+            )
         }
 
         JsExpr::Call { callee, args } => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("{}({})", print_expr_operand(callee), args_str.join(", "),)
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+            format!(
+                "{}({})",
+                print_expr_operand(cx, callee),
+                args_str.join(", "),
+            )
         }
 
         JsExpr::Ternary {
@@ -915,18 +885,26 @@ fn print_expr(expr: &JsExpr) -> String {
         } => {
             format!(
                 "{} ? {} : {}",
-                print_expr_operand(cond),
-                print_expr_operand(then_val),
-                print_expr_operand(else_val),
+                print_expr_operand(cx, cond),
+                print_expr_operand(cx, then_val),
+                print_expr_operand(cx, else_val),
             )
         }
 
         JsExpr::LogicalOr { lhs, rhs } => {
-            format!("{} || {}", print_expr_operand(lhs), print_expr_operand(rhs),)
+            format!(
+                "{} || {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
         }
 
         JsExpr::LogicalAnd { lhs, rhs } => {
-            format!("{} && {}", print_expr_operand(lhs), print_expr_operand(rhs),)
+            format!(
+                "{} && {}",
+                print_expr_operand(cx, lhs),
+                print_expr_operand(cx, rhs),
+            )
         }
 
         JsExpr::Cast {
@@ -941,43 +919,47 @@ fn print_expr(expr: &JsExpr) -> String {
                 // in TypeScript. Under strictNullChecks the result type is `T`
                 // (non-nullable) so it is usable in all value contexts.
                 (CastKind::NullableCoerce, Type::Instance(id)) => {
-                    let ts_name = print_type_id(*id);
-                    format!("asType({}, {})!", print_expr(inner), ts_name)
+                    let ts_name = print_type_id(cx, *id);
+                    format!("asType({}, {})!", print_expr(cx, inner), ts_name)
                 }
                 // Coerce + Instance → TS assertion (compiler-guaranteed).
                 (CastKind::Coerce, Type::Instance(id)) => {
-                    let ts_name = print_type_id(*id);
-                    format!("{} as {ts_name}", print_expr_operand(inner))
+                    let ts_name = print_type_id(cx, *id);
+                    format!("{} as {ts_name}", print_expr_operand(cx, inner))
                 }
                 // Coerce + Float → Number(x).
                 (CastKind::Coerce, Type::Float(_)) => {
-                    format!("Number({})", print_expr(unwrap_coerce(inner, ty)))
+                    format!("Number({})", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + Int(64) → Number(x).  GML's i64 maps to TS `number`.
                 (CastKind::Coerce, Type::Int(64)) => {
-                    format!("Number({})", print_expr(unwrap_coerce(inner, ty)))
+                    format!("Number({})", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + Int(32) → (x) | 0.
                 (CastKind::Coerce, Type::Int(32)) => {
-                    format!("({}) | 0", print_expr(unwrap_coerce(inner, ty)))
+                    format!("({}) | 0", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + UInt(32) → (x) >>> 0.
                 (CastKind::Coerce, Type::UInt(32)) => {
-                    format!("({}) >>> 0", print_expr(unwrap_coerce(inner, ty)))
+                    format!("({}) >>> 0", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + String → String(x).
                 (CastKind::Coerce, Type::String) => {
-                    format!("String({})", print_expr(unwrap_coerce(inner, ty)))
+                    format!("String({})", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + Bool → Boolean(x).
                 (CastKind::Coerce, Type::Bool) => {
-                    format!("Boolean({})", print_expr(unwrap_coerce(inner, ty)))
+                    format!("Boolean({})", print_expr(cx, unwrap_coerce(inner, ty)))
                 }
                 // Coerce + other → passthrough (no-op).
-                (CastKind::Coerce, _) => print_expr(inner),
+                (CastKind::Coerce, _) => print_expr(cx, inner),
                 // NullableCoerce + other → TS type assertion.
                 (CastKind::NullableCoerce, _) => {
-                    format!("{} as {}", print_expr_operand(inner), print_type(ty))
+                    format!(
+                        "{} as {}",
+                        print_expr_operand(cx, inner),
+                        print_type(cx, ty)
+                    )
                 }
             }
         }
@@ -986,10 +968,10 @@ fn print_expr(expr: &JsExpr) -> String {
             expr: inner,
             ty,
             use_instanceof,
-        } => print_type_check(inner, ty, *use_instanceof),
+        } => print_type_check(cx, inner, ty, *use_instanceof),
 
         JsExpr::ArrayInit(elems) => {
-            let elems_str: Vec<_> = elems.iter().map(print_expr).collect();
+            let elems_str: Vec<_> = elems.iter().map(|e| print_expr(cx, e)).collect();
             format!("[{}]", elems_str.join(", "))
         }
 
@@ -1002,11 +984,11 @@ fn print_expr(expr: &JsExpr) -> String {
                 .map(|(name, val)| {
                     if name == "..." {
                         // Spread entry: emit `...expr`
-                        format!("...{}", print_expr_operand(val))
+                        format!("...{}", print_expr_operand(cx, val))
                     } else if is_valid_js_ident(name) {
-                        format!("{name}: {}", print_expr(val))
+                        format!("{name}: {}", print_expr(cx, val))
                     } else {
-                        format!("\"{}\": {}", escape_js_string(name), print_expr(val))
+                        format!("\"{}\": {}", escape_js_string(name), print_expr(cx, val))
                     }
                 })
                 .collect();
@@ -1014,34 +996,34 @@ fn print_expr(expr: &JsExpr) -> String {
         }
 
         JsExpr::TupleInit(elems) => {
-            let elems_str: Vec<_> = elems.iter().map(print_expr).collect();
+            let elems_str: Vec<_> = elems.iter().map(|e| print_expr(cx, e)).collect();
             format!("[{}]", elems_str.join(", "))
         }
 
         JsExpr::Not(inner) => {
-            format!("!{}", print_expr_operand(inner))
+            format!("!{}", print_expr_operand(cx, inner))
         }
 
         JsExpr::PostIncrement(inner) => {
-            format!("{}++", print_expr_operand(inner))
+            format!("{}++", print_expr_operand(cx, inner))
         }
 
         JsExpr::Spread(inner) => {
-            format!("...{}", print_expr_operand(inner))
+            format!("...{}", print_expr_operand(cx, inner))
         }
 
         JsExpr::GeneratorCreate { func: fname, args } => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("{}({})", ident(fname), args_str.join(", "))
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+            format!("{}({})", ident(cx, fname), args_str.join(", "))
         }
 
         JsExpr::GeneratorResume(inner) => {
-            format!("{}.next()", print_expr(inner))
+            format!("{}.next()", print_expr(cx, inner))
         }
 
         JsExpr::Yield(v) => {
             if let Some(inner) = v {
-                format!("yield {}", print_expr(inner))
+                format!("yield {}", print_expr(cx, inner))
             } else {
                 "yield".into()
             }
@@ -1049,51 +1031,55 @@ fn print_expr(expr: &JsExpr) -> String {
 
         // --- JS-specific constructs ---
         JsExpr::New { callee, args } => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
             // Parenthesize call-expression and cast callees to avoid parse
             // ambiguity:
             //   `new (f(a,b))()` not `new f(a,b)()`
             //   `new (x as T)()` not `new x as T()`
             let callee_str = match callee.as_ref() {
                 JsExpr::Call { .. } | JsExpr::SystemCall { .. } | JsExpr::Cast { .. } => {
-                    format!("({})", print_expr(callee))
+                    format!("({})", print_expr(cx, callee))
                 }
-                _ => print_expr(callee),
+                _ => print_expr(cx, callee),
             };
             format!("new {}({})", callee_str, args_str.join(", "))
         }
 
         JsExpr::TypeOf(inner) => {
-            format!("typeof {}", print_expr_operand(inner))
+            format!("typeof {}", print_expr_operand(cx, inner))
         }
 
         JsExpr::In { key, object } => {
             format!(
                 "{} in {}",
-                print_expr_operand(key),
-                print_expr_operand(object),
+                print_expr_operand(cx, key),
+                print_expr_operand(cx, object),
             )
         }
 
         JsExpr::Delete { object, key } => {
-            format!("delete {}[{}]", print_expr_operand(object), print_expr(key))
+            format!(
+                "delete {}[{}]",
+                print_expr_operand(cx, object),
+                print_expr(cx, key)
+            )
         }
 
         JsExpr::SuperMethodCall { method, args } => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("super.{}({})", ident(method), args_str.join(", "))
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+            format!("super.{}({})", ident(cx, method), args_str.join(", "))
         }
 
         JsExpr::Assign { lhs, rhs } => {
-            format!("({} = {})", print_expr(lhs), print_expr(rhs))
+            format!("({} = {})", print_expr(cx, lhs), print_expr(cx, rhs))
         }
 
-        JsExpr::NonNull(inner) => format!("{}!", print_expr(inner)),
+        JsExpr::NonNull(inner) => format!("{}!", print_expr(cx, inner)),
 
         // GML array auto-init: `(this.field ??= [])`.
         // Parenthesized so it can appear as the collection of an index expr.
         JsExpr::NullCoalesceAssign { target, value } => {
-            format!("({} ??= {})", print_expr(target), print_expr(value))
+            format!("({} ??= {})", print_expr(cx, target), print_expr(cx, value))
         }
 
         JsExpr::ArrowFunction {
@@ -1104,10 +1090,10 @@ fn print_expr(expr: &JsExpr) -> String {
             cast_as,
             infer_param_types,
         } => {
-            let params_str = print_params(params, &[], *has_rest_param, *infer_param_types);
-            let ret_ty = print_type(return_ty);
+            let params_str = print_params(cx, params, &[], *has_rest_param, *infer_param_types);
+            let ret_ty = print_type(cx, return_ty);
             let mut out = format!("({params_str}): {ret_ty} => {{\n");
-            print_stmts(body, &mut out, "  ");
+            print_stmts(cx, body, &mut out, "  ");
             out.push('}');
             if let Some(cast) = cast_as {
                 out = format!("({out}) as {cast}");
@@ -1121,8 +1107,8 @@ fn print_expr(expr: &JsExpr) -> String {
             method,
             args,
         } => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            let sys_ident = ident(system);
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+            let sys_ident = ident(cx, system);
             let safe_method = if is_valid_js_ident(method) {
                 format!(".{method}")
             } else {
@@ -1134,11 +1120,11 @@ fn print_expr(expr: &JsExpr) -> String {
 }
 
 /// Print an expression as an operand (may need parenthesization).
-fn print_expr_operand(expr: &JsExpr) -> String {
+fn print_expr_operand(cx: &Printer<'_>, expr: &JsExpr) -> String {
     if needs_parens(expr) {
-        format!("({})", print_expr(expr))
+        format!("({})", print_expr(cx, expr))
     } else {
-        print_expr(expr)
+        print_expr(cx, expr)
     }
 }
 
@@ -1189,8 +1175,8 @@ fn needs_parens(expr: &JsExpr) -> bool {
 // Type check printing
 // ---------------------------------------------------------------------------
 
-fn print_type_check(expr: &JsExpr, ty: &Type, use_instanceof: bool) -> String {
-    let operand = print_expr_operand(expr);
+fn print_type_check(cx: &Printer<'_>, expr: &JsExpr, ty: &Type, use_instanceof: bool) -> String {
+    let operand = print_expr_operand(cx, expr);
     match ty {
         Type::Void => format!("typeof {operand} === \"undefined\""),
         Type::Bool => format!("typeof {operand} === \"boolean\""),
@@ -1204,17 +1190,17 @@ fn print_type_check(expr: &JsExpr, ty: &Type, use_instanceof: bool) -> String {
         // "object"); the only correct check is Array.isArray.
         Type::Array(_) => format!("Array.isArray({operand})"),
         Type::Instance(id) => {
-            let ts_name = print_type_id(*id);
+            let ts_name = print_type_id(cx, *id);
             if use_instanceof {
                 format!("{operand} instanceof {ts_name}")
             } else {
-                format!("isType({}, {})", print_expr(expr), ts_name)
+                format!("isType({}, {})", print_expr(cx, expr), ts_name)
             }
         }
         Type::Union(types) => {
             let checks: Vec<_> = types
                 .iter()
-                .map(|t| print_type_check(expr, t, use_instanceof))
+                .map(|t| print_type_check(cx, expr, t, use_instanceof))
                 .collect();
             format!("({})", checks.join(" || "))
         }
@@ -1352,10 +1338,9 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let monster_id = mb.intern_type("Monster");
         let module = mb.build();
-        let scope = ModuleTypesScope::enter(&module.types);
+        let cx = &Printer::new(&module.types);
         let expr = JsExpr::Var("v0".into());
-        let result = print_type_check(&expr, &Type::Instance(monster_id), false);
-        drop(scope);
+        let result = print_type_check(cx, &expr, &Type::Instance(monster_id), false);
         assert_eq!(
             result, "isType(v0, Monster)",
             "Flash TypeCheck should use isType()"
@@ -1367,10 +1352,9 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let enemy_id = mb.intern_type("OEnemy");
         let module = mb.build();
-        let scope = ModuleTypesScope::enter(&module.types);
+        let cx = &Printer::new(&module.types);
         let expr = JsExpr::Var("v0".into());
-        let result = print_type_check(&expr, &Type::Instance(enemy_id), true);
-        drop(scope);
+        let result = print_type_check(cx, &expr, &Type::Instance(enemy_id), true);
         assert_eq!(
             result, "v0 instanceof OEnemy",
             "use_instanceof TypeCheck should use instanceof"
@@ -1382,7 +1366,7 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let enemy_id = mb.intern_type("OEnemy");
         let module = mb.build();
-        let scope = ModuleTypesScope::enter(&module.types);
+        let cx = &Printer::new(&module.types);
         // `!x instanceof T` is wrong — TypeScript parses as `(!x) instanceof T`.
         // `needs_parens` must return true for TypeCheck { use_instanceof: true }.
         let tc = JsExpr::TypeCheck {
@@ -1395,8 +1379,7 @@ mod tests {
             "instanceof TypeCheck needs parens as operand"
         );
         let not_tc = JsExpr::Not(Box::new(tc));
-        let result = print_expr(&not_tc);
-        drop(scope);
+        let result = print_expr(cx, &not_tc);
         assert_eq!(
             result, "!(v0 instanceof OEnemy)",
             "Not(TypeCheck) must add parens"
