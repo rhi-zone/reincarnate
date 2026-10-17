@@ -284,7 +284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn implemented_gml_functions_are_accepted() {
-        for name in ["floor", "string_digits_rt", "GameMaker.Instance.getField"] {
+        for name in ["floor", "degtorad", "GameMaker.Instance.getField"] {
             let (module, declared) = gml_module();
             let module = call_in_user_function(module, name);
             refuse_unimplemented_runtime_calls(&module, &declared, src()).expect(name);
