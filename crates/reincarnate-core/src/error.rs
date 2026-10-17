@@ -31,6 +31,12 @@ pub enum CoreError {
         types: String,
     },
 
+    #[error("in `{function}`: cannot lower: {message}")]
+    UnsupportedLowering { function: String, message: String },
+
+    #[error("in `{function}`: call to `{name}` has no entry in the function registry")]
+    UnresolvedBuiltin { function: String, name: String },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

@@ -139,6 +139,32 @@ impl FunctionBuilder {
         )
     }
 
+    /// Fallible form of [`call_named`](FunctionBuilder::call_named): a name
+    /// missing from both registries is a [`CoreError`] rather than a panic.
+    pub fn try_call_named(
+        &mut self,
+        name: &str,
+        args: &[ValueId],
+        ret_ty: Type,
+    ) -> Result<ValueId, crate::error::CoreError> {
+        let func = self
+            .registry
+            .get(name)
+            .or_else(|| core_registry().get(name))
+            .copied()
+            .ok_or_else(|| crate::error::CoreError::UnresolvedBuiltin {
+                function: self.func.name.clone(),
+                name: name.to_string(),
+            })?;
+        Ok(self.emit(
+            Op::Call {
+                func,
+                args: args.to_vec(),
+            },
+            ret_ty,
+        ))
+    }
+
     /// Create a new block with no parameters. Returns its `BlockId`.
     pub fn create_block(&mut self) -> BlockId {
         self.func.blocks.push(Block {

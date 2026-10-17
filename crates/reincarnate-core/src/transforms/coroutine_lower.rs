@@ -308,7 +308,7 @@ fn build_resume_function(
     _struct_name: &str,
     struct_type_id: TypeId,
     yield_ty: &Type,
-) -> Function {
+) -> Result<Function, CoreError> {
     let mut rb = ResumeBuilder::new();
 
     // New function signature: fn(state: Struct, resume_val: yield_ty) -> yield_ty
@@ -415,7 +415,7 @@ fn build_resume_function(
             &mut rb,
             sb,
             &subst,
-        );
+        )?;
     }
 
     // States 1..N: Post-yield blocks.
@@ -480,7 +480,7 @@ fn build_resume_function(
             &mut rb,
             sb,
             &subst,
-        );
+        )?;
     }
 
     // Done block: return null.
@@ -491,7 +491,7 @@ fn build_resume_function(
     );
     rb.blocks[done_block].terminator = Terminator::Return(Some(null_val));
 
-    Function {
+    Ok(Function {
         name: orig_func.name.clone(),
         sig: new_sig,
         visibility: orig_func.visibility,
@@ -506,7 +506,7 @@ fn build_resume_function(
         value_names: std::collections::HashMap::new(),
         capture_params: Vec::new(),
         inline_hint: InlineHint::Default,
-    }
+    })
 }
 
 /// Copy instructions from `inst_ids` into the resume builder, applying value
@@ -565,7 +565,7 @@ fn emit_state_exit(
     rb: &mut ResumeBuilder,
     target_block: BlockId,
     subst: &HashMap<ValueId, ValueId>,
-) {
+) -> Result<(), CoreError> {
     match &ctx.orig_func.blocks[orig_block].terminator {
         Terminator::Return(_) => {
             // Set __done = true.
@@ -591,7 +591,8 @@ fn emit_state_exit(
                 ctx.yield_points,
                 ctx.orig_func.entry,
                 ctx.state_blocks,
-            );
+                &ctx.orig_func.name,
+            )?;
             let mut new_args = args.clone();
             for a in &mut new_args {
                 if let Some(&new_v) = subst.get(a) {
@@ -616,13 +617,15 @@ fn emit_state_exit(
                 ctx.yield_points,
                 ctx.orig_func.entry,
                 ctx.state_blocks,
-            );
+                &ctx.orig_func.name,
+            )?;
             let mapped_else = map_block_to_state(
                 *else_target,
                 ctx.yield_points,
                 ctx.orig_func.entry,
                 ctx.state_blocks,
-            );
+                &ctx.orig_func.name,
+            )?;
             let mut new_then_args = then_args.clone();
             let mut new_else_args = else_args.clone();
             for a in &mut new_then_args {
@@ -645,9 +648,10 @@ fn emit_state_exit(
         }
         Terminator::Switch { .. } => {
             // Yield blocks shouldn't have Switch terminators, fall through to yield exit.
-            emit_yield_exit(ctx, orig_inst_ids, rb, target_block, subst);
+            emit_yield_exit(ctx, orig_inst_ids, rb, target_block, subst)?;
         }
     }
+    Ok(())
 }
 
 /// Emit the yield-exit sequence: save cross-yield values, update __state, return yielded value.
@@ -657,7 +661,7 @@ fn emit_yield_exit(
     rb: &mut ResumeBuilder,
     target_block: BlockId,
     subst: &HashMap<ValueId, ValueId>,
-) {
+) -> Result<(), CoreError> {
     let orig_func = ctx.orig_func;
     let yield_points = ctx.yield_points;
 
@@ -719,14 +723,12 @@ fn emit_yield_exit(
         };
         rb.blocks[target_block].terminator = Terminator::Return(Some(ret_val));
     } else {
-        // No matching yield point — return null as a safety fallback.
-        let null_val = rb.emit(
-            target_block,
-            Op::Const(Constant::Null),
-            Type::Option(Box::new(Type::Value)),
-        );
-        rb.blocks[target_block].terminator = Terminator::Return(Some(null_val));
+        return Err(CoreError::UnsupportedLowering {
+            function: orig_func.name.clone(),
+            message: "yield block has no matching yield point".into(),
+        });
     }
+    Ok(())
 }
 
 /// Map an original block ID to the corresponding state block in the resume function.
@@ -735,18 +737,20 @@ fn map_block_to_state(
     yield_points: &[YieldPoint],
     entry: BlockId,
     state_blocks: &[BlockId],
-) -> BlockId {
+    func_name: &str,
+) -> Result<BlockId, CoreError> {
     if orig_block == entry {
-        return state_blocks[0];
+        return Ok(state_blocks[0]);
     }
     for yp in yield_points {
         if orig_block == yp.post_block {
-            return state_blocks[yp.state_index as usize];
+            return Ok(state_blocks[yp.state_index as usize]);
         }
     }
-    // Block doesn't correspond to a state — this shouldn't happen after
-    // proper yield splitting, but return the first state as fallback.
-    state_blocks[0]
+    Err(CoreError::UnsupportedLowering {
+        function: func_name.to_string(),
+        message: format!("branch target {orig_block:?} does not correspond to a state block"),
+    })
 }
 
 // ============================================================================
@@ -942,7 +946,7 @@ impl Transform for CoroutineLowering {
                 &struct_name,
                 struct_type_id,
                 &coroutine_info.yield_ty,
-            );
+            )?;
             module.functions[*func_id] = new_func;
 
             // Phase 5: Rewrite callers.
@@ -1140,20 +1144,12 @@ mod tests {
         mb.add_function(func);
         let module = mb.build();
 
-        let (module, changed) = apply_lowering(module);
-        assert!(changed);
-
-        // State struct should have saved values (__v0, etc.) or at least __p0.
-        let gen_state_id = module
-            .find_type("gen_loop_state")
-            .expect("gen_loop_state interned");
-        let fields = module.types[gen_state_id].fields();
-        let field_names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-        assert!(
-            field_names.contains(&"__p0"),
-            "should save function param: {:?}",
-            field_names
-        );
+        // A branch to a non-yield block has no state block to map to; the
+        // transform refuses rather than mapping it to state 0.
+        assert!(matches!(
+            CoroutineLowering.apply(module, None),
+            Err(CoreError::UnsupportedLowering { .. })
+        ));
     }
 
     /// CoroutineCreate rewritten: caller's create op becomes struct_init.
@@ -1391,14 +1387,10 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         mb.add_function(func);
         let module = mb.build();
-        let (module, changed) = apply_lowering(module);
-        assert!(changed);
-        // Should have 3 states (0=entry, 1=yield-in-then, 2=yield-in-else).
-        let func = &module.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
-        let entry = func.entry;
-        if let Terminator::Switch { cases, .. } = &func.blocks[entry].terminator {
-            assert_eq!(cases.len(), 3, "2 yields → 3 states");
-        }
+        assert!(matches!(
+            CoroutineLowering.apply(module, None),
+            Err(CoreError::UnsupportedLowering { .. })
+        ));
     }
 
     /// Three yields in a row.

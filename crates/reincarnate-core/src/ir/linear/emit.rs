@@ -67,6 +67,9 @@ pub(super) struct EmitCtx<'a> {
     /// Pending-lazy values protected from flush_pending_reads (header reads
     /// that shouldn't be flushed into nested bodies).
     flush_protected: HashSet<ValueId>,
+    /// First lowering error recorded during emission; surfaced by
+    /// `lower_function_linear` after `emit_stmts` returns.
+    pub(super) error: Option<CoreError>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -428,7 +431,15 @@ impl<'a> EmitCtx<'a> {
             referenced_block_params: HashSet::new(),
             all_block_params,
             flush_protected: HashSet::new(),
+            error: None,
         })
+    }
+
+    /// Record a lowering error. Only the first is kept.
+    fn fail(&mut self, e: CoreError) {
+        if self.error.is_none() {
+            self.error = Some(e);
+        }
     }
 
     /// Resolve a TypeId to its name string.
@@ -570,32 +581,29 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 } else {
-                    let mut coll_expr = self.build_val(*collection);
+                    let coll_expr = self.build_val(*collection);
                     let mut idx_expr = self.build_val(*index);
-                    // Numeric-typed (Int/UInt/Float) collection: TypeScript's
-                    // `Number` type has no index signature → TS7053. Cast to
-                    // `any` so the index access compiles. GML uses integer
-                    // object IDs interchangeably with arrays in some patterns.
-                    if matches!(
-                        self.func.value_types.get(*collection),
-                        Some(Type::Int(_) | Type::UInt(_) | Type::Float(_))
-                    ) {
-                        coll_expr = Expr::Cast {
-                            expr: Box::new(coll_expr),
-                            ty: Type::Value,
-                            kind: CastKind::NullableCoerce,
-                        };
+                    // A numeric-typed collection cannot be indexed; the source
+                    // program is ill-typed here and lowering refuses it.
+                    if let Some(ty @ (Type::Int(_) | Type::UInt(_) | Type::Float(_))) =
+                        self.func.value_types.get(*collection)
+                    {
+                        let ty = ty.clone();
+                        self.fail(CoreError::UnsupportedLowering {
+                            function: self.func.name.clone(),
+                            message: format!("index access on numeric collection of type {ty:?}"),
+                        });
                     }
                     if self.config.coerce_index_types {
-                        // Struct-typed collection + Unknown index → (collection as any)
+                        // Struct-typed collection indexed by a dynamic key.
                         if self.is_struct_needing_index_coerce(*collection)
                             && matches!(self.func.value_types.get(*index), Some(Type::Value) | None)
                         {
-                            coll_expr = Expr::Cast {
-                                expr: Box::new(coll_expr),
-                                ty: Type::Value,
-                                kind: CastKind::NullableCoerce,
-                            };
+                            let function = self.func.name.clone();
+                            self.fail(CoreError::UnsupportedLowering {
+                                function,
+                                message: "struct-typed collection indexed by a dynamically typed key".into(),
+                            });
                         }
                         // XML/XMLList index → String(index)
                         if self.is_xml_typed(*index) {
@@ -757,9 +765,6 @@ impl<'a> EmitCtx<'a> {
     /// type suffix — no suffix stripping.  Binary ops take exactly 2 args;
     /// unary ops take 1.
     ///
-    /// For bitwise ops on boolean operands the backend applies the same TS2447
-    /// workaround (cast to Number) that the old Op::BitAnd/BitOr/BitXor arms
-    /// applied before the IR variants were removed.
     fn build_builtin_expr(&mut self, op_name: &str, args: &[ValueId]) -> Expr {
         // Short-circuit boolean ops and select are control flow, not arithmetic — emit
         // as dedicated AST variants rather than opaque builtin calls.
@@ -786,24 +791,7 @@ impl<'a> EmitCtx<'a> {
             _ => {}
         }
 
-        // For bitwise ops, check if either operand is Bool and encode that
-        // in the op name so the backend can apply the TS2447 workaround
-        // without needing IR access.
-        // TODO(Law 2): bitand_bool_i32 re-encoding is TS2447-specific — move to TS backend.
-        let effective_name = match op_name {
-            "bitand_i32" | "bitor_i32" | "bitxor_i32"
-                if matches!(self.func.value_types[args[0]], Type::Bool)
-                    || matches!(self.func.value_types[args[1]], Type::Bool) =>
-            {
-                match op_name {
-                    "bitand_i32" => "bitand_bool_i32",
-                    "bitor_i32" => "bitor_bool_i32",
-                    "bitxor_i32" => "bitxor_bool_i32",
-                    _ => unreachable!(),
-                }
-            }
-            _ => op_name,
-        };
+        let effective_name = op_name;
 
         Expr::Call {
             func: effective_name.to_string(),
@@ -811,20 +799,18 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Build a condition expression, wrapping void-typed values in a dynamic
-    /// cast.  TypeScript disallows void expressions as boolean conditions
-    /// (TS1345), so `void_call()` must become `(void_call() as any)`.
+    /// Build a condition expression. A void-typed condition is ill-typed
+    /// and refused.
     fn build_bool_cond(&mut self, cond: ValueId) -> Expr {
         let expr = self.build_val(cond);
         if matches!(self.func.value_types[cond], Type::Void) {
-            Expr::Cast {
-                expr: Box::new(expr),
-                ty: Type::Value,
-                kind: CastKind::NullableCoerce,
-            }
-        } else {
-            expr
+            let function = self.func.name.clone();
+            self.fail(CoreError::UnsupportedLowering {
+                function,
+                message: "void-typed value used as a condition".into(),
+            });
         }
+        expr
     }
 
     fn negate_cond(&mut self, cond: ValueId) -> Expr {
@@ -1378,20 +1364,19 @@ impl<'a> EmitCtx<'a> {
             let alloc_ty = ty.clone();
             let alloc_init_v = self.resolve.alloc_inits.get(&result).copied();
             let init = alloc_init_v.map(|iv| self.build_val(iv));
-            // Suppress the type annotation when the init value's IR type is
-            // incompatible with the alloc type (e.g. DefaultDict stored into an
-            // Optional(Float) alloc due to type inference picking the wrong path).
-            // TypeScript will infer the correct type from the init expression.
-            let ty_ann = if let Some(init_v) = alloc_init_v {
-                let init_ty = &self.func.value_types[init_v];
-                if types_coalesce_compatible(&alloc_ty, init_ty) {
-                    Some(alloc_ty)
-                } else {
-                    None
+            if let Some(init_v) = alloc_init_v {
+                let init_ty = self.func.value_types[init_v].clone();
+                if !types_coalesce_compatible(&alloc_ty, &init_ty) {
+                    let function = self.func.name.clone();
+                    self.fail(CoreError::UnsupportedLowering {
+                        function,
+                        message: format!(
+                            "alloc of type {alloc_ty:?} initialised with value of type {init_ty:?}"
+                        ),
+                    });
                 }
-            } else {
-                Some(alloc_ty)
-            };
+            }
+            let ty_ann = Some(alloc_ty);
             stmts.push(Stmt::VarDecl {
                 name: self.value_name(result),
                 ty: ty_ann,

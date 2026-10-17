@@ -147,6 +147,9 @@ pub fn lower_function_linear(
     let mut ctx = EmitCtx::new(func, &rctx, config, module_types)?;
 
     let mut body = ctx.emit_stmts(&linear);
+    if let Some(e) = ctx.error.take() {
+        return Err(e);
+    }
     strip_trailing_void_return(&mut body);
 
     let decls = ctx.collect_block_param_decls();
