@@ -543,7 +543,6 @@ all-baseline typing is admissible.
 | `n = 5`, only ever concatenated | A number, with the concatenation's to-string at each site. `String` is not a candidate (§4.4). |
 | `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`, **if** `noone` is represented as null, which **ANSWERED (D6)**, see §10, leaves to the semantics of `noone` (decided like `0`/`false`), not a standalone choice. Under that reading `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
 | `race = 0.0` as a sentinel, later `race = "elf"` | SSA separates the stores. At a phi whose consumers distinguish the two, it is `Float \| String`, because the program really holds both. |
-| AS3 `f(e:Entity)`, called only with `Zombie` | `Entity` (rule 2) |
 | A helper whose body only returns its argument, called with strings at one site and numbers at another | Generic `T` |
 | …where the body does arithmetic on it | One parameter type, with conversions at the minority callers, or a union |
 | `json_parse(s).hp` used as a number | A check at the arithmetic, or earlier only where §4.3 allows moving it |
