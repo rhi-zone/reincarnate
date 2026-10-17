@@ -6,12 +6,12 @@ Frontend: `crates/frontends/reincarnate-frontend-gamemaker`. Format parser: `cra
 
 `DataWin::parse` reads a `data.win` FORM file, or a PE executable with an embedded FORM blob (the `MZ` prefix is stripped by scanning for the `FORM` signature). Typed chunk parsers exist for AUDO, BGND, CODE, EXTN, FONT, FUNC, GEN8, GLOB, LANG, OBJT, OPTN, ROOM, SCPT, SEQN, SHDR, SOND, SPRT, TPAG, TXTR and VARI (`src/chunks/`). The bytecode decoder and encoder are in `src/bytecode/`. Kaitai Struct descriptions are in `game_maker_data.ksy` and `gml_bytecode.ksy`; fixtures are in `tests/fixtures/`.
 
-Bytecode version 17 and above is treated as GMS2.3+ (`BytecodeVersion::is_gms23_plus`, `src/version.rs`).
+`BytecodeVersion::V17` (`src/version.rs`) is GameMaker Studio 2.x.
 
 ## Frontend
 
 `GameMakerFrontend::extract` (`src/lib.rs`) parses the data file with `datawin` and reads CODE, FUNC, SCPT, VARI and OBJT. It emits a single IR module for the game, with:
-- IR registered for scripts, object events, global initialisers and room creation code (`translate_scripts`, `translate_global_inits`, `translate_room_creation`);
+- IR registered for scripts, object events and global initialisers (`translate_scripts`, `translate_global_inits`);
 - builtin functions registered before translation so calls have FuncIds (`src/builtins_generated.rs`, generated from `builtins.json` by `tools/gen-gml-builtins`);
 - runtime function bodies expressed in IR (`src/runtime_bodies.rs`).
 
@@ -20,8 +20,8 @@ Bytecode version 17 and above is treated as GMS2.3+ (`BytecodeVersion::is_gms23_
 ### Break signals (`src/translate/ops.rs`)
 
 - `chknullish` pushes the result of comparing the top of stack to null; the value stays on the stack.
-- `isstaticok` pushes constant `false`; `setstatic`, `savearef` and `restorearef` are no-ops.
-- `pushref` pushes a global reference named from `build_asset_ref_names` (keyed by the operand `(type_tag << 24) | index`), falling back to the FUNC reference map. Tag 0 is treated as an object reference (typed as a class reference when one is known); other tags produce an `Int(32)`-typed reference. `gml_bytecode.ksy` documents tag 0 as FUNC, which differs from the translator.
+- `isstaticok` is an error (the static initialisation guard is not translated); `setstatic`, `savearef` and `restorearef` are no-ops.
+- `pushref` pushes a global reference named from `build_asset_ref_names` (keyed by the operand `(type_tag << 24) | index`), falling back to the FUNC reference map. Tag 0 is treated as an object reference (typed as a class reference when one is known); other references are untyped (an inference variable). A `pushref` that resolves to neither is an error. `gml_bytecode.ksy` documents tag 0 as FUNC, which differs from the translator.
 
 ## Backend rewrites
 
@@ -29,7 +29,7 @@ Bytecode version 17 and above is treated as GMS2.3+ (`BytecodeVersion::is_gms23_
 
 ## Runtime
 
-`runtime/gamemaker/ts/gamemaker/` contains the GML runtime (`runtime.ts`, `instance.ts`, `object.ts`, `room.ts`, `draw.ts`, `input.ts`, `particles.ts`, `webgl.ts`, `storage.ts`, ...). `runtime/gamemaker/ts/shared/platform/` contains the platform modules (audio, graphics, images, input, persistence, system, timing, window). Function signatures are in `runtime/gamemaker/ts/runtime.json`.
+`runtime/gamemaker/ts/gamemaker/` contains the GML runtime (`runtime.ts`, `object.ts`, `draw.ts`, `argument.ts`, `color.ts`, `constants.ts`, `math.ts`, `storage.ts`). `runtime/gamemaker/ts/shared/platform/` contains the platform modules (input, persistence, system, timing, window). Function signatures are in `runtime/gamemaker/ts/runtime.json`.
 
 ## References
 
