@@ -607,22 +607,27 @@ impl Module {
     /// add a single user function and then retrieve it by index should use
     /// `FuncId::new(Self::NUM_CORE_BUILTINS)` instead of `FuncId::new(0)`.
     ///
-    /// Breakdown: 5 arith ops × 4 types = 20, concat_str = 1, neg × 4 = 4,
-    /// not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 35.
+    /// Breakdown: 5 arith ops × 2 types (f64, f32) = 10, add_i32 = 1, concat_str = 1,
+    /// neg × 2 = 2, not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 24.
     /// Math single-arg f64 = 16, math binary f64 = 5, string ops = 10, array ops = 3
-    /// (array_length_arr, array_contains_arr, string_join_arr) → 69,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 74.
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 58,
+    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 63.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// select = 1 (select) → 75.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 81.
+    /// select = 1 (select) → 64.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 70.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 81;
+    pub const NUM_CORE_BUILTINS: u32 = 70;
 
     pub fn new(name: String) -> Self {
+        Self::with_core_funcs(name).0
+    }
+
+    /// Build a module with the core builtins registered, also returning their ids.
+    pub(super) fn with_core_funcs(name: String) -> (Self, CoreFuncs) {
         let mut module = Self {
             name,
             name_table: NameTable::new(),
@@ -646,14 +651,14 @@ impl Module {
             diagnostics: Vec::new(),
             runtime_type_id: None,
         };
-        module.register_core_builtins();
-        module
+        let core = module.register_core_builtins();
+        (module, core)
     }
 
     /// Register core arithmetic, bitwise, boolean, and string builtins that
     /// all frontends share.  The linear emitter dispatches on exact name
     /// membership to lower each call to a native target-language operator.
-    fn register_core_builtins(&mut self) {
+    fn register_core_builtins(&mut self) -> CoreFuncs {
         // Helper: binary sig (ty, ty) -> ty.
         let bin = |ty: Type| FunctionSig {
             params: vec![ty.clone(), ty.clone()],
@@ -666,52 +671,53 @@ impl Module {
             return_ty: ty,
             ..Default::default()
         };
-        let scalar_types = [
-            Type::Float(64),
-            Type::Float(32),
-            Type::Int(32),
-            Type::Int(64),
-        ];
+        let f64t = Type::Float(64);
+        let f32t = Type::Float(32);
+        let reg = |m: &mut Self, name: &str, sig: FunctionSig| -> FuncId {
+            let fid = m.register_runtime(name, sig);
+            m.core_builtin_fids.insert(fid);
+            fid
+        };
 
-        // Arithmetic: add, sub, mul, div, rem — f64, f32, i32, i64
-        for op in &["add", "sub", "mul", "div", "rem"] {
-            for ty in &scalar_types {
-                let suffix = type_suffix(ty);
-                let fid = self.register_runtime(format!("{op}_{suffix}"), bin(ty.clone()));
-                self.core_builtin_fids.insert(fid);
-            }
-        }
+        // Arithmetic: add, sub, mul, div, rem — f64 and f32.
+        let add_f64 = reg(self, "add_f64", bin(f64t.clone()));
+        let add_f32 = reg(self, "add_f32", bin(f32t.clone()));
+        let sub_f64 = reg(self, "sub_f64", bin(f64t.clone()));
+        let sub_f32 = reg(self, "sub_f32", bin(f32t.clone()));
+        let mul_f64 = reg(self, "mul_f64", bin(f64t.clone()));
+        let mul_f32 = reg(self, "mul_f32", bin(f32t.clone()));
+        let div_f64 = reg(self, "div_f64", bin(f64t.clone()));
+        let div_f32 = reg(self, "div_f32", bin(f32t.clone()));
+        let rem_f64 = reg(self, "rem_f64", bin(f64t.clone()));
+        let rem_f32 = reg(self, "rem_f32", bin(f32t.clone()));
+        // Wrapping 32-bit addition: only called explicitly by name (the
+        // arithmetic helpers refuse Int(32) operands).
+        reg(self, "add_i32", bin(Type::Int(32)));
         // String concatenation
-        let fid = self.register_runtime("concat_str", bin(Type::String));
-        self.core_builtin_fids.insert(fid);
+        reg(self, "concat_str", bin(Type::String));
 
-        // Negation: neg — f64, f32, i32, i64
-        for ty in &scalar_types {
-            let suffix = type_suffix(ty);
-            let fid = self.register_runtime(format!("neg_{suffix}"), un(ty.clone()));
-            self.core_builtin_fids.insert(fid);
-        }
+        // Negation: neg — f64, f32
+        let neg_f64 = reg(self, "neg_f64", un(f64t.clone()));
+        let neg_f32 = reg(self, "neg_f32", un(f32t.clone()));
 
         // Boolean
-        let fid = self.register_runtime("not_bool", un(Type::Bool));
-        self.core_builtin_fids.insert(fid);
-        let fid = self.register_runtime("and_bool", bin(Type::Bool));
-        self.core_builtin_fids.insert(fid);
-        let fid = self.register_runtime("or_bool", bin(Type::Bool));
-        self.core_builtin_fids.insert(fid);
+        let not_bool = reg(self, "not_bool", un(Type::Bool));
+        let and_bool = reg(self, "and_bool", bin(Type::Bool));
+        let or_bool = reg(self, "or_bool", bin(Type::Bool));
 
         // Bitwise: bitand, bitor, bitxor, shl, shr, lshr — i32 only.
         // Float(64) operands are a GML-specific behaviour (bitwise on Reals via
         // implicit ToInt32 coercion).  The GML frontend coerces Float(64) → Int(32)
         // before emitting these ops and coerces the Int(32) result back to Float(64).
-        for op in &["bitand", "bitor", "bitxor", "shl", "shr", "lshr"] {
-            let fid = self.register_runtime(format!("{op}_i32"), bin(Type::Int(32)));
-            self.core_builtin_fids.insert(fid);
-        }
+        let bitand = reg(self, "bitand_i32", bin(Type::Int(32)));
+        let bitor = reg(self, "bitor_i32", bin(Type::Int(32)));
+        let bitxor = reg(self, "bitxor_i32", bin(Type::Int(32)));
+        let shl = reg(self, "shl_i32", bin(Type::Int(32)));
+        let shr = reg(self, "shr_i32", bin(Type::Int(32)));
+        reg(self, "lshr_i32", bin(Type::Int(32)));
 
         // Bitwise NOT — i32 only (same rationale as above).
-        let fid = self.register_runtime("bitnot_i32", un(Type::Int(32)));
-        self.core_builtin_fids.insert(fid);
+        let bitnot = reg(self, "bitnot_i32", un(Type::Int(32)));
 
         // Math: single-argument f64 → f64.
         for op in &[
@@ -907,7 +913,8 @@ impl Module {
         );
         self.core_builtin_fids.insert(fid);
         // select: (Bool, Value, Value) -> Value  — emit as cond ? on_true : on_false
-        let fid = self.register_runtime(
+        let select = reg(
+            self,
             "select",
             FunctionSig {
                 params: vec![Type::Bool, Type::Value, Type::Value],
@@ -915,7 +922,6 @@ impl Module {
                 ..Default::default()
             },
         );
-        self.core_builtin_fids.insert(fid);
 
         // Comparison: cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt
         // Parameters are (Value, Value) → Bool so the signature accepts
@@ -925,9 +931,42 @@ impl Module {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        for name in &["cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_ge", "cmp_gt"] {
-            let fid = self.register_runtime(*name, cmp_sig());
-            self.core_builtin_fids.insert(fid);
+        let cmp_eq = reg(self, "cmp_eq", cmp_sig());
+        let cmp_ne = reg(self, "cmp_ne", cmp_sig());
+        let cmp_lt = reg(self, "cmp_lt", cmp_sig());
+        let cmp_le = reg(self, "cmp_le", cmp_sig());
+        let cmp_ge = reg(self, "cmp_ge", cmp_sig());
+        let cmp_gt = reg(self, "cmp_gt", cmp_sig());
+
+        CoreFuncs {
+            add_f64,
+            add_f32,
+            sub_f64,
+            sub_f32,
+            mul_f64,
+            mul_f32,
+            div_f64,
+            div_f32,
+            rem_f64,
+            rem_f32,
+            neg_f64,
+            neg_f32,
+            not_bool,
+            and_bool,
+            or_bool,
+            bitand,
+            bitor,
+            bitxor,
+            shl,
+            shr,
+            bitnot,
+            select,
+            cmp_eq,
+            cmp_ne,
+            cmp_lt,
+            cmp_le,
+            cmp_ge,
+            cmp_gt,
         }
     }
 
@@ -1037,8 +1076,22 @@ impl Module {
     /// Inserts `alias → fid` into the runtime registry without creating a new
     /// `Function` entry.  Use this for alternate spellings of the same function
     /// (e.g. `color_get_red` → same `FuncId` as `colour_get_red`).
-    pub fn register_alias(&mut self, alias: impl Into<String>, fid: FuncId) {
-        self.runtime_registry.insert(alias.into(), fid);
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if
+    /// `alias` is already registered for a different function.
+    pub fn register_alias(
+        &mut self,
+        alias: impl Into<String>,
+        fid: FuncId,
+    ) -> Result<(), crate::error::CoreError> {
+        let alias = alias.into();
+        match self.runtime_registry.insert(alias.clone(), fid) {
+            Some(prev) if prev != fid => Err(crate::error::CoreError::Project(format!(
+                "register_alias: '{alias}' is already registered for a different function"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Look up the `FuncId` of a previously registered runtime function.
@@ -1057,21 +1110,40 @@ impl Module {
     }
 }
 
-/// Return the short suffix string used in builtin names for a given type.
+/// The `FuncId`s of the core builtins the builder's arithmetic, bitwise,
+/// boolean, comparison and select helpers emit.
 ///
-/// Used by [`Module::register_core_builtins`] to build names like
-/// `"add_f64"` or `"bitand_i32"`.
-///
-/// # Panics
-/// Panics if `ty` is not one of the scalar types used by core builtins.
-fn type_suffix(ty: &Type) -> &'static str {
-    match ty {
-        Type::Float(64) => "f64",
-        Type::Float(32) => "f32",
-        Type::Int(32) => "i32",
-        Type::Int(64) => "i64",
-        Type::Bool => "bool",
-        Type::String => "str",
-        other => panic!("type_suffix: unsupported type {other:?}"),
-    }
+/// Core registers these unconditionally and in a fixed order in every
+/// [`Module`], so the ids are the same in every module. They are captured at
+/// registration, so there is no name lookup that could miss.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CoreFuncs {
+    pub add_f64: FuncId,
+    pub add_f32: FuncId,
+    pub sub_f64: FuncId,
+    pub sub_f32: FuncId,
+    pub mul_f64: FuncId,
+    pub mul_f32: FuncId,
+    pub div_f64: FuncId,
+    pub div_f32: FuncId,
+    pub rem_f64: FuncId,
+    pub rem_f32: FuncId,
+    pub neg_f64: FuncId,
+    pub neg_f32: FuncId,
+    pub not_bool: FuncId,
+    pub and_bool: FuncId,
+    pub or_bool: FuncId,
+    pub bitand: FuncId,
+    pub bitor: FuncId,
+    pub bitxor: FuncId,
+    pub shl: FuncId,
+    pub shr: FuncId,
+    pub bitnot: FuncId,
+    pub select: FuncId,
+    pub cmp_eq: FuncId,
+    pub cmp_ne: FuncId,
+    pub cmp_lt: FuncId,
+    pub cmp_le: FuncId,
+    pub cmp_ge: FuncId,
+    pub cmp_gt: FuncId,
 }

@@ -127,33 +127,19 @@ fn constants_identical(a: &Constant, b: &Constant) -> bool {
     }
 }
 
-/// Try to fold a binary arithmetic operation on two constants.
+/// Try to fold a binary `f64` arithmetic operation on two constants.
+///
+/// Only `Float` constants fold, and only for the `_f64` builtins: IEEE 754
+/// double arithmetic is exactly Rust's `f64`. Integer-typed builtins and
+/// `_f32` builtins are not folded, since a fold here would have to reproduce
+/// their width-specific wrapping/rounding.
 fn fold_binary_arith(op_name: &str, a: &Constant, b: &Constant) -> Option<Constant> {
     match (op_name, a, b) {
-        ("add", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x.wrapping_add(*y))),
-        ("add", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x.wrapping_add(*y))),
         ("add", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x + y)),
-
-        ("sub", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x.wrapping_sub(*y))),
-        ("sub", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x.wrapping_sub(*y))),
         ("sub", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x - y)),
-
-        ("mul", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x.wrapping_mul(*y))),
-        ("mul", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x.wrapping_mul(*y))),
         ("mul", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x * y)),
-
-        ("div", Constant::Int(_), Constant::Int(0)) => None,
-        ("div", Constant::UInt(_), Constant::UInt(0)) => None,
-        ("div", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x.wrapping_div(*y))),
-        ("div", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x / y)),
         ("div", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x / y)),
-
-        ("rem", Constant::Int(_), Constant::Int(0)) => None,
-        ("rem", Constant::UInt(_), Constant::UInt(0)) => None,
-        ("rem", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x.wrapping_rem(*y))),
-        ("rem", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x % y)),
         ("rem", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x % y)),
-
         _ => None,
     }
 }
@@ -318,6 +304,7 @@ fn try_fold(
             let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
             // Derive the base operation name (strip type suffix, e.g. "add_f64" → "add").
             let base = fname.rsplit_once('_').map(|(b, _)| b).unwrap_or(fname);
+            let is_f64 = fname.ends_with("_f64");
 
             // Comparison builtins — match on full name (no type suffix).
             match (fname, args.as_slice()) {
@@ -332,22 +319,17 @@ fn try_fold(
 
             match (base, args.as_slice()) {
                 // Binary arithmetic builtins
-                ("add", [a, b]) => fold_binary_arith("add", consts.get(a)?, consts.get(b)?),
-                ("sub", [a, b]) => fold_binary_arith("sub", consts.get(a)?, consts.get(b)?),
-                ("mul", [a, b]) => fold_binary_arith("mul", consts.get(a)?, consts.get(b)?),
-                ("div", [a, b]) => fold_binary_arith("div", consts.get(a)?, consts.get(b)?),
-                ("rem", [a, b]) => fold_binary_arith("rem", consts.get(a)?, consts.get(b)?),
+                ("add", [a, b]) if is_f64 => fold_binary_arith("add", consts.get(a)?, consts.get(b)?),
+                ("sub", [a, b]) if is_f64 => fold_binary_arith("sub", consts.get(a)?, consts.get(b)?),
+                ("mul", [a, b]) if is_f64 => fold_binary_arith("mul", consts.get(a)?, consts.get(b)?),
+                ("div", [a, b]) if is_f64 => fold_binary_arith("div", consts.get(a)?, consts.get(b)?),
+                ("rem", [a, b]) if is_f64 => fold_binary_arith("rem", consts.get(a)?, consts.get(b)?),
 
                 // Unary negation
-                ("neg", [a]) => {
-                    let c = consts.get(a)?;
-                    match c {
-                        Constant::Int(x) => Some(Constant::Int(x.wrapping_neg())),
-                        Constant::UInt(x) => Some(Constant::Int(-(*x as i64))),
-                        Constant::Float(x) => Some(Constant::Float(-x)),
-                        _ => None,
-                    }
-                }
+                ("neg", [a]) if is_f64 => match consts.get(a)? {
+                    Constant::Float(x) => Some(Constant::Float(-x)),
+                    _ => None,
+                },
 
                 // Binary bitwise builtins
                 ("bitand", [a, b]) => {
@@ -707,29 +689,6 @@ mod tests {
             .expect("no instruction produces this value")
     }
 
-    /// `2 + 3` folds to `Int(5)`.
-    #[test]
-    fn int_arithmetic() {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Int(64),
-            ..Default::default()
-        };
-        let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(2, 64);
-        let b = fb.const_int(3, 64);
-        let sum = fb.add(a, b);
-        fb.ret(Some(sum));
-
-        let (func, _module) = apply_fold(fb.build());
-        assert!(matches!(
-            &find_inst_for(&func, sum).op,
-            Op::Const(Constant::Int(5))
-        ));
-        assert_eq!(func.value_types[sum], Type::Int(64));
-    }
-
-    /// Calls to functions that are not core builtins are never folded, even
     /// when their names look like builtin names (`add_x`, `string_upper`).
     #[test]
     fn non_core_builtin_lookalikes_not_folded() {
@@ -791,7 +750,7 @@ mod tests {
         let mut fb = fb_with_registry("test", sig);
         let a = fb.const_float(1.5);
         let b = fb.const_float(2.0);
-        let product = fb.mul(a, b);
+        let product = fb.mul(a, b).unwrap();
         fb.ret(Some(product));
 
         let (func, _module) = apply_fold(fb.build());
@@ -841,41 +800,18 @@ mod tests {
         ));
     }
 
-    /// `5 / 0` stays unfolded (division by zero).
-    #[test]
-    fn division_by_zero_preserved() {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Int(64),
-            ..Default::default()
-        };
-        let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(5, 64);
-        let b = fb.const_int(0, 64);
-        let div = fb.div(a, b);
-        fb.ret(Some(div));
-
-        let (func, module) = apply_fold(fb.build());
-        let inst = find_inst_for(&func, div);
-        assert!(
-            matches!(&inst.op, Op::Call { func: fid, .. } if module.func_name(*fid).starts_with("div_")),
-            "expected div builtin call, got {:?}",
-            &inst.op
-        );
-    }
-
     /// `param + 3` stays unfolded (non-constant operand).
     #[test]
     fn non_constant_operand() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
         let param = fb.param(0);
-        let b = fb.const_int(3, 64);
-        let sum = fb.add(param, b);
+        let b = fb.const_float(3.0);
+        let sum = fb.add(param, b).unwrap();
         fb.ret(Some(sum));
 
         let (func, module) = apply_fold(fb.build());
@@ -887,23 +823,23 @@ mod tests {
         );
     }
 
-    /// `neg(42)` folds to `Int(-42)`.
+    /// `neg(42.0)` folds to `Float(-42.0)`.
     #[test]
     fn negation() {
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(42, 64);
-        let result = fb.neg(a);
+        let a = fb.const_float(42.0);
+        let result = fb.neg(a).unwrap();
         fb.ret(Some(result));
 
         let (func, _module) = apply_fold(fb.build());
         assert!(matches!(
             &find_inst_for(&func, result).op,
-            Op::Const(Constant::Int(-42))
+            Op::Const(Constant::Float(-42.0))
         ));
     }
 
@@ -1015,7 +951,7 @@ mod tests {
         fb.br(merge, &[neg]);
         fb.switch_to_block(merge);
         let one = fb.const_float(1.0);
-        let q = fb.div(one, merge_params[0]);
+        let q = fb.div(one, merge_params[0]).unwrap();
         fb.ret(Some(q));
         let (func, _) = apply_fold(fb.build());
         assert!(matches!(find_inst_for(&func, q).op, Op::Call { .. }));
@@ -1027,14 +963,14 @@ mod tests {
     #[test]
     fn identity_no_change() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");
@@ -1050,13 +986,13 @@ mod tests {
         use crate::transforms::util::test_helpers::assert_idempotent;
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(2, 64);
-        let b = fb.const_int(3, 64);
-        let sum = fb.add(a, b);
+        let a = fb.const_float(2.0);
+        let b = fb.const_float(3.0);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
         assert_idempotent(&ConstantFolding, fb.build());
     }
@@ -1181,7 +1117,7 @@ mod tests {
     fn fold_in_multi_block() {
         let sig = FunctionSig {
             params: vec![Type::Bool],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
@@ -1191,48 +1127,48 @@ mod tests {
         fb.br_if(cond, then_block, &[], else_block, &[]);
 
         fb.switch_to_block(then_block);
-        let a = fb.const_int(2, 64);
-        let b = fb.const_int(3, 64);
-        let sum = fb.add(a, b);
+        let a = fb.const_float(2.0);
+        let b = fb.const_float(3.0);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         fb.switch_to_block(else_block);
-        let c = fb.const_int(10, 64);
-        let d = fb.const_int(20, 64);
-        let product = fb.mul(c, d);
+        let c = fb.const_float(10.0);
+        let d = fb.const_float(20.0);
+        let product = fb.mul(c, d).unwrap();
         fb.ret(Some(product));
 
         let (func, _module) = apply_fold(fb.build());
         assert!(matches!(
             &find_inst_for(&func, sum).op,
-            Op::Const(Constant::Int(5))
+            Op::Const(Constant::Float(5.0))
         ));
         assert!(matches!(
             &find_inst_for(&func, product).op,
-            Op::Const(Constant::Int(200))
+            Op::Const(Constant::Float(200.0))
         ));
     }
 
-    /// Chained fold: `(1+2) * 3` folds to `9` in one pass via fixpoint.
+    /// Chained fold: `(1+2) * 3` folds to `9.0` in one pass via fixpoint.
     #[test]
     fn chained_fold() {
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(1, 64);
-        let b = fb.const_int(2, 64);
-        let sum = fb.add(a, b);
-        let c = fb.const_int(3, 64);
-        let product = fb.mul(sum, c);
+        let a = fb.const_float(1.0);
+        let b = fb.const_float(2.0);
+        let sum = fb.add(a, b).unwrap();
+        let c = fb.const_float(3.0);
+        let product = fb.mul(sum, c).unwrap();
         fb.ret(Some(product));
 
         let (func, _module) = apply_fold(fb.build());
         assert!(matches!(
             &find_inst_for(&func, product).op,
-            Op::Const(Constant::Int(9))
+            Op::Const(Constant::Float(9.0))
         ));
     }
 
@@ -1242,22 +1178,22 @@ mod tests {
     #[test]
     fn shared_constant_folded_and_used() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
         let param = fb.param(0);
-        let c = fb.const_int(5, 64);
-        let fold_me = fb.add(c, c); // foldable: 5+5=10
-        let keep_me = fb.add(param, c); // not foldable: param+5
-        let result = fb.add(fold_me, keep_me);
+        let c = fb.const_float(5.0);
+        let fold_me = fb.add(c, c).unwrap(); // foldable: 5+5=10
+        let keep_me = fb.add(param, c).unwrap(); // not foldable: param+5
+        let result = fb.add(fold_me, keep_me).unwrap();
         fb.ret(Some(result));
 
         let (func, module) = apply_fold(fb.build());
         assert!(matches!(
             &find_inst_for(&func, fold_me).op,
-            Op::Const(Constant::Int(10))
+            Op::Const(Constant::Float(10.0))
         ));
         let keep_inst = find_inst_for(&func, keep_me);
         assert!(
@@ -1267,29 +1203,6 @@ mod tests {
         );
     }
 
-    /// i64::MAX + 1 wraps correctly (wrapping_add).
-    #[test]
-    fn overflow_wraps() {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Int(64),
-            ..Default::default()
-        };
-        let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(i64::MAX, 64);
-        let b = fb.const_int(1, 64);
-        let sum = fb.add(a, b);
-        fb.ret(Some(sum));
-
-        let (func, _module) = apply_fold(fb.build());
-        // i64::MAX + 1 wraps to i64::MIN.
-        assert!(matches!(
-            &find_inst_for(&func, sum).op,
-            Op::Const(Constant::Int(v)) if *v == i64::MIN
-        ));
-    }
-
-    /// NaN arithmetic: NaN + 1.0 should fold to NaN.
     #[test]
     fn float_nan_propagation() {
         let sig = FunctionSig {
@@ -1300,7 +1213,7 @@ mod tests {
         let mut fb = fb_with_registry("test", sig);
         let nan = fb.const_float(f64::NAN);
         let one = fb.const_float(1.0);
-        let sum = fb.add(nan, one);
+        let sum = fb.add(nan, one).unwrap();
         fb.ret(Some(sum));
 
         let (func, _module) = apply_fold(fb.build());
@@ -1316,14 +1229,14 @@ mod tests {
     fn deeply_chained_folds() {
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let mut acc = fb.const_int(0, 64);
+        let mut acc = fb.const_float(0.0);
         for i in 1..=10 {
-            let c = fb.const_int(i, 64);
-            acc = fb.add(acc, c);
+            let c = fb.const_float(i as f64);
+            acc = fb.add(acc, c).unwrap();
         }
         fb.ret(Some(acc));
 
@@ -1331,7 +1244,7 @@ mod tests {
         // 0+1+2+...+10 = 55
         assert!(matches!(
             &find_inst_for(&func, acc).op,
-            Op::Const(Constant::Int(55))
+            Op::Const(Constant::Float(55.0))
         ));
     }
 

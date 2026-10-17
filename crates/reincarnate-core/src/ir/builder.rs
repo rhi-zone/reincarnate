@@ -1,20 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// Core arithmetic/logic builtin registry, lazily initialized from a throwaway
-/// `Module::new("__core__")`.  Used as the default registry for `FunctionBuilder`
-/// so that tests that build functions without a full module still work.
+/// The ids of the core builtins the arithmetic/logic helpers emit.
 ///
-/// All modules created via `Module::new` call `register_core_builtins()` first,
-/// so the core builtins always receive the same FuncIds (0 … N-1) in every
-/// module — making this static registry safe to use across all builders.
-static CORE_REGISTRY: OnceLock<HashMap<String, FuncId>> = OnceLock::new();
+/// Every [`Module`] registers the core builtins first and in a fixed order, so
+/// their ids are identical in every module; the ids are captured at
+/// registration, so there is no name lookup that could miss.
+static CORE_FUNCS: OnceLock<CoreFuncs> = OnceLock::new();
 
-fn core_registry() -> &'static HashMap<String, FuncId> {
-    CORE_REGISTRY.get_or_init(|| {
-        let m = Module::new("__core__".to_string());
-        m.runtime_registry
-    })
+fn core_funcs() -> &'static CoreFuncs {
+    CORE_FUNCS.get_or_init(|| Module::with_core_funcs("__core__".to_string()).1)
 }
 
 use crate::entity::PrimaryMap;
@@ -24,7 +19,8 @@ use super::func::MethodKind;
 use super::func::{CaptureMode, CaptureParam, FuncId, Function, InlineHint, Visibility};
 use super::inst::{CastKind, CmpKind, Inst, Op, Terminator};
 use super::module::{
-    ClassDef, EntryPoint, EnumDef, ExternalImport, Global, Import, Module, StructDef, TypeDecl,
+    ClassDef, CoreFuncs, EntryPoint, EnumDef, ExternalImport, Global, Import, Module, StructDef,
+    TypeDecl,
 };
 use super::ty::{FunctionSig, Type, TypeId};
 use super::value::{Constant, ValueId};
@@ -113,34 +109,10 @@ impl FunctionBuilder {
         &self.registry
     }
 
-    /// Emit a direct call by function name, resolving via the installed registry.
+    /// Emit a direct call by function name, resolving via the registry
+    /// installed with [`set_registry`](FunctionBuilder::set_registry).
     ///
-    /// Resolution order:
-    /// 1. Instance registry installed via [`set_registry`] (user functions + engine builtins).
-    /// 2. Static core registry (arithmetic/logic builtins from [`Module::register_core_builtins`]).
-    ///
-    /// # Panics
-    /// Panics if `name` is not present in either registry.  This indicates a
-    /// builder construction error — the registry must be installed before
-    /// calling user-defined or engine-specific functions.
-    pub fn call_named(&mut self, name: &str, args: &[ValueId], ret_ty: Type) -> ValueId {
-        let func = self
-            .registry
-            .get(name)
-            .or_else(|| core_registry().get(name))
-            .copied()
-            .unwrap_or_else(|| panic!("call_named: '{name}' not in registry"));
-        self.emit(
-            Op::Call {
-                func,
-                args: args.to_vec(),
-            },
-            ret_ty,
-        )
-    }
-
-    /// Fallible form of [`call_named`](FunctionBuilder::call_named): a name
-    /// missing from both registries is a [`CoreError`] rather than a panic.
+    /// A name missing from the registry is a [`CoreError`](crate::error::CoreError).
     pub fn try_call_named(
         &mut self,
         name: &str,
@@ -150,7 +122,6 @@ impl FunctionBuilder {
         let func = self
             .registry
             .get(name)
-            .or_else(|| core_registry().get(name))
             .copied()
             .ok_or_else(|| crate::error::CoreError::UnresolvedBuiltin {
                 function: self.func.name.clone(),
@@ -426,57 +397,65 @@ impl FunctionBuilder {
     // Arithmetic (emit typed builtin calls)
     // ========================================================================
 
-    /// Select the builtin-name suffix for a given operand type.
-    ///
-    /// # Panics
-    /// Panics for any type other than `Float(64)`, `Float(32)`, `Int(32)` and
-    /// `Int(64)`.
-    fn builtin_type_suffix(ty: &Type) -> &'static str {
-        match ty {
-            Type::Float(64) => "f64",
-            Type::Float(32) => "f32",
-            Type::Int(32) => "i32",
-            Type::Int(64) => "i64",
-            other => panic!("builtin_type_suffix: unsupported type {other:?}"),
+    /// The error for an arithmetic helper applied to an operand type core has
+    /// no builtin for.
+    fn unsupported_operand(&self, op: &str, ty: &Type) -> crate::error::CoreError {
+        crate::error::CoreError::UnsupportedOperandType {
+            function: self.func.name.clone(),
+            op: op.to_string(),
+            ty: format!("{ty:?}"),
         }
     }
 
-    /// Emit a binary arithmetic builtin call, deriving the builtin name from
-    /// the type of the first operand (e.g. `Float(64)` → `"add_f64"`).
-    pub fn add(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    /// Emit a binary arithmetic builtin call, selecting the builtin from the
+    /// type of the first operand.  Only `Float(64)` and `Float(32)` have core
+    /// builtins; any other operand type is an error.
+    fn arith_bin(
+        &mut self,
+        op: &str,
+        a: ValueId,
+        b: ValueId,
+        pick: impl Fn(&CoreFuncs) -> (FuncId, FuncId),
+    ) -> Result<ValueId, crate::error::CoreError> {
         let ty = self.value_type(a);
-        let name = format!("add_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a, b], ty)
+        let (f64_fid, f32_fid) = pick(core_funcs());
+        let func = match ty {
+            Type::Float(64) => f64_fid,
+            Type::Float(32) => f32_fid,
+            _ => return Err(self.unsupported_operand(op, &ty)),
+        };
+        Ok(self.emit(Op::Call { func, args: vec![a, b] }, ty))
     }
 
-    pub fn sub(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        let ty = self.value_type(a);
-        let name = format!("sub_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a, b], ty)
+    pub fn add(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
+        self.arith_bin("add", a, b, |c| (c.add_f64, c.add_f32))
     }
 
-    pub fn mul(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        let ty = self.value_type(a);
-        let name = format!("mul_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a, b], ty)
+    pub fn sub(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
+        self.arith_bin("sub", a, b, |c| (c.sub_f64, c.sub_f32))
     }
 
-    pub fn div(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        let ty = self.value_type(a);
-        let name = format!("div_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a, b], ty)
+    pub fn mul(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
+        self.arith_bin("mul", a, b, |c| (c.mul_f64, c.mul_f32))
     }
 
-    pub fn rem(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        let ty = self.value_type(a);
-        let name = format!("rem_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a, b], ty)
+    pub fn div(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
+        self.arith_bin("div", a, b, |c| (c.div_f64, c.div_f32))
     }
 
-    pub fn neg(&mut self, a: ValueId) -> ValueId {
+    pub fn rem(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
+        self.arith_bin("rem", a, b, |c| (c.rem_f64, c.rem_f32))
+    }
+
+    pub fn neg(&mut self, a: ValueId) -> Result<ValueId, crate::error::CoreError> {
         let ty = self.value_type(a);
-        let name = format!("neg_{}", Self::builtin_type_suffix(&ty));
-        self.call_named(&name, &[a], ty)
+        let core = core_funcs();
+        let func = match ty {
+            Type::Float(64) => core.neg_f64,
+            Type::Float(32) => core.neg_f32,
+            _ => return Err(self.unsupported_operand("neg", &ty)),
+        };
+        Ok(self.emit(Op::Call { func, args: vec![a] }, ty))
     }
 
     // ========================================================================
@@ -490,7 +469,12 @@ impl FunctionBuilder {
     /// `Int(64)` from AVM2 numbers), coerce both operands to `Int(32)` before
     /// the operation and coerce the `Int(32)` result back to the original type.
     /// This matches the ToInt32 semantics used by every major runtime.
-    fn bitwise_bin(&mut self, op: &str, a: ValueId, b: ValueId) -> ValueId {
+    fn bitwise_bin(
+        &mut self,
+        func: FuncId,
+        a: ValueId,
+        b: ValueId,
+    ) -> ValueId {
         let ty = self.value_type(a);
         let needs_coerce = !matches!(ty, Type::Int(32));
         let (ai, bi) = if needs_coerce {
@@ -498,8 +482,7 @@ impl FunctionBuilder {
         } else {
             (a, b)
         };
-        let name = format!("{op}_i32");
-        let r = self.call_named(&name, &[ai, bi], Type::Int(32));
+        let r = self.emit(Op::Call { func, args: vec![ai, bi] }, Type::Int(32));
         if needs_coerce {
             self.coerce(r, ty)
         } else {
@@ -510,7 +493,7 @@ impl FunctionBuilder {
     /// Emit a unary bitwise NOT builtin using the `_i32` variant.
     ///
     /// See [`bitwise_bin`] for the coercion rationale.
-    fn bitwise_un(&mut self, op: &str, a: ValueId) -> ValueId {
+    fn bitwise_un(&mut self, func: FuncId, a: ValueId) -> ValueId {
         let ty = self.value_type(a);
         let needs_coerce = !matches!(ty, Type::Int(32));
         let ai = if needs_coerce {
@@ -518,8 +501,7 @@ impl FunctionBuilder {
         } else {
             a
         };
-        let name = format!("{op}_i32");
-        let r = self.call_named(&name, &[ai], Type::Int(32));
+        let r = self.emit(Op::Call { func, args: vec![ai] }, Type::Int(32));
         if needs_coerce {
             self.coerce(r, ty)
         } else {
@@ -528,27 +510,27 @@ impl FunctionBuilder {
     }
 
     pub fn bit_and(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.bitwise_bin("bitand", a, b)
+        self.bitwise_bin(core_funcs().bitand, a, b)
     }
 
     pub fn bit_or(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.bitwise_bin("bitor", a, b)
+        self.bitwise_bin(core_funcs().bitor, a, b)
     }
 
     pub fn bit_xor(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.bitwise_bin("bitxor", a, b)
+        self.bitwise_bin(core_funcs().bitxor, a, b)
     }
 
     pub fn bit_not(&mut self, a: ValueId) -> ValueId {
-        self.bitwise_un("bitnot", a)
+        self.bitwise_un(core_funcs().bitnot, a)
     }
 
     pub fn shl(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.bitwise_bin("shl", a, b)
+        self.bitwise_bin(core_funcs().shl, a, b)
     }
 
     pub fn shr(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.bitwise_bin("shr", a, b)
+        self.bitwise_bin(core_funcs().shr, a, b)
     }
 
     // ========================================================================
@@ -556,15 +538,16 @@ impl FunctionBuilder {
     // ========================================================================
 
     pub fn cmp(&mut self, kind: CmpKind, a: ValueId, b: ValueId) -> ValueId {
-        let name = match kind {
-            CmpKind::Eq => "cmp_eq",
-            CmpKind::Ne => "cmp_ne",
-            CmpKind::Lt => "cmp_lt",
-            CmpKind::Le => "cmp_le",
-            CmpKind::Ge => "cmp_ge",
-            CmpKind::Gt => "cmp_gt",
+        let core = core_funcs();
+        let func = match kind {
+            CmpKind::Eq => core.cmp_eq,
+            CmpKind::Ne => core.cmp_ne,
+            CmpKind::Lt => core.cmp_lt,
+            CmpKind::Le => core.cmp_le,
+            CmpKind::Ge => core.cmp_ge,
+            CmpKind::Gt => core.cmp_gt,
         };
-        self.call_named(name, &[a, b], Type::Bool)
+        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
     }
 
     /// Emit a conditional select: `cond ? on_true : on_false`.
@@ -578,19 +561,23 @@ impl FunctionBuilder {
         on_false: ValueId,
         result_ty: Type,
     ) -> ValueId {
-        self.call_named("select", &[cond, on_true, on_false], result_ty)
+        let func = core_funcs().select;
+        self.emit(Op::Call { func, args: vec![cond, on_true, on_false] }, result_ty)
     }
 
     pub fn not(&mut self, a: ValueId) -> ValueId {
-        self.call_named("not_bool", &[a], Type::Bool)
+        let func = core_funcs().not_bool;
+        self.emit(Op::Call { func, args: vec![a] }, Type::Bool)
     }
 
     pub fn bool_and(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.call_named("and_bool", &[a, b], Type::Bool)
+        let func = core_funcs().and_bool;
+        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
     }
 
     pub fn bool_or(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.call_named("or_bool", &[a, b], Type::Bool)
+        let func = core_funcs().or_bool;
+        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
     }
 
     // ========================================================================
@@ -1143,10 +1130,10 @@ mod tests {
 
     #[test]
     fn build_simple_add_function() {
-        // Build: fn add(a: Int(64), b: Int(64)) -> Int(64) { return a + b }
+        // Build: fn add(a: Float(64), b: Float(64)) -> Float(64) { return a + b }
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         // Need a ModuleBuilder for the registry so arithmetic helpers work.
@@ -1158,14 +1145,14 @@ mod tests {
 
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         let func = fb.build();
 
         assert_eq!(func.name, "add");
         assert_eq!(func.sig.params.len(), 2);
-        assert_eq!(func.sig.return_ty, Type::Int(64));
+        assert_eq!(func.sig.return_ty, Type::Float(64));
 
         // Entry block should have 2 params and 1 instruction (add).
         // Terminators are stored in block.terminator, not as instructions.
@@ -1252,5 +1239,22 @@ mod tests {
         assert_eq!(module.func_name(fid), "main");
         assert_eq!(module.globals.len(), 1);
         assert_eq!(module.globals[0].name, "counter");
+    }
+
+    #[test]
+    fn arithmetic_on_unsupported_operand_type_is_an_error() {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+        let a = fb.const_int(1, 32);
+        let b = fb.const_int(2, 32);
+        assert!(matches!(
+            fb.add(a, b),
+            Err(crate::error::CoreError::UnsupportedOperandType { .. })
+        ));
+        assert!(fb.neg(a).is_err());
     }
 }

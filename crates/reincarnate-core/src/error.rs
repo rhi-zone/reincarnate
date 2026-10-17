@@ -37,6 +37,13 @@ pub enum CoreError {
     #[error("in `{function}`: call to `{name}` has no entry in the function registry")]
     UnresolvedBuiltin { function: String, name: String },
 
+    #[error("in `{function}`: `{op}` has no core builtin for operand type {ty}")]
+    UnsupportedOperandType {
+        function: String,
+        op: String,
+        ty: String,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
