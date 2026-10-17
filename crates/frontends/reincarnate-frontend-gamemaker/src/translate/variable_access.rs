@@ -35,6 +35,29 @@ fn const_as_i64(c: &Constant) -> Option<i64> {
     }
 }
 
+/// The name of the function a `Push` refers to, when the instruction's own
+/// address is an occurrence in the FUNC chunk's reference chain.
+fn function_reference_name<'a>(inst: &Instruction, ctx: &'a TranslateCtx) -> Option<&'a String> {
+    ctx.func_ref_map
+        .get(&(ctx.bytecode_offset + inst.offset))
+        .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
+}
+
+/// Whether the value pushed before `rest` is the constructor reference of an
+/// `@@NewGMLObject@@` call: only `Conv`s lie between the push and the call.
+fn feeds_new_gml_object(rest: &[Instruction], ctx: &TranslateCtx) -> bool {
+    rest.iter()
+        .find(|i| i.opcode != datawin::bytecode::opcode::Opcode::Conv)
+        .is_some_and(|next| {
+            next.opcode == datawin::bytecode::opcode::Opcode::Call
+                && ctx
+                    .func_ref_map
+                    .get(&(ctx.bytecode_offset + next.offset))
+                    .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
+                    .is_some_and(|n| n == "@@NewGMLObject@@")
+        })
+}
+
 /// Translate a push instruction.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn translate_push(
@@ -51,7 +74,25 @@ pub(super) fn translate_push(
 ) -> Result<(), String> {
     match &inst.operand {
         Operand::Int16(v) => stack.push(fb.const_float(*v as f64)),
-        Operand::Int32(v) => stack.push(fb.const_float(*v as f64)),
+        Operand::Int32(v) => {
+            if let Some(name) = function_reference_name(inst, ctx) {
+                // The operand bits of a function reference are not a number: the
+                // compiler overwrites them with the next link of the FUNC
+                // chunk's occurrence chain (UndertaleModTool `UndertaleCode.cs`
+                // reads a Push Int32 operand as a function reference and
+                // disassembles it as `[function]name`). The value is a function
+                // value for `name`; the only consumer translated is the
+                // constructor reference of `@@NewGMLObject@@`, which reads the
+                // function from the instruction's address and discards this value.
+                if !feeds_new_gml_object(rest, ctx) {
+                    return Err(format!(
+                        "{:#x}: reference to function {name} used as a value is not translated (function values are not supported)",
+                        inst.offset
+                    ));
+                }
+            }
+            stack.push(fb.const_float(*v as f64));
+        }
         Operand::Int64(v) => stack.push(fb.const_int(*v, 64)),
         Operand::Double(v) => stack.push(fb.const_float(*v)),
         Operand::Float(v) => stack.push(fb.const_float(*v as f64)),

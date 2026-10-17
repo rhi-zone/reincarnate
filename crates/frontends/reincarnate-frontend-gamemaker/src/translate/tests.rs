@@ -2058,3 +2058,51 @@ fn test_with_body_self_field_read_uses_iteration_target() {
         body.value_names.get(&object)
     );
 }
+
+// -----------------------------------------------------------------------
+// Function references
+// -----------------------------------------------------------------------
+
+/// A `Push` whose address is a FUNC-chunk occurrence is a function reference,
+/// not the number its operand bits decode to. Used as a value it is refused,
+/// never translated as a float constant.
+#[test]
+fn test_function_reference_push_is_refused_not_a_float() {
+    let instructions = vec![
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Push,
+            type1: DataType::Int32,
+            type2: DataType::Double,
+            operand: Operand::Int32(0x0123_4567),
+        },
+        popz_any(),
+        exit_inst(),
+    ];
+    let bytecode = encode(&instructions).expect("encode");
+    let vars: Vec<(String, i32)> = vec![];
+    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let fn_names: HashMap<u32, String> = [(0, "gml_Script_anon_f".to_string())]
+        .into_iter()
+        .collect();
+    let func_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        false,
+        0,
+        &vars,
+        &vari_ref_map,
+        &func_ref_map,
+        &obj_names,
+        &fn_names,
+        &script_names,
+        &EMPTY_REGISTRY,
+    );
+    let err = translate_code_entry(&bytecode, "test_fn_ref", &ctx)
+        .expect_err("a function reference used as a value must be refused");
+    assert!(
+        err.contains("gml_Script_anon_f") && err.contains("not translated"),
+        "unexpected error: {err}"
+    );
+}
