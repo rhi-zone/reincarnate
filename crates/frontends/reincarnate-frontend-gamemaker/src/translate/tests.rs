@@ -132,13 +132,14 @@ fn pushi(val: i16) -> Instruction {
     }
 }
 
-/// Build and encode a Push.v.v (variable read) instruction.
+/// Build and encode a Push.v (variable read) instruction. A push has no second type: its
+/// third byte's high nibble is 0 in every corpus, and `encode` refuses it otherwise.
 fn push_var(instance: i16, ref_type: u8) -> Instruction {
     Instruction {
         offset: 0,
         opcode: Opcode::Push,
         type1: DataType::Variable,
-        type2: DataType::Variable,
+        type2: DataType::Double,
         operand: Operand::Variable {
             var_ref: VariableRef {
                 variable_id: 0,

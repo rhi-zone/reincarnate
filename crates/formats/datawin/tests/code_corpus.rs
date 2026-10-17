@@ -280,3 +280,38 @@ fn reference_chains(dw: &DataWin) -> Result<String, String> {
 fn reference_chains_resolve_on_corpora() {
     common::each_corpus("reference chains", |_, dw| reference_chains(dw));
 }
+
+/// Count the push-family instructions of every root entry whose third byte has bits outside
+/// its low nibble (`type2 != 0`). `decode` refuses the ones UndertaleModTool contradicts itself
+/// on, so a corpus that holds one fails here with the refusal; a pass means it holds none.
+fn push_high_nibble_count(dw: &DataWin) -> Result<String, String> {
+    use datawin::bytecode::opcode::Opcode;
+    let code = dw.code().map_err(|e| e.to_string())?;
+    let (mut pushes, mut high) = (0usize, 0usize);
+    for (i, e) in code.entries().iter().enumerate() {
+        let CodeBody::Root(bytes) = &e.body else {
+            continue;
+        };
+        let decoded = decode::decode(bytes).map_err(|err| format!("entry {i}: {err}"))?;
+        for ins in &decoded {
+            if matches!(
+                ins.opcode,
+                Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI
+            ) {
+                pushes += 1;
+                if ins.type2.as_u8() != 0 {
+                    high += 1;
+                }
+            }
+        }
+    }
+    Ok(format!(
+        "{pushes} pushes, {high} with bits outside the low nibble"
+    ))
+}
+
+#[test]
+#[ignore = "requires local game files; run with --include-ignored"]
+fn push_high_nibble_counts() {
+    common::each_corpus("push high nibble", |_, dw| push_high_nibble_count(dw));
+}

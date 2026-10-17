@@ -95,6 +95,7 @@ pub fn decode(bytecode: &[u8]) -> Result<Vec<Instruction>> {
         crate::bytecode::refuse_push_without_agreed_size(
             opcode,
             type1,
+            type2,
             "bytecode",
             Some(inst_offset),
         )?;
@@ -178,7 +179,7 @@ fn read_i64(bytecode: &[u8], pos: &mut usize) -> Result<i64> {
 fn decode_operand(
     opcode: Opcode,
     type1: DataType,
-    _type2: DataType,
+    type2: DataType,
     val16: u16,
     word: u32,
     bytecode: &[u8],
@@ -189,7 +190,7 @@ fn decode_operand(
         // push opcodes, `PushI` included, through one `PushInstruction` case
         // (UndertaleCode.cs:105-107, 742-770).
         Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI => {
-            decode_push_operand(opcode, type1, val16, bytecode, pos)
+            decode_push_operand(opcode, type1, type2, val16, bytecode, pos)
         }
 
         // Pop: type1 determines if we read a variable ref
@@ -262,6 +263,7 @@ fn decode_operand(
 fn decode_push_operand(
     opcode: Opcode,
     type1: DataType,
+    type2: DataType,
     val16: u16,
     bytecode: &[u8],
     pos: &mut usize,
@@ -283,7 +285,7 @@ fn decode_push_operand(
         // Float, Boolean and an unknown nibble have no agreed size; `decode` has already
         // refused them (`refuse_push_without_agreed_size`).
         DataType::Float | DataType::Bool | DataType::Raw(_) => Err(
-            crate::bytecode::push_without_agreed_size(opcode, type1, "bytecode", None)
+            crate::bytecode::push_without_agreed_size(opcode, type1, type2, "bytecode", None)
                 .expect("the type has no agreed size"),
         ),
     }

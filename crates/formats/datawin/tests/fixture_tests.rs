@@ -940,6 +940,64 @@ fn push_float_and_bool_are_refused() {
     }
 }
 
+/// A push whose third byte has bits outside its low nibble: UndertaleModTool's reader types it
+/// by the whole byte (UndertaleCode.cs:745) and reads no operand, while its writer and
+/// `CalculateInstructionSize` use the low nibble (:267-271, :562-596, :1165-1185). Where the
+/// low nibble selects an operand the sides disagree and `decode` and `encode` refuse; for
+/// Int16 (low nibble 0xf) all three say no operand and the push round trips.
+#[test]
+fn push_with_high_nibble_bits_is_refused_unless_int16() {
+    let pushes = [
+        Opcode::Push,
+        Opcode::PushLoc,
+        Opcode::PushGlb,
+        Opcode::PushBltn,
+        Opcode::PushI,
+    ];
+    for opcode in pushes {
+        for low in [
+            DataType::Double,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Variable,
+            DataType::String,
+        ] {
+            for high in [DataType::Int32, DataType::Raw(0x8)] {
+                let inst = Instruction {
+                    offset: 0,
+                    opcode,
+                    type1: low,
+                    type2: high,
+                    operand: Operand::Int16(0),
+                };
+                let err = encode::encode(&[inst]).unwrap_err().to_string();
+                assert!(
+                    err.contains(":745") && err.contains(":562-596") && err.contains("1165-1185"),
+                    "{opcode:?}.{low:?}/{high:?}: {err}"
+                );
+                let word = ((opcode as u32) << 24)
+                    | ((high.as_u8() as u32) << 20)
+                    | ((low.as_u8() as u32) << 16);
+                let mut bytes = word.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&[0; 8]);
+                let err = decode::decode(&bytes).unwrap_err().to_string();
+                assert!(
+                    err.contains("offset 0x0") && err.contains(":745") && err.contains(":562-596"),
+                    "{opcode:?}.{low:?}/{high:?}: {err}"
+                );
+            }
+        }
+        // Int16 low nibble: no operand on any side.
+        let word = ((opcode as u32) << 24) | (0x2F << 16) | 0x1234;
+        let bytes = word.to_le_bytes().to_vec();
+        let decoded = decode::decode(&bytes).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].type2.as_u8(), 0x2);
+        assert!(matches!(decoded[0].operand, Operand::Int16(0x1234)));
+        assert_eq!(encode::encode(&decoded).unwrap(), bytes);
+    }
+}
+
 /// `PushI` is read and written like the other four push opcodes, by data type
 /// (UndertaleCode.cs:105-107; reader :742-770, writer :549-599, size :1165-1185, which
 /// agree for these types): Int16 has no operand word, Int32, Variable and String one,

@@ -35,6 +35,7 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
     crate::bytecode::refuse_push_without_agreed_size(
         inst.opcode,
         inst.type1,
+        inst.type2,
         "bytecode encode",
         None,
     )?;

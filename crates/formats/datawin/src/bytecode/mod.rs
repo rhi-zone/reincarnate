@@ -20,9 +20,18 @@ use types::DataType;
 /// case and writes none, while `CalculateInstructionSize` counts two words for it
 /// (`Type1 != DataType.Int16` at :1177-1180). No local corpus holds one, and no real-runner
 /// evidence settles it, so neither size is picked. See TODO.md.
+///
+/// The same holds for a push whose third byte has bits outside its low nibble (`type2 != 0`)
+/// unless the low nibble is Int16. UndertaleModTool's reader types a push by the whole third
+/// byte (`(DataType)b2`, :745), which then matches no case, so it reads no operand; its writer
+/// switches on `Type1`, the low nibble (:267-271, :562-596), and `CalculateInstructionSize`
+/// tests `Type1` too (:1177-1180). For a low nibble of Double, Int32, Int64, Variable or String
+/// the reader reads nothing while the writer writes and the size counts an operand. For Int16
+/// all three agree on no operand, so that byte is read and written as an Int16 push.
 pub(crate) fn push_without_agreed_size(
     opcode: Opcode,
     type1: DataType,
+    type2: DataType,
     context: &'static str,
     offset: Option<usize>,
 ) -> Option<Error> {
@@ -30,6 +39,25 @@ pub(crate) fn push_without_agreed_size(
         opcode,
         Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI
     );
+    if is_push && type2.as_u8() != 0 && !matches!(type1, DataType::Int16) {
+        let at = offset.map_or(String::new(), |o| format!(" at offset {o:#x}"));
+        return Some(Error::Parse {
+            context,
+            message: format!(
+                "{opcode:?}{at} with type nibbles {:#x}/{:#x}: the third byte has bits outside \
+                 its low nibble and its operand size is unestablished. UndertaleModTool f43e12c4 \
+                 contradicts itself: its reader types a push by the whole byte \
+                 (`(DataType)b2`, UndertaleCode.cs:745), which matches no case, so it reads no \
+                 operand (cases at :750-766), while its writer switches on `Type1`, the low \
+                 nibble (UndertaleCode.cs:267-271, :562-596), and CalculateInstructionSize \
+                 counts by `Type1` too (:1165-1185). Only a low nibble of Int16 (0xf) has the \
+                 same answer, no operand, on all three sides. Refused until real-runner \
+                 evidence settles it (TODO.md)",
+                type1.as_u8(),
+                type2.as_u8()
+            ),
+        });
+    }
     let type_name = match type1 {
         DataType::Float => "Float".to_string(),
         DataType::Bool => "Boolean".to_string(),
@@ -58,8 +86,9 @@ pub(crate) fn push_without_agreed_size(
 pub(crate) fn refuse_push_without_agreed_size(
     opcode: Opcode,
     type1: DataType,
+    type2: DataType,
     context: &'static str,
     offset: Option<usize>,
 ) -> Result<()> {
-    push_without_agreed_size(opcode, type1, context, offset).map_or(Ok(()), Err)
+    push_without_agreed_size(opcode, type1, type2, context, offset).map_or(Ok(()), Err)
 }
