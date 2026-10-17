@@ -15,10 +15,9 @@
 //! then the type's own data, then the sequence and nine-slice data the offsets
 //! point at.
 //!
-//! Sprites with an embedded sequence (`SVersion >= 2` with a non-zero sequence
-//! offset) are refused: the sequence model (`UndertaleSequence`, its tracks,
-//! keyframes and animation curves) belongs to the SEQN/ACRV chunks and is not
-//! part of this group.
+//! A GMS2 sprite of `SVersion >= 2` can embed a sequence (`UndertaleSequence`
+//! with its tracks, keyframes and animation curves); it is the [`sequence`]
+//! module here.
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
@@ -29,7 +28,7 @@ use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::string_table::StringRef;
-use crate::version::FormatVersion;
+use crate::version::{FormatVersion, RuntimeVersion};
 use crate::writer::ChunkWriter;
 
 // ---------------------------------------------------------------------------
@@ -617,6 +616,9 @@ pub struct SpecialSprite {
     pub playback: Option<Playback>,
     /// The type-specific data.
     pub kind: SpriteKind,
+    /// `V2Sequence`; its offset is stored from `SVersion` 2 in GMS2 files
+    /// (:402-405), and `None` there is offset 0.
+    pub sequence: Option<Sequence>,
     /// `V3NineSlice`; its offset is stored from `SVersion` 3 in GMS2 files
     /// (:406-409), and `None` there is offset 0.
     pub nine_slice: Option<NineSlice>,
@@ -628,7 +630,7 @@ pub enum SpriteBody {
     /// A plain sprite (`IsSpecialType == false`, :541-545).
     Plain(SpriteFrames),
     /// A special sprite.
-    Special(SpecialSprite),
+    Special(Box<SpecialSprite>),
 }
 
 /// A sprite entry in the SPRT chunk (`UndertaleSprite`).
@@ -683,6 +685,19 @@ struct Rd<'a, 'b> {
     cx: &'a ParseCx<'b>,
     c: Cursor<'b>,
     v: FormatVersion,
+    /// Versions the data being read implies (the probes UndertaleModTool runs
+    /// while reading sequences).
+    raised: Raised,
+}
+
+/// Versions that reading a sequence found.
+#[derive(Default)]
+struct Raised {
+    /// Animation curves with Bezier handles (count pass,
+    /// UndertaleAnimationCurve.cs:192-211).
+    v2_3_1: bool,
+    /// A text track (real pass, UndertaleSequence.cs:667-668).
+    v2022_2: bool,
 }
 
 impl Rd<'_, '_> {
@@ -1335,7 +1350,12 @@ fn read_vector(r: &mut Rd) -> Result<VectorSprite> {
 }
 
 fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry, usize)> {
-    let mut r = Rd { cx, c, v };
+    let mut r = Rd {
+        cx,
+        c,
+        v,
+        raised: Raised::default(),
+    };
     let name = cx.string(r.c.read_u32()?)?;
     let width = r.c.read_u32()?;
     let height = r.c.read_u32()?;
@@ -1395,15 +1415,19 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
                 })
             }
         };
-        if sequence_offset != 0 {
-            return Err(Error::Unsupported {
-                chunk: "SPRT",
-                message: "sprite with an embedded sequence: the sequence model \
-                          (UndertaleSequence, UndertaleSprite.cs:762-767) belongs to the SEQN/ACRV \
-                          chunks and is not available to SPRT"
-                    .into(),
-            });
-        }
+        let sequence = if sequence_offset != 0 {
+            expect_object_at(&r.c, sequence_offset as u32, "SPRT sequence", 0)?;
+            if r.c.read_i32()? != 1 {
+                return Err(parse_error(
+                    "SPRT",
+                    "sequence data unserialization error - expected 1 (UndertaleSprite.cs:764-765)"
+                        .into(),
+                ));
+            }
+            Some(sequence::read_sequence(&mut r)?)
+        } else {
+            None
+        };
         let nine_slice = if nine_slice_offset != 0 {
             expect_object_at(&r.c, nine_slice_offset as u32, "SPRT nine-slice", 0)?;
             let [left, top, right, bottom] = r.i32s::<4>()?;
@@ -1424,12 +1448,13 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
         } else {
             None
         };
-        SpriteBody::Special(SpecialSprite {
+        SpriteBody::Special(Box::new(SpecialSprite {
             version: sprite_version,
             playback,
             kind,
+            sequence,
             nine_slice,
-        })
+        }))
     } else {
         // "Reader.Position -= 4": the word was the texture count.
         r.c.seek(r.c.position() - 4);
@@ -1881,16 +1906,24 @@ fn write_sprite(w: &mut ChunkWriter, s: &SpriteEntry) -> Result<()> {
                         .into(),
                 ));
             }
+            let mut sequence_slot = None;
             let mut nine_slot = None;
             if let Some(p) = &sp.playback {
                 w.write_f32(p.speed);
                 w.write_u32(p.speed_type as u32);
                 if sp.version >= 2 {
-                    w.write_i32(0); // sequence offset: sequences are refused
+                    sequence_slot = Some(w.reserve_slots(1));
                     if sp.version >= 3 {
                         nine_slot = Some(w.reserve_slots(1));
                     }
                 }
+            }
+            if sp.sequence.is_some() && sequence_slot.is_none() {
+                return Err(parse_error(
+                    "SPRT",
+                    "a sequence needs a GMS2 sprite of SVersion 2+ (UndertaleSprite.cs:402-405)"
+                        .into(),
+                ));
             }
             if sp.nine_slice.is_some() && nine_slot.is_none() {
                 return Err(parse_error(
@@ -1913,6 +1946,13 @@ fn write_sprite(w: &mut ChunkWriter, s: &SpriteEntry) -> Result<()> {
                 }
                 SpriteKind::Spine(s) => write_spine(w, s)?,
                 SpriteKind::Vector(vec) => write_vector(w, vec)?,
+            }
+            if let (Some(seq), Some(slot)) = (&sp.sequence, sequence_slot) {
+                // The offset points at the `1` that precedes the sequence
+                // (UndertaleSprite.cs:523-531).
+                w.patch_slot_here(slot, 0)?;
+                w.write_i32(1);
+                sequence::write_sequence(w, seq)?;
             }
             if let (Some(n), Some(slot)) = (&sp.nine_slice, nine_slot) {
                 w.patch_slot_here(slot, 0)?;
@@ -1986,6 +2026,7 @@ impl ChunkData for Sprt {
         let pointers = c.read_nullable_pointer_list()?;
         note_null_pointers(cx, &pointers)?;
         let mut vector_4 = false;
+        let mut sequences = Vec::new();
         for ptr in pointers.into_iter().flatten() {
             // Sprite header: name, width, height, 4 margins, 3 booleans, bbox
             // mode, separation mask, origin x/y (14 words), then the marker.
@@ -1998,7 +2039,10 @@ impl ChunkData for Sprt {
             if cx.version().is_gms2() {
                 c.skip(8)?; // playback speed values
                 if sprite_version >= 2 {
-                    c.skip(4)?; // sequence offset
+                    let sequence_offset = c.read_i32()?;
+                    if sequence_offset != 0 {
+                        sequences.push(sequence_offset as usize);
+                    }
                     if sprite_version >= 3 {
                         if !cx.version().is_at_least(2, 3, 2, 0) {
                             set_gms2_version(cx, (2, 3, 2, 0), None)?;
@@ -2010,6 +2054,34 @@ impl ChunkData for Sprt {
             if sprite_type == 3 && c.read_i32()? >= 4 {
                 vector_4 = true;
             }
+        }
+        // Embedded sequences are walked by the counting pass, which raises the
+        // version to 2.3.1 when it meets animation curves with Bezier handles
+        // (UndertaleSprite.cs:893-898); a text track raises it to 2022.2 in the
+        // real pass (UndertaleSequence.cs:667-668).
+        let mut text_track = false;
+        for offset in sequences {
+            let mut r = Rd {
+                cx,
+                c: cx.cursor_at(offset),
+                v: cx.version(),
+                raised: Raised::default(),
+            };
+            if r.c.read_i32()? != 1 {
+                return Err(parse_error(
+                    "SPRT",
+                    "sequence data count unserialization error - expected 1 (UndertaleSprite.cs:895-896)"
+                        .into(),
+                ));
+            }
+            sequence::read_sequence(&mut r)?;
+            if r.raised.v2_3_1 && !cx.version().is_at_least(2, 3, 1, 0) {
+                set_gms2_version(cx, (2, 3, 1, 0), None)?;
+            }
+            text_track |= r.raised.v2022_2;
+        }
+        if text_track && !cx.version().is_at_least(2022, 2, 0, 0) {
+            set_gms2_version(cx, (2022, 2, 0, 0), None)?;
         }
         if vector_4 && !cx.version().is_at_least(2024, 14, 0, 0) {
             set_gms2_version(cx, (2024, 14, 0, 0), None)?;
@@ -2156,3 +2228,852 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Embedded sequences
+// ---------------------------------------------------------------------------
+
+/// The sequence a GMS2 sprite of `SVersion` 2+ can embed (`V2Sequence`),
+/// `UndertaleSequence` and what it contains (Models/UndertaleSequence.cs).
+///
+/// The same object is what the SEQN chunk lists; this module is what SPRT needs
+/// of it. Strings are references into STRG, resource ids are plain `i32`s into
+/// the chunk of the resource's kind, as the format stores them.
+pub mod sequence {
+    use super::*;
+
+    /// Playback mode (`UndertaleSequence.PlaybackType`, UndertaleSequence.cs:16-32).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PlaybackType {
+        /// Plays one time and stops.
+        Oneshot = 0,
+        /// Loops to the beginning.
+        Loop = 1,
+        /// Reverses direction at either end.
+        Pingpong = 2,
+    }
+
+    impl PlaybackType {
+        fn from_u32(v: u32) -> Result<Self> {
+            match v {
+                0 => Ok(Self::Oneshot),
+                1 => Ok(Self::Loop),
+                2 => Ok(Self::Pingpong),
+                v => Err(parse_error(
+                    "SPRT",
+                    format!("unknown sequence playback type {v} (UndertaleSequence.cs:16-32)"),
+                )),
+            }
+        }
+    }
+
+    /// A sequence (`UndertaleSequence`, UndertaleSequence.cs:108-168).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Sequence {
+        /// `Name`.
+        pub name: StringRef,
+        /// `Playback`.
+        pub playback: PlaybackType,
+        /// `PlaybackSpeed`.
+        pub playback_speed: f32,
+        /// `PlaybackSpeedType`.
+        pub playback_speed_type: AnimSpeedType,
+        /// `Length`.
+        pub length: f32,
+        /// `OriginX`.
+        pub origin_x: i32,
+        /// `OriginY`.
+        pub origin_y: i32,
+        /// `Volume`.
+        pub volume: f32,
+        /// `Width` and `Height`; stored from 2024.13 (:118-122).
+        pub size: Option<(f32, f32)>,
+        /// `BroadcastMessages`.
+        pub broadcast_messages: Vec<Keyframe<BroadcastMessage>>,
+        /// `Tracks`.
+        pub tracks: Vec<Track>,
+        /// `FunctionIDs`.
+        pub function_ids: Vec<FunctionId>,
+        /// `Moments`.
+        pub moments: Vec<Keyframe<Moment>>,
+    }
+
+    /// A function id entry (`FunctionIDEntry`, :1369-1394).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FunctionId {
+        /// `ID`.
+        pub id: i32,
+        /// `FunctionName`.
+        pub name: StringRef,
+    }
+
+    /// A keyframe: a time, a duration and values per channel
+    /// (`Keyframe<T>`, :236-357).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Keyframe<T> {
+        /// `Key`: start time.
+        pub key: f32,
+        /// `Length`: duration.
+        pub length: f32,
+        /// `Stretch`.
+        pub stretch: bool,
+        /// `Disabled`.
+        pub disabled: bool,
+        /// `Channels`.
+        pub channels: Vec<KeyframeChannel<T>>,
+    }
+
+    /// A channel of a keyframe (`KeyframeChannel`, :269-299).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct KeyframeChannel<T> {
+        /// `Channel`: the channel id.
+        pub channel: i32,
+        /// `Value`.
+        pub value: T,
+    }
+
+    /// Broadcast message keyframe data (`BroadcastMessage`, :362-387).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BroadcastMessage {
+        /// `Messages`.
+        pub messages: Vec<StringRef>,
+    }
+
+    /// Moment keyframe data (`Moment`, :392-417).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Moment {
+        /// `Events`.
+        pub events: Vec<StringRef>,
+    }
+
+    /// Audio keyframe data (`AudioKeyframes.Data`, :889-925).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AudioData {
+        /// The SOND resource id.
+        pub sound: i32,
+        /// `Mode` (0 play once, 1 looping).
+        pub mode: i32,
+    }
+
+    /// A resource id keyframe value (instance, graphic, sequence and particle
+    /// tracks, `ResourceData<T, ChunkT>`, :827-853).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ResourceId(pub i32);
+
+    /// A plain integer keyframe value (sprite frame and bool tracks,
+    /// `SimpleIntData`, :858-879).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IntValue(pub i32);
+
+    /// A string keyframe value (`StringKeyframes.Data`, :991-1012).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StringValue(pub StringRef);
+
+    /// An animation curve a keyframe value can use (`CurveData`, :1018-1088).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum CurveRef {
+        /// `IsCurveEmbedded`: the curve is stored in the keyframe.
+        Embedded(AnimationCurve),
+        /// An ACRV resource id (`AssetAnimCurve`).
+        Asset(i32),
+    }
+
+    /// An integer keyframe value with a curve (`IntData`, :1093-1121).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CurveInt {
+        /// `Value`.
+        pub value: i32,
+        /// The curve.
+        pub curve: CurveRef,
+    }
+
+    /// A float keyframe value with a curve (`RealData`, :1169-1197).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CurveReal {
+        /// `Value`.
+        pub value: f32,
+        /// The curve.
+        pub curve: CurveRef,
+    }
+
+    /// Text keyframe data (`TextKeyframes.Data`, :1270-1352).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TextData {
+        /// `Text`.
+        pub text: StringRef,
+        /// `Wrap`.
+        pub wrap: bool,
+        /// The packed alignment word (vertical in bits 8-15, horizontal in
+        /// bits 0-7; `_alignment`, :1273).
+        pub alignment: i32,
+        /// `FontIndex`.
+        pub font_index: i32,
+        /// `WrapMode` and `Origin`; stored from 2024.14 (:1319-1323).
+        pub wrap_mode_and_origin: Option<(i32, i32)>,
+    }
+
+    /// The keyframe store of a track, by the track's model
+    /// (UndertaleSequence.cs:543-581, :634-676).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TrackKeyframes {
+        /// `GMAudioTrack`.
+        Audio(Vec<Keyframe<AudioData>>),
+        /// `GMInstanceTrack`.
+        Instance(Vec<Keyframe<ResourceId>>),
+        /// `GMGraphicTrack`.
+        Graphic(Vec<Keyframe<ResourceId>>),
+        /// `GMSequenceTrack`.
+        Sequence(Vec<Keyframe<ResourceId>>),
+        /// `GMSpriteFramesTrack`.
+        SpriteFrames(Vec<Keyframe<IntValue>>),
+        /// `GMBoolTrack`.
+        Bool(Vec<Keyframe<IntValue>>),
+        /// `GMStringTrack`.
+        String(Vec<Keyframe<StringValue>>),
+        /// `GMColourTrack` (`IntKeyframes`, :1126-1164).
+        Colour {
+            /// `Interpolation`: 0 none, 1 linear.
+            interpolation: i32,
+            /// The keyframes.
+            keyframes: Vec<Keyframe<CurveInt>>,
+        },
+        /// `GMRealTrack` and `GMAudioEffectTrack` (`RealKeyframes`, :1202-1240).
+        Real {
+            /// `Interpolation`: 0 none, 1 linear.
+            interpolation: i32,
+            /// The keyframes.
+            keyframes: Vec<Keyframe<CurveReal>>,
+        },
+        /// `GMTextTrack` (2022.2+).
+        Text(Vec<Keyframe<TextData>>),
+        /// `GMParticleTrack` (2023.2+).
+        Particle(Vec<Keyframe<ResourceId>>),
+    }
+
+    /// A track (`UndertaleSequence.Track`, :422-775).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Track {
+        /// `ModelName`: the type of track, e.g. "GMGroupTrack", "GMRealTrack".
+        /// Decides which [`TrackKeyframes`] the track has; no keyframes for
+        /// models UndertaleModTool does not list ("GMGroupTrack",
+        /// "GMClipMaskTrack", :675). The text of the string is not available to
+        /// the serializer: `keyframes` is authoritative there.
+        pub model_name: StringRef,
+        /// `Name`.
+        pub name: StringRef,
+        /// `BuiltinName`.
+        pub builtin_name: i32,
+        /// `Traits`.
+        pub traits: i32,
+        /// `IsCreationTrack`.
+        pub is_creation_track: bool,
+        /// `Tags`.
+        pub tags: Vec<i32>,
+        /// `OwnedResources`: animation curves.
+        pub owned_resources: Vec<OwnedCurve>,
+        /// Sub-tracks (`Tracks`).
+        pub tracks: Vec<Track>,
+        /// `Keyframes`.
+        pub keyframes: Option<TrackKeyframes>,
+    }
+
+    /// An animation curve owned by a track: the string "GMAnimCurve" and the
+    /// curve with its name (:528-537, :618-627).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct OwnedCurve {
+        /// The "GMAnimCurve" string.
+        pub type_name: StringRef,
+        /// `Name`.
+        pub name: StringRef,
+        /// The curve.
+        pub curve: AnimationCurve,
+    }
+
+    /// An animation curve without a name (`UndertaleAnimationCurve`,
+    /// UndertaleAnimationCurve.cs:11-97).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AnimationCurve {
+        /// `GraphType` (0 bezier, 1 graph).
+        pub graph_type: u32,
+        /// `Channels`.
+        pub channels: Vec<CurveChannel>,
+    }
+
+    /// A curve channel (`Channel`, UndertaleAnimationCurve.cs:124-299).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CurveChannel {
+        /// `Name`.
+        pub name: StringRef,
+        /// `Curve` type (0 linear, 1 smooth, 2 bezier).
+        pub curve: u32,
+        /// `Iterations`.
+        pub iterations: u32,
+        /// `Points`.
+        pub points: Vec<CurvePoint>,
+    }
+
+    /// A curve point (`Point`, UndertaleAnimationCurve.cs:233-297).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct CurvePoint {
+        /// `X`.
+        pub x: f32,
+        /// `Value`.
+        pub value: f32,
+        /// `BezierX0`, `BezierY0`, `BezierX1`, `BezierY1`; stored from 2.3.1
+        /// (before it, a zero word takes their place).
+        pub bezier: Option<[f32; 4]>,
+    }
+
+    // ----- reading -----------------------------------------------------------
+
+    /// The text of the STRG entry whose characters `ptr` points at
+    /// (`ForceReadString`, UndertaleSequence.cs:588-602).
+    fn string_text<'a>(r: &Rd<'_, 'a>, ptr: u32) -> Result<&'a str> {
+        let file = r.cx.file();
+        let at = ptr as usize;
+        let len = at
+            .checked_sub(4)
+            .and_then(|p| file.get(p..at))
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
+            .ok_or_else(|| parse_error("SPRT", "string pointer outside the file".into()))?;
+        let bytes = file
+            .get(at..at + len)
+            .ok_or_else(|| parse_error("SPRT", "string runs past the file".into()))?;
+        std::str::from_utf8(bytes)
+            .map_err(|_| parse_error("SPRT", "track model name is not UTF-8".into()))
+    }
+
+    trait KeyframeValue: Sized {
+        fn read(r: &mut Rd) -> Result<Self>;
+        fn write(&self, w: &mut ChunkWriter) -> Result<()>;
+    }
+
+    fn read_string_list(r: &mut Rd) -> Result<Vec<StringRef>> {
+        let n = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+        r.list(n, |r| r.cx.string(r.c.read_u32()?))
+    }
+
+    fn write_string_list(w: &mut ChunkWriter, list: &[StringRef]) -> Result<()> {
+        put_len(w, list.len(), "string list length")?;
+        list.iter().for_each(|&s| w.write_string(s));
+        Ok(())
+    }
+
+    impl KeyframeValue for BroadcastMessage {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self {
+                messages: read_string_list(r)?,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            write_string_list(w, &self.messages)
+        }
+    }
+
+    impl KeyframeValue for Moment {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self {
+                events: read_string_list(r)?,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            write_string_list(w, &self.events)
+        }
+    }
+
+    /// A resource id as `UndertaleResourceById.UnserializeById` accepts it
+    /// (UndertaleIO.cs:103-109).
+    fn read_resource_id(r: &mut Rd) -> Result<i32> {
+        let id = r.c.read_i32()?;
+        if id < -1 {
+            return Err(parse_error("SPRT", format!("invalid resource id {id}")));
+        }
+        Ok(id)
+    }
+
+    fn write_resource_id(w: &mut ChunkWriter, id: i32) -> Result<()> {
+        if id < -1 {
+            return Err(parse_error("SPRT", format!("invalid resource id {id}")));
+        }
+        w.write_i32(id);
+        Ok(())
+    }
+
+    impl KeyframeValue for AudioData {
+        fn read(r: &mut Rd) -> Result<Self> {
+            let sound = read_resource_id(r)?;
+            if r.c.read_u32()? != 0 {
+                return Err(parse_error(
+                    "SPRT",
+                    "expected 0 in Audio keyframe (UndertaleSequence.cs:914-915)".into(),
+                ));
+            }
+            Ok(Self {
+                sound,
+                mode: r.c.read_i32()?,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            write_resource_id(w, self.sound)?;
+            w.write_i32(0);
+            w.write_i32(self.mode);
+            Ok(())
+        }
+    }
+
+    impl KeyframeValue for ResourceId {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self(read_resource_id(r)?))
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            write_resource_id(w, self.0)
+        }
+    }
+
+    impl KeyframeValue for IntValue {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self(r.c.read_i32()?))
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            w.write_i32(self.0);
+            Ok(())
+        }
+    }
+
+    impl KeyframeValue for StringValue {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self(r.cx.string(r.c.read_u32()?)?))
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            w.write_string(self.0);
+            Ok(())
+        }
+    }
+
+    impl KeyframeValue for CurveInt {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self {
+                value: r.c.read_i32()?,
+                curve: read_curve_ref(r)?,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            w.write_i32(self.value);
+            write_curve_ref(w, &self.curve)
+        }
+    }
+
+    impl KeyframeValue for CurveReal {
+        fn read(r: &mut Rd) -> Result<Self> {
+            Ok(Self {
+                value: r.c.read_f32()?,
+                curve: read_curve_ref(r)?,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            w.write_f32(self.value);
+            write_curve_ref(w, &self.curve)
+        }
+    }
+
+    impl KeyframeValue for TextData {
+        fn read(r: &mut Rd) -> Result<Self> {
+            let text = r.cx.string(r.c.read_u32()?)?;
+            let wrap = read_bool32(&mut r.c, "SPRT")?;
+            let alignment = r.c.read_i32()?;
+            let font_index = r.c.read_i32()?;
+            let wrap_mode_and_origin = if r.v.is_at_least(2024, 14, 0, 0) {
+                Some((r.c.read_i32()?, r.c.read_i32()?))
+            } else {
+                None
+            };
+            Ok(Self {
+                text,
+                wrap,
+                alignment,
+                font_index,
+                wrap_mode_and_origin,
+            })
+        }
+        fn write(&self, w: &mut ChunkWriter) -> Result<()> {
+            w.write_string(self.text);
+            w.write_bool32(self.wrap);
+            w.write_i32(self.alignment);
+            w.write_i32(self.font_index);
+            if self.wrap_mode_and_origin.is_some() != w.version().is_at_least(2024, 14, 0, 0) {
+                return Err(parse_error("SPRT", "text keyframe wrap mode and origin are stored exactly from 2024.14 (UndertaleSequence.cs:1319)".into()));
+            }
+            if let Some((mode, origin)) = self.wrap_mode_and_origin {
+                w.write_i32(mode);
+                w.write_i32(origin);
+            }
+            Ok(())
+        }
+    }
+
+    fn read_curve_ref(r: &mut Rd) -> Result<CurveRef> {
+        if read_bool32(&mut r.c, "SPRT")? {
+            // The curve data is embedded here.
+            if r.c.read_i32()? != -1 {
+                return Err(parse_error("SPRT", "expected -1 before an embedded animation curve (UndertaleSequence.cs:1057-1058)".into()));
+            }
+            Ok(CurveRef::Embedded(read_curve(r)?))
+        } else {
+            Ok(CurveRef::Asset(read_resource_id(r)?))
+        }
+    }
+
+    fn write_curve_ref(w: &mut ChunkWriter, c: &CurveRef) -> Result<()> {
+        match c {
+            CurveRef::Embedded(curve) => {
+                w.write_bool32(true);
+                w.write_i32(-1);
+                write_curve(w, curve)
+            }
+            CurveRef::Asset(id) => {
+                w.write_bool32(false);
+                write_resource_id(w, *id)
+            }
+        }
+    }
+
+    /// `UndertaleAnimationCurve.Unserialize(reader, includeName = false)`
+    /// (UndertaleAnimationCurve.cs:73-79) and its channels.
+    fn read_curve(r: &mut Rd) -> Result<AnimationCurve> {
+        let graph_type = r.c.read_u32()?;
+        let n = checked_count(r.cx, r.c.read_u32()?, 16, "SPRT")?;
+        let channels = r.list(n, read_channel)?;
+        Ok(AnimationCurve {
+            graph_type,
+            channels,
+        })
+    }
+
+    fn write_curve(w: &mut ChunkWriter, c: &AnimationCurve) -> Result<()> {
+        w.write_u32(c.graph_type);
+        put_len(w, c.channels.len(), "channel count")?;
+        for ch in &c.channels {
+            w.write_string(ch.name);
+            w.write_u32(ch.curve);
+            w.write_u32(ch.iterations);
+            put_len(w, ch.points.len(), "point count")?;
+            for p in &ch.points {
+                w.write_f32(p.x);
+                w.write_f32(p.value);
+                // From 2.3.1 four Bezier floats, before it a zero word
+                // (UndertaleAnimationCurve.cs:266-280).
+                if p.bezier.is_some() != w.version().is_at_least(2, 3, 1, 0) {
+                    return Err(parse_error("SPRT", "curve point Bezier handles are stored exactly from 2.3.1 (UndertaleAnimationCurve.cs:271)".into()));
+                }
+                match p.bezier {
+                    Some(b) => b.iter().for_each(|&x| w.write_f32(x)),
+                    None => w.write_i32(0),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_channel(r: &mut Rd) -> Result<CurveChannel> {
+        let name = r.cx.string(r.c.read_u32()?)?;
+        let curve = r.c.read_u32()?;
+        let iterations = r.c.read_u32()?;
+        let n = r.c.read_u32()?;
+        // The counting pass raises the version to 2.3.1 from the points' data
+        // (UndertaleAnimationCurve.cs:192-211); the probe performs it as it reads.
+        if !r.v.is_at_least(2, 3, 1, 0) && n > 0 {
+            let mut peek = r.c.clone();
+            peek.skip(8)?;
+            let third = peek.read_u32()?;
+            if third != 0 || peek.read_u32()? == 0 {
+                r.v.runtime = RuntimeVersion::new(2, 3, 1, 0);
+                r.raised.v2_3_1 = true;
+            }
+        }
+        let n = checked_count(r.cx, n, 12, "SPRT")?;
+        let has_bezier = r.v.is_at_least(2, 3, 1, 0);
+        let points = r.list(n, |r| {
+            let x = r.c.read_f32()?;
+            let value = r.c.read_f32()?;
+            let bezier = if has_bezier {
+                Some(r.f32s::<4>()?)
+            } else {
+                if r.c.read_i32()? != 0 {
+                    return Err(Error::Unsupported {
+                        chunk: "SPRT",
+                        message: "a curve point has a non-zero word where UndertaleModTool skips four bytes before 2.3.1 (UndertaleAnimationCurve.cs:283-297)".into(),
+                    });
+                }
+                None
+            };
+            Ok(CurvePoint { x, value, bezier })
+        })?;
+        Ok(CurveChannel {
+            name,
+            curve,
+            iterations,
+            points,
+        })
+    }
+
+    fn read_keyframes<T: KeyframeValue>(r: &mut Rd) -> Result<Vec<Keyframe<T>>> {
+        let n = checked_count(r.cx, r.c.read_u32()?, 20, "SPRT")?;
+        r.list(n, |r| {
+            let key = r.c.read_f32()?;
+            let length = r.c.read_f32()?;
+            let stretch = read_bool32(&mut r.c, "SPRT")?;
+            let disabled = read_bool32(&mut r.c, "SPRT")?;
+            let m = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+            let channels = r.list(m, |r| {
+                Ok(KeyframeChannel {
+                    channel: r.c.read_i32()?,
+                    value: T::read(r)?,
+                })
+            })?;
+            Ok(Keyframe {
+                key,
+                length,
+                stretch,
+                disabled,
+                channels,
+            })
+        })
+    }
+
+    fn write_keyframes<T: KeyframeValue>(w: &mut ChunkWriter, list: &[Keyframe<T>]) -> Result<()> {
+        put_len(w, list.len(), "keyframe count")?;
+        for k in list {
+            w.write_f32(k.key);
+            w.write_f32(k.length);
+            w.write_bool32(k.stretch);
+            w.write_bool32(k.disabled);
+            put_len(w, k.channels.len(), "channel count")?;
+            for ch in &k.channels {
+                w.write_i32(ch.channel);
+                ch.value.write(w)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `TrackKeyframes<T>`: alignment to 4, then the list.
+    fn read_store<T: KeyframeValue>(r: &mut Rd) -> Result<Vec<Keyframe<T>>> {
+        r.align4()?;
+        read_keyframes(r)
+    }
+
+    fn read_track(r: &mut Rd) -> Result<Track> {
+        let model_ptr = r.c.read_u32()?;
+        let model_name = r.cx.string(model_ptr)?;
+        let model = string_text(r, model_ptr)?;
+        let name = r.cx.string(r.c.read_u32()?)?;
+        let builtin_name = r.c.read_i32()?;
+        let traits = r.c.read_i32()?;
+        let is_creation_track = read_bool32(&mut r.c, "SPRT")?;
+        let tag_count = r.count(4)?;
+        let owned_count = r.count(4)?;
+        let track_count = r.count(4)?;
+        let tags = r.list(tag_count, |r| r.c.read_i32())?;
+        let owned_resources = r.list(owned_count, |r| {
+            let ptr = r.c.read_u32()?;
+            let type_name = r.cx.string(ptr)?;
+            if string_text(r, ptr)? != "GMAnimCurve" {
+                return Err(parse_error(
+                    "SPRT",
+                    "expected GMAnimCurve (UndertaleSequence.cs:622-623)".into(),
+                ));
+            }
+            let name = r.cx.string(r.c.read_u32()?)?;
+            Ok(OwnedCurve {
+                type_name,
+                name,
+                curve: read_curve(r)?,
+            })
+        })?;
+        let tracks = r.list(track_count, read_track)?;
+        let keyframes = match model {
+            "GMAudioTrack" => Some(TrackKeyframes::Audio(read_store(r)?)),
+            "GMInstanceTrack" => Some(TrackKeyframes::Instance(read_store(r)?)),
+            "GMGraphicTrack" => Some(TrackKeyframes::Graphic(read_store(r)?)),
+            "GMSequenceTrack" => Some(TrackKeyframes::Sequence(read_store(r)?)),
+            "GMSpriteFramesTrack" => Some(TrackKeyframes::SpriteFrames(read_store(r)?)),
+            "GMAssetTrack" => {
+                return Err(Error::Unsupported {
+                    chunk: "SPRT",
+                    message: "GMAssetTrack: UndertaleModTool does not implement it (UndertaleSequence.cs:651-652)".into(),
+                })
+            }
+            "GMBoolTrack" => Some(TrackKeyframes::Bool(read_store(r)?)),
+            "GMStringTrack" => Some(TrackKeyframes::String(read_store(r)?)),
+            "GMColourTrack" => {
+                r.align4()?;
+                let interpolation = r.c.read_i32()?;
+                Some(TrackKeyframes::Colour { interpolation, keyframes: read_keyframes(r)? })
+            }
+            "GMRealTrack" | "GMAudioEffectTrack" => {
+                r.align4()?;
+                let interpolation = r.c.read_i32()?;
+                Some(TrackKeyframes::Real { interpolation, keyframes: read_keyframes(r)? })
+            }
+            "GMTextTrack" => {
+                // Introduced in 2022.2 (UndertaleSequence.cs:667-668).
+                if !r.v.is_at_least(2022, 2, 0, 0) {
+                    r.v.runtime = RuntimeVersion::new(2022, 2, 0, 0);
+                    r.raised.v2022_2 = true;
+                }
+                Some(TrackKeyframes::Text(read_store(r)?))
+            }
+            "GMParticleTrack" => Some(TrackKeyframes::Particle(read_store(r)?)),
+            // "GMGroupTrack" and "GMClipMaskTrack" have null keyframes.
+            _ => None,
+        };
+        Ok(Track {
+            model_name,
+            name,
+            builtin_name,
+            traits,
+            is_creation_track,
+            tags,
+            owned_resources,
+            tracks,
+            keyframes,
+        })
+    }
+
+    fn write_track(w: &mut ChunkWriter, t: &Track) -> Result<()> {
+        w.write_string(t.model_name);
+        w.write_string(t.name);
+        w.write_i32(t.builtin_name);
+        w.write_i32(t.traits);
+        w.write_bool32(t.is_creation_track);
+        put_i32_len(w, t.tags.len())?;
+        put_i32_len(w, t.owned_resources.len())?;
+        put_i32_len(w, t.tracks.len())?;
+        t.tags.iter().for_each(|&i| w.write_i32(i));
+        for o in &t.owned_resources {
+            w.write_string(o.type_name);
+            w.write_string(o.name);
+            write_curve(w, &o.curve)?;
+        }
+        for sub in &t.tracks {
+            write_track(w, sub)?;
+        }
+        match &t.keyframes {
+            None => {}
+            Some(TrackKeyframes::Audio(k)) => {
+                w.align(4);
+                write_keyframes(w, k)?;
+            }
+            Some(TrackKeyframes::Instance(k))
+            | Some(TrackKeyframes::Graphic(k))
+            | Some(TrackKeyframes::Sequence(k))
+            | Some(TrackKeyframes::Particle(k)) => {
+                w.align(4);
+                write_keyframes(w, k)?;
+            }
+            Some(TrackKeyframes::SpriteFrames(k)) | Some(TrackKeyframes::Bool(k)) => {
+                w.align(4);
+                write_keyframes(w, k)?;
+            }
+            Some(TrackKeyframes::String(k)) => {
+                w.align(4);
+                write_keyframes(w, k)?;
+            }
+            Some(TrackKeyframes::Colour {
+                interpolation,
+                keyframes,
+            }) => {
+                w.align(4);
+                w.write_i32(*interpolation);
+                write_keyframes(w, keyframes)?;
+            }
+            Some(TrackKeyframes::Real {
+                interpolation,
+                keyframes,
+            }) => {
+                w.align(4);
+                w.write_i32(*interpolation);
+                write_keyframes(w, keyframes)?;
+            }
+            Some(TrackKeyframes::Text(k)) => {
+                w.align(4);
+                write_keyframes(w, k)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the sequence at the cursor (after the `1` word that precedes it).
+    pub(super) fn read_sequence(r: &mut Rd) -> Result<Sequence> {
+        let name = r.cx.string(r.c.read_u32()?)?;
+        let playback = PlaybackType::from_u32(r.c.read_u32()?)?;
+        let playback_speed = r.c.read_f32()?;
+        let playback_speed_type = AnimSpeedType::from_u32(r.c.read_u32()?)?;
+        let length = r.c.read_f32()?;
+        let origin_x = r.c.read_i32()?;
+        let origin_y = r.c.read_i32()?;
+        let volume = r.c.read_f32()?;
+        let size = if r.v.is_at_least(2024, 13, 0, 0) {
+            Some((r.c.read_f32()?, r.c.read_f32()?))
+        } else {
+            None
+        };
+        let broadcast_messages = read_keyframes(r)?;
+        let n = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+        let tracks = r.list(n, read_track)?;
+        let n = r.count(8)?;
+        let function_ids = r.list(n, |r| {
+            Ok(FunctionId {
+                id: r.c.read_i32()?,
+                name: r.cx.string(r.c.read_u32()?)?,
+            })
+        })?;
+        let moments = read_keyframes(r)?;
+        Ok(Sequence {
+            name,
+            playback,
+            playback_speed,
+            playback_speed_type,
+            length,
+            origin_x,
+            origin_y,
+            volume,
+            size,
+            broadcast_messages,
+            tracks,
+            function_ids,
+            moments,
+        })
+    }
+
+    pub(super) fn write_sequence(w: &mut ChunkWriter, s: &Sequence) -> Result<()> {
+        w.write_string(s.name);
+        w.write_u32(s.playback as u32);
+        w.write_f32(s.playback_speed);
+        w.write_u32(s.playback_speed_type as u32);
+        w.write_f32(s.length);
+        w.write_i32(s.origin_x);
+        w.write_i32(s.origin_y);
+        w.write_f32(s.volume);
+        if s.size.is_some() != w.version().is_at_least(2024, 13, 0, 0) {
+            return Err(parse_error("SPRT", "a sequence's width and height are stored exactly from 2024.13 (UndertaleSequence.cs:118)".into()));
+        }
+        if let Some((width, height)) = s.size {
+            w.write_f32(width);
+            w.write_f32(height);
+        }
+        write_keyframes(w, &s.broadcast_messages)?;
+        put_len(w, s.tracks.len(), "track count")?;
+        for t in &s.tracks {
+            write_track(w, t)?;
+        }
+        put_i32_len(w, s.function_ids.len())?;
+        for f in &s.function_ids {
+            w.write_i32(f.id);
+            w.write_string(f.name);
+        }
+        write_keyframes(w, &s.moments)
+    }
+}
+
+pub use sequence::Sequence;
