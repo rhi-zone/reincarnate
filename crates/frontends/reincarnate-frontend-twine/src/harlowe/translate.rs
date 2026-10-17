@@ -291,19 +291,13 @@ impl TranslateCtx {
                     // Stray close tag — skip
                     i += 1;
                 }
-                // A changer without a hook in statement position may start a composition
-                // chain: `(ch1)+(ch2)[hook]`. Detect and emit as a styled() side effect.
+                // A changer without a hook in statement position (see `refuse_unattached_changer`).
                 NodeKind::Macro(mac)
                     if mac.hook.is_none()
                         && macros::macro_kind(&mac.name) == MacroKind::Changer =>
                 {
-                    if let Some((_val, end)) = self.try_lower_changer_chain(nodes, i) {
-                        // The styled() IR instruction is preserved by DCE (has_side_effects).
-                        i = end;
-                    } else {
-                        self.emit_node(&nodes[i]);
-                        i += 1;
-                    }
+                    self.refuse_unattached_changer(mac);
+                    i += 1;
                 }
                 _ => {
                     self.emit_node(&nodes[i]);
@@ -393,15 +387,8 @@ impl TranslateCtx {
                     if mac.hook.is_none()
                         && macros::macro_kind(&mac.name) == MacroKind::Changer =>
                 {
-                    if let Some((val, end)) = self.try_lower_changer_chain(nodes, i) {
-                        vals.push(val);
-                        i = end;
-                    } else {
-                        if let Some(v) = self.lower_node_as_value(&nodes[i]) {
-                            vals.push(v);
-                        }
-                        i += 1;
-                    }
+                    vals.push(self.refuse_unattached_changer(mac));
+                    i += 1;
                 }
                 _ => {
                     if let Some(v) = self.lower_node_as_value(&nodes[i]) {
@@ -727,21 +714,13 @@ impl TranslateCtx {
                 NodeKind::HtmlClose(_) => {
                     i += 1;
                 }
-                // A changer macro without a hook in content position may be part of a
-                // changer-composition chain: `(ch1)+(ch2)[hook]`. Detect and merge.
+                // A changer without a hook in content position (see `refuse_unattached_changer`).
                 NodeKind::Macro(mac)
                     if mac.hook.is_none()
                         && macros::macro_kind(&mac.name) == MacroKind::Changer =>
                 {
-                    if let Some((val, end)) = self.try_lower_changer_chain(nodes, i) {
-                        vals.push(val);
-                        i = end;
-                    } else {
-                        if let Some(v) = self.lower_node_as_value(&nodes[i]) {
-                            vals.push(v);
-                        }
-                        i += 1;
-                    }
+                    vals.push(self.refuse_unattached_changer(mac));
+                    i += 1;
                 }
                 _ => {
                     if let Some(v) = self.lower_node_as_value(&nodes[i]) {
@@ -863,12 +842,6 @@ impl TranslateCtx {
             "undo" => {
                 self.fb
                     .system_call("Harlowe.Navigation", "undo", &[], Type::Void);
-            }
-
-            // Restart / reload
-            "restart" | "reload" => {
-                self.fb
-                    .system_call("Harlowe.Navigation", "restart", &[], Type::Void);
             }
 
             // `(else-if:)` / `(else:)` outside an if-chain depend on the state of the
@@ -1031,6 +1004,13 @@ impl TranslateCtx {
                     .system_call("Harlowe.State", "set", &[n, value], Type::Void);
             }
             ExprKind::TempVar(name) => {
+                let n = self.fb.const_string(name.as_str());
+                self.fb.system_call(
+                    "Harlowe.State",
+                    "check_temp_set",
+                    &[n, value],
+                    Type::Void,
+                );
                 let alloc = self.get_or_create_temp(name);
                 self.fb.store(alloc, value);
             }
@@ -1492,120 +1472,16 @@ impl TranslateCtx {
         self.lower_changer_as_value(mac);
     }
 
-    /// In Harlowe passage content, `(ch1)+(ch2)[hook]` composes changers.
-    /// Detect that pattern starting at `start` and emit as a single `styled()` call.
-    /// Returns `(value, end_index)` on success, or `None` if the pattern doesn't match.
-    fn try_lower_changer_chain(
-        &mut self,
-        nodes: &[Node],
-        start: usize,
-    ) -> Option<(ValueId, usize)> {
-        // Scan to determine the span of the chain, borrowing `nodes` immutably.
-        let mut changer_indices: Vec<usize> = Vec::new();
-        let mut i = start;
-
-        loop {
-            match nodes.get(i).map(|n| &n.kind) {
-                Some(NodeKind::Macro(mac))
-                    if macros::macro_kind(&mac.name) == MacroKind::Changer =>
-                {
-                    let has_hook = mac.hook.is_some();
-                    changer_indices.push(i);
-                    i += 1;
-                    if has_hook {
-                        break; // terminal changer
-                    }
-                    // Consume `+` separator (may have surrounding whitespace)
-                    match nodes.get(i).map(|n| &n.kind) {
-                        Some(NodeKind::Text(t)) if t.trim() == "+" => {
-                            i += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
-        }
-
-        let last_idx = *changer_indices.last().unwrap();
-        let has_hook = matches!(
-            &nodes[last_idx].kind,
-            NodeKind::Macro(m) if m.hook.is_some()
-        );
-        // If no terminal hook, try to use remaining nodes as the implicit hook.
-        // This handles: `(ch1) + (ch2) + remaining_content` inside a named hook body.
-        // Also handles the single-changer case: `(ch)[remaining_content]` (pending changer).
-        if !has_hook && i >= nodes.len() {
-            return None;
-        }
-        // Single changer with its own explicit hook is handled by normal changer lowering.
-        if changer_indices.len() < 2 && has_hook {
-            return None;
-        }
-
-        // Build changer objects for all nodes.
-        // For the terminal-hooked case, all but the last supply the changer value;
-        // for the implicit-hook case, ALL supply changer values.
-        let terminal_end = if has_hook {
-            changer_indices.len() - 1
-        } else {
-            changer_indices.len()
-        };
-        let mut changer_vals: Vec<ValueId> = Vec::new();
-        for &idx in &changer_indices[..terminal_end] {
-            // Clone to avoid long borrow while calling `self` methods.
-            let mac = match &nodes[idx].kind {
-                NodeKind::Macro(m) => m.clone(),
-                _ => unreachable!(),
-            };
-            // Build just the changer object (hook-less version).
-            let mac_no_hook = MacroNode { hook: None, ..mac };
-            if let Some(v) = self.lower_changer_as_value(&mac_no_hook) {
-                changer_vals.push(v);
-            }
-        }
-
-        // If the last changer has an explicit hook, add its changer value and collect its children.
-        // Otherwise, the remaining sibling nodes form the implicit hook.
-        let hook_nodes: Vec<Node> = if has_hook {
-            // Clone the terminal changer to build both its changer object and hook children.
-            let terminal_mac = match &nodes[last_idx].kind {
-                NodeKind::Macro(m) => m.clone(),
-                _ => unreachable!(),
-            };
-            let terminal_no_hook = MacroNode {
-                hook: None,
-                ..terminal_mac.clone()
-            };
-            if let Some(v) = self.lower_changer_as_value(&terminal_no_hook) {
-                changer_vals.push(v);
-            }
-            terminal_mac.hook.as_ref().unwrap().clone()
-        } else {
-            // No explicit hook — the remaining sibling nodes form the implicit hook.
-            nodes[i..].to_vec()
-        };
-
-        // Compose all changers left-to-right via `plus()`.
-        let composed = {
-            let mut acc = changer_vals.into_iter();
-            let first = acc.next().expect("at least one changer");
-            acc.fold(first, |a, b| {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.Engine", "plus", &[a, b], ty)
-            })
-        };
-
-        // Apply composed changer to the hook children.
-        let children = self.lower_children_as_values(&hook_nodes);
-        let mut args = vec![composed];
-        args.extend(children);
-        let ty = self.fb.fresh_var();
-        let result = self.fb.system_call("Harlowe.H", "styled", &args, ty);
-
-        // When using remaining sibling nodes as implicit hook, consume all of them.
-        let end = if has_hook { i } else { nodes.len() };
-        Some((result, end))
+    /// A changer in passage content that has no hook of its own is either composed with the
+    /// changers after it (`(ch1)+(ch2)[hook]`, `(ch1)(ch2)[hook]`), which the runtime cannot do
+    /// (it has no composed changer value), or not attached to anything, which Harlowe reports
+    /// as an error. Both are refused.
+    fn refuse_unattached_changer(&mut self, mac: &MacroNode) -> ValueId {
+        self.unhandled_macro(
+            mac,
+            "without its own hook: composing changers is not implemented, and Harlowe reports \
+             an unattached changer as an error",
+        )
     }
 
     /// Lower an argument of the changer macro `name`. A colour name given directly to
@@ -2790,34 +2666,20 @@ You are at the plaza
     }
 
     #[test]
-    fn test_changer_chain_in_content_composed_via_plus() {
-        use reincarnate_core::ir::inst::Op;
-        // (opacity: 0.5)+(color: red)[content] in passage content:
-        // the two changers must be composed via Harlowe.Engine.plus() and the result
-        // applied to a styled() call. The "+" between them is changer composition, not text.
-        let ast = parser::parse("(opacity: 0.5)+(color: red)[hello]");
-        let result = translate_passage("test_chain", &ast, "").unwrap();
-        let func = &result.func;
-        let has_plus = func.blocks.values().any(|block| {
-            block.insts.iter().any(|&inst_id| {
-                matches!(&func.insts[inst_id].op, Op::SystemCall { system, method, .. }
-                    if system == "Harlowe.Engine" && method == "plus")
-            })
-        });
-        assert!(
-            has_plus,
-            "(ch1)+(ch2)[hook] in content should compose via Harlowe.Engine.plus()"
-        );
-        // The composed changer must be applied to the hook via styled().
-        let has_styled = func.blocks.values().any(|block| {
-            block.insts.iter().any(|&inst_id| {
-                matches!(&func.insts[inst_id].op, Op::SystemCall { system, method, .. }
-                    if system == "Harlowe.H" && method == "styled")
-            })
-        });
-        assert!(
-            has_styled,
-            "composed changer must be applied via h.styled()"
-        );
+    fn test_changer_chains_are_refused() {
+        for src in [
+            "(opacity: 0.5)+(color: red)[hello]",
+            "(opacity: 0.5)(color: red)[hello]",
+            "(color: red) hello",
+            "|a>[(color: red) hello]",
+            "(restart:)",
+            "(reload:)",
+        ] {
+            let ast = parser::parse(src);
+            assert!(
+                translate_passage("t", &ast, src).is_err(),
+                "expected a hard error for {src}"
+            );
+        }
     }
 }

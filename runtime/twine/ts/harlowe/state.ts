@@ -36,6 +36,14 @@ export class HarloweState {
     this.storyVars[name] = value;
   }
 
+  /** Checked before every `(set: _name to value)`: Harlowe stores a copy of an array, datamap
+   *  or dataset in a temp variable too, and the runtime's temp variables hold the reference. */
+  check_temp_set(name: string, value: unknown): void {
+    if (Array.isArray(value) || value instanceof Map || value instanceof Set) {
+      throw new Error(`[harlowe] storing ${value.constructor.name} in _${name} is not implemented (Harlowe stores a copy; this runtime would share the reference)`);
+    }
+  }
+
   /** `it` is an identifier scoped to the expression being evaluated in Harlowe, not a store-wide value. */
   get_it(): never {
     throw new Error("[harlowe] the `it` identifier is not implemented");

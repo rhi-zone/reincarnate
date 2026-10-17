@@ -212,17 +212,17 @@ function isChangerValue(v: unknown): v is Changer {
 
 interface TransitionInfo { arrive?: string; depart?: string }
 
-function applyChangers(el: HTMLElement, changers: Changer | Changer[], populate?: () => void, doc: DocumentFactory = document): TransitionInfo {
+function applyChangerToHook(el: HTMLElement, c: unknown, populate?: () => void, doc: DocumentFactory = document): TransitionInfo {
   const t: TransitionInfo = {};
-  const list = Array.isArray(changers) ? changers : [changers];
-  for (const c of list) {
-    if (c.name === "transition") {
-      t.arrive = requireArg<string>(c, "string");
-    } else if (c.name === "transition-depart") {
-      t.depart = requireArg<string>(c, "string");
-    } else {
-      applyChanger(el, c, doc);
-    }
+  if (!isChangerValue(c)) {
+    throw new Error("[harlowe] only a single changer can be attached to a hook");
+  }
+  if (c.name === "transition") {
+    t.arrive = requireArg<string>(c, "string");
+  } else if (c.name === "transition-depart") {
+    t.depart = requireArg<string>(c, "string");
+  } else {
+    applyChanger(el, c, doc);
   }
   if (populate) populate();
   if (t.arrive) wrapInTransitionContainer(el, t.arrive, doc);
@@ -501,9 +501,9 @@ export class HarloweContext {
   // --- Styled content ---
 
   /** Apply a changer (or changer array) to a tw-hook wrapping children. */
-  styled(changer: Changer | Changer[], ...children: Child[]): Node {
+  styled(changer: unknown, ...children: Child[]): Node {
     const hook = this.doc.createElement("tw-hook") as HTMLElement;
-    const t = applyChangers(hook, changer, () => this.appendChildren(hook, children), this.doc);
+    const t = applyChangerToHook(hook, changer, () => this.appendChildren(hook, children), this.doc);
     if (t.depart) this.departTransition = { name: t.depart };
     this.current().appendChild(hook);
     this.prevBr = false;

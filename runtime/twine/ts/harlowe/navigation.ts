@@ -129,13 +129,4 @@ export class HarloweNavigation {
     if (!pfn) throw new Error(`[harlowe] passage not found for undo: "${title}"`);
     this.renderPassage(title, pfn);
   }
-
-  /** `(restart:)` — reload the page; Harlowe refuses it in the starting passage (the reload
-   *  would restart the story there again). */
-  restart(): void {
-    if (this.rt.State.turns() <= 1) {
-      throw new Error("[harlowe] I mustn't (restart:) the story in the starting passage.");
-    }
-    location.reload();
-  }
 }

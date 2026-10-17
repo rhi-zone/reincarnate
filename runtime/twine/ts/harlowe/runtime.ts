@@ -15,19 +15,16 @@ import { HarloweState } from "./state";
 import { HarloweNavigation } from "./navigation";
 import { HarloweEngine } from "./engine";
 import { HarloweAudio } from "./audio";
-import { PlatformBundle } from "../platform";
 import type { PersistenceOpts } from "../platform";
 
 // HANDWRITTEN
 export class HarloweRuntime {
-  readonly Platform: PlatformBundle;
   readonly State: HarloweState;
   readonly Navigation: HarloweNavigation;
   readonly Engine: HarloweEngine;
   readonly Audio: HarloweAudio;
 
   constructor() {
-    this.Platform = new PlatformBundle();
     this.State = new HarloweState();
     this.Navigation = new HarloweNavigation(this);
     this.Engine = new HarloweEngine(this);
@@ -64,6 +61,14 @@ export class HarloweRuntime {
       for (const [name, src] of Object.entries(opts.sourceMap)) {
         this.Engine.passageSources.set(name, src);
       }
+    }
+
+    // Harlowe saves the session to sessionStorage after every turn and resumes from it on any
+    // later load in the same tab; the runtime keeps no session, so a reload or a back/forward
+    // return (the detectable such loads) is refused rather than silently starting over.
+    const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    if (nav !== undefined && (nav.type === "reload" || nav.type === "back_forward")) {
+      throw new Error("[harlowe] resuming the session after a reload or back/forward navigation is not implemented");
     }
 
     // Harlowe's session autosave and save slots are not implemented, so no persistence
