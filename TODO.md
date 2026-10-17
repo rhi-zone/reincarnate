@@ -26,7 +26,12 @@ CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate pat
 - GameMaker `@@NewGMLObject@@` (`rewrites/gamemaker.rs:332`).
 - Harlowe hooks and lambdas (`harlowe/translate.rs:1030`, `:1089`, `:1235`, `:1280-1297`, `:1444`, `:1650`), SugarCube arrow functions (`sugarcube/translate.rs:532`), AVM2 `newfunction` (`flash/translate.rs:1043`).
 
-No design for closure lowering was found in `docs/`. The messages at `lower.rs:336` and `emit/mod.rs:143` state no dependency.
+`docs/design/closures.md` surveys the representation options and their tradeoffs; it awaits an owner decision. The messages at `lower.rs:336` and `emit/mod.rs:143` state no dependency.
+
+Found during that survey (2026-10-18, read from the code, not run):
+- The IR has no type for an `Alloc` pointer or a cell (the `Alloc` result is a fresh `InferVar`, `reincarnate-core/src/ir/builder.rs:731-736`), so `CaptureMode::ByRef` has no representation. `stmt_may_clobber` (`ir/ast_passes/mod.rs:1077-1078`) assumes by-value capture.
+- `MakeClosure::func` is a `String`, not a `FuncId` (`ir/inst.rs:143`; `ir/name_table.rs:13-17`).
+- `JsExpr::ArrowFunction` is printed and rewritten (`ast_printer.rs:1099`, `rewrites/flash.rs:297`, `rewrites/gamemaker.rs:546`, `rewrites/twine/mod.rs:182`) but nothing constructs it (grep for constructors).
 
 ### Coroutines are refused
 
@@ -110,6 +115,17 @@ Unverified rules that are translated, taken from HTML5 only:
 
 Possibly wrong claim in the refused list above: it lists "`Conv` ... from String/Int64/Variable to the other targets" as refused. `translate/ops.rs:1334-1337` sends a `Conv` to Double or Float from any source to a plain `coerce` with no refusal, and a Float target is refused only for the single-precision operand rule (`translate/mod.rs:517`). So String, Variable and Bool to Double are not refused. Whether translating them is established by a source is not stated anywhere.
 
+### GameMaker closures, function references and method values
+
+Found 2026-10-18 during the closure survey (`docs/design/closures.md`); read from the code, not run.
+- Generic `with` closures capture outer locals `CaptureMode::ByValue` (`translate/with_body.rs:325-331`); the comment at `:292-295` says ByRef would be faithful because with-bodies are inline code. Writes to an outer `var` inside the body are therefore lost to the enclosing function.
+- Inside a `with` closure, param 0 is `_self` and param 1 is the `_rt` capture (`with_body.rs:283-290`, `ir/builder.rs:210-233`), while self reads with no `__with_self__` slot use `fb.param(1)` assuming param 0 is `_rt` (`translate/variable_access.rs:450-457`; also `:1146`, `translate/ops.rs:948-953`, `:1196-1198`, `:1213-1215` per the survey's sub-agent). The nested-`with` `_other` capture also takes `fb.param(1)` (`translate/mod.rs:1016-1021`), whose comment says param 1 is self. UNVERIFIED: self reads inside a `with` closure resolve to `_rt`.
+- A GMS 2.3 function reference pushed by a plain `Push` is translated as a float constant of the operand bits (`translate/variable_access.rs:52-54`); `translate/ops.rs:1089-1092` calls those bits linked-list data. `func_ref_map` is consulted only for `@@NewGMLObject@@` and `pushref`. So `method(<float>, self)` is what a function literal becomes (SPECULATION: inferred from the code path, not observed).
+- `CallV` pops the receiver and discards it (`translate/ops.rs:1244-1257`).
+- `array_foreach` is declared with params `(element: Value, index: Float)` (`builtins_generated.rs:555-565`), which looks like the callback's signature rather than `array_foreach`'s own (UNVERIFIED).
+- Runtime callback signatures use `any`: `method` (`runtime/gamemaker/ts/gamemaker/runtime.ts:484`) and `withInstances` (`:274`, `any[]`).
+- Whether GML 2.3 function literals capture enclosing `var` locals is stated by no source in the repo; it must be established before closures are lowered.
+
 ### GameMaker output has no program entry point
 
 `runtime/gamemaker/ts/runtime.json` has no `scaffold.entry` (removed in `a2ecfd04`) and the GameMaker frontend never sets `entry_point` (agent grep). `crates/backends/reincarnate-backend-typescript/src/scaffold.rs:438-445` raises "no entry point".
@@ -164,6 +180,12 @@ Sources read: "Adobe ActionScript Virtual Machine 2 (AVM2) Overview" (instructio
 - **Conversion rules of the target.** `ToNumber`, `ToString`, `ToPrimitive` and `ToInt32` of a `Value` are the TypeScript target's (`Number(x)`, `(x) | 0`, `+`), assumed equal to ES3 9.x as the existing `convert_d`/`convert_i` translation already assumes; not checked against AVM2 for Date, XML or a numeric string's grammar.
 - **ToPrimitive order for `lessequals` and `greaterthan`.** The Overview computes `value2 < value1`, so ES3 11.8.5 converts `value2` first; the emitted `a <= b` and `a > b` convert `a` first (ES2015 and later). Observable only when both operands are objects whose `valueOf`/`toString` have side effects. The same holds for `ifle`, `ifgt` and `ifngt`.
 - **Overflow of the `_i` operations.** The Overview does not say what `add_i`, `subtract_i`, `multiply_i`, `negate_i`, `increment_i`, `decrement_i`, `inclocal_i`, `declocal_i` do when the exact result is outside the int32 range. They are translated as wrapping (two's complement) because the result is an `int`; no source states it.
+
+### Flash method flags and closure bodies
+
+- `check_method_flags` (`flash/translate.rs:29-41`) rejects only `NEED_ARGUMENTS` and `NEED_REST`, not `NEED_ACTIVATION`; such a method fails only if it reaches `newactivation` or declares body traits.
+- Methods referred to only by `newfunction` are never translated (only class traits are, `class.rs:399-411`, `:448`); `newfunction` itself is refused (`translate.rs:1042-1043`).
+- AS3 closure semantics (capture through the activation object, loop-variable sharing, `this` in function closures) are stated by no source in the repo (`docs/design/closures.md` §2).
 
 ### Flash corpus `flashcc` refuses with SWF header having no IR representation
 
@@ -257,3 +279,6 @@ Comments, messages and docs that still describe code removed in the arc. Recorde
 - `crates/frontends/reincarnate-frontend-gamemaker/src/`: `translate/ops.rs:1057-1059` ("solved from the elements"), `object.rs:68-70` (RC0006), `lib.rs:1496` (the `extension_stubfunc_*` names are "already in the runtime"; they are in no builtin table or runtime file; see the GameMaker entry on `extension_stubfunc_real`), `lib.rs:66-69` and the other `is_gms23_plus` equivalence sites listed above; `tools/gen-gml-builtins/src/main.rs:261-263` ("typed by inference").
 - `runtime/`: `gamemaker/ts/runtime.ts:224-225`, `:256-257` (the emitter injects casts "type inference resolved via ResolveInstanceField constraints"; that constraint kind was in the deleted `constraint_collect.rs`); `flash/ts/flash/utils.ts:1-4` (points at a deleted `runtime_bodies.rs`); `twine/ts/index.ts:9-10` (a scaffold importing `startStory`, which does not exist; whether this predates the arc was not checked).
 - `docs/`: `docs/targets/sugarcube.md:44` (says the e2e tests "parse and translate"; `tests/sugarcube_e2e.rs` only parses); `docs/targets/harlowe.md:25` (dynamic `(macro:)` calls); `docs/adr/001-harlowe-h-parameter.md:66` (`h` is `HarloweContext`).
+- Coroutine lowering: `CONTEXT.md:61-64` and `docs/architecture.md:44` describe the state-machine lowering removed in `d5bb07ff` as present.
+- `crates/frontends/reincarnate-frontend-twine/src/harlowe/translate.rs:89`: orphaned doc comment "Nesting depth of closure bodies being lowered." above the `set_target` field.
+- `docs/targets/sugarcube.md` (row for `timed`, `repeat`) does not say that `require_inert_body` (`sugarcube/translate.rs:1434-1467`) refuses any executable body.
