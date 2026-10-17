@@ -15,7 +15,6 @@ export type PassageFn = (rt: SugarCubeRuntime) => void;
 export class SCNavigation {
   passages: Map<string, PassageFn> = new Map();
   passageTags: Map<string, string[]> = new Map();
-  currentPassage = "";
 
   private rt: SugarCubeRuntime;
 
@@ -23,43 +22,14 @@ export class SCNavigation {
     this.rt = rt;
   }
 
-  /** Run a special passage by name, if it exists. */
-  private runSpecial(name: string): void {
-    const fn = this.passages.get(name);
-    if (fn) {
-      fn(this.rt);
-    }
-  }
-
-  /** Render a passage with full event lifecycle and special passage support. */
-  renderPassage(target: string, fn: PassageFn): void {
-    this.rt.State.clearTemps();
-    this.currentPassage = target;
-    this.rt.Output.clear();
-
-    const tags = this.passageTags.get(target) || [];
-    if (tags.includes("nobr")) {
-      this.rt.Output.setNobr(true);
-    }
-
-    const passageObj = { title: target, tags };
-
-    this.rt.Events.trigger(":passageinit", { passage: passageObj });
-    this.runSpecial("PassageReady");
-    this.rt.Events.trigger(":passagestart", { passage: passageObj });
-    this.runSpecial("PassageHeader");
-
-    fn(this.rt);
-
-    this.runSpecial("PassageFooter");
-    this.rt.Events.trigger(":passagerender", { passage: passageObj });
-    this.runSpecial("PassageDone");
-
-    this.rt.Output.setNobr(false);
-    this.rt.Output.flush();
-
-    this.rt.Events.trigger(":passageend", { passage: passageObj });
-    this.rt.Events.trigger(":passagedisplay", { passage: passageObj });
+  /** 2.36 `Engine.play` is not implemented: it creates the history moment after
+   *  `:passageinit`, discards PassageReady/PassageDone output, renders into a
+   *  `div.passage` carrying id/`data-passage`/`data-tags` (also set on body and
+   *  html), passes `content` and a `Passage` to every event, fires `:passagedisplay`
+   *  before `:passageend`, applies `nobr` through passage text processing,
+   *  handles transitions, display titles, scrolling, tabindex and autosave. */
+  private renderPassage(_target: string, _fn: PassageFn): never {
+    throw new Error("SugarCube Engine.play (passage rendering) is not implemented by the runtime");
   }
 
   /** Navigate to a passage by name. */
@@ -68,7 +38,6 @@ export class SCNavigation {
     if (!fn) {
       throw new Error(`[navigation] passage not found: "${target}"`);
     }
-    this.rt.State.pushMoment(target);
     this.renderPassage(target, fn);
   }
 
@@ -86,28 +55,13 @@ export class SCNavigation {
     fn(this.rt);
   }
 
-  /** Get the current passage name. */
-  current(): string {
-    return this.currentPassage;
-  }
-
   /** Check if a passage exists in the registry. */
   has(name: string): boolean {
     return this.passages.has(name);
   }
 
-  /** Get a passage function by name (for widget/engine lookup). */
-  getPassage(name: string): PassageFn | undefined {
-    return this.passages.get(name);
-  }
-
   /** Get the tags for a passage. */
   getTags(name: string): string[] {
     return this.passageTags.get(name) || [];
-  }
-
-  /** Get all passage names in the registry. */
-  allPassages(): string[] {
-    return Array.from(this.passages.keys());
   }
 }

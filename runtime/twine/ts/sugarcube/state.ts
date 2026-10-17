@@ -5,12 +5,9 @@
 
 /** SugarCube story variable state management.
  *
- * Two stores: storyVars ($-prefixed) persist across passages,
- * tempVars (_-prefixed) are cleared each passage transition.
- * The moment system tracks history for back/return navigation.
+ * Two stores: storyVars ($-prefixed) and tempVars (_-prefixed).
+ * History moments are not implemented (passage rendering refuses).
  */
-
-import { type HistoryStrategy } from "../platform";
 
 // HANDWRITTEN
 export class SCState {
@@ -18,11 +15,6 @@ export class SCState {
   readonly storyVars: Record<string, unknown> = {};
   /** Temporary (_) variables — exposed for `State.temporary` global alias. */
   readonly tempVars: Record<string, unknown> = {};
-  private history: HistoryStrategy;
-
-  constructor(history: HistoryStrategy) {
-    this.history = history;
-  }
 
   /** Get a story or temp variable. */
   get(name: string): unknown {
@@ -48,34 +40,5 @@ export class SCState {
     } else {
       delete this.storyVars[name];
     }
-  }
-
-  /** Clear all temp variables (called at start of each passage). */
-  clearTemps(): void {
-    for (const key of Object.keys(this.tempVars)) {
-      delete this.tempVars[key];
-    }
-  }
-
-  // --- History (delegated to strategy) ---
-
-  pushMoment(title: string): void {
-    this.history.push(title, this.storyVars);
-  }
-
-  peekMoment(): string | undefined {
-    return this.history.peek();
-  }
-
-  historyLength(): number {
-    return this.history.length;
-  }
-
-  visited(title: string): number {
-    return this.history.countVisits(title);
-  }
-
-  passages(): string[] {
-    return this.history.titles();
   }
 }

@@ -6,8 +6,8 @@
 /** SugarCube output rendering.
  *
  * Passage code calls these methods to produce visible output. Content
- * is accumulated in a DocumentFragment buffer, then flushed to the
- * #passages container. A buffer stack supports nested content blocks
+ * is accumulated in a DocumentFragment buffer (flushing it to the page is
+ * part of passage rendering, which is not implemented). A buffer stack supports nested content blocks
  * (link bodies, widget bodies, DOM macro targets). An element stack
  * tracks open HTML elements for proper nesting of structured HTML nodes.
  */
@@ -18,7 +18,6 @@ import type { PassageFn } from "./navigation";
 
 // HANDWRITTEN
 export class SCOutput {
-  nobrActive = false;
   bufferStack: DocumentFragment[] = [];
   elementStack: HTMLElement[] = [];
   /** Document factory — defaults to global document. */
@@ -30,13 +29,6 @@ export class SCOutput {
 
   constructor(rt: SugarCubeRuntime) {
     this.rt = rt;
-  }
-
-  // --- nobr ---
-
-  /** Set the nobr (no line break) flag. When active, break() is suppressed. */
-  setNobr(active: boolean): void {
-    this.nobrActive = active;
   }
 
   // --- Buffer stack ---
@@ -115,9 +107,8 @@ export class SCOutput {
     throw new Error("[output] dynamic @attr attributes are not supported");
   }
 
-  /** Emit a line break. Suppressed when nobr tag is active. */
+  /** Emit a line break. */
   break(): void {
-    if (this.nobrActive) return;
     this.appendNode(this.doc.createElement("br"));
   }
 
@@ -175,28 +166,5 @@ export class SCOutput {
   /** `<<type>>` differs from 2.36 (cursor, skip key, per-character wikification) and is refused. */
   type_start(_speed: string): never {
     throw new Error("[output] <<type>> is not supported");
-  }
-
-  // --- Flush/Clear ---
-
-  /** Flush the output buffer to #passages. */
-  flush(): void {
-    const container = this.container ?? document.getElementById("passages");
-    if (!container) throw new Error("[output] no #passages container");
-    while (this.bufferStack.length > 0) {
-      const buf = this.bufferStack.shift()!;
-      container.appendChild(buf);
-    }
-  }
-
-  /** Clear the #passages container. */
-  clear(): void {
-    const container = this.container ?? document.getElementById("passages");
-    if (!container) throw new Error("[output] no #passages container");
-    while (container.firstChild) {
-      container.removeChild(container.firstChild);
-    }
-    this.bufferStack.length = 0;
-    this.elementStack.length = 0;
   }
 }

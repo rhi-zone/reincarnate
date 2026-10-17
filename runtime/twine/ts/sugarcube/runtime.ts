@@ -12,11 +12,8 @@
 import type { RenderRoot } from "../shared/render-root";
 import type { PassageFn } from "./navigation";
 import type { PersistenceOpts } from "../platform";
-import { PlatformBundle, diffHistory, snapshotHistory } from "../platform";
 import { SCState } from "./state";
-import { SCEvents } from "./events";
 import { SCOutput } from "./output";
-import { SCMacro } from "./macro";
 import { SCAudio } from "./audio";
 import { SCDOM } from "./dom";
 import { SCWidget } from "./widget";
@@ -27,29 +24,20 @@ import { Wikifier } from "./wikifier";
 
 // HANDWRITTEN
 export class SugarCubeRuntime {
-  readonly Platform: PlatformBundle;
   readonly Setup: SCSetup;
   readonly State: SCState;
-  readonly Events: SCEvents;
   readonly Output: SCOutput;
-  readonly Macro: SCMacro;
   readonly Audio: SCAudio;
   readonly DOM: SCDOM;
   readonly Widget: SCWidget;
   readonly Navigation: SCNavigation;
   readonly Engine: SCEngine;
 
-  constructor(persistence?: PersistenceOpts) {
-    this.Platform = new PlatformBundle();
+  constructor() {
     this.Setup = new SCSetup();
     Wikifier.setRuntime(this);
-    const history = persistence?.history === "diff"
-      ? diffHistory()
-      : snapshotHistory();
-    this.State = new SCState(history);
-    this.Events = new SCEvents();
+    this.State = new SCState();
     this.Output = new SCOutput(this);
-    this.Macro = new SCMacro(this);
     this.Audio = new SCAudio();
     this.DOM = new SCDOM(this);
     this.Widget = new SCWidget();
@@ -86,8 +74,8 @@ export class SugarCubeRuntime {
     }
 
     const p = opts?.persistence;
-    if (p && (p.autosave === true || p.resume !== undefined || p.slot_count !== undefined || p.debounce_ms !== undefined)) {
-      throw new Error("[runtime] autosave, resume, save slots and debounce persistence options are not implemented");
+    if (p && (p.autosave === true || p.history !== undefined || p.resume !== undefined || p.slot_count !== undefined || p.debounce_ms !== undefined)) {
+      throw new Error("[runtime] autosave, history strategy, resume, save slots and debounce persistence options are not implemented");
     }
 
     // Run StoryInit if it exists
@@ -98,8 +86,6 @@ export class SugarCubeRuntime {
 
     if (!startPassage) throw new Error("starting passage not selected");
     this.Navigation.goto(startPassage);
-
-    this.Events.trigger(":storyready");
   }
 }
 
