@@ -86,6 +86,8 @@ interface PlayingVoice {
   pauseOffset: number;
   /** Set to true before calling source.stop() programmatically; prevents onEnd firing. */
   stoppedProgrammatically: boolean;
+  /** True once the voice finished or was stopped. Ended voices stay in `AudioState.voices` so their handle stays valid. */
+  ended: boolean;
   /** Called on natural completion (buffer exhausted, not stopped/paused programmatically). */
   onEnd?: () => void;
 }
@@ -275,12 +277,6 @@ function requireGroup(state: AudioState, fn: string, group: GroupHandle): Set<Vo
   return g;
 }
 
-/** Remove a voice that has ended or been stopped from every group. */
-function forgetVoice(state: AudioState, voiceId: VoiceHandle): void {
-  state.voices.delete(voiceId);
-  for (const members of state.groups.values()) members.delete(voiceId);
-}
-
 function requireVoice(state: AudioState, fn: string, voiceId: VoiceHandle): PlayingVoice {
   const v = state.voices.get(voiceId);
   if (!v) throw new Error(`${fn}: unknown voice ${voiceId}`);
@@ -303,11 +299,11 @@ function _makeSource(
   source.connect(gainNode);
   source.start(0, offset);
   source.onended = () => {
-    const v = state.voices.get(voiceId);
-    if (v && !v.paused) {
-      if (!v.stoppedProgrammatically) v.onEnd?.();
-      forgetVoice(state, voiceId);
-    }
+    const v = requireVoice(state, "onended", voiceId);
+    // Ignore the end of a superseded source (pause, resume or seek replaced it) and voices that are paused or already ended.
+    if (v.source !== source || v.paused || v.ended) return;
+    v.ended = true;
+    if (!v.stoppedProgrammatically) v.onEnd?.();
   };
   return source;
 }
@@ -351,17 +347,18 @@ export function play(
     startTime: state.ctx.currentTime - offset,
     paused: false, pauseOffset: 0,
     stoppedProgrammatically: false,
+    ended: false,
   });
   return voiceId;
 }
 
 // HANDWRITTEN
 export function stop(state: AudioState, voiceId: VoiceHandle): void {
-  const v = state.voices.get(voiceId);
-  if (!v) return;
+  const v = requireVoice(state, "stop", voiceId);
+  if (v.ended) return;
   v.stoppedProgrammatically = true;
+  v.ended = true;
   v.source.stop();
-  forgetVoice(state, voiceId);
 }
 
 // HANDWRITTEN
@@ -371,8 +368,8 @@ export function stopAll(state: AudioState): void {
 
 // HANDWRITTEN
 export function pause(state: AudioState, voiceId: VoiceHandle): void {
-  const v = state.voices.get(voiceId);
-  if (!v || v.paused) return;
+  const v = requireVoice(state, "pause", voiceId);
+  if (v.ended || v.paused) return;
   if (!state.ctx) throw new Error("pause: audio is not initialized");
   v.pauseOffset = state.ctx.currentTime - v.startTime;
   v.paused = true;
@@ -382,8 +379,8 @@ export function pause(state: AudioState, voiceId: VoiceHandle): void {
 
 // HANDWRITTEN
 export function resume(state: AudioState, voiceId: VoiceHandle): void {
-  const v = state.voices.get(voiceId);
-  if (!v || !v.paused) return;
+  const v = requireVoice(state, "resume", voiceId);
+  if (v.ended || !v.paused) return;
   if (!state.ctx) throw new Error("resume: audio is not initialized");
   const buffer = state.buffers[v.bufferId];
   if (!buffer) throw new Error(`resume: buffer ${v.bufferId} of voice ${voiceId} was freed`);
@@ -405,13 +402,14 @@ export function resumeAll(state: AudioState): void {
 
 // HANDWRITTEN
 export function isPlaying(state: AudioState, voiceId: VoiceHandle): boolean {
-  const v = state.voices.get(voiceId);
-  return v !== undefined && !v.paused;
+  const v = requireVoice(state, "isPlaying", voiceId);
+  return !v.ended && !v.paused;
 }
 
 // HANDWRITTEN
 export function isPaused(state: AudioState, voiceId: VoiceHandle): boolean {
-  return state.voices.get(voiceId)?.paused === true;
+  const v = requireVoice(state, "isPaused", voiceId);
+  return !v.ended && v.paused;
 }
 
 /** Register a callback for natural completion of a voice (not triggered by stop/pause/stopAll/stopGroup/stopNode). */
@@ -476,6 +474,7 @@ export function setMasterGain(state: AudioState, gain: number): void {
 // HANDWRITTEN
 export function getPosition(state: AudioState, voiceId: VoiceHandle): number {
   const v = requireVoice(state, "getPosition", voiceId);
+  if (v.ended) throw new Error(`getPosition: voice ${voiceId} has ended`);
   if (!state.ctx) throw new Error("getPosition: audio is not initialized");
   return v.paused ? v.pauseOffset : state.ctx.currentTime - v.startTime;
 }
@@ -483,8 +482,9 @@ export function getPosition(state: AudioState, voiceId: VoiceHandle): number {
 // HANDWRITTEN
 export function setPosition(state: AudioState, voiceId: VoiceHandle, pos: number): void {
   const v = requireVoice(state, "setPosition", voiceId);
+  if (v.ended) throw new Error(`setPosition: voice ${voiceId} has ended`);
   if (!state.ctx) throw new Error("setPosition: audio is not initialized");
-  const { bufferId, loop, gainNode, panNode, sinkId, pitch, pan } = v;
+  const { bufferId, loop, gainNode, sinkId, pitch } = v;
   const buffer = state.buffers[bufferId];
   if (!buffer) throw new Error(`setPosition: buffer ${bufferId} of voice ${voiceId} was freed`);
   const sink = state.nodes.get(sinkId);
@@ -493,13 +493,11 @@ export function setPosition(state: AudioState, voiceId: VoiceHandle, pos: number
   v.source.stop();
   if (state.ctx.state === "suspended") void state.ctx.resume();
   // Reuse the existing gainNode/panNode — they're still connected to the sink.
-  const source = _makeSource(state, voiceId, buffer, gainNode, loop, pitch, pos);
-  state.voices.set(voiceId, {
-    source, gainNode, panNode, bufferId, sinkId, loop, pitch, pan,
-    startTime: state.ctx.currentTime - pos,
-    paused: false, pauseOffset: 0,
-    stoppedProgrammatically: false,
-  });
+  v.source = _makeSource(state, voiceId, buffer, gainNode, loop, pitch, pos);
+  v.startTime = state.ctx.currentTime - pos;
+  v.paused = false;
+  v.pauseOffset = 0;
+  v.stoppedProgrammatically = false;
 }
 
 /** Returns the duration in seconds of the decoded buffer. Throws if the buffer is unknown or freed. */
@@ -530,7 +528,7 @@ export function stopNode(state: AudioState, nodeId: NodeHandle): void {
 // HANDWRITTEN
 export function pauseNode(state: AudioState, nodeId: NodeHandle): void {
   for (const [id, v] of state.voices.entries()) {
-    if (v.sinkId === nodeId && !v.paused) pause(state, id);
+    if (v.sinkId === nodeId && !v.ended && !v.paused) pause(state, id);
   }
 }
 
@@ -538,7 +536,7 @@ export function pauseNode(state: AudioState, nodeId: NodeHandle): void {
 // HANDWRITTEN
 export function resumeNode(state: AudioState, nodeId: NodeHandle): void {
   for (const [id, v] of state.voices.entries()) {
-    if (v.sinkId === nodeId && v.paused) resume(state, id);
+    if (v.sinkId === nodeId && !v.ended && v.paused) resume(state, id);
   }
 }
 

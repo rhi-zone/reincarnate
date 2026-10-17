@@ -9,7 +9,7 @@
  * GMLObject, GMLRoom, and particle types live in their own modules.
  */
 
-import { GraphicsContext, initCanvas, initWebGL } from "../shared/platform";
+import { GraphicsContext, initCanvas } from "../shared/platform";
 
 function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => { const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = url; });
@@ -42,8 +42,6 @@ import {
 } from "../shared/platform/audio";
 import { MathState, XorGen } from "./math";
 import { ACTIVE, noop } from "./constants";
-import { compileProgram, orthoMatrix, makeFullscreenQuad } from "./webgl";
-import type { ShaderProgram } from "./webgl";
 import { GMLObject, __baseproto } from "./object";
 import { createInstanceAPI } from "./instance";
 import { GMLRoom } from "./room";
@@ -104,15 +102,7 @@ export class GameRuntime {
 
 
   // Shader state (WebGL2 post-process)
-  private _shaderCache = new Map<number, ShaderProgram>();
-  private _activeShader: number | null = null;
-  private _captureCanvas: HTMLCanvasElement | null = null;
-  private _captureCtx: CanvasRenderingContext2D | null = null;
-  private _quadVAO: WebGLVertexArrayObject | null = null;
-  private _frameTexture: WebGLTexture | null = null;
   // Uniform handle: encode (shaderIndex << 16 | uniformSlot) → uniform name
-  private _uniformHandleToName = new Map<number, { sh: number; name: string }>();
-  private _nextUniformHandle = 1;
 
   // Vertex format state (WebGL2)
   private _vfmtBuilding: Array<{ kind: string; size: number }> = [];
@@ -120,10 +110,9 @@ export class GameRuntime {
   private _nextVFmtId = 1;
 
   // Vertex buffer state
-  private _vbufs = new Map<number, { floats: number[]; count: number; fmt: number; glBuf: WebGLBuffer | null; recording: boolean }>();
+  private _vbufs = new Map<number, { floats: number[]; count: number; fmt: number; recording: boolean }>();
   private _nextVbufId = 1;
   private _vbufCurrent = -1;
-  private _vbufFormatDummy = 0;
 
   // Layer background sprite assignments (layer_background_set_sprite)
   _layerBackgroundSprites = new Map<number, number>();
@@ -461,7 +450,7 @@ export class GameRuntime {
       case "Quote": return 222;
     }
     if (key.length === 1) return key.toUpperCase().charCodeAt(0);
-    return 0;
+    throw new Error(`unmapped keyboard key "${key}"`);
   }
 
   // ---- Input API ----
@@ -702,11 +691,11 @@ export class GameRuntime {
   }
 
   variable_global_get(key: string): any {
-    return this.global[key];
+    return Reflect.get(this.global, key);
   }
 
   variable_global_set(key: string, value: any): void {
-    this.global[key] = value;
+    if (!Reflect.set(this.global, key, value)) throw new Error(`variable_global_set: cannot set "${key}"`);
   }
 
   // ---- Instance field helpers ----
@@ -1062,154 +1051,17 @@ export class GameRuntime {
     this._gfx.ctx.drawImage(this._surface(surf), left, top, w, h, x, y, w, h);
   }
 
-  // ---- Shader API (WebGL2 post-process) ----
+  // ---- Shader API ----
+  // Shader programs come from asset data the frontend does not emit, so none of these can work.
 
-  /** Compile/cache shader n; return true if successful. */
-  shader_is_compiled(sh: number): boolean {
-    if (this._shaderCache.has(sh)) return true;
-    return this._compileShader(sh) !== null;
-  }
-
-  /**
-   * Redirect all subsequent Canvas 2D drawing to a capture canvas so the
-   * active shader program can composite it as a post-process effect.
-   */
-  shader_set(sh: number): void {
-    if (!initWebGL(this._gfx)) throw new Error("shader_set: WebGL2 is unavailable");
-    const prog = this._compileShader(sh);
-    if (!prog) throw new Error(`shader_set: shader ${sh} failed to compile`);
-
-    const gl = this._gfx.gl!;
-    const w = this._gfx.canvas.width;
-    const h = this._gfx.canvas.height;
-
-    // Resize/create capture canvas.
-    if (!this._captureCanvas || this._captureCanvas.width !== w || this._captureCanvas.height !== h) {
-      this._captureCanvas = document.createElement('canvas');
-      this._captureCanvas.width = w;
-      this._captureCanvas.height = h;
-      this._captureCtx = this._captureCanvas.getContext('2d');
-    }
-    this._captureCtx!.clearRect(0, 0, w, h);
-
-    // Sync GL canvas size.
-    if (this._gfx.glCanvas!.width !== w || this._gfx.glCanvas!.height !== h) {
-      this._gfx.glCanvas!.width = w;
-      this._gfx.glCanvas!.height = h;
-      gl.viewport(0, 0, w, h);
-    }
-
-    // Redirect drawing to capture canvas.
-    this._gfx.ctx = this._captureCtx!;
-    this._activeShader = sh;
-
-    // Activate program and set GML built-in uniforms.
-    gl.useProgram(prog.program);
-    const matLoc = gl.getUniformLocation(prog.program, 'gm_Matrices');
-    if (matLoc) {
-      // gm_Matrices[4] = MATRIX_WORLD_VIEW_PROJECTION
-      const mat = orthoMatrix(w, h);
-      // GML expects an array; we upload as a 4×4 matrix at index 4.
-      gl.uniformMatrix4fv(matLoc, false, mat);
-    }
-    const samplerLoc = gl.getUniformLocation(prog.program, 'gm_BaseTexture');
-    if (samplerLoc) gl.uniform1i(samplerLoc, 0);
-  }
-
-  /** Composite the captured frame through the active shader back to the main canvas. */
-  shader_reset(): void {
-    const gl = this._gfx.gl;
-    if (this._activeShader === null) {
-      this._gfx.ctx = this._gfx.mainCtx;
-      return;
-    }
-    if (!gl || !this._captureCanvas) throw new Error("shader_reset: shader is active but WebGL or the capture canvas is missing");
-
-    // Restore main canvas as drawing target.
-    this._gfx.ctx = this._gfx.mainCtx;
-
-    // Upload captured frame as texture unit 0.
-    if (!this._frameTexture) this._frameTexture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this._frameTexture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this._captureCanvas);
-
-    // Draw fullscreen quad.
-    if (!this._quadVAO) this._quadVAO = makeFullscreenQuad(gl);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindVertexArray(this._quadVAO);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.bindVertexArray(null);
-
-    // Composite WebGL2 canvas onto main 2D canvas.
-    this._gfx.mainCtx.drawImage(this._gfx.glCanvas!, 0, 0);
-
-    gl.useProgram(null);
-    this._activeShader = null;
-  }
-
-  shader_get_uniform(sh: number, name: string): number {
-    return this._uniformHandle("shader_get_uniform", sh, name);
-  }
-
-  private _uniformHandle(fn: string, sh: number, name: string): number {
-    if (!this._gfx.gl) throw new Error(`${fn}: WebGL is unavailable`);
-    if (!this._shaderCache.has(sh)) throw new Error(`${fn}: shader ${sh} is not compiled`);
-    const handle = this._nextUniformHandle++;
-    this._uniformHandleToName.set(handle, { sh, name });
-    return handle;
-  }
-
-  private _uniformLocation(fn: string, handle: number): { gl: WebGL2RenderingContext; loc: WebGLUniformLocation } {
-    const gl = this._gfx.gl;
-    if (!gl) throw new Error(`${fn}: WebGL is unavailable`);
-    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
-    const prog = this._shaderCache.get(info.sh);
-    if (!prog) throw new Error(`${fn}: shader ${info.sh} is not compiled`);
-    let loc = prog.uniformLocations.get(info.name);
-    if (!loc) {
-      const l = gl.getUniformLocation(prog.program, info.name);
-      if (!l) throw new Error(`${fn}: shader ${info.sh} has no uniform "${info.name}"`);
-      loc = l;
-      prog.uniformLocations.set(info.name, loc);
-    }
-    return { gl, loc };
-  }
-
-  shader_set_uniform_f(handle: number, ...vals: number[]): void {
-    const { gl, loc } = this._uniformLocation("shader_set_uniform_f", handle);
-    if (vals.length === 1) gl.uniform1f(loc, vals[0]!);
-    else if (vals.length === 2) gl.uniform2f(loc, vals[0]!, vals[1]!);
-    else if (vals.length === 3) gl.uniform3f(loc, vals[0]!, vals[1]!, vals[2]!);
-    else if (vals.length === 4) gl.uniform4f(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
-    else throw new Error(`shader_set_uniform_f: unsupported value count ${vals.length}`);
-  }
-
-  shader_set_uniform_i(handle: number, ...vals: number[]): void {
-    const { gl, loc } = this._uniformLocation("shader_set_uniform_i", handle);
-    if (vals.length === 1) gl.uniform1i(loc, vals[0]!);
-    else if (vals.length === 2) gl.uniform2i(loc, vals[0]!, vals[1]!);
-    else if (vals.length === 3) gl.uniform3i(loc, vals[0]!, vals[1]!, vals[2]!);
-    else if (vals.length === 4) gl.uniform4i(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
-    else throw new Error(`shader_set_uniform_i: unsupported value count ${vals.length}`);
-  }
-
-  shader_set_uniform_f_array(handle: number, arr: number[]): void {
-    const { gl, loc } = this._uniformLocation("shader_set_uniform_f_array", handle);
-    gl.uniform1fv(loc, arr);
-  }
-
-  shader_get_sampler_index(sh: number, name: string): number {
-    // Unit 0 is gm_BaseTexture; assign subsequent units starting at 1.
-    return this._uniformHandle("shader_get_sampler_index", sh, name);
-  }
-
-  /** Compile or retrieve cached ShaderProgram for index sh. */
-  private _compileShader(sh: number): ShaderProgram | null { throw new Error("gamemaker runtime: _compileShader requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  shader_is_compiled(_sh: number): boolean { throw new Error("shader_is_compiled: not yet implemented"); }
+  shader_set(_sh: number): void { throw new Error("shader_set: not yet implemented"); }
+  shader_reset(): void { throw new Error("shader_reset: not yet implemented"); }
+  shader_get_uniform(_sh: number, _name: string): number { throw new Error("shader_get_uniform: not yet implemented"); }
+  shader_set_uniform_f(_handle: number, ..._vals: number[]): void { throw new Error("shader_set_uniform_f: not yet implemented"); }
+  shader_set_uniform_i(_handle: number, ..._vals: number[]): void { throw new Error("shader_set_uniform_i: not yet implemented"); }
+  shader_set_uniform_f_array(_handle: number, _arr: number[]): void { throw new Error("shader_set_uniform_f_array: not yet implemented"); }
+  shader_get_sampler_index(_sh: number, _name: string): number { throw new Error("shader_get_sampler_index: not yet implemented"); }
 
   // ---- GPU state API — partial Canvas 2D support ----
 
@@ -1559,6 +1411,11 @@ export class GameRuntime {
   private _grid(id: number): { w: number; h: number; data: any[] } { return this._dsGet(this._dsGrids, "ds_grid", id); }
   private _stack(id: number): any[] { return this._dsGet(this._dsStacks, "ds_stack", id); }
   private _queue(id: number): any[] { return this._dsGet(this._dsQueues, "ds_queue", id); }
+  private _checkGridRegion(fn: string, grid: number, g: { w: number; h: number }, x1: number, y1: number, x2: number, y2: number): void {
+    if (x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 || x2 >= g.w || y2 >= g.h) {
+      throw new Error(`${fn}: region (${x1}, ${y1})-(${x2}, ${y2}) is outside ${g.w}x${g.h} grid ${grid}`);
+    }
+  }
   private _buffer(id: number): { data: Uint8Array; pos: number; kind: number; align: number } {
     const b = this._buffers.get(id);
     if (b === undefined) throw new Error(`unknown buffer id ${id}`);
@@ -1594,7 +1451,7 @@ export class GameRuntime {
     if (f.mode !== mode) throw new Error(`${fn}: text file ${id} is not open for ${mode === 'r' ? "reading" : "writing"}`);
     return f;
   }
-  private _recordingVbuf(fn: string, id: number): { floats: number[]; count: number; fmt: number; glBuf: WebGLBuffer | null; recording: boolean } {
+  private _recordingVbuf(fn: string, id: number): { floats: number[]; count: number; fmt: number; recording: boolean } {
     const b = this._need(this._vbufs, "vbufs", id);
     if (!b.recording) throw new Error(`${fn}: vertex buffer ${id} is not recording`);
     return b;
@@ -1674,7 +1531,7 @@ export class GameRuntime {
   }
 
   // ---- Collision helpers (AABB) ----
-  private _getBBox(obj: GMLObject, ox?: number, oy?: number): { x1: number; y1: number; x2: number; y2: number } | null { throw new Error("gamemaker runtime: _getBBox requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  private _getBBox(obj: GMLObject, ox?: number, oy?: number): { x1: number; y1: number; x2: number; y2: number } { throw new Error("gamemaker runtime: _getBBox requires the sprite/texture/font/room data that the frontend no longer emits"); }
   private _bboxOverlap(a: { x1: number; y1: number; x2: number; y2: number }, b: { x1: number; y1: number; x2: number; y2: number }): boolean {
     return a.x1 <= b.x2 && a.x2 >= b.x1 && a.y1 <= b.y2 && a.y2 >= b.y1;
   }
@@ -1696,8 +1553,10 @@ export class GameRuntime {
     } else if (cls instanceof GMLObject) {
       // specific instance passed directly
       candidates = [cls];
+    } else if (typeof cls === 'function') {
+      candidates = this._getInstances(cls);
     } else {
-      candidates = this._getInstances(cls as typeof GMLObject);
+      throw new Error(`_getCandidates: unsupported instance selector ${String(cls)}`);
     }
     const deact = this._deactivatedInstances;
     return notme && this._self
@@ -1709,7 +1568,6 @@ export class GameRuntime {
     if (prec) throw new Error("collision_line: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (!bb) continue;
       // Line-rect intersection: check all 4 edges + point containment
       if (this._bboxContainsPoint(bb, x1, y1) || this._bboxContainsPoint(bb, x2, y2)) return inst;
       // Check if line segment crosses any edge of bbox
@@ -1732,27 +1590,25 @@ export class GameRuntime {
     if (prec) throw new Error("collision_rectangle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlapsRect(bb, x1, y1, x2, y2)) return inst;
+      if (this._bboxOverlapsRect(bb, x1, y1, x2, y2)) return inst;
     }
     return -4;
   }
   place_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): boolean {
     if (!this._self) throw new Error("place_meeting: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
-    if (!selfBB) return false;
     for (const inst of this._getCandidates(cls, true)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlap(selfBB, bb)) return true;
+      if (this._bboxOverlap(selfBB, bb)) return true;
     }
     return false;
   }
   instance_place(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): any {
     if (!this._self) throw new Error("instance_place: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
-    if (!selfBB) return -4;
     for (const inst of this._getCandidates(cls, true)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlap(selfBB, bb)) return inst;
+      if (this._bboxOverlap(selfBB, bb)) return inst;
     }
     return -4;
   }
@@ -2188,7 +2044,7 @@ export class GameRuntime {
     if (prec) throw new Error("collision_point: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxContainsPoint(bb, x, y)) return inst;
+      if (this._bboxContainsPoint(bb, x, y)) return inst;
     }
     return -4;
   }
@@ -2197,7 +2053,7 @@ export class GameRuntime {
     if (prec) throw new Error("collision_circle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlapsCircle(bb, x, y, r)) return inst;
+      if (this._bboxOverlapsCircle(bb, x, y, r)) return inst;
     }
     return -4;
   }
@@ -2207,7 +2063,6 @@ export class GameRuntime {
     const rx = Math.abs(x2 - x1) / 2, ry = Math.abs(y2 - y1) / 2;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (!bb) continue;
       const nx = Math.max(bb.x1, Math.min(cx, bb.x2));
       const ny = Math.max(bb.y1, Math.min(cy, bb.y2));
       const dx = (nx - cx) / rx, dy = (ny - cy) / ry;
@@ -2221,7 +2076,6 @@ export class GameRuntime {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (!bb) continue;
       let hit = this._bboxContainsPoint(bb, x1, y1) || this._bboxContainsPoint(bb, x2, y2);
       if (!hit) {
         const edges: [number, number, number, number][] = [
@@ -2248,7 +2102,7 @@ export class GameRuntime {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlapsRect(bb, x1, y1, x2, y2)) {
+      if (this._bboxOverlapsRect(bb, x1, y1, x2, y2)) {
         this.ds_list_add(list, inst); count++;
       }
     }
@@ -2318,16 +2172,19 @@ export class GameRuntime {
   }
   ds_grid_value_exists(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): boolean {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_value_exists", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return true;
     return false;
   }
   ds_grid_value_x(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): number {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_value_x", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return x;
     return -1;
   }
   ds_grid_value_y(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): number {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_value_y", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return y;
     return -1;
   }
@@ -2633,7 +2490,7 @@ export class GameRuntime {
     // Checks if the point (x, y) is inside any instance of cls
     for (const inst of this._getCandidates(cls, true)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxContainsPoint(bb, x, y)) return true;
+      if (this._bboxContainsPoint(bb, x, y)) return true;
     }
     return false;
   }
@@ -2742,7 +2599,6 @@ export class GameRuntime {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (!bb) continue;
       const nx = Math.max(bb.x1, Math.min(cx, bb.x2));
       const ny = Math.max(bb.y1, Math.min(cy, bb.y2));
       const dx = (nx - cx) / rx, dy = (ny - cy) / ry;
@@ -2818,7 +2674,7 @@ export class GameRuntime {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlapsCircle(bb, x, y, r)) {
+      if (this._bboxOverlapsCircle(bb, x, y, r)) {
         this.ds_list_add(list, inst); count++;
       }
     }
@@ -3014,12 +2870,11 @@ export class GameRuntime {
   // ---- Vertex buffer API ----
   vertex_create_buffer(): number {
     const id = this._nextVbufId++;
-    this._vbufs.set(id, { floats: [], count: 0, fmt: 0, glBuf: null, recording: false });
+    this._vbufs.set(id, { floats: [], count: 0, fmt: 0, recording: false });
     return id;
   }
   vertex_delete_buffer(buf: number): void {
     const b = this._need(this._vbufs, "vbufs", buf);
-    if (b.glBuf) this._gfx.gl?.deleteBuffer(b.glBuf);
     this._vbufs.delete(buf);
   }
   vertex_begin(buf: number, format: number): void {
@@ -3037,49 +2892,20 @@ export class GameRuntime {
   vertex_submit(buf: number, prim: number, _tex: number): void {
     const b = this._need(this._vbufs, "vbufs", buf);
     if (b.count === 0) return;
-    const gl = this._gfx.gl;
+    if (_tex !== -1) throw new Error("vertex_submit: textured vertex buffers are not implemented");
     const fmt = this._vertexFmts.get(b.fmt);
     if (fmt === undefined) throw new Error(`vertex_submit: unknown vertex format ${b.fmt}`);
-    if (gl && this._activeShader !== null) {
-      // WebGL2 path: upload to GPU and draw.
-      const glPrim = [gl.POINTS, gl.LINES, gl.LINE_STRIP, gl.LINE_LOOP,
-                       gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][prim];
-      if (glPrim === undefined) throw new Error(`vertex_submit: unknown primitive type ${prim}`);
-      if (!b.glBuf) b.glBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, b.glBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(b.floats), gl.DYNAMIC_DRAW);
-
-      const stride = fmt.stride * 4; // floats → bytes
-      let offset = 0;
-      // Map GML standard attribute names to locations 0–3.
-      const attrNames: Record<string, number> = {
-        pos2: 0, pos3: 0, normal: 1, texcoord: 2, colour: 3,
-      };
-      const prog = this._shaderCache.get(this._activeShader);
-      if (!prog) throw new Error(`vertex_submit: active shader ${this._activeShader} is not compiled`);
-      for (const attr of fmt.attrs) {
-        const locIdx = attrNames[attr.kind];
-        if (locIdx === undefined) throw new Error(`vertex_submit: unknown vertex attribute kind "${attr.kind}"`);
-        gl.enableVertexAttribArray(locIdx);
-        gl.vertexAttribPointer(locIdx, attr.size, gl.FLOAT, false, stride, offset);
-        offset += attr.size * 4;
-      }
-      gl.drawArrays(glPrim, 0, b.count);
-    } else {
-      // Canvas 2D fallback: replay as draw_primitive.
-      this.draw_primitive_begin(prim);
-      const fmt2 = fmt;
-      let fi = 0;
-      for (let vi = 0; vi < b.count; vi++) {
-        let x = 0, y = 0;
-        for (const attr of fmt2.attrs) {
-          if (attr.kind === 'pos2' || attr.kind === 'pos3') { x = b.floats[fi]!; y = b.floats[fi + 1]!; }
-          fi += attr.size;
-        }
-        this._primVerts.push({ x, y });
-      }
-      this.draw_primitive_end();
+    for (const attr of fmt.attrs) {
+      if (attr.kind !== 'pos2' && attr.kind !== 'pos3') throw new Error(`vertex_submit: vertex attribute "${attr.kind}" is not implemented`);
     }
+    this.draw_primitive_begin(prim);
+    let fi = 0;
+    for (let vi = 0; vi < b.count; vi++) {
+      const x = b.floats[fi]!, y = b.floats[fi + 1]!;
+      for (const attr of fmt.attrs) fi += attr.size;
+      this._primVerts.push({ x, y });
+    }
+    this.draw_primitive_end();
   }
   vertex_position(buf: number, x: number, y: number, _z: number = 0): void {
     const b = this._recordingVbuf("vertex", buf);
@@ -3204,7 +3030,8 @@ export class GameRuntime {
     const destBuf = this._buffer(dest);
     const slice = srcBuf.data.subarray(srcOff, srcOff + size);
     this._bufferGrow(destBuf, destOff + size);
-    if (destOff + size <= destBuf.data.length) destBuf.data.set(slice, destOff);
+    if (destOff + size > destBuf.data.length) throw new Error(`buffer_copy: ${size} bytes at ${destOff} do not fit in fixed buffer ${dest}`);
+    destBuf.data.set(slice, destOff);
   }
 
   // ---- More Steam ----
@@ -3370,7 +3197,7 @@ export class GameRuntime {
   instance_position(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): any {
     for (const inst of this._getCandidates(cls, false)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxContainsPoint(bb, x, y)) return inst;
+      if (this._bboxContainsPoint(bb, x, y)) return inst;
     }
     return -4;
   }
@@ -3453,7 +3280,7 @@ export class GameRuntime {
     if (prec) throw new Error("mp_grid_add_instances: precise (pixel mask) collision is not implemented");
     const g = this._need(this._mpGrids, "mpGrids", id);
     for (const inst of this._getCandidates(cls, false)) {
-      const bb = this._getBBox(inst); if (!bb) continue;
+      const bb = this._getBBox(inst);
       this.mp_grid_add_rectangle(id, bb.x1, bb.y1, bb.x2, bb.y2);
     }
   }
@@ -3697,11 +3524,11 @@ export class GameRuntime {
 
   instance_place_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, list: number, notme: boolean): number {
     if (!this._self) throw new Error("instance_place_list: no current instance");
-    const selfBB = this._getBBox(this._self, x, y); if (!selfBB) return 0;
+    const selfBB = this._getBBox(this._self, x, y);
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxOverlap(selfBB, bb)) { this.ds_list_add(list, inst); count++; }
+      if (this._bboxOverlap(selfBB, bb)) { this.ds_list_add(list, inst); count++; }
     }
     return count;
   }
@@ -3709,7 +3536,7 @@ export class GameRuntime {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
-      if (bb && this._bboxContainsPoint(bb, x, y)) { this.ds_list_add(list, inst); count++; }
+      if (this._bboxContainsPoint(bb, x, y)) { this.ds_list_add(list, inst); count++; }
     }
     return count;
   }
@@ -4162,6 +3989,7 @@ export class GameRuntime {
   // ---- DS grid extras ----
   ds_grid_resize(grid: number, w: number, h: number): void {
     const g = this._grid(grid);
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 0 || h < 0) throw new Error(`ds_grid_resize: invalid size ${w}x${h}`);
     const newData = new Array(w * h).fill(0);
     for (let y = 0; y < Math.min(g.h, h); y++)
       for (let x = 0; x < Math.min(g.w, w); x++)
@@ -4170,25 +3998,31 @@ export class GameRuntime {
   }
   ds_grid_set_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_set_region", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = val;
   }
   ds_grid_set_grid_region(grid: number, src: number, x1: number, y1: number, x2: number, y2: number, xpos: number, ypos: number): void {
     const g = this._grid(grid);
     const s = this._grid(src);
+    this._checkGridRegion("ds_grid_set_grid_region", src, s, x1, y1, x2, y2);
+    this._checkGridRegion("ds_grid_set_grid_region", grid, g, xpos, ypos, xpos + (x2 - x1), ypos + (y2 - y1));
     for (let dy = 0; dy <= y2 - y1; dy++)
       for (let dx = 0; dx <= x2 - x1; dx++)
         g.data[(ypos + dy) * g.w + (xpos + dx)] = s.data[(y1 + dy) * s.w + (x1 + dx)];
   }
   ds_grid_add_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_add_region", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = g.data[y * g.w + x] + val;
   }
   ds_grid_multiply_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_multiply_region", grid, g, x1, y1, x2, y2);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = g.data[y * g.w + x] * val;
   }
   ds_grid_get_max(grid: number, x1: number, y1: number, x2: number, y2: number): number {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_get_max", grid, g, x1, y1, x2, y2);
     let max = -Infinity;
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x]; if (v > max) max = v; }
     if (max === -Infinity) throw new Error("ds_grid_get_max: empty region");
@@ -4196,6 +4030,7 @@ export class GameRuntime {
   }
   ds_grid_get_min(grid: number, x1: number, y1: number, x2: number, y2: number): number {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_get_min", grid, g, x1, y1, x2, y2);
     let min = Infinity;
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x]; if (v < min) min = v; }
     if (min === Infinity) throw new Error("ds_grid_get_min: empty region");
@@ -4203,6 +4038,7 @@ export class GameRuntime {
   }
   ds_grid_get_sum(grid: number, x1: number, y1: number, x2: number, y2: number): number {
     const g = this._grid(grid);
+    this._checkGridRegion("ds_grid_get_sum", grid, g, x1, y1, x2, y2);
     let sum = 0;
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) sum += g.data[y * g.w + x];
     return sum;
@@ -4348,11 +4184,11 @@ export class GameRuntime {
   ds_grid_add_grid_region(id: number, src: number, x1: number, y1: number, x2: number, y2: number, xpos: number, ypos: number): void {
     const g = this._grid(id);
     const s = this._grid(src);
+    this._checkGridRegion("ds_grid_add_grid_region", src, s, x1, y1, x2, y2);
+    this._checkGridRegion("ds_grid_add_grid_region", id, g, xpos, ypos, xpos + (x2 - x1), ypos + (y2 - y1));
     for (let yy = y1; yy <= y2; yy++) for (let xx = x1; xx <= x2; xx++) {
       const dx = xpos + (xx - x1), dy = ypos + (yy - y1);
-      if (dx >= 0 && dx < g.w && dy >= 0 && dy < g.h && xx >= 0 && xx < s.w && yy >= 0 && yy < s.h) {
-        g.data[dy * g.w + dx] = g.data[dy * g.w + dx] + s.data[yy * s.w + xx];
-      }
+      g.data[dy * g.w + dx] = g.data[dy * g.w + dx] + s.data[yy * s.w + xx];
     }
   }
   ds_priority_delete_min(id: number): any {

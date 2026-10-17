@@ -38,7 +38,7 @@ function filenameToKey(name: string): string {
 
 function bytesToBase64(data: Uint8Array): string {
   let binary = "";
-  for (let i = 0; i < data.length; i++) binary += String.fromCharCode(data[i]);
+  for (const byte of data) binary += String.fromCharCode(byte);
   return btoa(binary);
 }
 

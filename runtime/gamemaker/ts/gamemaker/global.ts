@@ -14,10 +14,10 @@ export function createGlobalAPI(rt: GameRuntime) {
       return key in rt.global;
     },
     variable_global_get(key: string): unknown {
-      return rt.global[key];
+      return Reflect.get(rt.global, key);
     },
     variable_global_set(key: string, value: unknown): void {
-      rt.global[key] = value;
+      if (!Reflect.set(rt.global, key, value)) throw new Error(`variable_global_set: cannot set "${key}"`);
     },
   };
 }
