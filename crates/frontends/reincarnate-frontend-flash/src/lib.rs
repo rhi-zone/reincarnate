@@ -14,7 +14,6 @@ pub(crate) mod translate;
 use std::fs;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::Module;
 use reincarnate_core::pipeline::{Frontend, FrontendInput, FrontendOutput};
 use reincarnate_core::project::EngineOrigin;
 
@@ -45,6 +44,9 @@ impl Frontend for FlashFrontend {
             file: input.source.clone(),
             message,
         };
+        // The header carries the stage size and frame rate, which the IR has
+        // no place for. They are never dropped silently.
+        header_unrepresented(&swf.header).map_err(translate_err)?;
         // Every tag is either consumed below, judged irrelevant, or an error.
         let document_class = check_tags(&swf.tags).map_err(translate_err)?;
 
@@ -52,6 +54,7 @@ impl Frontend for FlashFrontend {
         let assets = assets::extract_assets(&swf.tags).map_err(translate_err)?;
 
         // Extract ABC bytecode from DoAbc / DoAbc2 tags.
+        let mut abcs = Vec::new();
         for (tag_idx, tag) in swf.tags.iter().enumerate() {
             let abc_data = match tag {
                 swf::Tag::DoAbc(data) => Some((*data, format!("abc{tag_idx}"))),
@@ -73,16 +76,29 @@ impl Frontend for FlashFrontend {
                     file: input.source.clone(),
                     message: format!("ABC parsing failed in tag {tag_idx}: {e}"),
                 })?;
-
-                let module =
-                    class::translate_abc_to_module(&abc, &module_name, document_class.as_deref())
-                        .map_err(|e| CoreError::Translate {
-                        file: input.source.clone(),
-                        message: format!("{module_name}: {e}"),
-                    })?;
-
-                modules.push(module);
+                abcs.push((module_name, abc));
             }
+        }
+
+        // Every class the SWF defines; a reference to any other class names
+        // one outside the program.
+        let mut program_classes = std::collections::HashSet::new();
+        for (module_name, abc) in &abcs {
+            program_classes.extend(
+                class::defined_classes(abc)
+                    .map_err(|e| translate_err(format!("{module_name}: {e}")))?,
+            );
+        }
+
+        for (module_name, abc) in &abcs {
+            let module = class::translate_abc_to_module(
+                abc,
+                module_name,
+                document_class.as_deref(),
+                &program_classes,
+            )
+            .map_err(|e| translate_err(format!("{module_name}: {e}")))?;
+            modules.push(module);
         }
 
         if document_class.is_some() && modules.iter().all(|m| m.entry_point.is_none()) {
@@ -91,7 +107,6 @@ impl Frontend for FlashFrontend {
                 document_class.as_deref().unwrap_or_default()
             )));
         }
-        check_external_references(&modules).map_err(translate_err)?;
 
         Ok(FrontendOutput {
             modules,
@@ -102,41 +117,14 @@ impl Frontend for FlashFrontend {
     }
 }
 
-/// The qualified name of a class as `ClassDef.super_class` and
-/// `ClassDef.interfaces` spell it.
-fn reference_name(namespace: &[String], name: &str) -> String {
-    if namespace.is_empty() {
-        name.to_string()
-    } else {
-        format!("{}::{name}", namespace.join("."))
-    }
-}
-
-/// Fail on a package-qualified superclass or interface that no ABC in the
-/// SWF defines.
-///
-/// Such a class comes from outside the program (the Flash Player API). The IR
-/// names an external type only through `ExternalImport`, whose `module_path`
-/// is a location in a target's runtime layout, which a frontend must not
-/// know, so the reference cannot be expressed.
-fn check_external_references(modules: &[Module]) -> Result<(), String> {
-    let defined: std::collections::HashSet<String> = modules
-        .iter()
-        .flat_map(|m| m.classes.iter())
-        .map(|c| reference_name(&c.namespace, &c.name))
-        .collect();
-    for class in modules.iter().flat_map(|m| m.classes.iter()) {
-        let referenced = class.super_class.iter().chain(class.interfaces.iter());
-        for name in referenced {
-            if name.contains("::") && !defined.contains(name) {
-                return Err(format!(
-                    "class `{}` references external class `{name}`; an external type has no target-neutral IR reference",
-                    reference_name(&class.namespace, &class.name)
-                ));
-            }
-        }
-    }
-    Ok(())
+/// The SWF header (stage size, frame rate) is not represented in the IR, so a
+/// file carrying one cannot be translated faithfully.
+fn header_unrepresented(header: &swf::HeaderExt) -> Result<(), String> {
+    Err(format!(
+        "the SWF header (stage {:?}, {} frames per second) has no IR representation",
+        header.stage_size(),
+        header.frame_rate()
+    ))
 }
 
 /// The variant name of a tag, for error messages.

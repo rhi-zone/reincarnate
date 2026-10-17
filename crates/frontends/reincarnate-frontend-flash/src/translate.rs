@@ -8,17 +8,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Constant, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
+    BlockId, Constant, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
 };
-use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op, TraitKind};
+use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op};
 
 use crate::abc::{
     offset_to_index_map, parse_bytecode, resolve_branch_target, resolve_switch_target, LocatedOp,
 };
 use crate::class::convert_default_value;
-use crate::multiname::{
-    classify_multiname, pool_string, resolve_multiname_index, resolve_type, MultinameKind,
-};
+use crate::multiname::{classify_multiname, pool_string, resolve_type, MultinameKind};
 use crate::scope::ScopeStack;
 
 /// Reject method flags whose behaviour the translation does not implement.
@@ -45,6 +43,7 @@ pub fn translate_method_body(
     param_names: &[Option<String>],
     has_self: bool,
     inner_functions: &mut Vec<Function>,
+    program_classes: &HashSet<String>,
 ) -> Result<Function, String> {
     if !body.exceptions.is_empty() {
         return Err(format!(
@@ -138,69 +137,18 @@ pub fn translate_method_body(
     // Track block params we've already created for merge points (op_idx → Vec<ValueId>).
     let mut block_param_values: HashMap<usize, Vec<ValueId>> = HashMap::new();
 
-    // Map activation object slot IDs to their real variable names from body traits.
-    // AVM2 MethodBody.traits maps slot IDs to variable names for activation objects.
-    let mut activation_slot_names: HashMap<u32, String> = HashMap::new();
-    for t in &body.traits {
-        let slot_id = match &t.kind {
-            TraitKind::Slot {
-                slot_id,
-                value: None,
-                ..
-            }
-            | TraitKind::Const {
-                slot_id,
-                value: None,
-                ..
-            } => *slot_id,
-            TraitKind::Slot { .. } | TraitKind::Const { .. } => {
-                return Err(format!(
-                    "{func_name}: an activation slot with an initial value has no IR representation"
-                ));
-            }
-            TraitKind::Method { .. }
-            | TraitKind::Getter { .. }
-            | TraitKind::Setter { .. }
-            | TraitKind::Class { .. }
-            | TraitKind::Function { .. } => {
-                return Err(format!(
-                    "{func_name}: a method body trait that is not a slot or const has no IR representation"
-                ));
-            }
-        };
-        let name = resolve_multiname_index(&abc.constant_pool, &t.name)?;
-        if activation_slot_names.insert(slot_id, name).is_some() {
-            return Err(format!(
-                "{func_name}: activation slot id {slot_id} is declared twice"
-            ));
-        }
+    // A method body trait is a slot of the activation object. An AVM2 slot
+    // without an initial value holds its type's default (NaN for Number,
+    // null for String and objects, undefined for `*`, 0 / false), which would
+    // have to be computed and stored; a slot with an initial value has no IR
+    // form either. Neither is represented.
+    if let Some(t) = body.traits.first() {
+        return Err(format!(
+            "{func_name}: the method body declares {} activation slot trait(s) (first: {:?}); their type defaults and initial values are not represented",
+            body.traits.len(),
+            t.kind
+        ));
     }
-
-    // Only emit Alloc per activation slot for functions WITHOUT closures.
-    // Functions with closures (NewFunction opcodes) still need the activation
-    // object on the scope chain so that closures can access outer-scope
-    // variables via GetScopeObject + GetProperty.  Without MakeClosure
-    // captures, there's no way to connect allocs to closure scope access.
-    let has_closures = ops
-        .iter()
-        .any(|loc| matches!(&loc.op, Op::NewFunction { .. }));
-    let activation_allocs: HashMap<u32, ValueId> = if !has_closures {
-        activation_slot_names
-            .iter()
-            .map(|(&slot_id, name)| {
-                let ty = fb.fresh_var();
-                let alloc = fb.alloc(ty);
-                fb.name_value(alloc, name.clone());
-                (slot_id, alloc)
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    // Track the ValueId produced by NewActivation so that GetSlot/SetSlot on
-    // the activation object can be redirected to Load/Store on individual allocs.
-    // Only active when activation_allocs is non-empty (no closures).
-    let mut activation_vid: Option<ValueId> = None;
 
     let mut current_block_start: usize = 0;
 
@@ -250,9 +198,7 @@ pub fn translate_method_body(
             num_params,
             func_name,
             inner_functions,
-            &activation_slot_names,
-            &activation_allocs,
-            &mut activation_vid,
+            program_classes,
         )
         .map_err(|e| format!("{func_name}: {e}"))?;
     }
@@ -462,9 +408,7 @@ fn translate_op(
     num_params: usize,
     func_name: &str,
     inner_functions: &mut Vec<Function>,
-    activation_slot_names: &HashMap<u32, String>,
-    activation_allocs: &HashMap<u32, ValueId>,
-    activation_vid: &mut Option<ValueId>,
+    program_classes: &HashSet<String>,
 ) -> Result<(), String> {
     let pool = &abc.constant_pool;
     let loc = &ops[op_idx];
@@ -555,11 +499,10 @@ fn translate_op(
             ));
         }
         Op::AddI => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = to_int32(fb, a);
-            let b = to_int32(fb, b);
-            let v = fb.add(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::Subtract => {
             // AVM2 `subtract` applies ToNumber to both operands (same
@@ -572,11 +515,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::SubtractI => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = to_int32(fb, a);
-            let b = to_int32(fb, b);
-            let v = fb.sub(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::Multiply => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
@@ -586,11 +528,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::MultiplyI => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let a = to_int32(fb, a);
-            let b = to_int32(fb, b);
-            let v = fb.mul(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::Divide => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
@@ -613,10 +554,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::NegateI => {
-            let a = pop1(stack, loc)?;
-            let a = to_int32(fb, a);
-            let v = fb.neg(a);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::Increment => {
             let a = pop1(stack, loc)?;
@@ -626,11 +567,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::IncrementI => {
-            let a = pop1(stack, loc)?;
-            let a = to_int32(fb, a);
-            let one = fb.const_int(1, 64);
-            let v = fb.add(a, one);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::Decrement => {
             let a = pop1(stack, loc)?;
@@ -640,11 +580,10 @@ fn translate_op(
             stack.push(v);
         }
         Op::DecrementI => {
-            let a = pop1(stack, loc)?;
-            let a = to_int32(fb, a);
-            let one = fb.const_int(1, 64);
-            let v = fb.sub(a, one);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::IncLocal { index } => {
             let idx = *index as usize;
@@ -657,16 +596,11 @@ fn translate_op(
             let inc = fb.add(val, one);
             fb.store(locals[idx], inc);
         }
-        Op::IncLocalI { index } => {
-            let idx = *index as usize;
-            check_local(locals, idx, loc)?;
-
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
-            let val = to_int32(fb, val);
-            let one = fb.const_int(1, 64);
-            let inc = fb.add(val, one);
-            fb.store(locals[idx], inc);
+        Op::IncLocalI { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
         Op::DecLocal { index } => {
             let idx = *index as usize;
@@ -679,59 +613,54 @@ fn translate_op(
             let dec = fb.sub(val, one);
             fb.store(locals[idx], dec);
         }
-        Op::DecLocalI { index } => {
-            let idx = *index as usize;
-            check_local(locals, idx, loc)?;
-
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
-            let val = to_int32(fb, val);
-            let one = fb.const_int(1, 64);
-            let dec = fb.sub(val, one);
-            fb.store(locals[idx], dec);
+        Op::DecLocalI { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 `_i` arithmetic applies ToInt32 to its operands, which the IR has no operation for (a nullable cast is not ToInt32)",
+            ));
         }
 
         // ====================================================================
         // Bitwise
         // ====================================================================
         Op::BitAnd => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
-            let v = fb.bit_and(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         Op::BitOr => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
-            let v = fb.bit_or(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         Op::BitXor => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
-            let v = fb.bit_xor(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         Op::BitNot => {
-            let a = pop1(stack, loc)?;
-            let a = to_int32(fb, a);
-            let v = fb.bit_not(a);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         // The shift builtins take the count already reduced to its low five
         // bits by the builtin itself, so converting both operands with
         // ToInt32 is exactly `ToInt32(a) << (ToUint32(b) & 0x1F)`.
         Op::LShift => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
-            let v = fb.shl(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         Op::RShift => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let (a, b) = (to_int32(fb, a), to_int32(fb, b));
-            let v = fb.shr(a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 bitwise and shift operators apply ToInt32 (and ToUint32 for shift counts) to their operands, which the IR has no operation for",
+            ));
         }
         Op::URShift => {
             return Err(unrepresentable(
@@ -756,30 +685,34 @@ fn translate_op(
             ));
         }
         Op::LessThan => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let v = fb.cmp(CmpKind::Lt, a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
         Op::LessEquals => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let v = fb.cmp(CmpKind::Le, a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
         Op::GreaterThan => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let v = fb.cmp(CmpKind::Gt, a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
         Op::GreaterEquals => {
-            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            let v = fb.cmp(CmpKind::Ge, a, b);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
         Op::Not => {
-            let a = pop1(stack, loc)?;
-            let a = fb.coerce(a, Type::Bool);
-            let v = fb.not(a);
-            stack.push(v);
+            return Err(unrepresentable(
+                loc,
+                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
+            ));
         }
 
         // ====================================================================
@@ -821,14 +754,14 @@ fn translate_op(
         }
         Op::Coerce { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, loc)?;
+            let ty = typed_operand(pool, index, program_classes, loc)?;
             let v = fb.coerce(a, ty);
             stack.push(v);
         }
 
         Op::IsType { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, loc)?;
+            let ty = typed_operand(pool, index, program_classes, loc)?;
             let v = fb.type_check(a, ty);
             stack.push(v);
         }
@@ -840,7 +773,7 @@ fn translate_op(
         }
         Op::AsType { type_name } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, type_name, loc)?;
+            let ty = typed_operand(pool, type_name, program_classes, loc)?;
             let v = fb.cast(a, ty);
             stack.push(v);
         }
@@ -956,48 +889,11 @@ fn translate_op(
             );
             stack.push(v);
         }
-        Op::GetSlot { index } => {
-            let obj = pop1(stack, loc)?;
-            let ty = fb.fresh_var();
-            if *activation_vid != Some(obj) {
-                return Err(unrepresentable(
-                    loc,
-                    "slot ids are only resolved on the method's activation object",
-                ));
-            }
-            if activation_allocs.is_empty() {
-                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not a trait of the activation object")
-                })?;
-                let v = fb.get_field(obj, slot_name, ty);
-                stack.push(v);
-            } else {
-                let alloc = activation_allocs.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not a trait of the activation object")
-                })?;
-                let v = fb.load(*alloc, ty);
-                stack.push(v);
-            }
-        }
-        Op::SetSlot { index } => {
-            let (val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
-            if *activation_vid != Some(obj) {
-                return Err(unrepresentable(
-                    loc,
-                    "slot ids are only resolved on the method's activation object",
-                ));
-            }
-            if activation_allocs.is_empty() {
-                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not a trait of the activation object")
-                })?;
-                fb.set_field(obj, slot_name, val);
-            } else {
-                let alloc = activation_allocs.get(index).ok_or_else(|| {
-                    unrepresentable(loc, "slot id is not a trait of the activation object")
-                })?;
-                fb.store(*alloc, val);
-            }
+        Op::GetSlot { .. } | Op::SetSlot { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "slot ids resolve through slot traits, whose type defaults and initial values are not represented",
+            ));
         }
         Op::GetGlobalSlot { .. } => {
             return Err(unrepresentable(
@@ -1033,46 +929,21 @@ fn translate_op(
             };
             fb.system_call("Flash.Class", "setSuper", &[obj, name_val, val], Type::Void);
         }
-        Op::GetLex { index } => {
-            // GetLex is always statically named (AVM2 spec: no runtime multinames).
-            let name = resolve_multiname_index(pool, index)?;
-            let name_val = fb.const_string(&name);
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Scope", "findPropStrict", &[name_val], ty);
-            let ty = fb.fresh_var();
-            let result = fb.get_field(v, &name, ty);
-            stack.push(result);
+        Op::GetLex { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "the scope-chain lookup is not resolved to a binding, and it may name a class defined outside the program",
+            ));
         }
 
         // ====================================================================
         // Find property (scope chain)
         // ====================================================================
-        Op::FindProperty { index } => {
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let name_val = match prop {
-                PropertyAccess::Named(name) => fb.const_string(&name),
-                PropertyAccess::Indexed(idx) => idx,
-            };
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Scope", "findProperty", &[name_val], ty);
-            stack.push(v);
-        }
-        Op::FindPropStrict { index } => {
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let name_val = match prop {
-                PropertyAccess::Named(ref name) => fb.const_string(name),
-                PropertyAccess::Indexed(idx) => idx,
-            };
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Scope", "findPropStrict", &[name_val], ty);
-            stack.push(v);
-        }
-        Op::FindDef { index } => {
-            let name = resolve_multiname_index(pool, index)?;
-            let name_val = fb.const_string(&name);
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Scope", "findDef", &[name_val], ty);
-            stack.push(v);
+        Op::FindProperty { .. } | Op::FindPropStrict { .. } | Op::FindDef { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "the scope-chain lookup is not resolved to a binding, and it may name a class defined outside the program",
+            ));
         }
 
         // ====================================================================
@@ -1085,11 +956,6 @@ fn translate_op(
             let obj = pop1(stack, loc)?;
             let ty = fb.fresh_var();
             match prop {
-                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                    let method = name.rsplit("::").next().unwrap_or(name);
-                    let v = fb.system_call("Flash.Utils", method, &args, ty);
-                    stack.push(v);
-                }
                 PropertyAccess::Named(name) => {
                     let v = fb.call_method(obj, &name, &args, ty);
                     stack.push(v);
@@ -1108,10 +974,6 @@ fn translate_op(
             let prop = resolve_property(pool, index, stack, loc)?;
             let obj = pop1(stack, loc)?;
             match prop {
-                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                    let method = name.rsplit("::").next().unwrap_or(name);
-                    fb.system_call("Flash.Utils", method, &args, Type::Void);
-                }
                 PropertyAccess::Named(name) => {
                     fb.call_method(obj, &name, &args, Type::Void);
                 }
@@ -1129,11 +991,6 @@ fn translate_op(
             let obj = pop1(stack, loc)?;
             let ty = fb.fresh_var();
             match prop {
-                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                    let method = name.rsplit("::").next().unwrap_or(name);
-                    let v = fb.system_call("Flash.Utils", method, &args, ty);
-                    stack.push(v);
-                }
                 PropertyAccess::Named(name) => {
                     let v = fb.call_method(obj, &name, &args, ty);
                     stack.push(v);
@@ -1258,12 +1115,6 @@ fn translate_op(
             // (PushScope/GetScopeObject/GetProperty) still works.
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Scope", "newActivation", &[], ty);
-            if activation_vid.replace(v).is_some() {
-                return Err(unrepresentable(
-                    loc,
-                    "a second activation object in one method is not tracked",
-                ));
-            }
             stack.push(v);
         }
         Op::NewFunction { index } => {
@@ -1287,7 +1138,7 @@ fn translate_op(
             let mut closure_param_names: Vec<Option<String>> = vec![None];
             let mut closure_defaults: Vec<Option<Constant>> = vec![None];
             for param in &closure_method.params {
-                closure_params.push(resolve_type(pool, &param.kind)?);
+                closure_params.push(resolve_type(pool, &param.kind, program_classes)?);
                 closure_param_names.push(None);
                 closure_defaults.push(
                     param
@@ -1300,7 +1151,7 @@ fn translate_op(
             while closure_defaults.last() == Some(&None) {
                 closure_defaults.pop();
             }
-            let closure_return = resolve_type(pool, &closure_method.return_type)?;
+            let closure_return = resolve_type(pool, &closure_method.return_type, program_classes)?;
             let has_rest = closure_method.flags.contains(MethodFlags::NEED_REST);
             if has_rest {
                 closure_params.push(Type::Array(Box::new(fb.fresh_var())));
@@ -1320,6 +1171,7 @@ fn translate_op(
                 &closure_param_names,
                 true,
                 inner_functions,
+                program_classes,
             )?;
             inner_functions.push(func);
 
@@ -1337,15 +1189,11 @@ fn translate_op(
             let v = fb.system_call("Flash.Exception", "newCatchScope", &[idx_val], ty);
             stack.push(v);
         }
-        Op::ApplyType { num_types } => {
-            let n = *num_types as usize;
-            let type_args = pop_n(stack, n, loc)?;
-            let base = pop1(stack, loc)?;
-            let mut args = vec![base];
-            args.extend(type_args);
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Object", "applyType", &args, ty);
-            stack.push(v);
+        Op::ApplyType { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "generic type instantiation (`Vector.<T>`) has no IR representation",
+            ));
         }
 
         Op::Jump { offset } => {
@@ -1355,34 +1203,17 @@ fn translate_op(
                 prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
             fb.br(target_block, &args);
         }
-        Op::IfTrue { offset } => {
-            emit_conditional_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-                |fb, val| fb.coerce(val, Type::Bool),
-            )?;
+        Op::IfTrue { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
+            ));
         }
-        Op::IfFalse { offset } => {
-            emit_conditional_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-                |fb, val| {
-                    let b = fb.coerce(val, Type::Bool);
-                    fb.not(b)
-                },
-            )?;
+        Op::IfFalse { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 applies ToBoolean to this operand, which the IR has no operation for",
+            ));
         }
         Op::IfEq { .. } | Op::IfNe { .. } => {
             return Err(unrepresentable(
@@ -1390,57 +1221,29 @@ fn translate_op(
                 "AVM2 equality is abstract (type-converting) equality and the IR has no such comparison",
             ));
         }
-        Op::IfLt { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Lt,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
+        Op::IfLt { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
-        Op::IfLe { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Le,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
+        Op::IfLe { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
-        Op::IfGt { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Gt,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
+        Op::IfGt { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
-        Op::IfGe { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Ge,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            )?;
+        Op::IfGe { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "AVM2 relational comparison is the abstract relational comparison (ToPrimitive, string versus number conversion, NaN and undefined give false) and the IR's ordered comparison has no documented contract for dynamic values",
+            ));
         }
         Op::IfStrictEq { .. } => {
             return Err(unrepresentable(
@@ -1706,12 +1509,6 @@ fn translate_op(
 const STORE_OPERAND_ORDER: &str =
     "the operand order of the domain-memory store (value and address) is not verified against the AVM2 specification";
 
-/// ToInt32 of an operand, the conversion AVM2 applies to bitwise and `_i`
-/// operands: the same explicit coercion `convert_i` performs.
-fn to_int32(fb: &mut FunctionBuilder, value: ValueId) -> ValueId {
-    fb.coerce(value, Type::Int(32))
-}
-
 /// Pop one value from the operand stack; underflow is a translation error.
 fn pop1(stack: &mut Vec<ValueId>, loc: &LocatedOp) -> Result<ValueId, String> {
     stack.pop().ok_or_else(|| {
@@ -1800,9 +1597,10 @@ fn is_untyped(ty: &Type) -> bool {
 fn typed_operand(
     pool: &swf::avm2::types::ConstantPool,
     index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
+    program_classes: &HashSet<String>,
     loc: &LocatedOp,
 ) -> Result<Type, String> {
-    let ty = resolve_type(pool, index)?;
+    let ty = resolve_type(pool, index, program_classes)?;
     if is_untyped(&ty) {
         return Err(unrepresentable(
             loc,
@@ -1821,8 +1619,16 @@ fn branch_target(
     offset: i32,
     loc: &LocatedOp,
 ) -> Result<(usize, BlockId), String> {
-    let target_idx = resolve_branch_target(ops, offset_map, op_idx, offset)
-        .ok_or_else(|| unrepresentable(loc, "branch target is not an instruction boundary"))?;
+    let target_idx = resolve_branch_target(ops, offset_map, op_idx, offset).ok_or_else(|| {
+        if op_idx + 1 >= ops.len() {
+            unrepresentable(
+                loc,
+                "branch is the last instruction, so there is no next instruction to base its relative offset on",
+            )
+        } else {
+            unrepresentable(loc, "branch target is not an instruction boundary")
+        }
+    })?;
     let block = *block_map
         .get(&target_idx)
         .ok_or_else(|| unrepresentable(loc, "branch target has no block"))?;
@@ -1844,90 +1650,6 @@ fn switch_target(
         .get(&target_idx)
         .ok_or_else(|| unrepresentable(loc, "switch target has no block"))?;
     Ok((target_idx, block))
-}
-
-/// Emit the two-way branch of a conditional jump: taken -> target, not taken
-/// -> the next instruction.
-#[allow(clippy::too_many_arguments)]
-fn emit_branch_on(
-    fb: &mut FunctionBuilder,
-    ops: &[LocatedOp],
-    op_idx: usize,
-    offset: i32,
-    offset_map: &HashMap<usize, usize>,
-    block_map: &HashMap<usize, BlockId>,
-    stack: &[ValueId],
-    block_param_values: &mut HashMap<usize, Vec<ValueId>>,
-    cond: ValueId,
-) -> Result<(), String> {
-    let loc = &ops[op_idx];
-    let (target_idx, then_block) = branch_target(ops, offset_map, block_map, op_idx, offset, loc)?;
-    let fallthrough_idx = op_idx + 1;
-    let else_block = *block_map.get(&fallthrough_idx).ok_or_else(|| {
-        unrepresentable(loc, "conditional branch has no fall-through instruction")
-    })?;
-    let then_args = prepare_branch_args(fb, stack, then_block, target_idx, block_param_values)?;
-    let else_args =
-        prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values)?;
-    fb.br_if(cond, then_block, &then_args, else_block, &else_args);
-    Ok(())
-}
-
-/// Emit a conditional branch from a single boolean value on the stack.
-#[allow(clippy::too_many_arguments)]
-fn emit_conditional_branch(
-    fb: &mut FunctionBuilder,
-    ops: &[LocatedOp],
-    op_idx: usize,
-    offset: i32,
-    offset_map: &HashMap<usize, usize>,
-    block_map: &HashMap<usize, BlockId>,
-    stack: &mut Vec<ValueId>,
-    block_param_values: &mut HashMap<usize, Vec<ValueId>>,
-    transform: impl FnOnce(&mut FunctionBuilder, ValueId) -> ValueId,
-) -> Result<(), String> {
-    let cond = pop1(stack, &ops[op_idx])?;
-    let cond = transform(fb, cond);
-    emit_branch_on(
-        fb,
-        ops,
-        op_idx,
-        offset,
-        offset_map,
-        block_map,
-        stack,
-        block_param_values,
-        cond,
-    )
-}
-
-/// Emit a conditional branch from a comparison of two stack values.
-#[allow(clippy::too_many_arguments)]
-fn emit_comparison_branch(
-    fb: &mut FunctionBuilder,
-    ops: &[LocatedOp],
-    op_idx: usize,
-    offset: i32,
-    cmp_kind: CmpKind,
-    offset_map: &HashMap<usize, usize>,
-    block_map: &HashMap<usize, BlockId>,
-    stack: &mut Vec<ValueId>,
-    block_param_values: &mut HashMap<usize, Vec<ValueId>>,
-) -> Result<(), String> {
-    let loc = &ops[op_idx];
-    let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
-    let cond = fb.cmp(cmp_kind, a, b);
-    emit_branch_on(
-        fb,
-        ops,
-        op_idx,
-        offset,
-        offset_map,
-        block_map,
-        stack,
-        block_param_values,
-        cond,
-    )
 }
 
 #[cfg(test)]
@@ -1990,8 +1712,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("return"), "expected return in:\n{output}");
     }
@@ -2025,8 +1756,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "answer", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "answer",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("const 42"),
@@ -2044,8 +1784,17 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "add_test", sig, &[], false, &mut vec![])
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "add_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("add"), "unexpected error: {err}");
     }
 
@@ -2058,8 +1807,17 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "underflow", sig, &[], false, &mut vec![])
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "underflow",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("underflow"), "unexpected error: {err}");
     }
 
@@ -2093,8 +1851,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "local_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "local_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("store"), "expected store in:\n{output}");
         assert!(output.contains("load"), "expected load in:\n{output}");
@@ -2145,61 +1912,26 @@ mod tests {
     }
 
     #[test]
-    fn translate_iffalse_branch() {
-        let code = vec![
-            0x24, 1, // pushbyte 1
-            0x12, 0x03, 0x00, 0x00, // iffalse +3
-            0x24, 10,   // pushbyte 10
-            0x48, // returnvalue
-            0x24, 20,   // pushbyte 20
-            0x48, // returnvalue
-        ];
-        let (abc, body) = build_abc(empty_pool(), code, 1, 1);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
-            ..Default::default()
-        };
-
-        let func = translate_method_body(&abc, &body, "branch_test", sig, &[], false, &mut vec![])
-            .unwrap();
-        let output = format!("{func}");
-        assert!(output.contains("br_if"), "expected br_if in:\n{output}");
-        assert!(
-            output.contains("not "),
-            "expected not (iffalse negates) in:\n{output}"
+    fn iffalse_is_rejected() {
+        // pushbyte 1, iffalse +3, pushbyte 10, returnvalue, pushbyte 20, returnvalue
+        let err = translate_err(
+            vec![
+                0x24, 1, 0x12, 0x03, 0x00, 0x00, 0x24, 10, 0x48, 0x24, 20, 0x48,
+            ],
+            1,
         );
-        assert!(
-            output.contains("const 10"),
-            "expected const 10 in:\n{output}"
-        );
-        assert!(
-            output.contains("const 20"),
-            "expected const 20 in:\n{output}"
-        );
+        assert!(err.contains("ToBoolean"), "unexpected error: {err}");
     }
 
     #[test]
-    fn translate_iftrue_branch() {
-        let code = vec![
-            0x24, 1, 0x11, 0x03, 0x00, 0x00, // iftrue +3
-            0x24, 10, 0x48, 0x24, 20, 0x48,
-        ];
-        let (abc, body) = build_abc(empty_pool(), code, 1, 1);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
-            ..Default::default()
-        };
-
-        let func = translate_method_body(&abc, &body, "iftrue_test", sig, &[], false, &mut vec![])
-            .unwrap();
-        let output = format!("{func}");
-        assert!(output.contains("br_if"), "expected br_if in:\n{output}");
-        assert!(
-            !output.contains("not "),
-            "iftrue should not negate; found not in:\n{output}"
+    fn iftrue_is_rejected() {
+        let err = translate_err(
+            vec![
+                0x24, 1, 0x11, 0x03, 0x00, 0x00, 0x24, 10, 0x48, 0x24, 20, 0x48,
+            ],
+            1,
         );
+        assert!(err.contains("ToBoolean"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2220,8 +1952,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "prop_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "prop_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("set_field"),
@@ -2253,8 +1994,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "call_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "call_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("call_method"),
@@ -2282,8 +2032,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "array_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "array_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("array_init"),
@@ -2311,8 +2070,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "obj_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "obj_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("syscall \"Flash.Object\".\"newObject\""),
@@ -2354,6 +2122,7 @@ mod tests {
             &[],
             false,
             &mut vec![],
+            &HashSet::new(),
         )
         .unwrap();
         let output_bool = format!("{func_bool}");
@@ -2371,6 +2140,7 @@ mod tests {
             &[],
             false,
             &mut vec![],
+            &HashSet::new(),
         )
         .unwrap();
         let output_i32 = format!("{func_i32}");
@@ -2395,8 +2165,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "str_test", sig, &[], false, &mut vec![]).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "str_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("\"hello\""),
@@ -2420,8 +2199,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(&abc, &body, "double_test", sig, &[], false, &mut vec![])
-            .unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "double_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("2.75"), "expected const 2.75 in:\n{output}");
     }
@@ -2444,9 +2232,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "dup_swap_test", sig, &[], false, &mut vec![])
-                .unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "dup_swap_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("mul "), "expected mul in:\n{output}");
         assert!(output.contains("sub "), "expected sub in:\n{output}");
@@ -2460,7 +2256,17 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        translate_method_body(&abc, &body, "err_test", sig, &[], false, &mut vec![]).unwrap_err()
+        translate_method_body(
+            &abc,
+            &body,
+            "err_test",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap_err()
     }
 
     #[test]
@@ -2515,26 +2321,38 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let err =
-            translate_method_body(&abc, &body, "dbg", sig, &[], false, &mut vec![]).unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "dbg",
+            sig,
+            &[],
+            false,
+            &mut vec![],
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("out of range"), "unexpected error: {err}");
     }
 
     #[test]
-    fn bitand_converts_operands_with_toint32() {
-        // pushdouble 1.5, pushbyte 3, bitand, returnvalue
-        let mut pool = empty_pool();
-        pool.doubles.push(1.5);
-        let (abc, body) = build_abc(pool, vec![0x2F, 1, 0x24, 3, 0xA8, 0x48], 1, 2);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Int(32),
-            ..Default::default()
-        };
-        let func =
-            translate_method_body(&abc, &body, "bitand", sig, &[], false, &mut vec![]).unwrap();
-        let output = format!("{func}");
-        assert_eq!(output.matches("coerce").count(), 2, "in:\n{output}");
-        assert!(output.contains("bitand v3, v4"), "in:\n{output}");
+    fn bitand_is_rejected() {
+        // pushbyte 1, pushbyte 3, bitand, returnvalue
+        let err = translate_err(vec![0x24, 1, 0x24, 3, 0xA8, 0x48], 1);
+        assert!(err.contains("ToInt32"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn relational_compare_is_rejected() {
+        // pushbyte 1, pushbyte 2, lessthan, returnvalue
+        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xAD, 0x48], 1);
+        assert!(err.contains("relational"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn add_i_is_rejected() {
+        // pushbyte 1, pushbyte 2, add_i, returnvalue
+        let err = translate_err(vec![0x24, 1, 0x24, 2, 0xC5, 0x48], 1);
+        assert!(err.contains("ToInt32"), "unexpected error: {err}");
     }
 }

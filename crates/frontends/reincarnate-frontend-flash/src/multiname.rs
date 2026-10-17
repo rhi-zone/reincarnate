@@ -1,5 +1,7 @@
 //! Multiname and namespace resolution from AVM2 constant pools.
 
+use std::collections::HashSet;
+
 use swf::avm2::types::{ConstantPool, Index, Multiname, Namespace};
 
 /// A resolved name from an AVM2 multiname.
@@ -150,12 +152,26 @@ fn qualify(ns_str: String, name_str: String) -> String {
     }
 }
 
-/// Resolve a multiname to a string suitable for IR names.
+/// A class is named by a package namespace; every other namespace kind names
+/// a member (private, protected, custom) or an internal-scoped binding, and
+/// resolving it to a string would flatten the kind away.
+fn class_namespace<'a>(ns: &'a Namespace, name: &str) -> Result<&'a Namespace, String> {
+    match ns {
+        Namespace::Package(_) | Namespace::PackageInternal(_) => Ok(ns),
+        other => Err(format!(
+            "`{name}` is in a {:?} namespace; only a package namespace names a class, and the namespace kind would be flattened into the name",
+            namespace_kind(other)
+        )),
+    }
+}
+
+/// Resolve a class-naming multiname to a string suitable for IR names.
 pub fn resolve_multiname(pool: &ConstantPool, mn: &Multiname) -> Result<ResolvedName, String> {
     match mn {
         Multiname::QName { namespace, name } => {
             let name_str = pool_string(pool, name)?;
-            let ns_str = resolve_namespace(pool, pool_namespace(pool, namespace)?)?;
+            let ns = class_namespace(pool_namespace(pool, namespace)?, &name_str)?;
+            let ns_str = resolve_namespace(pool, ns)?;
             Ok(ResolvedName::Static(qualify(ns_str, name_str)))
         }
         Multiname::QNameA { .. } | Multiname::MultinameA { .. } | Multiname::MultinameLA { .. } => {
@@ -174,40 +190,21 @@ pub fn resolve_multiname(pool: &ConstantPool, mn: &Multiname) -> Result<Resolved
             name,
         } => {
             let name_str = pool_string(pool, name)?;
-            let ns_str = resolve_namespace(pool, single_namespace(pool, namespace_set)?)?;
+            let ns = class_namespace(single_namespace(pool, namespace_set)?, &name_str)?;
+            let ns_str = resolve_namespace(pool, ns)?;
             Ok(ResolvedName::Static(qualify(ns_str, name_str)))
         }
         Multiname::MultinameL { .. } => Ok(ResolvedName::RuntimeLate),
-        Multiname::TypeName {
-            base_type,
-            parameters,
-        } => {
-            let static_name = |idx: &Index<Multiname>| -> Result<String, String> {
-                match resolve_multiname(pool, pool_multiname(pool, idx)?)? {
-                    ResolvedName::Static(s) => Ok(s),
-                    _ => Err("a generic type argument is a runtime multiname".to_string()),
-                }
-            };
-            let base = static_name(base_type)?;
-            let params = parameters
-                .iter()
-                .map(static_name)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ResolvedName::Static(format!(
-                "{}.<{}>",
-                base,
-                params.join(", ")
-            )))
+        Multiname::TypeName { .. } => {
+            Err("generic type instantiations (`Vector.<T>`) have no IR representation".to_string())
         }
     }
 }
 
-/// Resolve a multiname index to a static string. A runtime multiname, the
-/// any-name wildcard or a bad index is an error.
-pub fn resolve_multiname_index(
-    pool: &ConstantPool,
-    index: &Index<Multiname>,
-) -> Result<String, String> {
+/// Resolve a class-naming multiname index to a static string. A runtime
+/// multiname, a non-package namespace, the any-name wildcard or a bad index is
+/// an error.
+pub fn resolve_class_ref(pool: &ConstantPool, index: &Index<Multiname>) -> Result<String, String> {
     match resolve_multiname(pool, pool_multiname(pool, index)?)? {
         ResolvedName::Static(s) => Ok(s),
         ResolvedName::RuntimeQualified | ResolvedName::RuntimeLate => Err(format!(
@@ -230,6 +227,31 @@ pub enum MultinameKind {
     RuntimeBoth,
 }
 
+/// The name of a member accessed through a multiname.
+///
+/// Member definitions are named without their namespace, so a reference is
+/// only equivalent to the definition when its namespace is the empty package
+/// namespace. Any other namespace is either a namespaced member (private,
+/// protected, internal, custom), whose kind the bare name would flatten away,
+/// or a package-level reference (a class or function, possibly outside the
+/// program), which a member name cannot express.
+fn member_name(
+    pool: &ConstantPool,
+    ns: &Namespace,
+    name: &Index<String>,
+) -> Result<String, String> {
+    let name_str = pool_string(pool, name)?;
+    let ns_str = resolve_namespace(pool, ns)?;
+    if matches!(ns, Namespace::Package(_)) && ns_str.is_empty() {
+        Ok(name_str)
+    } else {
+        Err(format!(
+            "`{ns_str}::{name_str}` is in a {:?} namespace; members are defined by their bare name, so a namespaced reference matches no definition (and a package-qualified one may name a class outside the program)",
+            namespace_kind(ns)
+        ))
+    }
+}
+
 /// Classify a multiname for property access: how many values to pop from the
 /// runtime stack, and whether the access is named or indexed.
 ///
@@ -241,8 +263,21 @@ pub fn classify_multiname(
     index: &Index<Multiname>,
 ) -> Result<MultinameKind, String> {
     match pool_multiname(pool, index)? {
-        Multiname::QName { .. } | Multiname::Multiname { .. } | Multiname::TypeName { .. } => {
-            Ok(MultinameKind::Named(resolve_multiname_index(pool, index)?))
+        Multiname::QName { namespace, name } => Ok(MultinameKind::Named(member_name(
+            pool,
+            pool_namespace(pool, namespace)?,
+            name,
+        )?)),
+        Multiname::Multiname {
+            namespace_set,
+            name,
+        } => Ok(MultinameKind::Named(member_name(
+            pool,
+            single_namespace(pool, namespace_set)?,
+            name,
+        )?)),
+        Multiname::TypeName { .. } => {
+            Err("generic type instantiations (`Vector.<T>`) have no IR representation".to_string())
         }
         Multiname::QNameA { .. }
         | Multiname::MultinameA { .. }
@@ -291,34 +326,17 @@ pub fn resolve_multiname_structured(
     }
 }
 
-/// Convert a resolved class/type name string to an IR `Type`.
-///
-/// Only the AS3 primitive types have an IR type of their own. Every other
-/// name (`*`, `Object`, `Function`, class and interface names) is left
-/// untyped (`InferVar`): the declaration is not evidence of the value's type,
-/// and a `TypeId` is unavailable without module access. `Array` and
-/// `Dictionary` have untyped element types.
-pub fn type_from_name(name: &str) -> reincarnate_core::ir::Type {
-    use reincarnate_core::ir::Type;
-    match name {
-        "int" => Type::Int(32),
-        "uint" => Type::UInt(32),
-        "Number" => Type::Float(64),
-        "Boolean" => Type::Bool,
-        "String" => Type::String,
-        "void" => Type::Void,
-        "Array" => Type::Array(Box::new(Type::fresh_var())),
-        "flash.utils::Dictionary" => {
-            Type::Map(Box::new(Type::fresh_var()), Box::new(Type::fresh_var()))
-        }
-        _ => Type::fresh_var(),
-    }
-}
-
 /// Resolve a multiname index to an IR `Type`. Index 0 is the `*` type.
+///
+/// Only the AS3 primitive types and `Array` have an IR type of their own.
+/// `Object` and the program's own classes are left untyped (`InferVar`): the
+/// declaration is not evidence of the value's type, and a `TypeId` is
+/// unavailable without module access. Any other class is defined outside the
+/// program, and a reference to it has no IR representation, so it is an error.
 pub fn resolve_type(
     pool: &ConstantPool,
     index: &Index<Multiname>,
+    program_classes: &HashSet<String>,
 ) -> Result<reincarnate_core::ir::Type, String> {
     use reincarnate_core::ir::Type;
 
@@ -326,27 +344,23 @@ pub fn resolve_type(
         return Ok(Type::fresh_var());
     }
 
-    // Inspect the raw multiname for generic types (Vector.<T>) before
-    // flattening to a string.
-    if let Multiname::TypeName {
-        base_type,
-        parameters,
-    } = pool_multiname(pool, index)?
-    {
-        let base_name = resolve_multiname_index(pool, base_type)?;
-        if base_name == "__AS3__.vec::Vector" {
-            let [param] = parameters.as_slice() else {
-                return Err(format!(
-                    "Vector type {} has {} type arguments, expected 1",
-                    index.0,
-                    parameters.len()
-                ));
-            };
-            return Ok(Type::Array(Box::new(resolve_type(pool, param)?)));
+    let name = resolve_class_ref(pool, index)?;
+    Ok(match name.as_str() {
+        "int" => Type::Int(32),
+        "uint" => Type::UInt(32),
+        "Number" => Type::Float(64),
+        "Boolean" => Type::Bool,
+        "String" => Type::String,
+        "void" => Type::Void,
+        "Array" => Type::Array(Box::new(Type::fresh_var())),
+        "Object" => Type::fresh_var(),
+        _ if program_classes.contains(&name) => Type::fresh_var(),
+        _ => {
+            return Err(format!(
+                "type `{name}` is a class defined outside the program; an external class reference has no IR representation"
+            ));
         }
-    }
-
-    Ok(type_from_name(&resolve_multiname_index(pool, index)?))
+    })
 }
 
 #[cfg(test)]
@@ -458,7 +472,8 @@ mod tests {
             name: Index::new(6),
         }); // mn 6 = MyClass
 
-        let ty = |i| resolve_type(&pool, &Index::new(i)).unwrap();
+        let classes: HashSet<String> = ["MyClass".to_string()].into();
+        let ty = |i| resolve_type(&pool, &Index::new(i), &classes).unwrap();
         // Every InferVar placeholder compares equal (id 0); this pins "untyped", not a shared variable.
         assert_eq!(ty(0), Type::fresh_var()); // index 0 = *
         assert_eq!(ty(1), Type::Int(32));
@@ -466,10 +481,11 @@ mod tests {
         assert_eq!(ty(3), Type::Bool);
         assert_eq!(ty(4), Type::String);
         assert_eq!(ty(5), Type::Void);
-        // Named class types are left untyped.
+        // The program's own class types are left untyped.
         assert_eq!(ty(6), Type::fresh_var());
-        // A bad multiname index is an error, not an untyped value.
-        assert!(resolve_type(&pool, &Index::new(7)).is_err());
+        // A class outside the program is an error, as is a bad index.
+        assert!(resolve_type(&pool, &Index::new(6), &HashSet::new()).is_err());
+        assert!(resolve_type(&pool, &Index::new(7), &classes).is_err());
     }
 
     #[test]
@@ -519,5 +535,29 @@ mod tests {
             name: Index::new(2),
         };
         assert!(resolve_multiname(&pool, &mn).is_err());
+    }
+
+    #[test]
+    fn member_references_need_the_empty_package_namespace() {
+        let mut pool = empty_pool();
+        pool.strings.push(b"".to_vec()); // 1
+        pool.strings.push(b"flash.utils".to_vec()); // 2
+        pool.strings.push(b"foo".to_vec()); // 3
+        pool.namespaces.push(Namespace::Package(Index::new(1))); // ns 1: public
+        pool.namespaces.push(Namespace::Package(Index::new(2))); // ns 2: package
+        pool.namespaces.push(Namespace::Private(Index::new(1))); // ns 3: private
+        let qname = |ns| Multiname::QName {
+            namespace: Index::new(ns),
+            name: Index::new(3),
+        };
+        pool.multinames.push(qname(1));
+        pool.multinames.push(qname(2));
+        pool.multinames.push(qname(3));
+        match classify_multiname(&pool, &Index::new(1)).unwrap() {
+            MultinameKind::Named(n) => assert_eq!(n, "foo"),
+            other => panic!("expected Named, got {other:?}"),
+        }
+        assert!(classify_multiname(&pool, &Index::new(2)).is_err());
+        assert!(classify_multiname(&pool, &Index::new(3)).is_err());
     }
 }
