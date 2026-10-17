@@ -1,6 +1,7 @@
 mod assets;
 mod builtins_generated;
 mod object;
+mod refuse;
 mod runtime_bodies;
 mod stateful_funs;
 mod translate;
@@ -145,7 +146,11 @@ impl Frontend for GameMakerFrontend {
         }
 
         // Register GML syscall intrinsics as plain runtime functions.
-        register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone());
+        // Functions this frontend declares as lowered by the backend; see `refuse`.
+        let mut backend_lowered: HashSet<FuncId> =
+            register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone())
+                .into_iter()
+                .collect();
 
         // Generate throw-stubs for extension functions (EXTN chunk).
         // These resolve TS2304 "Cannot find name 'FS_*'" errors.
@@ -173,14 +178,14 @@ impl Frontend for GameMakerFrontend {
         // carry, so the translator refuses it (translate/ops.rs).
         {
             let gml_object_id = mb.intern_type("GMLObject");
-            mb.register_runtime(
+            backend_lowered.insert(mb.register_runtime(
                 "@@NewGMLObject@@".to_string(),
                 FunctionSig {
                     params: vec![],
                     return_ty: Type::Instance(gml_object_id),
                     ..Default::default()
                 },
-            );
+            ));
         }
 
         // Pre-register user function stubs so their FuncIds exist before translation.
@@ -425,12 +430,15 @@ impl Frontend for GameMakerFrontend {
         // lowered directly by the TypeScript backend's `lower_builtin_opt`.
         // They must be registered before `register_runtime_bodies` so that
         // IR body builders can call them via `try_call_named`.
-        register_gml_backend_primitives(&mut module);
+        backend_lowered.extend(register_gml_backend_primitives(&mut module));
 
         // Attach IR bodies to closed-form math runtime stubs.  The stubs were
         // registered above by the builtins_generated loop; these bodies replace
         // their empty entry blocks so the IR inliner can expand them later.
         runtime_bodies::register_runtime_bodies(&mut module)?;
+
+        // Refuse programs that call a registered runtime function nothing implements.
+        refuse::refuse_unimplemented_runtime_calls(&module, &backend_lowered, &input.source)?;
 
         Ok(FrontendOutput {
             modules: vec![module],
@@ -1548,7 +1556,8 @@ fn add_extension_stubs(
 /// to native constructs (e.g. regex method calls, index expressions).  They
 /// must exist in the runtime registry so that IR body builders can reference
 /// them via `try_call_named`.
-fn register_gml_backend_primitives(module: &mut Module) {
+fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
+    let before = runtime_fids(module);
     // string_digits_rt: (String) -> String
     // Emitted as: str.replace(/\D/g, "")
     module.register_runtime(
@@ -1565,6 +1574,16 @@ fn register_gml_backend_primitives(module: &mut Module) {
         "string_letters_rt",
         FunctionSig {
             params: vec![Type::String],
+            return_ty: Type::String,
+            ..Default::default()
+        },
+    );
+    // string_format_rt: (Float64, Float64, Float64) -> String
+    // Emitted as: (s => s.length < tot ? s.padStart(tot) : s)(n.toFixed(dec))
+    module.register_runtime(
+        "string_format_rt",
+        FunctionSig {
+            params: vec![Type::Float(64), Type::Float(64), Type::Float(64)],
             return_ty: Type::String,
             ..Default::default()
         },
@@ -1728,6 +1747,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
+    newly_registered(module, &before)
 }
 
 /// Register all GML syscall intrinsics on the module as plain runtime functions.
@@ -1736,7 +1756,8 @@ fn register_gml_backend_primitives(module: &mut Module) {
 /// lowering pass emits plain `Expr::Call` nodes.  The TS backend rewrite pass
 /// (`rewrites/gamemaker.rs`) then matches on the full dotted call name
 /// (e.g. `"GameMaker.Instance.getField"`) to produce native JS constructs.
-pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) {
+pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) -> Vec<FuncId> {
+    let before = runtime_fids(module);
     // Getter sig: _rt as param 0 (explicit runtime handle).
     let getter = FunctionSig {
         params: vec![rt_ty.clone()],
@@ -1783,6 +1804,16 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
     // GameMaker.Global get/set.
     module.register_runtime("GameMaker.Global.get", getter);
     module.register_runtime("GameMaker.Global.set", setter);
+    newly_registered(module, &before)
+}
+
+fn runtime_fids(module: &Module) -> HashSet<FuncId> {
+    module.runtime_registry.values().copied().collect()
+}
+
+/// The runtime functions registered since `before` was taken.
+fn newly_registered(module: &Module, before: &HashSet<FuncId>) -> Vec<FuncId> {
+    runtime_fids(module).difference(before).copied().collect()
 }
 
 #[cfg(test)]
