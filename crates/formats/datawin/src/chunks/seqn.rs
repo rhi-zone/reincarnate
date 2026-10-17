@@ -29,6 +29,7 @@
 //! stored integer with associated constants for the known names.
 
 use crate::chunk::{ChunkData, ChunkSlice};
+use crate::chunks::acrv::AnimationCurve;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result, Site};
@@ -700,7 +701,9 @@ impl CurveRef {
                     "expected -1 before an embedded curve (:1058)",
                 ));
             }
-            Ok(Self::Embedded(AnimationCurve::read(r, false)?.1))
+            Ok(Self::Embedded(AnimationCurve::read(
+                r.cx, r.c, "SEQN", false, r.probe,
+            )?))
         } else {
             Ok(Self::Asset(r.resource_id()?))
         }
@@ -711,7 +714,7 @@ impl CurveRef {
             Self::Embedded(curve) => {
                 w.write_bool32(true);
                 w.write_i32(-1);
-                curve.write(w, None)
+                curve.write(w, "SEQN", false)
             }
             Self::Asset(id) => {
                 w.write_bool32(false);
@@ -862,170 +865,6 @@ open_enum! {
     }
 }
 
-open_enum! {
-    /// `UndertaleAnimationCurve.GraphTypeEnum` (Models/UndertaleAnimationCurve.cs:16-25).
-    CurveGraphType(u32) {
-        BEZIER = 0,
-        GRAPH = 1,
-    }
-}
-
-open_enum! {
-    /// `UndertaleAnimationCurve.Channel.CurveType` (Models/UndertaleAnimationCurve.cs:129-142).
-    CurveType(u32) {
-        LINEAR = 0,
-        SMOOTH = 1,
-        BEZIER = 2,
-    }
-}
-
-/// The two Bezier handles of a curve point (GameMaker 2.3.1+,
-/// Models/UndertaleAnimationCurve.cs:266-278).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BezierHandles {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-}
-
-/// A point of an animation curve channel (`Channel.Point`,
-/// Models/UndertaleAnimationCurve.cs:233-299).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CurvePoint {
-    /// X coordinate (:238).
-    pub x: f32,
-    /// Y coordinate (:243).
-    pub value: f32,
-    /// Bezier handles. Present exactly from 2.3.1; before that the point stores a
-    /// single zero word instead (:271-279, :288-296; a non-zero word is refused).
-    pub bezier: Option<BezierHandles>,
-}
-
-/// A channel of an animation curve (`UndertaleAnimationCurve.Channel`,
-/// Models/UndertaleAnimationCurve.cs:124-299).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CurveChannel {
-    /// Name (:146).
-    pub name: Option<StringRef>,
-    /// Interpolation type (:151).
-    pub curve: CurveType,
-    /// Resolution generated between control points (:156).
-    pub iterations: u32,
-    /// The points (:161).
-    pub points: Vec<CurvePoint>,
-}
-
-/// An animation curve as embedded in sequences (`UndertaleAnimationCurve`,
-/// Models/UndertaleAnimationCurve.cs:11-122). The ACRV chunk stores the same
-/// object with a name; an embedded curve has none
-/// (`includeName`, :54-61, :73-80).
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnimationCurve {
-    /// Graph type (:36).
-    pub graph_type: CurveGraphType,
-    /// The channels (:41).
-    pub channels: Vec<CurveChannel>,
-}
-
-impl AnimationCurve {
-    /// Read a curve; with `named` the curve starts with its name.
-    fn read(r: &mut Rd, named: bool) -> Result<(Option<StringRef>, Self)> {
-        let name = if named { r.opt_string()? } else { None };
-        let graph_type = CurveGraphType(r.c.read_u32()?);
-        let channels = r.list(|r| {
-            let name = r.opt_string()?;
-            let curve = CurveType(r.c.read_u32()?);
-            let iterations = r.c.read_u32()?;
-            let point_count = r.c.read_u32()?;
-            if r.probe && !r.cx.version().is_at_least(2, 3, 1, 0) {
-                // Channel.UnserializeChildObjectCount, Models/UndertaleAnimationCurve.cs:192-209.
-                let back = r.c.position();
-                if point_count > 0 {
-                    r.c.skip(8)?;
-                    if r.c.read_u32()? != 0 || r.c.read_u32()? == 0 {
-                        r.cx.set_gms2_version(2, 3, 1, 0)?;
-                    }
-                }
-                r.c.seek(back);
-            }
-            let has_bezier = r.cx.version().is_at_least(2, 3, 1, 0);
-            let mut points = Vec::new();
-            for _ in 0..point_count {
-                let x = r.c.read_f32()?;
-                let value = r.c.read_f32()?;
-                let bezier = if has_bezier {
-                    Some(BezierHandles {
-                        x0: r.c.read_f32()?,
-                        y0: r.c.read_f32()?,
-                        x1: r.c.read_f32()?,
-                        y1: r.c.read_f32()?,
-                    })
-                } else {
-                    let at = r.c.position();
-                    if r.c.read_u32()? != 0 {
-                        return Err(parse_err(
-                            "SEQN",
-                            format!(
-                                "non-zero word at {at:#x} in a pre-2.3.1 curve point; \
-                                 UndertaleModTool discards it (UndertaleAnimationCurve.cs:295-296)"
-                            ),
-                        ));
-                    }
-                    None
-                };
-                points.push(CurvePoint { x, value, bezier });
-            }
-            Ok(CurveChannel {
-                name,
-                curve,
-                iterations,
-                points,
-            })
-        })?;
-        Ok((
-            name,
-            Self {
-                graph_type,
-                channels,
-            },
-        ))
-    }
-
-    /// Write a curve; with `name` the curve starts with it.
-    fn write(&self, w: &mut ChunkWriter, name: Option<Option<StringRef>>) -> Result<()> {
-        let has_bezier = w.version().is_at_least(2, 3, 1, 0);
-        if let Some(name) = name {
-            w.write_opt_string(name);
-        }
-        w.write_u32(self.graph_type.0);
-        write_list(w, &self.channels, |w, ch| {
-            w.write_opt_string(ch.name);
-            w.write_u32(ch.curve.0);
-            w.write_u32(ch.iterations);
-            w.write_count(ch.points.len(), "SEQN")?;
-            for p in &ch.points {
-                w.write_f32(p.x);
-                w.write_f32(p.value);
-                match gated(
-                    &p.bezier,
-                    has_bezier,
-                    Site::new("SEQN", "curve point Bezier handles (2.3.1+)"),
-                )? {
-                    Some(b) => {
-                        w.write_f32(b.x0);
-                        w.write_f32(b.y0);
-                        w.write_f32(b.x1);
-                        w.write_f32(b.y1);
-                    }
-                    None => w.write_u32(0),
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
 /// An animation curve owned by a track (`Track.OwnedResources`, :497-499): the
 /// string `"GMAnimCurve"`, then the curve with its name (:530-537, :618-627).
 #[derive(Debug, Clone, PartialEq)]
@@ -1033,9 +872,7 @@ pub struct OwnedCurve {
     /// The `"GMAnimCurve"` marker string (`_gmAnimCurveString`, :510). Parsing checks
     /// its content (:621-623).
     pub type_name: StringRef,
-    /// The curve's name.
-    pub name: Option<StringRef>,
-    /// The curve.
+    /// The curve, with its name.
     pub curve: AnimationCurve,
 }
 
@@ -1135,12 +972,8 @@ impl Track {
                     format!("expected GMAnimCurve, found {text:?} (:621-623)"),
                 ));
             }
-            let (name, curve) = AnimationCurve::read(r, true)?;
-            owned_curves.push(OwnedCurve {
-                type_name,
-                name,
-                curve,
-            });
+            let curve = AnimationCurve::read(r.cx, r.c, "SEQN", true, r.probe)?;
+            owned_curves.push(OwnedCurve { type_name, curve });
         }
         let mut tracks = Vec::new();
         for _ in 0..track_count {
@@ -1206,7 +1039,7 @@ impl Track {
         }
         for oc in &self.owned_curves {
             w.write_string(oc.type_name);
-            oc.curve.write(w, Some(oc.name))?;
+            oc.curve.write(w, "SEQN", true)?;
         }
         for t in &self.tracks {
             t.write(w)?;

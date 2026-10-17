@@ -15,7 +15,9 @@
 //! parsing runs through `ParseCx` with an explicit `FormatVersion`.
 
 use datawin::chunk::{ChunkData, ChunkSlice};
-use datawin::chunks::acrv::{Acrv, AnimationCurve, BezierHandles, CurveChannel, CurvePoint};
+use datawin::chunks::acrv::{
+    Acrv, AnimationCurve, BezierHandles, CurveChannel, CurveGraphType, CurvePoint, CurveType,
+};
 use datawin::chunks::audo::{AudioEntry, Audo};
 use datawin::chunks::feds::{Feds, FilterEffect};
 use datawin::chunks::path::{Path, PathEntry, PathPoint};
@@ -1411,11 +1413,11 @@ fn acrv_value(with_bezier: bool) -> Acrv {
         curves: vec![
             Some(AnimationCurve {
                 name: s(0),
-                graph_type: 1,
+                graph_type: CurveGraphType(1),
                 channels: vec![
                     CurveChannel {
                         name: s(1),
-                        curve: 2,
+                        curve: CurveType(2),
                         iterations: 8,
                         points: vec![
                             pt(0.0, 0.0, b(bez(1.0, 2.0, 3.0, 4.0))),
@@ -1424,7 +1426,7 @@ fn acrv_value(with_bezier: bool) -> Acrv {
                     },
                     CurveChannel {
                         name: None,
-                        curve: 0,
+                        curve: CurveType(0),
                         iterations: 1,
                         points: vec![],
                     },
@@ -1496,7 +1498,7 @@ fn acrv_empty_and_header_padding() {
     let value = Acrv {
         curves: vec![Some(AnimationCurve {
             name: None,
-            graph_type: 0,
+            graph_type: CurveGraphType(0),
             channels: vec![],
         })],
     };
@@ -1565,7 +1567,7 @@ fn acrv_refuses_bad_files() {
 fn curve(name: Option<StringRef>, channels: Vec<CurveChannel>) -> Option<AnimationCurve> {
     Some(AnimationCurve {
         name,
-        graph_type: 0,
+        graph_type: CurveGraphType(0),
         channels,
     })
 }
@@ -1573,7 +1575,7 @@ fn curve(name: Option<StringRef>, channels: Vec<CurveChannel>) -> Option<Animati
 fn channel_with(points: Vec<CurvePoint>) -> CurveChannel {
     CurveChannel {
         name: None,
-        curve: 0,
+        curve: CurveType(0),
         iterations: 1,
         points,
     }

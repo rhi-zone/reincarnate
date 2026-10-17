@@ -13,6 +13,9 @@
 use std::fmt::Debug;
 
 use datawin::chunk::{ChunkData, ChunkSlice};
+use datawin::chunks::acrv::{
+    AnimationCurve, BezierHandles, CurveChannel, CurveGraphType, CurvePoint, CurveType,
+};
 use datawin::chunks::psem::*;
 use datawin::chunks::psys::*;
 use datawin::chunks::seqn::*;
@@ -543,6 +546,7 @@ fn seqn_sequence_with_tracks_keyframes_functions_and_moments() {
 fn seqn_every_keyframe_kind_and_curves_at_2_3_1() {
     let v = v17(2, 3, 1, 0);
     let curve = AnimationCurve {
+        name: None,
         graph_type: CurveGraphType::GRAPH,
         channels: vec![CurveChannel {
             name: Some(sr(CH)),
@@ -575,8 +579,8 @@ fn seqn_every_keyframe_kind_and_curves_at_2_3_1() {
     let mut owner = track(GROUP, None, TrackKind::NoKeyframes);
     owner.owned_curves = vec![OwnedCurve {
         type_name: sr(ANIM),
-        name: Some(sr(CURVE)),
         curve: AnimationCurve {
+            name: Some(sr(CURVE)),
             graph_type: CurveGraphType::BEZIER,
             channels: vec![CurveChannel {
                 name: None,
@@ -796,6 +800,7 @@ fn seqn_curve_points_before_2_3_1_are_a_zero_word_instead_of_bezier_handles() {
         bezier: None,
     };
     let curve = AnimationCurve {
+        name: None,
         graph_type: CurveGraphType::GRAPH,
         channels: vec![CurveChannel {
             name: Some(sr(CH)),
@@ -817,8 +822,8 @@ fn seqn_curve_points_before_2_3_1_are_a_zero_word_instead_of_bezier_handles() {
     );
     t.owned_curves = vec![OwnedCurve {
         type_name: sr(ANIM),
-        name: Some(sr(CURVE)),
         curve: AnimationCurve {
+            name: Some(sr(CURVE)),
             graph_type: CurveGraphType::BEZIER,
             channels: vec![CurveChannel {
                 name: None,
@@ -1289,6 +1294,7 @@ fn seqn_probes() {
                 keyframes: vec![leaf(RealData {
                     value: 0.0,
                     curve: CurveRef::Embedded(AnimationCurve {
+                        name: None,
                         graph_type: CurveGraphType::GRAPH,
                         channels: vec![CurveChannel {
                             name: None,
