@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use datawin::bytecode::decode::{Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::DataType;
+use datawin::bytecode::types::{ComparisonKind, DataType};
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::inst::CmpKind;
@@ -368,13 +368,19 @@ fn translate_arithmetic_op(
 
 /// Return the type suffix used in builtin names for a given GML DataType.
 ///
-/// `Int32` and `Int16` map to `"f64"` because GML's single numeric type is
-/// Real (Float64) at the source level. The VM uses `Int32`/`Int16` opcodes
-/// internally, but at source semantics those values are all Reals.
-///
+/// Only the operand types whose semantics the repo establishes are translated:
+/// `Double` (IEEE 754 f64 arithmetic) and `String` (`+` concatenation, the only
+/// string operation, checked by the caller). `Int32`/`Int16` are refused: the
+/// manual states that integer operands divide as integers (with a zero check)
+/// and the VM's 32-bit wraparound is not established by the repo, while the
+/// emitted code would compute them as f64.
 fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
     match dt {
-        DataType::Double | DataType::Int32 | DataType::Int16 => Ok("f64"),
+        DataType::Double => Ok("f64"),
+        DataType::Int32 | DataType::Int16 => Err(format!(
+            "{:#x}: {:?} on an {:?} operand (32-bit integer arithmetic: wraparound and integer division) is not translated",
+            inst.offset, inst.opcode, dt
+        )),
         // The emitted code has no single-precision rounding, so a Float
         // (f32) operation would compute in double precision.
         DataType::Float => Err(format!(
@@ -385,8 +391,15 @@ fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, Str
             "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated",
             inst.offset, inst.opcode
         )),
-        DataType::Bool => Ok("bool"),
-        DataType::String => Ok("str"),
+        DataType::Bool => Err(format!(
+            "{:#x}: {:?} on a Bool operand is not translated",
+            inst.offset, inst.opcode
+        )),
+        DataType::String if inst.opcode == Opcode::Add => Ok("str"),
+        DataType::String => Err(format!(
+            "{:#x}: {:?} on a String operand is not translated (only `+` concatenation is defined)",
+            inst.offset, inst.opcode
+        )),
         // Arithmetic on an operand whose type is only known at run time needs a
         // dispatch on that type that raises a GML error for operand types the
         // operation does not accept. The IR has no throwing primitive to express
@@ -517,6 +530,17 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             if let Operand::Comparison(kind) = inst.operand {
+                // The manual says only that comparisons work for strings; the
+                // ordering of two strings (code unit, code point, collation) is
+                // not stated, and the emitted `<` orders UTF-16 code units.
+                if !matches!(kind, ComparisonKind::Equal | ComparisonKind::NotEqual)
+                    && (inst.type1 == DataType::String || inst.type2 == DataType::String)
+                {
+                    return Err(format!(
+                        "{:#x}: {:?} comparison of String operands (string ordering) is not translated",
+                        inst.offset, kind
+                    ));
+                }
                 let cmp_kind = comparison_to_cmp_kind(kind);
                 let r = fb.cmp(cmp_kind, a, b);
                 gml_sizes.insert(r, result_units);

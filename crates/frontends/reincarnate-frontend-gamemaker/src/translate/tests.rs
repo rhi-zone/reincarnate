@@ -366,7 +366,7 @@ fn test_2d_array_compound_write_uses_correct_operands() {
         dup_inst(1, DataType::Int16), // dup top 2 Int16 items (2 * 1 unit each)
         push_var(3, 0),               // 2D VARI read (ref_type=0, instance=3 ≥ 0)
         pushi(10),                    // value to add
-        add_inst(DataType::Int16),    // sum
+        add_inst(DataType::Double),   // sum
         pop_var(3, 0),                // 2D VARI write (same variable)
         exit_inst(),
     ];
@@ -823,15 +823,15 @@ fn test_arithmetic_add_sub_mul() {
     let instructions = vec![
         pushi(3),
         pushi(5),
-        add_inst(DataType::Int16),
+        add_inst(DataType::Double),
         pushi(10),
         pushi(2),
-        sub_inst(DataType::Int16),
-        add_inst(DataType::Int16),
+        sub_inst(DataType::Double),
+        add_inst(DataType::Double),
         pushi(4),
         pushi(7),
-        mul_inst(DataType::Int16),
-        add_inst(DataType::Int16),
+        mul_inst(DataType::Double),
+        add_inst(DataType::Double),
         ret_inst(),
     ];
     let bytecode = encode(&instructions);
@@ -1325,9 +1325,62 @@ fn test_mixed_int32_variable_arithmetic_is_an_error() {
     ] {
         let err = translate_expecting_error(binary_arith(Opcode::Add, t1, t2));
         assert!(
-            err.contains("Variable-typed operand") || err.contains("mixed operand types"),
+            err.contains("Variable-typed operand")
+                || err.contains("mixed operand types")
+                || err.contains("is not translated"),
             "{t1:?}/{t2:?}: {err}"
         );
+    }
+}
+
+/// Int32/Int16 arithmetic (32-bit wraparound, integer division) is not
+/// established by the repo, and Bool/String(non-Add) have no arithmetic.
+#[test]
+fn test_non_double_arithmetic_is_an_error() {
+    for t in [DataType::Int32, DataType::Int16, DataType::Bool] {
+        for op in [
+            Opcode::Add,
+            Opcode::Sub,
+            Opcode::Mul,
+            Opcode::Div,
+            Opcode::Mod,
+        ] {
+            let err = translate_expecting_error(binary_arith(op, t, t));
+            assert!(err.contains("is not translated"), "{op:?}/{t:?}: {err}");
+        }
+    }
+    let err = translate_expecting_error(binary_arith(
+        Opcode::Sub,
+        DataType::String,
+        DataType::String,
+    ));
+    assert!(err.contains("is not translated"), "{err}");
+}
+
+/// The ordering of two strings is not stated by the manual.
+#[test]
+fn test_string_ordering_comparison_is_an_error() {
+    use datawin::bytecode::types::ComparisonKind;
+    for kind in [
+        ComparisonKind::Less,
+        ComparisonKind::LessEqual,
+        ComparisonKind::GreaterEqual,
+        ComparisonKind::Greater,
+    ] {
+        let err = translate_expecting_error(vec![
+            pushi(1),
+            pushi(2),
+            Instruction {
+                offset: 0,
+                opcode: Opcode::Cmp,
+                type1: DataType::String,
+                type2: DataType::String,
+                operand: Operand::Comparison(kind),
+            },
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert!(err.contains("string ordering"), "{kind:?}: {err}");
     }
 }
 
