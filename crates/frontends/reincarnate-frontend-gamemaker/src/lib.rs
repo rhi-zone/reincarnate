@@ -454,7 +454,7 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "z".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -519,7 +519,7 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "solid".to_string(),
-                ty: Type::Bool,
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -574,17 +574,17 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "image_blend".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "mask_index".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "object_index".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -599,7 +599,7 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "path_index".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -624,12 +624,12 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "path_endaction".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "timeline_index".to_string(),
-                ty: Type::Float(64),
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -644,12 +644,12 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
             FieldDef {
                 name: "timeline_running".to_string(),
-                ty: Type::Bool,
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "timeline_loop".to_string(),
-                ty: Type::Bool,
+                ty: Type::fresh_var(),
                 default: None,
             },
             FieldDef {
