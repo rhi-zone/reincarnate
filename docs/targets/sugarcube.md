@@ -5,10 +5,8 @@ Frontend: `crates/frontends/reincarnate-frontend-twine/src/sugarcube/`. Runtime:
 ## Extraction (`src/extract.rs`, `src/lib.rs`)
 
 - Passages come from the `<tw-passagedata>` nodes of `<tw-storydata>`.
-- Story JavaScript is read from `script[id="twine-user-script"]` and story CSS from `<style id="twine-user-stylesheet">`.
-- Each story script becomes a function `__user_script_<i>` whose body is one `SugarCube.Engine.eval(code)` system call with the script text as a string (`translate_user_script`).
+- Story JavaScript is read from `script[id="twine-user-script"]` and story CSS from `<style id="twine-user-stylesheet">`. A non-blank story script is refused (`refuse_user_scripts`, `src/lib.rs`).
 - Passages tagged `stylesheet` and the user styles are emitted as stylesheet assets. Passages tagged `Twine.private` or `annotation` are skipped.
-- `Macro.add()` calls in the story scripts are scanned (`custom_macros.rs`) for the macro name, whether the macro has a block body (`tags` property) and `skipArgs`; the result is passed to the passage parser.
 
 ## Parsing
 
@@ -25,40 +23,25 @@ Each passage becomes a function named `passage_<sanitized name>`. Dispatch on th
 
 | Macros | Lowered by |
 |--------|------------|
-| `set`, `unset`, `run`, `capture` | `lower_set`, `lower_unset`, `lower_run`, `lower_capture` |
+| `set`, `unset`, `run` | `lower_set`, `lower_unset`, `lower_run` |
 | `print`, `=`, `-` | `lower_print` |
 | `if`, `for` | `lower_if`, `lower_for` |
-| `break`, `continue` | system calls `SugarCube.Engine.break` / `continue` |
 | `goto`, `back`, `return` | `lower_goto`, `lower_nav` |
-| `link`, `linkappend`, `linkprepend`, `linkreplace`, `button` | `lower_link_macro` |
+| `link` | `lower_link_macro` |
 | `include`, `nobr`, `silently` | `lower_include`, `lower_nobr`, `lower_silently` |
 | `widget` | `lower_widget`: the body is translated as a separate function named `widget_<name>` |
-| `script` | `lower_script`: one `SugarCube.Engine.eval(code)` system call per text node, with the code as a string |
-| `audio`, `masteraudio`, `cacheaudio`, `waitforaudio`, `removeaudiogroup`, `removeplaylist`, `playlist`, `createplaylist`, `createaudiogroup` | `lower_audio_macro`: system call `SugarCube.Audio.<macro name>` with the arguments from `collect_macro_args`; clause bodies are not lowered |
-| `replace`, `append`, `prepend`, `remove`, `copy`, `addclass`, `removeclass`, `toggleclass` | `lower_dom_macro`: system calls `SugarCube.DOM.<name>_start` / `<name>_end` around the lowered body |
-| `textbox`, `textarea`, `numberbox`, `radiobutton`, `checkbox`, `listbox`, `cycle` | `lower_input_macro`: system call `SugarCube.Input.<name>` |
-| `timed`, `repeat`, `type` | `lower_timed_macro`: system calls `SugarCube.Output.<name>_start` / `<name>_end` around the lowered body |
-| `done` | `lower_done`: system calls `SugarCube.Engine.done_start` / `done_end` around the lowered body |
-| any other name | `lower_unknown_macro`: system call `SugarCube.Widget.call` with the macro name and arguments, and `content_start` / `content_end` around the body when there is one |
+| `audio`, `masteraudio`, `cacheaudio` | `lower_audio_macro`: system call `SugarCube.Audio.<macro name>` with the arguments from `collect_macro_args` |
+| `replace`, `append`, `prepend`, `remove`, `addclass`, `removeclass`, `toggleclass` | `lower_dom_macro`: system calls `SugarCube.DOM.<name>_start` / `<name>_end` around the lowered body |
+| `timed`, `repeat` | `lower_timed_macro`: system calls `SugarCube.Output.<name>_start` / `<name>_end` around the lowered body |
+| a `<<widget>>` defined in the story | `lower_unknown_macro`: system call `SugarCube.Widget.call` with the macro name and arguments; a call with a content block records an error |
 
-A macro name that a story overrides with `Macro.add()` is lowered by `lower_unknown_macro`, except `widget`.
+These macros do not lower: each records an error via `unhandled`, and the passage's translation fails with the collected errors (`TranslateCtx::check`): `switch`, `break`, `continue`, `linkappend`, `linkprepend`, `linkreplace`, `button`, `capture`, `option`, `optionsfrom`, `next`, `script`, `waitforaudio`, `removeaudiogroup`, `removeplaylist`, `playlist`, `createplaylist`, `createaudiogroup`, `copy`, `textbox`, `textarea`, `numberbox`, `radiobutton`, `checkbox`, `listbox`, `cycle`, `type`, `done`, `stop`.
 
-`switch` and `stop` do not lower: each records an error via `unhandled`, and the passage's translation fails with the collected errors (`TranslateCtx::check`).
-
-`silent`, `do`, `redo`, `actions` and `choice` are not in the dispatch, so they are lowered as widget calls.
-
-## Runtime values that are placeholders
-
-In `runtime/twine/ts/sugarcube/engine.ts`:
-- `Scripting.parse(code)` returns `code`.
-- `Engine.show()` and `Engine.forward()` have empty bodies.
-- `L10n.get(key)` returns `key`.
-- `State.isEmpty()` returns `true`.
-- `SimpleAudio.select()` returns an object whose `play`, `pause` and `stop` are empty.
+Any other macro name (including `silent`, `do`, `redo`, `actions` and `choice`) that is not a `<<widget>>` defined in the story records an error.
 
 ## Tests
 
-`crates/frontends/reincarnate-frontend-twine/tests/sugarcube_e2e.rs` parses and translates games from local paths; its tests are `#[ignore]`d. Unit tests are in `macros.rs`, `custom_macros.rs`, `parser.rs`, `preprocess.rs` and `translate.rs`.
+`crates/frontends/reincarnate-frontend-twine/tests/sugarcube_e2e.rs` parses and translates games from local paths; its tests are `#[ignore]`d. Unit tests are in `macros.rs`, `parser.rs`, `preprocess.rs` and `translate.rs`.
 
 ## References
 
