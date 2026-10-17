@@ -150,9 +150,8 @@ impl Frontend for GameMakerFrontend {
         // @@NewGMLObject@@(ctor_ref, args...) — constructor call.
         // Return type is Instance(GMLObject).
         //
-        // `@@NewGMLArray@@` is deliberately not registered: its array-literal
-        // element type is per-literal, which a single shared signature cannot
-        // carry, so the translator refuses it (translate/ops.rs).
+        // `@@NewGMLArray@@` is not registered: the translator lowers the array
+        // literal to `Op::ArrayInit` (translate/ops.rs).
         {
             let gml_object_id = mb.intern_type("GMLObject");
             backend_lowered.insert(mb.register_runtime(
@@ -1468,7 +1467,8 @@ fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(
 /// itself, so no stub body is ever needed for it:
 ///
 /// - `@@This@@` is replaced by the `self` value; `max`, `min` and `mean` are
-///   folded into typed binary calls (translate/ops.rs).
+///   folded into typed binary calls; `@@NewGMLArray@@` becomes `Op::ArrayInit`
+///   (translate/ops.rs).
 /// - `@@Global@@` and `@@Other@@` are lowered by name by the TypeScript backend
 ///   (`rewrites/gamemaker.rs`), which never calls the stub.
 ///
@@ -1477,7 +1477,7 @@ fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(
 fn is_translator_handled_intrinsic(name: &str) -> bool {
     matches!(
         name,
-        "@@This@@" | "@@Global@@" | "@@Other@@" | "max" | "min" | "mean"
+        "@@This@@" | "@@Global@@" | "@@Other@@" | "@@NewGMLArray@@" | "max" | "min" | "mean"
     )
 }
 

@@ -10,6 +10,10 @@ Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill
 
 The design is not implemented. The old inference engine is being deleted from `crates/` (see below). Owner decisions the design leaves open are marked `OPEN (Dn)` in that document.
 
+## `Op::ArrayInit` element type has no inference rule
+
+The GameMaker translator lowers `@@NewGMLArray@@` (array literal) to `Op::ArrayInit` typed `Array(InferVar)`, as the Twine frontend does for JS array literals. `docs/design/type-inference.md` does not yet state a rule joining the elements' types into that element variable. Until the solver exists, every such literal ends as an unresolved `InferVar` and stops the pipeline at `ValidateNoEscapedTypeVars` (RC0006).
+
 ## Old inference engine, frontend guesses, silent fallbacks: deletion in progress
 
 An agent is deleting them and replacing unhandled cases with hard errors. The workspace does not compile while this is in progress. Its list of unhandled cases has not been delivered yet; add it here when it is.

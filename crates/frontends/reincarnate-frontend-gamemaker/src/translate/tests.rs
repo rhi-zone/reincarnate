@@ -1386,34 +1386,145 @@ fn test_branch_to_undecoded_target_is_an_error() {
     assert!(err.contains("neither a decoded instruction"), "{err}");
 }
 
-/// `@@NewGMLArray@@` (array literal) is not translated.
-#[test]
-fn test_new_gml_array_is_an_error() {
+fn push_double(v: f64) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Push,
+        type1: DataType::Double,
+        type2: DataType::Double,
+        operand: Operand::Double(v),
+    }
+}
+
+/// Translate a script that pushes `pushes` (each paired with its encoded size
+/// in bytes) and calls `@@NewGMLArray@@` with one argument per push, then
+/// discards the result. Returns the function and the `ArrayInit` result value.
+fn translate_array_literal(
+    pushes: Vec<(Instruction, usize)>,
+) -> (
+    reincarnate_core::ir::func::Function,
+    reincarnate_core::ir::value::ValueId,
+) {
+    let argc = pushes.len() as u16;
+    // The Call follows the pushes; its address resolves to FUNC entry 0.
+    let call_offset: usize = pushes.iter().map(|(_, size)| size).sum();
+    let mut instructions: Vec<Instruction> = pushes.into_iter().map(|(i, _)| i).collect();
+    instructions.push(Instruction {
+        offset: 0,
+        opcode: Opcode::Call,
+        type1: DataType::Int32,
+        type2: DataType::Double,
+        operand: Operand::Call {
+            function_id: 0,
+            argc,
+        },
+    });
+    instructions.push(popz_any());
+    instructions.push(exit_inst());
+    let bytecode = encode(&instructions).expect("encode");
+
+    let vars: Vec<(String, i32)> = vec![];
+    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = [(0, "@@NewGMLArray@@".to_string())].into_iter().collect();
-    // The Call instruction is at offset 0; its address resolves to FUNC entry 0.
-    let func_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
-    let err = translate_tables_expecting_error(
-        vec![
-            Instruction {
-                offset: 0,
-                opcode: Opcode::Call,
-                type1: DataType::Int32,
-                type2: DataType::Double,
-                operand: Operand::Call {
-                    function_id: 0,
-                    argc: 0,
-                },
-            },
-            popz_any(),
-            exit_inst(),
-        ],
+    let func_ref_map: HashMap<usize, usize> = [(call_offset, 0)].into_iter().collect();
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        false,
         0,
-        &[],
-        &HashMap::new(),
-        &fn_names,
+        &vars,
+        &vari_ref_map,
         &func_ref_map,
+        &obj_names,
+        &fn_names,
+        &script_names,
+        &EMPTY_REGISTRY,
     );
-    assert!(err.contains("@@NewGMLArray@@"), "{err}");
+    let (func, _) =
+        translate_code_entry(&bytecode, "test_array", &ctx).expect("translation failed");
+    let inits: Vec<_> = func
+        .insts
+        .values()
+        .filter(|i| matches!(i.op, Op::ArrayInit(_)))
+        .collect();
+    assert_eq!(inits.len(), 1, "exactly one ArrayInit expected");
+    let result = inits[0].result.expect("ArrayInit has a result");
+    assert!(
+        !collect_ops(&func)
+            .iter()
+            .any(|op| matches!(op, Op::Call { .. })),
+        "the literal must not be emitted as a call"
+    );
+    (func, result)
+}
+
+/// The constant defining `v`, as a number.
+fn const_number(
+    func: &reincarnate_core::ir::func::Function,
+    v: reincarnate_core::ir::value::ValueId,
+) -> f64 {
+    use reincarnate_core::ir::value::Constant;
+    let def = func
+        .insts
+        .values()
+        .find(|i| i.result == Some(v))
+        .unwrap_or_else(|| panic!("no instruction defines {v:?}"));
+    match &def.op {
+        Op::Const(Constant::Int(n)) => *n as f64,
+        Op::Const(Constant::Float(f)) => *f,
+        other => panic!("{v:?} is not a numeric constant: {other:?}"),
+    }
+}
+
+fn array_elements(
+    func: &reincarnate_core::ir::func::Function,
+    result: reincarnate_core::ir::value::ValueId,
+) -> Vec<reincarnate_core::ir::value::ValueId> {
+    func.insts
+        .values()
+        .find_map(|i| match &i.op {
+            Op::ArrayInit(elems) if i.result == Some(result) => Some(elems.clone()),
+            _ => None,
+        })
+        .expect("ArrayInit")
+}
+
+/// `[1, 2, 3]`: GML pushes the elements last to first, so the last element is
+/// pushed first and the element list must come out in source order.
+#[test]
+fn test_new_gml_array_preserves_element_order() {
+    // Pushed 3, 2, 1 — the literal is `[1, 2, 3]`.
+    let (func, result) = translate_array_literal(vec![(pushi(3), 4), (pushi(2), 4), (pushi(1), 4)]);
+    let elems = array_elements(&func, result);
+    let values: Vec<f64> = elems.iter().map(|&e| const_number(&func, e)).collect();
+    assert_eq!(values, vec![1.0, 2.0, 3.0]);
+}
+
+/// `[]` lowers to an empty `ArrayInit`.
+#[test]
+fn test_new_gml_array_empty_literal() {
+    let (func, result) = translate_array_literal(vec![]);
+    assert!(array_elements(&func, result).is_empty());
+}
+
+/// The element type is a solvable variable, not `Value`: the elements' own
+/// types are neither discarded nor forced to agree at translation time.
+#[test]
+fn test_new_gml_array_element_type_is_an_inference_variable() {
+    use reincarnate_core::ir::ty::Type;
+    // Mixed element kinds: `[1, 2.75]`, pushed last to first.
+    let (func, result) = translate_array_literal(vec![(push_double(2.75), 12), (pushi(1), 4)]);
+    let elems = array_elements(&func, result);
+    assert_eq!(elems.len(), 2);
+    assert_eq!(const_number(&func, elems[0]), 1.0);
+    assert_eq!(const_number(&func, elems[1]), 2.75);
+    match &func.value_types[result] {
+        Type::Array(elem) => assert!(
+            matches!(**elem, Type::InferVar(_)),
+            "element type must be an inference variable, got {elem:?}"
+        ),
+        other => panic!("array literal must be typed Array(_), got {other:?}"),
+    }
 }
 
 /// A write to `argumentN` cannot be seen by later reads of the argument.

@@ -969,15 +969,30 @@ fn translate_call_op(
                     return Ok(());
                 }
 
-                // @@NewGMLArray@@(v0, v1, ...) — array literal. Its element type is
-                // per-literal, which a single shared function signature cannot
-                // carry, and typing it `Array(Value)` would discard the elements'
-                // types. Not translated.
+                // @@NewGMLArray@@(v0, v1, ...) — array literal `[v0, v1, ...]`.
+                //
+                // Lowered to `Op::ArrayInit` rather than a call: the element type
+                // is per-literal, which one shared function signature cannot
+                // carry. The element type is a fresh inference variable, so it is
+                // solved from the elements rather than fixed here; if nothing
+                // resolves it, `ValidateNoEscapedTypeVars` reports it.
+                //
+                // Like every GML call, the compiler pushes the elements last to
+                // first, so popping yields them in source order. Verified against
+                // Dead Estate `outline_start`: the fallback literal is pushed
+                // `1, 1, 0, 0`, and the code that follows reads `uvs[3]`..`uvs[0]`
+                // as `shader_set_uniform_f` arguments 5..2, matching the
+                // `sprite_get_uvs` result `[u0, v0, u1, v1]` the other branch
+                // assigns to the same variable (so the literal is `[0, 0, 1, 1]`).
                 if func_name == "@@NewGMLArray@@" {
-                    return Err(format!(
-                        "{:#x}: @@NewGMLArray@@ (array literal) is not translated",
-                        inst.offset
-                    ));
+                    let elements: Vec<ValueId> = (0..argc)
+                        .map(|_| pop(stack, inst))
+                        .collect::<Result<_, _>>()?;
+                    let elem_ty = fb.fresh_var();
+                    let result = fb.array_init(&elements, elem_ty);
+                    gml_sizes.insert(result, 4); // Call returns Variable (16 bytes)
+                    stack.push(result);
+                    return Ok(());
                 }
 
                 // @@NewGMLObject@@(ctor_ref, args...) — GMS2.3+ `new Ctor(args)`.
