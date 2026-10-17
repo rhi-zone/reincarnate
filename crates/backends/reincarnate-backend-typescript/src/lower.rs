@@ -29,6 +29,33 @@ pub fn collect_stateful_runtime_names(module: &Module) -> std::collections::BTre
         .collect()
 }
 
+/// The call names the emitter treats specially, collected from a module.
+#[derive(Default)]
+pub struct CallNames {
+    /// Stateful runtime functions (see [`collect_stateful_runtime_names`]).
+    pub stateful: std::collections::BTreeSet<String>,
+    /// Dotted callee names (`A.b`) that are not stateful: runtime intrinsics
+    /// the engine rewrites must consume.
+    pub dotted: std::collections::BTreeSet<String>,
+}
+
+/// Collect the [`CallNames`] of `module`.
+pub fn collect_call_names(module: &Module) -> CallNames {
+    let stateful = collect_stateful_runtime_names(module);
+    let mut dotted = std::collections::BTreeSet::new();
+    for func in module.functions.values() {
+        for (_id, inst) in func.insts.iter() {
+            if let reincarnate_core::ir::Op::Call { func: callee, .. } = &inst.op {
+                let name = module.func_name(*callee);
+                if name.contains('.') && !stateful.contains(name) {
+                    dotted.insert(name.to_string());
+                }
+            }
+        }
+    }
+    CallNames { stateful, dotted }
+}
+
 use crate::js_ast::{BinOp, UnaryOp};
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};

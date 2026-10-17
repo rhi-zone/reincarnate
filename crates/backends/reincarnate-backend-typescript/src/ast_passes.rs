@@ -5,7 +5,9 @@
 
 use reincarnate_core::ir::value::Constant;
 
-use crate::js_ast::{JsExpr, JsStmt};
+use reincarnate_core::error::CoreError;
+
+use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 
 // ---------------------------------------------------------------------------
 // Boolean return simplification
@@ -270,4 +272,176 @@ fn is_boolean_expr(expr: &JsExpr) -> bool {
             | JsExpr::Literal(Constant::Bool(_))
             | JsExpr::In { .. }
     )
+}
+
+/// Refuse a function in which a call to one of the `dotted` function names is
+/// still present after the engine rewrites ran.
+///
+/// A dotted callee names a runtime intrinsic (`A.b`) that is never imported and
+/// has no definition: an engine rewrite must consume every call to one. A call
+/// left in the tree would be emitted as a property call on an undefined global.
+pub fn check_no_unrewritten_calls(
+    func: &JsFunction,
+    func_name: &str,
+    dotted: &std::collections::BTreeSet<String>,
+) -> Result<(), CoreError> {
+    check_stmts(&func.body, func_name, dotted)
+}
+
+fn dotted_path(expr: &JsExpr) -> Option<String> {
+    match expr {
+        JsExpr::Var(name) => Some(name.clone()),
+        JsExpr::Field { object, field } => Some(format!("{}.{field}", dotted_path(object)?)),
+        _ => None,
+    }
+}
+
+fn check_stmts(
+    stmts: &[JsStmt],
+    func_name: &str,
+    dotted: &std::collections::BTreeSet<String>,
+) -> Result<(), CoreError> {
+    for stmt in stmts {
+        match stmt {
+            JsStmt::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    check_expr(e, func_name, dotted)?;
+                }
+            }
+            JsStmt::Assign { target, value } | JsStmt::CompoundAssign { target, value, .. } => {
+                check_expr(target, func_name, dotted)?;
+                check_expr(value, func_name, dotted)?;
+            }
+            JsStmt::Expr(e) | JsStmt::Throw(e) => check_expr(e, func_name, dotted)?,
+            JsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                check_expr(cond, func_name, dotted)?;
+                check_stmts(then_body, func_name, dotted)?;
+                check_stmts(else_body, func_name, dotted)?;
+            }
+            JsStmt::While { cond, body } => {
+                check_expr(cond, func_name, dotted)?;
+                check_stmts(body, func_name, dotted)?;
+            }
+            JsStmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                check_stmts(init, func_name, dotted)?;
+                check_expr(cond, func_name, dotted)?;
+                check_stmts(update, func_name, dotted)?;
+                check_stmts(body, func_name, dotted)?;
+            }
+            JsStmt::Loop { body } => check_stmts(body, func_name, dotted)?,
+            JsStmt::ForOf { iterable, body, .. } => {
+                check_expr(iterable, func_name, dotted)?;
+                check_stmts(body, func_name, dotted)?;
+            }
+            JsStmt::Return(e) => {
+                if let Some(e) = e {
+                    check_expr(e, func_name, dotted)?;
+                }
+            }
+            JsStmt::Switch {
+                value,
+                cases,
+                default_body,
+            } => {
+                check_expr(value, func_name, dotted)?;
+                for (label, body) in cases {
+                    check_expr(label, func_name, dotted)?;
+                    check_stmts(body, func_name, dotted)?;
+                }
+                check_stmts(default_body, func_name, dotted)?;
+            }
+            JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_expr(
+    expr: &JsExpr,
+    func_name: &str,
+    dotted: &std::collections::BTreeSet<String>,
+) -> Result<(), CoreError> {
+    let each = |e: &JsExpr| check_expr(e, func_name, dotted);
+    match expr {
+        JsExpr::Call { callee, args } => {
+            if let Some(path) = dotted_path(callee) {
+                if dotted.contains(&path) {
+                    return Err(CoreError::Project(format!(
+                        "`{func_name}` still calls `{path}` after the engine rewrites; no rewrite consumed it and it has no definition to import"
+                    )));
+                }
+            }
+            each(callee)?;
+            args.iter().try_for_each(each)
+        }
+        JsExpr::Literal(_)
+        | JsExpr::Var(_)
+        | JsExpr::This
+        | JsExpr::SuperGet(_)
+        | JsExpr::Regex(_)
+        | JsExpr::Activation => Ok(()),
+        JsExpr::Binary { lhs, rhs, .. }
+        | JsExpr::Cmp { lhs, rhs, .. }
+        | JsExpr::LogicalOr { lhs, rhs }
+        | JsExpr::LogicalAnd { lhs, rhs }
+        | JsExpr::Assign { lhs, rhs }
+        | JsExpr::LooseEq { lhs, rhs }
+        | JsExpr::LooseNe { lhs, rhs } => {
+            each(lhs)?;
+            each(rhs)
+        }
+        JsExpr::Unary { expr, .. }
+        | JsExpr::Cast { expr, .. }
+        | JsExpr::TypeCheck { expr, .. }
+        | JsExpr::Not(expr)
+        | JsExpr::PostIncrement(expr)
+        | JsExpr::Spread(expr)
+        | JsExpr::GeneratorResume(expr)
+        | JsExpr::TypeOf(expr)
+        | JsExpr::NonNull(expr) => each(expr),
+        JsExpr::Field { object, .. } => each(object),
+        JsExpr::Index { collection, index } => {
+            each(collection)?;
+            each(index)
+        }
+        JsExpr::Ternary {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            each(cond)?;
+            each(then_val)?;
+            each(else_val)
+        }
+        JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => items.iter().try_for_each(each),
+        JsExpr::ObjectInit(pairs) => pairs.iter().try_for_each(|(_, v)| each(v)),
+        JsExpr::GeneratorCreate { args, .. }
+        | JsExpr::SuperCall(args)
+        | JsExpr::SuperMethodCall { args, .. }
+        | JsExpr::SystemCall { args, .. } => args.iter().try_for_each(each),
+        JsExpr::Yield(inner) => inner.as_deref().map_or(Ok(()), each),
+        JsExpr::New { callee, args } => {
+            each(callee)?;
+            args.iter().try_for_each(each)
+        }
+        JsExpr::In { key, object } | JsExpr::Delete { object, key } => {
+            each(key)?;
+            each(object)
+        }
+        JsExpr::SuperSet { value, .. } => each(value),
+        JsExpr::NullCoalesceAssign { target, value } => {
+            each(target)?;
+            each(value)
+        }
+        JsExpr::ArrowFunction { body, .. } => check_stmts(body, func_name, dotted),
+    }
 }

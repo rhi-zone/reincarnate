@@ -183,13 +183,14 @@ pub fn emit_module_to_string(
             .iter()
             .map(|&fid| sanitize_ident(module.func_name(fid)))
             .collect::<Result<_, _>>()?;
-        let no_generated = BTreeSet::new();
+        let generated = generated_runtime_names(module)?;
         check_calls_resolvable(
             module,
             runtime_config,
             &CallTargets {
                 free_funcs: &free_func_names,
-                generated_runtime: &no_generated,
+                generated_runtime: &generated,
+                flat: true,
             },
         )?;
     }
@@ -266,7 +267,7 @@ pub fn emit_module_to_string(
             .collect();
         let closure_bodies =
             compile_closures(&closure_fids, module, lowering_config, engine, debug)?;
-        let stateful_names = crate::lower::collect_stateful_runtime_names(module);
+        let call_names = crate::lower::collect_call_names(module);
         for &fid in &free_funcs {
             if module.functions[fid].method_kind != MethodKind::Closure {
                 let func_name = module.name_table.func_name(fid).to_string();
@@ -279,7 +280,7 @@ pub fn emit_module_to_string(
                     engine,
                     &closure_bodies,
                     &no_sys_aliases,
-                    &stateful_names,
+                    &call_names,
                     runtime_config,
                     debug,
                     &mut out,
@@ -921,6 +922,18 @@ fn emit_class_file(
     Ok(())
 }
 
+/// The sanitized names (canonical names and aliases) of the runtime functions
+/// that have IR bodies, which dir output emits into `_runtime.ts`.
+fn generated_runtime_names(module: &Module) -> Result<BTreeSet<String>, CoreError> {
+    use reincarnate_core::ir::func::InlineHint;
+    module
+        .runtime_registry
+        .iter()
+        .filter(|(_name, &fid)| module.functions[fid].inline_hint == InlineHint::Always)
+        .map(|(name, _fid)| sanitize_ident(name))
+        .collect()
+}
+
 /// Collect the FuncIds of runtime functions that have non-stub IR bodies.
 ///
 /// A stub is registered with a single entry block containing no instructions
@@ -993,7 +1006,7 @@ fn emit_runtime_functions_file(
     let closure_bodies: HashMap<String, crate::js_ast::JsFunction> = HashMap::new();
     // Runtime body functions are pure — no stateful names, no game free funcs.
     let no_sys_aliases = BTreeMap::new();
-    let no_stateful_names = std::collections::BTreeSet::new();
+    let no_call_names = crate::lower::CallNames::default();
     for &fid in runtime_fids {
         let func_name = module.name_table.func_name(fid).to_string();
         emit_function(
@@ -1005,7 +1018,7 @@ fn emit_runtime_functions_file(
             engine,
             &closure_bodies,
             &no_sys_aliases,
-            &no_stateful_names,
+            &no_call_names,
             runtime_config,
             debug,
             &mut out,
@@ -1184,7 +1197,7 @@ fn emit_free_functions_file(
     // Expr::SystemCall by the linear emitter (same as emit_class_functions does).
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
-    let stateful_names = crate::lower::collect_stateful_runtime_names(module);
+    let call_names = crate::lower::collect_call_names(module);
     let closure_bodies =
         compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     let no_sys_aliases = BTreeMap::new();
@@ -1200,7 +1213,7 @@ fn emit_free_functions_file(
                 engine,
                 &closure_bodies,
                 &no_sys_aliases,
-                &stateful_names,
+                &call_names,
                 runtime_config,
                 debug,
                 &mut out,
@@ -1290,21 +1303,14 @@ pub fn emit_module_to_dir(
     let runtime_fids = collect_runtime_body_fids(module);
     // Include ALL registry keys (canonical names + aliases) that resolve to an
     // IR-body FuncId, so the routing covers every name a call site might emit.
-    let generated_runtime_names: BTreeSet<String> = {
-        use reincarnate_core::ir::func::InlineHint;
-        module
-            .runtime_registry
-            .iter()
-            .filter(|(_name, &fid)| module.functions[fid].inline_hint == InlineHint::Always)
-            .map(|(name, _fid)| sanitize_ident(name))
-            .collect::<Result<_, _>>()?
-    };
+    let generated_runtime_names = generated_runtime_names(module)?;
     check_calls_resolvable(
         module,
         runtime_config,
         &CallTargets {
             free_funcs: &free_func_names,
             generated_runtime: &generated_runtime_names,
+            flat: false,
         },
     )?;
 

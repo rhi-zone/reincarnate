@@ -366,11 +366,11 @@ pub fn print_class_method(
             let _ = writeln!(out, "  constructor({params_str}) {{");
         }
         MethodKind::Getter => {
-            let name = raw_name.strip_prefix("get_").unwrap_or(raw_name);
+            let name = ident(raw_name.strip_prefix("get_").unwrap_or(raw_name));
             let _ = writeln!(out, "  {ov}get {name}(): {ret_ty} {{");
         }
         MethodKind::Setter => {
-            let name = raw_name.strip_prefix("set_").unwrap_or(raw_name);
+            let name = ident(raw_name.strip_prefix("set_").unwrap_or(raw_name));
             let _ = writeln!(out, "  {ov}set {name}({params_str}) {{");
         }
         MethodKind::Static => {

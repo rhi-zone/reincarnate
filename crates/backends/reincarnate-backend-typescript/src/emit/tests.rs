@@ -2076,3 +2076,120 @@ fn distinct_struct_fields_with_one_identifier_are_refused() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn flat_output_refuses_a_generated_runtime_function_naming_the_cause() {
+    let mut mb = ModuleBuilder::new("test");
+    mb.register_runtime(
+        "gen_fn",
+        FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut fb = FunctionBuilder::new("caller", FunctionSig::default(), Visibility::Public);
+    fb.set_registry(mb.runtime_registry().clone());
+    fb.try_call_named("gen_fn", &[], Type::Void).unwrap();
+    fb.ret(None);
+    mb.add_function(fb.build()).unwrap();
+    let mut module = mb.build();
+    module
+        .attach_runtime_body("gen_fn", &[], Type::Void, |b| {
+            b.ret(None);
+            Ok(())
+        })
+        .unwrap();
+    let err = emit_module_to_string(
+        &mut module,
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("gen_fn") && err.contains("flat output has no runtime module"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn getter_and_setter_names_are_sanitized() {
+    let mut out = String::new();
+    for (kind, raw) in [
+        (MethodKind::Getter, "get_class"),
+        (MethodKind::Setter, "set_a-b"),
+    ] {
+        let js = crate::js_ast::JsFunction {
+            name: raw.into(),
+            params: vec![("v".into(), Type::Value)],
+            param_defaults: vec![None],
+            return_ty: Type::Void,
+            body: vec![],
+            is_generator: false,
+            visibility: Visibility::Public,
+            method_kind: kind,
+            has_rest_param: false,
+            num_capture_params: 0,
+            capture_modes: vec![],
+        };
+        crate::ast_printer::print_class_method(
+            &js,
+            raw,
+            0,
+            None,
+            false,
+            &reincarnate_core::entity::PrimaryMap::new(),
+            &mut out,
+        )
+        .unwrap();
+    }
+    assert!(out.contains("get _class()"), "{out}");
+    assert!(out.contains("set a_b("), "{out}");
+}
+
+#[test]
+fn call_left_after_rewrites_is_refused() {
+    use crate::js_ast::{JsExpr, JsFunction, JsStmt};
+    let call = JsExpr::Call {
+        callee: Box::new(JsExpr::Field {
+            object: Box::new(JsExpr::Var("Engine".into())),
+            field: "doThing".into(),
+        }),
+        args: vec![],
+    };
+    let func = |body| JsFunction {
+        name: "f".into(),
+        params: vec![],
+        param_defaults: vec![],
+        return_ty: Type::Void,
+        body,
+        is_generator: false,
+        visibility: Visibility::Public,
+        method_kind: MethodKind::Free,
+        has_rest_param: false,
+        num_capture_params: 0,
+        capture_modes: vec![],
+    };
+    let dotted: std::collections::BTreeSet<String> = ["Engine.doThing".to_string()].into();
+    let nested = func(vec![JsStmt::Return(Some(JsExpr::Not(Box::new(
+        call.clone(),
+    ))))]);
+    let err = crate::ast_passes::check_no_unrewritten_calls(&nested, "outer", &dotted)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Engine.doThing") && err.contains("outer"),
+        "unexpected error: {err}"
+    );
+    // A dotted call that is not a registered intrinsic (a native global) is fine.
+    let native = func(vec![JsStmt::Expr(call)]);
+    assert!(crate::ast_passes::check_no_unrewritten_calls(
+        &native,
+        "outer",
+        &std::collections::BTreeSet::new()
+    )
+    .is_ok());
+}

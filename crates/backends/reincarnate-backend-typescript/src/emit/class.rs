@@ -104,7 +104,7 @@ pub(super) fn emit_functions(
     // downstream emit functions so they don't need direct module access.
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
-    let stateful_names = crate::lower::collect_stateful_runtime_names(module);
+    let call_names = crate::lower::collect_call_names(module);
     let closure_bodies =
         compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     for id in all_ids {
@@ -119,7 +119,7 @@ pub(super) fn emit_functions(
                 engine,
                 &closure_bodies,
                 stateful_system_aliases,
-                &stateful_names,
+                &call_names,
                 runtime_config,
                 debug,
                 out,
@@ -142,7 +142,7 @@ pub(super) fn emit_function(
     engine: EngineKind,
     closure_bodies: &HashMap<String, JsFunction>,
     stateful_system_aliases: &BTreeMap<String, String>,
-    stateful_names: &std::collections::BTreeSet<String>,
+    call_names: &crate::lower::CallNames,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
     out: &mut String,
@@ -166,7 +166,7 @@ pub(super) fn emit_function(
     )?;
     let ctx = crate::lower::LowerCtx {
         self_param_name: None,
-        stateful_names: stateful_names.clone(),
+        stateful_names: call_names.stateful.clone(),
         rt_via_this: false,
     };
     let js_func = crate::lower::lower_function(&ast, &ctx)?;
@@ -183,6 +183,7 @@ pub(super) fn emit_function(
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
         }
     };
+    crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
     crate::ast_passes::simplify_boolean_returns(&mut js_func.body);
     crate::ast_passes::hoist_else_after_terminal(&mut js_func.body);
@@ -410,7 +411,7 @@ pub(super) fn emit_class(
         lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_class_ref: &LoweringConfig = &effective_lowering_for_class;
     // Collect stateful runtime function names so that lower_call emits method-call syntax.
-    let stateful_names = crate::lower::collect_stateful_runtime_names(module);
+    let call_names = crate::lower::collect_call_names(module);
     // Compile closure bodies for inlining as arrow functions.
     let closure_bodies = compile_closures(
         &closure_fids,
@@ -435,7 +436,7 @@ pub(super) fn emit_class(
             mutable_global_names,
             late_bound,
             &closure_bodies,
-            &stateful_names,
+            &call_names,
             effective_lowering_class_ref,
             engine,
             debug,
@@ -564,7 +565,7 @@ fn emit_class_method(
     mutable_global_names: &HashSet<String>,
     late_bound: &HashMap<String, String>,
     closure_bodies: &HashMap<String, JsFunction>,
-    stateful_names: &std::collections::BTreeSet<String>,
+    call_names: &crate::lower::CallNames,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     debug: &DebugConfig,
@@ -630,7 +631,7 @@ fn emit_class_method(
 
     let ctx = crate::lower::LowerCtx {
         self_param_name,
-        stateful_names: stateful_names.clone(),
+        stateful_names: call_names.stateful.clone(),
         // Class methods access the runtime via `this._rt`, not a JS parameter.
         rt_via_this: true,
     };
@@ -651,6 +652,7 @@ fn emit_class_method(
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
         }
     };
+    crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
     rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound, module_types)?;
     // Filter cinit: remove assignments that duplicate static readonly field defaults,

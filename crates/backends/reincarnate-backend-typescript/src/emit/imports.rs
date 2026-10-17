@@ -354,6 +354,8 @@ pub(super) struct CallTargets<'a> {
     pub(super) free_funcs: &'a HashSet<String>,
     /// Sanitized names of the generated runtime functions (`_runtime.ts`).
     pub(super) generated_runtime: &'a BTreeSet<String>,
+    /// Flat output: it has no `_runtime` module to import generated functions from.
+    pub(super) flat: bool,
 }
 
 /// Refuse a call whose callee nothing can resolve.
@@ -383,12 +385,19 @@ pub(super) fn check_calls_resolvable(
                 continue;
             }
             let sanitized = sanitize_ident(callee_name)?;
+            let generated = targets.generated_runtime.contains(&sanitized);
             let resolvable = targets.free_funcs.contains(&sanitized)
-                || targets.generated_runtime.contains(&sanitized)
+                || (generated && !targets.flat)
                 || function_modules
                     .as_ref()
                     .is_some_and(|m| m.contains_key(sanitized.as_str()))
                 || crate::lower::is_native_builtin(callee_name);
+            if !resolvable && generated {
+                return Err(CoreError::Project(format!(
+                    "`{}` calls the generated runtime function `{callee_name}`, but flat output has no runtime module to import it from",
+                    module.func_name(caller)
+                )));
+            }
             if !resolvable {
                 return Err(CoreError::Project(format!(
                     "`{}` calls `{callee_name}`, which is not a free function of the module, a generated runtime function, a `function_modules` entry or a natively lowered builtin",
