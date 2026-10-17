@@ -160,7 +160,7 @@ pub(super) fn emit_runtime_imports_with_prefix(
             if sm.stateful.unwrap_or(false) {
                 // Stateful system module — skip namespace import; will be
                 // aliased from `_rt` inside each function.
-                let ident = sanitize_ident(sys);
+                let ident = sanitize_ident(sys)?;
                 // Property name: strip engine prefix (e.g. "SugarCube.Output" → "Output").
                 let prop = sys.split('.').next_back().unwrap_or(sys).to_string();
                 stateful_system_aliases.insert(ident, prop);
@@ -168,7 +168,7 @@ pub(super) fn emit_runtime_imports_with_prefix(
                 by_mod
                     .entry(sm.path.clone())
                     .or_default()
-                    .push(sanitize_ident(sys));
+                    .push(sanitize_ident(sys)?);
             }
         } else {
             return Err(CoreError::Project(format!(
@@ -261,7 +261,7 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                             "call to {callee_fid:?}, which has no function name in the module"
                         ))
                     })?;
-                    used.insert(sanitize_ident(fname));
+                    used.insert(sanitize_ident(fname)?);
                 }
                 Op::SystemCall { system, method, .. } if engine == EngineKind::Twine => {
                     for name in crate::rewrites::twine::rewrite_introduced_calls(system, method) {
@@ -273,19 +273,7 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 // treatment as direct calls.  Names are sanitized (e.g. `anon@N@...` →
                 // `anon_N_...`) at print time; sanitize here too so runtime.json lookup works.
                 Op::GlobalRef(name) => {
-                    used.insert(sanitize_ident(name));
-                }
-                // A closure reference used as a value (e.g. a GMS2.3+
-                // constructor reference threaded through `@@NewGMLObject@@` —
-                // see translate/ops.rs) lowers to a bare identifier at the
-                // callee position of a `new <name>(...)` expression, exactly
-                // like `GlobalRef` above. It needs the same import treatment.
-                // With-body closures also use `MakeClosure`, but their `func`
-                // is a synthesized inner-function name that matches no free
-                // function, runtime module, or class name below — inserting
-                // it here is a harmless no-op for that case.
-                Op::MakeClosure { func, .. } => {
-                    used.insert(sanitize_ident(func));
+                    used.insert(sanitize_ident(name)?);
                 }
                 // Coerce casts emit bare function calls: int(x), uint(x).
                 Op::Cast(_, Type::Int(32), CastKind::Coerce) => {
@@ -315,11 +303,101 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 | Op::Yield(_)
                 | Op::CoroutineCreate { .. }
                 | Op::CoroutineResume(_)
-                | Op::Spread(_) => {}
+                | Op::Spread(_)
+                // Lowering refuses closure references, so none reaches the emitted code.
+                | Op::MakeClosure { .. } => {}
             }
         }
     }
     Ok(used)
+}
+
+/// Reverse map of the runtime config's `function_modules`: function name →
+/// (module path, stateful), expanded with every runtime-registry alias of a
+/// listed name.
+///
+/// If the config lists a name (canonical or alias), its FuncId is found in the
+/// runtime registry and every other registry entry pointing to the same FuncId
+/// is added. This bridges the gap when call sites emit the canonical name but
+/// function_modules lists the alias, or vice versa.
+fn function_module_map<'a>(
+    cfg: &'a RuntimeConfig,
+    module: &'a Module,
+) -> HashMap<&'a str, (&'a str, bool)> {
+    let mut func_to_module: HashMap<&str, (&str, bool)> = HashMap::new();
+    for group in &cfg.function_modules {
+        let is_stateful = group.stateful.unwrap_or(false);
+        for name in &group.names {
+            func_to_module.insert(name.as_str(), (group.path.as_str(), is_stateful));
+        }
+    }
+    let mut alias_expansions: Vec<(&str, (&str, bool))> = Vec::new();
+    for (name, &entry) in &func_to_module {
+        if let Some(&fid) = module.runtime_registry.get(*name) {
+            for (reg_name, &reg_fid) in &module.runtime_registry {
+                if reg_fid == fid && reg_name.as_str() != *name {
+                    alias_expansions.push((reg_name.as_str(), entry));
+                }
+            }
+        }
+    }
+    for (name, entry) in alias_expansions {
+        func_to_module.entry(name).or_insert(entry);
+    }
+    func_to_module
+}
+
+/// The names of the functions a call can be resolved against, besides the
+/// natively lowered builtins.
+pub(super) struct CallTargets<'a> {
+    /// Sanitized names of the module's free functions (`_init.ts`).
+    pub(super) free_funcs: &'a HashSet<String>,
+    /// Sanitized names of the generated runtime functions (`_runtime.ts`).
+    pub(super) generated_runtime: &'a BTreeSet<String>,
+}
+
+/// Refuse a call whose callee nothing can resolve.
+///
+/// A call is resolvable when its callee is a free function of the module, a
+/// generated runtime function, a `function_modules` entry of the runtime
+/// config, a stateful runtime method (invoked on the runtime handle), or lowered
+/// to a native construct by [`crate::lower::is_native_builtin`]. Any other call
+/// would be emitted with no import and no definition.
+///
+/// Dotted callees (`A.b`) are not checked: they are never imported and are
+/// consumed by the engine rewrites, which refuse the ones they cannot resolve.
+pub(super) fn check_calls_resolvable(
+    module: &Module,
+    runtime_config: Option<&RuntimeConfig>,
+    targets: &CallTargets<'_>,
+) -> Result<(), CoreError> {
+    let function_modules = runtime_config.map(|cfg| function_module_map(cfg, module));
+    let stateful = crate::lower::collect_stateful_runtime_names(module);
+    for (caller, func) in module.functions.iter() {
+        for (_inst_id, inst) in func.insts.iter() {
+            let Op::Call { func: callee, .. } = &inst.op else {
+                continue;
+            };
+            let callee_name = module.func_name(*callee);
+            if callee_name.contains('.') || stateful.contains(callee_name) {
+                continue;
+            }
+            let sanitized = sanitize_ident(callee_name)?;
+            let resolvable = targets.free_funcs.contains(&sanitized)
+                || targets.generated_runtime.contains(&sanitized)
+                || function_modules
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(sanitized.as_str()))
+                || crate::lower::is_native_builtin(callee_name);
+            if !resolvable {
+                return Err(CoreError::Project(format!(
+                    "`{}` calls `{callee_name}`, which is not a free function of the module, a generated runtime function, a `function_modules` entry or a natively lowered builtin",
+                    module.func_name(caller)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Emit import statements for runtime-provided free functions.
@@ -340,33 +418,7 @@ pub(super) fn emit_function_imports_with_prefix(
     if cfg.function_modules.is_empty() {
         return;
     }
-    // Build reverse map: function_name → (module_path, stateful).
-    let mut func_to_module: HashMap<&str, (&str, bool)> = HashMap::new();
-    for group in &cfg.function_modules {
-        let is_stateful = group.stateful.unwrap_or(false);
-        for name in &group.names {
-            func_to_module.insert(name.as_str(), (group.path.as_str(), is_stateful));
-        }
-    }
-
-    // Expand func_to_module with aliases: if the config lists a name (canonical
-    // or alias), find its FuncId in the runtime registry, then add all other
-    // registry entries pointing to the same FuncId. This bridges the gap when
-    // call sites emit the canonical name but function_modules lists the alias,
-    // or vice versa.
-    let mut alias_expansions: Vec<(String, (&str, bool))> = Vec::new();
-    for (name, &entry) in &func_to_module {
-        if let Some(&fid) = module.runtime_registry.get(*name) {
-            for (reg_name, &reg_fid) in &module.runtime_registry {
-                if reg_fid == fid && reg_name.as_str() != *name {
-                    alias_expansions.push((reg_name.clone(), entry));
-                }
-            }
-        }
-    }
-    for (name, entry) in &alias_expansions {
-        func_to_module.entry(name.as_str()).or_insert(*entry);
-    }
+    let func_to_module = function_module_map(cfg, module);
     // Group needed imports by module path (pure only; stateful entries are skipped).
     let mut by_mod: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for name in call_names {
@@ -399,18 +451,21 @@ pub(super) fn emit_free_function_imports(
     free_func_names: &HashSet<String>,
     depth: usize,
     out: &mut String,
-) {
+) -> Result<(), CoreError> {
     let needed: BTreeSet<&str> = call_names
         .iter()
         .filter(|n| free_func_names.contains(n.as_str()))
         .map(|n| n.as_str())
         .collect();
     if needed.is_empty() {
-        return;
+        return Ok(());
     }
     // Sanitize identifier names (e.g. `anon@1155@...` → `anon_1155_...`) to match
     // what `sanitize_ident` produces for the exported function name.
-    let mut names: Vec<String> = needed.into_iter().map(sanitize_ident).collect();
+    let mut names: Vec<String> = needed
+        .into_iter()
+        .map(sanitize_ident)
+        .collect::<Result<_, _>>()?;
     names.sort();
     names.dedup();
     // _init.ts lives in module_dir, so we go up `depth` levels (one per
@@ -426,6 +481,7 @@ pub(super) fn emit_free_function_imports(
         names.join(", ")
     );
     out.push('\n');
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,10 +1610,10 @@ pub(super) fn emit_intra_imports(
         };
         let mut import_names: Vec<String> = Vec::new();
         for name in &refs.globals_used {
-            import_names.push(sanitize_ident(name));
+            import_names.push(sanitize_ident(name)?);
             // Also import the setter for mutable globals.
             if mutable_global_names.contains(name.as_str()) {
-                import_names.push(format!("$set_{}", sanitize_ident(name)));
+                import_names.push(format!("$set_{}", sanitize_ident(name)?));
             }
         }
         let _ = writeln!(
@@ -1571,21 +1627,22 @@ pub(super) fn emit_intra_imports(
 }
 
 /// Emit IR-level imports (Module.imports).
-pub(super) fn emit_imports(module: &Module, out: &mut String) {
+pub(super) fn emit_imports(module: &Module, out: &mut String) -> Result<(), CoreError> {
     for import in &module.imports {
         let name = match &import.alias {
             Some(alias) => {
                 format!(
                     "{} as {}",
-                    sanitize_ident(&import.name),
-                    sanitize_ident(alias)
+                    sanitize_ident(&import.name)?,
+                    sanitize_ident(alias)?
                 )
             }
-            None => sanitize_ident(&import.name),
+            None => sanitize_ident(&import.name)?,
         };
         let _ = writeln!(out, "import {{ {name} }} from \"./{}\";", import.module);
     }
     if !module.imports.is_empty() {
         out.push('\n');
     }
+    Ok(())
 }

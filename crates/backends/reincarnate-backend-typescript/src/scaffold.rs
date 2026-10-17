@@ -198,18 +198,18 @@ fn generate_twine_index_html(
 }
 
 /// Build passage map entries: `"Name": func_name` for each passage.
-fn build_passage_map(modules: &[Module]) -> String {
+fn build_passage_map(modules: &[Module]) -> Result<String, CoreError> {
     let mut entries = Vec::new();
     for module in modules {
         for (display_name, func_name) in &module.passage_names {
             let escaped = display_name.replace('\\', "\\\\").replace('"', "\\\"");
-            entries.push(format!("  \"{escaped}\": {}", sanitize_ident(func_name)));
+            entries.push(format!("  \"{escaped}\": {}", sanitize_ident(func_name)?));
         }
     }
     if entries.is_empty() {
-        "{}".to_string()
+        Ok("{}".to_string())
     } else {
-        format!("{{\n{}\n}}", entries.join(",\n"))
+        Ok(format!("{{\n{}\n}}", entries.join(",\n")))
     }
 }
 
@@ -260,17 +260,26 @@ fn build_passage_sources(modules: &[Module]) -> String {
 /// Build user script call statements (e.g. `__user_script_0();`).
 ///
 /// Detects functions named `__user_script_*` in the module and emits
-/// direct calls so they run before the story starts.
-fn build_user_script_calls(modules: &[Module]) -> String {
+/// direct calls so they run before the story starts. A user script that is
+/// not public cannot be called from the entry point, so it is an error rather
+/// than skipped.
+fn build_user_script_calls(modules: &[Module]) -> Result<String, CoreError> {
     let mut calls = Vec::new();
     for module in modules {
         for func in module.functions.values() {
-            if func.name.starts_with("__user_script_") && func.visibility == Visibility::Public {
-                calls.push(format!("{}(_rt);", sanitize_ident(&func.name)));
+            if !func.name.starts_with("__user_script_") {
+                continue;
             }
+            if func.visibility != Visibility::Public {
+                return Err(CoreError::Project(format!(
+                    "user script `{}` of module `{}` is not public, so the entry point cannot call it",
+                    func.name, module.name
+                )));
+            }
+            calls.push(format!("{}(_rt);", sanitize_ident(&func.name)?));
         }
     }
-    calls.join("\n")
+    Ok(calls.join("\n"))
 }
 
 /// Find the root class name from `EntryPoint::ConstructClass` metadata.
@@ -455,10 +464,10 @@ fn generate_main(
     // If the scaffold has a custom entry template, use it.
     if let Some(entry) = runtime_config.and_then(|c| c.scaffold.entry.as_deref()) {
         let class_list = class_names.join(", ");
-        let passage_map = build_passage_map(modules);
+        let passage_map = build_passage_map(modules)?;
         let passage_tags = build_passage_tags(modules);
         let passage_sources = build_passage_sources(modules);
-        let user_scripts = build_user_script_calls(modules);
+        let user_scripts = build_user_script_calls(modules)?;
         let start_passage = if entry.contains("{startPassage}") {
             find_start_passage(modules)?
         } else {
@@ -524,7 +533,7 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
         let sanitized: Vec<String> = public_funcs
             .iter()
             .map(|f| sanitize_ident(&f.name))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let _ = writeln!(
             out,
             "import {{ {} }} from \"./{}\";",
@@ -546,7 +555,7 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
                 && func.visibility == Visibility::Public
                 && func.method_kind != MethodKind::Closure
             {
-                imports.push(sanitize_ident(&func.name));
+                imports.push(sanitize_ident(&func.name)?);
             }
         }
         if !imports.is_empty() {
@@ -566,7 +575,7 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
 /// suffix (`_2`, `_3`, …) after the first, mirroring the file-name dedup in
 /// `emit_class_file`.
 fn public_class_ts_names(module: &Module) -> Result<Vec<String>, CoreError> {
-    let class_names = build_class_names(module);
+    let class_names = build_class_names(module)?;
     let mut seen_ts_names: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut names = Vec::new();
@@ -656,7 +665,7 @@ fn resolve_class_short_name(modules: &[Module], fqn: &str) -> Result<String, Cor
                     format!("{}.{}", class.namespace.join("."), class.name)
                 };
                 if fqn_from_class == fqn {
-                    return Ok(sanitize_ident(&class.name));
+                    return sanitize_ident(&class.name);
                 }
             }
         }
@@ -674,7 +683,7 @@ fn func_call_name(module: &Module, fid: FuncId) -> Result<String, CoreError> {
             module.name
         ))
     })?;
-    Ok(sanitize_ident(&func.name))
+    sanitize_ident(&func.name)
 }
 
 #[cfg(test)]
@@ -729,7 +738,8 @@ mod tests {
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
-        });
+        })
+        .unwrap();
 
         mb.set_entry_point(EntryPoint::ConstructClass("MyApp".into()));
         let module = mb.build();
@@ -808,7 +818,8 @@ mod tests {
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
-        });
+        })
+        .unwrap();
 
         mb.set_entry_point(EntryPoint::ConstructClass("App".into()));
         let module = mb.build();
@@ -847,5 +858,37 @@ mod tests {
 
         let html = generate_index_html(&[module], Some("favicon.png")).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"./favicon.png\">"));
+    }
+
+    #[test]
+    fn non_public_user_script_is_an_error() {
+        let mut mb = ModuleBuilder::new("story");
+        let mut fb = FunctionBuilder::new(
+            "__user_script_0",
+            FunctionSig::default(),
+            Visibility::Private,
+        );
+        fb.ret(None);
+        mb.add_function(fb.build());
+        let err = build_user_script_calls(&[mb.build()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("__user_script_0"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn public_user_script_is_called() {
+        let mut mb = ModuleBuilder::new("story");
+        let mut fb = FunctionBuilder::new(
+            "__user_script_0",
+            FunctionSig::default(),
+            Visibility::Public,
+        );
+        fb.ret(None);
+        mb.add_function(fb.build());
+        assert_eq!(
+            build_user_script_calls(&[mb.build()]).unwrap(),
+            "__user_script_0(_rt);"
+        );
     }
 }

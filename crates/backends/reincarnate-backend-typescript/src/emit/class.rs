@@ -172,7 +172,7 @@ pub(super) fn emit_function(
     let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {
         EngineKind::GameMaker => {
-            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, closure_bodies, None)?
+            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, None)?
         }
         EngineKind::Flash => crate::rewrites::flash::rewrite_flash_function(js_func, false)
             .map_err(|message| CoreError::UnsupportedLowering {
@@ -273,10 +273,10 @@ pub(super) fn emit_class(
                 String::new()
             } else {
                 // Use disambiguated name for the superclass if it's a duplicate.
-                let super_ts = class_names
-                    .get(sc.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_ident(base));
+                let super_ts = match class_names.get(sc.as_str()) {
+                    Some(name) => name.clone(),
+                    None => sanitize_ident(base)?,
+                };
                 format!(" extends {super_ts}")
             }
         }
@@ -294,7 +294,7 @@ pub(super) fn emit_class(
 
     // Static fields from ClassDef (class-level Slot/Const + promoted instance Consts).
     for f in &group.class_def.static_fields {
-        let ident = sanitize_ident(&f.name);
+        let ident = sanitize_ident(&f.name)?;
         let ts = ts_type_with_names_and_module(&f.ty, class_names, &module.types)?;
         let ov = if parent_method_names_early.contains(f.name.as_str()) {
             "override "
@@ -315,7 +315,7 @@ pub(super) fn emit_class(
 
     // Instance fields from the class's TypeDecl.
     for field in &group.fields {
-        let ident = sanitize_ident(&field.name);
+        let ident = sanitize_ident(&field.name)?;
         let ts = ts_type_with_names_and_module(&field.ty, class_names, &module.types)?;
         // A field that shadows a parent-class field/method needs `override`.
         let ov = if parent_method_names_early.contains(field.name.as_str()) {
@@ -456,7 +456,7 @@ fn emit_abstract_member(
     out: &mut String,
 ) -> Result<(), CoreError> {
     use crate::types::ts_type_with_module;
-    let ident = sanitize_ident(&m.name);
+    let ident = sanitize_ident(&m.name)?;
     let ret_ts = ts_type_with_module(&m.return_ty, module_types)?;
     match m.kind {
         MethodKind::Getter => {
@@ -636,11 +636,9 @@ fn emit_class_method(
     };
     let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {
-        EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
-            js_func,
-            closure_bodies,
-            Some(&raw_name),
-        )?,
+        EngineKind::GameMaker => {
+            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, Some(&raw_name))?
+        }
         EngineKind::Flash => {
             crate::rewrites::flash::rewrite_flash_function(js_func, !suppress_super).map_err(
                 |message| CoreError::UnsupportedLowering {

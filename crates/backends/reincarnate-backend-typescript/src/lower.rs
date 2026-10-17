@@ -307,20 +307,10 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
         Expr::Spread(inner) => JsExpr::Spread(Box::new(lower_expr(inner, ctx)?)),
 
         Expr::MakeClosure { func, captures } => {
-            // Lower to a SugarCube.Engine.closure syscall with the function name
-            // as the first arg and capture values as subsequent args.  The twine
-            // rewrite pass converts this to an IIFE when captures are present,
-            // or a plain ArrowFunction when there are none.
-            let mut args = Vec::with_capacity(captures.len() + 1);
-            args.push(JsExpr::Literal(
-                reincarnate_core::ir::value::Constant::String(func.clone()),
-            ));
-            args.extend(lower_exprs(captures, ctx)?);
-            JsExpr::SystemCall {
-                system: "SugarCube.Engine".to_string(),
-                method: "closure".to_string(),
-                args,
-            }
+            return Err(CoreError::Project(format!(
+                "closure `{func}` with {} capture(s): the backend has no target-language lowering for a closure reference, which carries only a function name and capture values and not the body",
+                captures.len()
+            )));
         }
     })
 }
@@ -519,6 +509,22 @@ fn method_call(
     })
 }
 
+/// Whether `name` is lowered to a native construct by [`lower_builtin_opt`]
+/// rather than emitted as a call to a function that must exist.
+///
+/// Derived from `lower_builtin_opt` itself (the lowering arms are the only
+/// definition of the natively lowered set): the name is lowered against more
+/// arguments than any arm reads, and `Some` means an arm matched.
+pub fn is_native_builtin(name: &str) -> bool {
+    let ctx = LowerCtx {
+        self_param_name: None,
+        stateful_names: Default::default(),
+        rt_via_this: false,
+    };
+    let probe: Vec<Expr> = (0..8).map(|i| Expr::Var(format!("a{i}"))).collect();
+    matches!(lower_builtin_opt(name, &probe, &ctx), Ok(Some(_)))
+}
+
 /// Try to expand a core builtin name into the appropriate `JsExpr`.
 /// Returns `None` if the name is not a known core builtin.
 fn lower_builtin_opt(
@@ -631,128 +637,6 @@ fn lower_builtin_opt(
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
         "array_get_index_arr" => Some(method_call(op_name, 0, "indexOf", &[1], args, ctx)?),
         // --- Other ---
-
-        // variable_struct_exists_rt: (Unknown, String) -> Bool
-        // emit as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
-        "variable_struct_exists_rt" => {
-            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
-            let not_null = JsExpr::LooseNe {
-                lhs: Box::new(s.clone()),
-                rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
-            };
-            let has_own = JsExpr::Call {
-                callee: Box::new(build_dotted_path("Object.prototype.hasOwnProperty.call")),
-                args: vec![s, name],
-            };
-            Some(JsExpr::LogicalAnd {
-                lhs: Box::new(not_null),
-                rhs: Box::new(has_own),
-            })
-        }
-
-        // variable_struct_get_rt: (Unknown, String) -> Unknown
-        // emit as: struct != null ? struct[name] : undefined
-        "variable_struct_get_rt" => {
-            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
-            let not_null = JsExpr::LooseNe {
-                lhs: Box::new(s.clone()),
-                rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
-            };
-            let index = JsExpr::Index {
-                collection: Box::new(s),
-                index: Box::new(name),
-            };
-            Some(JsExpr::Ternary {
-                cond: Box::new(not_null),
-                then_val: Box::new(index),
-                else_val: Box::new(JsExpr::Var("undefined".to_string())),
-            })
-        }
-
-        // variable_struct_names_count_rt: (Unknown) -> Float64
-        // emit as: struct != null ? Object.keys(struct).length : 0
-        "variable_struct_names_count_rt" => {
-            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let not_null = JsExpr::LooseNe {
-                lhs: Box::new(s.clone()),
-                rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
-            };
-            let keys_call = JsExpr::Call {
-                callee: Box::new(build_dotted_path("Object.keys")),
-                args: vec![s],
-            };
-            let length = JsExpr::Field {
-                object: Box::new(keys_call),
-                field: "length".to_string(),
-            };
-            Some(JsExpr::Ternary {
-                cond: Box::new(not_null),
-                then_val: Box::new(length),
-                else_val: Box::new(JsExpr::Literal(
-                    reincarnate_core::ir::value::Constant::Float(0.0),
-                )),
-            })
-        }
-
-        // variable_struct_get_names_rt: (Unknown) -> Array<String>
-        // emit as: struct != null ? Object.keys(struct) : []
-        "variable_struct_get_names_rt" => {
-            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let not_null = JsExpr::LooseNe {
-                lhs: Box::new(s.clone()),
-                rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
-            };
-            let keys_call = JsExpr::Call {
-                callee: Box::new(build_dotted_path("Object.keys")),
-                args: vec![s],
-            };
-            Some(JsExpr::Ternary {
-                cond: Box::new(not_null),
-                then_val: Box::new(keys_call),
-                else_val: Box::new(JsExpr::ArrayInit(vec![])),
-            })
-        }
-
-        // variable_struct_set_rt: (Unknown, String, Unknown) -> Void
-        // emit as: struct[name] = val
-        "variable_struct_set_rt" => {
-            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
-            let val = lower_expr(arg(op_name, args, 2)?, ctx)?;
-            Some(JsExpr::Assign {
-                lhs: Box::new(JsExpr::Index {
-                    collection: Box::new(s),
-                    index: Box::new(name),
-                }),
-                rhs: Box::new(val),
-            })
-        }
-
-        // string_digits_rt(str) -> str.replace(/\D/g, "")
-        "string_digits_rt" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Field {
-                object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-                field: "replace".to_string(),
-            }),
-            args: vec![
-                JsExpr::Regex(r"/\D/g".to_string()),
-                JsExpr::Literal(reincarnate_core::ir::value::Constant::String(String::new())),
-            ],
-        }),
-
-        // string_letters_rt(str) -> str.replace(/[^a-zA-Z]/g, "")
-        "string_letters_rt" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Field {
-                object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-                field: "replace".to_string(),
-            }),
-            args: vec![
-                JsExpr::Regex(r"/[^a-zA-Z]/g".to_string()),
-                JsExpr::Literal(reincarnate_core::ir::value::Constant::String(String::new())),
-            ],
-        }),
 
         // --- Comparison builtins ---
         "cmp_eq" => Some(JsExpr::Cmp {

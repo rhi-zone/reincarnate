@@ -51,7 +51,7 @@ pub fn ts_type_id(
     id: TypeId,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
 ) -> Result<String, CoreError> {
-    Ok(sanitize_ident(&instance_short_name(id, module_types)?))
+    sanitize_ident(&instance_short_name(id, module_types)?)
 }
 
 /// Map an IR [`Type`] to its TypeScript representation.
@@ -232,10 +232,10 @@ fn instance_name_with_names(
     module_types: &PrimaryMap<TypeId, TypeDecl>,
 ) -> Result<String, CoreError> {
     let name = named_type(id, module_types)?;
-    Ok(class_names
-        .get(name)
-        .cloned()
-        .unwrap_or_else(|| sanitize_ident(name.rsplit("::").next().unwrap_or(name))))
+    match class_names.get(name) {
+        Some(ts_name) => Ok(ts_name.clone()),
+        None => sanitize_ident(name.rsplit("::").next().unwrap_or(name)),
+    }
 }
 
 /// Wrap compound types in parens when used in contexts like `T[]`.

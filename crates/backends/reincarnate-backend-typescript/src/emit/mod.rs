@@ -27,14 +27,15 @@ pub(crate) use sanitize::sanitize_ident;
 // Use items from sub-modules within this module.
 use class::{compile_closures, emit_class, emit_function, emit_functions, group_by_class};
 use imports::{
-    collect_all_struct_names, collect_call_names_from_funcs, collect_class_references,
-    collect_global_type_imports, collect_runtime_system_names, collect_type_refs_from_function,
-    compute_transitive_value_imports, emit_external_imports, emit_free_function_imports,
-    emit_function_imports_with_prefix, emit_imports, emit_intra_imports, emit_runtime_imports,
-    emit_runtime_imports_for, registry_entry, relative_import_path, strip_unused_namespace_imports,
+    check_calls_resolvable, collect_all_struct_names, collect_call_names_from_funcs,
+    collect_class_references, collect_global_type_imports, collect_runtime_system_names,
+    collect_type_refs_from_function, compute_transitive_value_imports, emit_external_imports,
+    emit_free_function_imports, emit_function_imports_with_prefix, emit_imports,
+    emit_intra_imports, emit_runtime_imports, emit_runtime_imports_for, registry_entry,
+    relative_import_path, strip_unused_namespace_imports, CallTargets,
 };
 use rewrites::visibility_prefix;
-use sanitize::{rename_colliding_free_funcs, rename_shadowing_locals};
+use sanitize::{check_declared_names, rename_colliding_free_funcs, rename_shadowing_locals};
 use scaffold::ClassMeta;
 
 /// Which engine's rewrite pass to use.
@@ -165,14 +166,33 @@ pub fn emit_module_to_string(
 ) -> Result<String, CoreError> {
     intern_runtime_types(module, runtime_config);
     let mut out = String::new();
-    let class_names = build_class_names(module);
+    let class_names = build_class_names(module)?;
     let empty_type_defs = BTreeMap::new();
     let type_defs = runtime_config
         .map(|c| &c.type_definitions)
         .unwrap_or(&empty_type_defs);
     let class_meta = ClassMeta::build(module, type_defs)?;
 
+    check_declared_names(module)?;
     let engine = detect_engine(runtime_config);
+    {
+        // Flat output defines every free function in the one file and has no
+        // generated `_runtime` module.
+        let (_, free_funcs) = group_by_class(module)?;
+        let free_func_names: HashSet<String> = free_funcs
+            .iter()
+            .map(|&fid| sanitize_ident(module.func_name(fid)))
+            .collect::<Result<_, _>>()?;
+        let no_generated = BTreeSet::new();
+        check_calls_resolvable(
+            module,
+            runtime_config,
+            &CallTargets {
+                free_funcs: &free_func_names,
+                generated_runtime: &no_generated,
+            },
+        )?;
+    }
     let mut stateful_system_aliases = BTreeMap::new();
     emit_runtime_imports(
         module,
@@ -201,7 +221,7 @@ pub fn emit_module_to_string(
         );
         out.push('\n');
     }
-    emit_imports(module, &mut out);
+    emit_imports(module, &mut out)?;
     emit_structs(module, &mut out)?;
     emit_enums(module, &mut out)?;
     emit_globals(module, &mut out)?;
@@ -303,15 +323,18 @@ impl ClassRegistry {
     ) -> Result<Self, CoreError> {
         let mut classes = HashMap::new();
         for class in &module.classes {
-            let base_short = sanitize_ident(&class.name);
+            let base_short = sanitize_ident(&class.name)?;
             let qualified = qualified_class_name(class);
             // Use the disambiguated TypeScript identifier as the short_name.
             let ts_name = class_ts_name(class_names, class)?.clone();
 
             // Path segments use the BASE file-system name (not the TS identifier),
             // since the file on disk is still named after the original short name.
-            let mut segments: Vec<String> =
-                class.namespace.iter().map(|s| sanitize_ident(s)).collect();
+            let mut segments: Vec<String> = class
+                .namespace
+                .iter()
+                .map(|s| sanitize_ident(s))
+                .collect::<Result<_, _>>()?;
             segments.push(base_short.clone());
 
             // Key by qualified name: "classes.Scenes.Areas.Swamp::CorruptedDriderScene"
@@ -376,7 +399,8 @@ impl ClassRegistry {
             .or_else(|| {
                 // Try sanitized form — raw GML names like "6parent" need the
                 // underscore prefix added by sanitize_ident → "_6parent".
-                let sanitized = sanitize_ident(name);
+                // An empty name sanitizes to nothing and names no class.
+                let sanitized = sanitize_ident(name).ok()?;
                 if sanitized != name {
                     self.classes.get(&sanitized)
                 } else {
@@ -392,29 +416,28 @@ impl ClassRegistry {
 /// named `GooArmor` in different AS3 namespaces), both are disambiguated by
 /// prepending the last namespace segment: `Armors_GooArmor` and `NPCs_GooArmor`.
 /// Unique class names are kept as-is.
-pub(crate) fn build_class_names(module: &Module) -> HashMap<String, String> {
+pub(crate) fn build_class_names(module: &Module) -> Result<HashMap<String, String>, CoreError> {
     // Count occurrences of each sanitized short name.
     let mut counts: HashMap<String, usize> = HashMap::new();
     for class in &module.classes {
-        *counts.entry(sanitize_ident(&class.name)).or_insert(0) += 1;
+        *counts.entry(sanitize_ident(&class.name)?).or_insert(0) += 1;
     }
     module
         .classes
         .iter()
         .map(|c| {
-            let short = sanitize_ident(&c.name);
+            let short = sanitize_ident(&c.name)?;
             let ts_name = if counts.get(&short).copied().unwrap_or(0) > 1 {
                 // Disambiguate: prepend the last namespace segment.
-                let ns_last = c
-                    .namespace
-                    .last()
-                    .map(|s| sanitize_ident(s))
-                    .unwrap_or_default();
+                let ns_last = match c.namespace.last() {
+                    Some(s) => sanitize_ident(s)?,
+                    None => String::new(),
+                };
                 format!("{ns_last}_{short}")
             } else {
                 short
             };
-            (qualified_class_name(c), ts_name)
+            Ok((qualified_class_name(c), ts_name))
         })
         .collect()
 }
@@ -498,12 +521,12 @@ fn emit_struct_fields(
     out: &mut String,
 ) -> Result<(), CoreError> {
     let vis = visibility_prefix(visibility);
-    let _ = writeln!(out, "{vis}interface {} {{", sanitize_ident(name));
+    let _ = writeln!(out, "{vis}interface {} {{", sanitize_ident(name)?);
     for field in fields {
         let _ = writeln!(
             out,
             "  {}: {};",
-            sanitize_ident(&field.name),
+            sanitize_ident(&field.name)?,
             ts_type_with_module(&field.ty, module_types)?
         );
     }
@@ -543,7 +566,7 @@ fn emit_enums(module: &Module, out: &mut String) -> Result<(), CoreError> {
         let _ = writeln!(
             out,
             "{vis}type {} = {};",
-            sanitize_ident(&def.name),
+            sanitize_ident(&def.name)?,
             variants.join(" | ")
         );
         out.push('\n');
@@ -564,7 +587,7 @@ fn emit_globals(module: &Module, out: &mut String) -> Result<(), CoreError> {
         } else {
             "const"
         };
-        let ident = sanitize_ident(&global.name);
+        let ident = sanitize_ident(&global.name)?;
         let ts = ts_type_with_module(&global.ty, &module.types)?;
         if let Some(val) = &global.init {
             let _ = writeln!(
@@ -644,7 +667,7 @@ fn emit_globals_file(
         } else {
             "const"
         };
-        let ident = sanitize_ident(&global.name);
+        let ident = sanitize_ident(&global.name)?;
         let ts = ts_type_with_module(&global.ty, &module.types)?;
         if let Some(val) = &global.init {
             let _ = writeln!(
@@ -721,14 +744,14 @@ fn emit_class_file(
     seen_paths: &mut HashMap<String, usize>,
 ) -> Result<(), CoreError> {
     let class_def = &group.class_def;
-    let short_name = sanitize_ident(&class_def.name);
+    let short_name = sanitize_ident(&class_def.name)?;
 
     // Path segments for this class: namespace segments + class name.
     let mut segments: Vec<String> = class_def
         .namespace
         .iter()
         .map(|s| sanitize_ident(s))
-        .collect();
+        .collect::<Result<_, _>>()?;
     segments.push(short_name.clone());
 
     // Detect file-path collisions: two classes in the same namespace with the
@@ -760,7 +783,7 @@ fn emit_class_file(
     // Create nested directory.
     let mut file_dir = module_dir.to_path_buf();
     for seg in &class_def.namespace {
-        file_dir = file_dir.join(sanitize_ident(seg));
+        file_dir = file_dir.join(sanitize_ident(seg)?);
     }
     fs::create_dir_all(&file_dir).map_err(CoreError::Io)?;
 
@@ -831,7 +854,7 @@ fn emit_class_file(
         runtime_config,
         module,
     );
-    emit_free_function_imports(&calls, free_func_names, depth, &mut out);
+    emit_free_function_imports(&calls, free_func_names, depth, &mut out)?;
     if let Some(preamble) = runtime_config.and_then(|c| c.class_preamble.as_ref()) {
         let prefix = "../".repeat(depth + 1);
         let prefix = prefix.trim_end_matches('/');
@@ -1137,9 +1160,9 @@ fn emit_free_functions_file(
     if !refs.globals_used.is_empty() {
         let mut import_names: Vec<String> = Vec::new();
         for name in &refs.globals_used {
-            import_names.push(sanitize_ident(name));
+            import_names.push(sanitize_ident(name)?);
             if mutable_global_names.contains(name.as_str()) {
-                import_names.push(format!("$set_{}", sanitize_ident(name)));
+                import_names.push(format!("$set_{}", sanitize_ident(name)?));
             }
         }
         let _ = writeln!(
@@ -1149,7 +1172,7 @@ fn emit_free_functions_file(
         );
     }
 
-    emit_imports(module, &mut out);
+    emit_imports(module, &mut out)?;
 
     let closure_fids: Vec<FuncId> = free_funcs
         .iter()
@@ -1213,7 +1236,7 @@ pub fn emit_module_to_dir(
     fs::create_dir_all(&module_dir).map_err(CoreError::Io)?;
 
     let (class_groups, free_funcs) = group_by_class(module)?;
-    let class_names = build_class_names(module);
+    let class_names = build_class_names(module)?;
     let registry = ClassRegistry::from_module(module, &class_names, runtime_config)?;
     let empty_type_defs = BTreeMap::new();
     let type_defs = runtime_config
@@ -1243,7 +1266,7 @@ pub fn emit_module_to_dir(
     let engine = detect_engine(runtime_config);
 
     // Rename colliding free functions before emission.
-    rename_colliding_free_funcs(module, &free_funcs, &known_classes);
+    rename_colliding_free_funcs(module, &free_funcs, &known_classes)?;
 
     // Rename local variables that shadow imported function names (e.g. `int`).
     let func_names_global: HashMap<FuncId, String> = module
@@ -1254,12 +1277,13 @@ pub fn emit_module_to_dir(
     let imported_names =
         collect_call_names_from_funcs(module.functions.values(), engine, &func_names_global)?;
     rename_shadowing_locals(module, &imported_names);
+    check_declared_names(module)?;
 
     // Rebuild free_func_names after potential renames.
     let free_func_names: HashSet<String> = free_funcs
         .iter()
         .map(|&fid| sanitize_ident(module.func_name(fid)))
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // Collect generated runtime function names before emitting anything so that
     // all emit steps can route imports to `_runtime` vs. handwritten modules.
@@ -1273,8 +1297,16 @@ pub fn emit_module_to_dir(
             .iter()
             .filter(|(_name, &fid)| module.functions[fid].inline_hint == InlineHint::Always)
             .map(|(name, _fid)| sanitize_ident(name))
-            .collect()
+            .collect::<Result<_, _>>()?
     };
+    check_calls_resolvable(
+        module,
+        runtime_config,
+        &CallTargets {
+            free_funcs: &free_func_names,
+            generated_runtime: &generated_runtime_names,
+        },
+    )?;
 
     let mut barrel_exports: Vec<String> = Vec::new();
 

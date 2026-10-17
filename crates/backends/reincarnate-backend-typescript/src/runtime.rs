@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -24,31 +24,28 @@ fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Collect the set of top-level directory names referenced by the config
-/// (from system_modules paths and scaffold import paths).
-fn referenced_dirs(config: &RuntimeConfig) -> BTreeSet<String> {
-    let mut dirs = BTreeSet::new();
-    // platform/ is always needed — engine modules import from ../platform
-    dirs.insert("platform".to_string());
-    for module in config.system_modules.values() {
-        if let Some(top) = module.path.split('/').next() {
-            dirs.insert(top.to_string());
+/// Collect the top-level entries the config explicitly references (from
+/// system_modules, scaffold imports, function_modules and the class preamble),
+/// each with the first path that references it.
+fn referenced_dirs(config: &RuntimeConfig) -> BTreeMap<String, String> {
+    let mut dirs = BTreeMap::new();
+    let mut reference = |path: &str| {
+        if let Some(top) = path.split('/').next() {
+            dirs.entry(top.to_string())
+                .or_insert_with(|| path.to_string());
         }
+    };
+    for module in config.system_modules.values() {
+        reference(&module.path);
     }
     for imp in &config.scaffold.imports {
-        if let Some(top) = imp.path.split('/').next() {
-            dirs.insert(top.to_string());
-        }
+        reference(&imp.path);
     }
     for imp in &config.function_modules {
-        if let Some(top) = imp.path.split('/').next() {
-            dirs.insert(top.to_string());
-        }
+        reference(&imp.path);
     }
     if let Some(ref preamble) = config.class_preamble {
-        if let Some(top) = preamble.path.split('/').next() {
-            dirs.insert(top.to_string());
-        }
+        reference(&preamble.path);
     }
     dirs
 }
@@ -69,6 +66,20 @@ pub fn emit_runtime(
     runtime_src: &Path,
     config: &RuntimeConfig,
 ) -> Result<(), CoreError> {
+    // Every directory the config references must exist in the runtime source.
+    let explicit = referenced_dirs(config);
+    for (dir, path) in &explicit {
+        // A single-segment path names a top-level module file instead.
+        let present = runtime_src.join(dir).is_dir()
+            || (!path.contains('/') && runtime_src.join(format!("{dir}.ts")).is_file());
+        if !present {
+            return Err(CoreError::Project(format!(
+                "the runtime config references `{path}`, but `{dir}` is not in the runtime source `{}`",
+                runtime_src.display()
+            )));
+        }
+    }
+
     let dest = output_dir.join("runtime");
 
     // Clean destination to remove stale files from previous generations.
@@ -77,7 +88,11 @@ pub fn emit_runtime(
     }
     fs::create_dir_all(&dest)?;
 
-    let needed = referenced_dirs(config);
+    // platform/ is always copied when present — engine modules import from
+    // ../platform — but a runtime that has none (Flash, GameMaker) is not an
+    // error unless the config references it.
+    let mut needed: BTreeSet<&str> = explicit.keys().map(String::as_str).collect();
+    needed.insert("platform");
 
     for entry in fs::read_dir(runtime_src)? {
         let entry = entry?;
@@ -106,4 +121,48 @@ pub fn emit_runtime(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(system_module_path: &str) -> RuntimeConfig {
+        serde_json::from_str(&format!(
+            r#"{{
+                "system_modules": {{ "Engine.Sys": {{ "path": "{system_module_path}" }} }},
+                "scaffold": {{}}
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn referenced_runtime_directory_that_is_missing_is_an_error() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = emit_runtime(out.path(), src.path(), &config("engine/sys"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("engine/sys"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unreferenced_platform_directory_may_be_absent() {
+        let src = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("engine")).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        emit_runtime(out.path(), src.path(), &config("engine/sys")).unwrap();
+        assert!(out.path().join("runtime/engine").is_dir());
+    }
+
+    #[test]
+    fn referenced_platform_directory_that_is_missing_is_an_error() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = emit_runtime(out.path(), src.path(), &config("platform/audio"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("platform/audio"), "unexpected error: {err}");
+    }
 }

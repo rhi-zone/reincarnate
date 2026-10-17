@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::value::Constant;
-use reincarnate_core::ir::{ExternalImport, Type, ValueId};
+use reincarnate_core::ir::{ExternalImport, ValueId};
 
 use crate::emit::{ClassRegistry, RefSets};
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
@@ -119,24 +119,15 @@ fn stateful_dotted_system_method(callee: &JsExpr) -> Option<(&str, &str)> {
 /// `super.eventName()`.  Pass `None` for free functions.
 pub fn rewrite_gamemaker_function(
     mut func: JsFunction,
-    closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
 ) -> Result<JsFunction, CoreError> {
-    rewrite_stmts(
-        &mut func.body,
-        closure_bodies,
-        event_name,
-    )?;
+    rewrite_stmts(&mut func.body, event_name)?;
     Ok(func)
 }
 
-fn rewrite_stmts(
-    stmts: &mut Vec<JsStmt>,
-    closure_bodies: &HashMap<String, JsFunction>,
-    event_name: Option<&str>,
-) -> Result<(), CoreError> {
+fn rewrite_stmts(stmts: &mut Vec<JsStmt>, event_name: Option<&str>) -> Result<(), CoreError> {
     for stmt in stmts.iter_mut() {
-        rewrite_stmt(stmt, closure_bodies, event_name)?;
+        rewrite_stmt(stmt, event_name)?;
     }
     // Remove no-op expression statements produced by GML internal function rewrites:
     //   @@Global@@() → global; (standalone call is a no-op)
@@ -178,20 +169,16 @@ fn is_gml_noop_stmt(stmt: &JsStmt) -> bool {
     false
 }
 
-fn rewrite_stmt(
-    stmt: &mut JsStmt,
-    closure_bodies: &HashMap<String, JsFunction>,
-    event_name: Option<&str>,
-) -> Result<(), CoreError> {
+fn rewrite_stmt(stmt: &mut JsStmt, event_name: Option<&str>) -> Result<(), CoreError> {
     match stmt {
         JsStmt::VarDecl { init, .. } => {
             if let Some(expr) = init {
-                rewrite_expr(expr, closure_bodies, event_name)?;
+                rewrite_expr(expr, event_name)?;
             }
         }
         JsStmt::Assign { target, value } => {
-            rewrite_expr(target, closure_bodies, event_name)?;
-            rewrite_expr(value, closure_bodies, event_name)?;
+            rewrite_expr(target, event_name)?;
+            rewrite_expr(value, event_name)?;
             // GML auto-creates arrays on first indexed write; TypeScript requires
             // explicit initialization.  When the target is `this.field[i]`, wrap
             // the collection as `(this.field ??= [])` so the field is initialized
@@ -199,37 +186,27 @@ fn rewrite_stmt(
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::CompoundAssign { target, value, .. } => {
-            rewrite_expr(target, closure_bodies, event_name)?;
-            rewrite_expr(value, closure_bodies, event_name)?;
+            rewrite_expr(target, event_name)?;
+            rewrite_expr(value, event_name)?;
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::Expr(e) => {
-            rewrite_expr(e, closure_bodies, event_name)?;
+            rewrite_expr(e, event_name)?;
         }
-        JsStmt::Return(Some(e)) => {
-            rewrite_expr(e, closure_bodies, event_name)?
-        }
+        JsStmt::Return(Some(e)) => rewrite_expr(e, event_name)?,
         JsStmt::Return(None) => {}
         JsStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            rewrite_expr(cond, closure_bodies, event_name)?;
-            rewrite_stmts(
-                then_body,
-                closure_bodies,
-                event_name,
-            )?;
-            rewrite_stmts(
-                else_body,
-                closure_bodies,
-                event_name,
-            )?;
+            rewrite_expr(cond, event_name)?;
+            rewrite_stmts(then_body, event_name)?;
+            rewrite_stmts(else_body, event_name)?;
         }
         JsStmt::While { cond, body } => {
-            rewrite_expr(cond, closure_bodies, event_name)?;
-            rewrite_stmts(body, closure_bodies, event_name)?;
+            rewrite_expr(cond, event_name)?;
+            rewrite_stmts(body, event_name)?;
         }
         JsStmt::For {
             init,
@@ -237,33 +214,29 @@ fn rewrite_stmt(
             update,
             body,
         } => {
-            rewrite_stmts(init, closure_bodies, event_name)?;
-            rewrite_expr(cond, closure_bodies, event_name)?;
-            rewrite_stmts(update, closure_bodies, event_name)?;
-            rewrite_stmts(body, closure_bodies, event_name)?;
+            rewrite_stmts(init, event_name)?;
+            rewrite_expr(cond, event_name)?;
+            rewrite_stmts(update, event_name)?;
+            rewrite_stmts(body, event_name)?;
         }
         JsStmt::Loop { body } => {
-            rewrite_stmts(body, closure_bodies, event_name)?;
+            rewrite_stmts(body, event_name)?;
         }
         JsStmt::ForOf { iterable, body, .. } => {
-            rewrite_expr(iterable, closure_bodies, event_name)?;
-            rewrite_stmts(body, closure_bodies, event_name)?;
+            rewrite_expr(iterable, event_name)?;
+            rewrite_stmts(body, event_name)?;
         }
-        JsStmt::Throw(e) => rewrite_expr(e, closure_bodies, event_name)?,
+        JsStmt::Throw(e) => rewrite_expr(e, event_name)?,
         JsStmt::Switch {
             value,
             cases,
             default_body,
         } => {
-            rewrite_expr(value, closure_bodies, event_name)?;
+            rewrite_expr(value, event_name)?;
             for (_, stmts) in cases {
-                rewrite_stmts(stmts, closure_bodies, event_name)?;
+                rewrite_stmts(stmts, event_name)?;
             }
-            rewrite_stmts(
-                default_body,
-                closure_bodies,
-                event_name,
-            )?;
+            rewrite_stmts(default_body, event_name)?;
         }
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
     }
@@ -340,11 +313,7 @@ fn rt_call(method: &str, args: Vec<JsExpr>, in_class: bool) -> JsExpr {
     }
 }
 
-fn rewrite_expr(
-    expr: &mut JsExpr,
-    closure_bodies: &HashMap<String, JsFunction>,
-    event_name: Option<&str>,
-) -> Result<(), CoreError> {
+fn rewrite_expr(expr: &mut JsExpr, event_name: Option<&str>) -> Result<(), CoreError> {
     // Early-exit: rewrite GML internal built-in calls before child recursion.
     // These replace the whole expression so we handle arg recursion manually.
     //
@@ -354,53 +323,16 @@ fn rewrite_expr(
     if let JsExpr::Call { callee, args } = expr {
         if let JsExpr::Var(name) = callee.as_ref() {
             match name.as_str() {
-                // @@NewGMLObject@@(ctor_ref, args...) → new <Ctor>(args...)
-                //
-                // The GML frontend resolves the GMS2.3+ constructor reference
-                // (see ops.rs's `@@NewGMLObject@@` handling) for named-constructor
-                // call sites only, threading it through as a leading
-                // `MakeClosure(ctor_name, [])` operand — lowered here (per
-                // lower.rs) to a `SugarCube.Engine.closure(ctor_name)` syscall
-                // with no capture args. When present, emit a direct `new
-                // <Ctor>(args...)` using the resolved name. Any other site is
-                // a hard error (see below).
+                // @@NewGMLObject@@(ctor_ref, args...) has no lowering: the
+                // constructor reference reaches the backend as a closure
+                // reference, which the backend refuses, and substituting
+                // `new GMLObject()` would drop the constructor and its
+                // arguments (TODO.md item 8).
                 "@@NewGMLObject@@" => {
-                    if let [JsExpr::SystemCall {
-                        system,
-                        method,
-                        args: closure_args,
-                    }, ctor_args @ ..] = args.as_mut_slice()
-                    {
-                        if system == "SugarCube.Engine" && method == "closure" {
-                            if let Some(JsExpr::Literal(Constant::String(ctor_name))) =
-                                closure_args.first()
-                            {
-                                let class_name = ctor_name.clone();
-                                let mut new_args = ctor_args.to_vec();
-                                for arg in new_args.iter_mut() {
-                                    rewrite_expr(
-                                        arg,
-                                        closure_bodies,
-                                        event_name,
-                                    )?;
-                                }
-                                *expr = JsExpr::New {
-                                    callee: Box::new(JsExpr::Var(class_name)),
-                                    args: new_args,
-                                };
-                                return Ok(());
-                            }
-                        }
-                    }
-                    // An unresolved constructor reference is not lowered: the
-                    // frontend does not yet resolve anonymous GMS2.3+ struct
-                    // literals (TODO.md item 8), and substituting
-                    // `new GMLObject()` would drop the constructor and its
-                    // arguments.
                     return Err(CoreError::Project(
-                        "@@NewGMLObject@@ with no resolved constructor reference \
-                         (anonymous GMS2.3+ struct literal): the frontend must \
-                         thread the constructor FuncId through (TODO.md item 8)"
+                        "@@NewGMLObject@@ is not lowered: a constructor reference is a closure \
+                         reference, which the backend refuses, and an anonymous \
+                         GMS2.3+ struct literal has none (TODO.md item 8)"
                             .into(),
                     ));
                 }
@@ -436,7 +368,7 @@ fn rewrite_expr(
                 // array_length(arr) → arr.length
                 "array_length" if args.len() == 1 => {
                     let mut arr = args.remove(0);
-                    rewrite_expr(&mut arr, closure_bodies, event_name)?;
+                    rewrite_expr(&mut arr, event_name)?;
                     *expr = JsExpr::Field {
                         object: Box::new(arr),
                         field: "length".into(),
@@ -446,7 +378,7 @@ fn rewrite_expr(
                 // array_push(arr, v0, v1, ...) → arr.push(v0, v1, ...)
                 "array_push" if !args.is_empty() => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(arg, closure_bodies, event_name)?;
+                        rewrite_expr(arg, event_name)?;
                     }
                     let mut args = std::mem::take(args);
                     let arr = args.remove(0);
@@ -462,7 +394,7 @@ fn rewrite_expr(
                 // show_debug_message(msg) → console.log(msg)
                 "show_debug_message" => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(arg, closure_bodies, event_name)?;
+                        rewrite_expr(arg, event_name)?;
                     }
                     *expr = JsExpr::Call {
                         callee: Box::new(JsExpr::Field {
@@ -494,7 +426,7 @@ fn rewrite_expr(
     }
 
     // Normal path: recurse into children first, then attempt SystemCall resolution.
-    rewrite_expr_children(expr, closure_bodies, event_name)?;
+    rewrite_expr_children(expr, event_name)?;
 
     // Then, attempt to resolve SystemCall patterns (Flash/Twine) or GML plain-Call
     // patterns (Phase 2+: GML intrinsics are plain Op::Call with dotted names).
@@ -503,13 +435,7 @@ fn rewrite_expr(
             system,
             method,
             args,
-        } => rewrite_system_call(
-            system,
-            method,
-            args,
-            closure_bodies,
-            event_name,
-        )?,
+        } => rewrite_system_call(system, method, args, event_name)?,
         // Stateful-lowered GML runtime call:
         //   Call { callee: Field { object: _rt, field: "GameMaker.Instance.getField" }, args }
         // Split the dotted FuncId name and dispatch to the same native rewrite as
@@ -521,13 +447,7 @@ fn rewrite_expr(
         JsExpr::Call { callee, args } => match stateful_dotted_system_method(callee) {
             Some((system, method)) => {
                 let (system, method) = (system.to_string(), method.to_string());
-                rewrite_system_call(
-                    &system,
-                    &method,
-                    args,
-                    closure_bodies,
-                    event_name,
-                )?
+                rewrite_system_call(&system, &method, args, event_name)?
             }
             None => None,
         },
@@ -538,49 +458,39 @@ fn rewrite_expr(
         *expr = new_expr;
         // Re-recurse into the replacement's children so that SystemCalls
         // inside an inlined closure body (ArrowFunction) are also rewritten.
-        rewrite_expr_children(expr, closure_bodies, event_name)?;
+        rewrite_expr_children(expr, event_name)?;
     }
     Ok(())
 }
 
-fn rewrite_expr_children(
-    expr: &mut JsExpr,
-    closure_bodies: &HashMap<String, JsFunction>,
-    event_name: Option<&str>,
-) -> Result<(), CoreError> {
+fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<(), CoreError> {
     match expr {
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
         | JsExpr::LooseNe { lhs, rhs } => {
-            rewrite_expr(lhs, closure_bodies, event_name)?;
-            rewrite_expr(rhs, closure_bodies, event_name)?;
+            rewrite_expr(lhs, event_name)?;
+            rewrite_expr(rhs, event_name)?;
         }
         JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
-            rewrite_expr(lhs, closure_bodies, event_name)?;
-            rewrite_expr(rhs, closure_bodies, event_name)?;
+            rewrite_expr(lhs, event_name)?;
+            rewrite_expr(rhs, event_name)?;
         }
-        JsExpr::Unary { expr: inner, .. } => {
-            rewrite_expr(inner, closure_bodies, event_name)?
-        }
+        JsExpr::Unary { expr: inner, .. } => rewrite_expr(inner, event_name)?,
         JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => {
-            rewrite_expr(inner, closure_bodies, event_name)?
+            rewrite_expr(inner, event_name)?
         }
         JsExpr::Field { object, .. } => {
-            rewrite_expr(object, closure_bodies, event_name)?;
+            rewrite_expr(object, event_name)?;
         }
         JsExpr::Index { collection, index } => {
-            rewrite_expr(
-                collection,
-                closure_bodies,
-                event_name,
-            )?;
-            rewrite_expr(index, closure_bodies, event_name)?;
+            rewrite_expr(collection, event_name)?;
+            rewrite_expr(index, event_name)?;
         }
         JsExpr::Call { callee, args } => {
-            rewrite_expr(callee, closure_bodies, event_name)?;
+            rewrite_expr(callee, event_name)?;
             for arg in args {
-                rewrite_expr(arg, closure_bodies, event_name)?;
+                rewrite_expr(arg, event_name)?;
             }
         }
         JsExpr::Ternary {
@@ -588,40 +498,36 @@ fn rewrite_expr_children(
             then_val,
             else_val,
         } => {
-            rewrite_expr(cond, closure_bodies, event_name)?;
-            rewrite_expr(then_val, closure_bodies, event_name)?;
-            rewrite_expr(else_val, closure_bodies, event_name)?;
+            rewrite_expr(cond, event_name)?;
+            rewrite_expr(then_val, event_name)?;
+            rewrite_expr(else_val, event_name)?;
         }
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
             for item in items {
-                rewrite_expr(item, closure_bodies, event_name)?;
+                rewrite_expr(item, event_name)?;
             }
         }
         JsExpr::ObjectInit(fields) => {
             for (_, val) in fields {
-                rewrite_expr(val, closure_bodies, event_name)?;
+                rewrite_expr(val, event_name)?;
             }
         }
         JsExpr::New { callee, args } => {
-            rewrite_expr(callee, closure_bodies, event_name)?;
+            rewrite_expr(callee, event_name)?;
             for arg in args {
-                rewrite_expr(arg, closure_bodies, event_name)?;
+                rewrite_expr(arg, event_name)?;
             }
         }
-        JsExpr::TypeOf(inner) => {
-            rewrite_expr(inner, closure_bodies, event_name)?
-        }
+        JsExpr::TypeOf(inner) => rewrite_expr(inner, event_name)?,
         JsExpr::In { key, object } => {
-            rewrite_expr(key, closure_bodies, event_name)?;
-            rewrite_expr(object, closure_bodies, event_name)?;
+            rewrite_expr(key, event_name)?;
+            rewrite_expr(object, event_name)?;
         }
         JsExpr::Delete { object, key } => {
-            rewrite_expr(object, closure_bodies, event_name)?;
-            rewrite_expr(key, closure_bodies, event_name)?;
+            rewrite_expr(object, event_name)?;
+            rewrite_expr(key, event_name)?;
         }
-        JsExpr::Cast { expr: inner, .. } => {
-            rewrite_expr(inner, closure_bodies, event_name)?
-        }
+        JsExpr::Cast { expr: inner, .. } => rewrite_expr(inner, event_name)?,
         JsExpr::TypeCheck {
             expr: inner,
             ty,
@@ -631,50 +537,42 @@ fn rewrite_expr_children(
             if matches!(ty, reincarnate_core::ir::ty::Type::Instance(_)) {
                 *use_instanceof = true;
             }
-            rewrite_expr(inner, closure_bodies, event_name)?
+            rewrite_expr(inner, event_name)?
         }
         // Arrow functions are closures: `event_inherited` inside a closure is
         // not meaningful (closures don't have a "current event"), so pass None.
-        JsExpr::ArrowFunction { body, .. } => {
-            rewrite_stmts(body, closure_bodies, None)?
-        }
+        JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body, None)?,
         JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closure_bodies, event_name)?;
+                rewrite_expr(arg, event_name)?;
             }
         }
         JsExpr::SuperGet(_) => {}
-        JsExpr::SuperSet { value, .. } => {
-            rewrite_expr(value, closure_bodies, event_name)?
-        }
+        JsExpr::SuperSet { value, .. } => rewrite_expr(value, event_name)?,
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closure_bodies, event_name)?;
+                rewrite_expr(arg, event_name)?;
             }
         }
-        JsExpr::GeneratorResume(inner) => {
-            rewrite_expr(inner, closure_bodies, event_name)?
-        }
+        JsExpr::GeneratorResume(inner) => rewrite_expr(inner, event_name)?,
         JsExpr::Yield(inner) => {
             if let Some(e) = inner {
-                rewrite_expr(e, closure_bodies, event_name)?;
+                rewrite_expr(e, event_name)?;
             }
         }
-        JsExpr::NonNull(inner) => {
-            rewrite_expr(inner, closure_bodies, event_name)?
-        }
+        JsExpr::NonNull(inner) => rewrite_expr(inner, event_name)?,
         JsExpr::NullCoalesceAssign { target, value } => {
-            rewrite_expr(target, closure_bodies, event_name)?;
-            rewrite_expr(value, closure_bodies, event_name)?;
+            rewrite_expr(target, event_name)?;
+            rewrite_expr(value, event_name)?;
         }
         JsExpr::Assign { lhs, rhs } => {
-            rewrite_expr(lhs, closure_bodies, event_name)?;
-            rewrite_expr(rhs, closure_bodies, event_name)?;
+            rewrite_expr(lhs, event_name)?;
+            rewrite_expr(rhs, event_name)?;
         }
         JsExpr::Activation => {}
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closure_bodies, event_name)?;
+                rewrite_expr(arg, event_name)?;
             }
         }
         // Leaf nodes — nothing to recurse into.
@@ -688,104 +586,9 @@ fn try_rewrite_system_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
-    closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
 ) -> Result<Option<JsExpr>, CoreError> {
     Ok(match (system, method) {
-        // SugarCube.Engine.closure(name[, cap0, cap1, ...]) → arrow function or IIFE
-        //
-        // This is the IR encoding emitted by lower.rs for Op::MakeClosure.
-        // For GML with-bodies: no-capture case produces a plain arrow function;
-        // the capture case produces ((cap0, ...) => (_self) => body)(cap_val0, ...).
-        ("SugarCube.Engine", "closure") if !args.is_empty() => {
-            let JsExpr::Literal(Constant::String(ref name)) = args[0] else {
-                return Err(CoreError::Project(
-                    "closure reference whose first operand is not a string literal".into(),
-                ));
-            };
-            let short_name = name.rsplit("::").next().unwrap_or(name.as_str());
-            let closure_func = closure_bodies.get(short_name).cloned().ok_or_else(|| {
-                CoreError::Project(format!("closure `{name}` has no compiled body to inline"))
-            })?;
-            let n_cap = closure_func.num_capture_params;
-            let n_total = closure_func.params.len();
-            let n_reg = n_total.saturating_sub(n_cap);
-            if n_cap == 0 || args.len() == 1 {
-                // No captures: plain arrow function.
-                return Ok(Some(JsExpr::ArrowFunction {
-                    params: closure_func.params,
-                    return_ty: closure_func.return_ty,
-                    body: closure_func.body,
-                    has_rest_param: closure_func.has_rest_param,
-                    cast_as: None,
-                    infer_param_types: false,
-                }));
-            }
-
-            // Check if all captures are ByRef (future: GML ByRef capture
-            // support).  Currently all GML with-body captures are ByValue,
-            // so this branch is not taken.
-            let modes = &closure_func.capture_modes;
-            let all_byref = n_cap > 0
-                && modes.len() == n_cap
-                && modes
-                    .iter()
-                    .all(|m| *m == reincarnate_core::ir::CaptureMode::ByRef);
-
-            if all_byref {
-                // All captures are ByRef: plain arrow function.
-                // The capture params are stripped — the closure body references
-                // outer `let` variables directly via JS closure semantics, so
-                // mutations inside the closure propagate back to the outer scope.
-                let mut all_params = closure_func.params;
-                all_params.truncate(n_reg);
-                args.drain(1..);
-                return Ok(Some(JsExpr::ArrowFunction {
-                    params: all_params,
-                    return_ty: closure_func.return_ty,
-                    body: closure_func.body,
-                    has_rest_param: closure_func.has_rest_param,
-                    cast_as: None,
-                    infer_param_types: false,
-                }));
-            }
-
-            // IIFE for ByValue captures: ((cap0, ...) => (_self) => body)(cap_val0, ...)
-            let mut all_params = closure_func.params;
-            // Preserve the capture param types — they are set by the frontend
-            // (e.g., `_other: GMLObject`) and stripping them to `unknown` would
-            // cause TS18046 errors in the closure body.
-            let cap_params: Vec<(String, Type)> = all_params.split_off(n_reg);
-            let reg_params = all_params;
-            let cap_vals: Vec<JsExpr> = args.drain(1..).collect();
-            // The outer IIFE returns the inner closure. Compute the correct return
-            // type so TypeScript knows the IIFE produces the right callback type
-            // (e.g. `(p0: GMLObject) => void` for withInstances callbacks).
-            let iife_return_ty = Type::Function(Box::new(reincarnate_core::ir::ty::FunctionSig {
-                params: reg_params.iter().map(|(_, t)| t.clone()).collect(),
-                return_ty: closure_func.return_ty.clone(),
-                defaults: Vec::new(),
-                has_rest_param: closure_func.has_rest_param,
-            }));
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::ArrowFunction {
-                    params: cap_params,
-                    return_ty: iife_return_ty,
-                    body: vec![crate::js_ast::JsStmt::Return(Some(JsExpr::ArrowFunction {
-                        params: reg_params,
-                        return_ty: closure_func.return_ty,
-                        body: closure_func.body,
-                        has_rest_param: closure_func.has_rest_param,
-                        cast_as: None,
-                        infer_param_types: false,
-                    }))],
-                    has_rest_param: false,
-                    cast_as: None,
-                    infer_param_types: false,
-                }),
-                args: cap_vals,
-            })
-        }
         // GameMaker.Instance.getInstances() → _rt.getInstances()
         ("GameMaker.Instance", "getInstances") if args.is_empty() => {
             Some(rt_call("getInstances", vec![], event_name.is_some()))
@@ -878,13 +681,12 @@ fn rewrite_system_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
-    closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
 ) -> Result<Option<JsExpr>, CoreError> {
     if let Some(e) = try_rewrite_instance_target_call(system, method, args, event_name)? {
         return Ok(Some(e));
     }
-    try_rewrite_system_call(system, method, args, closure_bodies, event_name)
+    try_rewrite_system_call(system, method, args, event_name)
 }
 
 /// Rewrite `GameMaker.Instance` getOn/setOn/getField/setField, whose first
@@ -947,8 +749,10 @@ fn try_rewrite_instance_target_call(
         ("GameMaker.Instance", "setOn") if args.len() == 3 => {
             let val = take_arg(args, "GameMaker.Instance.setOn")?;
             let field = take_arg(args, "GameMaker.Instance.setOn")?;
-            let obj_id =
-                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")?))?;
+            let obj_id = resolve_instance_target(strip_int_coerce(take_arg(
+                args,
+                "GameMaker.Instance.setOn",
+            )?))?;
             rt_call("setInstanceField", vec![obj_id, field, val], in_class)
         }
         // setOn(objId, field, index, val) → setInstanceFieldIndex(objId, field, index, val)
@@ -957,8 +761,10 @@ fn try_rewrite_instance_target_call(
             let val = take_arg(args, "GameMaker.Instance.setOn")?;
             let index = take_arg(args, "GameMaker.Instance.setOn")?;
             let field = take_arg(args, "GameMaker.Instance.setOn")?;
-            let obj_id =
-                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")?))?;
+            let obj_id = resolve_instance_target(strip_int_coerce(take_arg(
+                args,
+                "GameMaker.Instance.setOn",
+            )?))?;
             rt_call(
                 "setInstanceFieldIndex",
                 vec![obj_id, field, index, val],

@@ -15,6 +15,7 @@ fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
     serde_json::from_str(
         r#"{
             "system_modules": {},
+            "function_modules": [{"path": "test", "names": ["use_val"]}],
             "scaffold": {}
         }"#,
     )
@@ -81,7 +82,7 @@ fn branching_with_block_args() {
         let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
         let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-        fb.br_if(cond, then_block, &[x], else_block, &[y]);
+        fb.br_if(cond, then_block, &[x], else_block, &[y]).unwrap();
 
         fb.switch_to_block(then_block);
         fb.ret(Some(then_vals[0]));
@@ -128,7 +129,8 @@ fn struct_emission() {
                 },
             ],
             visibility: Visibility::Public,
-        });
+        })
+        .unwrap();
     });
 
     assert!(out.contains("export interface Point {"));
@@ -229,7 +231,8 @@ fn constants_all_types() {
                 return_ty: Type::Void,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -276,7 +279,8 @@ fn array_and_struct_init() {
                 return_ty: Type::Void,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -350,24 +354,30 @@ fn mem2reg_plus_emit_eliminates_alloc_store_load() {
 
 #[test]
 fn sanitize_ident_handles_avm2_names() {
-    assert_eq!(sanitize_ident("Flash.Object"), "Flash_Object");
+    assert_eq!(sanitize_ident("Flash.Object").unwrap(), "Flash_Object");
     assert_eq!(
-        sanitize_ident("flash.display::Loader"),
+        sanitize_ident("flash.display::Loader").unwrap(),
         "flash_display__Loader"
     );
-    assert_eq!(sanitize_ident("4l9JT7u2nN1ZFk+5"), "_4l9JT7u2nN1ZFk_5");
-    assert_eq!(sanitize_ident("l/YEs377IakicDh/"), "l_YEs377IakicDh_");
-    assert_eq!(sanitize_ident("normal_name"), "normal_name");
+    assert_eq!(
+        sanitize_ident("4l9JT7u2nN1ZFk+5").unwrap(),
+        "_4l9JT7u2nN1ZFk_5"
+    );
+    assert_eq!(
+        sanitize_ident("l/YEs377IakicDh/").unwrap(),
+        "l_YEs377IakicDh_"
+    );
+    assert_eq!(sanitize_ident("normal_name").unwrap(), "normal_name");
 }
 
 #[test]
 fn sanitize_ident_escapes_reserved_words() {
-    assert_eq!(sanitize_ident("function"), "_function");
-    assert_eq!(sanitize_ident("class"), "_class");
-    assert_eq!(sanitize_ident("this"), "_this");
-    assert_eq!(sanitize_ident("let"), "_let");
+    assert_eq!(sanitize_ident("function").unwrap(), "_function");
+    assert_eq!(sanitize_ident("class").unwrap(), "_class");
+    assert_eq!(sanitize_ident("this").unwrap(), "_this");
+    assert_eq!(sanitize_ident("let").unwrap(), "_let");
     // Non-reserved words pass through unchanged.
-    assert_eq!(sanitize_ident("foo"), "foo");
+    assert_eq!(sanitize_ident("foo").unwrap(), "foo");
 }
 
 #[test]
@@ -413,13 +423,13 @@ fn emit_structured_if_else() {
         let else_block = fb.create_block();
         let merge_block = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(else_block);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(merge_block);
         fb.ret(None);
@@ -458,13 +468,13 @@ fn emit_while_loop() {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -497,18 +507,18 @@ fn emit_for_loop() {
         let exit = fb.create_block();
 
         let v_init = fb.const_float(0.0);
-        fb.br(header, &[v_init]);
+        fb.br(header, &[v_init]).unwrap();
 
         fb.switch_to_block(header);
         let v_i = header_vals[0];
         let v_n = fb.const_float(10.0);
         let v_cond = fb.cmp(CmpKind::Lt, v_i, v_n);
-        fb.br_if(v_cond, body, &[], exit, &[]);
+        fb.br_if(v_cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
         let v_one = fb.const_float(1.0);
         let v_next = fb.add(v_i, v_one).unwrap();
-        fb.br(header, &[v_next]);
+        fb.br(header, &[v_next]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -540,16 +550,18 @@ fn emit_class_with_methods() {
     let mut mb = ModuleBuilder::new("test");
 
     // Struct for class fields.
-    let type_id_fighter = mb.add_struct(StructDef {
-        name: "Fighter".into(),
-        namespace: vec!["classes".into(), "Scenes".into()],
-        fields: vec![FieldDef {
-            name: "hp".into(),
-            ty: Type::Int(32),
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
+    let type_id_fighter = mb
+        .add_struct(StructDef {
+            name: "Fighter".into(),
+            namespace: vec!["classes".into(), "Scenes".into()],
+            fields: vec![FieldDef {
+                name: "hp".into(),
+                ty: Type::Int(32),
+                default: None,
+            }],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
 
     // Constructor: (this: unknown) -> void
     let ctor_sig = FunctionSig {
@@ -619,6 +631,7 @@ fn emit_class_with_methods() {
     fb.ret(Some(hp));
     let getter_id = mb.add_function(fb.build());
 
+    mb.intern_type("Object");
     mb.add_class(ClassDef {
         name: "Fighter".into(),
         namespace: vec!["classes".into(), "Scenes".into()],
@@ -632,7 +645,8 @@ fn emit_class_with_methods() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
 
     let mut module = mb.build();
     let out = emit_module_to_string(
@@ -680,12 +694,14 @@ fn emit_class_with_methods() {
 fn emit_class_and_free_functions() {
     let mut mb = ModuleBuilder::new("test");
 
-    let type_id_foo = mb.add_struct(StructDef {
-        name: "Foo".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
+    let type_id_foo = mb
+        .add_struct(StructDef {
+            name: "Foo".into(),
+            namespace: Vec::new(),
+            fields: vec![],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
 
     let sig = FunctionSig {
         params: vec![Type::Value],
@@ -710,7 +726,8 @@ fn emit_class_and_free_functions() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
 
     // Free function.
     let sig = FunctionSig {
@@ -783,16 +800,18 @@ fn emit_nested_class_directory() {
     let mut mb = ModuleBuilder::new("frame1");
 
     // Class with namespace → nested directory.
-    let type_id_swamp = mb.add_struct(StructDef {
-        name: "Swamp".into(),
-        namespace: vec!["classes".into(), "Scenes".into()],
-        fields: vec![FieldDef {
-            name: "hp".into(),
-            ty: Type::Int(32),
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
+    let type_id_swamp = mb
+        .add_struct(StructDef {
+            name: "Swamp".into(),
+            namespace: vec!["classes".into(), "Scenes".into()],
+            fields: vec![FieldDef {
+                name: "hp".into(),
+                ty: Type::Int(32),
+                default: None,
+            }],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
 
     let sig = FunctionSig {
         params: vec![Type::Value],
@@ -821,7 +840,8 @@ fn emit_nested_class_directory() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
 
     let mut module = mb.build();
     emit_module_to_dir(
@@ -852,12 +872,14 @@ fn emit_class_extending(
 ) -> Result<(tempfile::TempDir, String), reincarnate_core::error::CoreError> {
     let dir = tempfile::tempdir().unwrap();
     let mut mb = ModuleBuilder::new("game");
-    let type_id = mb.add_struct(StructDef {
-        name: "Child".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
+    let type_id = mb
+        .add_struct(StructDef {
+            name: "Child".into(),
+            namespace: Vec::new(),
+            fields: vec![],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
     let sig = FunctionSig {
         params: vec![Type::Value],
         return_ty: Type::Void,
@@ -867,6 +889,7 @@ fn emit_class_extending(
     fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build());
+    mb.intern_type(super_class);
     mb.add_class(ClassDef {
         name: "Child".into(),
         namespace: Vec::new(),
@@ -880,7 +903,8 @@ fn emit_class_extending(
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
     let mut module = mb.build();
     emit_module_to_dir(
         &mut module,
@@ -923,18 +947,22 @@ fn emit_intra_module_imports() {
     let mut mb = ModuleBuilder::new("frame1");
 
     // Two classes: Monster (root) and Swamp (nested), where Swamp extends Monster.
-    let type_id_monster = mb.add_struct(StructDef {
-        name: "Monster".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let type_id_swamp = mb.add_struct(StructDef {
-        name: "Swamp".into(),
-        namespace: vec!["classes".into(), "Scenes".into()],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
+    let type_id_monster = mb
+        .add_struct(StructDef {
+            name: "Monster".into(),
+            namespace: vec!["classes".into()],
+            fields: vec![],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+    let type_id_swamp = mb
+        .add_struct(StructDef {
+            name: "Swamp".into(),
+            namespace: vec!["classes".into(), "Scenes".into()],
+            fields: vec![],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
 
     let sig = FunctionSig {
         params: vec![Type::Value],
@@ -972,7 +1000,9 @@ fn emit_intra_module_imports() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
+    mb.intern_type("classes::Monster");
     mb.add_class(ClassDef {
         name: "Swamp".into(),
         namespace: vec!["classes".into(), "Scenes".into()],
@@ -986,7 +1016,8 @@ fn emit_intra_module_imports() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
 
     let mut module = mb.build();
     emit_module_to_dir(
@@ -1221,16 +1252,16 @@ fn if_else_empty_else_suppressed() {
         let else_block = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // then: has a call
         fb.switch_to_block(then_block);
         fb.call_method(cond, "clear", &[], Type::Void);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         // else: empty — just branches to merge
         fb.switch_to_block(else_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -1261,16 +1292,16 @@ fn if_else_empty_then_flips_condition() {
         let else_block = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // then: empty
         fb.switch_to_block(then_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         // else: has a call
         fb.switch_to_block(else_block);
         fb.call_method(cond, "clear", &[], Type::Void);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -1304,14 +1335,14 @@ fn if_else_both_empty_omits_entire_if() {
         let else_block = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // both empty
         fb.switch_to_block(then_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(else_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -1343,16 +1374,17 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
         let else_block = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(not_cond, then_block, &[], else_block, &[]);
+        fb.br_if(not_cond, then_block, &[], else_block, &[])
+            .unwrap();
 
         // then: empty
         fb.switch_to_block(then_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         // else: has a call
         fb.switch_to_block(else_block);
         fb.call_method(cond, "clear", &[], Type::Void);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -1385,16 +1417,16 @@ fn if_else_empty_then_flips_cmp_operator() {
         let else_block = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cmp, then_block, &[], else_block, &[]);
+        fb.br_if(cmp, then_block, &[], else_block, &[]).unwrap();
 
         // then: empty
         fb.switch_to_block(then_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         // else: has a call
         fb.switch_to_block(else_block);
         fb.call_method(a, "clear", &[], Type::Void);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -1413,12 +1445,14 @@ fn if_else_empty_then_flips_cmp_operator() {
 fn emit_interface_class() {
     let mut mb = ModuleBuilder::new("test");
 
-    let type_id_ieventlistener = mb.add_struct(StructDef {
-        name: "IEventListener".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
+    let type_id_ieventlistener = mb
+        .add_struct(StructDef {
+            name: "IEventListener".into(),
+            namespace: Vec::new(),
+            fields: vec![],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
 
     // Interface constructor (will be skipped).
     let sig = FunctionSig {
@@ -1444,7 +1478,8 @@ fn emit_interface_class() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
 
     let mut module = mb.build();
     let out = emit_module_to_string(
@@ -1675,20 +1710,27 @@ fn redundant_astype_eliminated() {
 /// A module with one class whose constructor calls `constructSuper(this)`.
 fn construct_super_module(super_class: Option<&str>) -> Module {
     let mut mb = ModuleBuilder::new("test");
-    let type_id = mb.add_struct(StructDef {
-        name: "Child".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    // A named superclass other than `Object` must itself be a declared class.
-    if let Some(parent) = super_class.filter(|sc| *sc != "Object") {
-        let parent_type_id = mb.add_struct(StructDef {
-            name: parent.into(),
+    let type_id = mb
+        .add_struct(StructDef {
+            name: "Child".into(),
             namespace: Vec::new(),
             fields: vec![],
             visibility: Visibility::Public,
-        });
+        })
+        .unwrap();
+    if super_class == Some("Object") {
+        mb.intern_type("Object");
+    }
+    // A named superclass other than `Object` must itself be a declared class.
+    if let Some(parent) = super_class.filter(|sc| *sc != "Object") {
+        let parent_type_id = mb
+            .add_struct(StructDef {
+                name: parent.into(),
+                namespace: Vec::new(),
+                fields: vec![],
+                visibility: Visibility::Public,
+            })
+            .unwrap();
         mb.add_class(ClassDef {
             name: parent.into(),
             namespace: Vec::new(),
@@ -1702,7 +1744,8 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
-        });
+        })
+        .unwrap();
     }
     let sig = FunctionSig {
         params: vec![Type::Value],
@@ -1728,7 +1771,8 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-    });
+    })
+    .unwrap();
     mb.build()
 }
 
@@ -1868,6 +1912,167 @@ fn unresolved_flash_system_calls_are_errors() {
     .unwrap_err();
     assert!(
         err.to_string().contains("unresolved Flash system call"),
+        "unexpected error: {err}"
+    );
+}
+
+/// Emit a one-function module whose function runs `build`, with `use_val`
+/// registered as a runtime function the runtime config does not list.
+fn emit_calling(callee: &str) -> Result<String, CoreError> {
+    let mut mb = ModuleBuilder::new("test");
+    mb.register_runtime(
+        callee,
+        FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut fb = FunctionBuilder::new("caller", FunctionSig::default(), Visibility::Public);
+    fb.set_registry(mb.runtime_registry().clone());
+    fb.try_call_named(callee, &[], Type::Void).unwrap();
+    fb.ret(None);
+    mb.add_function(fb.build());
+    emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+}
+
+#[test]
+fn call_resolvable_by_no_means_is_an_error() {
+    let err = emit_calling("nowhere_defined").unwrap_err().to_string();
+    assert!(err.contains("nowhere_defined"), "unexpected error: {err}");
+    assert!(err.contains("caller"), "unexpected error: {err}");
+}
+
+#[test]
+fn call_listed_in_function_modules_is_resolved() {
+    let out = emit_calling("use_val").unwrap();
+    assert!(out.contains("use_val();"), "{out}");
+}
+
+#[test]
+fn natively_lowered_builtins_are_exactly_the_lowering_arms() {
+    assert!(crate::lower::is_native_builtin("add_f64"));
+    assert!(crate::lower::is_native_builtin("min_f64"));
+    assert!(crate::lower::is_native_builtin("array_insert_arr"));
+    assert!(!crate::lower::is_native_builtin("use_val"));
+    assert!(!crate::lower::is_native_builtin(
+        "variable_struct_exists_rt"
+    ));
+    assert!(!crate::lower::is_native_builtin("string_digits_rt"));
+}
+
+#[test]
+fn closure_reference_is_refused() {
+    let mut mb = ModuleBuilder::new("test");
+    let mut fb = FunctionBuilder::new("outer", FunctionSig::default(), Visibility::Public);
+    let c = fb.const_int(1, 64);
+    let f = fb.make_closure("inner", &[c], Type::Value);
+    fb.ret(Some(f));
+    mb.add_function(fb.build());
+    let err = emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("closure `inner`"), "unexpected error: {err}");
+}
+
+#[test]
+fn empty_name_has_no_identifier() {
+    assert!(sanitize_ident("").is_err());
+}
+
+fn global(name: &str) -> Global {
+    Global {
+        name: name.into(),
+        ty: Type::Int(64),
+        visibility: Visibility::Public,
+        mutable: true,
+        init: None,
+    }
+}
+
+fn emit_with_globals(names: &[&str]) -> Result<String, CoreError> {
+    let mut mb = ModuleBuilder::new("test");
+    for n in names {
+        mb.add_global(global(n));
+    }
+    emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+}
+
+#[test]
+fn globals_with_an_empty_name_are_refused() {
+    let err = emit_with_globals(&[""]).unwrap_err().to_string();
+    assert!(err.contains("empty name"), "unexpected error: {err}");
+}
+
+#[test]
+fn distinct_globals_with_one_identifier_are_refused() {
+    let err = emit_with_globals(&["a-b", "a_b"]).unwrap_err().to_string();
+    assert!(
+        err.contains("`a-b`") && err.contains("`a_b`"),
+        "unexpected error: {err}"
+    );
+    // The same name declared twice is one name, not a collision.
+    assert!(emit_with_globals(&["a_b", "a_b"]).is_ok());
+}
+
+#[test]
+fn reserved_word_collision_is_refused() {
+    let err = emit_with_globals(&["class", "_class"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("`class`") && err.contains("`_class`"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn distinct_struct_fields_with_one_identifier_are_refused() {
+    let mut mb = ModuleBuilder::new("test");
+    mb.add_struct(StructDef {
+        name: "Point".into(),
+        namespace: Vec::new(),
+        fields: vec![
+            FieldDef {
+                name: "x-y".into(),
+                ty: Type::Int(32),
+                default: None,
+            },
+            FieldDef {
+                name: "x_y".into(),
+                ty: Type::Int(32),
+                default: None,
+            },
+        ],
+        visibility: Visibility::Public,
+    })
+    .unwrap();
+    let err = emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`x-y`") && err.contains("`x_y`") && err.contains("Point"),
         "unexpected error: {err}"
     );
 }
