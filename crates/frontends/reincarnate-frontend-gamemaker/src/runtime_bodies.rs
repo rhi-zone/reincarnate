@@ -169,9 +169,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
         "make_colour_hsv",
         module.lookup_runtime("make_color_hsv").unwrap(),
     );
-    attach_body_string_replace_all(module)?;
-    attach_body_string_count(module)?;
-    attach_body_string_repeat(module)?;
     attach_body_string_hash_to_newline(module)?;
     attach_body_array_length(module)?;
     attach_body_array_length_1d(module)?;
@@ -193,7 +190,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_is_undefined(module)?;
     attach_body_is_array(module)?;
     attach_body_is_method(module)?;
-    attach_body_real(module)?;
     attach_body_pass(module)?;
     attach_body_try_hook(module)?;
     attach_body_try_unhook(module)?;
@@ -1042,78 +1038,6 @@ fn attach_body_make_color_rgb(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// string_replace_all(str: String, substr: String, newstr: String) -> String
-//   str.split(substr).join(newstr)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_replace_all(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_replace_all",
-        &[Type::String, Type::String, Type::String],
-        Type::String,
-        |b| {
-            let content = b.param(0);
-            let find = b.param(1);
-            let replace = b.param(2);
-
-            let arr_ty = Type::Array(Box::new(Type::String));
-            let parts = b.try_call_named("string_split_str", &[content, find], arr_ty)?;
-            let result = b.try_call_named("string_join_arr", &[parts, replace], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_count(substr: String, s: String) -> Float(64)
-//   s.split(substr).length - 1
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_count(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_count",
-        &[Type::String, Type::String],
-        Type::Float(64),
-        |b| {
-            let substr = b.param(0);
-            let s = b.param(1);
-
-            let arr_ty = Type::Array(Box::new(Type::String));
-            let parts = b.try_call_named("string_split_str", &[s, substr], arr_ty)?;
-            let len = b.get_field(parts, "length", Type::Float(64));
-            let one = b.const_float(1.0);
-            let result = b.sub(len, one);
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_repeat(str: String, count: Float(64)) -> String
-//   JS: str.repeat(count)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_repeat(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_repeat",
-        &[Type::String, Type::Float(64)],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            let n = b.param(1);
-            let result = b.try_call_named("string_repeat_str", &[s, n], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // string_hash_to_newline(string: String) -> String
 //   GML: replaces '#' with newline
 //   JS: str.split('#').join('\n')
@@ -1464,20 +1388,6 @@ fn attach_body_is_method(module: &mut Module) -> Result<(), CoreError> {
             has_rest_param: false,
         }));
         let result = b.type_check(x, fn_ty);
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// real(s: String) -> Float(64)  =  to_number_str(s)
-// ---------------------------------------------------------------------------
-
-fn attach_body_real(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("real", &[Type::String], Type::Float(64), |b| {
-        let s = b.param(0);
-        let result = b.try_call_named("to_number_str", &[s], Type::Float(64))?;
         b.ret(Some(result));
         Ok(())
     })?;
