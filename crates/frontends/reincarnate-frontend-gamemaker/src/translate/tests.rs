@@ -1500,3 +1500,39 @@ fn test_unstated_precision_builtin_is_not_in_the_refused_set() {
         );
     }
 }
+
+/// The runtime refuses computed-name writes to the same builtins the translator refuses
+/// constant-name writes to, so the runtime's copy of the list must be the translator's.
+#[test]
+fn test_runtime_single_precision_builtins_match_the_translator_list() {
+    use std::collections::BTreeSet;
+    let source = include_str!("../../../../../runtime/gamemaker/ts/gamemaker/constants.ts");
+    let after_decl = source
+        .split_once("SINGLE_PRECISION_BUILTINS: ReadonlySet<string> = new Set([")
+        .expect("constants.ts declares SINGLE_PRECISION_BUILTINS")
+        .1;
+    let list = after_decl
+        .split_once("])")
+        .expect("the SINGLE_PRECISION_BUILTINS array literal ends")
+        .0;
+    let runtime: Vec<&str> = list
+        .split('"')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, s)| s)
+        .collect();
+    let runtime_set: BTreeSet<&str> = runtime.iter().copied().collect();
+    assert_eq!(
+        runtime.len(),
+        runtime_set.len(),
+        "constants.ts SINGLE_PRECISION_BUILTINS lists a name twice"
+    );
+    let translator: BTreeSet<&str> = super::variable_access::SINGLE_PRECISION_BUILTINS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        runtime_set, translator,
+        "constants.ts SINGLE_PRECISION_BUILTINS differs from the translator's list"
+    );
+}

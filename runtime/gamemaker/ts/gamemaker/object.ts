@@ -18,34 +18,36 @@ const __baseproto = Object.getPrototypeOf(class {});
 export class GMLObject {
   static instances: GMLObject[];
   _rt!: GameRuntime;
-  x = 0;
-  y = 0;
-  z = 0;
-  xstart = 0;
-  ystart = 0;
-  xprevious = 0;
-  yprevious = 0;
-  image_xscale = 1;
-  image_yscale = 1;
-  object_index = 0;
-  sprite_index = -1;
-  image_index = 0;
-  image_alpha = 1;
-  mask_index = -1;
-  persistent: number | boolean = 0;
-  depth = 0;
+  declare x: number;
+  declare y: number;
+  declare z: number;
+  declare xstart: number;
+  declare ystart: number;
+  declare xprevious: number;
+  declare yprevious: number;
+  declare image_xscale: number;
+  declare image_yscale: number;
+  declare object_index: number;
+  declare sprite_index: number;
+  declare image_index: number;
+  declare image_alpha: number;
+  declare mask_index: number;
+  declare persistent: number | boolean;
+  declare depth: number;
   #alarm: number[] | null = null;
-  visible: number | boolean = 1;
-  speed = 0;
-  direction = 0;
-  hspeed = 0;
-  vspeed = 0;
-  friction = 0;
+  declare visible: number | boolean;
+  declare speed: number;
+  declare direction: number;
+  declare hspeed: number;
+  declare vspeed: number;
+  declare friction: number;
+  /** The manual: "If you set the gravity to 0, then no gravity will be applied to the instance (this is the default value)." */
   gravity = 0;
-  gravity_direction = 270;
+  declare gravity_direction: number;
+  /** The manual: "1 being the default value." */
   image_speed = 1;
-  image_angle = 0;
-  /** GML built-in instance variable `image_blend` — sprite tint; default -1 (c_white). */
+  declare image_angle: number;
+  /** The manual: "the default value is -1 (but can also be c_white)". */
   image_blend = -1;
 
   // ---- GML built-in read-only instance properties that need sprite data ----
@@ -106,7 +108,8 @@ export class GMLObject {
 
   get alarm(): number[] {
     if (this.#alarm === null) {
-      this.#alarm = [];
+      // The manual: twelve alarms per instance, each -1 if the alarm isn't running.
+      this.#alarm = new Array<number>(12).fill(-1);
     }
     return this.#alarm;
   }
@@ -131,6 +134,22 @@ export class GMLObject {
   step(): void {}
   endstep(): void {}
   drawgui(): void {}
+}
+
+// The manual states no initial value for these builtin instance variables, so reading one
+// before it is set is an error. The first write defines an ordinary own property.
+for (const name of [
+  "x", "y", "z", "xstart", "ystart", "xprevious", "yprevious", "image_xscale", "image_yscale",
+  "object_index", "sprite_index", "image_index", "image_alpha", "mask_index", "persistent", "depth",
+  "visible", "speed", "direction", "hspeed", "vspeed", "friction", "gravity_direction", "image_angle",
+]) {
+  Object.defineProperty(GMLObject.prototype, name, {
+    get(): never { throw new Error(`gamemaker runtime: ${name} has no established initial value`); },
+    set(this: GMLObject, value: unknown) {
+      Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+    },
+    configurable: true,
+  });
 }
 
 const proto = GMLObject.prototype as unknown as Record<string, unknown>;

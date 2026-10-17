@@ -429,9 +429,6 @@
       ],
       "returns": "number"
     },
-    "choose": {
-      "returns": "unknown"
-    },
     "clamp": {
       "params": [
         "number",
@@ -854,19 +851,6 @@
       ],
       "returns": "boolean"
     },
-    "ds_map_find_first": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "ds_map_find_next": {
-      "params": [
-        "number",
-        "unknown"
-      ],
-      "returns": "unknown"
-    },
     "ds_map_find_value": {
       "params": [
         "int",
@@ -1056,13 +1040,6 @@
       ],
       "returns": "string"
     },
-    "file_text_write_real": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "file_text_write_string": {
       "params": [
         "number",
@@ -1231,19 +1208,6 @@
       ],
       "returns": "boolean"
     },
-    "irandom": {
-      "params": [
-        "number"
-      ],
-      "returns": "int"
-    },
-    "irandom_range": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "int"
-    },
     "is_array": {
       "params": [
         "unknown"
@@ -1292,18 +1256,6 @@
         "unknown"
       ],
       "returns": "boolean"
-    },
-    "json_parse": {
-      "params": [
-        "string"
-      ],
-      "returns": "unknown"
-    },
-    "json_stringify": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "string"
     },
     "lengthdir_x": {
       "params": [
@@ -1569,25 +1521,6 @@
       ],
       "returns": "number"
     },
-    "random": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "random_range": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "random_set_seed": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "rectangle_in_rectangle": {
       "params": [
         "number",
@@ -1751,13 +1684,6 @@
         "unknown"
       ],
       "returns": "void"
-    },
-    "variable_instance_exists": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "boolean"
     },
     "variable_instance_get": {
       "params": [
@@ -1944,18 +1870,6 @@
     },
     {
       "names": [
-        "random",
-        "random_range",
-        "irandom",
-        "irandom_range",
-        "choose",
-        "random_set_seed"
-      ],
-      "path": "gamemaker/runtime",
-      "stateful": true
-    },
-    {
-      "names": [
         "draw_set_halign",
         "draw_set_valign",
         "draw_set_alpha",
@@ -1979,11 +1893,6 @@
         "ini_key_delete",
         "ini_open_from_string"
       ],
-      "path": "gamemaker/runtime",
-      "stateful": true
-    },
-    {
-      "names": [],
       "path": "gamemaker/runtime",
       "stateful": true
     },
@@ -2020,8 +1929,6 @@
         "ds_map_delete",
         "ds_map_size",
         "ds_map_clear",
-        "ds_map_find_first",
-        "ds_map_find_next",
         "ds_grid_create",
         "ds_grid_destroy",
         "ds_grid_get",
@@ -2060,7 +1967,6 @@
         "buffer_tell",
         "buffer_base64_encode",
         "file_text_write_string",
-        "file_text_write_real",
         "file_text_writeln",
         "file_text_close",
         "file_exists",
@@ -2068,8 +1974,6 @@
         "file_text_open_append",
         "array_length_2d",
         "gamepad_get_device_count",
-        "json_stringify",
-        "json_parse",
         "buffer_get_size",
         "buffer_exists",
         "clipboard_set_text",
@@ -2105,7 +2009,6 @@
         "ds_map_replace",
         "ds_map_values_to_array",
         "variable_instance_get",
-        "variable_instance_exists",
         "buffer_load",
         "gamepad_is_connected",
         "file_text_eof",

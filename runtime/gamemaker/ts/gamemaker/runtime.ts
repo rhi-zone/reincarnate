@@ -17,7 +17,6 @@ import { deviceConnected, deviceDescription, deviceCount } from "../shared/platf
 import { DrawState } from "./draw";
 import { Colors, HAligns, VAligns } from "./color";
 import { StorageState } from "./storage";
-import { MathState, XorGen, _UINT32_MAX, _UINT32_OFFSET } from "./math";
 import { SINGLE_PRECISION_BUILTINS } from "./constants";
 import { GMLObject, __baseproto } from "./object";
 
@@ -34,7 +33,6 @@ export class GameRuntime {
   // Sub-state containers
   _draw = new DrawState();
   _storage = new StorageState();
-  _math = new MathState();
   _persistence = new PersistenceState();
 
   // Buffer state: each entry is { data, pos, kind, align }
@@ -114,6 +112,7 @@ export class GameRuntime {
   // ---- Storage API ----
 
   ini_open(path: string): void {
+    if (this._storage.iniPath !== "") throw new Error(`ini_open: "${this._storage.iniPath}" is still open and closing it implicitly is not implemented`);
     this._storage.iniPath = path;
     const _iniBytes = fetchPersistence(this._persistence, "__gml_fs_" + this._storage.gameName + "_" + path);
     this.ini_open_from_string(_iniBytes ? new TextDecoder().decode(_iniBytes) : null);
@@ -192,44 +191,6 @@ export class GameRuntime {
     this._storage.iniPath = "";
     this._storage.iniContents = {};
     return result;
-  }
-
-  // ---- Math API ----
-
-  random_set_seed(seed: number): void {
-    this._math.prng = new XorGen(seed);
-  }
-
-  random(max: number): number {
-    return (this._math.prng.next() + _UINT32_OFFSET) * max / _UINT32_MAX;
-  }
-
-  random_range(min: number, max: number): number {
-    return min + (this._math.prng.next() + _UINT32_OFFSET) * (max - min) / _UINT32_MAX;
-  }
-
-  irandom(max: number): number {
-    if (max < 0 || !isFinite(max)) return 0;
-    const maxp1 = max + 1;
-    let res: number;
-    do {
-      res = Math.floor((this._math.prng.next() + _UINT32_OFFSET) * maxp1 / _UINT32_MAX);
-    } while (res > max);
-    return res;
-  }
-
-  irandom_range(min: number, max: number): number {
-    if (max < min || !isFinite(min) || !isFinite(max)) return 0;
-    const deltap1 = max - min + 1;
-    let res: number;
-    do {
-      res = min + Math.floor((this._math.prng.next() + _UINT32_OFFSET) * deltap1 / _UINT32_MAX);
-    } while (res > max);
-    return res;
-  }
-
-  choose(...args: any[]): any {
-    return args[this.irandom(args.length - 1)];
   }
 
   // ---- Global variable API ----
@@ -435,13 +396,6 @@ export class GameRuntime {
   ds_map_delete(map: number, key: any): void { this._map(map).delete(key); }
   ds_map_size(map: number): number { return this._map(map).size; }
   ds_map_clear(map: number): void { this._map(map).clear(); }
-  ds_map_find_first(map: number): any { return this._map(map).keys().next().value; }
-  ds_map_find_next(map: number, key: any): any {
-    const m = this._map(map);
-    let found = false;
-    for (const k of m.keys()) { if (found) return k; if (k === key) found = true; }
-    return undefined;
-  }
 
   ds_grid_create(w: number, h: number): number {
     const id = this._dsNextId++;
@@ -564,7 +518,6 @@ export class GameRuntime {
     if (inst == null) throw new Error(`variable_instance_get: cannot read "${name}" from ${inst}`);
     return inst[name];
   }
-  variable_instance_exists(inst: any, name: string): boolean { return inst != null && name in Object(inst); }
 
   // ---- Misc ----
   show_error(str: string, _abort: boolean): void { throw new Error(`GML show_error: ${str}`); }
@@ -575,10 +528,10 @@ export class GameRuntime {
   buffer_create(size: number, kind: number, alignment: number): number {
     const id = this._nextBufferId++;
     this._buffers.set(id, {
-      data: new Uint8Array(Math.max(size, 1)),
+      data: new Uint8Array(size),
       pos: 0,
       kind,
-      align: Math.max(1, alignment),
+      align: alignment,
     });
     return id;
   }
@@ -650,9 +603,6 @@ export class GameRuntime {
     const id = this._nextTextFileId++;
     this._textFiles.set(id, { path, content: new TextDecoder().decode(_fileBytes), pos: 0, mode: 'r' });
     return id;
-  }
-  file_text_write_real(file: number, val: number): void {
-    this._textFile("file_text_write_real", file, 'w').content += String(val);
   }
   file_text_eof(file: number): boolean {
     const f = this._need(this._textFiles, "textFiles", file); return f.pos >= f.content.length;
@@ -731,14 +681,6 @@ export class GameRuntime {
   // ---- Gamepad API ----
   gamepad_get_device_count(): number { return deviceCount(); }
   gamepad_is_connected(device: number): boolean { return deviceConnected(device); }
-
-  // ---- JSON ----
-  json_stringify(val: any): string {
-    const out = JSON.stringify(val);
-    if (out === undefined) throw new Error("json_stringify: value is not serializable");
-    return out;
-  }
-  json_parse(str: string): any { return JSON.parse(str); }
 
   // ---- More buffer functions ----
   buffer_get_size(bufId: number): number {
