@@ -83,8 +83,13 @@ export class HarloweEngine {
    *  adds numbers and concatenates strings; any other operand pair is an error. */
   plus(a: unknown, b: unknown): unknown {
     if (isChanger(a) && isChanger(b)) return composeChangers(a, b);
-    if (Array.isArray(a) && isChanger(b)) return composeChangers(a as Changer[], b);
-    if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
+    if (Array.isArray(a) && Array.isArray(b)) {
+      // A composed changer is an array of changers; adding one is not array concatenation.
+      if (a.some(isChanger) || b.some(isChanger)) {
+        throw new Error("[harlowe] adding to a composed changer, or a changer inside an array, is not implemented");
+      }
+      return [...a, ...b];
+    }
     if (a instanceof Map && b instanceof Map) return new Map([...a, ...b]);
     if (a instanceof Set && b instanceof Set) {
       for (const v of [...a, ...b]) requirePrimitive("dataset +", v);
@@ -490,9 +495,11 @@ function isChanger(v: unknown): v is Changer {
   return v != null && typeof v === "object" && "name" in v && "args" in v;
 }
 
-/** Compose two changers (or changer arrays) into a changer array. */
-function composeChangers(a: Changer | Changer[], b: Changer): Changer[] {
-  return Array.isArray(a) ? [...a, b] : [a, b];
+/** Compose two changers into a changer array. A composed changer is an array, so composing it
+ *  further (`a + b + c`, `(a)(b)(c)[hook]`) would be indistinguishable from adding a changer to
+ *  an array, which Harlowe rejects; both reach the error at the end of `plus`. */
+function composeChangers(a: Changer, b: Changer): Changer[] {
+  return [a, b];
 }
 
 /** `contains` operator: strings contain strings; arrays, datasets and datamaps (by name) contain primitives. */
