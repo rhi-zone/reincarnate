@@ -28,7 +28,6 @@ export default withMermaid(
             text: 'Guide',
             items: [
               { text: 'Introduction', link: '/introduction' },
-              { text: 'Getting Started', link: '/getting-started' },
               { text: 'Architecture', link: '/architecture' },
             ]
           },
@@ -51,32 +50,12 @@ export default withMermaid(
                   },
                 ]
               },
-              {
-                text: 'Planned',
-                items: [
-                  { text: "Director / Shockwave", link: '/targets/director' },
-                  { text: "Ren'Py", link: '/targets/renpy' },
-                  { text: 'RPG Maker', link: '/targets/rpgmaker' },
-                  { text: 'Inform (Z-machine/Glulx)', link: '/targets/inform' },
-                  { text: 'Ink by Inkle', link: '/targets/ink' },
-                  { text: 'Visual Basic 6', link: '/targets/vb6' },
-                  { text: 'Java Applets', link: '/targets/java-applets' },
-                  { text: 'Silverlight', link: '/targets/silverlight' },
-                  { text: 'HyperCard / ToolBook', link: '/targets/hypercard' },
-                  { text: 'WolfRPG', link: '/targets/wolfrpg' },
-                  { text: 'SRPG Studio', link: '/targets/srpg-studio' },
-                  { text: 'RAGS', link: '/targets/rags' },
-                  { text: 'QSP', link: '/targets/qsp' },
-                  { text: 'PuzzleScript', link: '/targets/puzzlescript' },
-                ]
-              },
             ]
           },
           {
             text: 'Design',
             items: [
-              { text: 'Philosophy', link: '/philosophy' },
-              { text: 'Tier 1 vs Tier 2', link: '/tiers' },
+              { text: 'Type inference design', link: '/design/type-inference' },
               { text: 'Persistence & Saving', link: '/persistence' },
             ]
           },
