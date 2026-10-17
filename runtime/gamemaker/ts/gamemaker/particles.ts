@@ -80,14 +80,6 @@ export function hsv2rgb(h: number, s: number, v: number): number {
   return ((r * 255) << 16) | ((g * 255) << 8) | (b * 255 | 0);
 }
 
-// HANDWRITTEN
-export function lerpColor(c1: number, c2: number, t: number): number {
-  const r = ((c1 & 0xff) + ((c2 & 0xff) - (c1 & 0xff)) * t) | 0;
-  const g = (((c1 >> 8) & 0xff) + (((c2 >> 8) & 0xff) - ((c1 >> 8) & 0xff)) * t) | 0;
-  const b = (((c1 >> 16) & 0xff) + (((c2 >> 16) & 0xff) - ((c1 >> 16) & 0xff)) * t) | 0;
-  return r | (g << 8) | (b << 16);
-}
-
 /** Returns the byte size of a GML buffer type constant, or 0 for string types. */
 // HANDWRITTEN
 export function bufferTypeSize(type: number): number {
