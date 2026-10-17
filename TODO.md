@@ -103,3 +103,5 @@ Criteria: not paywalled; editor is not just a list of fields. Lives in this repo
 ## Additional planned engines from ReVN (2026-10-17)
 
 Support for GSD, PJADV, and Valkyria engines, listed in github.com/Dir-A/ReVN as planned targets.
+
+- type-inference.md rule 2 does not specify how declaration evidence is weighed against other evidence (open).
