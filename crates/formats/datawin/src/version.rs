@@ -52,3 +52,83 @@ impl std::fmt::Display for BytecodeVersion {
         write!(f, "{}", self.0)
     }
 }
+
+/// GameMaker runtime version, as UndertaleModTool's `RuntimeVersion`
+/// (`UndertaleModLib/Models/UndertaleGeneralInfo.cs:195-227`).
+///
+/// For GMS2+ files the GEN8 chunk always stores `2.0.0.0`; the real version is
+/// recovered by [`crate::detect`] from the chunk set and from layout probes.
+/// Ordering is lexicographic over (major, minor, release, build), which is how
+/// `UndertaleData.IsVersionAtLeast` compares (`UndertaleData.cs:570-590`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RuntimeVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub release: u32,
+    pub build: u32,
+}
+
+impl RuntimeVersion {
+    pub const fn new(major: u32, minor: u32, release: u32, build: u32) -> Self {
+        Self {
+            major,
+            minor,
+            release,
+            build,
+        }
+    }
+}
+
+/// Release branch of the data file (`BranchType`, `UndertaleGeneralInfo.cs:274-279`).
+/// The 2022 LTS branch has some but not all features of the same-numbered releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Branch {
+    Pre2022,
+    Lts2022,
+    Post2022,
+}
+
+/// Everything a chunk layout can depend on: the bytecode version from GEN8, the
+/// runtime version, and the branch.
+///
+/// Layout decisions in UndertaleModTool are written as `IsVersionAtLeast(...)` and
+/// `IsNonLTSVersionAtLeast(...)` against this state; the methods of the same
+/// names below are the equivalents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormatVersion {
+    pub bytecode: BytecodeVersion,
+    pub runtime: RuntimeVersion,
+    pub branch: Branch,
+}
+
+impl FormatVersion {
+    pub const fn new(bytecode: BytecodeVersion, runtime: RuntimeVersion, branch: Branch) -> Self {
+        Self {
+            bytecode,
+            runtime,
+            branch,
+        }
+    }
+
+    /// `UndertaleData.IsVersionAtLeast` (`UndertaleData.cs:570-590`).
+    pub fn is_at_least(&self, major: u32, minor: u32, release: u32, build: u32) -> bool {
+        self.runtime >= RuntimeVersion::new(major, minor, release, build)
+    }
+
+    /// `UndertaleData.IsNonLTSVersionAtLeast` (`UndertaleData.cs:607-620`): always
+    /// false on the LTS branch.
+    pub fn is_non_lts_at_least(&self, major: u32, minor: u32, release: u32, build: u32) -> bool {
+        self.branch >= Branch::Post2022 && self.is_at_least(major, minor, release, build)
+    }
+
+    /// `UndertaleData.IsGameMaker2` (`UndertaleData.cs:491-494`).
+    pub fn is_gms2(&self) -> bool {
+        self.runtime.major >= 2
+    }
+
+    /// Whether chunks are padded to an alignment: `generalInfo.Major >= 2 ||
+    /// (Major == 1 && Build >= 9999)` (`UndertaleChunkTypes.cs:38`, `:99`).
+    pub fn pads_chunks(&self) -> bool {
+        self.runtime.major >= 2 || (self.runtime.major == 1 && self.runtime.build >= 9999)
+    }
+}

@@ -6,11 +6,16 @@
 //! - **Layer 3** (`datawin`): High-level lazy wrapper with cached accessors
 
 pub mod bytecode;
+pub mod chunk;
 pub mod chunks;
+pub mod context;
 pub mod cursor;
 pub mod datawin;
+pub mod detect;
 pub mod error;
+pub mod form;
 pub mod reader;
+pub mod roundtrip;
 pub mod string_table;
 pub mod version;
 pub mod writer;
@@ -18,5 +23,5 @@ pub mod writer;
 pub use datawin::DataWin;
 pub use error::{Error, Result};
 pub use reader::ChunkIndex;
-pub use string_table::{StringRef, StringTable};
-pub use version::BytecodeVersion;
+pub use string_table::StringRef;
+pub use version::{Branch, BytecodeVersion, FormatVersion, RuntimeVersion};

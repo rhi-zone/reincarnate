@@ -30,6 +30,14 @@ pub enum Error {
     #[error("unsupported bytecode version {version}")]
     UnsupportedVersion { version: u8 },
 
+    /// A chunk layout that no source establishes for this format version.
+    /// Parsing and serialization refuse rather than guess.
+    #[error("{chunk}: layout not established for this format version: {message}")]
+    Unsupported {
+        chunk: &'static str,
+        message: String,
+    },
+
     #[error("{context}: {message}")]
     Parse {
         context: &'static str,
