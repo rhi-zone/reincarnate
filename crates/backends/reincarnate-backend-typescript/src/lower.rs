@@ -480,13 +480,11 @@ fn method_call(
 fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsExpr> {
     match op_name {
         // --- Arithmetic binary ---
-        "add_f64" | "add_f32" | "add_i32" | "add_i64" | "concat_str" => {
-            Some(bin_op(BinOp::Add, args, ctx))
-        }
-        "sub_f64" | "sub_f32" | "sub_i32" | "sub_i64" => Some(bin_op(BinOp::Sub, args, ctx)),
-        "mul_f64" | "mul_f32" | "mul_i32" | "mul_i64" => Some(bin_op(BinOp::Mul, args, ctx)),
-        "div_f64" | "div_f32" | "div_i32" | "div_i64" => Some(bin_op(BinOp::Div, args, ctx)),
-        "rem_f64" | "rem_f32" | "rem_i32" | "rem_i64" => Some(bin_op(BinOp::Rem, args, ctx)),
+        "add_f64" | "add_f32" | "add_i32" | "concat_str" => Some(bin_op(BinOp::Add, args, ctx)),
+        "sub_f64" | "sub_f32" => Some(bin_op(BinOp::Sub, args, ctx)),
+        "mul_f64" | "mul_f32" => Some(bin_op(BinOp::Mul, args, ctx)),
+        "div_f64" | "div_f32" => Some(bin_op(BinOp::Div, args, ctx)),
+        "rem_f64" | "rem_f32" | "rem_i32" => Some(bin_op(BinOp::Rem, args, ctx)),
 
         // --- Bitwise binary ---
         "shl_i32" => Some(bin_op(BinOp::Shl, args, ctx)),
@@ -497,7 +495,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         "bitxor_i32" => Some(bin_op(BinOp::BitXor, args, ctx)),
 
         // --- Unary ops ---
-        "neg_f64" | "neg_f32" | "neg_i32" | "neg_i64" => Some(unary_op(UnaryOp::Neg, args, ctx)),
+        "neg_f64" | "neg_f32" => Some(unary_op(UnaryOp::Neg, args, ctx)),
         "bitnot_i32" => Some(unary_op(UnaryOp::BitNot, args, ctx)),
 
         // --- Boolean NOT ---
@@ -518,7 +516,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         "abs_f64" => Some(math_call_1("abs", args, ctx)),
         "floor_f64" => Some(math_call_1("floor", args, ctx)),
         "ceil_f64" => Some(math_call_1("ceil", args, ctx)),
-        "round_f64" => Some(math_call_1("round", args, ctx)),
         "trunc_f64" => Some(math_call_1("trunc", args, ctx)),
         "sign_f64" => Some(math_call_1("sign", args, ctx)),
 
@@ -543,22 +540,10 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         "string_upper_str" => Some(method_call(0, "toUpperCase", &[], args, ctx)),
         "string_lower_str" => Some(method_call(0, "toLowerCase", &[], args, ctx)),
         "string_char_at_str" => Some(method_call(0, "charAt", &[1], args, ctx)),
-        "string_index_of_str" => Some(method_call(1, "indexOf", &[0], args, ctx)),
         "string_slice_str" => Some(method_call(0, "slice", &[1, 2], args, ctx)),
         "string_split_str" => Some(method_call(0, "split", &[1], args, ctx)),
         "string_join_arr" => Some(method_call(0, "join", &[1], args, ctx)),
         "string_char_code_at_str" => Some(method_call(0, "charCodeAt", &[1], args, ctx)),
-        // string_byte_at_rt(str, index0) -> str.charCodeAt(index0) || 0
-        // GML string_byte_at returns 0 for out-of-range; charCodeAt returns NaN which is falsy.
-        "string_byte_at_rt" => {
-            let char_code = method_call(0, "charCodeAt", &[1], args, ctx);
-            Some(JsExpr::LogicalOr {
-                lhs: Box::new(char_code),
-                rhs: Box::new(JsExpr::Literal(
-                    reincarnate_core::ir::value::Constant::Float(0.0),
-                )),
-            })
-        }
         "string_repeat_str" => Some(method_call(0, "repeat", &[1], args, ctx)),
         "string_replace_first_str" => Some(method_call(0, "replace", &[1, 2], args, ctx)),
 

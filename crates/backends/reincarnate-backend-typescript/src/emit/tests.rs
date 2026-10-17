@@ -47,8 +47,8 @@ fn build_and_emit(build: impl FnOnce(&mut ModuleBuilder)) -> String {
 fn simple_add_function() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
@@ -546,21 +546,21 @@ fn emit_for_loop() {
         let mut fb = FunctionBuilder::new("for_loop", sig, Visibility::Public);
         fb.set_registry(mb.runtime_registry().clone());
 
-        let (header, header_vals) = fb.create_block_with_params(&[Type::Int(64)]);
+        let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        let v_init = fb.const_int(0, 64);
+        let v_init = fb.const_float(0.0);
         fb.br(header, &[v_init]);
 
         fb.switch_to_block(header);
         let v_i = header_vals[0];
-        let v_n = fb.const_int(10, 64);
+        let v_n = fb.const_float(10.0);
         let v_cond = fb.cmp(CmpKind::Lt, v_i, v_n);
         fb.br_if(v_cond, body, &[], exit, &[]);
 
         fb.switch_to_block(body);
-        let v_one = fb.const_int(1, 64);
+        let v_one = fb.const_float(1.0);
         let v_next = fb.add(v_i, v_one);
         fb.br(header, &[v_next]);
 
@@ -579,12 +579,12 @@ fn emit_for_loop() {
     assert!(out.contains("while ("), "Should have loop:\n{out}");
     // Init assigns header param v0 from inlined const 0 (merged into decl).
     assert!(
-        out.contains("let v0: number = 0;"),
+        out.contains("let v0: number = 0.0;"),
         "Should have init assign:\n{out}"
     );
     // Update assigns header param v0 from inlined v0 + 1.
     assert!(
-        out.contains("v0 = v0 + 1;"),
+        out.contains("v0 = v0 + 1.0;"),
         "Should have update assign:\n{out}"
     );
 }
