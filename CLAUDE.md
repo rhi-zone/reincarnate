@@ -85,7 +85,7 @@ Always pass `--include-ignored`. Edit all files first, then build once.
 1. Commit-diff: `git log --oneline --since="2 weeks ago"`, batch ~60 commits per haiku agent, flag violations.
 2. Conversation-log: `~/git/rhizone/normalize/target/debug/normalize sessions messages --days 14 --role assistant --limit 0`, split into ~700-line batches, flag suppression patterns.
 
-## Hard Constraints
+## Project Hard Constraints
 
 - No engine-specific logic in `reincarnate-core` — no named engine functions, no engine-specific heuristics, no inference logic that compensates for engine gaps
 - No type resolved from partial evidence, from annotations as authority, or by fixups outside the solver (Law 4)
