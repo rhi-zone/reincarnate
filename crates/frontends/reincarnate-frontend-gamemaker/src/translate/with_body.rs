@@ -17,23 +17,19 @@ use super::{
 
 /// Map each PushEnv instruction index to its corresponding PopEnv index.
 ///
-/// Uses the PushEnv's branch operand to locate the matching PopEnv, handling
-/// both GMS1 and GMS2.3+ bytecode conventions:
-///
-/// - **GMS1**: `PushEnv Branch(N)` where `offset + N = PopEnv.offset`.
-/// - **GMS2.3+**: `PushEnv Branch(N)` where `offset + N = continuation.offset`
-///   (instruction AFTER PopEnv). Since PopEnv is a 4-byte instruction,
-///   PopEnv.offset = continuation - 4. We also try continuation - 8 as a
-///   fallback for cases where the continuation is measured differently.
+/// A PushEnv's branch operand is the offset of its matching PopEnv (the
+/// compiler patches the PushEnv to branch to the PopEnv that loops back).
 ///
 /// Stack-based nesting cannot be used because GML emits "early-exit" PopEnv
 /// instructions (e.g. `return` inside a `with` body) that would be incorrectly
 /// paired with an inner PushEnv, causing the wrong body slice to be extracted.
 ///
-/// PushEnvs whose PopEnv lies in a sibling code entry (GMS2.3+ cross-code-entry
-/// with-blocks) are left unmatched. The translate_instruction fallback handles
-/// them by executing the body once for `self` only.
-pub(super) fn find_with_ranges(instructions: &[Instruction]) -> HashMap<usize, usize> {
+/// A PushEnv whose branch target is not a PopEnv in `instructions` (for example
+/// a with-block whose PopEnv lies in a sibling code entry) cannot be translated
+/// and is an error.
+pub(super) fn find_with_ranges(
+    instructions: &[Instruction],
+) -> Result<HashMap<usize, usize>, String> {
     // Build offset → index map for this slice.
     let offset_to_idx: HashMap<usize, usize> = instructions
         .iter()
@@ -47,55 +43,27 @@ pub(super) fn find_with_ranges(instructions: &[Instruction]) -> HashMap<usize, u
         if inst.opcode != Opcode::PushEnv {
             continue;
         }
-        let branch_offset = match inst.operand {
-            Operand::Branch(off) => off,
-            _ => continue,
+        let Operand::Branch(branch_offset) = inst.operand else {
+            return Err(format!(
+                "{:#x}: PushEnv without a branch operand",
+                inst.offset
+            ));
         };
-        // PushEnv Branch(N): the target is either:
-        //   GMS1 style — target == PopEnv.offset  (branch jumps to the PopEnv)
-        //   GMS2.3+ style — target == PopEnv.offset + sizeof(PopEnv)  (jumps to continuation)
-        //
-        // PopEnv is a 4-byte instruction, so sizeof(PopEnv) = 4.
-        // So in GMS2.3+: PopEnv.offset = branch_target - 4.
         let branch_target = (inst.offset as i64 + branch_offset as i64) as usize;
-
-        // Try GMS1: branch target IS the PopEnv.
-        if let Some(&popenv_idx) = offset_to_idx.get(&branch_target) {
-            if instructions[popenv_idx].opcode == Opcode::PopEnv {
+        match offset_to_idx.get(&branch_target) {
+            Some(&popenv_idx) if instructions[popenv_idx].opcode == Opcode::PopEnv => {
                 result.insert(i, popenv_idx);
-                continue;
+            }
+            _ => {
+                return Err(format!(
+                    "{:#x}: PushEnv branches to {branch_target:#x}, which is not a PopEnv in this code entry (a with-block that spans code entries is not translated)",
+                    inst.offset
+                ));
             }
         }
-
-        // Try GMS2.3+: branch target is the continuation (PopEnv = target - 4).
-        if branch_target >= 4 {
-            let popenv_off = branch_target - 4;
-            if let Some(&popenv_idx) = offset_to_idx.get(&popenv_off) {
-                if instructions[popenv_idx].opcode == Opcode::PopEnv {
-                    result.insert(i, popenv_idx);
-                    continue;
-                }
-            }
-        }
-
-        // Also try target - 8 (some GMS2 versions may encode continuation differently).
-        if branch_target >= 8 {
-            let popenv_off = branch_target - 8;
-            if let Some(&popenv_idx) = offset_to_idx.get(&popenv_off) {
-                if instructions[popenv_idx].opcode == Opcode::PopEnv {
-                    result.insert(i, popenv_idx);
-                    continue;
-                }
-            }
-        }
-
-        // Neither heuristic found the PopEnv: the matching PopEnv is in a sibling
-        // code entry (GMS2.3+ cross-code-entry with-block). The unmatched PushEnv
-        // falls through to translate_instruction which handles it by discarding the
-        // target and falling through to the body — semantically incomplete but valid.
     }
 
-    result
+    Ok(result)
 }
 
 /// Returns the set of PushEnv instruction indices (within `with_ranges`) where
@@ -193,26 +161,24 @@ pub(super) fn scan_body_local_names(
     body_insts: &[Instruction],
     ctx: &TranslateCtx<'_>,
     outer_locals: &HashMap<String, ValueId>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut seen = HashSet::new();
     let mut names = Vec::new();
     for inst in body_insts {
         if let Operand::Variable { instance, .. } = &inst.operand {
             if matches!(InstanceType::from_i16(*instance), Some(InstanceType::Local)) {
-                let name = resolve_variable_name(inst, ctx);
+                let name = resolve_variable_name(inst, ctx)?;
                 // Only capture variables that actually have an alloc slot in the outer
                 // function. This covers both CodeLocals-declared variables and on-the-fly
                 // allocs created during translation (e.g. variables declared with `var` but
                 // absent from CodeLocals in obfuscated games like Dead Estate).
-                // resolve_variable_name returns "var_unknown_{offset}" on VARI lookup
-                // failure; those have no slot and are implicitly excluded here.
                 if outer_locals.contains_key(&name) && seen.insert(name.clone()) {
                     names.push(name);
                 }
             }
         }
     }
-    names
+    Ok(names)
 }
 
 /// Return true if any VARI instruction in `body_insts` uses `InstanceType::Other`.
@@ -234,7 +200,7 @@ pub(super) fn scan_body_uses_other(body_insts: &[Instruction], _ctx: &TranslateC
 pub(super) fn scan_body_argument_indices(
     body_insts: &[Instruction],
     ctx: &TranslateCtx<'_>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     let mut seen: HashSet<usize> = HashSet::new();
     let mut indices: Vec<usize> = Vec::new();
     for (i, inst) in body_insts.iter().enumerate() {
@@ -243,7 +209,7 @@ pub(super) fn scan_body_argument_indices(
             let found: Option<usize> = if matches!(instance_ty, Some(InstanceType::Arg)) {
                 // variable_id is the VARI table index, not the argument index —
                 // extract the actual index from the variable name ("argument3" → 3).
-                parse_argument_index(&resolve_variable_name(inst, ctx))
+                parse_argument_index(&resolve_variable_name(inst, ctx)?)
             } else if matches!(
                 instance_ty,
                 Some(InstanceType::Own)
@@ -254,12 +220,12 @@ pub(super) fn scan_body_argument_indices(
                 // Named form: argument0, argument1, ...
                 // Static (-15) and Global (-5) are used in GMS2.3+ for argument
                 // references within struct/constructor functions.
-                parse_argument_index(&resolve_variable_name(inst, ctx))
+                parse_argument_index(&resolve_variable_name(inst, ctx)?)
             } else if var_ref.ref_type == 0 && *instance >= 0 {
                 // 2D-array form: `argument[N]`.  dim1 (the argument index) is
                 // the value on top of the stack just before this instruction,
                 // i.e. pushed by the immediately preceding Push/PushI.
-                let var_name = resolve_variable_name(inst, ctx);
+                let var_name = resolve_variable_name(inst, ctx)?;
                 if var_name == "argument" {
                     i.checked_sub(1)
                         .and_then(|j| body_insts.get(j))
@@ -283,7 +249,7 @@ pub(super) fn scan_body_argument_indices(
         }
     }
     indices.sort_unstable();
-    indices
+    Ok(indices)
 }
 
 /// Context for translating a `with`-body closure.
@@ -299,59 +265,25 @@ pub(super) struct WithBodyCtx<'a> {
     /// Class name of the `with`-target if it was a typed OBJT pushref.
     /// When set, the `_self` parameter and `inner_ctx.class_name` are typed accordingly.
     pub instance_class: Option<&'a str>,
-    /// True when `body_insts` contains an exit PopEnv (sentinel Branch offset ≈ -4194304).
-    /// This is the GML `return X inside with` pattern: the closure should return Unknown
-    /// and the outer function should `return withInstances(...)`.
-    pub has_return_in_with: bool,
-}
-
-/// Detect GML "return X inside with" pattern.
-///
-/// True when `body_insts` contains an exit PopEnv (sentinel branch offset ≈ -4194304)
-/// AND has no conditional branches (Bt/Bf).  The latter condition ensures the exit
-/// PopEnv is the *sole* exit from the body — every code path ends there — so the
-/// closure's return type can safely be narrowed from void to Unknown.
-///
-/// When conditional branches exist (loops, if/else), other code paths may fall
-/// through without returning a value.  Changing the closure's return type in that
-/// case causes TypeScript TS2366 ("function lacks ending return statement").
-pub(super) fn has_exit_popenv(body_insts: &[Instruction]) -> bool {
-    let has_sentinel = body_insts.iter().any(|inst| {
-        inst.opcode == Opcode::PopEnv
-            && matches!(inst.operand, Operand::Branch(off) if off < -1_000_000)
-    });
-    let has_branches = body_insts
-        .iter()
-        .any(|inst| matches!(inst.opcode, Opcode::Bt | Opcode::Bf));
-    has_sentinel && !has_branches
+    /// Bytecode offset of the with-block's loop-back PopEnv, which is where the
+    /// body exits. A branch to it returns from the closure.
+    pub exit_offset: usize,
 }
 
 pub(super) fn translate_with_body(
     wctx: &WithBodyCtx<'_>,
     extra_funcs: &mut Vec<Function>,
-    outer_rt_val: ValueId,
 ) -> Result<Function, String> {
-    // When the with-target is a known OBJT or self-sentinel, type _self as that class.
-    // For unknown targets (variables, `all`, etc.) use Type::Value so the
-    // constraint solver can resolve the type from field accesses rather than
-    // locking it to GMLObject (which forecloses access to subclass-specific fields).
-
+    // When the with-target is a known OBJT or self-sentinel, `_self` is that class.
+    // For any other target the source does not type `_self`.
     let instance_types = wctx.ctx.instance_types;
     let self_ty = wctx
         .instance_class
         .and_then(|n| instance_types.get(n).copied())
-        .map(Type::Instance)
-        .unwrap_or(Type::Value);
-    // Use Type::Value for the return type when the body contains
-    // "return X inside with" (exit PopEnv with sentinel Branch offset).
-    let closure_return_ty = if wctx.has_return_in_with {
-        Type::Value
-    } else {
-        Type::Void
-    };
+        .map_or_else(Type::fresh_var, Type::Instance);
     let sig = FunctionSig {
         params: vec![self_ty], // _self
-        return_ty: closure_return_ty,
+        return_ty: Type::Void,
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new(wctx.inner_name, sig, Visibility::Public);
@@ -364,19 +296,13 @@ pub(super) fn translate_with_body(
     // Mem2Reg may have eliminated.  ByValue is safe for all cases.
     //
     // `_other` is a special capture: it holds the outer `self` (the enclosing
-    // event handler's instance), so it should have the outer self's type rather
-    // than Unknown.  The outer self type is the enclosing class (if known) or
-    // GMLObject (the universal base class).
-    let outer_self_ty = if wctx.has_outer_self {
-        Type::Instance(
-            wctx.ctx
-                .class_name
-                .and_then(|n| instance_types.get(n).copied())
-                .unwrap_or(wctx.ctx.gml_object_type_id),
-        )
-    } else {
-        fb.fresh_var()
-    };
+    // event handler's instance), so it has the outer self's type: the enclosing
+    // class, or untyped for an ownerless script.
+    let outer_self_ty = wctx
+        .ctx
+        .class_name
+        .and_then(|n| instance_types.get(n).copied())
+        .map_or_else(Type::fresh_var, Type::Instance);
     // Pre-allocate capture types before calling add_capture_params to avoid
     // double-borrowing fb inside the map closure.
     // captured_names[0] is always "_rt" (the runtime handle).
@@ -408,15 +334,15 @@ pub(super) fn translate_with_body(
 
     // The first capture param is always _rt (prepended by the caller).
     // Use it as the rt_val for this closure's GameMaker.* intrinsic calls.
-    let inner_rt_val = if !capture_ids.is_empty() {
-        capture_ids[0]
-    } else {
-        // Fallback: if no captures (shouldn't happen), use a dummy value.
-        // In practice captured_names always has "_rt" prepended.
-        outer_rt_val
-    };
+    if wctx.captured_names.first().map(String::as_str) != Some("_rt") {
+        return Err(format!(
+            "{}: with-body closure does not capture _rt",
+            wctx.inner_name
+        ));
+    }
+    let inner_rt_val = capture_ids[0];
 
-    let inner_with_ranges = find_with_ranges(wctx.body_insts);
+    let inner_with_ranges = find_with_ranges(wctx.body_insts)?;
     let inner_self_with_indices: HashSet<usize> = HashSet::new();
     let inner_all_with_indices: HashSet<usize> = HashSet::new();
     let inner_classref_with_indices: HashSet<usize> = HashSet::new();
@@ -490,10 +416,8 @@ pub(super) fn translate_with_body(
         // With-body closures are not event handlers — they have their own return
         // type inferred from the body.
         is_event_handler: false,
-        // This IS a with-body closure — PopEnv inside is an early-exit signal,
-        // not a loop-control instruction (the loop is managed by withInstances).
+        // This IS a with-body closure (the loop is managed by withInstances).
         is_with_body: true,
-        with_body_has_return: wctx.has_return_in_with,
         bytecode_version: ctx.bytecode_version,
         classref_types: ctx.classref_types,
         instance_types: ctx.instance_types,
@@ -521,6 +445,7 @@ pub(super) fn translate_with_body(
         extra_funcs,
         0, // with-bodies don't have their own argument params
         inner_rt_val,
+        Some(wctx.exit_offset),
     )?;
 
     if !terminated {

@@ -1,13 +1,6 @@
 mod assets;
-mod bool_arith_coerce;
 mod builtins_generated;
-mod call_site_arity_widen;
-mod classref_resolve;
 mod data;
-mod default_arg;
-mod gml_constructor_parent;
-mod instance_type_flow;
-mod logical_op;
 pub(crate) mod naming;
 mod object;
 mod runtime_bodies;
@@ -16,12 +9,13 @@ mod translate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 use datawin::DataWin;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::func::{FuncId, Function, InlineHint, MethodKind, Visibility};
-use reincarnate_core::ir::module::{FieldDef, Global, Module, StructDef, SystemCallTypeRule};
+use reincarnate_core::ir::module::{FieldDef, Global, Module, StructDef};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
 use reincarnate_core::pipeline::{Frontend, FrontendInput, FrontendOutput};
 use reincarnate_core::project::EngineOrigin;
@@ -63,38 +57,32 @@ impl Frontend for GameMakerFrontend {
         let objt = dw.objt().map_err(parse_err)?;
 
         // Build function name lookup: function_id → resolved name.
-        let function_names = build_function_names(&dw, func)?;
+        let function_names = build_function_names(&dw, func, &input.source)?;
 
         // Build variable lookup: variable_id → (name, instance_type).
-        let variables = build_variable_table(&dw, vari)?;
+        let variables = build_variable_table(&dw, vari, &input.source)?;
 
         // Build linked-list reference maps for correct name resolution.
         // In GMS2.x (BC >= 17), FUNC first_address points to the Call operand
         // (4 bytes into the instruction), while earlier formats and VARI always
         // use instruction-word addressing. build_func_ref_map normalises to
         // instruction-word addresses so lookups match bytecode_offset + inst.offset.
-        let bc_version = dw
-            .bytecode_version()
-            .unwrap_or(datawin::BytecodeVersion(15));
+        let bc_version = dw.bytecode_version().map_err(parse_err)?;
         let func_ref_map = build_func_ref_map(func, dw.data(), bc_version);
         let vari_ref_map = build_vari_ref_map(vari, dw.data());
 
         // Build code_locals lookup: code entry name → CodeLocals.
-        let code_locals_map = build_code_locals_map(&dw, func)?;
+        let code_locals_map = build_code_locals_map(&dw, func, &input.source)?;
 
         // Pre-resolve object names for event naming and parent resolution.
-        let obj_names = resolve_object_names(&dw, objt)?;
+        let obj_names = resolve_object_names(&dw, objt, &input.source)?;
 
         // Build set of clean script names (for self-injection at call sites).
-        let script_names: HashSet<String> = scpt
-            .scripts
-            .iter()
-            .filter_map(|s| {
-                dw.resolve_string(s.name)
-                    .ok()
-                    .map(|n| strip_script_prefix(&n).to_string())
-            })
-            .collect();
+        let mut script_names: HashSet<String> = HashSet::new();
+        for s in &scpt.scripts {
+            let name = resolve_name(&dw, s.name, &input.source, "script name")?;
+            script_names.insert(strip_script_prefix(&name).to_string());
+        }
 
         // Build set of clean names for GMS2.3+ SCPT entries with the compiler's
         // own constructor bit set (`code_id & 0x8000_0000 != 0`). Computed once,
@@ -106,30 +94,25 @@ impl Frontend for GameMakerFrontend {
         // this is a distinct, narrower set than `script_names`: GameMaker
         // permits `new` on a plain (non-`constructor`-flagged) function too,
         // but such a function is emitted as a plain TS function, not a class.
-        let gms23_constructor_names: HashSet<String> = scpt
-            .scripts
-            .iter()
-            .filter(|s| s.code_id & 0x8000_0000 != 0)
-            .filter_map(|s| {
-                dw.resolve_string(s.name)
-                    .ok()
-                    .map(|n| strip_script_prefix(&n).to_string())
-            })
-            .collect();
+        let mut gms23_constructor_names: HashSet<String> = HashSet::new();
+        for s in scpt.scripts.iter().filter(|s| s.code_id & 0x8000_0000 != 0) {
+            let name = resolve_name(&dw, s.name, &input.source, "constructor script name")?;
+            gms23_constructor_names.insert(strip_script_prefix(&name).to_string());
+        }
 
         // Pre-resolve string table once — passed to all translators instead of &DataWin.
-        let string_table = resolve_string_table(&dw);
+        let string_table = resolve_string_table(&dw, &input.source)?;
 
         let mut mb = ModuleBuilder::new(&game_name);
 
         // Register global variables from VARI.
-        register_globals(&dw, vari, &mut mb);
+        register_globals(&dw, vari, &mut mb, &input.source)?;
 
         // Build code-name → index map for GMS2.3+ constructor script lookup.
-        let code_name_map = build_code_name_map(&dw, code);
+        let code_name_map = build_code_name_map(&dw, code, &input.source)?;
 
         // Build GMS2.3+ pushref asset name map: (type_tag << 24) | idx → raw GML name.
-        let asset_ref_names = build_asset_ref_names(&dw, scpt);
+        let asset_ref_names = build_asset_ref_names(&dw, scpt, &input.source)?;
 
         // === Register all builtins BEFORE translation so FuncIds exist for Op::Call ===
 
@@ -139,15 +122,7 @@ impl Frontend for GameMakerFrontend {
         let rt_ty = Type::Instance(rt_type_id);
 
         // Populate extern sigs from the GML builtin signature table.
-        // `Type::Value` in the generated table means the generator didn't
-        // have enough information to determine the type — these are inference
-        // gaps, not genuine source-language opacity.  Replace them with fresh
-        // type variables so the solver can attempt to infer them from call
-        // sites.  Genuinely opaque types (e.g. explicitly typed enum returns)
-        // are represented with concrete types in the generated file and are
-        // not affected.
-        for (name, mut sig, aliases) in builtins_generated::gml_builtins() {
-            freshen_unknown_types_in_sig(&mut sig, mb.module_mut());
+        for (name, sig, aliases) in builtins_generated::gml_builtins() {
             let fid = mb.register_runtime(name.to_string(), sig);
             for alias in aliases {
                 mb.module_mut().register_alias(*alias, fid);
@@ -174,23 +149,25 @@ impl Frontend for GameMakerFrontend {
         // Register GML-specific polymorphic `_any` arithmetic stubs.
         // The GML VM uses `DataType::Variable` for most arithmetic, so the
         // translator emits `add_any` etc. when operand types are not
-        // yet known.  `BuiltinOverloadSelect` replaces these with typed variants
-        // once HM inference resolves the operand types.  These stubs are not in
+        // known at translation time.  These stubs are not in
         // `register_core_builtins()` because no other frontend needs them.
         register_arithmetic_any_builtins(mb.module_mut());
 
-        // Register GML syscall intrinsics.  Each intrinsic is a typed Op::Call
-        // whose IntrinsicKind encodes the (system, method) pair.  The linear
-        // lowering pass maps them back to Expr::SystemCall so all downstream
-        // rewrite passes see the same patterns as before.
+        // Register GML syscall intrinsics as plain runtime functions.
         register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone());
 
         // Generate throw-stubs for extension functions (EXTN chunk).
         // These resolve TS2304 "Cannot find name 'FS_*'" errors.
         // Must run after builtins are registered so the stub bodies can call
         // `extension_stubfunc_real` / `extension_stubfunc_string` by name.
-        if let Ok(Some(extn)) = dw.extn() {
-            add_extension_stubs(&dw, extn, &mb.existing_function_names(), &mut mb);
+        if let Some(extn) = dw.extn().map_err(parse_err)? {
+            add_extension_stubs(
+                &dw,
+                extn,
+                &mb.existing_function_names(),
+                &mut mb,
+                &input.source,
+            )?;
         }
 
         // Register GML compiler-synthesized functions with correct return types before
@@ -198,11 +175,8 @@ impl Frontend for GameMakerFrontend {
         // chunk, so the loop below would otherwise register them as void stubs.
         //
         // @@NewGMLArray@@(v0, v1, ...) — variadic array literal constructor.
-        // Return type is Array(Unknown): element type is not inferrable without
-        // HasElement constraints, and Unknown correctly signals an inference gap.
-        // A fresh Var would be incorrect here: the same FunctionSig instance is
-        // shared across all call sites, so a single Var would unify across ALL
-        // array literals and produce wrong cross-call constraints.
+        // Return type is Array(Value): the same FunctionSig instance is shared
+        // across all call sites, so it cannot carry a per-literal element type.
         //
         // @@NewGMLObject@@() — anonymous struct constructor.
         // Return type is Instance(GMLObject).
@@ -256,7 +230,7 @@ impl Frontend for GameMakerFrontend {
         let user_func_names: HashSet<String> = user_func_registry.keys().cloned().collect();
 
         // Translate scripts.
-        let (script_ok, script_err) = translate_scripts(
+        let script_ok = translate_scripts(
             &dw,
             code,
             scpt,
@@ -279,10 +253,10 @@ impl Frontend for GameMakerFrontend {
             &user_func_names,
             &rt_ty,
         )?;
-        eprintln!("[gamemaker] translated {script_ok} scripts ({script_err} errors)");
+        eprintln!("[gamemaker] translated {script_ok} scripts");
 
         // Translate objects → ClassDefs with event handler methods.
-        let (obj_ok, obj_err) = object::translate_objects(
+        let (obj_ok, _) = object::translate_objects(
             &dw,
             code,
             &function_names,
@@ -306,7 +280,7 @@ impl Frontend for GameMakerFrontend {
             message: e,
         })?;
         eprintln!(
-            "[gamemaker] translated {obj_ok} event handlers ({obj_err} errors) across {} objects",
+            "[gamemaker] translated {obj_ok} event handlers across {} objects",
             obj_names.len()
         );
 
@@ -330,7 +304,8 @@ impl Frontend for GameMakerFrontend {
             &user_func_registry,
             &user_func_names,
             &rt_ty,
-        );
+            &input.source,
+        )?;
         if glob_count > 0 {
             eprintln!("[gamemaker] translated {glob_count} global init scripts");
         }
@@ -355,7 +330,8 @@ impl Frontend for GameMakerFrontend {
             &user_func_registry,
             &user_func_names,
             &rt_ty,
-        );
+            &input.source,
+        )?;
         if room_count > 0 {
             eprintln!("[gamemaker] translated {room_count} room creation scripts");
         }
@@ -369,16 +345,7 @@ impl Frontend for GameMakerFrontend {
         // entries named `gml_Script_<name>` and translate those.
         {
             // Pre-intern ClassRef TypeIds for all object names.
-            let classref_types: HashMap<String, TypeId> = obj_names
-                .iter()
-                .filter_map(|name| {
-                    if let Type::ClassRef(id) = mb.intern_type_classref(name) {
-                        Some((name.clone(), id))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let classref_types = intern_classref_types(&mut mb, &obj_names, &input.source)?;
             let mut instance_types: HashMap<String, TypeId> = obj_names
                 .iter()
                 .map(|name| (name.clone(), mb.intern_type(name)))
@@ -388,7 +355,6 @@ impl Frontend for GameMakerFrontend {
             instance_types.insert("GMLObject".to_string(), gml_object_id);
 
             let obj_name_set: HashSet<&str> = obj_names.iter().map(String::as_str).collect();
-            let mut missing_owners_warned: HashSet<String> = HashSet::new();
 
             // Collect stub FuncIds: stubs have an empty params list (no self param).
             let stub_funcs: Vec<(String, FuncId)> = user_func_registry
@@ -407,28 +373,30 @@ impl Frontend for GameMakerFrontend {
                     Some(&idx) => idx,
                     None => continue,
                 };
-                let bytecode = match code.entry_bytecode(code_idx, dw.data()) {
-                    Some(bc) => bc,
-                    None => continue,
-                };
-                let code_entry = &code.entries[code_idx];
-                let code_name = dw.resolve_string(code_entry.name).unwrap_or_default();
+                let code_entry = code.entries.get(code_idx).ok_or_else(|| {
+                    translate_err(
+                        &input.source,
+                        format!(
+                            "stub {func_name}: CODE entry {code_idx} is out of range (CODE has {} entries)",
+                            code.entries.len()
+                        ),
+                    )
+                })?;
+                let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
+                    translate_err(
+                        &input.source,
+                        format!("stub {func_name}: CODE entry {code_idx} lies outside the file"),
+                    )
+                })?;
+                let code_name =
+                    resolve_name(&dw, code_entry.name, &input.source, "CODE entry name")?;
                 let locals = code_locals_map.get(&code_name).copied();
 
-                let owner_raw = extract_script_owner(&code_name, &obj_name_set);
-                let owner_pascal = owner_raw.map(naming::object_name_to_pascal);
-                if let Some(owner) = owner_pascal.as_deref() {
-                    if !instance_types.contains_key(owner)
-                        && missing_owners_warned.insert(owner.to_string())
-                    {
-                        eprintln!(
-                            "[gamemaker] warn: stub {code_name} references unknown owner class {owner}; falling back to GMLObject"
-                        );
-                    }
-                }
-                let class_name = owner_pascal
-                    .as_deref()
-                    .filter(|o| instance_types.contains_key(*o));
+                let owner = script_owner_class(&code_name, &obj_name_set, &instance_types)
+                    .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
+                let class_name = owner.as_deref();
+                let local_names = resolve_local_names(locals, dw.data())
+                    .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
 
                 let ctx = TranslateCtx {
                     function_names: &function_names,
@@ -437,7 +405,7 @@ impl Frontend for GameMakerFrontend {
                     func_ref_map: &func_ref_map,
                     vari_ref_map: &vari_ref_map,
                     bytecode_offset: code_entry.bytecode_offset,
-                    local_names: &resolve_local_names(locals, dw.data()),
+                    local_names: &local_names,
                     string_table: &string_table,
                     has_self: true,
                     has_other: false,
@@ -449,7 +417,6 @@ impl Frontend for GameMakerFrontend {
                     script_names: &script_names,
                     is_event_handler: false,
                     is_with_body: false,
-                    with_body_has_return: false,
                     bytecode_version: bc_version,
                     classref_types: &classref_types,
                     instance_types: &instance_types,
@@ -461,22 +428,17 @@ impl Frontend for GameMakerFrontend {
                     gms23_constructor_names: &gms23_constructor_names,
                 };
 
-                match translate::translate_code_entry(bytecode, func_name, &ctx) {
-                    Ok((func, extra_funcs)) => {
-                        mb.replace_function(*fid, func);
-                        for extra in extra_funcs {
-                            if let Some(&efid) = user_func_registry.get(&extra.name) {
-                                mb.replace_function(efid, extra);
-                            } else {
-                                mb.add_function(extra);
-                            }
-                        }
-                        stub_count += 1;
-                    }
-                    Err(e) => {
-                        eprintln!("[gamemaker] error translating stub {func_name}: {e}");
+                let (func, extra_funcs) = translate::translate_code_entry(bytecode, func_name, &ctx)
+                    .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
+                mb.replace_function(*fid, func);
+                for extra in extra_funcs {
+                    if let Some(&efid) = user_func_registry.get(&extra.name) {
+                        mb.replace_function(efid, extra);
+                    } else {
+                        mb.add_function(extra);
                     }
                 }
+                stub_count += 1;
             }
             if stub_count > 0 {
                 eprintln!("[gamemaker] translated {stub_count} unreplaced stubs");
@@ -485,31 +447,32 @@ impl Frontend for GameMakerFrontend {
 
         // Extract assets (textures, audio, icon from sibling .exe if present).
         let source_dir = input.source.parent().unwrap_or(std::path::Path::new("."));
-        let mut assets = assets::extract_assets(&dw, source_dir);
+        let mut assets = assets::extract_assets(&dw, source_dir)
+            .map_err(|e| translate_err(&input.source, format!("extracting assets: {e}")))?;
         if !assets.assets.is_empty() {
             eprintln!("[gamemaker] extracted {} assets", assets.assets.len());
         }
 
         // Generate data files (sprites, textures, fonts, rooms, objects).
-        data::generate_data_files(&dw, &mut assets, &obj_names);
+        data::generate_data_files(&dw, &mut assets, &obj_names)
+            .map_err(|e| translate_err(&input.source, format!("generating data files: {e}")))?;
         eprintln!("[gamemaker] generated data files");
 
         // Populate sprite names for constant resolution at emit time.
-        mb.set_sprite_names(data::extract_sprite_names(&dw));
+        mb.set_sprite_names(
+            data::extract_sprite_names(&dw)
+                .map_err(|e| translate_err(&input.source, format!("extracting sprite names: {e}")))?,
+        );
         // Populate object names for backend rewrite resolution (int → class name).
         mb.set_object_names(obj_names.to_vec());
         // Populate initial room name so the scaffold can emit `initialRoom: Rooms.<name>`.
-        if let Some(name) = data::extract_initial_room_name(&dw) {
+        if let Some(name) = data::extract_initial_room_name(&dw).map_err(|e| {
+            translate_err(&input.source, format!("extracting initial room name: {e}"))
+        })? {
             mb.set_initial_room_name(name);
         }
 
         let mut module = mb.build();
-
-        // GML implicitly returns 0.0 from every function even without an
-        // explicit `return` statement.  Type inference must not narrow
-        // functions with no value-bearing returns to Void, because callers
-        // may still use the result.
-        module.implicit_return_value = true;
 
         // Register backend-primitive stubs that IR bodies delegate to.
         // These are not GML-level builtins — they have no IR body and are
@@ -523,39 +486,11 @@ impl Frontend for GameMakerFrontend {
         // their empty entry blocks so the IR inliner can expand them later.
         runtime_bodies::register_runtime_bodies(&mut module);
 
-        // Register callback-return system calls for the GML engine.
-        // withInstances callbacks hide the real return value from the outer function.
-        module
-            .callback_return_calls
-            .insert(("GameMaker.Instance".into(), "withInstances".into()), ());
-
-        // Register array-like function FuncIds: `array_length(arr)` is emitted
-        // as `arr.length` in TypeScript, but in the IR it is a Call op, not a
-        // GetField.  Core passes use this set to suppress narrowing of the
-        // argument to a scalar type, exactly as they would for `.length` access.
-        if let Some(fid) = module.lookup_runtime("array_length") {
-            module.array_like_fids.insert(fid);
-        }
-
-        let obj_names_set: HashSet<String> = obj_names.iter().cloned().collect();
-
         Ok(FrontendOutput {
             modules: vec![module],
             assets,
             runtime_variant: None,
-            frontend_passes: vec![
-                Box::new(call_site_arity_widen::CallSiteArityWiden),
-                Box::new(default_arg::GmlDefaultArgRecovery),
-                Box::new(reincarnate_core::transforms::IntToBoolPromotion),
-                Box::new(logical_op::GmlLogicalOpNormalize),
-                Box::new(bool_arith_coerce::GmlBoolArithCoerce),
-                Box::new(instance_type_flow::GmlInstanceTypeFlow {
-                    obj_names: obj_names_set,
-                }),
-                Box::new(classref_resolve::GmlClassRefResolve),
-                Box::new(gml_constructor_parent::GmlConstructorParent),
-                Box::new(reincarnate_core::transforms::RedundantInheritedFieldPrune),
-            ],
+            frontend_passes: vec![],
         })
     }
 }
@@ -811,9 +746,6 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
     });
 }
 
-/// Register typed arithmetic and logic builtins on the module.
-///
-/// The GML frontend emits `Op::Call { func: "add_f64", ... }` etc.
 /// Translate scripts from SCPT chunk.
 #[allow(clippy::too_many_arguments)]
 fn translate_scripts(
@@ -838,22 +770,12 @@ fn translate_scripts(
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
-) -> Result<(usize, usize), CoreError> {
+) -> Result<usize, CoreError> {
     let mut translated = 0;
-    let mut errors = 0;
 
     // Pre-intern ClassRef TypeIds for all object names so translators can emit
     // correct Type::ClassRef(TypeId) for Break -11 (GMS2.3+ pushref) instructions.
-    let classref_types: HashMap<String, TypeId> = obj_names
-        .iter()
-        .filter_map(|name| {
-            if let Type::ClassRef(id) = mb.intern_type_classref(name) {
-                Some((name.clone(), id))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let classref_types = intern_classref_types(mb, obj_names, &input.source)?;
 
     // Pre-intern Instance TypeIds for all object names so translators can type
     // self/with-body parameters as Type::Instance(TypeId).
@@ -862,7 +784,7 @@ fn translate_scripts(
         .map(|name| (name.clone(), mb.intern_type(name)))
         .collect();
     // GMLObject is the runtime base class for all GML instances; it is not an
-    // OBJT entry, so it must be interned explicitly for with-body fallback typing.
+    // OBJT entry, so it must be interned explicitly.
     let gml_object_id = mb.intern_type("GMLObject");
     ensure_gml_object_struct(mb);
     instance_types.insert("GMLObject".to_string(), gml_object_id);
@@ -870,15 +792,9 @@ fn translate_scripts(
     // Borrowed lookup set for extract_script_owner — owner strings extracted
     // from CODE names are matched against real object names here.
     let obj_name_set: HashSet<&str> = obj_names.iter().map(String::as_str).collect();
-    let mut missing_owners_warned: HashSet<String> = HashSet::new();
 
     for script in &scpt.scripts {
-        let script_name = dw
-            .resolve_string(script.name)
-            .map_err(|e| CoreError::Parse {
-                file: input.source.clone(),
-                message: format!("failed to resolve script name: {e}"),
-            })?;
+        let script_name = resolve_name(dw, script.name, &input.source, "script name")?;
 
         // In GMS2.3+ native games, constructor/nested-function SCPT entries have
         // code_id with the high bit set (>= 0x80000000).  The lower bits are NOT a
@@ -896,36 +812,35 @@ fn translate_scripts(
                 // strip_script_prefix removed the prefix; reconstruct canonical name.
                 code_name_map.get(&format!("gml_Script_{clean}")).copied()
             };
-            match code_name {
-                Some(idx) => idx,
-                None => {
-                    eprintln!(
-                        "[gamemaker] warn: constructor script {script_name} has no CODE entry"
-                    );
-                    continue;
-                }
-            }
+            code_name.ok_or_else(|| {
+                translate_err(
+                    &input.source,
+                    format!("constructor script {script_name} has no CODE entry"),
+                )
+            })?
         } else {
             let idx = script.code_id as usize;
             if idx >= code.entries.len() {
-                eprintln!(
-                    "[gamemaker] warn: script {script_name} references invalid code entry {idx}"
-                );
-                continue;
+                return Err(translate_err(
+                    &input.source,
+                    format!(
+                        "script {script_name} references CODE entry {idx}, but CODE has {} entries",
+                        code.entries.len()
+                    ),
+                ));
             }
             idx
         };
 
-        let bytecode = match code.entry_bytecode(code_idx, dw.data()) {
-            Some(bc) => bc,
-            None => {
-                eprintln!("[gamemaker] warn: no bytecode for script {script_name}");
-                continue;
-            }
-        };
+        let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
+            translate_err(
+                &input.source,
+                format!("script {script_name}: CODE entry {code_idx} lies outside the file"),
+            )
+        })?;
 
         let code_entry = &code.entries[code_idx];
-        let code_name = dw.resolve_string(code_entry.name).unwrap_or_default();
+        let code_name = resolve_name(dw, code_entry.name, &input.source, "CODE entry name")?;
 
         // In GMS2.3+ games migrated from GMS1, the SCPT chunk contains both:
         //   1. A legacy entry whose code name starts with "gml_GlobalScript_" — an
@@ -947,20 +862,11 @@ fn translate_scripts(
         // Extract the owning object class from the CODE entry name so lifted
         // nested/event/struct scripts get `self: <OwnerClass>` rather than the
         // `GMLObject` fallback. Top-level scripts stay as None.
-        let owner_raw = extract_script_owner(&code_name, &obj_name_set);
-        let owner_pascal = owner_raw.map(naming::object_name_to_pascal);
-        if let Some(owner) = owner_pascal.as_deref() {
-            if !instance_types.contains_key(owner)
-                && missing_owners_warned.insert(owner.to_string())
-            {
-                eprintln!(
-                    "[gamemaker] warn: script {code_name} references unknown owner class {owner}; falling back to GMLObject"
-                );
-            }
-        }
-        let class_name = owner_pascal
-            .as_deref()
-            .filter(|o| instance_types.contains_key(*o));
+        let owner = script_owner_class(&code_name, &obj_name_set, &instance_types)
+            .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
+        let class_name = owner.as_deref();
+        let local_names = resolve_local_names(locals, dw.data())
+            .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
 
         let ctx = TranslateCtx {
             function_names,
@@ -969,7 +875,7 @@ fn translate_scripts(
             func_ref_map,
             vari_ref_map,
             bytecode_offset: code_entry.bytecode_offset,
-            local_names: &resolve_local_names(locals, dw.data()),
+            local_names: &local_names,
             string_table,
             has_self: true,
             has_other: false,
@@ -982,7 +888,6 @@ fn translate_scripts(
             gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
-            with_body_has_return: false,
             bytecode_version: bc_version,
             classref_types: &classref_types,
             instance_types: &instance_types,
@@ -993,37 +898,31 @@ fn translate_scripts(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        match translate::translate_code_entry(bytecode, &func_name, &ctx) {
-            Ok((mut func, extra_funcs)) => {
-                // Tag GMS2.3+ constructors — but skip anonymous/nested ones
-                // (names like `___struct___0_*`) whose inferred struct names
-                // would be used as TypeScript type annotations.
-                if is_constructor && !func_name.starts_with("___struct___") {
-                    func.method_kind = MethodKind::Constructor;
-                }
-                // Use replace_function for pre-registered stubs, add_function for new ones.
-                if let Some(&fid) = user_func_registry.get(&func.name) {
-                    mb.replace_function(fid, func);
-                } else {
-                    mb.add_function(func);
-                }
-                for extra in extra_funcs {
-                    if let Some(&fid) = user_func_registry.get(&extra.name) {
-                        mb.replace_function(fid, extra);
-                    } else {
-                        mb.add_function(extra);
-                    }
-                }
-                translated += 1;
-            }
-            Err(e) => {
-                eprintln!("[gamemaker] error translating {clean_name}: {e}");
-                errors += 1;
+        let (mut func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
+            .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
+        // Tag GMS2.3+ constructors, but skip anonymous/nested ones
+        // (names like `___struct___0_*`) whose names would be used as
+        // TypeScript type annotations.
+        if is_constructor && !func_name.starts_with("___struct___") {
+            func.method_kind = MethodKind::Constructor;
+        }
+        // Use replace_function for pre-registered stubs, add_function for new ones.
+        if let Some(&fid) = user_func_registry.get(&func.name) {
+            mb.replace_function(fid, func);
+        } else {
+            mb.add_function(func);
+        }
+        for extra in extra_funcs {
+            if let Some(&fid) = user_func_registry.get(&extra.name) {
+                mb.replace_function(fid, extra);
+            } else {
+                mb.add_function(extra);
             }
         }
+        translated += 1;
     }
 
-    Ok((translated, errors))
+    Ok(translated)
 }
 
 /// Translate global init scripts from GLOB chunk.
@@ -1047,23 +946,18 @@ fn translate_global_inits(
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
-) -> usize {
-    let glob = match dw.glob() {
-        Ok(Some(g)) => g,
-        _ => return 0,
+    source: &Path,
+) -> Result<usize, CoreError> {
+    // GLOB is an optional chunk: a game without it has no global init scripts.
+    let Some(glob) = dw
+        .glob()
+        .map_err(|e| parse_failure(source, format!("GLOB: {e}")))?
+    else {
+        return Ok(0);
     };
 
     // Pre-intern ClassRef TypeIds for all object names.
-    let classref_types: HashMap<String, TypeId> = obj_names
-        .iter()
-        .filter_map(|name| {
-            if let Type::ClassRef(id) = mb.intern_type_classref(name) {
-                Some((name.clone(), id))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let classref_types = intern_classref_types(mb, obj_names, source)?;
 
     // Pre-intern Instance TypeIds for all object names so translators can type
     // self/with-body parameters as Type::Instance(TypeId).
@@ -1078,18 +972,27 @@ fn translate_global_inits(
     let mut count = 0;
     for &script_id in &glob.script_ids {
         let code_idx = script_id as usize;
-        if code_idx >= code.entries.len() {
-            continue;
-        }
-        let bytecode = match code.entry_bytecode(code_idx, dw.data()) {
-            Some(bc) => bc,
-            None => continue,
-        };
-        let code_entry = &code.entries[code_idx];
-        let code_name = dw.resolve_string(code_entry.name).unwrap_or_default();
+        let code_entry = code.entries.get(code_idx).ok_or_else(|| {
+            translate_err(
+                source,
+                format!(
+                    "GLOB references CODE entry {code_idx}, but CODE has {} entries",
+                    code.entries.len()
+                ),
+            )
+        })?;
+        let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
+            translate_err(
+                source,
+                format!("GLOB script: CODE entry {code_idx} lies outside the file"),
+            )
+        })?;
+        let code_name = resolve_name(dw, code_entry.name, source, "CODE entry name")?;
         let clean_name = strip_script_prefix(&code_name);
         let func_name = format!("_globalInit{}", naming::snake_to_pascal(clean_name));
         let locals = code_locals_map.get(&code_name).copied();
+        let local_names = resolve_local_names(locals, dw.data())
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
 
         let ctx = TranslateCtx {
             function_names,
@@ -1098,7 +1001,7 @@ fn translate_global_inits(
             func_ref_map,
             vari_ref_map,
             bytecode_offset: code_entry.bytecode_offset,
-            local_names: &resolve_local_names(locals, dw.data()),
+            local_names: &local_names,
             string_table,
             has_self: false,
             has_other: false,
@@ -1111,7 +1014,6 @@ fn translate_global_inits(
             gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
-            with_body_has_return: false,
             bytecode_version: bc_version,
             classref_types: &classref_types,
             instance_types: &instance_types,
@@ -1122,20 +1024,19 @@ fn translate_global_inits(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        if let Ok((func, extra_funcs)) = translate::translate_code_entry(bytecode, &func_name, &ctx)
-        {
-            mb.add_function(func);
-            for extra in extra_funcs {
-                if let Some(&fid) = user_func_registry.get(&extra.name) {
-                    mb.replace_function(fid, extra);
-                } else {
-                    mb.add_function(extra);
-                }
+        let (func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        mb.add_function(func);
+        for extra in extra_funcs {
+            if let Some(&fid) = user_func_registry.get(&extra.name) {
+                mb.replace_function(fid, extra);
+            } else {
+                mb.add_function(extra);
             }
-            count += 1;
         }
+        count += 1;
     }
-    count
+    Ok(count)
 }
 
 /// Translate room creation code from ROOM chunk.
@@ -1162,23 +1063,19 @@ fn translate_room_creation(
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
-) -> (usize, BTreeMap<usize, String>) {
-    let room = match dw.room() {
-        Ok(r) => r,
-        Err(_) => return (0, BTreeMap::new()),
-    };
+    source: &Path,
+) -> Result<(usize, BTreeMap<usize, String>), CoreError> {
+    // A game without a ROOM chunk has no rooms, hence no room creation code
+    // (the same rule `data.rs` applies).
+    if !dw.has_chunk(b"ROOM") {
+        return Ok((0, BTreeMap::new()));
+    }
+    let room = dw
+        .room()
+        .map_err(|e| parse_failure(source, format!("ROOM: {e}")))?;
 
     // Pre-intern ClassRef TypeIds for all object names.
-    let classref_types: HashMap<String, TypeId> = obj_names
-        .iter()
-        .filter_map(|name| {
-            if let Type::ClassRef(id) = mb.intern_type_classref(name) {
-                Some((name.clone(), id))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let classref_types = intern_classref_types(mb, obj_names, source)?;
 
     // Pre-intern Instance TypeIds for all object names so translators can type
     // self/with-body parameters as Type::Instance(TypeId).
@@ -1197,20 +1094,27 @@ fn translate_room_creation(
             continue;
         }
         let code_idx = room_entry.creation_code_id as usize;
-        if code_idx >= code.entries.len() {
-            continue;
-        }
-        let bytecode = match code.entry_bytecode(code_idx, dw.data()) {
-            Some(bc) => bc,
-            None => continue,
-        };
-        let code_entry = &code.entries[code_idx];
-        let code_name = dw.resolve_string(code_entry.name).unwrap_or_default();
-        let room_name = dw
-            .resolve_string(room_entry.name)
-            .unwrap_or_else(|_| format!("room_{code_idx}"));
+        let room_name = resolve_name(dw, room_entry.name, source, "room name")?;
+        let code_entry = code.entries.get(code_idx).ok_or_else(|| {
+            translate_err(
+                source,
+                format!(
+                    "room {room_name}: creation code references CODE entry {code_idx}, but CODE has {} entries",
+                    code.entries.len()
+                ),
+            )
+        })?;
+        let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
+            translate_err(
+                source,
+                format!("room {room_name}: CODE entry {code_idx} lies outside the file"),
+            )
+        })?;
+        let code_name = resolve_name(dw, code_entry.name, source, "CODE entry name")?;
         let func_name = format!("room{}Create", naming::room_name_to_pascal(&room_name));
         let locals = code_locals_map.get(&code_name).copied();
+        let local_names = resolve_local_names(locals, dw.data())
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
 
         let ctx = TranslateCtx {
             function_names,
@@ -1219,7 +1123,7 @@ fn translate_room_creation(
             func_ref_map,
             vari_ref_map,
             bytecode_offset: code_entry.bytecode_offset,
-            local_names: &resolve_local_names(locals, dw.data()),
+            local_names: &local_names,
             string_table,
             has_self: false,
             has_other: false,
@@ -1232,7 +1136,6 @@ fn translate_room_creation(
             gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
-            with_body_has_return: false,
             bytecode_version: bc_version,
             classref_types: &classref_types,
             instance_types: &instance_types,
@@ -1243,33 +1146,109 @@ fn translate_room_creation(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        if let Ok((func, extra_funcs)) = translate::translate_code_entry(bytecode, &func_name, &ctx)
-        {
-            mb.add_function(func);
-            for extra in extra_funcs {
-                if let Some(&fid) = user_func_registry.get(&extra.name) {
-                    mb.replace_function(fid, extra);
-                } else {
-                    mb.add_function(extra);
-                }
+        let (func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        mb.add_function(func);
+        for extra in extra_funcs {
+            if let Some(&fid) = user_func_registry.get(&extra.name) {
+                mb.replace_function(fid, extra);
+            } else {
+                mb.add_function(extra);
             }
-            creation_code_map.insert(room_idx, func_name);
-            count += 1;
+        }
+        creation_code_map.insert(room_idx, func_name);
+        count += 1;
+    }
+    Ok((count, creation_code_map))
+}
+
+fn parse_failure(source: &Path, message: String) -> CoreError {
+    CoreError::Parse {
+        file: source.to_path_buf(),
+        message,
+    }
+}
+
+fn translate_err(source: &Path, message: String) -> CoreError {
+    CoreError::Translate {
+        file: source.to_path_buf(),
+        message,
+    }
+}
+
+/// Resolve a string reference, failing with a parse error naming `what`.
+fn resolve_name(
+    dw: &DataWin,
+    sref: datawin::StringRef,
+    source: &Path,
+    what: &str,
+) -> Result<String, CoreError> {
+    dw.resolve_string(sref)
+        .map_err(|e| parse_failure(source, format!("failed to resolve {what}: {e}")))
+}
+
+/// Intern the `ClassRef` type of every object name.
+fn intern_classref_types(
+    mb: &mut ModuleBuilder,
+    obj_names: &[String],
+    source: &Path,
+) -> Result<HashMap<String, TypeId>, CoreError> {
+    let mut classref_types = HashMap::new();
+    for name in obj_names {
+        match mb.intern_type_classref(name) {
+            Type::ClassRef(id) => {
+                classref_types.insert(name.clone(), id);
+            }
+            other => {
+                return Err(translate_err(
+                    source,
+                    format!(
+                        "interning the class reference of object {name} produced {other:?}, not a ClassRef"
+                    ),
+                ));
+            }
         }
     }
-    (count, creation_code_map)
+    Ok(classref_types)
+}
+
+/// Resolve the object that owns a CODE entry, as the `TypeId`-backed instance
+/// type name.
+///
+/// `Ok(None)` means the entry is a top-level script with no owner.  An owner
+/// that `extract_script_owner` matched but that has no instance type is an
+/// error: both are derived from the same OBJT names, so it means they disagree.
+fn script_owner_class(
+    code_name: &str,
+    obj_name_set: &HashSet<&str>,
+    instance_types: &HashMap<String, TypeId>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = extract_script_owner(code_name, obj_name_set) else {
+        return Ok(None);
+    };
+    let owner = naming::object_name_to_pascal(raw);
+    if !instance_types.contains_key(&owner) {
+        return Err(format!(
+            "CODE entry {code_name} names owner object {owner}, which has no instance type"
+        ));
+    }
+    Ok(Some(owner))
 }
 
 /// Pre-resolve the STRG string table into a `Vec<String>` indexed by string id.
 ///
 /// This decouples the translator from `DataWin` — callers pass the resulting
 /// slice rather than the full `DataWin`, enabling unit tests without real files.
-fn resolve_string_table(dw: &DataWin) -> Vec<String> {
-    let Ok(table) = dw.strings() else {
-        return vec![];
-    };
+fn resolve_string_table(dw: &DataWin, source: &Path) -> Result<Vec<String>, CoreError> {
+    let table = dw
+        .strings()
+        .map_err(|e| parse_failure(source, format!("STRG: {e}")))?;
     (0..table.len())
-        .map(|i| table.get(i, dw.data()).unwrap_or_default())
+        .map(|i| {
+            table
+                .get(i, dw.data())
+                .map_err(|e| parse_failure(source, format!("STRG string {i}: {e}")))
+        })
         .collect()
 }
 
@@ -1282,60 +1261,54 @@ fn resolve_string_table(dw: &DataWin) -> Vec<String> {
 pub(crate) fn resolve_local_names(
     locals: Option<&datawin::chunks::func::CodeLocals>,
     data: &[u8],
-) -> Vec<(u32, String)> {
-    let Some(cl) = locals else { return vec![] };
+) -> Result<Vec<(u32, String)>, String> {
+    let Some(cl) = locals else {
+        return Ok(vec![]);
+    };
     cl.locals
         .iter()
-        .filter_map(|lv| lv.name.resolve(data).ok().map(|n| (lv.index, n)))
+        .map(|lv| {
+            lv.name
+                .resolve(data)
+                .map(|n| (lv.index, n))
+                .map_err(|e| format!("local variable {} has an unresolvable name: {e}", lv.index))
+        })
         .collect()
 }
 
 /// Register global variables from VARI.
-fn register_globals(dw: &DataWin, vari: &datawin::chunks::vari::Vari, mb: &mut ModuleBuilder) {
+fn register_globals(
+    dw: &DataWin,
+    vari: &datawin::chunks::vari::Vari,
+    mb: &mut ModuleBuilder,
+    source: &Path,
+) -> Result<(), CoreError> {
     for entry in &vari.variables {
         // instance_type == -5 means global.
         if entry.instance_type == -5 {
-            if let Ok(name) = dw.resolve_string(entry.name) {
-                let ty = mb.fresh_var();
-                mb.add_global(Global {
-                    name,
-                    ty,
-                    visibility: Visibility::Public,
-                    mutable: true,
-                    init: None,
-                });
-            }
+            let name = resolve_name(dw, entry.name, source, "global variable name")?;
+            let ty = mb.fresh_var();
+            mb.add_global(Global {
+                name,
+                ty,
+                visibility: Visibility::Public,
+                mutable: true,
+                init: None,
+            });
         }
     }
-}
-
-/// Replace `Type::Value` in a [`FunctionSig`] with fresh type variables.
-///
-/// `Type::Value` in `builtins_generated.rs` means the generator did not
-/// have enough type information from the GameMaker manual HTML — these are
-/// inference gaps.  This function replaces them with `module.fresh_var()`
-/// so the constraint solver can attempt to resolve them from call sites.
-fn freshen_unknown_types_in_sig(sig: &mut FunctionSig, module: &mut Module) {
-    for ty in &mut sig.params {
-        if *ty == Type::Value {
-            *ty = module.fresh_var();
-        }
-    }
-    if sig.return_ty == Type::Value {
-        sig.return_ty = module.fresh_var();
-    }
+    Ok(())
 }
 
 /// Build function_id → resolved name mapping from FUNC entries.
 fn build_function_names(
     dw: &DataWin,
     func: &datawin::chunks::func::Func,
+    source: &Path,
 ) -> Result<HashMap<u32, String>, CoreError> {
     let mut names = HashMap::new();
     for (idx, entry) in func.functions.iter().enumerate() {
-        let raw = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| format!("func_{idx}"));
+        let raw = resolve_name(dw, entry.name, source, &format!("FUNC entry {idx} name"))?;
         // Strip the gml_Script_/gml_GlobalScript_ prefix so resolved names
         // match the exported identifiers and the script_names lookup set.
         let name = strip_script_prefix(&raw).to_string();
@@ -1425,12 +1398,11 @@ pub fn build_vari_ref_map(
 fn build_variable_table(
     dw: &DataWin,
     vari: &datawin::chunks::vari::Vari,
+    source: &Path,
 ) -> Result<Vec<(String, i32)>, CoreError> {
     let mut vars = Vec::with_capacity(vari.variables.len());
-    for entry in &vari.variables {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| "???".to_string());
+    for (idx, entry) in vari.variables.iter().enumerate() {
+        let name = resolve_name(dw, entry.name, source, &format!("VARI entry {idx} name"))?;
         vars.push((name, entry.instance_type));
     }
     Ok(vars)
@@ -1441,24 +1413,28 @@ fn build_variable_table(
 /// In GMS2.3+, SCPT entries for constructor scripts have `code_id` with the
 /// high bit set (≥ 0x80000000), meaning the code_id is not a direct CODE index.
 /// We look up the CODE entry by name (`gml_Script_<ScriptName>`) instead.
-fn build_code_name_map(dw: &DataWin, code: &datawin::chunks::code::Code) -> HashMap<String, usize> {
+fn build_code_name_map(
+    dw: &DataWin,
+    code: &datawin::chunks::code::Code,
+    source: &Path,
+) -> Result<HashMap<String, usize>, CoreError> {
     let mut map = HashMap::new();
     for (i, entry) in code.entries.iter().enumerate() {
-        if let Ok(name) = dw.resolve_string(entry.name) {
-            map.insert(name, i);
-        }
+        let name = resolve_name(dw, entry.name, source, &format!("CODE entry {i} name"))?;
+        map.insert(name, i);
     }
-    map
+    Ok(map)
 }
 
 /// Build code entry name → CodeLocals mapping.
 fn build_code_locals_map<'a>(
     dw: &DataWin,
     func: &'a datawin::chunks::func::Func,
+    source: &Path,
 ) -> Result<HashMap<String, &'a datawin::chunks::func::CodeLocals>, CoreError> {
     let mut map = HashMap::new();
     for entry in &func.code_locals {
-        let name = dw.resolve_string(entry.name).unwrap_or_default();
+        let name = resolve_name(dw, entry.name, source, "code locals entry name")?;
         map.insert(name, entry);
     }
     Ok(map)
@@ -1468,12 +1444,11 @@ fn build_code_locals_map<'a>(
 fn resolve_object_names(
     dw: &DataWin,
     objt: &datawin::chunks::objt::Objt,
+    source: &Path,
 ) -> Result<Vec<String>, CoreError> {
     let mut names = Vec::with_capacity(objt.objects.len());
-    for obj in &objt.objects {
-        let raw = dw
-            .resolve_string(obj.name)
-            .unwrap_or_else(|_| "???".to_string());
+    for (idx, obj) in objt.objects.iter().enumerate() {
+        let raw = resolve_name(dw, obj.name, source, &format!("OBJT entry {idx} name"))?;
         names.push(naming::object_name_to_pascal(&raw));
     }
     Ok(names)
@@ -1605,7 +1580,11 @@ fn extract_script_owner<'a>(code_name: &'a str, obj_names: &HashSet<&str>) -> Op
 /// have distinct naming conventions from SHDR/FONT/BGND/SEQN).
 ///
 /// Returns a map of `(type_tag << 24) | asset_index → raw GML asset name`.
-fn build_asset_ref_names(dw: &DataWin, scpt: &datawin::chunks::scpt::Scpt) -> HashMap<u32, String> {
+fn build_asset_ref_names(
+    dw: &DataWin,
+    scpt: &datawin::chunks::scpt::Scpt,
+    source: &Path,
+) -> Result<HashMap<u32, String>, CoreError> {
     let mut map = HashMap::new();
 
     // Inline helper: insert at (type_tag << 24) | i.
@@ -1615,91 +1594,96 @@ fn build_asset_ref_names(dw: &DataWin, scpt: &datawin::chunks::scpt::Scpt) -> Ha
         };
     }
 
+    let chunk_err = |magic: &str, e: datawin::Error| parse_failure(source, format!("{magic}: {e}"));
+
     // Type 0: objects (OBJT). Same in both layouts.
     // Use PascalCase names (same as resolve_object_names) so that GlobalRef
     // identifiers match the emitted TypeScript class names.
-    if let Ok(objt) = dw.objt() {
-        for (i, entry) in objt.objects.iter().enumerate() {
-            if let Ok(name) = dw.resolve_string(entry.name) {
-                // type_tag=0: (0 << 24) | i == i
-                map.insert(i as u32, naming::object_name_to_pascal(&name));
-            }
-        }
+    let objt = dw.objt().map_err(|e| chunk_err("OBJT", e))?;
+    for (i, entry) in objt.objects.iter().enumerate() {
+        let name = resolve_name(dw, entry.name, source, &format!("OBJT entry {i} name"))?;
+        // type_tag=0: (0 << 24) | i == i
+        map.insert(i as u32, naming::object_name_to_pascal(&name));
     }
 
+    // The remaining asset chunks are absent from games that have no assets of
+    // that kind (the same rule `data.rs` applies); a chunk that is present but
+    // fails to parse is an error.
+
     // Types 1–3: sprites, sounds, rooms — same in both layouts.
-    if let Ok(sprt) = dw.sprt() {
+    if dw.has_chunk(b"SPRT") {
+        let sprt = dw.sprt().map_err(|e| chunk_err("SPRT", e))?;
         for (i, e) in sprt.sprites.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(1u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("SPRT entry {i} name"))?;
+            reg!(1u32, i, n);
         }
     }
-    if let Ok(sond) = dw.sond() {
+    if dw.has_chunk(b"SOND") {
+        let sond = dw.sond().map_err(|e| chunk_err("SOND", e))?;
         for (i, e) in sond.sounds.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(2u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("SOND entry {i} name"))?;
+            reg!(2u32, i, n);
         }
     }
-    if let Ok(room) = dw.room() {
+    if dw.has_chunk(b"ROOM") {
+        let room = dw.room().map_err(|e| chunk_err("ROOM", e))?;
         for (i, e) in room.rooms.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(3u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("ROOM entry {i} name"))?;
+            reg!(3u32, i, n);
         }
     }
 
     // BGND: type 4 (pre-2024.4) and type 13 (2024.4+).
-    if let Ok(bgnd) = dw.bgnd() {
+    if dw.has_chunk(b"BGND") {
+        let bgnd = dw.bgnd().map_err(|e| chunk_err("BGND", e))?;
         for (i, e) in bgnd.backgrounds.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(4u32, i, n.clone());
-                reg!(13u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("BGND entry {i} name"))?;
+            reg!(4u32, i, n.clone());
+            reg!(13u32, i, n);
         }
     }
 
     // SCPT: type 5 (2024.4+) and type 6 (pre-2024.4).
     for (i, entry) in scpt.scripts.iter().enumerate() {
-        if let Ok(name) = dw.resolve_string(entry.name) {
-            let clean = strip_script_prefix(&name).to_string();
-            reg!(5u32, i, clean.clone());
-            reg!(6u32, i, clean);
-        }
+        let name = resolve_name(dw, entry.name, source, &format!("SCPT entry {i} name"))?;
+        let clean = strip_script_prefix(&name).to_string();
+        reg!(5u32, i, clean.clone());
+        reg!(6u32, i, clean);
     }
 
     // FONT: type 6 (2024.4+) and type 7 (pre-2024.4).
-    if let Ok(font) = dw.font() {
+    if dw.has_chunk(b"FONT") {
+        let font = dw.font().map_err(|e| chunk_err("FONT", e))?;
         for (i, e) in font.fonts.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(6u32, i, n.clone());
-                reg!(7u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("FONT entry {i} name"))?;
+            reg!(6u32, i, n.clone());
+            reg!(7u32, i, n);
         }
     }
 
     // SHDR: type 8 (2024.4+) and type 10 (pre-2024.4).
-    if let Ok(shdr) = dw.shdr() {
+    if dw.has_chunk(b"SHDR") {
+        let shdr = dw.shdr().map_err(|e| chunk_err("SHDR", e))?;
+        // A `None` slot is a shader id with no data: it gets no name, so a
+        // pushref to it finds no entry in the map.
         for (i, e) in shdr.shaders.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(8u32, i, n.clone());
-                reg!(10u32, i, n);
-            }
+            let Some(e) = e else { continue };
+            let n = resolve_name(dw, e.name, source, &format!("SHDR entry {i} name"))?;
+            reg!(8u32, i, n.clone());
+            reg!(10u32, i, n);
         }
     }
 
     // SEQN: type 9 (2024.4+) and type 11 (pre-2024.4).
-    if let Ok(Some(seqn)) = dw.seqn() {
+    if let Some(seqn) = dw.seqn().map_err(|e| chunk_err("SEQN", e))? {
         for (i, e) in seqn.sequences.iter().enumerate() {
-            if let Ok(n) = dw.resolve_string(e.name) {
-                reg!(9u32, i, n.clone());
-                reg!(11u32, i, n);
-            }
+            let n = resolve_name(dw, e.name, source, &format!("SEQN entry {i} name"))?;
+            reg!(9u32, i, n.clone());
+            reg!(11u32, i, n);
         }
     }
 
-    map
+    Ok(map)
 }
 
 /// Add throw-stub IR functions for each extension function in the EXTN chunk.
@@ -1723,14 +1707,18 @@ fn add_extension_stubs(
     extn: &datawin::chunks::extn::Extn,
     existing_names: &HashSet<String>,
     mb: &mut ModuleBuilder,
-) {
+    source: &Path,
+) -> Result<(), CoreError> {
     use datawin::chunks::extn::ExtArgType;
 
     for ext_fn in extn.all_functions() {
-        let name = match dw.resolve_string(ext_fn.name) {
-            Ok(n) if !n.is_empty() => n,
-            _ => continue,
-        };
+        let name = resolve_name(dw, ext_fn.name, source, "extension function name")?;
+        if name.is_empty() {
+            return Err(parse_failure(
+                source,
+                "EXTN contains an extension function with an empty name".to_string(),
+            ));
+        }
 
         // Skip if a function with this name already exists (e.g. a GML script
         // that wraps the extension call).
@@ -1767,21 +1755,9 @@ fn add_extension_stubs(
 
         mb.add_function(fb.build());
     }
+    Ok(())
 }
 
-/// Register all GML syscall intrinsics on the module as plain runtime functions.
-///
-/// Each function is registered with [`Module::register_runtime`] (no `IntrinsicKind`),
-/// so the linear lowering pass emits plain `Expr::Call` nodes.  The TS backend
-/// rewrite pass (`rewrites/gamemaker.rs`) then matches on the full dotted call name
-/// (e.g. `"GameMaker.Instance.getField"`) to produce native JS constructs.
-///
-/// Type rules are attached directly to `Function::type_rule` so the constraint
-/// collector handles `Op::Call` for these exactly as it did for the equivalent
-/// `Op::SystemCall` ops.
-///
-/// Signatures use empty param lists to avoid adding new sig-based constraints
-/// (the type rules handle all necessary inference).
 /// Register backend-primitive stubs.
 ///
 /// These are functions that have no IR body — each backend lowers them directly
@@ -1829,7 +1805,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // variable_struct_exists_rt: (Unknown, String) -> Bool
+    // variable_struct_exists_rt: (Value, String) -> Bool
     // Emitted as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
     module.register_runtime(
         "variable_struct_exists_rt",
@@ -1839,7 +1815,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // variable_struct_get_rt: (Unknown, String) -> Unknown
+    // variable_struct_get_rt: (Value, String) -> Value
     // Emitted as: struct != null ? struct[name] : undefined
     module.register_runtime(
         "variable_struct_get_rt",
@@ -1849,7 +1825,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // variable_struct_names_count_rt: (Unknown) -> Float64
+    // variable_struct_names_count_rt: (Value) -> Float64
     // Emitted as: struct != null ? Object.keys(struct).length : 0
     module.register_runtime(
         "variable_struct_names_count_rt",
@@ -1859,7 +1835,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // variable_struct_get_names_rt: (Unknown) -> Array<String>
+    // variable_struct_get_names_rt: (Value) -> Array<String>
     // Emitted as: struct != null ? Object.keys(struct) : []
     module.register_runtime(
         "variable_struct_get_names_rt",
@@ -1869,7 +1845,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // variable_struct_set_rt: (Unknown, String, Unknown) -> Void
+    // variable_struct_set_rt: (Value, String, Value) -> Void
     // Emitted as: struct[name] = val
     module.register_runtime(
         "variable_struct_set_rt",
@@ -1879,7 +1855,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // _typeof: (Unknown) -> String
+    // _typeof: (Value) -> String
     // GML typeof() — its IR body delegates to the core builtin typeof_gml.
     module.register_runtime(
         "_typeof",
@@ -1926,7 +1902,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // array_pop_arr(arr) -> Unknown  — emitted as arr.pop()
+    // array_pop_arr(arr) -> Value  — emitted as arr.pop()
     module.register_runtime(
         "array_pop_arr",
         FunctionSig {
@@ -1988,19 +1964,16 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // array_unique_arr(arr) -> Array(Unknown)  — emitted as [...new Set(arr)]
-    module.register_runtime(
-        "array_unique_arr",
-        FunctionSig {
-            params: vec![Type::Array(Box::new(Type::Value))],
-            return_ty: Type::Array(Box::new(Type::Value)),
-            ..Default::default()
-        },
-    );
 }
 
+/// Register all GML syscall intrinsics on the module as plain runtime functions.
+///
+/// Each function is registered with [`Module::register_runtime`], so the linear
+/// lowering pass emits plain `Expr::Call` nodes.  The TS backend rewrite pass
+/// (`rewrites/gamemaker.rs`) then matches on the full dotted call name
+/// (e.g. `"GameMaker.Instance.getField"`) to produce native JS constructs.
 pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) {
-    // Getter sig: _rt as param 0 (explicit runtime handle), unknown return type.
+    // Getter sig: _rt as param 0 (explicit runtime handle).
     let getter = FunctionSig {
         params: vec![rt_ty.clone()],
         return_ty: Type::Value,
@@ -2013,15 +1986,11 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
     };
 
     // GameMaker.Instance field accessors.
-    let fid = module.register_runtime("GameMaker.Instance.getField", getter.clone());
-    module.functions[fid].type_rule = Some(SystemCallTypeRule::ResolveInstanceField);
-
+    module.register_runtime("GameMaker.Instance.getField", getter.clone());
     module.register_runtime("GameMaker.Instance.setField", setter.clone());
 
     // GameMaker.Instance cross-object field accessors.
-    let fid = module.register_runtime("GameMaker.Instance.getOn", getter.clone());
-    module.functions[fid].type_rule = Some(SystemCallTypeRule::ResolveInstanceField);
-
+    module.register_runtime("GameMaker.Instance.getOn", getter.clone());
     module.register_runtime("GameMaker.Instance.setOn", setter.clone());
 
     // GameMaker.Instance other/all accessors.
@@ -2048,20 +2017,8 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
     );
 
     // GameMaker.Global get/set.
-    let fid = module.register_runtime("GameMaker.Global.get", getter.clone());
-    module.functions[fid].type_rule = Some(SystemCallTypeRule::ResolveGlobalType);
-
-    let fid = module.register_runtime("GameMaker.Global.set", setter.clone());
-    module.functions[fid].type_rule = Some(SystemCallTypeRule::GlobalStore {
-        name_arg: 1,
-        value_arg: 2,
-    });
-
-    // GameMaker.Argument.get.
-    module.register_runtime("GameMaker.Argument.get", getter.clone());
-
-    // GameMaker.Debug.break.
-    module.register_runtime("GameMaker.Debug.break", setter);
+    module.register_runtime("GameMaker.Global.get", getter);
+    module.register_runtime("GameMaker.Global.set", setter);
 }
 
 /// Return the short suffix string used in builtin names for a given type.
@@ -2082,13 +2039,12 @@ fn type_suffix(ty: &Type) -> &'static str {
     }
 }
 
-/// Register polymorphic `_any` arithmetic builtins and their specialization tables.
+/// Register polymorphic `_any` arithmetic builtins.
 ///
 /// These stubs are used by the GML frontend when an arithmetic operand type is
-/// not yet known at translation time (GML `DataType::Variable`).
-/// `BuiltinOverloadSelect` replaces each `xxx_any` call with the
-/// appropriately-typed variant (`_f64`, `_f32`, `_i32`, `_i64`) once HM
-/// inference has resolved the operand types.
+/// not known at translation time (GML `DataType::Variable`).  Each gets an IR
+/// dispatch body that checks the operand types at runtime and calls the typed
+/// variant (`_f64`, `_f32`, `_i32`, `_i64`).
 ///
 /// The typed variants (`add_f64`, etc.) must already be present in
 /// `module.runtime_registry` — i.e., this must be called after `Module::new()`
@@ -2113,21 +2069,8 @@ fn register_arithmetic_any_builtins(module: &mut Module) {
     };
 
     for op in &["add", "sub", "mul", "div", "rem"] {
-        let mut specs: HashMap<Vec<Type>, FuncId> = scalar_types
-            .iter()
-            .map(|ty| {
-                let suffix = type_suffix(ty);
-                let fid = module.runtime_registry[&format!("{op}_{suffix}")];
-                (vec![ty.clone(), ty.clone()], fid)
-            })
-            .collect();
-        if *op == "add" {
-            let concat_id = module.runtime_registry["concat_str"];
-            specs.insert(vec![Type::String, Type::String], concat_id);
-        }
         let func_name = format!("{op}_any");
 
-        // Register the stub with Unknown sig.
         let any_id = module.register_runtime(&func_name, bin_any.clone());
 
         // Build dispatch chain for binary op: check each specialization type pair.
@@ -2148,22 +2091,12 @@ fn register_arithmetic_any_builtins(module: &mut Module) {
         module.functions[any_id].insts = built.insts;
         module.functions[any_id].value_types = built.value_types;
         module.functions[any_id].entry = built.entry;
-        module.functions[any_id].specializations = specs;
         module.functions[any_id].inline_hint = InlineHint::Always;
     }
 
     {
-        let specs: HashMap<Vec<Type>, FuncId> = scalar_types
-            .iter()
-            .map(|ty| {
-                let suffix = type_suffix(ty);
-                let fid = module.runtime_registry[&format!("neg_{suffix}")];
-                (vec![ty.clone()], fid)
-            })
-            .collect();
         let func_name = "neg_any";
 
-        // Register the stub with Unknown sig.
         let any_id = module.register_runtime(func_name, un_any.clone());
 
         // Build dispatch chain for unary neg: check each specialization type.
@@ -2178,7 +2111,6 @@ fn register_arithmetic_any_builtins(module: &mut Module) {
         module.functions[any_id].insts = built.insts;
         module.functions[any_id].value_types = built.value_types;
         module.functions[any_id].entry = built.entry;
-        module.functions[any_id].specializations = specs;
         module.functions[any_id].inline_hint = InlineHint::Always;
     }
 }
@@ -2188,7 +2120,9 @@ fn register_arithmetic_any_builtins(module: &mut Module) {
 /// Produces a chain of nested `br_if` blocks that check `TypeCheck(a, ty)`,
 /// then `TypeCheck(b, ty)`, coerces both arguments, calls the typed variant,
 /// and returns the result.  Falls through to the next type on mismatch.
-/// The final fallback returns `Return(None)`.
+/// The final fallback (operands match no dispatch type) returns void: GML raises
+/// a runtime error for such operands, and the IR has no throwing primitive to
+/// express that, so this does not yet match GML.
 fn build_binary_any_dispatch(
     func_name: &str,
     sig: &FunctionSig,
@@ -2246,7 +2180,7 @@ fn build_binary_any_dispatch(
     fb.switch_to_block(entry);
     fb.br(next_else_block, &[]);
 
-    // Fallback block: return None (unreachable in practice).
+    // Fallback block: operands matched no dispatch type (see the function docs).
     fb.switch_to_block(fallback_block);
     fb.ret(None);
 
@@ -2255,7 +2189,8 @@ fn build_binary_any_dispatch(
 
 /// Build an IR dispatch body for a unary `_any` builtin (e.g. `neg_any(a)`).
 ///
-/// Same structure as [`build_binary_any_dispatch`] but only checks one argument.
+/// Same structure as [`build_binary_any_dispatch`] but only checks one argument,
+/// with the same void fallback.
 fn build_unary_any_dispatch(
     func_name: &str,
     sig: &FunctionSig,
@@ -2296,7 +2231,7 @@ fn build_unary_any_dispatch(
     fb.switch_to_block(entry);
     fb.br(next_else_block, &[]);
 
-    // Fallback block: return None.
+    // Fallback block: operand matched no dispatch type (see the function docs).
     fb.switch_to_block(fallback_block);
     fb.ret(None);
 

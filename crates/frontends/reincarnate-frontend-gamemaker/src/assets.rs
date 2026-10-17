@@ -7,28 +7,30 @@ use reincarnate_core::project::{Asset, AssetCatalog, AssetKind};
 ///
 /// `source_dir` is the directory containing `data.win`; used to locate a
 /// sibling Windows `.exe` for icon extraction.
-pub fn extract_assets(dw: &DataWin, source_dir: &Path) -> AssetCatalog {
+///
+/// A chunk the game does not contain yields no assets; an entry whose data is
+/// not embedded in the file, or a chunk that does not parse, is an error.
+pub fn extract_assets(dw: &DataWin, source_dir: &Path) -> Result<AssetCatalog, String> {
     let mut catalog = AssetCatalog::new();
 
-    extract_textures(dw, &mut catalog);
-    extract_audio(dw, &mut catalog);
+    extract_textures(dw, &mut catalog)?;
+    extract_audio(dw, &mut catalog)?;
     extract_icon_from_exe(source_dir, &mut catalog);
 
-    catalog
+    Ok(catalog)
 }
 
 /// Extract texture pages from TXTR as PNG images.
-fn extract_textures(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let txtr = match dw.txtr() {
-        Ok(t) => t,
-        Err(_) => return,
-    };
+fn extract_textures(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"TXTR") {
+        return Ok(());
+    }
+    let txtr = dw.txtr().map_err(|e| format!("TXTR: {e}"))?;
 
     for (i, _entry) in txtr.textures.iter().enumerate() {
-        let data = match txtr.texture_data(i, dw.data()) {
-            Some(d) => d,
-            None => continue,
-        };
+        let data = txtr.texture_data(i, dw.data()).ok_or_else(|| {
+            format!("TXTR: texture page {i} is not embedded in the data file (external textures are not extracted)")
+        })?;
 
         // Texture pages are stored as PNG in the data.win file.
         let name = format!("texture_{i}");
@@ -41,23 +43,23 @@ fn extract_textures(dw: &DataWin, catalog: &mut AssetCatalog) {
             data: data.to_vec(),
         });
     }
+    Ok(())
 }
 
 /// Extract audio entries from AUDO, named via SOND.
-fn extract_audio(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let audo = match dw.audo() {
-        Ok(a) => a,
-        Err(_) => return,
-    };
+fn extract_audio(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"AUDO") {
+        return Ok(());
+    }
+    let audo = dw.audo().map_err(|e| format!("AUDO: {e}"))?;
 
     // Build audio_id → sound name mapping from SOND.
-    let sound_names = build_sound_names(dw);
+    let sound_names = build_sound_names(dw)?;
 
     for (i, _entry) in audo.entries.iter().enumerate() {
-        let data = match audo.audio_data(i, dw.data()) {
-            Some(d) => d,
-            None => continue,
-        };
+        let data = audo
+            .audio_data(i, dw.data())
+            .ok_or_else(|| format!("AUDO: audio entry {i} lies outside the data file"))?;
 
         let name = sound_names
             .get(&(i as i32))
@@ -76,24 +78,26 @@ fn extract_audio(dw: &DataWin, catalog: &mut AssetCatalog) {
             data: data.to_vec(),
         });
     }
+    Ok(())
 }
 
 /// Build audio_id → sound name from SOND chunk.
-fn build_sound_names(dw: &DataWin) -> std::collections::HashMap<i32, String> {
+fn build_sound_names(dw: &DataWin) -> Result<std::collections::HashMap<i32, String>, String> {
     let mut names = std::collections::HashMap::new();
-    let sond = match dw.sond() {
-        Ok(s) => s,
-        Err(_) => return names,
-    };
+    if !dw.has_chunk(b"SOND") {
+        return Ok(names);
+    }
+    let sond = dw.sond().map_err(|e| format!("SOND: {e}"))?;
 
     for sound in &sond.sounds {
         if sound.audio_id >= 0 {
-            if let Ok(name) = dw.resolve_string(sound.name) {
-                names.insert(sound.audio_id, name);
-            }
+            let name = dw
+                .resolve_string(sound.name)
+                .map_err(|e| format!("SOND entry: cannot resolve name: {e}"))?;
+            names.insert(sound.audio_id, name);
         }
     }
-    names
+    Ok(names)
 }
 
 /// Detect audio format from magic bytes.

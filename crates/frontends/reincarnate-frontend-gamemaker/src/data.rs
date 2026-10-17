@@ -23,24 +23,38 @@ fn is_valid_js_ident(s: &str) -> bool {
     chars.all(|c| unicode_ident::is_xid_continue(c) || c == '$')
 }
 
+/// Resolve a string reference. An unresolvable reference is a decoding error.
+fn resolve_name(dw: &DataWin, string: datawin::StringRef, what: &str) -> Result<String, String> {
+    dw.resolve_string(string)
+        .map_err(|e| format!("{what}: cannot resolve name: {e}"))
+}
+
 /// Generate TypeScript data files from parsed chunks and add them to the catalog.
-pub fn generate_data_files(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]) {
-    generate_textures(dw, catalog);
-    generate_sprites(dw, catalog);
-    generate_fonts(dw, catalog);
-    generate_sounds(dw, catalog);
-    generate_shaders(dw, catalog);
-    generate_rooms(dw, catalog, obj_names);
+///
+/// A chunk the game does not contain produces no data file; a chunk that is
+/// present but does not parse is an error.
+pub fn generate_data_files(
+    dw: &DataWin,
+    catalog: &mut AssetCatalog,
+    obj_names: &[String],
+) -> Result<(), String> {
+    generate_textures(dw, catalog)?;
+    generate_sprites(dw, catalog)?;
+    generate_fonts(dw, catalog)?;
+    generate_sounds(dw, catalog)?;
+    generate_shaders(dw, catalog)?;
+    generate_rooms(dw, catalog)?;
     generate_objects(catalog, obj_names);
-    generate_asset_ids(dw, catalog);
+    generate_asset_ids(dw, catalog)?;
+    Ok(())
 }
 
 /// Generate `data/textures.ts` from TPAG entries.
-fn generate_textures(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let tpag = match dw.tpag() {
-        Ok(t) => t,
-        Err(_) => return,
-    };
+fn generate_textures(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"TPAG") {
+        return Ok(());
+    }
+    let tpag = dw.tpag().map_err(|e| format!("TPAG: {e}"))?;
 
     let mut out = String::new();
     out.push_str("export interface Texture {\n");
@@ -71,18 +85,27 @@ fn generate_textures(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }
 
 /// Generate `data/sprites.ts` from SPRT entries.
-fn generate_sprites(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let sprt = match dw.sprt() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+fn generate_sprites(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"SPRT") {
+        return Ok(());
+    }
+    let sprt = dw.sprt().map_err(|e| format!("SPRT: {e}"))?;
     // In GMS1, SPRT frame entries store raw absolute file offsets (pointers) into the TPAG
     // chunk, not 0-based indices. Resolve them via the pointer_to_index map so that emitted
     // `textures` arrays contain the correct 0-based index into `textures[]`.
-    let tpag_ptr_map = dw.tpag().ok().map(|t| &t.pointer_to_index);
+    let tpag_ptr_map = if dw.has_chunk(b"TPAG") {
+        Some(
+            &dw.tpag()
+                .map_err(|e| format!("TPAG: {e}"))?
+                .pointer_to_index,
+        )
+    } else {
+        None
+    };
 
     let mut out = String::new();
     out.push_str("export interface Sprite {\n");
@@ -95,22 +118,25 @@ fn generate_sprites(dw: &DataWin, catalog: &mut AssetCatalog) {
     out.push_str("export const sprites: Sprite[] = [\n");
 
     for sprite in &sprt.sprites {
-        let name = dw
-            .resolve_string(sprite.name)
-            .unwrap_or_else(|_| "???".into());
+        let name = resolve_name(dw, sprite.name, "SPRT entry")?;
         // Convert each raw pointer to a 0-based TPAG index.
-        // If the map is missing (no TPAG chunk, unlikely) fall back to the raw value.
+        let tpag_ptr_map = tpag_ptr_map.ok_or_else(|| {
+            format!(
+                "SPRT entry {name}: sprite frames reference TPAG, which the game does not contain"
+            )
+        })?;
         let tpag_str: Vec<String> = sprite
             .tpag_indices
             .iter()
             .map(|ptr| {
-                let idx = tpag_ptr_map
-                    .and_then(|m| m.get(ptr))
-                    .copied()
-                    .unwrap_or(*ptr);
-                idx.to_string()
+                tpag_ptr_map
+                    .get(ptr)
+                    .map(|idx| idx.to_string())
+                    .ok_or_else(|| {
+                        format!("SPRT entry {name}: frame pointer {ptr:#x} is not a TPAG entry")
+                    })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let _ = writeln!(
             out,
             "  {{ name: {:?}, size: {{ width: {}, height: {} }}, origin: {{ x: {}, y: {} }}, bbox: {{ left: {}, right: {}, top: {}, bottom: {} }}, textures: [{}] }},",
@@ -131,9 +157,7 @@ fn generate_sprites(dw: &DataWin, catalog: &mut AssetCatalog) {
     out.push_str("export const Sprites = {\n");
     let mut interner = NameInterner::new();
     for (i, sprite) in sprt.sprites.iter().enumerate() {
-        let raw = dw
-            .resolve_string(sprite.name)
-            .unwrap_or_else(|_| format!("spr_{i}"));
+        let raw = resolve_name(dw, sprite.name, "SPRT entry")?;
         let base_key = naming::sprite_name_to_pascal(&raw);
         let key = interner.intern(base_key);
         // Emit as a plain identifier when valid, otherwise as a quoted string key.
@@ -156,44 +180,48 @@ fn generate_sprites(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
+}
+
+/// Returns the PascalCase name of the first room (used for `initialRoom` in main.ts),
+/// or `None` if the game has no rooms.
+pub fn extract_initial_room_name(dw: &DataWin) -> Result<Option<String>, String> {
+    if !dw.has_chunk(b"ROOM") {
+        return Ok(None);
+    }
+    let room = dw.room().map_err(|e| format!("ROOM: {e}"))?;
+    let Some(first) = room.rooms.first() else {
+        return Ok(None);
+    };
+    let raw = resolve_name(dw, first.name, "ROOM entry")?;
+    Ok(Some(naming::room_name_to_pascal(&raw)))
 }
 
 /// Extract PascalCase sprite names indexed by sprite ID.
-/// Returns the PascalCase name of the first room (used for `initialRoom` in main.ts).
-pub fn extract_initial_room_name(dw: &DataWin) -> Option<String> {
-    let room = dw.room().ok()?;
-    let first = room.rooms.first()?;
-    let raw = dw.resolve_string(first.name).ok()?;
-    Some(naming::room_name_to_pascal(&raw))
-}
-
-pub fn extract_sprite_names(dw: &DataWin) -> Vec<String> {
-    let sprt = match dw.sprt() {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+pub fn extract_sprite_names(dw: &DataWin) -> Result<Vec<String>, String> {
+    if !dw.has_chunk(b"SPRT") {
+        return Ok(Vec::new());
+    }
+    let sprt = dw.sprt().map_err(|e| format!("SPRT: {e}"))?;
     sprt.sprites
         .iter()
-        .enumerate()
-        .map(|(i, sprite)| {
-            let raw = dw
-                .resolve_string(sprite.name)
-                .unwrap_or_else(|_| format!("spr_{i}"));
-            naming::sprite_name_to_pascal(&raw)
+        .map(|sprite| {
+            let raw = resolve_name(dw, sprite.name, "SPRT entry")?;
+            Ok(naming::sprite_name_to_pascal(&raw))
         })
         .collect()
 }
 
 /// Generate `data/fonts.ts` from FONT entries.
-fn generate_fonts(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let font = match dw.font() {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let tpag = match dw.tpag() {
-        Ok(t) => t,
-        Err(_) => return,
-    };
+fn generate_fonts(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"FONT") {
+        return Ok(());
+    }
+    let font = dw.font().map_err(|e| format!("FONT: {e}"))?;
+    if !dw.has_chunk(b"TPAG") {
+        return Ok(());
+    }
+    let tpag = dw.tpag().map_err(|e| format!("TPAG: {e}"))?;
 
     let mut out = String::new();
     out.push_str("export interface FontGlyph {\n");
@@ -211,16 +239,19 @@ fn generate_fonts(dw: &DataWin, catalog: &mut AssetCatalog) {
     out.push_str("export const fonts: Font[] = [\n");
 
     for entry in &font.fonts {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| "???".into());
-        // The font's tpag_index is a raw absolute file pointer to a TPAG entry (GMS1).
+        let name = resolve_name(dw, entry.name, "FONT entry")?;
+        // The font's tpag_ptr is a raw absolute file pointer to a TPAG entry (GMS1).
         // Resolve it to a 0-based index via the pointer_to_index map.
         let texture_idx = tpag
             .pointer_to_index
-            .get(&entry.tpag_index)
+            .get(&entry.tpag_ptr)
             .copied()
-            .unwrap_or(entry.tpag_index);
+            .ok_or_else(|| {
+                format!(
+                    "FONT entry {name}: texture pointer {:#x} is not a TPAG entry",
+                    entry.tpag_ptr
+                )
+            })?;
 
         let _ = writeln!(
             out,
@@ -251,18 +282,19 @@ fn generate_fonts(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }
 
 /// Generate `data/sounds.ts` from SOND/AUDO entries.
-fn generate_sounds(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let sond = match dw.sond() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let audo = match dw.audo() {
-        Ok(a) => a,
-        Err(_) => return,
-    };
+fn generate_sounds(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"SOND") {
+        return Ok(());
+    }
+    let sond = dw.sond().map_err(|e| format!("SOND: {e}"))?;
+    if !dw.has_chunk(b"AUDO") {
+        return Ok(());
+    }
+    let audo = dw.audo().map_err(|e| format!("AUDO: {e}"))?;
 
     let mut out = String::new();
     out.push_str(
@@ -288,12 +320,12 @@ fn generate_sounds(dw: &DataWin, catalog: &mut AssetCatalog) {
     );
 
     for entry in &sond.sounds {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| "???".into());
+        let name = resolve_name(dw, entry.name, "SOND entry")?;
         if entry.audio_id >= 0 {
             let idx = entry.audio_id as usize;
-            let data = audo.audio_data(idx, dw.data()).unwrap_or(&[]);
+            let data = audo.audio_data(idx, dw.data()).ok_or_else(|| {
+                format!("SOND entry {name}: audio {idx} is not embedded in the AUDO chunk")
+            })?;
             let ext = detect_audio_extension(data);
             let _ = writeln!(
                 out,
@@ -320,14 +352,15 @@ fn generate_sounds(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }
 
-/// Generate `data/shaders.ts` from SHDR entries (embeds GLSL source strings).
-fn generate_shaders(dw: &DataWin, catalog: &mut AssetCatalog) {
-    let shdr = match dw.shdr() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+/// Generate `data/shaders.ts` from SHDR entries (embeds GLSL ES source strings, the kind the WebGL2 runtime compiles).
+fn generate_shaders(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"SHDR") {
+        return Ok(());
+    }
+    let shdr = dw.shdr().map_err(|e| format!("SHDR: {e}"))?;
 
     let mut out = String::new();
     out.push_str("// GML shader data — auto-generated, do not edit.\n");
@@ -336,18 +369,29 @@ fn generate_shaders(dw: &DataWin, catalog: &mut AssetCatalog) {
     );
     out.push_str("export const shaders: GmlShader[] = [\n");
 
-    for entry in &shdr.shaders {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| "???".into());
-        let vertex = dw.resolve_string(entry.vertex).unwrap_or_default();
-        let fragment = dw.resolve_string(entry.fragment).unwrap_or_default();
+    for (i, entry) in shdr.shaders.iter().enumerate() {
+        // `shaders` is indexed by shader id, so an id with no data cannot be
+        // skipped without shifting every later id.
+        let entry = entry
+            .as_ref()
+            .ok_or_else(|| format!("SHDR slot {i} is a null pointer (a shader with no data)"))?;
+        let name = resolve_name(dw, entry.name, "SHDR entry")?;
+        let vertex = resolve_name(
+            dw,
+            entry.glsl_es_vertex,
+            &format!("SHDR entry {name} vertex source"),
+        )?;
+        let fragment = resolve_name(
+            dw,
+            entry.glsl_es_fragment,
+            &format!("SHDR entry {name} fragment source"),
+        )?;
         let _ = writeln!(
             out,
             "  {{ name: {}, vertex: {}, fragment: {} }},",
-            serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
-            serde_json::to_string(&vertex).unwrap_or_else(|_| "\"\"".into()),
-            serde_json::to_string(&fragment).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&name).map_err(|e| e.to_string())?,
+            serde_json::to_string(&vertex).map_err(|e| e.to_string())?,
+            serde_json::to_string(&fragment).map_err(|e| e.to_string())?,
         );
     }
 
@@ -356,9 +400,10 @@ fn generate_shaders(dw: &DataWin, catalog: &mut AssetCatalog) {
     // Also emit `Shaders` as-const enum for named access by index.
     out.push_str("\nexport const Shaders: Record<string, number> = {\n");
     for (i, entry) in shdr.shaders.iter().enumerate() {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| format!("shader_{i}"));
+        let entry = entry
+            .as_ref()
+            .ok_or_else(|| format!("SHDR slot {i} is a null pointer (a shader with no data)"))?;
+        let name = resolve_name(dw, entry.name, "SHDR entry")?;
         if is_valid_js_ident(&name) {
             let _ = writeln!(out, "  {name}: {i},");
         }
@@ -373,14 +418,15 @@ fn generate_shaders(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }
 
 /// Generate `data/rooms.ts` from ROOM entries.
-fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]) {
-    let room = match dw.room() {
-        Ok(r) => r,
-        Err(_) => return,
-    };
+fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
+    if !dw.has_chunk(b"ROOM") {
+        return Ok(());
+    }
+    let room = dw.room().map_err(|e| format!("ROOM: {e}"))?;
 
     let mut out = String::new();
     out.push_str("export interface RoomObj {\n");
@@ -396,9 +442,7 @@ fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]
     out.push_str("export const rooms: Room[] = [\n");
 
     for entry in &room.rooms {
-        let name = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| "???".into());
+        let name = resolve_name(dw, entry.name, "ROOM entry")?;
         let _ = writeln!(
             out,
             "  {{ name: {:?}, size: {{ width: {}, height: {} }}, speed: {}, objs: [",
@@ -423,9 +467,7 @@ fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]
     out.push_str("export const Rooms = {\n");
     let mut interner = NameInterner::new();
     for (i, entry) in room.rooms.iter().enumerate() {
-        let raw = dw
-            .resolve_string(entry.name)
-            .unwrap_or_else(|_| format!("room_{i}"));
+        let raw = resolve_name(dw, entry.name, "ROOM entry")?;
         let base_key = naming::room_name_to_pascal(&raw);
         let key = interner.intern(base_key);
         let key_token = if is_valid_js_ident(&key) {
@@ -437,9 +479,6 @@ fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]
     }
     out.push_str("} as const;\n");
 
-    // Suppress unused variable warning
-    let _ = obj_names;
-
     catalog.add(Asset {
         id: "data_rooms".into(),
         kind: AssetKind::Data,
@@ -448,6 +487,7 @@ fn generate_rooms(dw: &DataWin, catalog: &mut AssetCatalog, obj_names: &[String]
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }
 
 /// Generate `data/objects.ts` — Classes name→index enum.
@@ -483,7 +523,7 @@ fn generate_objects(catalog: &mut AssetCatalog, obj_names: &[String]) {
 /// bare identifiers (e.g. `spr_player`, `snd_jump`). In the lifted TypeScript these
 /// become global constant references that need `declare const` declarations so the
 /// TypeScript compiler knows they exist and have type `number`.
-fn generate_asset_ids(dw: &DataWin, catalog: &mut AssetCatalog) {
+fn generate_asset_ids(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String> {
     let mut out = String::new();
     out.push_str("// GML asset ID declarations — auto-generated, do not edit.\n");
     out.push_str("// Each constant is the numeric asset index used by the GameMaker runtime.\n\n");
@@ -502,127 +542,122 @@ fn generate_asset_ids(dw: &DataWin, catalog: &mut AssetCatalog) {
         out.push('\n');
     };
 
+    // Resolve the names of one chunk's entries; a chunk the game does not
+    // contain has no names.
+    let names_of = |magic: &[u8; 4], refs: &dyn Fn() -> Result<Vec<datawin::StringRef>, String>| {
+        if !dw.has_chunk(magic) {
+            return Ok(Vec::new());
+        }
+        let what = String::from_utf8_lossy(magic).into_owned();
+        refs()?
+            .into_iter()
+            .map(|r| resolve_name(dw, r, &format!("{what} entry")))
+            .collect::<Result<Vec<String>, String>>()
+    };
+
     // Note: OBJT (object classes) are NOT declared as numeric constants here.
     // Object names (OEnemy, Player, etc.) are class constructors in emitted TypeScript,
     // imported by name from ./objects/<ClassName>. Declaring them as `number` would
     // break the generic instance_create_* and withInstances APIs.
 
     // Sprites.
-    let sprite_names: Vec<String> = dw
-        .sprt()
-        .map(|sprt| {
-            sprt.sprites
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Sprites", sprite_names);
+    emit_group(
+        "Sprites",
+        names_of(b"SPRT", &|| {
+            let c = dw.sprt().map_err(|e| format!("SPRT: {e}"))?;
+            Ok(c.sprites.iter().map(|e| e.name).collect())
+        })?,
+    );
 
     // Sounds.
-    let sound_names: Vec<String> = dw
-        .sond()
-        .map(|sond| {
-            sond.sounds
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Sounds", sound_names);
+    emit_group(
+        "Sounds",
+        names_of(b"SOND", &|| {
+            let c = dw.sond().map_err(|e| format!("SOND: {e}"))?;
+            Ok(c.sounds.iter().map(|e| e.name).collect())
+        })?,
+    );
 
     // Rooms (type=3 in pushref encoding).
-    let room_names: Vec<String> = dw
-        .room()
-        .map(|room| {
-            room.rooms
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Rooms", room_names);
+    emit_group(
+        "Rooms",
+        names_of(b"ROOM", &|| {
+            let c = dw.room().map_err(|e| format!("ROOM: {e}"))?;
+            Ok(c.rooms.iter().map(|e| e.name).collect())
+        })?,
+    );
 
     // Fonts (type=6).
-    let font_names: Vec<String> = dw
-        .font()
-        .map(|font| {
-            font.fonts
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Fonts", font_names);
+    emit_group(
+        "Fonts",
+        names_of(b"FONT", &|| {
+            let c = dw.font().map_err(|e| format!("FONT: {e}"))?;
+            Ok(c.fonts.iter().map(|e| e.name).collect())
+        })?,
+    );
 
     // Shaders (type=8 in pushref encoding).
-    let shdr_names: Vec<String> = dw
-        .shdr()
-        .map(|shdr| {
-            shdr.shaders
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Shaders", shdr_names);
+    emit_group(
+        "Shaders",
+        names_of(b"SHDR", &|| {
+            let c = dw.shdr().map_err(|e| format!("SHDR: {e}"))?;
+            // A null slot is a shader id with no data, hence no name.
+            Ok(c.shaders.iter().flatten().map(|e| e.name).collect())
+        })?,
+    );
 
     // Sequences (type=9; SEQN chunk; GMS2.3+ only).
-    let seqn_names: Vec<String> = dw
-        .seqn()
-        .ok()
-        .flatten()
-        .map(|seqn| {
-            seqn.sequences
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Sequences", seqn_names);
+    emit_group(
+        "Sequences",
+        names_of(b"SEQN", &|| {
+            let c = dw.seqn().map_err(|e| format!("SEQN: {e}"))?;
+            Ok(c.map_or_else(Vec::new, |c| c.sequences.iter().map(|e| e.name).collect()))
+        })?,
+    );
 
     // Backgrounds/tilesets (type=13 in 2024.4+ pushref; BGND chunk).
-    let bgnd_names: Vec<String> = dw
-        .bgnd()
-        .map(|bgnd| {
-            bgnd.backgrounds
-                .iter()
-                .filter_map(|e| dw.resolve_string(e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    emit_group("Backgrounds/tilesets", bgnd_names);
+    emit_group(
+        "Backgrounds/tilesets",
+        names_of(b"BGND", &|| {
+            let c = dw.bgnd().map_err(|e| format!("BGND: {e}"))?;
+            Ok(c.backgrounds.iter().map(|e| e.name).collect())
+        })?,
+    );
 
     // Scripts that are NOT emitted as TypeScript functions (legacy GMS1 scripts
     // with no gml_Script_* code entry, only a gml_GlobalScript_* stub).
     // These need a `declare const` so that `script_execute(scrFoo)` compiles.
-    let stub_script_names: Vec<String> = (|| -> Option<Vec<String>> {
-        let scpt = dw.scpt().ok()?;
-        let code = dw.code().ok()?;
-        Some(
-            scpt.scripts
-                .iter()
-                .filter_map(|s| {
-                    let name = dw.resolve_string(s.name).ok()?;
-                    let code_entry = code.entries.get(s.code_id as usize)?;
-                    let code_name = dw.resolve_string(code_entry.name).ok()?;
-                    // Only emit if this is a legacy stub (no modern function body).
-                    if code_name.starts_with("gml_GlobalScript_") {
-                        // Strip the legacy prefix to get the bare script name.
-                        let bare = name
-                            .strip_prefix("gml_Script_")
-                            .or_else(|| name.strip_prefix("gml_GlobalScript_"))
-                            .unwrap_or(&name)
-                            .to_string();
-                        Some(bare)
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        )
-    })()
-    .unwrap_or_default();
+    let mut stub_script_names: Vec<String> = Vec::new();
+    {
+        let scpt = dw.scpt().map_err(|e| format!("SCPT: {e}"))?;
+        let code = dw.code().map_err(|e| format!("CODE: {e}"))?;
+        for s in &scpt.scripts {
+            // A script whose code id has the high bit set is a GMS2.3+ constructor,
+            // not a legacy stub.
+            if s.code_id & 0x8000_0000 != 0 {
+                continue;
+            }
+            let name = resolve_name(dw, s.name, "SCPT entry")?;
+            let code_entry = code.entries.get(s.code_id as usize).ok_or_else(|| {
+                format!(
+                    "SCPT entry {name}: references CODE entry {}, but the CODE chunk has {} entries",
+                    s.code_id,
+                    code.entries.len()
+                )
+            })?;
+            let code_name = resolve_name(dw, code_entry.name, "CODE entry")?;
+            // Only emit if this is a legacy stub (no modern function body).
+            if code_name.starts_with("gml_GlobalScript_") {
+                // Strip the legacy prefix to get the bare script name.
+                let bare = name
+                    .strip_prefix("gml_Script_")
+                    .or_else(|| name.strip_prefix("gml_GlobalScript_"))
+                    .unwrap_or(&name)
+                    .to_string();
+                stub_script_names.push(bare);
+            }
+        }
+    }
     emit_group("Scripts (no function body)", stub_script_names);
 
     catalog.add(Asset {
@@ -633,4 +668,5 @@ fn generate_asset_ids(dw: &DataWin, catalog: &mut AssetCatalog) {
         size: out.len() as u64,
         data: out.into_bytes(),
     });
+    Ok(())
 }

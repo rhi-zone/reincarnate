@@ -37,6 +37,7 @@ pub(super) fn translate_instruction(
     obj_ref_values: &mut HashMap<ValueId, String>,
     global_scope_on_stack: &mut bool,
     rt_val: ValueId,
+    with_exit_offset: Option<usize>,
 ) -> Result<(), String> {
     match inst.opcode {
         // Constants (push)
@@ -85,6 +86,7 @@ pub(super) fn translate_instruction(
                 block_map,
                 terminated,
                 block_entry_depths,
+                with_exit_offset,
             )?;
         }
 
@@ -154,7 +156,6 @@ pub(super) fn translate_instruction(
                 pushac_array,
                 compound_popaf_pending,
                 obj_ref_values,
-                rt_val,
             )?;
         }
     }
@@ -276,14 +277,14 @@ fn translate_arithmetic_op(
 ) -> Result<(), String> {
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
     // Derive the return type from type1 (primary type tag on the instruction).
-    let ret_ty = datatype_to_ir_type(inst.type1, fb);
+    let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
 
     match inst.opcode {
         Opcode::Add => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             // Use the explicit type suffix from the GML instruction type tag.
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("add", suffix), &[a, b], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -291,7 +292,7 @@ fn translate_arithmetic_op(
         Opcode::Sub => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("sub", suffix), &[a, b], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -299,7 +300,7 @@ fn translate_arithmetic_op(
         Opcode::Mul => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("mul", suffix), &[a, b], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -307,7 +308,7 @@ fn translate_arithmetic_op(
         Opcode::Div => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("div", suffix), &[a, b], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -315,14 +316,14 @@ fn translate_arithmetic_op(
         Opcode::Rem | Opcode::Mod => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("rem", suffix), &[a, b], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Neg => {
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1);
+            let suffix = type_suffix_for(inst.type1, inst)?;
             let r = fb.call_named(&arith_callee("neg", suffix), &[a], ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -345,15 +346,18 @@ fn translate_arithmetic_op(
 /// Real (Float64) at the source level. The VM uses `Int32`/`Int16` opcodes
 /// internally, but at source semantics those values are all Reals.
 ///
-fn type_suffix_for(dt: DataType) -> &'static str {
+fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
     match dt {
-        DataType::Double | DataType::Int32 | DataType::Int16 => "f64",
-        DataType::Float => "f32",
-        DataType::Int64 => "i64",
-        DataType::Bool => "bool",
-        DataType::String => "str",
-        DataType::Variable => "any",
-        _ => "any",
+        DataType::Double | DataType::Int32 | DataType::Int16 => Ok("f64"),
+        DataType::Float => Ok("f32"),
+        DataType::Int64 => Ok("i64"),
+        DataType::Bool => Ok("bool"),
+        DataType::String => Ok("str"),
+        DataType::Variable => Ok("any"),
+        DataType::Raw(tag) => Err(format!(
+            "{:#x}: {:?} has unknown data type tag {tag:#x}",
+            inst.offset, inst.opcode
+        )),
     }
 }
 
@@ -425,7 +429,7 @@ fn translate_bitwise_cmp_op(
             let r = if inst.type1 == DataType::Bool {
                 fb.call_named("and_bool", &[a, b], Type::Bool)
             } else {
-                let ret_ty = datatype_to_ir_type(inst.type1, fb);
+                let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
                 emit_gml_bitwise_bin(fb, "bitand", a, b, ret_ty)
             };
             gml_sizes.insert(r, result_units);
@@ -438,7 +442,7 @@ fn translate_bitwise_cmp_op(
             let r = if inst.type1 == DataType::Bool {
                 fb.call_named("or_bool", &[a, b], Type::Bool)
             } else {
-                let ret_ty = datatype_to_ir_type(inst.type1, fb);
+                let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
                 emit_gml_bitwise_bin(fb, "bitor", a, b, ret_ty)
             };
             gml_sizes.insert(r, result_units);
@@ -447,7 +451,7 @@ fn translate_bitwise_cmp_op(
         Opcode::Xor => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, fb);
+            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
             let r = emit_gml_bitwise_bin(fb, "bitxor", a, b, ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -455,7 +459,7 @@ fn translate_bitwise_cmp_op(
         Opcode::Shl => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, fb);
+            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
             let r = emit_gml_bitwise_bin(fb, "shl", a, b, ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -463,7 +467,7 @@ fn translate_bitwise_cmp_op(
         Opcode::Shr => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let ret_ty = datatype_to_ir_type(inst.type1, fb);
+            let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
             let r = emit_gml_bitwise_bin(fb, "shr", a, b, ret_ty);
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -503,10 +507,12 @@ fn translate_control_flow_op(
     block_map: &HashMap<usize, BlockId>,
     terminated: &mut bool,
     block_entry_depths: &HashMap<usize, usize>,
+    with_exit_offset: Option<usize>,
 ) -> Result<(), String> {
     match inst.opcode {
         Opcode::B => {
             if let Operand::Branch(offset) = inst.operand {
+                check_branch_leaves_unit(inst, offset, instructions, with_exit_offset)?;
                 let (target_off, target) = resolve_branch_target(inst, offset, block_map)?;
                 let depth = block_entry_depths.get(&target_off).copied().unwrap_or(0);
                 let args = get_branch_args(stack, depth);
@@ -525,6 +531,7 @@ fn translate_control_flow_op(
                 terminated,
                 block_entry_depths,
                 true, // branch_on_true
+                with_exit_offset,
             )?;
         }
         Opcode::Bf => {
@@ -538,6 +545,7 @@ fn translate_control_flow_op(
                 terminated,
                 block_entry_depths,
                 false, // branch_on_false
+                with_exit_offset,
             )?;
         }
         Opcode::Ret => {
@@ -554,10 +562,37 @@ fn translate_control_flow_op(
     Ok(())
 }
 
+/// A branch target outside the code being translated is only meaningful in a
+/// with-body closure, and only when it is the with-block's own exit (the
+/// closure then returns). Any other target out of the unit is a `break` out of
+/// the with-block, which the closure translation cannot express.
+fn check_branch_leaves_unit(
+    inst: &Instruction,
+    offset: i32,
+    instructions: &[Instruction],
+    with_exit_offset: Option<usize>,
+) -> Result<(), String> {
+    let target = (inst.offset as i64 + offset as i64) as usize;
+    if instructions.iter().any(|i| i.offset == target) {
+        return Ok(());
+    }
+    match with_exit_offset {
+        Some(exit) if exit == target => Ok(()),
+        Some(exit) => Err(format!(
+            "{:#x}: {:?} branches to {target:#x}, outside the with-body and not its exit {exit:#x} (break out of a with-block is not translated)",
+            inst.offset, inst.opcode
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Shared logic for Bt and Bf conditional branches.
 ///
 /// When `branch_on_true` is true, the branch target is the "then" arm (Bt semantics).
 /// When false, the fall-through is the "then" arm (Bf semantics).
+///
+/// Running off the end of the code (no next instruction) ends the function, as
+/// in the GML VM; any other failure to resolve a successor is an error.
 #[allow(clippy::too_many_arguments)]
 fn translate_conditional_branch(
     inst: &Instruction,
@@ -569,17 +604,23 @@ fn translate_conditional_branch(
     terminated: &mut bool,
     block_entry_depths: &HashMap<usize, usize>,
     branch_on_true: bool,
+    with_exit_offset: Option<usize>,
 ) -> Result<(), String> {
     if let Operand::Branch(offset) = inst.operand {
         let cond = pop(stack, inst)?;
-        let branch_target = resolve_branch_target(inst, offset, block_map).ok();
-        let fall_target = resolve_fallthrough(instructions, inst_idx, block_map).ok();
+        check_branch_leaves_unit(inst, offset, instructions, with_exit_offset)?;
+        let branch_target = resolve_branch_target(inst, offset, block_map)?;
+        let fall_target = if inst_idx + 1 < instructions.len() {
+            Some(resolve_fallthrough(instructions, inst_idx, block_map)?)
+        } else {
+            None
+        };
         // For Bt: then=branch, else=fall-through.
         // For Bf: then=fall-through, else=branch.
         let (then_target, else_target) = if branch_on_true {
-            (branch_target, fall_target)
+            (Some(branch_target), fall_target)
         } else {
-            (fall_target, branch_target)
+            (fall_target, Some(branch_target))
         };
         match (then_target, else_target) {
             (Some((then_off, then_blk)), Some((else_off, else_blk))) => {
@@ -617,9 +658,7 @@ fn translate_conditional_branch(
                 fb.switch_to_block(ret_blk);
                 fb.ret(None);
             }
-            (None, None) => {
-                fb.ret(None);
-            }
+            (None, None) => unreachable!("a conditional branch always has a branch target"),
         }
         *terminated = true;
     }
@@ -751,7 +790,12 @@ fn translate_call_op(
                     .get(&abs_addr)
                     .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
                     .cloned()
-                    .unwrap_or_else(|| format!("func_unknown_{function_id}"));
+                    .ok_or_else(|| {
+                        format!(
+                            "{:#x}: Call references function id {function_id}, which the FUNC chunk does not resolve",
+                            inst.offset
+                        )
+                    })?;
 
                 // GMS2.3+ internal built-in functions — resolve to IR values directly.
                 // @@This@@ returns the calling instance (self). Replacing it with the
@@ -765,7 +809,10 @@ fn translate_call_op(
                         // param 0 is _rt; param 1 is self.
                         fb.param(1)
                     } else {
-                        fb.const_null()
+                        return Err(format!(
+                            "{:#x}: @@This@@ in code that has no self",
+                            inst.offset
+                        ));
                     };
                     gml_sizes.insert(val, 4);
                     stack.push(val);
@@ -781,24 +828,6 @@ fn translate_call_op(
                     gml_sizes.insert(result, 4);
                     stack.push(result);
                     *global_scope_on_stack = true;
-                    return Ok(());
-                }
-
-                // int64(x) — coerce to Int(32) at the call site; no runtime stub needed.
-                if func_name == "int64" && argc == 1 {
-                    let val = pop(stack, inst)?;
-                    let result = fb.coerce(val, Type::Int(32));
-                    gml_sizes.insert(result, 4);
-                    stack.push(result);
-                    return Ok(());
-                }
-
-                // string(x) — coerce to String at the call site; no runtime stub needed.
-                if func_name == "string" && argc == 1 {
-                    let val = pop(stack, inst)?;
-                    let result = fb.coerce(val, Type::String);
-                    gml_sizes.insert(result, 4);
-                    stack.push(result);
                     return Ok(());
                 }
 
@@ -885,10 +914,8 @@ fn translate_call_op(
                 // NOT match the GMS2.3 anonymous-struct-literal idiom, where the
                 // value feeding `@@NewGMLObject@@` is the result of a `method(...)`
                 // call (a bound-closure value), not a bare preceding literal push.
-                // Threading that case through requires the closure/method-var
-                // FuncId-resolution machinery tracked separately (TODO.md item 8)
-                // — out of scope here. Unresolved sites keep today's behavior
-                // (no constructor reference; backend falls back to `GMLObject`).
+                // That case, and any other site whose constructor does not resolve,
+                // is an error.
                 if func_name == "@@NewGMLObject@@" {
                     let mut probe = inst_idx;
                     let mut push_inst = None;
@@ -937,12 +964,7 @@ fn translate_call_op(
                     // lacking the `constructor` keyword — it runs the body
                     // with `self` bound to a fresh struct — but such a
                     // function is emitted as a plain TS function, not a
-                    // class, so resolving it here would thread through a name
-                    // TypeScript cannot `new`. Verified in Dead Estate: `new
-                    // TEButton()`/`new TCRed()` (single-color text-effect
-                    // helper scripts, never declared `constructor`) resolve
-                    // via the exact same bytecode shape as `new ColorSwap(...)`
-                    // but must fall back to `GMLObject` like today.
+                    // class, so it cannot be translated as a constructor call.
                     let ctor_name = ctor_name
                         .filter(|name| ctx.gms23_constructor_names.contains(name.as_str()));
                     if let Some(ctor_name) = ctor_name {
@@ -973,6 +995,10 @@ fn translate_call_op(
                         stack.push(result);
                         return Ok(());
                     }
+                    return Err(format!(
+                        "{:#x}: @@NewGMLObject@@ does not resolve to a GMS2.3+ constructor function (struct literal, or `new` on a function that is not declared `constructor`)",
+                        inst.offset
+                    ));
                 }
 
                 let mut args = Vec::with_capacity(argc as usize + 1);
@@ -988,19 +1014,27 @@ fn translate_call_op(
                         // param 0 is _rt; param 1 is self.
                         fb.param(1)
                     } else {
-                        fb.const_null()
+                        return Err(format!(
+                            "{:#x}: call to script {func_name} needs the caller's self, but this code has no self",
+                            inst.offset
+                        ));
                     };
                     args.insert(0, self_val);
                 }
                 // instance_destroy() with no explicit target destroys the calling instance.
                 // Inject self as the first arg so the runtime knows which instance to remove.
-                if func_name == "instance_destroy" && argc == 0 && ctx.has_self {
+                if func_name == "instance_destroy" && argc == 0 {
                     let self_val = if let Some(&slot) = locals.get("__with_self__") {
                         let ty = fb.fresh_var();
                         fb.load(slot, ty)
-                    } else {
+                    } else if ctx.has_self {
                         // param 0 is _rt; param 1 is self.
                         fb.param(1)
+                    } else {
+                        return Err(format!(
+                            "{:#x}: instance_destroy() destroys the calling instance, but this code has no self",
+                            inst.offset
+                        ));
                     };
                     args.push(self_val);
                 }
@@ -1016,10 +1050,6 @@ fn translate_call_op(
                 if ctx.user_func_names.contains(&func_name) {
                     args.insert(0, rt_val);
                 }
-                // @@NewGMLArray@@ and @@NewGMLObject@@ are registered with correct
-                // return types in lib.rs before the stub loop, so no call-site
-                // override is needed — a fresh var lets the constraint solver
-                // propagate the return type from the function signature.
                 let ret_ty = fb.fresh_var();
                 let result = fb.call_named(&func_name, &args, ret_ty);
                 gml_sizes.insert(result, 4); // Call returns Variable (16 bytes)
@@ -1060,16 +1090,14 @@ fn translate_conv_op(
     let val = pop(stack, inst)?;
     // Conv → Variable is a boxing-to-generic-slot operation.  In the IR we
     // have no Variable type — values carry their actual types — so this coerce
-    // is a no-op.  Push the source value directly instead of wrapping it in a
-    // Coerce(val, Var(fresh)), which would leave the result unresolved → Unknown
-    // after constraint solving.
+    // is a no-op.  Push the source value directly.
     if inst.type2 == DataType::Variable {
         let val_size = gml_sizes.get(&val).copied().unwrap_or(4);
         gml_sizes.insert(val, val_size);
         stack.push(val);
         return Ok(());
     }
-    let target_ty = datatype_to_ir_type(inst.type2, fb);
+    let target_ty = datatype_to_ir_type(inst.type2, inst, fb)?;
     let coerced = fb.coerce(val, target_ty);
     gml_sizes.insert(coerced, gml_slot_units(inst.type2));
     stack.push(coerced);
@@ -1081,84 +1109,69 @@ fn translate_conv_op(
 // ============================================================
 
 /// Handle PushEnv, PopEnv.
+///
+/// A PushEnv that reaches here has no matching PopEnv in this code entry: every
+/// matched PushEnv is translated by `run_translation_loop`. A PopEnv reaches
+/// here only when it is not the loop-back of a with-block that
+/// `run_translation_loop` translates.
 #[allow(clippy::too_many_arguments)]
 fn translate_env_op(
     inst: &Instruction,
     instructions: &[Instruction],
     inst_idx: usize,
     fb: &mut FunctionBuilder,
-    stack: &mut Vec<ValueId>,
+    stack: &[ValueId],
     block_map: &HashMap<usize, BlockId>,
     ctx: &TranslateCtx,
     terminated: &mut bool,
     block_entry_depths: &HashMap<usize, usize>,
 ) -> Result<(), String> {
     match inst.opcode {
-        Opcode::PushEnv => {
-            if let Operand::Branch(_offset) = inst.operand {
-                // Unmatched PushEnv: the matching PopEnv is in a sibling code entry
-                // (GMS2.3+ cross-code-entry with-block).  We can't extract the full
-                // body as a closure here.  Pop the target object (discarded) and fall
-                // through to the body block — this executes the body for `self` only,
-                // which is semantically incomplete but produces valid TypeScript.
-                let _target_obj = pop(stack, inst)?;
-                let (body_off, body_block) =
-                    resolve_fallthrough(instructions, inst_idx, block_map)?;
-                let args = get_branch_args(
-                    stack,
-                    block_entry_depths.get(&body_off).copied().unwrap_or(0),
-                );
-                fb.br(body_block, &args);
-                *terminated = true;
-            }
-        }
+        Opcode::PushEnv => Err(format!(
+            "{:#x}: PushEnv has no matching PopEnv in this code entry (a with-block that spans code entries is not translated)",
+            inst.offset
+        )),
         Opcode::PopEnv => {
-            if let Operand::Branch(off) = inst.operand {
-                if ctx.is_with_body {
-                    // Inside a with-body closure, PopEnv is an early-exit signal.
-                    //
-                    // Case 1: sentinel branch offset (≈ -4194304) — GML "return X inside
-                    // with". The value was stored to a local before this PopEnv; the
-                    // fall-through block (next instruction in body_insts) loads that local
-                    // and emits the actual return. Branch to it so the closure returns
-                    // the value and withInstances can propagate it to the outer function.
-                    //
-                    // Case 2: normal PopEnv (break/continue) — return void from the
-                    // closure. withInstances handles loop termination.
-                    if ctx.with_body_has_return && off < -1_000_000 {
-                        // Exit PopEnv (return X inside with): fall through to the
-                        // continuation block that loads the return value and returns it.
-                        if let Some(next_inst) = instructions.get(inst_idx + 1) {
-                            if let Some(&fall_block) = block_map.get(&next_inst.offset) {
-                                let depth = block_entry_depths
-                                    .get(&next_inst.offset)
-                                    .copied()
-                                    .unwrap_or(0);
-                                let args = get_branch_args(stack, depth);
-                                fb.br(fall_block, &args);
-                                *terminated = true;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    fb.ret(None);
-                } else {
-                    // Unmatched PopEnv (sibling of an unmatched PushEnv in the same
-                    // function, or the loop-back PopEnv of a GMS2.3+ cross-code-entry
-                    // with-block).  Fall through to the continuation block.
-                    let (fall_off, fall) = resolve_fallthrough(instructions, inst_idx, block_map)?;
-                    let args = get_branch_args(
-                        stack,
-                        block_entry_depths.get(&fall_off).copied().unwrap_or(0),
-                    );
-                    fb.br(fall, &args);
-                }
-                *terminated = true;
+            let Operand::Branch(off) = inst.operand else {
+                return Err(format!("{:#x}: PopEnv without a branch operand", inst.offset));
+            };
+            // A PopEnv with the exit sentinel branch offset (≈ -4194304) pops the
+            // environment stack and leaves the with-block: GML `break`, and
+            // `return`/`exit` inside `with`. The compiler emits the continuation
+            // (the break target, or the code that loads and returns the value)
+            // right after it.
+            if off >= -1_000_000 {
+                return Err(format!(
+                    "{:#x}: PopEnv (branch offset {off}) is not the loop-back of a translated with-block",
+                    inst.offset
+                ));
             }
+            if ctx.is_with_body {
+                return Err(format!(
+                    "{:#x}: exit PopEnv inside a with-body (break/exit/return inside a with-block is not translated)",
+                    inst.offset
+                ));
+            }
+            let next_inst = instructions.get(inst_idx + 1).ok_or_else(|| {
+                format!("{:#x}: exit PopEnv is the last instruction", inst.offset)
+            })?;
+            let fall_block = *block_map.get(&next_inst.offset).ok_or_else(|| {
+                format!(
+                    "{:#x}: no block at the continuation {:#x} of an exit PopEnv",
+                    inst.offset, next_inst.offset
+                )
+            })?;
+            let depth = block_entry_depths
+                .get(&next_inst.offset)
+                .copied()
+                .unwrap_or(0);
+            let args = get_branch_args(stack, depth);
+            fb.br(fall_block, &args);
+            *terminated = true;
+            Ok(())
         }
         _ => unreachable!(),
     }
-    Ok(())
 }
 
 // ============================================================
@@ -1176,7 +1189,6 @@ fn translate_break_op(
     pushac_array: &mut Option<ValueId>,
     compound_popaf_pending: &mut bool,
     obj_ref_values: &mut HashMap<ValueId, String>,
-    rt_val: ValueId,
 ) -> Result<(), String> {
     if let Operand::Break { signal, .. } = inst.operand {
         match signal {
@@ -1219,11 +1231,11 @@ fn translate_break_op(
                 } else if *compound_popaf_pending {
                     *compound_popaf_pending = false;
                     let idx = pop(stack, inst)?;
-                    let arr = pop(stack, inst).unwrap_or_else(|_| fb.const_int(-6, 64));
+                    let arr = pop(stack, inst)?;
                     (arr, idx)
                 } else {
                     let arr = pop(stack, inst)?;
-                    let idx = pop(stack, inst).unwrap_or_else(|_| fb.const_int(-6, 64));
+                    let idx = pop(stack, inst)?;
                     (arr, idx)
                 };
                 fb.set_index(array, index, value);
@@ -1248,12 +1260,15 @@ fn translate_break_op(
                 let _ = owner;
             }
             0xFFFA => {
-                // isstaticok — static init guard. Pushes true if statics
-                // are already initialized; used with Bt to skip init code.
-                // For decompilation we push false so the init code is emitted.
-                let r = fb.const_bool(false);
-                gml_sizes.insert(r, 1); // Boolean (4 bytes)
-                stack.push(r);
+                // isstaticok — static init guard: pushes true once the function's
+                // statics are initialised, and the following Bt skips the
+                // initialisation code. The IR has no static-initialisation state,
+                // so the guard cannot be translated; evaluating it as a constant
+                // would re-run the initialisation on every call.
+                return Err(format!(
+                    "{:#x}: isstaticok (static variable initialisation guard) is not translated",
+                    inst.offset
+                ));
             }
             0xFFF9 => {} // setstatic — set static scope, nop for decompilation
             0xFFF8 => {} // savearef — save array ref to temp, nop for decompilation
@@ -1263,10 +1278,10 @@ fn translate_break_op(
                 // Pushes boolean; original value stays on stack below.
                 // Used for ?? (nullish coalescing) and ?. (optional chaining).
                 if !ctx.bytecode_version.is_gms23_plus() {
-                    eprintln!(
-                        "[warn] chknullish (Break -10) seen in bytecode_version={}, expected GMS2.3+",
-                        ctx.bytecode_version.0
-                    );
+                    return Err(format!(
+                        "{:#x}: chknullish (Break -10) in bytecode version {}, which predates GMS2.3",
+                        inst.offset, ctx.bytecode_version.0
+                    ));
                 }
                 let val = *stack
                     .last()
@@ -1280,14 +1295,13 @@ fn translate_break_op(
                 // pushref — GMS2.3+ only. Push asset reference onto stack.
                 // The extra Int32 operand encodes (type_tag << 24) | asset_index.
                 if !ctx.bytecode_version.is_gms23_plus() {
-                    eprintln!(
-                        "[warn] pushref (Break -11) seen in bytecode_version={}, expected GMS2.3+",
-                        ctx.bytecode_version.0
-                    );
+                    return Err(format!(
+                        "{:#x}: pushref (Break -11) in bytecode version {}, which predates GMS2.3",
+                        inst.offset, ctx.bytecode_version.0
+                    ));
                 }
                 // Type 0 = OBJT (object), 1 = SPRT, 2 = SOND, 3 = ROOM, etc.
-                // All types are resolved via asset_ref_names. Fall back to
-                // func_ref_map (for GMS1 compatibility) and then to a placeholder.
+                // All types are resolved via asset_ref_names, or via func_ref_map.
                 let is_objt = if let Operand::Break {
                     extra: Some(idx), ..
                 } = inst.operand
@@ -1312,33 +1326,32 @@ fn translate_break_op(
                         .and_then(|&i| ctx.function_names.get(&(i as u32)))
                         .cloned()
                 })
-                .unwrap_or_else(|| {
-                    let abs_addr = ctx.bytecode_offset + inst.offset;
-                    format!("func_ref_unknown_{:#x}", abs_addr)
-                });
-                // OBJT references are class constructors; everything else
-                // (SPRT, SOND, ROOM, SCPT, etc.) is a plain asset index.
-                let ref_ty = if is_objt {
-                    ctx.classref_types
-                        .get(&func_name)
-                        .copied()
-                        .map(Type::ClassRef)
-                        .unwrap_or_else(|| fb.fresh_var())
-                } else {
-                    Type::Int(32)
+                .ok_or_else(|| {
+                    format!(
+                        "{:#x}: pushref does not resolve to an asset or function name",
+                        inst.offset
+                    )
+                })?;
+                // A reference to a name in OBJT is a class reference; every other
+                // reference (a function, or an asset) is untyped.
+                let ref_ty = match (is_objt, ctx.classref_types.get(&func_name)) {
+                    (true, Some(&type_id)) => Type::ClassRef(type_id),
+                    _ => fb.fresh_var(),
                 };
+                let is_class_ref = matches!(ref_ty, Type::ClassRef(_));
                 let val = fb.global_ref(&func_name, ref_ty);
                 gml_sizes.insert(val, 4); // Variable (16 bytes)
                 stack.push(val);
                 // Track OBJT references so with-body closures can be typed.
-                if is_objt {
+                if is_class_ref {
                     obj_ref_values.insert(val, func_name);
                 }
             }
             _ => {
-                // Unknown break signal, emit as system call.
-                let sig_val = fb.const_int(signal as i64, 64);
-                fb.call_named("GameMaker.Debug.break", &[rt_val, sig_val], Type::Void);
+                return Err(format!(
+                    "{:#x}: unknown Break signal {signal:#x}",
+                    inst.offset
+                ));
             }
         }
     }

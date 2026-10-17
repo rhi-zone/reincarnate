@@ -91,7 +91,6 @@ fn make_ctx<'a>(
         script_names,
         is_event_handler: false,
         is_with_body: false,
-        with_body_has_return: false,
         // Tests exercise GMS2.3+ bytecode by default (shared blobs, Break signals, etc.).
         bytecode_version: datawin::BytecodeVersion(17),
         classref_types: &EMPTY_CLASSREF_TYPES,
@@ -1110,4 +1109,98 @@ fn test_push_double_constant() {
         has_float,
         "Push.Double must produce Const(Float(2.75)); ops: {ops:?}"
     );
+}
+
+// -----------------------------------------------------------------------
+// Cases the translation does not handle are errors
+// -----------------------------------------------------------------------
+
+/// Translate `instructions` as a self-less script and return the error.
+fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
+    let bytecode = encode(&instructions);
+    let vars: Vec<(String, i32)> = vec![];
+    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let fn_names: HashMap<u32, String> = HashMap::new();
+    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        false,
+        0,
+        &vars,
+        &vari_ref_map,
+        &func_ref_map,
+        &obj_names,
+        &fn_names,
+        &script_names,
+        &GML_MODULE.runtime_registry,
+    );
+    match translate_code_entry(&bytecode, "test_error", &ctx) {
+        Ok(_) => panic!("translation must fail"),
+        Err(e) => e,
+    }
+}
+
+fn break_inst(signal: u16) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Break,
+        type1: DataType::Int16,
+        type2: DataType::Double,
+        operand: Operand::Break {
+            signal,
+            extra: None,
+        },
+    }
+}
+
+/// A PushEnv whose branch target is not a PopEnv of this code entry is not
+/// translated as if the with-block were absent.
+#[test]
+fn test_unmatched_pushenv_is_an_error() {
+    let err = translate_expecting_error(vec![
+        pushi(5),
+        Instruction {
+            offset: 0,
+            opcode: Opcode::PushEnv,
+            type1: DataType::Double,
+            type2: DataType::Double,
+            operand: Operand::Branch(100),
+        },
+        exit_inst(),
+    ]);
+    assert!(err.contains("PushEnv"), "{err}");
+}
+
+/// `isstaticok` guards static initialisation; it is not evaluated as a constant.
+#[test]
+fn test_isstaticok_is_an_error() {
+    let err = translate_expecting_error(vec![break_inst(0xFFFA), exit_inst()]);
+    assert!(err.contains("isstaticok"), "{err}");
+}
+
+/// A Break signal the translator does not know is not emitted as a debug call.
+#[test]
+fn test_unknown_break_signal_is_an_error() {
+    let err = translate_expecting_error(vec![break_inst(0xFF00), exit_inst()]);
+    assert!(err.contains("unknown Break signal"), "{err}");
+}
+
+/// A call whose FUNC reference does not resolve has no name to call.
+#[test]
+fn test_unresolved_call_is_an_error() {
+    let err = translate_expecting_error(vec![
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Call,
+            type1: DataType::Int32,
+            type2: DataType::Double,
+            operand: Operand::Call {
+                function_id: 7,
+                argc: 0,
+            },
+        },
+        exit_inst(),
+    ]);
+    assert!(err.contains("function id 7"), "{err}");
 }

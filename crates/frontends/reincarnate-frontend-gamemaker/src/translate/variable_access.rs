@@ -107,7 +107,7 @@ pub(super) fn translate_push_variable(
     preceded_by_dup: bool,
     rt_val: ValueId,
 ) -> Result<(), String> {
-    let var_name = resolve_variable_name(inst, ctx);
+    let var_name = resolve_variable_name(inst, ctx)?;
 
     // Handle stacktop-via-ref_type (ref_type == 0x80 with instance >= 0).
     // The target instance is on the stack (pushed before this instruction).
@@ -250,19 +250,17 @@ pub(super) fn translate_push_variable(
                     stack.push(param);
                 }
             } else {
-                // Unknown index — if the function has a rest param, index into it:
-                // `argument[expr]` → `args[expr]`.  Otherwise fall back to getField.
-                if let Some(&rest_id) = locals.get("_args") {
-                    let ty = fb.fresh_var();
-                    let val = fb.get_index(rest_id, dim1, ty);
-                    stack.push(val);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    let ty = fb.fresh_var();
-                    let val =
-                        fb.call_named("GameMaker.Instance.getField", &[rt_val, dim1, name_val], ty);
-                    stack.push(val);
-                }
+                // Unknown index: the function has a rest param, so index into it:
+                // `argument[expr]` → `args[expr]`.
+                let &rest_id = locals.get("_args").ok_or_else(|| {
+                    format!(
+                        "{:#x}: argument[expr] in code that has no rest parameter (e.g. inside a with-body)",
+                        inst.offset
+                    )
+                })?;
+                let ty = fb.fresh_var();
+                let val = fb.get_index(rest_id, dim1, ty);
+                stack.push(val);
             }
         } else if var_ref.ref_type == 0 {
             // In GMS1, dim2 encodes the scope for ref_type==0 array accesses:
@@ -289,8 +287,8 @@ pub(super) fn translate_push_variable(
                         let indexed = fb.get_index(arr, dim1, ty);
                         stack.push(indexed);
                     }
-                } else if fb.param_count() > 0 {
-                    // param 0 is _rt; param 1 is self (when has_self).
+                } else if ctx.has_self {
+                    // param 0 is _rt; param 1 is self.
                     let self_param = fb.param(1);
                     if is_scalar {
                         let ty = fb.fresh_var();
@@ -304,21 +302,10 @@ pub(super) fn translate_push_variable(
                         stack.push(indexed);
                     }
                 } else {
-                    // No self param (e.g. room creation scripts) — treat as local.
-                    let alloc_ty = fb.fresh_var();
-                    let slot = *locals
-                        .entry(var_name.clone())
-                        .or_insert_with(|| fb.alloc(alloc_ty));
-                    if is_scalar {
-                        let ty = fb.fresh_var();
-                        stack.push(fb.load(slot, ty));
-                    } else {
-                        let ty = fb.fresh_var();
-                        let arr = fb.load(slot, ty);
-                        let ty = fb.fresh_var();
-                        let indexed = fb.get_index(arr, dim1, ty);
-                        stack.push(indexed);
-                    }
+                    return Err(format!(
+                        "{:#x}: read of self.{var_name} in code that has no self",
+                        inst.offset
+                    ));
                 }
             } else if let Some(obj_idx) = dim2_scope.as_ref().and_then(const_as_i64) {
                 // Cross-object: dim2 is the OBJT index of the target object.
@@ -391,6 +378,32 @@ pub(super) fn translate_push_variable(
         instance
     };
 
+    // `argument_count` is the number of arguments passed to the current script
+    // call. A script that reads it takes a rest parameter (stored as "_args" in
+    // locals), so it is `args.length`.
+    if var_name == "argument_count"
+        && matches!(
+            InstanceType::from_i16(instance),
+            Some(
+                InstanceType::Own
+                    | InstanceType::Builtin
+                    | InstanceType::Global
+                    | InstanceType::Static
+            )
+        )
+    {
+        let &rest_id = locals.get("_args").ok_or_else(|| {
+            format!(
+                "{:#x}: argument_count is read in code that has no rest parameter (e.g. inside a with-body)",
+                inst.offset
+            )
+        })?;
+        let ty = fb.fresh_var();
+        let val = fb.get_field(rest_id, "length", ty);
+        stack.push(val);
+        return Ok(());
+    }
+
     match InstanceType::from_i16(instance) {
         Some(InstanceType::Local) => {
             // Local variable: load from alloc slot.
@@ -421,28 +434,6 @@ pub(super) fn translate_push_variable(
                         1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
                     let param = fb.param(param_offset + arg_idx);
                     stack.push(param);
-                }
-            } else if var_name == "argument_count" {
-                // `argument_count` is a GML built-in that returns the number of
-                // arguments passed to the current script call.  When the function
-                // was emitted with a rest parameter (stored as "_args" in locals),
-                // translate this as `args.length`.  Otherwise fall through to the
-                // normal self/global field lookup (best-effort fallback).
-                if let Some(&rest_id) = locals.get("_args") {
-                    let ty = fb.fresh_var();
-                    let val = fb.get_field(rest_id, "length", ty);
-                    stack.push(val);
-                } else if ctx.has_self {
-                    // param 0 is _rt; param 1 is self.
-                    let self_param = fb.param(1);
-                    let ty = fb.fresh_var();
-                    let val = fb.get_field(self_param, &var_name, ty);
-                    stack.push(val);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    let ty = fb.fresh_var();
-                    let val = fb.call_named("GameMaker.Global.get", &[rt_val, name_val], ty);
-                    stack.push(val);
                 }
             } else if let Some(constant) = gml_builtin_constant(&var_name) {
                 let val = match constant {
@@ -493,15 +484,6 @@ pub(super) fn translate_push_variable(
                         stack.push(param);
                     }
                     return Ok(());
-                } else if var_name == "argument_count" {
-                    // Same as Own/Builtin argument_count — use rest param length
-                    // or fall through to global lookup.
-                    if let Some(&rest_id) = locals.get("_args") {
-                        let ty = fb.fresh_var();
-                        let val = fb.get_field(rest_id, "length", ty);
-                        stack.push(val);
-                        return Ok(());
-                    }
                 }
             }
             let name_val = fb.const_string(&var_name);
@@ -570,15 +552,10 @@ pub(super) fn translate_push_variable(
                     let val = fb.get_index(rest_id, target, ty);
                     stack.push(val);
                 } else {
-                    // Unknown index — fall back to getField
-                    let name_val = fb.const_string(&var_name);
-                    let ty = fb.fresh_var();
-                    let val = fb.call_named(
-                        "GameMaker.Instance.getField",
-                        &[rt_val, target, name_val],
-                        ty,
-                    );
-                    stack.push(val);
+                    return Err(format!(
+                        "{:#x}: argument[expr] in code that has no rest parameter (e.g. inside a with-body)",
+                        inst.offset
+                    ));
                 }
             } else if ctx.has_self && target == self_param {
                 // Self-field read in struct method — use get_field for clean output.
@@ -633,16 +610,13 @@ pub(super) fn translate_push_variable(
                     let param_offset =
                         1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
                     let idx = param_offset + arg_idx;
-                    if idx < fb.param_count() {
-                        let param = fb.param(idx);
-                        stack.push(param);
-                    } else {
-                        // Out-of-range argument access — emit as dynamic lookup.
-                        let name_val = fb.const_string(format!("argument{arg_idx}"));
-                        let ty = fb.fresh_var();
-                        let val = fb.call_named("GameMaker.Argument.get", &[rt_val, name_val], ty);
-                        stack.push(val);
+                    if idx >= fb.param_count() {
+                        return Err(format!(
+                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
+                            inst.offset
+                        ));
                     }
+                    stack.push(fb.param(idx));
                 }
             } else if ctx.has_self {
                 // Haxe-emitted `argument.field` read on a struct constructor's
@@ -699,11 +673,10 @@ pub(super) fn translate_push_variable(
                         return Ok(());
                     }
                 }
-                // Treat as global.
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Global.get", &[rt_val, name_val], ty);
-                stack.push(val);
+                return Err(format!(
+                    "{:#x}: read of {var_name} with instance type {instance} is not translated",
+                    inst.offset
+                ));
             }
         }
     }
@@ -723,7 +696,7 @@ pub(super) fn translate_pop(
     rt_val: ValueId,
 ) -> Result<(), String> {
     if let Operand::Variable { var_ref, instance } = &inst.operand {
-        let var_name = resolve_variable_name(inst, ctx);
+        let var_name = resolve_variable_name(inst, ctx)?;
 
         // Handle stacktop-via-ref_type (ref_type == 0x80 with instance >= 0).
         // The target instance is on the stack (top), value to store is below.
@@ -818,36 +791,39 @@ pub(super) fn translate_pop(
             if var_name == "argument" {
                 // argument[N] = value → store to function parameter slot (or captured slot).
                 if let Some(idx) = fb.try_get_const(dim1).and_then(const_as_i64) {
-                    if idx >= 0 {
-                        let n = idx as usize;
-                        if let Some(&slot) = locals.get(&format!("_argument{n}")) {
-                            // Inside a with-body: update the captured argument slot.
-                            fb.store(slot, value);
-                        } else {
-                            // +1 for _rt at param 0.
-                            let param_offset = 1
-                                + if ctx.has_self { 1 } else { 0 }
-                                + if ctx.has_other { 1 } else { 0 };
-                            let abs_idx = param_offset + n;
-                            if abs_idx < fb.param_count() {
-                                let param = fb.param(abs_idx);
-                                let ty = fb.fresh_var();
-                                let slot = fb.alloc(ty);
-                                fb.store(slot, param);
-                                fb.store(slot, value);
-                            }
-                            // else: OOB (with-body uncaptured arg or invalid game code) — skip
-                        }
+                    if idx < 0 {
+                        return Err(format!(
+                            "{:#x}: write to argument[{idx}] (negative index)",
+                            inst.offset
+                        ));
                     }
-                    // Negative index: invalid argument write — skip.
+                    let n = idx as usize;
+                    if let Some(&slot) = locals.get(&format!("_argument{n}")) {
+                        // Inside a with-body: update the captured argument slot.
+                        fb.store(slot, value);
+                    } else {
+                        // +1 for _rt at param 0.
+                        let param_offset = 1
+                            + if ctx.has_self { 1 } else { 0 }
+                            + if ctx.has_other { 1 } else { 0 };
+                        let abs_idx = param_offset + n;
+                        if abs_idx >= fb.param_count() {
+                            return Err(format!(
+                                "{:#x}: write to argument[{n}], which the function does not declare",
+                                inst.offset
+                            ));
+                        }
+                        let param = fb.param(abs_idx);
+                        let ty = fb.fresh_var();
+                        let slot = fb.alloc(ty);
+                        fb.store(slot, param);
+                        fb.store(slot, value);
+                    }
                 } else {
-                    // Unknown index — fall back to setField
-                    let name_val = fb.const_string(&var_name);
-                    fb.call_named(
-                        "GameMaker.Instance.setField",
-                        &[rt_val, dim1, name_val, value],
-                        Type::Void,
-                    );
+                    return Err(format!(
+                        "{:#x}: write to argument[expr] (non-constant index) is not translated",
+                        inst.offset
+                    ));
                 }
             } else if var_ref.ref_type == 0 {
                 // In GMS1, dim2 encodes the scope for ref_type==0 array writes:
@@ -980,16 +956,19 @@ pub(super) fn translate_pop(
                         fb.store(slot, value);
                     } else {
                         let abs_idx = param_offset + arg_idx;
-                        if abs_idx < fb.param_count() {
-                            let param = fb.param(abs_idx);
-                            let ty = fb.fresh_var();
-                            let slot = fb.alloc(ty);
-                            fb.name_value(slot, var_name.clone());
-                            fb.store(slot, param);
-                            fb.store(slot, value);
-                            locals.insert(var_name, slot);
+                        if abs_idx >= fb.param_count() {
+                            return Err(format!(
+                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
+                                inst.offset
+                            ));
                         }
-                        // else: OOB (with-body uncaptured arg or invalid game code) — skip.
+                        let param = fb.param(abs_idx);
+                        let ty = fb.fresh_var();
+                        let slot = fb.alloc(ty);
+                        fb.name_value(slot, var_name.clone());
+                        fb.store(slot, param);
+                        fb.store(slot, value);
+                        locals.insert(var_name, slot);
                     }
                 } else if ctx.has_self {
                     let self_val = if let Some(&slot) = locals.get("__with_self__") {
@@ -1021,16 +1000,19 @@ pub(super) fn translate_pop(
                         fb.store(slot, value);
                     } else {
                         let abs_idx = param_offset + arg_idx;
-                        if abs_idx < fb.param_count() {
-                            let param = fb.param(abs_idx);
-                            let ty = fb.fresh_var();
-                            let slot = fb.alloc(ty);
-                            fb.name_value(slot, var_name.clone());
-                            fb.store(slot, param);
-                            fb.store(slot, value);
-                            locals.insert(var_name, slot);
+                        if abs_idx >= fb.param_count() {
+                            return Err(format!(
+                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
+                                inst.offset
+                            ));
                         }
-                        // else: OOB — skip.
+                        let param = fb.param(abs_idx);
+                        let ty = fb.fresh_var();
+                        let slot = fb.alloc(ty);
+                        fb.name_value(slot, var_name.clone());
+                        fb.store(slot, param);
+                        fb.store(slot, value);
+                        locals.insert(var_name, slot);
                     }
                 } else if ctx.has_self {
                     // Haxe-emitted `argument.field = ...` write on a struct
@@ -1057,16 +1039,20 @@ pub(super) fn translate_pop(
                             + if ctx.has_self { 1 } else { 0 }
                             + if ctx.has_other { 1 } else { 0 };
                         let abs_idx = param_offset + arg_idx;
-                        if abs_idx < fb.param_count() {
-                            let param = fb.param(abs_idx);
-                            let ty = fb.fresh_var();
-                            let slot = fb.alloc(ty);
-                            let name = format!("argument{arg_idx}");
-                            fb.name_value(slot, name.clone());
-                            fb.store(slot, param);
-                            fb.store(slot, value);
-                            locals.insert(name, slot);
+                        if abs_idx >= fb.param_count() {
+                            return Err(format!(
+                                "{:#x}: write to argument{arg_idx}, which the function does not declare",
+                                inst.offset
+                            ));
                         }
+                        let param = fb.param(abs_idx);
+                        let ty = fb.fresh_var();
+                        let slot = fb.alloc(ty);
+                        let name = format!("argument{arg_idx}");
+                        fb.name_value(slot, name.clone());
+                        fb.store(slot, param);
+                        fb.store(slot, value);
+                        locals.insert(name, slot);
                         return Ok(());
                     }
                 }
@@ -1125,36 +1111,39 @@ pub(super) fn translate_pop(
                 if var_name == "argument" {
                     // argument[N] = value → store to function parameter slot
                     if let Some(idx) = fb.try_get_const(target).and_then(const_as_i64) {
-                        if idx >= 0 {
-                            let n = idx as usize;
-                            // +1 for _rt at param 0.
-                            let param_offset = 1
-                                + if ctx.has_self { 1 } else { 0 }
-                                + if ctx.has_other { 1 } else { 0 };
-                            if let Some(&slot) = locals.get(&format!("_argument{n}")) {
-                                // Inside a with-body: update the captured argument slot.
-                                fb.store(slot, value);
-                            } else {
-                                let abs_idx = param_offset + n;
-                                if abs_idx < fb.param_count() {
-                                    let param = fb.param(abs_idx);
-                                    let ty = fb.fresh_var();
-                                    let slot = fb.alloc(ty);
-                                    fb.store(slot, param);
-                                    fb.store(slot, value);
-                                }
-                                // else: OOB — skip.
-                            }
+                        if idx < 0 {
+                            return Err(format!(
+                                "{:#x}: write to argument[{idx}] (negative index)",
+                                inst.offset
+                            ));
                         }
-                        // Negative index: invalid argument write — skip.
+                        let n = idx as usize;
+                        // +1 for _rt at param 0.
+                        let param_offset = 1
+                            + if ctx.has_self { 1 } else { 0 }
+                            + if ctx.has_other { 1 } else { 0 };
+                        if let Some(&slot) = locals.get(&format!("_argument{n}")) {
+                            // Inside a with-body: update the captured argument slot.
+                            fb.store(slot, value);
+                        } else {
+                            let abs_idx = param_offset + n;
+                            if abs_idx >= fb.param_count() {
+                                return Err(format!(
+                                    "{:#x}: write to argument[{n}], which the function does not declare",
+                                    inst.offset
+                                ));
+                            }
+                            let param = fb.param(abs_idx);
+                            let ty = fb.fresh_var();
+                            let slot = fb.alloc(ty);
+                            fb.store(slot, param);
+                            fb.store(slot, value);
+                        }
                     } else {
-                        // Unknown index — fall back to setField
-                        let name_val = fb.const_string(&var_name);
-                        fb.call_named(
-                            "GameMaker.Instance.setField",
-                            &[rt_val, target, name_val, value],
-                            Type::Void,
-                        );
+                        return Err(format!(
+                            "{:#x}: write to argument[expr] (non-constant index) is not translated",
+                            inst.offset
+                        ));
                     }
                 } else if ctx.has_self && target == self_param {
                     // Self-field write in struct method — use set_field for clean output.
@@ -1221,25 +1210,27 @@ pub(super) fn translate_pop(
                                 + if ctx.has_self { 1 } else { 0 }
                                 + if ctx.has_other { 1 } else { 0 };
                             let abs_idx = param_offset + arg_idx;
-                            if abs_idx < fb.param_count() {
-                                let param = fb.param(abs_idx);
-                                let ty = fb.fresh_var();
-                                let slot = fb.alloc(ty);
-                                let name = format!("argument{arg_idx}");
-                                fb.name_value(slot, name.clone());
-                                fb.store(slot, param);
-                                fb.store(slot, value);
-                                locals.insert(name, slot);
+                            if abs_idx >= fb.param_count() {
+                                return Err(format!(
+                                    "{:#x}: write to argument{arg_idx}, which the function does not declare",
+                                    inst.offset
+                                ));
                             }
+                            let param = fb.param(abs_idx);
+                            let ty = fb.fresh_var();
+                            let slot = fb.alloc(ty);
+                            let name = format!("argument{arg_idx}");
+                            fb.name_value(slot, name.clone());
+                            fb.store(slot, param);
+                            fb.store(slot, value);
+                            locals.insert(name, slot);
                             return Ok(());
                         }
                     }
-                    let name_val = fb.const_string(&var_name);
-                    fb.call_named(
-                        "GameMaker.Global.set",
-                        &[rt_val, name_val, value],
-                        Type::Void,
-                    );
+                    return Err(format!(
+                        "{:#x}: write to {var_name} with instance type {instance} is not translated",
+                        inst.offset
+                    ));
                 }
             }
         }

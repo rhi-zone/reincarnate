@@ -22,37 +22,6 @@ pub fn snake_to_pascal(s: &str) -> String {
     result
 }
 
-/// Convert `snake_case` to `camelCase`.
-///
-/// ```text
-/// "button_click" → "buttonClick"
-/// "dice"         → "dice"
-/// ```
-#[allow(dead_code)]
-pub fn snake_to_camel(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut capitalize_next = false;
-    let mut first = true;
-    for ch in s.chars() {
-        if ch == '_' {
-            if first {
-                // Leading underscores: preserve them as-is.
-                result.push('_');
-            } else {
-                capitalize_next = true;
-            }
-        } else if capitalize_next {
-            result.push(ch.to_ascii_uppercase());
-            capitalize_next = false;
-            first = false;
-        } else {
-            result.push(ch);
-            first = false;
-        }
-    }
-    result
-}
-
 /// Convert a GML object name to PascalCase, stripping the `obj_` prefix.
 ///
 /// ```text
@@ -98,15 +67,6 @@ mod tests {
         assert_eq!(snake_to_pascal("a_b_c"), "ABC");
         assert_eq!(snake_to_pascal("already"), "Already");
         assert_eq!(snake_to_pascal(""), "");
-    }
-
-    #[test]
-    fn test_snake_to_camel() {
-        assert_eq!(snake_to_camel("button_click"), "buttonClick");
-        assert_eq!(snake_to_camel("dice"), "dice");
-        assert_eq!(snake_to_camel("a_b_c"), "aBC");
-        assert_eq!(snake_to_camel("_private"), "_private");
-        assert_eq!(snake_to_camel(""), "");
     }
 
     #[test]

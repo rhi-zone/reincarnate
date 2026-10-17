@@ -37,7 +37,6 @@ pub fn register_runtime_bodies(module: &mut Module) {
         ],
         methods: vec![],
         class_ref: None,
-        inferred: false,
     });
     module
         .name_table
@@ -62,7 +61,6 @@ pub fn register_runtime_bodies(module: &mut Module) {
         }],
         methods: vec![],
         class_ref: None,
-        inferred: false,
     });
     module
         .name_table
@@ -89,7 +87,6 @@ pub fn register_runtime_bodies(module: &mut Module) {
         return_ty: Type::Int(32),
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     module.register_runtime("xorgen_next", xorgen_next_sig);
 
@@ -191,7 +188,6 @@ pub fn register_runtime_bodies(module: &mut Module) {
     attach_body_string_repeat(module);
     attach_body_string_replace(module);
     attach_body_string_hash_to_newline(module);
-    attach_body_string_trim(module);
     attach_body_array_length(module);
     attach_body_array_length_1d(module);
     attach_body_array_contains(module);
@@ -244,7 +240,6 @@ pub fn register_runtime_bodies(module: &mut Module) {
     attach_body_variable_struct_get_names(module);
     attach_body_variable_struct_set(module);
     attach_body_array_sort(module);
-    attach_body_array_unique(module);
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,26 +1708,6 @@ fn attach_body_string_hash_to_newline(module: &mut Module) {
 }
 
 // ---------------------------------------------------------------------------
-// string_trim(str: String, substr: Unknown) -> String
-//   GML: trims whitespace (optional 2nd param ignored for whitespace-trim form)
-//   JS: str.trim()
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_trim(module: &mut Module) {
-    module.attach_runtime_body(
-        "string_trim",
-        &[Type::String, Type::Value],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            b.param(1); // substr — unused in whitespace-trim form
-            let result = b.call_named("string_trim_str", &[s], Type::String);
-            b.ret(Some(result));
-        },
-    );
-}
-
-// ---------------------------------------------------------------------------
 // array_length(array: Array(Unknown)) -> Float(64)
 //   JS: arr.length
 // ---------------------------------------------------------------------------
@@ -2094,7 +2069,6 @@ fn attach_body_is_method(module: &mut Module) {
             return_ty: Type::Value,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         }));
         let result = b.type_check(x, fn_ty);
         b.ret(Some(result));
@@ -2743,7 +2717,6 @@ fn attach_body_point_in_triangle(module: &mut Module) {
         return_ty: Type::Bool,
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut b = make_builder(module, "point_in_triangle", sig);
 
@@ -2881,35 +2854,6 @@ fn attach_body_array_sort(module: &mut Module) {
 }
 
 // ---------------------------------------------------------------------------
-// array_unique(arr: Array<Unknown>, offset: Float64, length: Float64) -> Array<Unknown>
-// GML: returns a new array with duplicate values removed
-// JS emit: [...new Set(arr)]  (offset/length unused — runtime.ts doesn't implement them)
-// ---------------------------------------------------------------------------
-
-fn attach_body_array_unique(module: &mut Module) {
-    module.attach_runtime_body(
-        "array_unique",
-        &[
-            Type::Array(Box::new(Type::Value)),
-            Type::Float(64),
-            Type::Float(64),
-        ],
-        Type::Array(Box::new(Type::Value)),
-        |b| {
-            let arr = b.param(0);
-            // params 1 (offset) and 2 (length) are ignored —
-            // runtime.ts array_unique does not implement them.
-            let result = b.call_named(
-                "array_unique_arr",
-                &[arr],
-                Type::Array(Box::new(Type::Value)),
-            );
-            b.ret(Some(result));
-        },
-    );
-}
-
-// ---------------------------------------------------------------------------
 // variable_struct_get_names(struct: Unknown) -> Array<String>
 // JS emit: struct != null ? Object.keys(struct) : []
 // ---------------------------------------------------------------------------
@@ -2963,7 +2907,6 @@ fn attach_body_xorgen_next(module: &mut Module, xorgen_type_id: TypeId) {
         return_ty: Type::Int(32),
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut b = make_builder(module, "xorgen_next", sig);
 
@@ -3055,7 +2998,6 @@ fn attach_body_random(module: &mut Module, xorgen_type_id: TypeId, math_state_ty
         return_ty: Type::Float(64),
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut b = make_builder(module, "random", sig);
 
@@ -3100,7 +3042,6 @@ fn attach_body_random_range(module: &mut Module) {
         return_ty: Type::Float(64),
         defaults: vec![],
         has_rest_param: false,
-        param_lower_bounds: vec![],
     };
     let mut b = make_builder(module, "random_range", sig);
 

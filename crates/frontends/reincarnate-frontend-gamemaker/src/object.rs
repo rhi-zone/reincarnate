@@ -33,20 +33,22 @@ pub fn translate_objects(
 ) -> Result<(usize, usize), String> {
     let objt = dw.objt().map_err(|e| e.to_string())?;
     let mut translated = 0;
-    let mut errors = 0;
 
     // Pre-intern ClassRef TypeIds for all object names so translators can emit
     // correct Type::ClassRef(TypeId) for Break -11 (GMS2.3+ pushref) instructions.
-    let classref_types: HashMap<String, TypeId> = obj_names
-        .iter()
-        .filter_map(|name| {
-            if let Type::ClassRef(id) = mb.intern_type_classref(name) {
-                Some((name.clone(), id))
-            } else {
-                None
+    let mut classref_types: HashMap<String, TypeId> = HashMap::new();
+    for name in obj_names {
+        match mb.intern_type_classref(name) {
+            Type::ClassRef(id) => {
+                classref_types.insert(name.clone(), id);
             }
-        })
-        .collect();
+            other => {
+                return Err(format!(
+                    "interning the class reference of object {name} produced {other:?}, not a ClassRef"
+                ));
+            }
+        }
+    }
 
     // Pre-intern Instance TypeIds for all object names so translators can type
     // self/with-body parameters as Type::Instance(TypeId).
@@ -106,25 +108,33 @@ pub fn translate_objects(
         for (event_type_idx, event_entries) in obj.events.iter().enumerate() {
             for event in event_entries {
                 for action in &event.actions {
-                    let code_idx = action.code_id as usize;
-                    if code_idx >= code.entries.len() {
+                    // 0xFFFFFFFF (-1) is the action's "no code" CODE index: the event has
+                    // no code to translate.
+                    if action.code_id == u32::MAX {
                         continue;
                     }
-                    let bytecode = match code.entry_bytecode(code_idx, dw.data()) {
-                        Some(bc) => bc,
-                        None => continue,
-                    };
-
-                    let event_name = make_event_name(event_type_idx, event.subtype, obj_names);
+                    let code_idx = action.code_id as usize;
+                    let event_name = make_event_name(event_type_idx, event.subtype)
+                        .map_err(|e| format!("{obj_name}: {e}"))?;
                     let func_name = format!("{obj_name}::{event_name}");
-
-                    let code_entry = &code.entries[code_idx];
-                    let code_name = dw.resolve_string(code_entry.name).unwrap_or_default();
+                    let code_entry = code.entries.get(code_idx).ok_or_else(|| {
+                        format!(
+                            "{func_name}: event action references CODE entry {code_idx}, but the CODE chunk has {} entries",
+                            code.entries.len()
+                        )
+                    })?;
+                    let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
+                        format!("{func_name}: CODE entry {code_idx} lies outside the file")
+                    })?;
+                    let code_name = dw
+                        .resolve_string(code_entry.name)
+                        .map_err(|e| format!("{func_name}: CODE entry name: {e}"))?;
                     let locals = code_locals_map.get(&code_name).copied();
 
                     let is_collision = event_type_idx == event_type::COLLISION;
 
-                    let local_names = crate::resolve_local_names(locals, dw.data());
+                    let local_names = crate::resolve_local_names(locals, dw.data())
+                        .map_err(|e| format!("{func_name}: {e}"))?;
                     let ctx = TranslateCtx {
                         function_names,
                         asset_ref_names,
@@ -140,12 +150,12 @@ pub fn translate_objects(
                         obj_names,
                         class_name: Some(obj_name),
                         self_object_index: Some(obj_idx),
-                        ancestor_indices: build_ancestor_chain(&objt.objects, obj_idx),
+                        ancestor_indices: build_ancestor_chain(&objt.objects, obj_idx)
+                            .map_err(|e| format!("{obj_name}: {e}"))?,
                         script_names,
                         // Event handlers: GML runtime discards return value entirely.
                         is_event_handler: true,
                         is_with_body: false,
-                        with_body_has_return: false,
                         bytecode_version: bc_version,
                         classref_types: &classref_types,
                         instance_types: &instance_types,
@@ -161,9 +171,8 @@ pub fn translate_objects(
                         Ok((mut func, extra_funcs)) => {
                             func.namespace = ns.clone();
                             func.class = Some(obj_name.clone());
-                            // Create events initialize instance fields and are treated as
-                            // constructors for struct inference. All other event handlers
-                            // are instance methods.
+                            // Create events initialize instance fields and are
+                            // constructors. All other event handlers are instance methods.
                             func.method_kind = if event_type_idx == event_type::CREATE {
                                 MethodKind::Constructor
                             } else {
@@ -184,8 +193,7 @@ pub fn translate_objects(
                             translated += 1;
                         }
                         Err(e) => {
-                            eprintln!("[gamemaker] error translating {func_name}: {e}");
-                            errors += 1;
+                            return Err(format!("{func_name}: {e}"));
                         }
                     }
                 }
@@ -193,7 +201,9 @@ pub fn translate_objects(
         }
 
         // Resolve parent object. Root objects extend GMLObject.
-        let super_class = resolve_parent(obj, obj_names).or_else(|| Some("GMLObject".into()));
+        let super_class = resolve_parent(obj, obj_names)
+            .map_err(|e| format!("{obj_name}: {e}"))?
+            .or_else(|| Some("GMLObject".into()));
 
         mb.add_class(ClassDef {
             name: obj_name.clone(),
@@ -208,25 +218,29 @@ pub fn translate_objects(
             abstract_members: Vec::new(),
             is_dynamic: false,
             zero_initialized: false,
-            needs_index_signature: false,
         });
     }
 
-    Ok((translated, errors))
+    Ok((translated, 0))
 }
 
 /// Resolve parent object index to a name.
-fn resolve_parent(obj: &ObjectEntry, obj_names: &[String]) -> Option<String> {
+fn resolve_parent(obj: &ObjectEntry, obj_names: &[String]) -> Result<Option<String>, String> {
     // parent_index < 0 means no parent (-100 in most GameMaker versions).
     if obj.parent_index < 0 {
-        return None;
+        return Ok(None);
     }
     let idx = obj.parent_index as usize;
-    obj_names.get(idx).cloned()
+    obj_names.get(idx).cloned().map(Some).ok_or_else(|| {
+        format!(
+            "parent object index {idx} is out of range ({} objects)",
+            obj_names.len()
+        )
+    })
 }
 
 /// Walk the parent chain collecting all ancestor object indices.
-fn build_ancestor_chain(objs: &[ObjectEntry], obj_idx: usize) -> HashSet<usize> {
+fn build_ancestor_chain(objs: &[ObjectEntry], obj_idx: usize) -> Result<HashSet<usize>, String> {
     let mut ancestors = HashSet::new();
     let mut current = obj_idx;
     loop {
@@ -235,12 +249,18 @@ fn build_ancestor_chain(objs: &[ObjectEntry], obj_idx: usize) -> HashSet<usize> 
             break;
         }
         let parent_idx = parent as usize;
-        if parent_idx >= objs.len() || !ancestors.insert(parent_idx) {
-            break; // Out of bounds or cycle detected
+        if parent_idx >= objs.len() {
+            return Err(format!(
+                "parent object index {parent_idx} is out of range ({} objects)",
+                objs.len()
+            ));
+        }
+        if !ancestors.insert(parent_idx) {
+            return Err(format!("parent chain of object {obj_idx} is cyclic"));
         }
         current = parent_idx;
     }
-    ancestors
+    Ok(ancestors)
 }
 
 /// Produce an event handler name that matches the runtime dispatch convention.
@@ -256,8 +276,13 @@ fn build_ancestor_chain(objs: &[ObjectEntry], obj_idx: usize) -> HashSet<usize> 
 /// - Draw variants: `drawgui`, `drawbegin`, `drawend`, etc.
 /// - Mouse: `mouseenter`, `mouseleave`
 /// - Other: `roomstart`, `roomend`, `gamestart`, `gameend`, etc.
-fn make_event_name(event_type_idx: usize, subtype: u32, _obj_names: &[String]) -> String {
-    match event_type_idx {
+///
+/// An event type or subtype with no name in the runtime's dispatch convention
+/// cannot be dispatched, so it is an error.
+fn make_event_name(event_type_idx: usize, subtype: u32) -> Result<String, String> {
+    let unmapped =
+        || format!("event type {event_type_idx} subtype {subtype} has no runtime handler name");
+    Ok(match event_type_idx {
         event_type::CREATE => "create".into(),
         event_type::DESTROY => "destroy".into(),
         event_type::ALARM => format!("alarm{subtype}"),
@@ -265,12 +290,12 @@ fn make_event_name(event_type_idx: usize, subtype: u32, _obj_names: &[String]) -
             0 => "step".into(),
             1 => "beginstep".into(),
             2 => "endstep".into(),
-            _ => format!("step{subtype}"),
+            _ => return Err(unmapped()),
         },
         event_type::COLLISION => format!("collision{subtype}"),
         event_type::KEYBOARD => format!("keyboard{subtype}"),
-        event_type::MOUSE => mouse_event_name(subtype),
-        event_type::OTHER => other_event_name(subtype),
+        event_type::MOUSE => mouse_event_name(subtype).ok_or_else(unmapped)?,
+        event_type::OTHER => other_event_name(subtype).ok_or_else(unmapped)?,
         event_type::DRAW => match subtype {
             0 => "draw".into(),
             64 => "drawgui".into(),
@@ -281,18 +306,18 @@ fn make_event_name(event_type_idx: usize, subtype: u32, _obj_names: &[String]) -
             75 => "drawguiend".into(),
             76 => "drawpre".into(),
             77 => "drawpost".into(),
-            _ => format!("draw{subtype}"),
+            _ => return Err(unmapped()),
         },
         event_type::KEY_PRESS => format!("keypress{subtype}"),
         event_type::KEY_RELEASE => format!("keyrelease{subtype}"),
         event_type::TRIGGER => format!("trigger{subtype}"),
-        _ => format!("event{event_type_idx}_{subtype}"),
-    }
+        _ => return Err(unmapped()),
+    })
 }
 
 /// Map mouse event subtypes to runtime-compatible method names.
-fn mouse_event_name(subtype: u32) -> String {
-    match subtype {
+fn mouse_event_name(subtype: u32) -> Option<String> {
+    Some(match subtype {
         0 => "mouseleftbutton".into(),
         1 => "mouserightbutton".into(),
         2 => "mousemiddlebutton".into(),
@@ -314,13 +339,13 @@ fn mouse_event_name(subtype: u32) -> String {
         66 => "globalleftreleased".into(),
         67 => "globalrightreleased".into(),
         68 => "globalmiddlereleased".into(),
-        _ => format!("mouse{subtype}"),
-    }
+        _ => return None,
+    })
 }
 
 /// Map "Other" event subtypes to runtime-compatible method names.
-fn other_event_name(subtype: u32) -> String {
-    match subtype {
+fn other_event_name(subtype: u32) -> Option<String> {
+    Some(match subtype {
         0 => "outsideroom".into(),
         1 => "intersectboundary".into(),
         2 => "gamestart".into(),
@@ -350,6 +375,6 @@ fn other_event_name(subtype: u32) -> String {
         73 => "asyncaudiorecording".into(),
         74 => "asyncaudioplayback".into(),
         75 => "asyncsystem".into(),
-        _ => format!("other{subtype}"),
-    }
+        _ => return None,
+    })
 }

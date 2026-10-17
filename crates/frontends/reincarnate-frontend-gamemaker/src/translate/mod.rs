@@ -24,8 +24,8 @@ use ops::translate_instruction;
 use switch::detect_switches;
 use with_body::{
     find_all_with_indices, find_classref_with_indices, find_self_with_indices, find_with_ranges,
-    has_exit_popenv, scan_body_argument_indices, scan_body_local_names, scan_body_uses_other,
-    translate_with_body, WithBodyCtx,
+    scan_body_argument_indices, scan_body_local_names, scan_body_uses_other, translate_with_body,
+    WithBodyCtx,
 };
 
 /// Context for translating a single code entry.
@@ -78,15 +78,8 @@ pub struct TranslateCtx<'a> {
     /// must not have this set.
     pub is_event_handler: bool,
     /// True when translating a with-body closure (extracted from a PushEnv/PopEnv pair).
-    /// In this context, a PopEnv instruction is an early-exit signal — the outer with-loop
-    /// is managed by `withInstances`, so we do NOT emit `withEnd()` for PopEnv.
+    /// The with-loop is managed by `withInstances`.
     pub is_with_body: bool,
-    /// True when the with-body closure uses the "return X inside with" pattern
-    /// (the closure has a sentinel-offset exit PopEnv as its *sole* exit path).
-    /// When set, sentinel-offset PopEnv inside the closure falls through to the
-    /// continuation block (which loads the return value and emits `return v`)
-    /// instead of emitting `return void`.
-    pub with_body_has_return: bool,
     /// Bytecode version from GEN8. Used to guard version-specific behaviours
     /// (GMS2.3+ Break signals, Dup swap-mode encoding, etc.).
     pub bytecode_version: datawin::BytecodeVersion,
@@ -139,11 +132,8 @@ pub struct TranslateCtx<'a> {
     /// Used to bound the `@@NewGMLObject@@` constructor-reference resolution
     /// (ops.rs) to genuine GMS2.3+ constructors: GameMaker also allows `new`
     /// on an ordinary, non-`constructor`-flagged script function (it runs the
-    /// function body with `self` bound to a fresh struct), but such a
-    /// function is emitted as a plain TS function, not a class — resolving
-    /// its reference the same way as a real constructor would produce a
-    /// `new <function>(...)` TypeScript can't type-check. Names not in this
-    /// set keep the existing `new GMLObject()` fallback.
+    /// function body with `self` bound to a fresh struct), which is not
+    /// translated. A name not in this set is an error.
     pub gms23_constructor_names: &'a HashSet<String>,
 }
 
@@ -170,26 +160,22 @@ pub fn translate_code_entry(
     let instructions = cfg::filter_reachable(&all_instructions);
 
     // Pre-detect with-block ranges so we can exclude their blocks from the outer CFG.
-    let with_ranges = find_with_ranges(&instructions);
+    let with_ranges = find_with_ranges(&instructions)?;
     let self_with_indices = find_self_with_indices(&instructions, &with_ranges);
     let all_with_indices = find_all_with_indices(&instructions, &with_ranges);
 
     // Pass 1 & 2: Create IR blocks, excluding with-body offsets.
     // Old-style scripts may use argumentN without declaring parameters —
     // scan for implicit argument references to determine true arg count.
-    let scan = scan_implicit_args(&instructions, ctx);
+    let scan = scan_implicit_args(&instructions, ctx)?;
     let effective_arg_count = ctx.arg_count.max(scan.count).max(scan.global_arg_count);
     let global_arg_count = scan.global_arg_count;
     let mut sig = build_signature_with_args(ctx, effective_arg_count);
     // Scripts that read `argument_count` or use `argument[dynamic_idx]` are truly
-    // variadic — they accept any number of arguments at the call site.  Emit a
-    // rest parameter `...args: any[]` so TypeScript call sites are not flagged for
-    // passing extra arguments.
+    // variadic — they accept any number of arguments at the call site, so they
+    // take a rest parameter. The source does not type the elements.
     if scan.uses_dynamic_args {
-        // Mark as variadic with a rest param.  Type-appropriate defaults for the
-        // fixed argument params are set later by GmlDefaultArgRecovery (which runs
-        // post-inference and can match defaults to narrowed param types).
-        sig.params.push(Type::Array(Box::new(Type::Value)));
+        sig.params.push(Type::Array(Box::new(Type::fresh_var())));
         sig.defaults.push(None);
         sig.has_rest_param = true;
     }
@@ -276,6 +262,7 @@ pub fn translate_code_entry(
         &mut extra_funcs,
         global_arg_count,
         rt_val,
+        None,
     )?;
 
     if !terminated {
@@ -298,45 +285,21 @@ fn build_signature(ctx: &TranslateCtx) -> FunctionSig {
 }
 
 fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig {
-    // Returns Type::Value for unresolved parameter types.  The constraint
-    // solver treats Unknown on non-parameter values as a free inference target
-    // and will resolve it from call-site constraints.
-    let fresh = || Type::Value;
-
     let mut params = Vec::new();
     let mut defaults = Vec::new();
-    let mut param_lower_bounds: Vec<Option<Type>> = Vec::new();
 
     // Param 0: explicit _rt: GameRuntime handle for all GML-translated functions.
     params.push(ctx.rt_ty.clone());
     defaults.push(None);
-    param_lower_bounds.push(None);
 
     if ctx.has_self {
-        // Use the declared class type if available; fall back to GMLObject so
-        // that script functions (class_name = None) get a typed self rather
-        // than unknown, enabling property access type-checking.
-        if let Some(type_id) = ctx
+        // A class script's `self` is the declared class. An ownerless script has
+        // no declared `self` type: the source does not type it, so it is untyped.
+        let self_ty = ctx
             .class_name
             .and_then(|name| ctx.instance_types.get(name).copied())
-        {
-            // Class script: concrete type known — no lower bound needed.
-            params.push(Type::Instance(type_id));
-            param_lower_bounds.push(None);
-        } else {
-            // Ownerless script (class_name = None): `self` is a solvable
-            // inference placeholder, not a genuinely-dynamic value. Spell it as a
-            // free inference var (the same variant `fresh_var()` yields) so the
-            // collector keeps the param var free: call sites then seed its
-            // receiver type and a single consistent caller narrows it to that
-            // concrete type. If no call site narrows it, the post-fixpoint
-            // lower-bound step binds the `Instance(GMLObject)` fallback floor.
-            // `Type::Value` would be concrete here, pre-binding the var and
-            // blocking both the call-site seeding and the lower-bound fallback —
-            // yielding a raw `self: unknown`.
-            params.push(Type::fresh_var());
-            param_lower_bounds.push(Some(Type::Instance(ctx.gml_object_type_id)));
-        }
+            .map_or_else(Type::fresh_var, Type::Instance);
+        params.push(self_ty);
         defaults.push(None);
     }
     if ctx.has_other {
@@ -344,26 +307,23 @@ fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig 
         let other_ty = Type::Instance(ctx.gml_object_type_id);
         params.push(other_ty);
         defaults.push(None);
-        param_lower_bounds.push(None);
     }
+    // GML scripts do not type their arguments or return value.
     for _ in 0..arg_count {
-        params.push(fresh());
+        params.push(Type::fresh_var());
         defaults.push(None);
-        param_lower_bounds.push(None);
     }
     // Event handlers are fire-and-forget: the GML runtime discards their return
-    // value.  Declaring the return type as Void lets the constraint solver keep
-    // it Void even when the body contains `return 0;` (early-exit idiom).
+    // value, so their return type is `Void`.
     let return_ty = if ctx.is_event_handler {
         Type::Void
     } else {
-        fresh()
+        Type::fresh_var()
     };
     FunctionSig {
         params,
         defaults,
         return_ty,
-        param_lower_bounds,
         ..Default::default()
     }
 }
@@ -381,9 +341,7 @@ struct ImplicitArgScan {
     count: u16,
     /// True when the script uses dynamic argument access: reads `argument_count`
     /// (to determine how many args were passed at runtime) or reads `argument[N]`
-    /// with a non-constant index. Scripts with dynamic argument access must be
-    /// emitted with a rest parameter (`...args: any[]`) so TypeScript call sites
-    /// can pass any number of arguments without TS2554 errors.
+    /// with a non-constant index. Such scripts take a rest parameter.
     uses_dynamic_args: bool,
     /// Number of arguments detected via `InstanceType::Global` references to
     /// `argumentN` variables.  In GMS2.3+, the VM copies call-stack arguments
@@ -402,7 +360,10 @@ struct ImplicitArgScan {
 ///
 /// Also detects dynamic argument access patterns (`argument_count` reads or
 /// `argument[N]` with a non-constant index) which require a rest parameter.
-fn scan_implicit_args(instructions: &[Instruction], ctx: &TranslateCtx) -> ImplicitArgScan {
+fn scan_implicit_args(
+    instructions: &[Instruction],
+    ctx: &TranslateCtx,
+) -> Result<ImplicitArgScan, String> {
     let mut max_idx: Option<usize> = None;
     let mut global_max_idx: Option<usize> = None;
     let mut uses_dynamic_args = false;
@@ -410,7 +371,7 @@ fn scan_implicit_args(instructions: &[Instruction], ctx: &TranslateCtx) -> Impli
         if let Operand::Variable { var_ref, instance } = &inst.operand {
             let it = InstanceType::from_i16(*instance);
             if matches!(it, Some(InstanceType::Own) | Some(InstanceType::Builtin)) {
-                let name = resolve_variable_name(inst, ctx);
+                let name = resolve_variable_name(inst, ctx)?;
                 if let Some(idx) = parse_argument_index(&name) {
                     max_idx = Some(max_idx.map_or(idx, |m: usize| m.max(idx)));
                 } else if name == "argument_count" {
@@ -424,14 +385,14 @@ fn scan_implicit_args(instructions: &[Instruction], ctx: &TranslateCtx) -> Impli
                 // argument references within struct/constructor functions.
                 // Detect these so we can rewrite them to formal parameters in
                 // the translation loop.
-                let name = resolve_variable_name(inst, ctx);
+                let name = resolve_variable_name(inst, ctx)?;
                 if let Some(idx) = parse_argument_index(&name) {
                     global_max_idx = Some(global_max_idx.map_or(idx, |m: usize| m.max(idx)));
                 } else if name == "argument_count" {
                     uses_dynamic_args = true;
                 }
             } else if matches!(it, Some(InstanceType::Stacktop)) {
-                let name = resolve_variable_name(inst, ctx);
+                let name = resolve_variable_name(inst, ctx)?;
                 if name == "argument" {
                     if let Some(idx) = preceding_const_int(instructions, i) {
                         // argument[N] pattern (GMS2): preceding instruction pushes the index.
@@ -443,7 +404,7 @@ fn scan_implicit_args(instructions: &[Instruction], ctx: &TranslateCtx) -> Impli
                     }
                 }
             } else if is_2d_array_access(var_ref, *instance) {
-                let name = resolve_variable_name(inst, ctx);
+                let name = resolve_variable_name(inst, ctx)?;
                 if name == "argument" {
                     // argument[N] pattern (GM:S): 2D array access, dim2 is the index.
                     // Pattern: pushi -1, pushi N, push/pop [obj].argument
@@ -459,11 +420,11 @@ fn scan_implicit_args(instructions: &[Instruction], ctx: &TranslateCtx) -> Impli
             }
         }
     }
-    ImplicitArgScan {
+    Ok(ImplicitArgScan {
         count: max_idx.map_or(0, |m| (m + 1) as u16),
         uses_dynamic_args,
         global_arg_count: global_max_idx.map_or(0, |m| (m + 1) as u16),
-    }
+    })
 }
 
 /// Extract a constant integer from the instruction preceding `idx`, if any.
@@ -517,15 +478,21 @@ fn build_empty_function(name: &str, ctx: &TranslateCtx) -> Result<Function, Stri
 ///
 /// The variable operand word is at `inst.offset + 4` within the code entry's bytecode.
 /// We compute the absolute file address and look it up in the pre-built reference map.
-fn resolve_variable_name(inst: &Instruction, ctx: &TranslateCtx) -> String {
+///
+/// A variable operand the VARI chunk does not resolve is a decoding error.
+fn resolve_variable_name(inst: &Instruction, ctx: &TranslateCtx) -> Result<String, String> {
     // first_address points to the instruction word; lookup by instruction address.
     let abs_addr = ctx.bytecode_offset + inst.offset;
-    if let Some(&vari_idx) = ctx.vari_ref_map.get(&abs_addr) {
-        if vari_idx < ctx.variables.len() {
-            return ctx.variables[vari_idx].0.clone();
-        }
-    }
-    format!("var_unknown_{:x}", inst.offset)
+    ctx.vari_ref_map
+        .get(&abs_addr)
+        .and_then(|&vari_idx| ctx.variables.get(vari_idx))
+        .map(|(name, _)| name.clone())
+        .ok_or_else(|| {
+            format!(
+                "{:#x}: {:?} variable operand does not resolve through the VARI chunk",
+                inst.offset, inst.opcode
+            )
+        })
 }
 
 /// Map GML DataType to IR Type.
@@ -533,15 +500,24 @@ fn resolve_variable_name(inst: &Instruction, ctx: &TranslateCtx) -> String {
 /// `Int32` maps to `Float(64)` because GML's single numeric type is Real
 /// (Float64) at source level. The VM uses Int32 opcodes internally, but at
 /// source semantics those values are all Reals.
-fn datatype_to_ir_type(dt: DataType, fb: &mut FunctionBuilder) -> Type {
+///
+/// A raw type tag that is not a GML data type is a decoding error.
+fn datatype_to_ir_type(
+    dt: DataType,
+    inst: &Instruction,
+    fb: &mut FunctionBuilder,
+) -> Result<Type, String> {
     match dt {
-        DataType::Double | DataType::Int32 | DataType::Int16 => Type::Float(64),
-        DataType::Float => Type::Float(32),
-        DataType::Int64 => Type::Int(64),
-        DataType::Bool => Type::Bool,
-        DataType::String => Type::String,
-        DataType::Variable => fb.fresh_var(),
-        _ => Type::Value,
+        DataType::Double | DataType::Int32 | DataType::Int16 => Ok(Type::Float(64)),
+        DataType::Float => Ok(Type::Float(32)),
+        DataType::Int64 => Ok(Type::Int(64)),
+        DataType::Bool => Ok(Type::Bool),
+        DataType::String => Ok(Type::String),
+        DataType::Variable => Ok(fb.fresh_var()),
+        DataType::Raw(tag) => Err(format!(
+            "{:#x}: {:?} has unknown data type tag {tag:#x}",
+            inst.offset, inst.opcode
+        )),
     }
 }
 
@@ -748,7 +724,15 @@ fn run_translation_loop(
     extra_funcs: &mut Vec<Function>,
     global_arg_count: u16,
     rt_val: ValueId,
+    with_exit_offset: Option<usize>,
 ) -> Result<bool, String> {
+    // Loop-back PopEnv of every inlined self-with (`with (self)`): the body runs
+    // once, so the PopEnv falls through to the code after the with-block.
+    let self_with_popenvs: HashSet<usize> = with_ranges
+        .iter()
+        .filter(|(pushenv_idx, _)| self_with_indices.contains(pushenv_idx))
+        .map(|(_, &popenv_idx)| popenv_idx)
+        .collect();
     let mut stack: Vec<ValueId> = Vec::new();
     // Track GML type sizes (in 4-byte units) for each value on the stack.
     // Used by Dup to compute correct item count when items have different sizes
@@ -854,7 +838,15 @@ fn run_translation_loop(
                     let body_entry_block = *block_map.get(&body_entry_off).ok_or_else(|| {
                         format!("{func_name}: no block at all-with body entry {body_entry_off:#x}")
                     })?;
-                    let loop_exit_off = instructions[popenv_idx + 1].offset;
+                    let loop_exit_off = instructions
+                        .get(popenv_idx + 1)
+                        .ok_or_else(|| {
+                            format!(
+                                "{func_name}: with-block loop at {:#x} is the last code of the entry",
+                                inst.offset
+                            )
+                        })?
+                        .offset;
                     let loop_exit_block = *block_map.get(&loop_exit_off).ok_or_else(|| {
                         format!("{func_name}: no block at all-with loop exit {loop_exit_off:#x}")
                     })?;
@@ -924,23 +916,36 @@ fn run_translation_loop(
                             "{func_name}: no block at classref-with body entry {body_entry_off:#x}"
                         )
                     })?;
-                    let loop_exit_off = instructions[popenv_idx + 1].offset;
+                    let loop_exit_off = instructions
+                        .get(popenv_idx + 1)
+                        .ok_or_else(|| {
+                            format!(
+                                "{func_name}: with-block loop at {:#x} is the last code of the entry",
+                                inst.offset
+                            )
+                        })?
+                        .offset;
                     let loop_exit_block = *block_map.get(&loop_exit_off).ok_or_else(|| {
                         format!(
                             "{func_name}: no block at classref-with loop exit {loop_exit_off:#x}"
                         )
                     })?;
 
-                    // Look up the TypeId for the target class so we can type the loop variable.
-                    let self_ty = if let Some(class_name) = obj_ref_values.get(&target_obj) {
-                        ctx.classref_types
-                            .get(class_name.as_str())
-                            .copied()
-                            .map(Type::Instance)
-                            .unwrap_or_else(|| Type::Instance(ctx.gml_object_type_id))
-                    } else {
-                        Type::Instance(ctx.gml_object_type_id)
-                    };
+                    // The loop variable is an instance of the with-target's class.
+                    let class_name = obj_ref_values.get(&target_obj).ok_or_else(|| {
+                        format!(
+                            "{func_name}: with-target of the PushEnv at {:#x} is not an object reference",
+                            inst.offset
+                        )
+                    })?;
+                    let self_ty = ctx
+                        .classref_types
+                        .get(class_name.as_str())
+                        .copied()
+                        .map(Type::Instance)
+                        .ok_or_else(|| {
+                            format!("{func_name}: with-target class {class_name} is not in OBJT")
+                        })?;
 
                     // Emit pre-loop setup.
                     let instances_ty = fb.fresh_var();
@@ -998,7 +1003,7 @@ fn run_translation_loop(
                 let body_insts = &instructions[inst_idx + 1..popenv_idx];
 
                 // Determine which outer locals the body needs to capture.
-                let scanned_names = scan_body_local_names(body_insts, ctx, locals);
+                let scanned_names = scan_body_local_names(body_insts, ctx, locals)?;
                 // If the outer context has a self and the body accesses `other`, capture
                 // the outer self as _other (prepended so it becomes the first capture param).
                 let has_outer_self = ctx.has_self && scan_body_uses_other(body_insts, ctx);
@@ -1019,7 +1024,7 @@ fn run_translation_loop(
                 // +1 for _rt param 0; then +has_self + has_other for the GML params.
                 let outer_arg_offset =
                     1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                for n in scan_body_argument_indices(body_insts, ctx) {
+                for n in scan_body_argument_indices(body_insts, ctx)? {
                     let captured_key = format!("_argument{n}");
                     // In a nested with-body, the outer argument is already in
                     // locals as `_argumentN` (an alloc slot).  Load from there.
@@ -1030,10 +1035,14 @@ fn run_translation_loop(
                     } else {
                         // Top-level: argument is a formal param of the outer function.
                         let outer_idx = outer_arg_offset + n;
-                        if outer_idx < fb.param_count() {
-                            captured_names.push(captured_key);
-                            capture_vals.push(fb.param(outer_idx));
+                        if outer_idx >= fb.param_count() {
+                            return Err(format!(
+                                "{func_name}: with-body at {:#x} reads argument{n}, which the enclosing function does not declare",
+                                inst.offset
+                            ));
                         }
+                        captured_names.push(captured_key);
+                        capture_vals.push(fb.param(outer_idx));
                     }
                 }
                 for name in &scanned_names {
@@ -1070,22 +1079,13 @@ fn run_translation_loop(
                             // `with (self)` — type `_self` as the enclosing class.
                             instance_class = ctx.class_name;
                         }
-                        Some(-3) | Some(-4) => {
-                            // `-3 = all`: any instance. Type `_self` as GMLObject (the
-                            //   universal base). Field accesses will TS2339 correctly —
-                            //   that's the honest shape of "any instance".
-                            // `-4 = noone`: block is unreachable at runtime but still has
-                            //   to type-check. GMLObject is safe without requiring new ops.
+                        Some(-3) => {
+                            // `-3 = all`: any instance, whose common base is GMLObject.
                             instance_class = Some("GMLObject");
                         }
                         _ => {}
                     }
                 }
-
-                // Detect "return X inside with" pattern: an exit PopEnv with sentinel
-                // branch offset exists in body_insts. In this case the closure should
-                // return Unknown and the outer function should return withInstances(…).
-                let has_return_in_with = has_exit_popenv(body_insts);
 
                 // Build the inner closure function (may recursively extract nested withs).
                 let inner_name = format!("{func_name}_with_{:04x}", inst.offset);
@@ -1097,55 +1097,52 @@ fn run_translation_loop(
                         captured_names: &captured_names,
                         has_outer_self,
                         instance_class,
-                        has_return_in_with,
+                        exit_offset: instructions[popenv_idx].offset,
                     },
                     extra_funcs,
-                    rt_val,
                 )?;
                 extra_funcs.push(inner_func);
 
                 // Emit: withInstances(target, closure).
-                // When the closure uses "return X inside with", type the call as Unknown
-                // so the outer function can propagate the return value.
                 let closure_ty = fb.fresh_var();
                 let closure_val = fb.make_closure(&inner_name, &capture_vals, closure_ty);
-                let with_return_ty = if has_return_in_with {
-                    fb.fresh_var()
-                } else {
-                    Type::Void
-                };
-                let with_result = fb.call_named(
+                fb.call_named(
                     "GameMaker.Instance.withInstances",
                     &[rt_val, target_obj, closure_val],
-                    with_return_ty,
+                    Type::Void,
                 );
 
-                if has_return_in_with {
-                    // The closure returns the with-body's return value; propagate it.
-                    fb.ret(Some(with_result));
+                // Branch unconditionally to the post-with block; running off the
+                // end of the code after the with-block ends the function.
+                let post_with_idx = popenv_idx + 1;
+                if post_with_idx < instructions.len() {
+                    let post_with_off = instructions[post_with_idx].offset;
+                    let fall_block = block_map.get(&post_with_off).copied().ok_or_else(|| {
+                        format!("{func_name}: no block at post-with offset {post_with_off:#x}")
+                    })?;
+                    let depth = block_entry_depths.get(&post_with_off).copied().unwrap_or(0);
+                    let args = get_branch_args(&stack, depth);
+                    fb.br(fall_block, &args);
                 } else {
-                    // Branch unconditionally to the post-with block.
-                    let post_with_idx = popenv_idx + 1;
-                    if post_with_idx < instructions.len() {
-                        let post_with_off = instructions[post_with_idx].offset;
-                        let fall_block =
-                            block_map.get(&post_with_off).copied().ok_or_else(|| {
-                                format!(
-                                    "{func_name}: no block at post-with offset {post_with_off:#x}"
-                                )
-                            })?;
-                        let depth = block_entry_depths.get(&post_with_off).copied().unwrap_or(0);
-                        let args = get_branch_args(&stack, depth);
-                        fb.br(fall_block, &args);
-                    } else {
-                        fb.ret(None);
-                    }
+                    fb.ret(None);
                 }
                 terminated = true;
                 // Skip the body instructions and the PopEnv; resume after PopEnv.
                 skip_until = Some(popenv_idx + 1);
                 continue;
             }
+        }
+
+        // Loop-back PopEnv of an inlined self-with: fall through.
+        if inst.opcode == Opcode::PopEnv && self_with_popenvs.contains(&inst_idx) {
+            let (fall_off, fall) = resolve_fallthrough(instructions, inst_idx, block_map)?;
+            let args = get_branch_args(
+                &stack,
+                block_entry_depths.get(&fall_off).copied().unwrap_or(0),
+            );
+            fb.br(fall, &args);
+            terminated = true;
+            continue;
         }
 
         // Phase C: intercept the back-edge PopEnv for all-with loops.
@@ -1204,6 +1201,7 @@ fn run_translation_loop(
             &mut obj_ref_values,
             &mut global_scope_on_stack,
             rt_val,
+            with_exit_offset,
         )?;
     }
 
