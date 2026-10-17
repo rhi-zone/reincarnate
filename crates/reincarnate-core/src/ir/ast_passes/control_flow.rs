@@ -70,11 +70,6 @@ fn lower_output_nodes_in_stmt(stmt: &mut Stmt, system: &str, receiver_var: &str)
             }
             lower_output_nodes(default_body, system, receiver_var);
         }
-        Stmt::Dispatch { blocks, .. } => {
-            for (_, block_body) in blocks {
-                lower_output_nodes(block_body, system, receiver_var);
-            }
-        }
         _ => {}
     }
 }
@@ -380,11 +375,6 @@ fn simplify_ternary_in_stmt(stmt: &mut Stmt) {
         Stmt::Return(Some(e)) => {
             simplify_ternary_in_expr(e);
         }
-        Stmt::Dispatch { blocks, .. } => {
-            for (_, block_body) in blocks {
-                simplify_ternary_to_logical(block_body);
-            }
-        }
         Stmt::Switch {
             value,
             cases,
@@ -545,11 +535,6 @@ pub fn rewrite_foreach_loops(body: &mut [Stmt], iterator_system: &str) {
                 rewrite_foreach_loops(init, iterator_system);
                 rewrite_foreach_loops(update, iterator_system);
                 rewrite_foreach_loops(body, iterator_system);
-            }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    rewrite_foreach_loops(block_body, iterator_system);
-                }
             }
             Stmt::Switch {
                 cases,

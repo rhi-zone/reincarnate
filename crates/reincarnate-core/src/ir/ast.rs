@@ -152,11 +152,6 @@ pub enum Stmt {
         cases: Vec<(Constant, Vec<Stmt>)>,
         default_body: Vec<Stmt>,
     },
-    /// Dispatch (fallback for irreducible CFGs).
-    Dispatch {
-        blocks: Vec<(usize, Vec<Stmt>)>,
-        entry: usize,
-    },
 }
 
 /// A function lowered to AST form.

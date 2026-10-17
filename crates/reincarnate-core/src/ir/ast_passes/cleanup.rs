@@ -60,11 +60,6 @@ pub fn fold_identical_branch_assigns(body: &mut Vec<Stmt>) {
                 fold_identical_branch_assigns(update);
                 fold_identical_branch_assigns(inner);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    fold_identical_branch_assigns(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -175,11 +170,6 @@ pub fn eliminate_forwarding_stubs(body: &mut Vec<Stmt>) {
                 eliminate_forwarding_stubs(update);
                 eliminate_forwarding_stubs(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    eliminate_forwarding_stubs(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -263,11 +253,6 @@ pub fn eliminate_self_assigns(body: &mut Vec<Stmt>) {
                 eliminate_self_assigns(init);
                 eliminate_self_assigns(update);
                 eliminate_self_assigns(body);
-            }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    eliminate_self_assigns(block_body);
-                }
             }
             Stmt::Switch {
                 cases,
@@ -357,11 +342,6 @@ pub fn eliminate_duplicate_assigns(body: &mut Vec<Stmt>) {
                 eliminate_duplicate_assigns(update);
                 eliminate_duplicate_assigns(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    eliminate_duplicate_assigns(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -435,11 +415,6 @@ pub fn invert_empty_then(body: &mut [Stmt]) {
                 invert_empty_then(update);
                 invert_empty_then(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    invert_empty_then(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -500,11 +475,6 @@ pub fn eliminate_unreachable_after_exit(body: &mut Vec<Stmt>) {
                 eliminate_unreachable_after_exit(init);
                 eliminate_unreachable_after_exit(update);
                 eliminate_unreachable_after_exit(body);
-            }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    eliminate_unreachable_after_exit(block_body);
-                }
             }
             Stmt::Switch {
                 cases,
@@ -591,11 +561,6 @@ pub fn absorb_phi_condition(body: &mut Vec<Stmt>) {
                 absorb_phi_condition(init);
                 absorb_phi_condition(update);
                 absorb_phi_condition(body);
-            }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    absorb_phi_condition(block_body);
-                }
             }
             Stmt::Switch {
                 cases,

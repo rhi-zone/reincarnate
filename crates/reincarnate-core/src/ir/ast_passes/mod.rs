@@ -52,9 +52,6 @@ pub fn count_stmts(body: &[Stmt]) -> usize {
             Stmt::For {
                 init, update, body, ..
             } => 1 + count_stmts(init) + count_stmts(update) + count_stmts(body),
-            Stmt::Dispatch { blocks, .. } => {
-                1 + blocks.iter().map(|(_, b)| count_stmts(b)).sum::<usize>()
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -91,11 +88,6 @@ pub(crate) fn recurse_into_stmt(stmt: &mut Stmt, pass: fn(&mut [Stmt])) {
         }
         Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
             pass(body);
-        }
-        Stmt::Dispatch { blocks, .. } => {
-            for (_, block_body) in blocks {
-                pass(block_body);
-            }
         }
         Stmt::Switch {
             cases,
@@ -205,8 +197,7 @@ pub(crate) fn stmt_has_side_effects(stmt: &Stmt) -> bool {
         | Stmt::Loop { .. }
         | Stmt::For { .. }
         | Stmt::ForOf { .. }
-        | Stmt::Switch { .. }
-        | Stmt::Dispatch { .. } => true,
+        | Stmt::Switch { .. } => true,
         Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
     }
 }
@@ -372,11 +363,6 @@ pub(crate) fn count_var_reads_in_stmt(stmt: &Stmt, name: &str) -> usize {
                     .sum::<usize>()
         }
         Stmt::Return(e) => e.as_ref().map_or(0, |e| count_var_reads_in_expr(e, name)),
-        Stmt::Dispatch { blocks, .. } => blocks
-            .iter()
-            .flat_map(|(_, stmts)| stmts.iter())
-            .map(|s| count_var_reads_in_stmt(s, name))
-            .sum(),
         Stmt::Switch {
             value,
             cases,
@@ -439,7 +425,6 @@ fn stmt_reassigns_var(stmt: &Stmt, name: &str) -> bool {
             cases.iter().any(|(_, b)| var_is_reassigned(b, name))
                 || var_is_reassigned(default_body, name)
         }
-        Stmt::Dispatch { blocks, .. } => blocks.iter().any(|(_, b)| var_is_reassigned(b, name)),
         _ => false,
     }
 }
@@ -599,11 +584,6 @@ pub(crate) fn substitute_var_in_stmt(
         Stmt::Return(e) => e
             .as_mut()
             .is_some_and(|e| substitute_var_in_expr(e, name, replacement)),
-        Stmt::Dispatch { blocks, .. } => blocks.iter_mut().any(|(_, stmts)| {
-            stmts
-                .iter_mut()
-                .any(|s| substitute_var_in_stmt(s, name, replacement))
-        }),
         Stmt::Switch {
             value,
             cases,
@@ -676,10 +656,6 @@ pub(crate) fn stmt_references_var(stmt: &Stmt, name: &str) -> bool {
         }
 
         Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_references_var(e, name)),
-
-        Stmt::Dispatch { blocks, .. } => blocks
-            .iter()
-            .any(|(_, stmts)| stmts.iter().any(|s| stmt_references_var(s, name))),
 
         Stmt::Switch {
             value,
@@ -876,11 +852,6 @@ fn accumulate_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
             }
             accumulate_reads_stmts(default_body, counts);
         }
-        Stmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                accumulate_reads_stmts(stmts, counts);
-            }
-        }
         Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {}
     }
 }
@@ -1021,11 +992,6 @@ fn remove_dead_assigns(body: &mut Vec<Stmt>, name: &str) {
                 remove_dead_assigns(init, name);
                 remove_dead_assigns(update, name);
                 remove_dead_assigns(inner, name);
-            }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    remove_dead_assigns(block_body, name);
-                }
             }
             Stmt::Switch {
                 cases,
@@ -1321,7 +1287,7 @@ pub(crate) fn count_unconditional_reads(stmt: &Stmt, name: &str) -> usize {
             .sum::<usize>(),
         Stmt::ForOf { iterable, .. } => expr(iterable),
         Stmt::Switch { value, .. } => expr(value),
-        Stmt::Loop { .. } | Stmt::Dispatch { .. } => 0,
+        Stmt::Loop { .. } => 0,
         Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => 0,
     }
 }
@@ -1493,13 +1459,6 @@ fn collect_names_in_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
                 collect_names_in_stmt(s, names);
             }
         }
-        Stmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                for s in stmts {
-                    collect_names_in_stmt(s, names);
-                }
-            }
-        }
         Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {}
     }
 }
@@ -1662,18 +1621,6 @@ pub(crate) fn find_unique_child_body<'a>(
             } else {
                 Some(update)
             }
-        }
-        Stmt::Dispatch { blocks, .. } => {
-            let mut found = None;
-            for (idx, (_, block_body)) in blocks.iter().enumerate() {
-                if block_body.iter().any(|s| stmt_references_var(s, name)) {
-                    if found.is_some() {
-                        return None; // multiple blocks reference it
-                    }
-                    found = Some(idx);
-                }
-            }
-            found.map(|idx| &mut blocks[idx].1)
         }
         Stmt::Switch {
             cases,

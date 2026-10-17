@@ -396,8 +396,8 @@ impl<'a> EmitCtx<'a> {
         }
 
         // Pre-populate always_inline_map for every always-inline value in the
-        // function.  Without this, a use in Dispatch case A of a value whose
-        // Def instruction is in Dispatch case B (processed later) would fall
+        // function.  Without this, a use of a value whose Def
+        // instruction is processed later would fall
         // through to Expr::Var(name) with no declaration → TS2304.  Pre-populating
         // ensures build_val can always rebuild the expression regardless of order.
         let always_inline_map: HashMap<ValueId, InstId> = func
@@ -602,7 +602,9 @@ impl<'a> EmitCtx<'a> {
                             let function = self.func.name.clone();
                             self.fail(CoreError::UnsupportedLowering {
                                 function,
-                                message: "struct-typed collection indexed by a dynamically typed key".into(),
+                                message:
+                                    "struct-typed collection indexed by a dynamically typed key"
+                                        .into(),
                             });
                         }
                         // XML/XMLList index → String(index)
@@ -626,14 +628,19 @@ impl<'a> EmitCtx<'a> {
                 args,
             } => {
                 // Resolve the FuncId to its canonical name via the config's func_names map.
-                // Falls back to a debug string if the name is not in the map (runtime-only
-                // function not registered in the module's runtime_registry).
-                let fname = self
-                    .config
-                    .func_names
-                    .get(callee_fid)
-                    .map(|s| s.as_str())
-                    .unwrap_or("<unknown>");
+                // A callee with no name cannot be emitted and is refused.
+                let fname = match self.config.func_names.get(callee_fid).cloned() {
+                    Some(name) => name,
+                    None => {
+                        let function = self.func.name.clone();
+                        self.fail(CoreError::UnresolvedBuiltin {
+                            function,
+                            name: format!("{callee_fid:?}"),
+                        });
+                        String::new()
+                    }
+                };
+                let fname = fname.as_str();
                 // Typed arithmetic / logic builtins are emitted as native
                 // target-language operators rather than function calls.
                 // Recognised by membership in `pure_fids` (the set of core
@@ -648,7 +655,7 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             Op::CallIndirect { callee, args } => {
-                                let callee_expr = self.build_val(*callee);
+                let callee_expr = self.build_val(*callee);
                 Expr::CallIndirect {
                     callee: Box::new(callee_expr),
                     args: args.iter().map(|a| self.build_val(*a)).collect(),
@@ -1246,17 +1253,6 @@ impl<'a> EmitCtx<'a> {
                 rhs_body,
                 rhs,
             } => self.emit_logical_and(*cond, *phi, rhs_body, *rhs, stmts),
-            LinearStmt::Dispatch { blocks, entry } => {
-                let mut dispatch_blocks = Vec::new();
-                for (id, block_stmts) in blocks {
-                    let emitted = self.emit_stmts_protected(block_stmts);
-                    dispatch_blocks.push((*id, emitted));
-                }
-                stmts.push(Stmt::Dispatch {
-                    blocks: dispatch_blocks,
-                    entry: *entry,
-                });
-            }
             LinearStmt::Switch {
                 value,
                 cases,

@@ -1,14 +1,16 @@
 //! Structured control flow reconstruction.
 //!
 //! Analyzes a function's block-based CFG and produces a `Shape` tree that
-//! represents `if`/`else`, `while`, `for`, and general loops. Falls back to
-//! a dispatch-loop (`Shape::Dispatch`) for irreducible subgraphs.
+//! represents `if`/`else`, `while`, `for`, and general loops. Control flow it
+//! cannot represent (irreducible subgraphs, nesting beyond `MAX_DEPTH`) is
+//! refused with `CoreError::UnsupportedLowering`.
 //!
 //! The structurizer does not modify the IR.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::entity::EntityRef;
+use crate::error::CoreError;
 use crate::ir::inst::Terminator;
 use crate::ir::value::Constant;
 use crate::ir::{BlockId, Function, Op, ValueId};
@@ -102,11 +104,6 @@ pub enum Shape {
         default_assigns: Vec<BlockArgAssign>,
         default_body: Box<Shape>,
         default_trailing_assigns: Vec<BlockArgAssign>,
-    },
-    /// Fallback dispatch for irreducible CFG subgraphs.
-    Dispatch {
-        blocks: Vec<BlockId>,
-        entry: BlockId,
     },
 }
 
@@ -403,10 +400,9 @@ fn detect_loops(cfg: &Cfg, idom: &HashMap<BlockId, BlockId>) -> Vec<NaturalLoop>
 // Structurizer
 // -------------------------------------------------------------------------
 
-/// Maximum recursion depth before falling back to a dispatch loop.
-/// Real-world Flash functions can have 1000+ blocks forming deeply nested
-/// if/else chains; without a depth limit, the structurizer will overflow
-/// the stack.
+/// Maximum recursion depth. Real-world Flash functions can have 1000+ blocks
+/// forming deeply nested if/else chains; without a depth limit, the
+/// structurizer will overflow the stack. Exceeding it is a hard error.
 const MAX_DEPTH: usize = 200;
 
 /// Context for the recursive structurizer.
@@ -430,6 +426,8 @@ struct Structurizer<'a> {
     /// Used by `is_boolean_inverse` to detect complementary cmp pairs.
     /// Empty when module context is not available.
     cmp_inv_fids: HashMap<crate::ir::func::FuncId, crate::ir::func::FuncId>,
+    /// First unsupported shape encountered. Once set, `structurize` fails.
+    error: Option<CoreError>,
 }
 
 impl<'a> Structurizer<'a> {
@@ -449,6 +447,17 @@ impl<'a> Structurizer<'a> {
             emitted: HashSet::new(),
             not_fids: std::collections::HashSet::new(),
             cmp_inv_fids: HashMap::new(),
+            error: None,
+        }
+    }
+
+    /// Record the first unsupported-shape error.
+    fn refuse(&mut self, message: String) {
+        if self.error.is_none() {
+            self.error = Some(CoreError::UnsupportedLowering {
+                function: self.func.name.clone(),
+                message,
+            });
         }
     }
 
@@ -558,11 +567,13 @@ impl<'a> Structurizer<'a> {
 
         // Guard against deep recursion on functions with hundreds of blocks
         // (common in ActionScript-generated code with long if/else chains).
-        // Fall back to a dispatch loop for the remaining blocks.
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
-            return self.fallback_dispatch(block, until, loop_body);
+            self.refuse(format!(
+                "control flow nests deeper than {MAX_DEPTH} levels at block {block:?}"
+            ));
+            return Shape::Seq(vec![]);
         }
 
         let result = self.structurize_region_inner(block, until, loop_body);
@@ -1094,58 +1105,18 @@ impl<'a> Structurizer<'a> {
         }
     }
 
-    /// Build a Dispatch fallback for remaining blocks when recursion depth
-    /// is exceeded. Collects all reachable blocks from `block` up to `until`.
-    fn fallback_dispatch(
-        &self,
-        block: BlockId,
-        until: Option<BlockId>,
-        loop_body: Option<&HashSet<BlockId>>,
-    ) -> Shape {
-        let mut blocks = Vec::new();
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(block);
-
-        while let Some(b) = queue.pop_front() {
-            if !visited.insert(b) {
-                continue;
-            }
-            if Some(b) == until {
-                continue;
-            }
-            if let Some(lb) = loop_body {
-                if !lb.contains(&b) {
-                    continue;
-                }
-            }
-            blocks.push(b);
-            if let Some(succs) = self.cfg.succs.get(&b) {
-                for &s in succs {
-                    queue.push_back(s);
-                }
-            }
-        }
-
-        if blocks.is_empty() {
-            Shape::Seq(vec![])
-        } else {
-            Shape::Dispatch {
-                entry: block,
-                blocks,
-            }
-        }
-    }
-
     /// Structurize a loop starting at `header`.
     fn structurize_loop(&mut self, header: BlockId, until: Option<BlockId>) -> Shape {
         // Find the loop body.
-        let loop_body: HashSet<BlockId> = self
+        let Some(loop_body) = self
             .loops
             .iter()
             .find(|l| l.header == header)
             .map(|l| l.body.clone())
-            .unwrap_or_default();
+        else {
+            self.refuse(format!("block {header:?} is not a loop header"));
+            return Shape::Seq(vec![]);
+        };
 
         let term = self.terminator(header).clone();
 
@@ -1717,7 +1688,7 @@ fn vals_equiv(func: &Function, a: ValueId, b: ValueId) -> bool {
 pub fn structurize_with_not_fids(
     func: &mut Function,
     not_fids: std::collections::HashSet<crate::ir::func::FuncId>,
-) -> Shape {
+) -> Result<Shape, CoreError> {
     structurize_with_cmp_inv_fids(func, not_fids, HashMap::new())
 }
 
@@ -1725,19 +1696,23 @@ pub fn structurize_with_cmp_inv_fids(
     func: &mut Function,
     not_fids: std::collections::HashSet<crate::ir::func::FuncId>,
     cmp_inv_fids: HashMap<crate::ir::func::FuncId, crate::ir::func::FuncId>,
-) -> Shape {
+) -> Result<Shape, CoreError> {
     if func.blocks.len() == 1 {
-        return Shape::Block(func.entry);
+        return Ok(Shape::Block(func.entry));
     }
 
     let entry = func.entry;
     let mut s = Structurizer::new(func);
     s.not_fids = not_fids;
     s.cmp_inv_fids = cmp_inv_fids;
-    s.structurize_region(entry, None, None)
+    let shape = s.structurize_region(entry, None, None);
+    match s.error {
+        Some(e) => Err(e),
+        None => Ok(shape),
+    }
 }
 
-pub fn structurize(func: &mut Function) -> Shape {
+pub fn structurize(func: &mut Function) -> Result<Shape, CoreError> {
     structurize_with_not_fids(func, std::collections::HashSet::new())
 }
 
@@ -1763,7 +1738,7 @@ mod tests {
         fb.ret(Some(a));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
         assert_eq!(shape, Shape::Block(func.entry));
     }
 
@@ -1787,7 +1762,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Should be Seq([Block(entry), Block(b1), Block(b2)])
         match &shape {
@@ -1829,7 +1804,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Should contain an IfElse.
         fn has_if_else(shape: &Shape) -> bool {
@@ -1867,7 +1842,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn has_if_else(shape: &Shape) -> bool {
             match shape {
@@ -1922,7 +1897,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn has_while(shape: &Shape) -> bool {
             match shape {
@@ -1969,7 +1944,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn has_for(shape: &Shape) -> bool {
             match shape {
@@ -2011,7 +1986,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn has_loop(shape: &Shape) -> bool {
             match shape {
@@ -2066,7 +2041,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn has_loop(shape: &Shape) -> bool {
             match shape {
@@ -2159,7 +2134,7 @@ mod tests {
         fb.ret(Some(v_phi));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Should produce LogicalOr.
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
@@ -2222,7 +2197,7 @@ mod tests {
         fb.ret(Some(v_phi));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn find_if_else(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2290,7 +2265,7 @@ mod tests {
         fb.ret(Some(v_phi));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2345,7 +2320,7 @@ mod tests {
         fb.ret(Some(v_phi));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2430,7 +2405,8 @@ mod tests {
             &mut func,
             std::collections::HashSet::new(),
             cmp_inv_fids,
-        );
+        )
+        .unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2520,7 +2496,8 @@ mod tests {
             &mut func,
             std::collections::HashSet::new(),
             cmp_inv_fids,
-        );
+        )
+        .unwrap();
 
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2595,7 +2572,7 @@ mod tests {
             .filter(|(name, _)| name.starts_with("not_"))
             .map(|(_, &fid)| fid)
             .collect();
-        let shape = structurize_with_not_fids(&mut func, not_fids);
+        let shape = structurize_with_not_fids(&mut func, not_fids).unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2664,7 +2641,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // The exit_path block should appear as Shape::Block(exit_path)
         // before a Break, not be dropped entirely.
@@ -2754,7 +2731,7 @@ mod tests {
         fb.ret(Some(v_phi));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Find the Switch shape and verify trailing assigns are captured.
         fn find_switch(shape: &Shape) -> Option<&Shape> {
@@ -2839,7 +2816,7 @@ mod tests {
         fb.ret(Some(result));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // post_loop should appear AFTER the loop as a continuation block,
         // not consumed inside the loop's break path. Verify post_loop is
@@ -2941,7 +2918,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Must produce a ForLoop (counter-driven) with non-empty update_assigns,
         // proving the BrIf back-edge args were captured.
@@ -2993,7 +2970,7 @@ mod tests {
         // Intentionally empty — no ret, no successors.
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         // Must produce an IfElse — both branches are recognized as exits.
         fn has_if_else(shape: &Shape) -> bool {
@@ -3070,7 +3047,7 @@ mod tests {
         fb.ret(None);
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn find_switch(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -3173,7 +3150,7 @@ mod tests {
         fb.ret(Some(param));
 
         let mut func = fb.build();
-        let shape = structurize(&mut func);
+        let shape = structurize(&mut func).unwrap();
 
         fn contains_loop(shape: &Shape) -> bool {
             match shape {

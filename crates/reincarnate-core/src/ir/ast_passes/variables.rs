@@ -64,11 +64,6 @@ pub fn fold_single_use_consts(body: &mut Vec<Stmt>) {
                 fold_single_use_consts(update);
                 fold_single_use_consts(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    fold_single_use_consts(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -270,11 +265,6 @@ pub fn inline_ordered_single_use(body: &mut Vec<Stmt>) {
                 inline_ordered_single_use(update);
                 inline_ordered_single_use(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    inline_ordered_single_use(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -421,11 +411,6 @@ pub fn forward_substitute(body: &mut Vec<Stmt>) {
                 forward_substitute(update);
                 forward_substitute(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    forward_substitute(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -551,11 +536,6 @@ pub fn merge_decl_init(body: &mut Vec<Stmt>) {
                 merge_decl_init(update);
                 merge_decl_init(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    merge_decl_init(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -658,11 +638,6 @@ pub fn narrow_var_scope(body: &mut Vec<Stmt>) {
                 narrow_var_scope(update);
                 narrow_var_scope(body);
             }
-            Stmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    narrow_var_scope(block_body);
-                }
-            }
             Stmt::Switch {
                 cases,
                 default_body,
@@ -720,9 +695,7 @@ fn try_narrow_batch(body: &mut Vec<Stmt>) -> bool {
         // Only allow that when each iteration writes the variable before
         // reading it.
         let into_loop = match &body[j] {
-            Stmt::While { .. } | Stmt::Loop { .. } | Stmt::ForOf { .. } | Stmt::Dispatch { .. } => {
-                true
-            }
+            Stmt::While { .. } | Stmt::Loop { .. } | Stmt::ForOf { .. } => true,
             Stmt::For { init, .. } => !init.iter().any(|s| stmt_references_var(s, &name)),
             _ => false,
         };

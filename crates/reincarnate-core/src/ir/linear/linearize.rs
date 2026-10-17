@@ -5,7 +5,6 @@
 //! Exceptions to a 1:1 translation are listed on [`linearize`].
 
 use super::LinearStmt;
-use crate::entity::EntityRef;
 use crate::ir::block::BlockId;
 use crate::ir::func::Function;
 use crate::ir::inst::Terminator;
@@ -16,8 +15,7 @@ use crate::ir::structurize::{BlockArgAssign, Shape};
 /// No inlining decisions, no dead code elimination, no expression building.
 /// Every non-terminator instruction becomes a `Def` or `Effect`, and control
 /// flow shapes map 1:1 to LinearStmt control flow variants. Branch args become
-/// `Assign`s, except that dispatch blocks drop their branch terminators and
-/// args entirely (see `emit_dispatch_block_insts`).
+/// `Assign`s.
 pub(crate) fn linearize(func: &Function, shape: &Shape) -> Vec<LinearStmt> {
     let mut out = Vec::new();
     linearize_into(func, shape, &mut out, false);
@@ -223,19 +221,6 @@ fn linearize_into(func: &Function, shape: &Shape, out: &mut Vec<LinearStmt>, ski
                 default_body: default_stmts,
             });
         }
-
-        Shape::Dispatch { blocks, entry } => {
-            let mut dispatch_blocks = Vec::new();
-            for &block_id in blocks {
-                let mut block_stmts = Vec::new();
-                emit_dispatch_block_insts(func, block_id, &mut block_stmts);
-                dispatch_blocks.push((block_id.index() as usize, block_stmts));
-            }
-            out.push(LinearStmt::Dispatch {
-                blocks: dispatch_blocks,
-                entry: entry.index() as usize,
-            });
-        }
     }
 }
 
@@ -255,26 +240,6 @@ fn emit_block_insts(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt
         }
     }
     // Emit Return from block terminator (branch terminators are absorbed by Shape).
-    if let Terminator::Return(v) = &block.terminator {
-        out.push(LinearStmt::Return { value: *v });
-    }
-}
-
-/// Emit all instructions from a dispatch block, plus its `Return` terminator.
-///
-/// `Br`/`BrIf`/`Switch` terminators and their branch args are dropped, and
-/// `LinearStmt::Dispatch` has no way to express the next block, so the
-/// emitted dispatch loop never transitions between blocks (TODO.md).
-fn emit_dispatch_block_insts(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt>) {
-    let block = &func.blocks[block_id];
-    for &inst_id in &block.insts {
-        let inst = &func.insts[inst_id];
-        if let Some(result) = inst.result {
-            out.push(LinearStmt::Def { result, inst_id });
-        } else {
-            out.push(LinearStmt::Effect { inst_id });
-        }
-    }
     if let Terminator::Return(v) = &block.terminator {
         out.push(LinearStmt::Return { value: *v });
     }

@@ -111,11 +111,6 @@ pub(crate) enum LinearStmt {
         cases: Vec<(Constant, Vec<LinearStmt>)>,
         default_body: Vec<LinearStmt>,
     },
-    /// Dispatch (fallback for irreducible CFGs).
-    Dispatch {
-        blocks: Vec<(usize, Vec<LinearStmt>)>,
-        entry: usize,
-    },
 }
 
 // -----------------------------------------------------------------------

@@ -331,7 +331,6 @@ pub fn dom_tree_preorder(entry: BlockId, idom: &HashMap<BlockId, BlockId>) -> Ve
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub(crate) mod test_helpers {
     use super::*;
     use crate::entity::EntityRef;
@@ -494,15 +493,6 @@ pub(crate) mod test_helpers {
             pass.name()
         );
         assert_well_formed(&r2.module.functions[fid]);
-    }
-
-    /// Apply a transform to a function, returning the (changed, Function) pair.
-    pub fn apply_transform<T: Transform>(pass: &T, func: Function) -> (bool, Function) {
-        let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
-        let module = mb.build();
-        let result = pass.apply(module, None).unwrap();
-        (result.changed, result.module.functions[fid].clone())
     }
 }
 
