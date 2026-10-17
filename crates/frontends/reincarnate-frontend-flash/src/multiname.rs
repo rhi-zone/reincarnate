@@ -214,87 +214,6 @@ pub fn resolve_class_ref(pool: &ConstantPool, index: &Index<Multiname>) -> Resul
     }
 }
 
-/// How a multiname's runtime components should be handled.
-#[derive(Debug, Clone)]
-pub enum MultinameKind {
-    /// Fully resolved at compile time, no extra stack pops.
-    Named(String),
-    /// Name is known but the namespace comes from the runtime stack.
-    RuntimeNs,
-    /// The property name/index comes from the runtime stack (pop 1).
-    RuntimeName,
-    /// Both name and namespace come from the runtime stack (pop 2: name first, then namespace).
-    RuntimeBoth,
-}
-
-/// The name of a member accessed through a multiname.
-///
-/// Member definitions are named without their namespace, so a reference is
-/// only equivalent to the definition when its namespace is the empty package
-/// namespace. Any other namespace is either a namespaced member (private,
-/// protected, internal, custom), whose kind the bare name would flatten away,
-/// or a package-level reference (a class or function, possibly outside the
-/// program), which a member name cannot express.
-fn member_name(
-    pool: &ConstantPool,
-    ns: &Namespace,
-    name: &Index<String>,
-) -> Result<String, String> {
-    let name_str = pool_string(pool, name)?;
-    let ns_str = resolve_namespace(pool, ns)?;
-    if matches!(ns, Namespace::Package(_)) && ns_str.is_empty() {
-        Ok(name_str)
-    } else {
-        Err(format!(
-            "`{ns_str}::{name_str}` is in a {:?} namespace; members are defined by their bare name, so a namespaced reference matches no definition (and a package-qualified one may name a class outside the program)",
-            namespace_kind(ns)
-        ))
-    }
-}
-
-/// Classify a multiname for property access: how many values to pop from the
-/// runtime stack, and whether the access is named or indexed.
-///
-/// A runtime-name multiname (`MultinameL`) searches its namespace set for the
-/// runtime name, so the set must have exactly one member for the access to be
-/// equivalent to an unqualified indexed access.
-pub fn classify_multiname(
-    pool: &ConstantPool,
-    index: &Index<Multiname>,
-) -> Result<MultinameKind, String> {
-    match pool_multiname(pool, index)? {
-        Multiname::QName { namespace, name } => Ok(MultinameKind::Named(member_name(
-            pool,
-            pool_namespace(pool, namespace)?,
-            name,
-        )?)),
-        Multiname::Multiname {
-            namespace_set,
-            name,
-        } => Ok(MultinameKind::Named(member_name(
-            pool,
-            single_namespace(pool, namespace_set)?,
-            name,
-        )?)),
-        Multiname::TypeName { .. } => {
-            Err("generic type instantiations (`Vector.<T>`) have no IR representation".to_string())
-        }
-        Multiname::QNameA { .. }
-        | Multiname::MultinameA { .. }
-        | Multiname::RTQNameA { .. }
-        | Multiname::RTQNameLA
-        | Multiname::MultinameLA { .. } => {
-            Err("attribute multinames (`@name`) have no IR representation".to_string())
-        }
-        Multiname::RTQName { .. } => Ok(MultinameKind::RuntimeNs),
-        Multiname::RTQNameL => Ok(MultinameKind::RuntimeBoth),
-        Multiname::MultinameL { namespace_set } => {
-            single_namespace(pool, namespace_set)?;
-            Ok(MultinameKind::RuntimeName)
-        }
-    }
-}
-
 /// Resolve a multiname index to a structured `QualifiedName`.
 ///
 /// Class and trait names are always qualified names; anything else, an
@@ -541,29 +460,5 @@ mod tests {
             name: Index::new(2),
         };
         assert!(resolve_multiname(&pool, &mn).is_err());
-    }
-
-    #[test]
-    fn member_references_need_the_empty_package_namespace() {
-        let mut pool = empty_pool();
-        pool.strings.push(b"".to_vec()); // 1
-        pool.strings.push(b"flash.utils".to_vec()); // 2
-        pool.strings.push(b"foo".to_vec()); // 3
-        pool.namespaces.push(Namespace::Package(Index::new(1))); // ns 1: public
-        pool.namespaces.push(Namespace::Package(Index::new(2))); // ns 2: package
-        pool.namespaces.push(Namespace::Private(Index::new(1))); // ns 3: private
-        let qname = |ns| Multiname::QName {
-            namespace: Index::new(ns),
-            name: Index::new(3),
-        };
-        pool.multinames.push(qname(1));
-        pool.multinames.push(qname(2));
-        pool.multinames.push(qname(3));
-        match classify_multiname(&pool, &Index::new(1)).unwrap() {
-            MultinameKind::Named(n) => assert_eq!(n, "foo"),
-            other => panic!("expected Named, got {other:?}"),
-        }
-        assert!(classify_multiname(&pool, &Index::new(2)).is_err());
-        assert!(classify_multiname(&pool, &Index::new(3)).is_err());
     }
 }

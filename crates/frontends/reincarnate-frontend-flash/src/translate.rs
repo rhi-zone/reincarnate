@@ -15,7 +15,7 @@ use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op};
 use crate::abc::{
     offset_to_index_map, parse_bytecode, resolve_branch_target, resolve_switch_target, LocatedOp,
 };
-use crate::multiname::{classify_multiname, pool_string, resolve_type, MultinameKind};
+use crate::multiname::{pool_string, resolve_class_ref, resolve_type};
 use crate::scope::ScopeStack;
 
 /// Reject method flags whose behaviour the translation does not implement.
@@ -38,6 +38,51 @@ pub fn check_method_flags(flags: MethodFlags, func_name: &str) -> Result<(), Str
     Ok(())
 }
 
+/// What the method is, for the operations whose meaning depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodContext {
+    /// The constructor of a class whose superclass is `Object`.
+    ObjectConstructor,
+    /// An instance method (including accessors).
+    Instance,
+    /// A static method or the static initializer, whose register 0 is the class.
+    Static,
+}
+
+/// Reject declared types that AVM2 enforces by coercion where the IR has none.
+///
+/// AVM2 coerces each argument to its parameter's declared type on entry, and
+/// the returned value to the declared return type (`returnvalue`, and
+/// `returnvoid` for a non-void type, which returns `undefined`). The
+/// translation emits neither coercion, so only a method declared entirely with
+/// `*` (type index 0) is faithful; `void` is accepted as a return type
+/// because `returnvoid` already returns `undefined`.
+fn check_declared_types(abc: &AbcFile, body: &MethodBody, func_name: &str) -> Result<(), String> {
+    let method = abc.methods.get(body.method.0 as usize).ok_or_else(|| {
+        format!(
+            "{func_name}: the body names method {}, which does not exist",
+            body.method.0
+        )
+    })?;
+    for (i, param) in method.params.iter().enumerate() {
+        if param.kind.0 != 0 {
+            return Err(format!(
+                "{func_name}: parameter {i} is declared with a type; AVM2 coerces the argument to it on entry and the translation does not"
+            ));
+        }
+    }
+    if method.return_type.0 != 0 {
+        let name = resolve_class_ref(&abc.constant_pool, &method.return_type)
+            .map_err(|e| format!("{func_name}: {e}"))?;
+        if name != "void" {
+            return Err(format!(
+                "{func_name}: the return type `{name}` is declared; AVM2 coerces the returned value to it and the translation does not"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Translate a single method body into an IR function.
 ///
 #[allow(clippy::too_many_arguments)]
@@ -48,8 +93,10 @@ pub fn translate_method_body(
     sig: FunctionSig,
     param_names: &[Option<String>],
     has_self: bool,
+    context: MethodContext,
     program_classes: &HashSet<String>,
 ) -> Result<Function, String> {
+    check_declared_types(abc, body, func_name)?;
     if !body.exceptions.is_empty() {
         return Err(format!(
             "{func_name}: {} exception handler(s) have no IR representation",
@@ -57,6 +104,15 @@ pub fn translate_method_body(
         ));
     }
     let ops = parse_bytecode(&body.code)?;
+    // `returnvalue` in a method declared `void` returns `undefined` after the
+    // coercion to `void`; the value on the stack is discarded.
+    if matches!(sig.return_ty, Type::Void)
+        && ops.iter().any(|loc| matches!(loc.op, Op::ReturnValue))
+    {
+        return Err(format!(
+            "{func_name}: returnvalue in a method declared `void` returns undefined, not the value"
+        ));
+    }
     let offset_map = offset_to_index_map(&ops);
     // Control must not run off the end of the code: a missing terminator would
     // otherwise become the IR's default `return`.
@@ -107,18 +163,18 @@ pub fn translate_method_body(
         ));
     }
 
-    // Allocate local variable slots.
-    // local 0 = this (or first param for static), 1..N = params, rest = locals
-    let mut locals: Vec<ValueId> = Vec::with_capacity(num_locals);
+    // Only the parameter registers have a slot. AVM2 starts every other
+    // register as `undefined` and does not check reads before writes, so a
+    // method that accesses one is refused (see `check_local`).
+    // local 0 = this, 1..N = params.
+    let mut locals: Vec<ValueId> = Vec::with_capacity(num_params);
     fb.switch_to_block(fb.entry_block());
 
-    for i in 0..num_locals {
+    for i in 0..num_params {
         let slot_ty = fb.fresh_var();
         let slot = fb.alloc(slot_ty);
-        if i < num_params {
-            let param_val = fb.param(i);
-            fb.store(slot, param_val);
-        }
+        let param_val = fb.param(i);
+        fb.store(slot, param_val);
         locals.push(slot);
     }
 
@@ -210,6 +266,8 @@ pub fn translate_method_body(
             &mut named_registers,
             debug_reg_offset,
             num_params,
+            num_locals,
+            context,
             &mut this_values,
             program_classes,
         )
@@ -230,19 +288,6 @@ pub fn translate_method_body(
         let name = format!("param{display_idx}");
         fb.name_value(param_val, name.clone());
         fb.name_value(locals[i], name);
-    }
-
-    // Synthesize names for unnamed local registers (matching ffdec's `_locN`
-    // convention).  Op::Debug only covers a subset of registers; this fills
-    // the rest so mem2reg can propagate a name through all SSA values.
-    for (i, &slot) in locals.iter().enumerate() {
-        if i < num_params {
-            continue; // params already named
-        }
-        if fb.has_name(slot) {
-            continue; // already named by Op::Debug
-        }
-        fb.name_value(slot, format!("_loc{}", i + debug_reg_offset));
     }
 
     Ok(fb.build())
@@ -385,30 +430,6 @@ fn prepare_branch_args(
     Ok(stack.to_vec())
 }
 
-/// Resolved property access — either a compile-time name or a runtime index.
-enum PropertyAccess {
-    Named(String),
-    Indexed(ValueId),
-}
-
-/// Resolve a multiname into a `PropertyAccess`, popping runtime values from
-/// the stack as needed.
-fn resolve_property(
-    pool: &swf::avm2::types::ConstantPool,
-    index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
-    stack: &mut Vec<ValueId>,
-    loc: &LocatedOp,
-) -> Result<PropertyAccess, String> {
-    match classify_multiname(pool, index)? {
-        MultinameKind::Named(name) => Ok(PropertyAccess::Named(name)),
-        MultinameKind::RuntimeNs | MultinameKind::RuntimeBoth => Err(unrepresentable(
-            loc,
-            "a runtime namespace operand is discarded by the translation",
-        )),
-        MultinameKind::RuntimeName => Ok(PropertyAccess::Indexed(pop1(stack, loc)?)),
-    }
-}
-
 /// Translate a single AVM2 opcode.
 #[allow(clippy::too_many_arguments)]
 fn translate_op(
@@ -425,6 +446,8 @@ fn translate_op(
     named_registers: &mut HashSet<u8>,
     debug_reg_offset: usize,
     num_params: usize,
+    num_locals: usize,
+    context: MethodContext,
     this_values: &mut ThisValues,
     program_classes: &HashSet<String>,
 ) -> Result<(), String> {
@@ -885,27 +908,12 @@ fn translate_op(
         // ====================================================================
         // Property access
         // ====================================================================
-        Op::GetProperty { index } => {
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let ty = fb.fresh_var();
-            let v = match prop {
-                PropertyAccess::Named(name) => fb.get_field(obj, &name, ty),
-                PropertyAccess::Indexed(idx) => fb.get_index(obj, idx, ty),
-            };
-            stack.push(v);
-        }
-        Op::SetProperty { index } | Op::InitProperty { index } => {
-            // AVM2 stack order: ..., object, [ns], [name], value
-            // Pop value first, then resolve multiname (may pop runtime name),
-            // then pop object.
-            let val = pop1(stack, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            match prop {
-                PropertyAccess::Named(name) => fb.set_field(obj, &name, val),
-                PropertyAccess::Indexed(idx) => fb.set_index(obj, idx, val),
-            }
+        Op::GetProperty { .. }
+        | Op::SetProperty { .. }
+        | Op::InitProperty { .. }
+        | Op::CallProperty { .. }
+        | Op::CallPropVoid { .. } => {
+            return Err(unrepresentable(loc, PROPERTY_ACCESS));
         }
         Op::DeleteProperty { .. } => {
             return Err(unrepresentable(loc, DELETE_PROPERTY));
@@ -928,21 +936,11 @@ fn translate_op(
                 "global slots are not resolved to a global",
             ));
         }
-        Op::GetSuper { index } => {
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let name_val = super_member(fb, prop, obj, this_values, loc)?;
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Class", "getSuper", &[obj, name_val], ty);
-            stack.push(v);
-        }
-        Op::SetSuper { index } => {
-            // AVM2 stack order: ..., object, [ns], [name], value
-            let val = pop1(stack, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let name_val = super_member(fb, prop, obj, this_values, loc)?;
-            fb.system_call("Flash.Class", "setSuper", &[obj, name_val, val], Type::Void);
+        Op::GetSuper { .. }
+        | Op::SetSuper { .. }
+        | Op::CallSuper { .. }
+        | Op::CallSuperVoid { .. } => {
+            return Err(unrepresentable(loc, SUPER_ACCESS));
         }
         Op::GetLex { .. } => {
             return Err(unrepresentable(
@@ -964,46 +962,8 @@ fn translate_op(
         // ====================================================================
         // Calls
         // ====================================================================
-        Op::CallProperty { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let ty = fb.fresh_var();
-            let v = fb.call_method(obj, &named_callee(prop, loc)?, &args, ty);
-            stack.push(v);
-        }
-        Op::CallPropVoid { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            fb.call_method(obj, &named_callee(prop, loc)?, &args, Type::Void);
-        }
         Op::CallPropLex { .. } => {
             return Err(unrepresentable(loc, CALL_PROP_LEX));
-        }
-        Op::CallSuper { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let name_val = super_member(fb, prop, obj, this_values, loc)?;
-            let mut call_args = vec![obj, name_val];
-            call_args.extend(args);
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Class", "callSuper", &call_args, ty);
-            stack.push(v);
-        }
-        Op::CallSuperVoid { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n, loc)?;
-            let prop = resolve_property(pool, index, stack, loc)?;
-            let obj = pop1(stack, loc)?;
-            let name_val = super_member(fb, prop, obj, this_values, loc)?;
-            let mut call_args = vec![obj, name_val];
-            call_args.extend(args);
-            fb.system_call("Flash.Class", "callSuper", &call_args, Type::Void);
         }
         Op::CallStatic { .. } => {
             return Err(unrepresentable(
@@ -1034,12 +994,23 @@ fn translate_op(
             let n = *num_args as usize;
             let args = pop_n(stack, n, loc)?;
             let obj = pop1(stack, loc)?;
+            // The only constructsuper translated is the zero-argument call of
+            // an `Object`-derived constructor on `this`: Object's constructor
+            // has no effect, and the target omits the call. A call to a
+            // program class's constructor is not checked against that
+            // constructor's required and optional parameter counts, nor
+            // against the target's rule that `super()` precede any use of
+            // `this`.
+            if context != MethodContext::ObjectConstructor {
+                return Err(unrepresentable(loc, SUPER_CONTEXT));
+            }
             if !this_values.is_this(obj) {
                 return Err(unrepresentable(loc, SUPER_RECEIVER));
             }
-            let mut call_args = vec![obj];
-            call_args.extend(args);
-            fb.system_call("Flash.Class", "constructSuper", &call_args, Type::Void);
+            if !args.is_empty() {
+                return Err(unrepresentable(loc, SUPER_ARGS));
+            }
+            fb.system_call("Flash.Class", "constructSuper", &[obj], Type::Void);
         }
 
         // ====================================================================
@@ -1294,19 +1265,26 @@ fn translate_op(
                 // actual parameter.  Apply offset to align with our
                 // locals[] array which includes `this` at index 0.
                 let idx = *register as usize + debug_reg_offset;
-                check_local(locals, idx, loc)?;
-                // AVM2 reuses registers for unrelated local variables later
-                // in the method body; keep only the first name so earlier
-                // variables are not mislabelled.
-                if named_registers.insert(*register) {
-                    let name = pool_string(pool, register_name)?;
-                    if idx < num_params {
+                if idx >= num_locals {
+                    return Err(unrepresentable(
+                        loc,
+                        &format!("register {idx} is out of range ({num_locals} registers)"),
+                    ));
+                }
+                // Only parameter registers exist in the translation; a name
+                // for any other register has no value to attach to.
+                if idx < num_params {
+                    // AVM2 reuses registers for unrelated local variables
+                    // later in the method body; keep only the first name so
+                    // earlier variables are not mislabelled.
+                    if named_registers.insert(*register) {
+                        let name = pool_string(pool, register_name)?;
                         // Name the param value for the function signature,
                         // AND name the alloc slot so Mem2Reg can transfer
                         // the name to phi values when the param is reassigned.
                         fb.name_value(fb.param(idx), name.clone());
+                        fb.name_value(locals[idx], name);
                     }
-                    fb.name_value(locals[idx], name);
                 }
             }
         }
@@ -1358,7 +1336,7 @@ fn unrepresentable(loc: &LocatedOp, why: &str) -> String {
 }
 
 const TYPEOF: &str = "AVM2 typeof returns \"xml\" for XML and \"object\" for a Class, and the target's typeof returns \"function\" for a class constructor and has no \"xml\"";
-const OUTER_SCOPE: &str = "the captured outer scope has no IR value (the target's runtime returns globalThis for every index)";
+const OUTER_SCOPE: &str = "the captured outer scope has no IR value";
 const DELETE_PROPERTY: &str =
     "AVM2 delete returns false for a fixed (trait) property and the target's delete removes it";
 const COERCE_S: &str = "AVM2 coerce_s turns null and undefined into null, while the target's string coercion produces \"null\" and \"undefined\"";
@@ -1370,51 +1348,33 @@ const SCOPE_OUTSIDE_ENTRY: &str = "the scope stack is tracked in instruction ord
 const CALL_PROP_LEX: &str =
     "callproplex calls with a null receiver, which a method call on the object does not";
 const CALL_OP: &str = "the receiver of `call` is passed as an ordinary first argument, which is neither a bound method closure (receiver ignored) nor a plain function value";
-const CALL_INDEXED: &str =
-    "a call through a runtime name loses the receiver binding of callproperty";
-const CONSTRUCT: &str = "the target constructs a callee it cannot identify as a program class (which needs the shim argument) or a runtime class";
 const SUPER_RECEIVER: &str = "the super operation's object is not provably `this` (the target's `super` always refers to `this`)";
-const SUPER_INDEXED: &str = "a super access through a runtime name has no target form";
+const SUPER_CONTEXT: &str =
+    "constructsuper is translated only in the constructor of a class whose superclass is `Object`";
+const SUPER_ARGS: &str = "constructsuper with arguments is not translated: the arguments are not checked against the superclass constructor";
+const CONSTRUCT: &str = "the constructed class is not resolved to a program class or a runtime class, and construction has no IR operation";
 const OBJECT_KEY: &str = "an object literal key must be a string constant other than `__proto__`";
 const ARRAY: &str = "the IR array has a uniform element type, while an AS3 Array is sparse and carries dynamic properties";
 const NEW_ACTIVATION: &str =
     "the activation object is a scope for closures and traits, neither of which is represented";
-const NEW_FUNCTION: &str = "a closure captures the scope stack and is called with its own `this`, neither of which the target's closure form preserves";
+const NEW_FUNCTION: &str =
+    "a closure captures the scope stack and is called with its own `this`, which the IR cannot express";
 const NEW_CATCH: &str =
     "a catch scope belongs to an exception handler, which has no IR representation";
-const ITERATOR: &str = "the target's enumeration recomputes the key list on every step, skips inherited keys and fails on null, unlike AVM2's";
-const IN_OP: &str = "AVM2 `in` converts a primitive to an object where the target's `in` throws, and the runtime and the compiler rewrite disagree on null";
-const DOMAIN_MEMORY: &str = "the target's domain memory is a fixed heap not connected to the program's `domainMemory`, and its unsigned byte and short loads are signed";
-const XML_OP: &str = "the target's E4X support is a partial emulation (attribute escaping differs, checkfilter does not check for XML, default namespace is a no-op)";
+const ITERATOR: &str =
+    "AVM2 enumeration (hasnext, nextname, nextvalue) walks the VM's own key table, which the IR cannot express";
+const IN_OP: &str =
+    "AVM2 `in` converts a primitive operand to an object where the target's `in` throws";
+const DOMAIN_MEMORY: &str =
+    "domain memory (the program's `domainMemory` byte array and its load and store operations) has no IR representation";
+const XML_OP: &str =
+    "E4X (XML values, attributes, descendants, filters and namespaces) has no IR representation";
+const PROPERTY_ACCESS: &str = "a property access depends on the receiver's class (a typed slot coerces the stored value to its type, a method read is bound to its receiver, a sealed class throws for an undeclared name, a getter or setter runs), and the receiver's class is not known here";
+const SUPER_ACCESS: &str = "a super member access resolves through the superclass's traits (a method, accessor or slot), which are not looked up here, and the target's `super.name` only reaches methods and accessors";
 
 /// Whether `op_idx` lies in the entry block (before any other block starts).
 fn in_entry_block(block_map: &HashMap<usize, BlockId>, op_idx: usize) -> bool {
     block_map.keys().all(|&start| start == 0 || start > op_idx)
-}
-
-/// The method name of a call through a compile-time name.
-fn named_callee(prop: PropertyAccess, loc: &LocatedOp) -> Result<String, String> {
-    match prop {
-        PropertyAccess::Named(name) => Ok(name),
-        PropertyAccess::Indexed(_) => Err(unrepresentable(loc, CALL_INDEXED)),
-    }
-}
-
-/// The member-name operand of a super access, whose object must be `this`.
-fn super_member(
-    fb: &mut FunctionBuilder,
-    prop: PropertyAccess,
-    obj: ValueId,
-    this_values: &ThisValues,
-    loc: &LocatedOp,
-) -> Result<ValueId, String> {
-    if !this_values.is_this(obj) {
-        return Err(unrepresentable(loc, SUPER_RECEIVER));
-    }
-    match prop {
-        PropertyAccess::Named(name) => Ok(fb.const_string(&name)),
-        PropertyAccess::Indexed(_) => Err(unrepresentable(loc, SUPER_INDEXED)),
-    }
 }
 
 /// The values read from register 0 (`this`), when the method never writes it.
@@ -1481,6 +1441,11 @@ fn pool_const<T: Copy>(
         })
 }
 
+/// A register access is only translated for a parameter register (including
+/// `this`). AVM2 initialises every other register to `undefined` and does not
+/// check that a register is written before it is read, and proving a
+/// write-before-read on every path needs per-path tracking the translation
+/// does not do.
 fn check_local(locals: &[ValueId], idx: usize, loc: &LocatedOp) -> Result<(), String> {
     if idx < locals.len() {
         Ok(())
@@ -1488,7 +1453,7 @@ fn check_local(locals: &[ValueId], idx: usize, loc: &LocatedOp) -> Result<(), St
         Err(unrepresentable(
             loc,
             &format!(
-                "register {idx} is out of range ({} registers)",
+                "register {idx} is not a parameter register ({} including `this`); AVM2 starts it as undefined and reads before writes are not tracked",
                 locals.len()
             ),
         ))
@@ -1613,8 +1578,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "test", sig, &[], false, &HashSet::new()).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("return"), "expected return in:\n{output}");
     }
@@ -1648,8 +1622,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "answer", sig, &[], false, &HashSet::new()).unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "answer",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("const 42"),
@@ -1667,8 +1650,17 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "add_test", sig, &[], false, &HashSet::new())
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "add_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("add"), "unexpected error: {err}");
     }
 
@@ -1681,47 +1673,84 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "underflow", sig, &[], false, &HashSet::new())
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "underflow",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("underflow"), "unexpected error: {err}");
     }
 
-    #[test]
-    fn translate_getlocal_setlocal() {
-        let pool = empty_pool();
-        // pushbyte 10 (0x24 0x0A), setlocal 1 (0x63 0x01),
-        // getlocal 1 (0x62 0x01), returnvalue (0x48)
-        let code = vec![0x24, 10, 0x63, 0x01, 0x62, 0x01, 0x48];
-        let body = MethodBody {
-            method: Index::new(0),
-            max_stack: 1,
-            num_locals: 2,
-            init_scope_depth: 0,
-            max_scope_depth: 1,
-            code,
-            exceptions: vec![],
-            traits: vec![],
-        };
-        let method = Method {
-            name: Index::new(0),
-            params: vec![],
-            return_type: Index::new(0),
-            flags: MethodFlags::empty(),
-            body: Some(Index::new(0)),
-        };
-        let abc = make_abc(pool, vec![body.clone()], vec![method]);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
+    /// A signature with `this` and no other parameter.
+    fn this_sig(return_ty: Type) -> FunctionSig {
+        FunctionSig {
+            params: vec![Type::fresh_var()],
+            return_ty,
             ..Default::default()
-        };
+        }
+    }
 
-        let func =
-            translate_method_body(&abc, &body, "local_test", sig, &[], false, &HashSet::new())
-                .unwrap();
+    /// Translate raw code as a method on `this` in the given context.
+    fn translate_on_this(
+        pool: ConstantPool,
+        code: Vec<u8>,
+        num_locals: u32,
+        context: MethodContext,
+    ) -> Result<Function, String> {
+        let (abc, body) = build_abc(pool, code, num_locals, 2);
+        translate_method_body(
+            &abc,
+            &body,
+            "C::m",
+            this_sig(Type::fresh_var()),
+            &[None],
+            true,
+            context,
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn parameter_registers_are_read_and_written() {
+        // pushbyte 10, setlocal 0, getlocal 0, returnvalue
+        let func = translate_on_this(
+            empty_pool(),
+            vec![0x24, 10, 0x63, 0x00, 0x62, 0x00, 0x48],
+            1,
+            MethodContext::Instance,
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("store"), "expected store in:\n{output}");
         assert!(output.contains("load"), "expected load in:\n{output}");
+    }
+
+    #[test]
+    fn non_parameter_registers_are_rejected() {
+        // pushbyte 10, setlocal 1, getlocal 1, returnvalue
+        let err = translate_on_this(
+            empty_pool(),
+            vec![0x24, 10, 0x63, 0x01, 0x62, 0x01, 0x48],
+            2,
+            MethodContext::Instance,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a parameter register"), "{err}");
+        // inclocal 1
+        let err = translate_on_this(
+            empty_pool(),
+            vec![0x92, 0x01, 0x47],
+            2,
+            MethodContext::Instance,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a parameter register"), "{err}");
     }
 
     /// Helper: build a constant pool with a single QName multiname.
@@ -1792,69 +1821,33 @@ mod tests {
     }
 
     #[test]
-    fn translate_getproperty_setproperty() {
-        let pool = pool_with_qname("foo");
-        let code = vec![
-            0x62, 0x00, // getlocal 0
-            0x24, 42, // pushbyte 42
-            0x61, 0x01, // setproperty mn:1
-            0x62, 0x00, // getlocal 0
-            0x66, 0x01, // getproperty mn:1
-            0x48, // returnvalue
+    fn property_accesses_are_rejected() {
+        // (code, expected fragment)
+        let cases: Vec<Vec<u8>> = vec![
+            // getlocal 0, pushbyte 42, setproperty mn:1, returnvoid
+            vec![0x62, 0x00, 0x24, 42, 0x61, 0x01, 0x47],
+            // getlocal 0, pushbyte 42, initproperty mn:1, returnvoid
+            vec![0x62, 0x00, 0x24, 42, 0x68, 0x01, 0x47],
+            // getlocal 0, getproperty mn:1, returnvalue
+            vec![0x62, 0x00, 0x66, 0x01, 0x48],
+            // getlocal 0, pushbyte 5, callproperty mn:1 argc:1, returnvalue
+            vec![0x62, 0x00, 0x24, 5, 0x46, 0x01, 0x01, 0x48],
+            // getlocal 0, callpropvoid mn:1 argc:0, returnvoid
+            vec![0x62, 0x00, 0x4F, 0x01, 0x00, 0x47],
         ];
-        let (abc, body) = build_abc(pool, code, 1, 2);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
-            ..Default::default()
-        };
-
-        let func =
-            translate_method_body(&abc, &body, "prop_test", sig, &[], false, &HashSet::new())
-                .unwrap();
-        let output = format!("{func}");
-        assert!(
-            output.contains("set_field"),
-            "expected set_field in:\n{output}"
-        );
-        assert!(
-            output.contains("\"foo\""),
-            "expected field name \"foo\" in:\n{output}"
-        );
-        assert!(
-            output.contains("get_field"),
-            "expected get_field in:\n{output}"
-        );
-    }
-
-    #[test]
-    fn translate_callproperty() {
-        let pool = pool_with_qname("bar");
-        let code = vec![
-            0x62, 0x00, // getlocal 0  (receiver)
-            0x24, 5, // pushbyte 5  (argument)
-            0x46, 0x01, 0x01, // callproperty mn:1, num_args:1
-            0x48, // returnvalue
-        ];
-        let (abc, body) = build_abc(pool, code, 1, 2);
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::fresh_var(),
-            ..Default::default()
-        };
-
-        let func =
-            translate_method_body(&abc, &body, "call_test", sig, &[], false, &HashSet::new())
-                .unwrap();
-        let output = format!("{func}");
-        assert!(
-            output.contains("call_method"),
-            "expected call_method in:\n{output}"
-        );
-        assert!(
-            output.contains("\"bar\""),
-            "expected method name \"bar\" in:\n{output}"
-        );
+        for code in cases {
+            let err = translate_on_this(
+                pool_with_qname("foo"),
+                code.clone(),
+                1,
+                MethodContext::Instance,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("receiver's class"),
+                "{code:?}: unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1884,8 +1877,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(&abc, &body, "obj_test", sig, &[], false, &HashSet::new())
-            .unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "obj_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("syscall \"Flash.Object\".\"newObject\""),
@@ -1926,6 +1928,7 @@ mod tests {
             sig.clone(),
             &[],
             false,
+            MethodContext::Static,
             &HashSet::new(),
         )
         .unwrap();
@@ -1943,6 +1946,7 @@ mod tests {
             sig,
             &[],
             false,
+            MethodContext::Static,
             &HashSet::new(),
         )
         .unwrap();
@@ -1968,8 +1972,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(&abc, &body, "str_test", sig, &[], false, &HashSet::new())
-            .unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "str_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("\"hello\""),
@@ -1993,9 +2006,17 @@ mod tests {
             ..Default::default()
         };
 
-        let func =
-            translate_method_body(&abc, &body, "double_test", sig, &[], false, &HashSet::new())
-                .unwrap();
+        let func = translate_method_body(
+            &abc,
+            &body,
+            "double_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap();
         let output = format!("{func}");
         assert!(output.contains("2.75"), "expected const 2.75 in:\n{output}");
     }
@@ -2025,6 +2046,7 @@ mod tests {
             sig,
             &[],
             false,
+            MethodContext::Static,
             &HashSet::new(),
         )
         .unwrap();
@@ -2041,8 +2063,17 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        translate_method_body(&abc, &body, "err_test", sig, &[], false, &HashSet::new())
-            .unwrap_err()
+        translate_method_body(
+            &abc,
+            &body,
+            "err_test",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err()
     }
 
     #[test]
@@ -2097,8 +2128,17 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "dbg", sig, &[], false, &HashSet::new())
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "dbg",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("out of range"), "unexpected error: {err}");
     }
 
@@ -2136,7 +2176,7 @@ mod tests {
             (vec![0x24, 1, 0x72, 0x48], "E4X"),
             (vec![0x24, 1, 0x24, 2, 0x1F, 0x48], "enumeration"),
             (vec![0x24, 1, 0x24, 2, 0x41, 0x00, 0x48], "receiver"),
-            (vec![0x24, 1, 0x42, 0x00, 0x48], "constructs"),
+            (vec![0x24, 1, 0x42, 0x00, 0x48], "construction"),
         ];
         for (code, fragment) in cases {
             let err = translate_err(code.clone(), 1);
@@ -2158,8 +2198,17 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "coerce", sig, &[], false, &HashSet::new())
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "coerce",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("type assertion"), "unexpected error: {err}");
     }
 
@@ -2177,76 +2226,183 @@ mod tests {
             return_ty: Type::fresh_var(),
             ..Default::default()
         };
-        let err = translate_method_body(&abc, &body, "proto", sig, &[], false, &HashSet::new())
-            .unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "proto",
+            sig,
+            &[],
+            false,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("__proto__"), "unexpected error: {err}");
     }
 
-    fn super_call_sig() -> FunctionSig {
-        FunctionSig {
-            params: vec![Type::fresh_var()],
-            return_ty: Type::Void,
-            ..Default::default()
+    #[test]
+    fn super_member_accesses_are_rejected() {
+        // getlocal 0, callsupervoid mn:1 argc:0, returnvoid
+        let err = translate_on_this(
+            pool_with_qname("m"),
+            vec![0x62, 0x00, 0x4E, 0x01, 0x00, 0x47],
+            1,
+            MethodContext::Instance,
+        )
+        .unwrap_err();
+        assert!(err.contains("super member access"), "{err}");
+    }
+
+    #[test]
+    fn construct_super_of_object_is_translated() {
+        // getlocal 0, constructsuper argc:0, returnvoid
+        let func = translate_on_this(
+            empty_pool(),
+            vec![0x62, 0x00, 0x49, 0x00, 0x47],
+            1,
+            MethodContext::ObjectConstructor,
+        )
+        .unwrap();
+        let output = format!("{func}");
+        assert!(
+            output.contains("constructSuper"),
+            "unexpected output:\n{output}"
+        );
+    }
+
+    #[test]
+    fn construct_super_is_rejected_outside_an_object_constructor() {
+        for context in [MethodContext::Instance, MethodContext::Static] {
+            let err =
+                translate_on_this(empty_pool(), vec![0x62, 0x00, 0x49, 0x00, 0x47], 1, context)
+                    .unwrap_err();
+            assert!(
+                err.contains("constructor of a class whose superclass"),
+                "{err}"
+            );
         }
     }
 
     #[test]
-    fn super_call_on_this_is_translated() {
-        let pool = pool_with_qname("m");
-        // getlocal 0, callsupervoid mn:1 argc:0, returnvoid
-        let (abc, body) = build_abc(pool, vec![0x62, 0x00, 0x4E, 0x01, 0x00, 0x47], 1, 1);
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "C::m",
-            super_call_sig(),
-            &[None],
-            true,
-            &HashSet::new(),
+    fn construct_super_with_arguments_is_rejected() {
+        // getlocal 0, pushbyte 1, constructsuper argc:1, returnvoid
+        let err = translate_on_this(
+            empty_pool(),
+            vec![0x62, 0x00, 0x24, 1, 0x49, 0x01, 0x47],
+            1,
+            MethodContext::ObjectConstructor,
         )
-        .unwrap();
-        let output = format!("{func}");
-        assert!(output.contains("callSuper"), "unexpected output:\n{output}");
+        .unwrap_err();
+        assert!(err.contains("arguments"), "{err}");
     }
 
     #[test]
-    fn super_call_on_other_values_is_rejected() {
-        let pool = pool_with_qname("m");
-        // getlocal 1, callsupervoid mn:1 argc:0, returnvoid
-        let (abc, body) = build_abc(pool.clone(), vec![0x62, 0x01, 0x4E, 0x01, 0x00, 0x47], 2, 1);
-        let err = translate_method_body(
-            &abc,
-            &body,
-            "C::m",
-            super_call_sig(),
-            &[None],
-            true,
-            &HashSet::new(),
+    fn construct_super_on_other_values_is_rejected() {
+        // pushbyte 1, constructsuper argc:0, returnvoid
+        let err = translate_on_this(
+            empty_pool(),
+            vec![0x24, 1, 0x49, 0x00, 0x47],
+            1,
+            MethodContext::ObjectConstructor,
         )
         .unwrap_err();
-        assert!(err.contains("`this`"), "unexpected error: {err}");
+        assert!(err.contains("`this`"), "{err}");
 
-        // getlocal 0 after register 0 was overwritten.
-        let (abc, body) = build_abc(
-            pool,
-            vec![
-                0x24, 1, 0x63, 0x00, // pushbyte 1, setlocal 0
-                0x62, 0x00, 0x4E, 0x01, 0x00, 0x47,
-            ],
+        // register 0 overwritten before it is read.
+        let err = translate_on_this(
+            empty_pool(),
+            vec![0x24, 1, 0x63, 0x00, 0x62, 0x00, 0x49, 0x00, 0x47],
             1,
-            1,
-        );
+            MethodContext::ObjectConstructor,
+        )
+        .unwrap_err();
+        assert!(err.contains("`this`"), "{err}");
+    }
+
+    /// An ABC whose only method has the given parameter and return types.
+    fn typed_abc(param_kind: u32, return_type: u32, code: Vec<u8>) -> (AbcFile, MethodBody) {
+        let mut pool = pool_with_qname("int");
+        pool.strings.push(b"void".to_vec()); // string 3
+        pool.multinames.push(Multiname::QName {
+            namespace: Index::new(1),
+            name: Index::new(3),
+        }); // multiname 2: void
+        let (mut abc, body) = build_abc(pool, code, 2, 1);
+        abc.methods[0].params = vec![MethodParam {
+            name: None,
+            kind: Index::new(param_kind),
+            default_value: None,
+        }];
+        abc.methods[0].return_type = Index::new(return_type);
+        (abc, body)
+    }
+
+    fn translate_typed(abc: &AbcFile, body: &MethodBody) -> Result<Function, String> {
+        let sig = FunctionSig {
+            params: vec![Type::fresh_var(), Type::fresh_var()],
+            return_ty: Type::fresh_var(),
+            ..Default::default()
+        };
+        translate_method_body(
+            abc,
+            body,
+            "C::m",
+            sig,
+            &[None, None],
+            true,
+            MethodContext::Instance,
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn declared_types_are_rejected_and_untyped_methods_translate() {
+        // getlocal 1, returnvalue
+        let code = vec![0x62, 0x01, 0x48];
+        let (abc, body) = typed_abc(0, 0, code.clone());
+        translate_typed(&abc, &body).unwrap();
+
+        let (abc, body) = typed_abc(1, 0, code.clone());
+        let err = translate_typed(&abc, &body).unwrap_err();
+        assert!(err.contains("parameter 0 is declared with a type"), "{err}");
+
+        let (abc, body) = typed_abc(0, 1, code);
+        let err = translate_typed(&abc, &body).unwrap_err();
+        assert!(err.contains("return type `int`"), "{err}");
+    }
+
+    #[test]
+    fn void_methods_return_nothing() {
+        // getlocal 1, returnvalue in a method declared void
+        let (abc, body) = typed_abc(0, 2, vec![0x62, 0x01, 0x48]);
+        let mut sig = this_sig(Type::Void);
+        sig.params.push(Type::fresh_var());
         let err = translate_method_body(
             &abc,
             &body,
             "C::m",
-            super_call_sig(),
-            &[None],
+            sig.clone(),
+            &[None, None],
             true,
+            MethodContext::Instance,
             &HashSet::new(),
         )
         .unwrap_err();
-        assert!(err.contains("`this`"), "unexpected error: {err}");
+        assert!(err.contains("declared `void`"), "{err}");
+
+        // returnvoid is fine.
+        let (abc, body) = typed_abc(0, 2, vec![0x47]);
+        translate_method_body(
+            &abc,
+            &body,
+            "C::m",
+            sig,
+            &[None, None],
+            true,
+            MethodContext::Instance,
+            &HashSet::new(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2263,8 +2419,17 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let err =
-            translate_method_body(&abc, &body, "f", sig, &[], true, &HashSet::new()).unwrap_err();
+        let err = translate_method_body(
+            &abc,
+            &body,
+            "f",
+            sig,
+            &[],
+            true,
+            MethodContext::Static,
+            &HashSet::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("registers"), "unexpected error: {err}");
     }
 }

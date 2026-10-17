@@ -11,7 +11,7 @@ use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, 
 use crate::multiname::{
     pool_string, resolve_class_ref, resolve_multiname_structured, resolve_type, NsKind,
 };
-use crate::translate::{check_method_flags, translate_method_body};
+use crate::translate::{check_method_flags, translate_method_body, MethodContext};
 
 /// Information about a translated class.
 pub struct ClassInfo {
@@ -79,12 +79,21 @@ pub fn translate_class(
 
     let mut functions = Vec::new();
 
-    // Constructor: Instance.init_method
+    // Constructor: Instance.init_method. A constructor must run its
+    // superclass's constructor, which is only translated for `Object` (a no-op
+    // the target omits); a constructor of any other class is refused.
+    if let Some(sc) = super_class.as_deref().filter(|sc| *sc != "Object") {
+        if !is_interface {
+            return Err(format!(
+                "{class_short_name}::new: the class extends `{sc}`; its superclass constructor call is not checked against that constructor's parameters or the target's `super()` ordering"
+            ));
+        }
+    }
     let ctor = translate_class_method(
         abc,
         &instance.init_method,
         &format!("{class_short_name}::new"),
-        true,
+        MethodContext::ObjectConstructor,
         Some(&class_short_name),
         class_type_ids,
         program_classes,
@@ -111,7 +120,7 @@ pub fn translate_class(
                 abc,
                 &method_idx,
                 &func_name,
-                true,
+                MethodContext::Instance,
                 Some(&class_short_name),
                 class_type_ids,
                 program_classes,
@@ -153,12 +162,12 @@ pub fn translate_class(
 
     // Static initializer: Class.init_method
     // cinit receives the class/scope object as `this` (AVM2 register 0),
-    // so has_self = true to ensure register 0 is initialized from param(0).
+    // so register 0 is initialized from param(0).
     let cinit = translate_class_method(
         abc,
         &class.init_method,
         &format!("{class_short_name}::cinit"),
-        true,
+        MethodContext::Static,
         None,
         class_type_ids,
         program_classes,
@@ -180,7 +189,7 @@ pub fn translate_class(
 
     // Static methods from class traits.
     // AVM2 register 0 is always reserved (global scope for statics), so
-    // has_self = true keeps locals[] aligned with AVM2 register numbering.
+    // The implicit `this` slot keeps locals[] aligned with AVM2 register numbering.
     for trait_ in &class.traits {
         if let Some((method_idx, method_kind, prefix)) = trait_method(&trait_.kind, true) {
             let bare_name = resolve_trait_bare_name(pool, trait_)?;
@@ -190,7 +199,7 @@ pub fn translate_class(
                 abc,
                 &method_idx,
                 &func_name,
-                true,
+                MethodContext::Static,
                 None,
                 class_type_ids,
                 program_classes,
@@ -430,14 +439,14 @@ fn trait_visibility(pool: &ConstantPool, trait_: &Trait) -> Result<Visibility, S
 
 /// Translate a method (by its index) into an IR function.
 ///
-/// `has_self` indicates whether the first parameter is an implicit `this`.
-/// `class_name` provides the owning class name so `this` can be typed as `Instance(id)`.
+/// Register 0 is always the implicit `this` (the class object in a static
+/// context). `class_name` provides the owning class name so `this` can be typed as `Instance(id)`.
 #[allow(clippy::too_many_arguments)]
 fn translate_class_method(
     abc: &AbcFile,
     method_idx: &Index<swf::avm2::types::Method>,
     func_name: &str,
-    has_self: bool,
+    context: MethodContext,
     class_name: Option<&str>,
     class_type_ids: &HashMap<String, TypeId>,
     program_classes: &HashSet<String>,
@@ -465,30 +474,28 @@ fn translate_class_method(
     // Build parameter types and extract parameter names.
     let mut param_types = Vec::new();
     let mut param_names: Vec<Option<String>> = Vec::new();
-    if has_self {
-        let self_ty = match class_name {
-            Some(name) => {
-                let id = class_type_ids.get(name).copied().ok_or_else(|| {
-                    format!("{func_name}: class `{name}` has no interned TypeId for its `this` parameter")
-                })?;
-                Type::Instance(id)
-            }
-            // Static methods and the static initializer: register 0 is the class/global
-            // scope object, which has no declared type.
-            None => Type::fresh_var(),
-        };
-        param_types.push(self_ty);
-        param_names.push(None); // `this` — backend handles via self_value
-    }
-    // We intentionally ignore HAS_PARAM_NAMES from the ABC method_info.
-    // In this SWF the param_name string indices resolve to unrelated strings
-    // (e.g. "game", "DUNGEON_WITCH_CUM_WITCH_BEDROOM") instead of the real
-    // parameter names.  Op::Debug opcodes embedded in the method body provide
-    // the correct variable names — including for parameter registers.
+    let self_ty = match class_name {
+        Some(name) => {
+            let id = class_type_ids.get(name).copied().ok_or_else(|| {
+                format!(
+                    "{func_name}: class `{name}` has no interned TypeId for its `this` parameter"
+                )
+            })?;
+            Type::Instance(id)
+        }
+        // Static methods and the static initializer: register 0 is the class/global
+        // scope object, which has no declared type.
+        None => Type::fresh_var(),
+    };
+    param_types.push(self_ty);
+    param_names.push(None); // `this` — backend handles via self_value
+                            // We intentionally ignore HAS_PARAM_NAMES from the ABC method_info.
+                            // In this SWF the param_name string indices resolve to unrelated strings
+                            // (e.g. "game", "DUNGEON_WITCH_CUM_WITCH_BEDROOM") instead of the real
+                            // parameter names.  Op::Debug opcodes embedded in the method body provide
+                            // the correct variable names — including for parameter registers.
     let mut defaults: Vec<Option<Constant>> = Vec::new();
-    if has_self {
-        defaults.push(None); // `this` has no default
-    }
+    defaults.push(None); // `this` has no default
     for param in &method.params {
         param_types.push(resolve_type(pool, &param.kind, program_classes)?);
         param_names.push(None);
@@ -521,7 +528,8 @@ fn translate_class_method(
         func_name,
         sig,
         &param_names,
-        has_self,
+        true,
+        context,
         program_classes,
     )?;
     Ok(Some(func))
