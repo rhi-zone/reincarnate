@@ -2173,3 +2173,37 @@ fn ushr_emits_native_unsigned_shift() {
         "expected a native `>>>`:\n{out}"
     );
 }
+
+/// A call to the registered `instanceof_val` primitive emits the native `instanceof`.
+#[test]
+fn instanceof_val_emits_native_instanceof() {
+    let out = build_and_emit(|mb| {
+        mb.register_runtime(
+            "instanceof_val",
+            FunctionSig {
+                params: vec![Type::Value, Type::Value],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sig = FunctionSig {
+            params: vec![Type::Value, Type::Value],
+            return_ty: Type::Bool,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("check", sig, Visibility::Public);
+        fb.set_registry(mb.runtime_registry().clone());
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let r = fb
+            .try_call_named("instanceof_val", &[a, b], Type::Bool)
+            .unwrap();
+        fb.ret(Some(r));
+        mb.add_function(fb.build()).unwrap();
+    });
+    assert!(
+        out.contains("return v0 instanceof v1;"),
+        "expected a native `instanceof`:\n{out}"
+    );
+}

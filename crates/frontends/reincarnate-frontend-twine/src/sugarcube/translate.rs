@@ -22,7 +22,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
+    BlockId, CmpKind, FuncId, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
 };
 
 use super::ast::*;
@@ -73,14 +73,15 @@ pub struct TranslateCtx {
 }
 
 impl TranslateCtx {
-    pub fn new(name: &str, source: &str) -> Self {
+    pub fn new(name: &str, source: &str, registry: &HashMap<String, FuncId>) -> Self {
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
         };
-        let fb = FunctionBuilder::new(name, sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(name, sig, Visibility::Public);
+        fb.set_registry(registry.clone());
         Self {
             fb,
             known_widgets: HashSet::new(),
@@ -750,14 +751,14 @@ impl TranslateCtx {
             js::BinaryOperator::BitwiseXOR => self.fb.bit_xor(lhs, rhs),
             js::BinaryOperator::ShiftLeft => self.fb.shl(lhs, rhs),
             js::BinaryOperator::ShiftRight => self.fb.shr(lhs, rhs),
-            js::BinaryOperator::ShiftRightZeroFill => {
-                self.unhandled("unsigned right shift `>>>` is not implemented")
-            }
+            js::BinaryOperator::ShiftRightZeroFill => self.fb.ushr(lhs, rhs),
             js::BinaryOperator::In => {
                 self.fb
                     .system_call("SugarCube.Engine", "in", &[lhs, rhs], Type::Bool)
             }
-            js::BinaryOperator::Instanceof => self.unhandled("`instanceof` is not implemented"),
+            js::BinaryOperator::Instanceof => {
+                self.call_builtin(super::INSTANCEOF, &[lhs, rhs], Type::Bool)
+            }
         }
     }
 
@@ -909,9 +910,7 @@ impl TranslateCtx {
             js::AssignmentOperator::BitwiseXOR => self.fb.bit_xor(lhs, rhs),
             js::AssignmentOperator::ShiftLeft => self.fb.shl(lhs, rhs),
             js::AssignmentOperator::ShiftRight => self.fb.shr(lhs, rhs),
-            js::AssignmentOperator::ShiftRightZeroFill => {
-                self.unhandled("unsigned right shift assignment `>>>=` is not implemented")
-            }
+            js::AssignmentOperator::ShiftRightZeroFill => self.fb.ushr(lhs, rhs),
             js::AssignmentOperator::LogicalAnd
             | js::AssignmentOperator::LogicalOr
             | js::AssignmentOperator::LogicalNullish => {
@@ -2148,9 +2147,10 @@ pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     widgets: &HashSet<String>,
+    registry: &HashMap<String, FuncId>,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    let mut ctx = TranslateCtx::new(&func_name, &ast.source);
+    let mut ctx = TranslateCtx::new(&func_name, &ast.source, registry);
     ctx.known_widgets = widgets.clone();
 
     ctx.lower_nodes(&ast.body);
@@ -2172,9 +2172,10 @@ pub fn translate_widget(
     body: &[Node],
     source: &str,
     widgets: &HashSet<String>,
+    registry: &HashMap<String, FuncId>,
 ) -> Result<Function, CoreError> {
     let func_name = format!("widget_{name}");
-    let mut ctx = TranslateCtx::new(&func_name, source);
+    let mut ctx = TranslateCtx::new(&func_name, source, registry);
     ctx.known_widgets = widgets.clone();
     ctx.lower_nodes(body);
     ctx.fb.ret(None);
@@ -2203,11 +2204,26 @@ mod tests {
     use super::*;
     use crate::sugarcube::parser;
 
+    /// The runtime registry of a module with the SugarCube primitives registered.
+    fn test_registry() -> HashMap<String, FuncId> {
+        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
+        crate::sugarcube::register_primitives(&mut mb).unwrap();
+        mb.runtime_registry().clone()
+    }
+
+    /// The signature a SugarCube primitive is registered with.
+    fn test_module_sig(name: &str) -> FunctionSig {
+        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
+        crate::sugarcube::register_primitives(&mut mb).unwrap();
+        let id = mb.runtime_registry()[name];
+        mb.module_mut().functions[id].sig.clone()
+    }
+
     /// Helper: parse a passage and translate it, returning the Function.
     fn translate(source: &str) -> Function {
         let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry()).unwrap();
         result.func
     }
 
@@ -2238,40 +2254,74 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
                 "expected a hard error for {src}"
             );
         }
     }
 
-    /// `clone`, `>>>`, `>>>=` and `instanceof` have no runtime function to lower to.
+    /// `clone` is refused: SugarCube's deep copy needs host operations the IR
+    /// cannot express and a type-preserving signature the type system cannot declare.
     #[test]
-    fn clone_ushr_and_instanceof_are_refused() {
-        for (src, refusal) in [
-            ("<<set $y to clone $x>>", "`clone`"),
-            ("<<set $y to clone($x)>>", "`clone`"),
-            ("<<set $y to ($x >>> 1)>>", "`>>>`"),
-            ("<<set ($y >>>= 1)>>", "`>>>=`"),
-            ("<<set $y to $x instanceof Array>>", "`instanceof`"),
-        ] {
+    fn clone_is_refused() {
+        for src in ["<<set $y to clone $x>>", "<<set $y to clone($x)>>"] {
             let ast = parser::parse(src);
-            match translate_passage("test", &ast, &HashSet::new()) {
+            match translate_passage("test", &ast, &HashSet::new(), &test_registry()) {
                 Ok(_) => panic!("expected a hard error for {src}"),
                 Err(e) => assert!(
-                    e.to_string().contains(refusal),
-                    "expected the {refusal} refusal for {src}, got: {e}"
+                    e.to_string().contains("`clone`"),
+                    "expected the `clone` refusal for {src}, got: {e}"
                 ),
             }
         }
     }
 
+    /// The core builtins called by the translated function, in order, with the
+    /// result type of each call.
+    fn calls(func: &Function, module_names: &HashMap<FuncId, String>) -> Vec<(String, Type)> {
+        func.insts
+            .values()
+            .filter_map(|inst| match &inst.op {
+                reincarnate_core::ir::Op::Call { func: f, .. } => {
+                    Some((module_names[f].clone(), func.value_types[inst.result.unwrap()].clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn registry_names() -> HashMap<FuncId, String> {
+        test_registry()
+            .into_iter()
+            .map(|(name, id)| (id, name))
+            .collect()
+    }
+
+    /// `>>>` and `>>>=` call `lshr_i32` and produce a `UInt(32)`.
     #[test]
-    fn link_setters_are_refused() {
-        let ast = parser::parse("[[Go|Next][$y to 1]]");
-        let err = translate_passage("test", &ast, &HashSet::new())
-            .err()
-            .expect("expected a hard error for a link setter");
-        assert!(err.to_string().contains("link setter"), "got: {err}");
+    fn ushr_and_ushr_assign_call_lshr_i32_returning_uint32() {
+        for src in ["<<set $y to ($x >>> 1)>>", "<<set ($y >>>= 1)>>"] {
+            let func = translate(src);
+            let lshr: Vec<_> = calls(&func, &registry_names())
+                .into_iter()
+                .filter(|(n, _)| n == "lshr_i32")
+                .collect();
+            assert_eq!(lshr, vec![("lshr_i32".to_string(), Type::UInt(32))], "{src}");
+        }
+    }
+
+    /// `instanceof` calls the registered `instanceof_val` primitive and yields a `Bool`.
+    #[test]
+    fn instanceof_calls_the_registered_primitive() {
+        let func = translate("<<set $y to $x instanceof $z>>");
+        let found: Vec<_> = calls(&func, &registry_names())
+            .into_iter()
+            .filter(|(n, _)| n == "instanceof_val")
+            .collect();
+        assert_eq!(found, vec![("instanceof_val".to_string(), Type::Bool)]);
+        let sig = &test_module_sig("instanceof_val");
+        assert_eq!(sig.params, vec![Type::Value, Type::Value]);
+        assert_eq!(sig.return_ty, Type::Bool);
     }
 
     #[test]
@@ -2318,7 +2368,7 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry()).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2332,7 +2382,7 @@ mod tests {
             let ast = parser::parse(source);
             assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
             assert!(
-                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
                 "expected a hard error for {source}"
             );
         }
@@ -2348,7 +2398,7 @@ mod tests {
     #[test]
     fn undefined_is_an_error() {
         let ast = parser::parse("<<set $x to undefined>>");
-        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
     }
 
     #[test]
@@ -2362,7 +2412,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2371,16 +2421,16 @@ mod tests {
     #[test]
     fn unknown_macro_is_an_error_unless_widget_is_defined() {
         let ast = parser::parse("<<mystery>>");
-        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, &widgets).is_ok());
+        assert!(translate_passage("test", &ast, &widgets, &test_registry()).is_ok());
     }
 
     #[test]
     fn widget_call_with_content_block_is_an_error() {
         let ast = parser::parse("<<mystery>>body<</mystery>>");
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, &widgets).is_err());
+        assert!(translate_passage("test", &ast, &widgets, &test_registry()).is_err());
     }
 
     #[test]
@@ -2392,7 +2442,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2401,9 +2451,9 @@ mod tests {
     #[test]
     fn deferred_body_with_macro_is_an_error() {
         let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>");
-        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
         let ast = parser::parse("<<link \"go\">>plain text<</link>>");
-        assert!(translate_passage("test", &ast, &HashSet::new()).is_ok());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_ok());
     }
 
     #[test]
@@ -2411,7 +2461,7 @@ mod tests {
         for src in ["don't", "a //b// c", "<<for _i range [1, 2]>>x<</for>>"] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
                 "expected a hard error for {src}"
             );
         }

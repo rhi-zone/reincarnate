@@ -1229,6 +1229,7 @@ fn binop_str(op: BinOp) -> &'static str {
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
         BinOp::Ushr => ">>>",
+        BinOp::Instanceof => "instanceof",
     }
 }
 

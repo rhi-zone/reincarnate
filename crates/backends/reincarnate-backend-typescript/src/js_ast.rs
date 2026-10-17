@@ -9,7 +9,7 @@
 
 use reincarnate_core::ir::{CastKind, CmpKind, Constant, MethodKind, Type, Visibility};
 
-/// Binary arithmetic/bitwise operators.
+/// Binary operators: arithmetic, bitwise, and `instanceof`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -23,6 +23,8 @@ pub enum BinOp {
     Shl,
     Shr,
     Ushr,
+    /// `lhs instanceof rhs` where `rhs` is a runtime value (not a static type).
+    Instanceof,
 }
 
 /// Unary operators.

@@ -579,6 +579,10 @@ fn lower_builtin_opt(
         "shl_i32" => Some(bin_op(op_name, BinOp::Shl, args, ctx)?),
         "shr_i32" => Some(bin_op(op_name, BinOp::Shr, args, ctx)?),
         "lshr_i32" => Some(bin_op(op_name, BinOp::Ushr, args, ctx)?),
+
+        // --- instanceof (registered by the SugarCube frontend) ---
+        // `instanceof_val(value, constructor)` -> `value instanceof constructor`
+        "instanceof_val" => Some(bin_op(op_name, BinOp::Instanceof, args, ctx)?),
         "bitand_i32" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
         "bitor_i32" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
         "bitxor_i32" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
