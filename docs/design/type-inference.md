@@ -27,8 +27,8 @@ Recovering that meaning is the job of inference [user]. The evidence it can use:
 - **Consumers:** how values are used.
 - **Engine contracts:** what the engine's built-in operations accept and return.
 - **The source runtime's own coercions and checks.**
-- **Declarations:** evidence of intent only (**OPEN, D1**: whether inference
-  reads declarations at all, see §4.5 rule 2).
+- **Declarations:** evidence of intent only (**ANSWERED, D1**, see §10: not
+  authoritative, not a tie-breaker; still evidence).
 
 There is one fixed constraint: the emitted program has the same observable
 behaviour as the source, bugs included [user, CLAUDE.md Law 3]. Inference
@@ -93,7 +93,7 @@ following.
    - What remains is intent (§4.5, rule 2) [design rule; not stated by the
      owner. The owner said a declared type is not fixed ("is a declared type
      fixed / obviously fucking not", 2026-10-16); that statement does not say
-     declarations break ties]. **OPEN (D1)**, see §4.5 rule 2.
+     declarations break ties]. **ANSWERED (D1)**, see §10.
 6. **Engine contracts in IR.** Every engine operation is a function with a
    finite set of typed overloads, plus a dynamic overload over `Value` where one
    applies. Each overload is an IR runtime body, or a backend primitive when IR
@@ -334,10 +334,8 @@ lexicographic order.
    turns the program's own coercions into identities wins. Each site counts as
    one unit.
 
-   **OPEN (D4, owner decision):** is this conversion-count objective what the
-   owner means by "majority wins is correct fwiw, since occasionally there will
-   be bugs" (2026-03-18)? CLAUDE.md Law 4 says conflicting evidence is resolved
-   "never by vote, threshold, or choosing whichever side reduces errors".
+   **ANSWERED (D4)**, see §10. The owner's reply questions the question; this
+   rule's text has not been revised.
 2. **Agreement with declarations.**
    - Declarations state the author's intent. They are not authoritative, and
      they cannot outweigh the behaviour evidence in (1).
@@ -345,9 +343,9 @@ lexicographic order.
      [design rule; not stated by the owner, see §2.5].
    - For example, an AS3 parameter declared `Entity` that only ever receives
      `Zombie` stays `Entity` [derived from this rule].
-   - **OPEN (D1, owner decision):** beyond their runtime-enforced coercions
-     (§2.4), are declarations rule-2 tie-breakers, or are they not read by
-     inference at all?
+   - **ANSWERED (D1)**, see §10: the owner said "no" to declarations as
+     tie-breakers, so the "decide among typings" bullet above is superseded;
+     the rule's text has not been revised.
 3. **Named types over synthesized ones.**
    - A union of classes becomes their unique least common named supertype,
      provided every consumed member exists on that supertype with compatible
@@ -358,10 +356,10 @@ lexicographic order.
      rule; not stated by the owner. In the same 2026-04-25 conversation the
      owner answered "So the union accumulation the solver already does is
      correct in principle" with "also wrong"].
-   - **OPEN (D2, owner decision):** what is emitted when no named supertype
-     passes all constraints? On 2026-04-25 the owner rejected both the nearest
-     common ancestor ("lmao wrong") and union accumulation as correct in
-     principle ("also wrong").
+   - **ANSWERED (D2)**, see §10: unions are emittable, so this is not an open
+     question. On 2026-04-25 the owner rejected both the nearest common
+     ancestor ("lmao wrong") and union accumulation as correct in principle
+     ("also wrong").
 4. **Most specific,** compared pointwise using the order defined in §3. Typing
    A beats typing B iff A is at least as specific as B at every location, and
    strictly more specific at one or more. Incomparable typings go to rule (5).
@@ -369,11 +367,8 @@ lexicographic order.
    is a type the evidence did not decide. It is reported as a **warning** at the
    location.
 
-   **OPEN (D3, owner decision):** should a rule-(5) tie be a warning or an
-   error? CLAUDE.md requires an error-severity diagnostic for every location
-   inference could not resolve, and this rule describes such a location. Is
-   breaking the tie by IR order acceptable at all under "never resolve a type
-   from partial evidence"?
+   **ANSWERED (D3)**, see §10. The owner's reply questions the question; this
+   rule's text has not been revised.
 
 Rule (1) is a count. For a single location whose evidence is split, it compares
 how much of the program would need conversions under each typing. Adding uses
@@ -514,7 +509,7 @@ Each case below has a fixed severity.
 
 - A source operation that would fail at runtime and is preserved as a check, at
   the check site.
-- A rule-(5) tie (**OPEN, D3**: warning or error, see §4.5 rule 5).
+- A rule-(5) tie (**ANSWERED, D3**, see §10; severity not revised here).
 
 **Info**
 
@@ -555,7 +550,7 @@ all-baseline typing is admissible.
 | …plus one `flag * 10` | `Bool`, with `bool → number` at that one site |
 | …plus `json_stringify` of the struct holding it | The serialiser observes the field's kind. Either the field stays a number, or the serialiser gets `bool → number`; rule (1) decides. |
 | `n = 5`, only ever concatenated | A number, with the concatenation's to-string at each site. `String` is not a candidate (§4.4). |
-| `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`, **if** `noone` is represented as null, which is **OPEN (D6)**: the owner has not decided whether `noone` is `Null` or a numeric sentinel. Under that reading `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
+| `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`, **if** `noone` is represented as null, which **ANSWERED (D6)**, see §10, leaves to the semantics of `noone` (decided like `0`/`false`), not a standalone choice. Under that reading `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
 | `race = 0.0` as a sentinel, later `race = "elf"` | SSA separates the stores. At a phi whose consumers distinguish the two, it is `Float \| String`, because the program really holds both. |
 | AS3 `f(e:Entity)`, called only with `Zombie` | `Entity` (rule 2) |
 | A helper whose body only returns its argument, called with strings at one site and numbers at another | Generic `T` |
@@ -596,7 +591,10 @@ Each of these remains open because it cannot be derived from what is known now.
 5. **Function duplication.** Whether splitting one source function into
    per-type copies is ever more idiomatic than a single function with a union or
    converted parameter. This is a question about the shape of the output, which
-   semantics does not decide. **OPEN (D5, owner decision):** the owner has
+   semantics does not decide. In plain terms: should the emitted program
+   contain one copy of a function per argument type, or one function that
+   handles several types? **OPEN (D5, owner decision; the owner asked what
+   this meant and has not answered):** the owner has
    stated a leaning toward monomorphization for builtin overloads (2026-03-28:
    "at least on paper i think, monomorphization would be the 'right' call for
    handwritten-looking code?"; "but even TS benefits from monomorphization...").
@@ -604,10 +602,9 @@ Each of these remains open because it cannot be derived from what is known now.
    inference does not duplicate [design rule].
 6. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
    This is out of scope [user, 2026-10-16: "out of scope but ideally we should
-   be purely 'native'/type-safe as much as possible"]. **OPEN (D7, owner
-   decision):** is typing its producers `Value` acceptable as the interim
-   rule, given the owner's "ideally … purely 'native'/type-safe"? Until
-   decided, this document assumes `Value` [design rule].
+   be purely 'native'/type-safe as much as possible"]. **ANSWERED (D7)**, see
+   §10: the owner said "no" to `Value` as the interim rule. This document's
+   `Value` assumption for such producers is superseded.
 
 Decided by this document, but not ratified by the owner [design rule]:
 
@@ -634,6 +631,39 @@ Grounded in owner statements:
   - GDScript uses a base class or `Variant`.
 
 **Nullability** is `Option` exactly where null can reach (flow plus null
-producers). Annotations count only as rule-(2) evidence (**OPEN, D1**).
+producers). Annotations count only as rule-(2) evidence (**ANSWERED, D1**,
+see §10: rule 2 is not a tie-break).
 Silverlight predates C# 8 nullable metadata, so none is available there,
 although `Nullable<T>` exists for value types [unverified].
+
+## 10. Owner answers, 2026-10-17
+
+The owner's replies to open decisions D1 to D7, in their words. The design text
+above has not been revised to match; where a rule contradicts an answer, the
+answer governs.
+
+- **D1 (declarations as tie-breakers?).** Owner: "no" to tie-breaking. To "does
+  inference ignore them entirely": "why". Reading: not authoritative is not the
+  same as not evidence; a declaration is evidence of intent. This supersedes
+  §4.5 rule 2 as a tie-break and the "declarations as a tie-break" entry under
+  §9.
+- **D2 (what is emitted when no named supertype fits).** Owner: "how does a
+  union get emitted". Reading: unions are emittable (TypeScript `A | B`;
+  targets without unions use tagged variants), so this is not an open question.
+- **D3 (rule-5 tie: warning or error) and D4 (is fewest-conversions what
+  "majority wins" meant).** Owner: "think about semantics" and "some of these
+  questions are very concerning, why are they even questions".
+- **D5 (duplicate functions per type).** The owner asked what it meant. Not
+  answered; remains open in §9 item 5, with a plain explanation there.
+- **D6 (`noone`: `Null` or numeric sentinel).** Owner: "think about semantics".
+  Reading: decided by what `noone` means, like `0`/`false`, not a standalone
+  choice.
+- **D7 (type out-of-program producers as `Value` meanwhile).** Owner: "no".
+  Reading: builtins and the runtime library have known behaviour; their types
+  get written.
+
+**UNVERIFIED (assistant inference, not certified by the owner).** D3 and D4
+exist only because types are picked by ranking candidates on a cost (§4.5). The
+owner's reaction suggests the ranking mechanism itself may be wrong, and that
+the core rule should be re-derived from semantics. Nothing in this document has
+been rewritten on that basis.
