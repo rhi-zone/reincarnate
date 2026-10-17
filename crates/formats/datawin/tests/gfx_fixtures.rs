@@ -2396,6 +2396,12 @@ fn qoi(w: i16, h: i16, payload: &[u8]) -> Vec<u8> {
 
 /// A DXT1 DDS file of `w x h` pixels with a linear size and one mip level.
 fn dds(w: u32, h: u32, body: usize) -> Vec<u8> {
+    dds_mips(w, h, body, 1, 0)
+}
+
+/// A DXT1 DDS file whose header says `mips` mip levels, with `body` bytes of
+/// main level (the linear size) and `extra` bytes of further levels.
+fn dds_mips(w: u32, h: u32, body: usize, mips: u32, extra: usize) -> Vec<u8> {
     B::at(0)
         .bytes(b"DDS ")
         .u32(124) // header size
@@ -2404,13 +2410,13 @@ fn dds(w: u32, h: u32, body: usize) -> Vec<u8> {
         .u32(w)
         .u32(body as u32) // linear size
         .u32(0) // depth
-        .u32(1) // mip map count
+        .u32(mips) // mip map count
         .zeros(44) // reserved
         .u32(32) // pixel format size
         .u32(0x4) // pixel format flags: DDPF_FOURCC
         .u32(0x3154_5844) // DXT1
         .zeros(40)
-        .bytes(&vec![0xAB; body])
+        .bytes(&vec![0xAB; body + extra])
         .done()
 }
 
@@ -2762,6 +2768,47 @@ fn txtr_dds_size_comes_from_its_header() {
             ],
         )
     });
+}
+
+#[test]
+fn txtr_dds_mip_levels_add_their_blocks() {
+    // GMImage.cs:411-429: each further level halves the size (at least 1x1)
+    // and adds `((w + 3) / 4) * ((h + 3) / 4) * 8` bytes for DXT1. An 8x8 main
+    // level of 32 bytes, then 4x4, 2x2 and 1x1 levels of 8 bytes each.
+    let v = gm((2023, 2, 0, 0));
+    let file = dds_mips(8, 8, 32, 4, 24);
+    assert_eq!(file.len(), 128 + 32 + 24);
+    let value = Txtr {
+        textures: vec![embedded(
+            1,
+            Some(0),
+            Some((8, 8, 0)),
+            TextureImage::Dds(file.clone()),
+        )],
+    };
+    check(v, 16, 0, &value, |l| {
+        txtr_golden(l, &[(vec![1, 0, 184, 8, 8, 0], Some(file.clone()))])
+    });
+    // Levels beyond 1x1 each add 8 bytes: the sum is closed-form, and a mip
+    // count the file controls cannot make the reader loop for long.
+    let big = dds_mips(8, 8, 32, 0xFFFF_FFFF, 0);
+    let e = parse_raw_err::<Txtr>(v, 16, 0, |l| {
+        let at = (l.start + 28 + 4).next_multiple_of(0x80);
+        l.b()
+            .u32(1)
+            .u32(l.start as u32 + 8)
+            .u32(1)
+            .u32(0)
+            .u32(big.len() as u32)
+            .u32(8)
+            .u32(8)
+            .u32(0)
+            .u32(at as u32)
+            .align(0x80)
+            .bytes(&big)
+            .done()
+    });
+    assert_parse_error(&e, "DDS data runs past the file");
 }
 
 #[test]
@@ -5701,4 +5748,137 @@ fn sprt_sprite_after_a_sprite_with_a_sequence() {
             ],
         )
     });
+}
+
+// --- robustness -----------------------------------------------------------------
+
+/// Set the bytes of the chunk to 0x00, 0xFF and 0x80, one at a time (every byte
+/// of the first 256, then every fifth), and require that detecting the version
+/// and parsing never panic: they return a value or an error.
+fn never_panics<T: ChunkData>(file: &[u8], version: FormatVersion) {
+    let index = ChunkIndex::parse(file).unwrap();
+    let slice = slice_of(&index, &T::MAGIC);
+    for at in slice.start..slice.end {
+        if at - slice.start >= 256 && (at - slice.start) % 5 != 0 {
+            continue;
+        }
+        for value in [0x00u8, 0xFF, 0x80] {
+            if file[at] == value {
+                continue;
+            }
+            let mut mutated = file.to_vec();
+            mutated[at] = value;
+            let index = ChunkIndex::parse(&mutated).unwrap();
+            let cx = ParseCx::new(&mutated, &index, version);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = T::detect_version(&cx, slice);
+                let _ = T::parse(&cx, slice);
+            }));
+            assert!(
+                result.is_ok(),
+                "{:?} panicked with byte {at:#x} (chunk offset {}) set to {value:#x}",
+                String::from_utf8_lossy(&T::MAGIC),
+                at - slice.start
+            );
+        }
+    }
+}
+
+#[test]
+fn damaged_chunks_are_errors_not_panics() {
+    let v = gm((2023, 2, 0, 0));
+    // One file per chunk, with enough structure to reach most branches.
+    let (f, _) = typed_file(v, 16, 0, &tpag(5));
+    never_panics::<Tpag>(&f, v);
+    let (f, _) = typed_file(v, 16, 3, &embi_value());
+    never_panics::<Embi>(&f, v);
+    let tgin = Tgin {
+        groups: vec![
+            None,
+            Some(group(1, true, false)),
+            Some(group(2, true, false)),
+        ],
+    };
+    let (f, _) = typed_file(v, 16, 0, &tgin);
+    never_panics::<Tgin>(&f, v);
+    let bgnd = Bgnd {
+        backgrounds: vec![
+            bg(0, Some(1), Some(tileset(&[10, 11, 12]))),
+            None,
+            bg(1, None, Some(tileset(&[7]))),
+        ],
+        aligned: true,
+    };
+    let v_bg = gm((2024, 11, 0, 0));
+    let (f, _) = typed_file(v_bg, 16, 3, &bgnd);
+    never_panics::<Bgnd>(&f, v_bg);
+    let mut s = shader(2);
+    s.hlsl11_vertex = Some(vec![1, 2, 3, 4, 5, 0, 0, 0]);
+    s.hlsl11_pixel = Some(vec![9, 8, 7]);
+    let (f, _) = typed_file(
+        v_bg,
+        16,
+        0,
+        &Shdr {
+            shaders: vec![Some(s), None, Some(shader(1))],
+        },
+    );
+    never_panics::<Shdr>(&f, v_bg);
+    let (font, _, _) = font_chunk(FL_2024_11);
+    let (f, _) = typed_file(v_bg, 16, 3, &font);
+    never_panics::<Font>(&f, v_bg);
+    let v_txtr = gms2_old((2022, 5, 0, 0));
+    let txtr = Txtr {
+        textures: vec![
+            embedded(1, Some(0), None, TextureImage::Png(png(4, 4))),
+            embedded(
+                1,
+                Some(0),
+                None,
+                TextureImage::Bz2Qoi {
+                    width: 8,
+                    height: 8,
+                    uncompressed_size: Some(256),
+                    data: bz2(12),
+                },
+            ),
+            embedded(1, Some(0), None, TextureImage::Qoi(qoi(2, 2, &[1, 2, 3]))),
+            embedded(1, Some(0), None, TextureImage::Dds(dds(4, 4, 8))),
+        ],
+    };
+    let (f, _) = typed_file(v_txtr, 16, 0, &txtr);
+    never_panics::<Txtr>(&f, v_txtr);
+    // Sprites: plain, spine, SWF, vector and a sequence, in separate chunks.
+    let v_sprt = gm((2024, 14, 0, 0));
+    let sprites = [
+        sprite(
+            0,
+            (10, 3),
+            (0, 9, 2, 0),
+            SpriteBody::Plain(frames(&[Some(0), None], &[mask(6, 1)])),
+        ),
+        spine_sprite_value(
+            3,
+            Some(vec![Some(1)]),
+            SpinePages::V3(vec![SpinePage {
+                page_width: 4,
+                page_height: 4,
+                data: SpinePageData::EntryLength(9),
+            }]),
+        ),
+        swf_sprite_value(8, false),
+        vector_sprite_value(4),
+        seq_sprite(3, sample_sequence(SEQ_2024_14)),
+    ];
+    for s in sprites {
+        let (f, _) = typed_file(
+            v_sprt,
+            16,
+            2,
+            &Sprt {
+                sprites: vec![Some(s)],
+            },
+        );
+        never_panics::<Sprt>(&f, v_sprt);
+    }
 }

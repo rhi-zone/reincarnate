@@ -2041,7 +2041,12 @@ impl ChunkData for Sprt {
                 if sprite_version >= 2 {
                     let sequence_offset = c.read_i32()?;
                     if sequence_offset != 0 {
-                        sequences.push(sequence_offset as usize);
+                        sequences.push(usize::try_from(sequence_offset).map_err(|_| {
+                            parse_error(
+                                "SPRT",
+                                format!("negative sequence offset {sequence_offset}"),
+                            )
+                        })?);
                     }
                     if sprite_version >= 3 {
                         if !cx.version().is_at_least(2, 3, 2, 0) {

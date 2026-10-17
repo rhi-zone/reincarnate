@@ -484,7 +484,12 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
             };
             let mut w = i64::from(width as i32);
             let mut h = i64::from(height as i32);
-            for _ in 1..mip_map_count {
+            // Starting at 1 because the mipmap count includes the main texture.
+            // Once a level is 1x1 every further level adds the same
+            // `pixel_size`, so those are added in one step instead of looping
+            // over a count the file controls (GMImage.cs:421-429).
+            let mut remaining = i64::from(mip_map_count) - 1;
+            while remaining > 0 && !(w == 1 && h == 1) {
                 w /= 2;
                 h /= 2;
                 if w == 0 {
@@ -494,7 +499,9 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
                     h = 1;
                 }
                 size += ((w + 3) / 4) * ((h + 3) / 4) * pixel_size;
+                remaining -= 1;
             }
+            size += remaining * pixel_size;
         }
         // Before reading, check that the padding is as expected (:431-462).
         let padding_start = start as i64 + size;
