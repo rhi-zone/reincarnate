@@ -57,12 +57,11 @@ export class SCEvents {
     }
 
     const $ = (globalThis as any).jQuery;
-    if ($) {
-      const jqEvent = $.Event(event);
-      if (args.length > 0 && typeof args[0] === "object") {
-        Object.assign(jqEvent, args[0]);
-      }
-      $(document).trigger(jqEvent);
+    if (!$) throw new Error(`SCEvents.trigger("${event}"): jQuery is not installed on globalThis`);
+    const jqEvent = $.Event(event);
+    if (args.length > 0 && typeof args[0] === "object") {
+      Object.assign(jqEvent, args[0]);
     }
+    $(document).trigger(jqEvent);
   }
 }

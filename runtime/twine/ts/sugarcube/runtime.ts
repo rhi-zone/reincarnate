@@ -69,7 +69,7 @@ export class SugarCubeRuntime {
    * Follows SugarCube's init order:
    * 1. Register all passages/widgets
    * 2. Run StoryInit passage (if it exists)
-   * 3. Navigate to the explicit start passage (or first registered)
+   * 3. Navigate to the explicit start passage (throws when none is given)
    */
   start(
     passageMap: Record<string, PassageFn>,
@@ -101,7 +101,6 @@ export class SugarCubeRuntime {
     this.Platform.initSave(
       this.State,
       backend,
-      this.Navigation.goto.bind(this.Navigation),
       undefined,
       p?.autosave,
     );
@@ -126,8 +125,8 @@ export class SugarCubeRuntime {
       }
     }
 
-    const target = startPassage || Object.keys(passageMap)[0];
-    if (target) this.Navigation.goto(target);
+    if (!startPassage) throw new Error("starting passage not selected");
+    this.Navigation.goto(startPassage);
 
     this.Events.trigger(":storyready");
   }

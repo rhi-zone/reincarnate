@@ -8,7 +8,7 @@
  * Widget functions are emitted as `widget_<name>` and registered in the
  * passage registry alongside regular passages. The <<widget>> macro
  * invocation calls Widget.call(name, ...args), which looks up the
- * function and invokes it.
+ * function and invokes it. Content blocks (`_contents`) are not implemented.
  */
 
 import type { SugarCubeRuntime } from "./runtime";
@@ -38,16 +38,5 @@ export class SCWidget {
     }
 
     throw new Error(`[widget] widget not found: "${name}"`);
-  }
-
-  /** Start a widget content block (<<widget>> body content). */
-  content_start(): void {
-    this.rt.Output.pushBuffer();
-  }
-
-  /** End a widget content block. */
-  content_end(): void {
-    const body = this.rt.Output.popBuffer();
-    this.rt.State.set("_contents", body);
   }
 }

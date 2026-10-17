@@ -14,7 +14,7 @@
  * the backend rewrite pass — they never reach this module at runtime.
  *
  * Pure functions (clone, iterate, ushr, etc.) are standalone exports.
- * Stateful operations (ensureGlobals, done_start/end) are on SCEngine.
+ * Stateful operations (ensureGlobals) are on SCEngine.
  */
 
 import jQuery from "jquery";
@@ -22,6 +22,11 @@ import { installExtensions } from "./jquery-extensions";
 import { installSugarCubeExtensions } from "./extensions";
 import { Wikifier } from "./wikifier";
 import type { SugarCubeRuntime } from "./runtime";
+
+/** Refuse an API surface the runtime does not faithfully implement. */
+function refuse(what: string): never {
+  throw new Error(`SugarCube ${what} is not implemented by the runtime`);
+}
 
 const RESOLVABLE_GLOBALS: ReadonlySet<string> = new Set([
   "Math", "Number", "String", "Array", "Object", "JSON", "Date", "RegExp",
@@ -32,8 +37,6 @@ const RESOLVABLE_GLOBALS: ReadonlySet<string> = new Set([
 // HANDWRITTEN
 export class SCEngine {
   private globalsInitialized = false;
-  private doneQueue: (() => void)[] = [];
-  private doneBuffering = false;
 
   private rt: SugarCubeRuntime;
 
@@ -71,64 +74,46 @@ export class SCEngine {
       minor: 36,
       patch: 1,
       prerelease: null,
-      build: null,
-      date: new Date("2023-01-01"),
+      build: 9717,
+      date: new Date("2021-12-22T05:37:33.467Z"),
       extensions: {},
-      toString() { return "2.36.1"; },
-      long() { return `SugarCube v2.36.1`; },
+      toString() {
+        const prerelease = this.prerelease ? `-${this.prerelease}` : "";
+        return `${this.major}.${this.minor}.${this.patch}${prerelease}+${this.build}`;
+      },
+      short() {
+        const prerelease = this.prerelease ? `-${this.prerelease}` : "";
+        return `${this.title} (v${this.major}.${this.minor}.${this.patch}${prerelease})`;
+      },
+      long() {
+        return `${this.title} v${this.toString()} (${this.date.toUTCString()})`;
+      },
     });
 
     if (!g.setup) g.setup = {};
 
     // --- Config ---
+    // Only keys whose SugarCube 2.36 defaults are verified; every other key is absent
+    // (SugarCube's Config is a frozen accessor object with validating setters, which
+    // this plain object is not).
     g.Config = {
-      passages: { nobr: false, descriptions: true, start: "Start", transitionOut: null },
-      saves: { autoload: false, autosave: true, id: "reincarnate", isAllowed() { return true; }, slots: 8 },
-      history: { controls: true, maxStates: 100 },
-      navigation: { override: undefined },
+      passages: { nobr: false, displayTitles: false },
+      saves: { id: "untitled-story", slots: 8 },
+      history: { controls: true, maxStates: 40 },
+      macros: { ifAssignmentError: true, maxLoopIterations: 1000, typeSkipKey: " ", typeVisitedPassages: true },
       debug: false,
-      addVisitedLinkClass: true,
+      addVisitedLinkClass: false,
       cleanupWikifierOutput: false,
     };
 
     // --- PRNG ---
-    let prngEnabled = false;
-    let prngSeed = "";
-    let prngState = 0;
-
-    function mulberry32(seed: number): () => number {
-      let s = seed | 0;
-      return () => {
-        s = (s + 0x6D2B79F5) | 0;
-        let t = Math.imul(s ^ (s >>> 15), 1 | s);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-    }
-
-    function hashSeed(seed: string): number {
-      let h = 0;
-      for (let i = 0; i < seed.length; i++) {
-        h = Math.imul(31, h) + seed.charCodeAt(i) | 0;
-      }
-      return h;
-    }
-
+    // SugarCube's PRNG is seedrandom (ARC4); the runtime has no equivalent.
     const prng = {
-      init(seed?: string, _useEntropy?: boolean) {
-        prngSeed = seed ?? String(Date.now());
-        prngState = hashSeed(prngSeed);
-        prngEnabled = true;
-        Math.random = mulberry32(prngState);
-      },
-      isEnabled() { return prngEnabled; },
-      get pull() { return Math.random(); },
-      get seed() { return prngSeed; },
-      get state() { return prngState; },
-      set state(s: number) {
-        prngState = s;
-        Math.random = mulberry32(s);
-      },
+      init(_seed?: string, _useEntropy?: boolean): never { return refuse("State.prng.init"); },
+      isEnabled() { return false; },
+      get pull(): never { return refuse("State.prng.pull"); },
+      get seed(): never { return refuse("State.prng.seed"); },
+      get state(): never { return refuse("State.prng.state"); },
     };
 
     // --- State ---
@@ -137,9 +122,9 @@ export class SCEngine {
       get temporary() { return State.tempVars; },
       get active() { return { title: Navigation.current(), variables: State.storyVars }; },
       hasPlayed(passage: string) { return State.hasPlayed(passage); },
-      length: 0,
-      size: 0,
-      isEmpty() { return true; },
+      get length(): never { return refuse("State.length"); },
+      get size(): never { return refuse("State.size"); },
+      isEmpty(): never { return refuse("State.isEmpty"); },
       get turns() { return State.historyLength(); },
       get passage() { return Navigation.current(); },
       getVar(name: string) { return State.get(name); },
@@ -157,10 +142,7 @@ export class SCEngine {
         count() { return Platform.slotCount(); },
         isEmpty() { return Platform.slotCount() === 0; },
         has(i: number) { return Platform.hasSlot(String(i)); },
-        get(i: number) {
-          const title = Platform.loadSlot(String(i));
-          return title !== undefined ? { title } : null;
-        },
+        get(_i: number): never { return refuse("Save.slots.get"); },
         load(i: number) {
           const title = Platform.loadSlot(String(i));
           if (title) {
@@ -168,19 +150,17 @@ export class SCEngine {
             Navigation.goto(title);
           }
         },
-        save(i: number, _title?: string, _metadata?: unknown) {
+        save(i: number, title?: string, metadata?: unknown) {
+          if (title !== undefined || metadata !== undefined) refuse("Save.slots.save title/metadata");
           for (const cb of onSaveCallbacks) cb();
           Platform.saveSlot(String(i));
         },
         delete(i: number) { Platform.deleteSlot(String(i)); },
-        ok() { return true; },
+        ok(): never { return refuse("Save.slots.ok"); },
       },
       autosave: {
         has() { return Platform.hasSlot("auto"); },
-        get() {
-          const title = Platform.loadSlot("auto");
-          return title !== undefined ? { title } : null;
-        },
+        get(): never { return refuse("Save.autosave.get"); },
         load() {
           const title = Platform.loadSlot("auto");
           if (title) {
@@ -188,19 +168,17 @@ export class SCEngine {
             Navigation.goto(title);
           }
         },
-        save(_title?: string, _metadata?: unknown) { Platform.saveSlot("auto"); },
+        save(title?: string, metadata?: unknown) {
+          if (title !== undefined || metadata !== undefined) refuse("Save.autosave.save title/metadata");
+          Platform.saveSlot("auto");
+        },
         delete() { Platform.deleteSlot("auto"); },
-        ok() { return true; },
+        ok(): never { return refuse("Save.autosave.ok"); },
       },
-      export() {
-        return btoa(State.serialize());
-      },
-      import(data: string) {
-        const title = State.deserialize(atob(data));
-        if (title) Navigation.goto(title);
-      },
-      serialize() { return g.Save.export(); },
-      deserialize(data: string) { g.Save.import(data); },
+      export(_filename?: string, _metadata?: unknown): never { return refuse("Save.export"); },
+      import(_event: unknown): never { return refuse("Save.import"); },
+      serialize(_metadata?: unknown): never { return refuse("Save.serialize"); },
+      deserialize(_data: string): never { return refuse("Save.deserialize"); },
       onLoad: {
         add(fn: Function) { onLoadCallbacks.add(fn); },
         delete(fn: Function) { onLoadCallbacks.delete(fn); },
@@ -218,37 +196,26 @@ export class SCEngine {
     g.Macro = Macro;
 
     // --- Template ---
-    const templates = new Map<string, Function>();
+    // Template expansion (`?name`) is not implemented, so templates cannot be registered.
     g.Template = {
-      add(nameOrNames: string | string[], fn: Function) {
-        const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
-        for (const n of names) templates.set(n, fn);
-      },
-      has(name: string) { return templates.has(name); },
-      get(name: string) { return templates.get(name); },
-      delete(nameOrNames: string | string[]) {
-        const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
-        for (const n of names) templates.delete(n);
-      },
-      get size() { return templates.size; },
+      add(_nameOrNames: string | string[], _fn: unknown): never { return refuse("Template.add"); },
     };
 
     g.Wikifier = Wikifier;
 
     // --- Passage ---
+    // Compiled passages carry no source text, so the text-derived members refuse.
     class PassageShim {
       title: string;
-      text: string;
       tags: string[];
-      domId: string;
-      constructor(title?: string) {
-        this.title = title || "";
-        this.text = "";
+      constructor(title: string) {
+        this.title = title;
         this.tags = Navigation.getTags(this.title);
-        this.domId = "passage-" + this.title.replace(/\s+/g, "-").toLowerCase();
       }
-      description(): string { return this.title; }
-      processText(): string { return this.text; }
+      get text(): never { return refuse("Passage.text"); }
+      get domId(): never { return refuse("Passage.domId"); }
+      description(): never { return refuse("Passage.description"); }
+      processText(): never { return refuse("Passage.processText"); }
       render(): DocumentFragment {
         const fn = Navigation.getPassage(this.title);
         if (!fn) throw new Error(`Passage.render: passage not found: "${this.title}"`);
@@ -256,52 +223,46 @@ export class SCEngine {
         fn(rt);
         return Output.popBuffer();
       }
-      static get(name: string): PassageShim { return new PassageShim(name); }
-      static has(name: string): boolean { return Navigation.has(name); }
     }
     g.Passage = PassageShim;
 
     g.Scripting = {
-      evalJavaScript(expr: string): unknown {
-        return new Function(`return (${expr})`)();
-      },
-      evalTwineScript(code: string, _output?: DocumentFragment): void {
-        new Function(code)();
-      },
-      parse(code: string): string { return code; },
+      evalJavaScript(_code: string, _output?: unknown, _data?: unknown): never { return refuse("Scripting.evalJavaScript"); },
+      evalTwineScript(_code: string, _output?: unknown, _data?: unknown): never { return refuse("Scripting.evalTwineScript"); },
+      parse(_code: string): never { return refuse("Scripting.parse"); },
     };
 
     g.Engine = {
-      play(passage: string) { Navigation.goto(passage); },
-      show() {},
-      restart() { location.reload(); },
-      goto(passage: string) { Navigation.goto(passage); },
+      play(passage: string, noHistory?: boolean) {
+        if (noHistory !== undefined) refuse("Engine.play noHistory");
+        Navigation.goto(passage);
+      },
+      show(): never { return refuse("Engine.show"); },
+      restart(): never { return refuse("Engine.restart"); },
       backward() { Navigation.back(); },
-      forward() {},
-      isPlaying() { return true; },
-      state: "playing",
+      forward(): never { return refuse("Engine.forward"); },
+      isPlaying(): never { return refuse("Engine.isPlaying"); },
+      get state(): never { return refuse("Engine.state"); },
       minDomActionDelay: 40,
     };
 
     g.Story = {
       get(name: string) { return new PassageShim(name); },
       has(name: string) { return Navigation.has(name); },
-      title: "Reincarnate Story",
-      domId: "story",
+      get title(): never { return refuse("Story.title"); },
+      get domId(): never { return refuse("Story.domId"); },
     };
 
-    let uiBarStowed = false;
     g.UIBar = {
-      stow() { uiBarStowed = true; Platform.stowSidebar(); },
-      unstow() { uiBarStowed = false; Platform.unstowSidebar(); },
+      stow() { Platform.stowSidebar(); },
+      unstow() { Platform.unstowSidebar(); },
       destroy() { Platform.destroySidebar(); },
-      hide() { Platform.stowSidebar(); },
-      show() { Platform.unstowSidebar(); },
-      isStowed() { return uiBarStowed; },
+      hide(): never { return refuse("UIBar.hide"); },
+      show(): never { return refuse("UIBar.show"); },
+      isStowed(): never { return refuse("UIBar.isStowed"); },
     };
 
-    g.l10nStrings = {};
-    g.L10n = { get(key: string) { return key; } };
+    g.L10n = { get(_key: string): never { return refuse("L10n.get"); } };
 
     g.Setting = {
       addToggle: Settings.addToggle.bind(Settings),
@@ -358,17 +319,19 @@ export class SCEngine {
     };
 
     g.Fullscreen = {
-      isEnabled(): boolean { return document.fullscreenEnabled ?? false; },
+      isEnabled(): boolean { return Boolean(document.fullscreenEnabled); },
       isFullscreen(): boolean { return document.fullscreenElement != null; },
       get element(): Element | null { return document.fullscreenElement; },
-      request(el?: Element): Promise<void> {
-        return (el || document.documentElement).requestFullscreen();
+      request(options?: FullscreenOptions, el?: Element): Promise<void> {
+        if (options !== undefined || el !== undefined) refuse("Fullscreen.request arguments");
+        return document.documentElement.requestFullscreen();
       },
       exit(): Promise<void> {
-        return document.exitFullscreen ? document.exitFullscreen() : Promise.resolve();
+        return document.exitFullscreen();
       },
-      toggle(el?: Element): Promise<void> {
-        return document.fullscreenElement ? g.Fullscreen.exit() : g.Fullscreen.request(el);
+      toggle(options?: FullscreenOptions, el?: Element): Promise<void> {
+        if (options !== undefined || el !== undefined) refuse("Fullscreen.toggle arguments");
+        return document.fullscreenElement ? g.Fullscreen.exit() : g.Fullscreen.request();
       },
       onChange(fn: EventListener): void { document.addEventListener("fullscreenchange", fn); },
       offChange(fn: EventListener): void { document.removeEventListener("fullscreenchange", fn); },
@@ -382,20 +345,14 @@ export class SCEngine {
     const playlists = Audio.playlists;
     let saMasterMuted = false;
     let saMasterVolume = 1;
-    let saMuteOnHidden = false;
+
+    const rejectArrayArg = (what: string, args: unknown[]) => {
+      if (args.some(a => Array.isArray(a))) refuse(`${what} with an array argument`);
+    };
 
     g.SimpleAudio = {
-      load(): void {
-        for (const handle of audioCache.values()) {
-          Platform.pauseAudio(handle);
-          Platform.seekAudio(handle, 0);
-        }
-      },
-      loadWithScreen(): void {
-        const lockId = g.LoadScreen.lock();
-        g.SimpleAudio.load();
-        g.LoadScreen.unlock(lockId);
-      },
+      load(): never { return refuse("SimpleAudio.load"); },
+      loadWithScreen(): never { return refuse("SimpleAudio.loadWithScreen"); },
       mute(state?: boolean): boolean {
         if (state !== undefined) {
           saMasterMuted = state;
@@ -405,10 +362,7 @@ export class SCEngine {
         }
         return saMasterMuted;
       },
-      muteOnHidden(state?: boolean): boolean {
-        if (state !== undefined) saMuteOnHidden = state;
-        return saMuteOnHidden;
-      },
+      muteOnHidden(_state?: boolean): never { return refuse("SimpleAudio.muteOnHidden"); },
       volume(level?: number): number {
         if (level !== undefined) {
           saMasterVolume = Math.max(0, Math.min(1, level));
@@ -423,22 +377,13 @@ export class SCEngine {
           Platform.stopAudio(handle);
         }
       },
-      select(_selector: string) {
-        return {
-          play() {}, pause() {}, stop() {},
-          mute(_s?: boolean) { return this; },
-          volume(_v?: number) { return this; },
-          loop(_s?: boolean) { return this; },
-          fade(_duration: number, _toVol: number) { return this; },
-          fadeIn(_duration?: number) { return this; },
-          fadeOut(_duration?: number) { return this; },
-        };
-      },
+      select(_selector: string): never { return refuse("SimpleAudio.select"); },
       tracks: {
         add(trackId: string, ...sources: string[]) {
+          rejectArrayArg("SimpleAudio.tracks.add", sources);
           audioCache.set(trackId, Platform.createAudio(sources));
         },
-        get(trackId: string) { return audioCache.get(trackId) ?? null; },
+        get(_trackId: string): never { return refuse("SimpleAudio.tracks.get"); },
         has(trackId: string) { return audioCache.has(trackId); },
         delete(trackId: string) {
           const handle = audioCache.get(trackId);
@@ -447,21 +392,21 @@ export class SCEngine {
             audioCache.delete(trackId);
           }
         },
-        get length() { return audioCache.size; },
       },
       groups: {
-        add(groupId: string, ...trackIds: string[]) { audioGroups.set(groupId, trackIds); },
+        add(groupId: string, ...trackIds: string[]) {
+          rejectArrayArg("SimpleAudio.groups.add", trackIds);
+          audioGroups.set(groupId, trackIds);
+        },
         get(groupId: string) { return audioGroups.get(groupId) ?? null; },
         has(groupId: string) { return audioGroups.has(groupId); },
         delete(groupId: string) { audioGroups.delete(groupId); },
-        get length() { return audioGroups.size; },
       },
       lists: {
-        add(listId: string, ...trackIds: string[]) { playlists.set(listId, { tracks: trackIds, currentIndex: 0, loop: false }); },
-        get(listId: string) { return playlists.get(listId) ?? null; },
+        add(_listId: string, ..._trackIds: string[]): never { return refuse("SimpleAudio.lists.add"); },
+        get(_listId: string): never { return refuse("SimpleAudio.lists.get"); },
         has(listId: string) { return playlists.has(listId); },
         delete(listId: string) { playlists.delete(listId); },
-        get length() { return playlists.size; },
       },
     };
 
@@ -476,21 +421,26 @@ export class SCEngine {
     let dialogBody: HTMLDivElement = Output.doc.createElement("div") as HTMLDivElement;
 
     g.Dialog = {
-      setup(title?: string, _classNames?: string) {
-        dialogTitle = title || "";
+      setup(title?: string, classNames?: string) {
+        if (classNames !== undefined) refuse("Dialog.setup classNames");
+        dialogTitle = title ?? "";
         dialogBody = Output.doc.createElement("div") as HTMLDivElement;
         return dialogBody;
       },
-      isOpen() { return Platform.isDialogOpen(); },
-      open(_options?: unknown, _closeFn?: Function) {
+      isOpen(classNames?: string) {
+        if (classNames !== undefined) refuse("Dialog.isOpen classNames");
+        return Platform.isDialogOpen();
+      },
+      open(options?: unknown, closeFn?: Function) {
+        if (options !== undefined || closeFn !== undefined) refuse("Dialog.open arguments");
         Platform.showDialog(dialogTitle, dialogBody);
       },
       close() { Platform.closeDialog(); },
       body() { return dialogBody; },
       append(...content: unknown[]) {
         for (const c of content) {
-          if (c instanceof Node) dialogBody.appendChild(c);
-          else dialogBody.appendChild(Output.doc.createTextNode(String(c)));
+          if (!(c instanceof Node)) refuse("Dialog.append of a non-Node (SugarCube parses strings as HTML)");
+          dialogBody.appendChild(c);
         }
       },
       wiki(content: string) {
@@ -501,12 +451,14 @@ export class SCEngine {
     g.passage = () => Navigation.current();
 
     g.visited = (...passageNames: string[]) => {
+      if (passageNames.some(p => typeof p !== "string")) refuse("visited with a non-string argument");
       if (passageNames.length === 0) {
         return State.visited(Navigation.current());
       }
       return Math.min(...passageNames.map(p => State.visited(p)));
     };
     g.visitedTags = (...tags: string[]) => {
+      if (tags.length === 0) throw new Error("visitedTags called with insufficient parameters");
       let count = 0;
       for (const title of State.passages()) {
         const passageTags = Navigation.getTags(title);
@@ -515,12 +467,10 @@ export class SCEngine {
       return count;
     };
     g.turns = () => State.historyLength();
-    g.previous = () => {
-      const all = State.passages();
-      return all.length >= 2 ? all[all.length - 2] : "";
-    };
+    g.previous = (..._offset: unknown[]): never => refuse("previous");
 
     g.tags = (...passageNames: string[]) => {
+      if (passageNames.some(p => typeof p !== "string")) refuse("tags with a non-string argument");
       if (passageNames.length === 0) {
         return Navigation.getTags(Navigation.current());
       }
@@ -533,7 +483,9 @@ export class SCEngine {
 
     g.clone = clone;
 
-    g.importStyles = (url: string): Promise<void> => {
+    g.importStyles = (...urls: string[]): Promise<void> => {
+      if (urls.length !== 1 || typeof urls[0] !== "string") refuse("importStyles with other than a single URL");
+      const url = urls[0];
       return new Promise((resolve, reject) => {
         const link = document.createElement("link");
         link.rel = "stylesheet";
@@ -581,24 +533,6 @@ export class SCEngine {
     throw value;
   }
 
-  /** Start a <<done>> block (deferred execution until end of passage). */
-  done_start(): void {
-    this.doneBuffering = true;
-  }
-
-  /** End a <<done>> block. */
-  done_end(): void {
-    this.doneBuffering = false;
-  }
-
-  /** Execute all queued done blocks. Called after passage rendering. */
-  flushDone(): void {
-    const queued = this.doneQueue.splice(0);
-    for (const fn of queued) {
-      fn();
-    }
-  }
-
   /** Break out of a loop (<<break>>). */
   break(): never {
     throw BREAK_SENTINEL;
@@ -634,6 +568,9 @@ export function clone<T>(value: T): T {
   if (value === null || value === undefined) return value;
   if (typeof value !== "object") return value;
 
+  if (value instanceof String || value instanceof Number || value instanceof Boolean) {
+    throw new Error("clone: primitive wrapper objects are not implemented by the runtime");
+  }
   if (typeof (value as Record<string, unknown>)["clone"] === "function") {
     return (value as { clone(deep: boolean): unknown }).clone(true) as unknown as T;
   }
@@ -646,10 +583,14 @@ export function clone<T>(value: T): T {
     return copy as unknown as T;
   }
 
+  if ((value as { nodeType?: unknown }).nodeType) {
+    throw new Error("clone: DOM nodes are not implemented by the runtime");
+  }
+
   if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
   if (value instanceof Map) {
     const copy = new Map<unknown, unknown>();
-    value.forEach((val, key) => copy.set(clone(key), clone(val)));
+    value.forEach((val, key) => copy.set(key, clone(val)));
     return copy as unknown as T;
   }
   if (value instanceof RegExp) return new RegExp(value) as unknown as T;
@@ -674,10 +615,12 @@ export function iterate(collection: unknown): { entries: [unknown, unknown][]; i
     for (let i = 0; i < collection.length; i++) {
       entries.push([i, collection[i]]);
     }
-  } else if (collection && typeof collection === "object") {
-    for (const key of Object.keys(collection)) {
+  } else if (Object.prototype.toString.call(collection) === "[object Object]") {
+    for (const key of Object.keys(collection as object)) {
       entries.push([key, (collection as Record<string, unknown>)[key]]);
     }
+  } else {
+    throw new Error(`iterate: unsupported range expression type: ${Object.prototype.toString.call(collection)}`);
   }
   return { entries, index: 0 };
 }
@@ -692,15 +635,17 @@ export function iterator_has_next(iter: { entries: [unknown, unknown][]; index: 
 // HANDWRITTEN
 export function iterator_next_value(iter: { entries: [unknown, unknown][]; index: number }): unknown {
   const entry = iter.entries[iter.index];
+  if (!entry) throw new Error("iterator_next_value: iterator is exhausted");
   iter.index++;
-  return entry ? entry[1] : undefined;
+  return entry[1];
 }
 
 /** Get the next key from an iterator. */
 // HANDWRITTEN
 export function iterator_next_key(iter: { entries: [unknown, unknown][]; index: number }): unknown {
   const entry = iter.entries[iter.index - 1];
-  return entry ? entry[0] : undefined;
+  if (!entry) throw new Error("iterator_next_key: no current entry");
+  return entry[0];
 }
 
 /** Unsigned right shift (>>>). */

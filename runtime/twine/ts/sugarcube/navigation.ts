@@ -73,12 +73,8 @@ export class SCNavigation {
     this.rt.Platform.commitSave();
   }
 
-  /** Go back to the previous passage, or to a named passage if provided. */
-  back(passage?: string): void {
-    if (passage !== undefined) {
-      this.goto(passage);
-      return;
-    }
+  /** Go back to the previous passage (SugarCube's Engine.backward). */
+  back(): void {
     const title = this.rt.State.popMoment();
     if (title === undefined) {
       throw new Error("[navigation] no history to go back to");
@@ -88,11 +84,6 @@ export class SCNavigation {
       throw new Error(`[navigation] passage not found on back: "${title}"`);
     }
     this.renderPassage(title, fn);
-  }
-
-  /** Return to the previous passage (alias for back). */
-  return(passage?: string): void {
-    this.back(passage);
   }
 
   /** Include (embed) another passage inline without navigation. */
@@ -132,6 +123,8 @@ export class SCNavigation {
   /** Register commands for navigation. */
   initCommands(registerCommand: (id: string, binding: string, handler: () => void) => void): void {
     registerCommand("go-back", "", () => this.back());
-    registerCommand("restart", "", () => location.reload());
+    registerCommand("restart", "", () => {
+      throw new Error("SugarCube Engine.restart is not implemented by the runtime (a reload resumes the autosave)");
+    });
   }
 }

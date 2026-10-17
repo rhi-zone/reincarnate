@@ -10,7 +10,7 @@
  * The moment system tracks history for back/return navigation.
  */
 
-import { type SaveableState, type HistoryStrategy, snapshotHistory } from "../platform";
+import { type SaveableState, type HistoryStrategy } from "../platform";
 
 // HANDWRITTEN
 export class SCState implements SaveableState {
@@ -20,8 +20,8 @@ export class SCState implements SaveableState {
   readonly tempVars: Record<string, unknown> = {};
   private history: HistoryStrategy;
 
-  constructor(history?: HistoryStrategy) {
-    this.history = history ?? snapshotHistory();
+  constructor(history: HistoryStrategy) {
+    this.history = history;
   }
 
   /** Get a story or temp variable. */
@@ -96,23 +96,26 @@ export class SCState implements SaveableState {
   // --- SaveableState implementation ---
 
   serialize(): string {
+    const title = this.history.peek();
+    if (title === undefined) throw new Error("State.serialize: no history to serialize");
     return JSON.stringify({
-      title: this.history.peek(),
+      title,
       variables: this.storyVars,
     });
   }
 
   deserialize(data: string): string | undefined {
     const parsed = JSON.parse(data);
+    if (typeof parsed.title !== "string" || typeof parsed.variables !== "object" || parsed.variables === null) {
+      throw new Error("State.deserialize: malformed save data");
+    }
     for (const key of Object.keys(this.storyVars)) {
       delete this.storyVars[key];
     }
     Object.assign(this.storyVars, parsed.variables);
     // Reset history — a loaded save starts a fresh history from the restored passage
     this.history.forgetUndos(-1);
-    if (parsed.title) {
-      this.pushMoment(parsed.title);
-    }
+    this.pushMoment(parsed.title);
     return parsed.title;
   }
 }

@@ -34,8 +34,17 @@ export class SCMacro {
 
   /** Register one or more macros. */
   add(nameOrNames: string | string[], definition: MacroDef): void {
+    if (typeof definition !== "object" || definition === null) {
+      throw new Error("Macro.add: aliasing a macro by name is not implemented by the runtime");
+    }
+    if (definition.tags !== undefined) {
+      throw new Error("Macro.add: container macros (a `tags` property) are not implemented by the runtime");
+    }
     const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
     for (const name of names) {
+      if (this.macros.has(name)) {
+        throw new Error(`cannot clobber existing macro <<${name}>>`);
+      }
       this.macros.set(name, definition);
     }
   }
@@ -64,53 +73,31 @@ export class SCMacro {
    * in the Macro registry.
    */
   invokeMacro(def: MacroDef, name: string, args: any[], output?: DocumentFragment): void {
+    if (output === undefined) {
+      throw new Error(`Macro <<${name}>>: the current output is not available to the runtime`);
+    }
     const argsArray: any[] = [...args];
-    (argsArray as any).full = args.join(" ");
-    (argsArray as any).raw = args.join(" ");
-
-    const shadows: string[] = [];
-    const State = this.rt.State;
+    Object.defineProperties(argsArray, {
+      full: { get(): never { throw new Error("Macro args.full is not implemented by the runtime"); } },
+      raw: { get(): never { throw new Error("Macro args.raw is not implemented by the runtime"); } },
+    });
 
     const context = {
       name,
       args: argsArray,
-      output: output || this.rt.Output.doc.createDocumentFragment(),
+      output,
       payload: [] as { name: string; contents: string }[],
-      error(msg: string): string {
-        return `Error in macro <<${name}>>: ${msg}`;
+      error(msg: string): never {
+        throw new Error(`Error in macro <<${name}>>: ${msg}`);
       },
-      addShadow(...varNames: string[]): void {
-        for (const v of varNames) {
-          for (const part of v.split(/[,\s]+/)) {
-            const trimmed = part.trim();
-            if (trimmed) shadows.push(trimmed);
-          }
-        }
+      addShadow(): never {
+        throw new Error("Macro addShadow is not implemented by the runtime");
       },
-      createShadowWrapper(fn: Function): Function {
-        if (shadows.length === 0) return fn;
-        const captured = new Map<string, any>();
-        for (const varName of shadows) {
-          captured.set(varName, State.get(varName));
-        }
-        return function(this: any, ...fnArgs: any[]) {
-          const saved = new Map<string, any>();
-          for (const varName of shadows) {
-            saved.set(varName, State.get(varName));
-            State.set(varName, captured.get(varName));
-          }
-          try {
-            return fn.apply(this, fnArgs);
-          } finally {
-            for (const varName of shadows) {
-              State.set(varName, saved.get(varName));
-            }
-          }
-        };
+      createShadowWrapper(): never {
+        throw new Error("Macro createShadowWrapper is not implemented by the runtime");
       },
       createDebugView(): void {},
       self: def,
-      parser: { source: "", matchStart: 0 },
     };
 
     def.handler.call(context);

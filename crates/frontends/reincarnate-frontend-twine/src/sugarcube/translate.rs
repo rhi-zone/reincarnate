@@ -303,15 +303,9 @@ impl TranslateCtx {
             CaseArg::Nan => self.fb.const_float(f64::NAN),
             CaseArg::Number(n) => self.fb.const_float(*n),
             CaseArg::Bareword(s) => self.fb.const_string(s.as_str()),
-            CaseArg::SquareBracket(s) => {
-                // [[text|passage]] or [[passage]] — create a link object.
-                // Comparing a link object with === in a switch is almost never meaningful,
-                // but we emit correctly for completeness.
-                let src = self.fb.const_string(s.as_str());
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("SugarCube.Engine", "parseLink", &[src], ty)
-            }
+            CaseArg::SquareBracket(s) => self.unhandled(format!(
+                "`[[{s}]]` case value (the runtime has no link parser)"
+            )),
         }
     }
 
@@ -2042,17 +2036,10 @@ impl TranslateCtx {
             .system_call("SugarCube.Output", format!("{method}_end"), &[], Type::Void);
     }
 
-    fn lower_done(&mut self, mac: &MacroNode) {
-        self.require_inert_body(mac);
-        self.fb
-            .system_call("SugarCube.Engine", "done_start", &[], Type::Void);
-
-        for clause in &mac.clauses {
-            self.lower_nodes(&clause.body);
-        }
-
-        self.fb
-            .system_call("SugarCube.Engine", "done_end", &[], Type::Void);
+    fn lower_done(&mut self, _mac: &MacroNode) {
+        self.unhandled(
+            "`<<done>>` (the runtime does not defer the body until after the passage is rendered)",
+        );
     }
 
     fn lower_unknown_macro(&mut self, mac: &MacroNode) {

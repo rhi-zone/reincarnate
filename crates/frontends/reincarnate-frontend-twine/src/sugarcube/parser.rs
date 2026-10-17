@@ -1963,7 +1963,9 @@ mod tests {
     fn unknown_block_macro_is_an_orphaned_close() {
         let ast = parse("<<myWidget>>content<</myWidget>>");
         assert!(
-            ast.errors.iter().any(|e| e.to_string().contains("orphaned closing tag")),
+            ast.errors
+                .iter()
+                .any(|e| e.to_string().contains("orphaned closing tag")),
             "{:?}",
             ast.errors
         );
