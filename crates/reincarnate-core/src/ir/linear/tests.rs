@@ -768,6 +768,70 @@ fn debug_name_propagates_through_cast() {
     );
 }
 
+fn count_calls_named(body: &[Stmt], name: &str) -> usize {
+    format!("{body:?}")
+        .matches(&format!("Call {{ func: \"{name}\""))
+        .count()
+}
+
+/// `and_bool(c, f())` lowers to `c && …`; the call, which the IR evaluates
+/// unconditionally, must not end up on the conditional right-hand side.
+#[test]
+fn short_circuit_lowering_keeps_call_unconditional() {
+    let mut mb = ModuleBuilder::new("m");
+    let f = mb.add_function(
+        FunctionBuilder::new(
+            "f",
+            FunctionSig {
+                params: vec![],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+            Visibility::Public,
+        )
+        .build(),
+    );
+    let sig = FunctionSig {
+        params: vec![Type::Bool],
+        return_ty: Type::Bool,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("g", sig, Visibility::Public);
+    fb.set_registry(mb.runtime_registry().clone());
+    let c = fb.param(0);
+    let v = fb.call(f, &[], Type::Bool);
+    let r = fb.bool_and(c, v);
+    fb.ret(Some(r));
+    let module = mb.build();
+    let mut func = fb.build();
+    let shape = structurize(&mut func);
+    let config = LoweringConfig::default().with_module(&module);
+    let ast = lower_function_linear(
+        &func,
+        &func.name,
+        &shape,
+        &config,
+        &DebugConfig::none(),
+        None,
+    );
+    let ret = ast
+        .body
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Return(Some(e)) => Some(e),
+            _ => None,
+        })
+        .expect("return");
+    if let Expr::LogicalAnd { rhs, .. } = ret {
+        assert!(
+            !format!("{rhs:?}").contains("\"f\""),
+            "f() moved into the conditional rhs: {:?}",
+            ast.body
+        );
+    }
+    assert_eq!(count_calls_named(&ast.body, "f"), 1, "{:?}", ast.body);
+}
+
 // Regression: 65170ad — LogicalOr/And must not call build_val(cond) twice
 // when cond is a single-use lazy value. The fix reuses cond_expr.clone().
 #[test]

@@ -946,6 +946,42 @@ impl<'a> EmitCtx<'a> {
         Expr::Not(Box::new(self.build_val(cond)))
     }
 
+    /// Whether `inst_id` is a core `and_bool`/`or_bool`/`select` call whose
+    /// conditionally-evaluated operands (the right operand; both select arms)
+    /// would build a pending side-effecting inline.
+    fn conditional_operands_reach_se_inline(&self, inst_id: InstId) -> bool {
+        let Op::Call { func: fid, args } = &self.func.insts[inst_id].op else {
+            return false;
+        };
+        if !self.config.pure_fids.contains(fid) {
+            return false;
+        }
+        let conditional: &[ValueId] = match self.config.func_names.get(fid).map(|s| s.as_str()) {
+            Some("and_bool" | "or_bool") if args.len() == 2 => &args[1..],
+            Some("select") if args.len() == 3 => &args[1..],
+            _ => return false,
+        };
+        conditional.iter().any(|&v| self.reaches_se_inline(v))
+    }
+
+    /// Whether building `v` would consume a pending side-effecting inline,
+    /// directly or through deferred (lazy / always-inline) operands.
+    fn reaches_se_inline(&self, v: ValueId) -> bool {
+        if self.side_effecting_inlines.contains_key(&v) {
+            return true;
+        }
+        let deferred = self
+            .pending_lazy
+            .get(&v)
+            .or_else(|| self.always_inline_map.get(&v));
+        match deferred {
+            Some(&inst_id) => value_operands(&self.func.insts[inst_id].op)
+                .into_iter()
+                .any(|o| self.reaches_se_inline(o)),
+            None => false,
+        }
+    }
+
     /// Flush all pending side-effecting inline expressions as statements.
     fn flush_side_effecting_inlines(&mut self, stmts: &mut Vec<Stmt>) {
         let mut to_flush: Vec<ValueId> = self.side_effecting_inlines.keys().copied().collect();
@@ -1354,6 +1390,14 @@ impl<'a> EmitCtx<'a> {
     }
 
     fn emit_def(&mut self, result: ValueId, inst_id: InstId, stmts: &mut Vec<Stmt>) {
+        // `and_bool`/`or_bool`/`select` are lowered to `&&`/`||`/`?:`, which
+        // evaluate some operands conditionally, while the IR call evaluated
+        // all of them. If such an operand would pull in a pending
+        // side-effecting inline, materialize the pending inlines first so
+        // the side effect keeps running unconditionally, in order.
+        if self.conditional_operands_reach_se_inline(inst_id) {
+            self.flush_side_effecting_inlines(stmts);
+        }
         let op = &self.func.insts[inst_id].op;
 
         // Phase 2 classified — defer or skip.
