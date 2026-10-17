@@ -1168,10 +1168,10 @@ impl TranslateCtx {
             js::Statement::ForInStatement(_) | js::Statement::ForOfStatement(_) => {
                 self.unhandled("JavaScript `for...in` / `for...of` statement");
             }
-            js::Statement::ThrowStatement(throw) => {
-                let val = self.lower_oxc_expr(&throw.argument, pp);
-                self.fb
-                    .system_call("SugarCube.Engine", "throw", &[val], Type::Void);
+            js::Statement::ThrowStatement(_) => {
+                self.unhandled(
+                    "JavaScript `throw` statement (the IR has no raise; see docs/design/exceptions.md)",
+                );
             }
             js::Statement::BlockStatement(block) => {
                 for s in &block.body {
@@ -2273,6 +2273,19 @@ mod tests {
                     "expected the `clone` refusal for {src}, got: {e}"
                 ),
             }
+        }
+    }
+
+    /// `throw` is refused: the IR has no raise, so statements after it would still run.
+    #[test]
+    fn throw_is_refused() {
+        let ast = parser::parse("<<run throw new Error('x')>>");
+        match translate_passage("test", &ast, &HashSet::new(), &test_registry()) {
+            Ok(_) => panic!("expected a hard error for `throw`"),
+            Err(e) => assert!(
+                e.to_string().contains("`throw`"),
+                "expected the `throw` refusal, got: {e}"
+            ),
         }
     }
 
