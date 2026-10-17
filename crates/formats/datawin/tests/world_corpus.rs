@@ -138,7 +138,7 @@ fn objt_values_on_corpora() {
                 for e in list {
                     for a in &e.actions {
                         assert!(a.code_id >= 0, "action without a CODE entry");
-                        assert!(a.applies_to);
+                        assert!(a.use_apply_to);
                     }
                 }
             }

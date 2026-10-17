@@ -20,10 +20,11 @@ use datawin::chunks::acrv::{
 };
 use datawin::chunks::audo::{AudioEntry, Audo};
 use datawin::chunks::feds::{Feds, FilterEffect};
+use datawin::chunks::objt::Action;
 use datawin::chunks::path::{Path, PathEntry, PathPoint};
 use datawin::chunks::sond::{Sond, SoundEntry, SoundGroup};
 use datawin::chunks::strg::Strg;
-use datawin::chunks::tmln::{TimelineAction, TimelineEntry, TimelineMoment, Tmln};
+use datawin::chunks::tmln::{TimelineEntry, TimelineMoment, Tmln};
 use datawin::context::ParseCx;
 use datawin::writer::{assemble_form, ChunkWriter, FormWriter, OutputChunk, Reloc, Target};
 use datawin::{
@@ -1165,8 +1166,8 @@ fn path_probe_null_slot_means_2024_11() {
 
 // ---- TMLN -------------------------------------------------------------------
 
-fn action_one() -> TimelineAction {
-    TimelineAction {
+fn action_one() -> Action {
+    Action {
         lib_id: 1,
         id: 603,
         kind: 7,
@@ -1184,8 +1185,8 @@ fn action_one() -> TimelineAction {
     }
 }
 
-fn action_two() -> TimelineAction {
-    TimelineAction {
+fn action_two() -> Action {
+    Action {
         lib_id: 10,
         id: 20,
         kind: 30,

@@ -8,95 +8,21 @@
 //! moment in order, an `UndertalePointerList<EventAction>` that the moment's
 //! pointer points at (a `u32` count, the action pointers, the 56-byte actions).
 //!
-//! `UndertaleGameObject.EventAction` (Models/UndertaleGameObject.cs:595-668) is
-//! also the action type of OBJT. It is declared here as [`TimelineAction`], with
-//! the same fields, because this chunk's module must not depend on OBJT's.
+//! The actions are `UndertaleGameObject.EventAction`
+//! (Models/UndertaleGameObject.cs:595-668), the same type as OBJT's
+//! [`Action`](crate::chunks::objt::Action).
 
 use crate::chunk::{ChunkData, ChunkSlice};
+use crate::chunks::objt::Action;
 use crate::context::ParseCx;
-use crate::cursor::Cursor;
 use crate::error::{Error, Result, Site};
-use crate::layout::{expect_padding, pointer_table, room_in_chunk};
+use crate::layout::{expect_padding, pointer_table, read_objects, room_in_chunk};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
 /// Size of a serialized `EventAction` (`ChildObjectsSize`,
 /// Models/UndertaleGameObject.cs:601).
 const ACTION_SIZE: usize = 56;
-
-/// An action of a moment (`UndertaleGameObject.EventAction`,
-/// Models/UndertaleGameObject.cs:595-668). UMT documents most fields as holding a
-/// constant ("always 1", ...) and notes they are not always those values (:607).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineAction {
-    /// `LibID` (Models/UndertaleGameObject.cs:609, :635, :654).
-    pub lib_id: u32,
-    /// `ID` (:610, :636, :655).
-    pub id: u32,
-    /// `Kind` (:611, :637, :656).
-    pub kind: u32,
-    /// `UseRelative`, a boolean stored as `u32` 0 or 1 (:612, :638, :657).
-    pub use_relative: bool,
-    /// `IsQuestion`, a boolean stored as `u32` 0 or 1 (:613, :639, :658).
-    pub is_question: bool,
-    /// `UseApplyTo`, a boolean stored as `u32` 0 or 1 (:614, :640, :659).
-    pub use_apply_to: bool,
-    /// `ExeType` (:615, :641, :660).
-    pub exe_type: u32,
-    /// `ActionName` (:616, :642, :661).
-    pub action_name: Option<StringRef>,
-    /// The id of the code entry that is executed, an index into CODE, -1 for none
-    /// (`_codeId`, an `UndertaleResourceById`, :617, :643, :662).
-    pub code_id: i32,
-    /// `ArgumentCount` (:623, :644, :663).
-    pub argument_count: u32,
-    /// `Who` (:624, :645, :664).
-    pub who: i32,
-    /// `Relative`, a boolean stored as `u32` 0 or 1 (:625, :646, :665).
-    pub relative: bool,
-    /// `IsNot`, a boolean stored as `u32` 0 or 1 (:626, :647, :666).
-    pub is_not: bool,
-    /// `UnknownAlwaysZero` (:627, :648, :667).
-    pub unknown_always_zero: u32,
-}
-
-impl TimelineAction {
-    fn parse(cx: &ParseCx, c: &mut Cursor) -> Result<Self> {
-        Ok(Self {
-            lib_id: c.read_u32()?,
-            id: c.read_u32()?,
-            kind: c.read_u32()?,
-            use_relative: c.read_bool32(Site::new("TMLN", "action"))?,
-            is_question: c.read_bool32(Site::new("TMLN", "action"))?,
-            use_apply_to: c.read_bool32(Site::new("TMLN", "action"))?,
-            exe_type: c.read_u32()?,
-            action_name: cx.read_opt_string(c)?,
-            code_id: c.read_resource_id(Site::new("TMLN", "action code"))?,
-            argument_count: c.read_u32()?,
-            who: c.read_i32()?,
-            relative: c.read_bool32(Site::new("TMLN", "action"))?,
-            is_not: c.read_bool32(Site::new("TMLN", "action"))?,
-            unknown_always_zero: c.read_u32()?,
-        })
-    }
-
-    fn serialize(&self, w: &mut ChunkWriter) {
-        w.write_u32(self.lib_id);
-        w.write_u32(self.id);
-        w.write_u32(self.kind);
-        w.write_bool32(self.use_relative);
-        w.write_bool32(self.is_question);
-        w.write_bool32(self.use_apply_to);
-        w.write_u32(self.exe_type);
-        w.write_opt_string(self.action_name);
-        w.write_i32(self.code_id);
-        w.write_u32(self.argument_count);
-        w.write_i32(self.who);
-        w.write_bool32(self.relative);
-        w.write_bool32(self.is_not);
-        w.write_u32(self.unknown_always_zero);
-    }
-}
 
 /// A moment of a timeline (`UndertaleTimeline.UndertaleTimelineMoment`,
 /// Models/UndertaleTimeline.cs:16-70).
@@ -107,7 +33,7 @@ pub struct TimelineMoment {
     /// `Event`, the actions executed at this moment: an `UndertalePointerList`
     /// (Models/UndertaleTimeline.cs:26, :110, :116, :143). `None` is a removed slot
     /// (zero pointer, 2024.11+).
-    pub actions: Vec<Option<TimelineAction>>,
+    pub actions: Vec<Option<Action>>,
 }
 
 /// A timeline (`UndertaleTimeline`, Models/UndertaleTimeline.cs).
@@ -163,16 +89,10 @@ impl ChunkData for Tmln {
                     });
                 }
                 let action_ptrs = pointer_table(&mut c, chunk, "TMLN")?;
-                let mut actions = Vec::with_capacity(action_ptrs.len());
-                for ap in action_ptrs {
-                    actions.push(match ap {
-                        None => None,
-                        Some(ap) => {
-                            c.expect_object_at(ap, "TMLN")?;
-                            Some(TimelineAction::parse(cx, &mut c)?)
-                        }
-                    });
-                }
+                let actions =
+                    read_objects(&mut c, &action_ptrs, Site::new("TMLN", "action"), |c| {
+                        Action::parse(cx, c, "TMLN")
+                    })?;
                 moments.push(TimelineMoment { step, actions });
             }
             timelines.push(Some(TimelineEntry { name, moments }));
@@ -200,10 +120,7 @@ impl ChunkData for Tmln {
                 let here = w.abs_pos()?;
                 w.patch_u32(slot, here)?;
                 // Not `write_pointer_list`: these nested objects are not slots of this chunk.
-                w.write_nested_nullable_pointer_list(&m.actions, |w, a| {
-                    a.serialize(w);
-                    Ok(())
-                })?;
+                w.write_nested_nullable_pointer_list(&m.actions, |w, a| a.write(w, "TMLN"))?;
             }
             Ok(true)
         })

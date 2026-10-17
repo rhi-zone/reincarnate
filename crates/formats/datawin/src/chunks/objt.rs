@@ -50,40 +50,85 @@ pub mod event_type {
 /// (`UndertaleGameObject.EventTypeCount`, UndertaleGameObject.cs:40).
 const PROBE_EVENT_TYPE_COUNT: u32 = 15;
 
-/// An action within an event (`EventAction`, UndertaleGameObject.cs:595-678). Studio 1
-/// stored drag and drop blocks here; newer versions compile them to code, so most
-/// fields hold fixed values, but UMT keeps all of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An action (`UndertaleGameObject.EventAction`, UndertaleGameObject.cs:595-668): an
+/// action of an object's event, and of a timeline's moment (TMLN). Studio 1 stored
+/// drag and drop blocks here; newer versions compile them to code, so most fields
+/// hold fixed values (UMT documents them as constants and notes they are not always
+/// those values, :607), but UMT keeps all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Action {
-    /// Library id (`LibID`, usually 1).
+    /// `LibID` (:609, :635, :654), usually 1.
     pub lib_id: u32,
-    /// Action id within the library (`ID`).
-    pub action_id: u32,
-    /// Action kind (`Kind`, 7 = code execution).
-    pub action_kind: u32,
-    /// Whether the action uses relative values (`UseRelative`).
-    pub has_relative: bool,
-    /// Whether this action is a question (`IsQuestion`).
+    /// `ID` (:610, :636, :655): the action id within the library.
+    pub id: u32,
+    /// `Kind` (:611, :637, :656), 7 = code execution.
+    pub kind: u32,
+    /// `UseRelative`, a boolean stored as `u32` 0 or 1 (:612, :638, :657).
+    pub use_relative: bool,
+    /// `IsQuestion`, a boolean stored as `u32` 0 or 1 (:613, :639, :658).
     pub is_question: bool,
-    /// Whether the action uses "applies to" (`UseApplyTo`). UMT reads it as a
-    /// boolean, so a value other than 0 or 1 is refused.
-    pub applies_to: bool,
-    /// Execution type (`ExeType`, 2 = code).
-    pub exec_type: u32,
-    /// The function name (`ActionName`, usually the empty string).
-    pub func_name: Option<StringRef>,
-    /// Id of the CODE entry (`CodeId`), -1 for none.
+    /// `UseApplyTo`, a boolean stored as `u32` 0 or 1 (:614, :640, :659).
+    pub use_apply_to: bool,
+    /// `ExeType` (:615, :641, :660), 2 = code.
+    pub exe_type: u32,
+    /// `ActionName` (:616, :642, :661), usually the empty string.
+    pub action_name: Option<StringRef>,
+    /// The id of the code entry that is executed, an index into CODE, -1 for none
+    /// (`_codeId`, an `UndertaleResourceById`, :617, :643, :662).
     pub code_id: i32,
-    /// Number of arguments (`ArgumentCount`).
-    pub arg_count: u32,
-    /// Who the action applies to (`Who`, -1 = self).
+    /// `ArgumentCount` (:623, :644, :663).
+    pub argument_count: u32,
+    /// `Who` (:624, :645, :664), -1 = self.
     pub who: i32,
-    /// Whether values are relative (`Relative`).
+    /// `Relative`, a boolean stored as `u32` 0 or 1 (:625, :646, :665).
     pub relative: bool,
-    /// Whether the condition is negated (`IsNot`).
+    /// `IsNot`, a boolean stored as `u32` 0 or 1 (:626, :647, :666).
     pub is_not: bool,
-    /// `UnknownAlwaysZero` (UndertaleGameObject.cs:627); UMT keeps whatever is read.
+    /// `UnknownAlwaysZero` (:627, :648, :667); UMT keeps whatever is read.
     pub unknown_always_zero: u32,
+}
+
+impl Action {
+    /// Read an action (`EventAction.Unserialize`, :652-668); `chunk` names the
+    /// chunk the action is in, for errors.
+    pub(crate) fn parse(cx: &ParseCx, c: &mut Cursor, chunk: &'static str) -> Result<Self> {
+        let s = Site::new(chunk, "action");
+        Ok(Self {
+            lib_id: c.read_u32()?,
+            id: c.read_u32()?,
+            kind: c.read_u32()?,
+            use_relative: c.read_bool32(s)?,
+            is_question: c.read_bool32(s)?,
+            use_apply_to: c.read_bool32(s)?,
+            exe_type: c.read_u32()?,
+            action_name: cx.read_opt_string(c)?,
+            code_id: c.read_resource_id(Site::new(chunk, "action code"))?,
+            argument_count: c.read_u32()?,
+            who: c.read_i32()?,
+            relative: c.read_bool32(s)?,
+            is_not: c.read_bool32(s)?,
+            unknown_always_zero: c.read_u32()?,
+        })
+    }
+
+    /// Write the action (`EventAction.Serialize`, :633-649).
+    pub(crate) fn write(&self, w: &mut ChunkWriter, chunk: &'static str) -> Result<()> {
+        w.write_u32(self.lib_id);
+        w.write_u32(self.id);
+        w.write_u32(self.kind);
+        w.write_bool32(self.use_relative);
+        w.write_bool32(self.is_question);
+        w.write_bool32(self.use_apply_to);
+        w.write_u32(self.exe_type);
+        w.write_opt_string(self.action_name);
+        w.write_resource_id(self.code_id, Site::new(chunk, "action code"))?;
+        w.write_u32(self.argument_count);
+        w.write_i32(self.who);
+        w.write_bool32(self.relative);
+        w.write_bool32(self.is_not);
+        w.write_u32(self.unknown_always_zero);
+        Ok(())
+    }
 }
 
 /// An event (`UndertaleGameObject.Event`, UndertaleGameObject.cs:508-590), for
@@ -183,53 +228,15 @@ fn has_managed(v: crate::version::FormatVersion) -> bool {
     v.is_at_least(2022, 5, 0, 0) && !v.is_at_least(2026, 1, 0, 0)
 }
 
-fn parse_action(cx: &ParseCx, c: &mut Cursor) -> Result<Action> {
-    let s = site("action");
-    Ok(Action {
-        lib_id: c.read_u32()?,
-        action_id: c.read_u32()?,
-        action_kind: c.read_u32()?,
-        has_relative: c.read_bool32(s)?,
-        is_question: c.read_bool32(s)?,
-        applies_to: c.read_bool32(s)?,
-        exec_type: c.read_u32()?,
-        func_name: cx.read_opt_string(c)?,
-        code_id: c.read_resource_id(s)?,
-        arg_count: c.read_u32()?,
-        who: c.read_i32()?,
-        relative: c.read_bool32(s)?,
-        is_not: c.read_bool32(s)?,
-        unknown_always_zero: c.read_u32()?,
-    })
-}
-
-fn write_action(w: &mut ChunkWriter, a: &Action) -> Result<()> {
-    w.write_u32(a.lib_id);
-    w.write_u32(a.action_id);
-    w.write_u32(a.action_kind);
-    w.write_bool32(a.has_relative);
-    w.write_bool32(a.is_question);
-    w.write_bool32(a.applies_to);
-    w.write_u32(a.exec_type);
-    w.write_opt_string(a.func_name);
-    w.write_resource_id(a.code_id, site("action"))?;
-    w.write_u32(a.arg_count);
-    w.write_i32(a.who);
-    w.write_bool32(a.relative);
-    w.write_bool32(a.is_not);
-    w.write_u32(a.unknown_always_zero);
-    Ok(())
-}
-
 fn parse_event(cx: &ParseCx, c: &mut Cursor) -> Result<EventEntry> {
     let subtype = c.read_u32()?;
-    let actions = read_ptr_list(c, site("event actions"), |c| parse_action(cx, c))?;
+    let actions = read_ptr_list(c, site("event actions"), |c| Action::parse(cx, c, "OBJT"))?;
     Ok(EventEntry { subtype, actions })
 }
 
 fn write_event(w: &mut ChunkWriter, e: &EventEntry) -> Result<()> {
     w.write_u32(e.subtype);
-    w.write_nested_pointer_list(&e.actions, write_action)
+    w.write_nested_pointer_list(&e.actions, |w, a| a.write(w, "OBJT"))
 }
 
 fn parse_object(cx: &ParseCx, c: &mut Cursor) -> Result<ObjectEntry> {
