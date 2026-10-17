@@ -98,12 +98,7 @@ pub fn decode(bytecode: &[u8]) -> Result<Vec<Instruction>> {
         let type1 = DataType::from_u8(type1_raw);
         let type2 = DataType::from_u8(type2_raw);
 
-        crate::bytecode::refuse_push_float_or_bool(
-            opcode,
-            type1,
-            "bytecode",
-            Some(inst_offset),
-        )?;
+        crate::bytecode::refuse_push_float_or_bool(opcode, type1, "bytecode", Some(inst_offset))?;
         let operand = decode_operand(opcode, type1, type2, val16, word, bytecode, &mut pos)?;
 
         instructions.push(Instruction {
