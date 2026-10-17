@@ -27,8 +27,8 @@ Recovering that meaning is the job of inference [user]. The evidence it can use:
 - **Consumers:** how values are used.
 - **Engine contracts:** what the engine's built-in operations accept and return.
 - **The source runtime's own coercions and checks.**
-- **Declarations:** evidence of intent only (**ANSWERED, D1**, see §10: not
-  authoritative, not a tie-breaker; still evidence).
+- **Declarations:** evidence of intent. They are not authoritative, and they are
+  not ignored.
 
 There is one fixed constraint: the emitted program has the same observable
 behaviour as the source, bugs included [user, CLAUDE.md Law 3]. Inference
@@ -73,10 +73,11 @@ following.
 3. **No invented types.**
    - A location the source does not type is left untyped (`InferVar` with a
      unique id).
-   - `Value` is written only for a genuinely dynamic producer: `json_parse`, a
-     reflective read whose receiver is itself dynamic (§4.8; an unbounded-name
-     read on a known or open key set is not `Value`), or a value returned from
-     code outside the analysed program.
+   - `Value` is written only for a genuinely dynamic producer: `json_parse`, or
+     a reflective read whose receiver is itself dynamic (§4.8; an unbounded-name
+     read on a known or open key set is not `Value`).
+   - Builtins and the runtime library are not dynamic producers. Their types are
+     written from their known behaviour.
 4. **Runtime coercions and checks as explicit, distinct ops.** A coercion is
    behaviour, not a type annotation (CLAUDE.md Law 4: runtime coercions and
    checks are "explicit IR ops whose results are ordinary producers"). Two
@@ -90,10 +91,9 @@ following.
    - Sources include AS3 annotations, Java `Signature`/`LocalVariableTypeTable`
      and nullness annotations, Harlowe `-type`, and C# nullable metadata.
    - The runtime-enforced part of a declaration is already an op, by (4).
-   - What remains is intent (§4.5, rule 2) [design rule; not stated by the
-     owner. The owner said a declared type is not fixed ("is a declared type
-     fixed / obviously fucking not", 2026-10-16); that statement does not say
-     declarations break ties]. **ANSWERED (D1)**, see §10.
+   - What remains is intent (§4.5, rule 2). A declared type is not fixed ("is a
+     declared type fixed / obviously fucking not", 2026-10-16), and it is not a
+     tie-breaker and not ignored [user, 2026-10-17, §10 D1].
 6. **Engine contracts in IR.** Every engine operation is a function with a
    finite set of typed overloads, plus a dynamic overload over `Value` where one
    applies. Each overload is an IR runtime body, or a backend primitive when IR
@@ -336,30 +336,21 @@ lexicographic order.
 
    **ANSWERED (D4)**, see §10. The owner's reply questions the question; this
    rule's text has not been revised.
-2. **Agreement with declarations.**
+2. **Declarations as evidence of intent.**
    - Declarations state the author's intent. They are not authoritative, and
      they cannot outweigh the behaviour evidence in (1).
-   - They decide among typings that the behaviour evidence leaves equal
-     [design rule; not stated by the owner, see §2.5].
-   - For example, an AS3 parameter declared `Entity` that only ever receives
-     `Zombie` stays `Entity` [derived from this rule].
-   - **ANSWERED (D1)**, see §10: the owner said "no" to declarations as
-     tie-breakers, so the "decide among typings" bullet above is superseded;
-     the rule's text has not been revised.
+   - They are evidence, not a tie-breaker and not ignorable [user, 2026-10-17,
+     §10 D1]. How their weight enters the ranking is not specified here.
 3. **Named types over synthesized ones.**
    - A union of classes becomes their unique least common named supertype,
      provided every consumed member exists on that supertype with compatible
      types. Field types count as consumed members [user, 2026-04-25: "supertype
      is okay IF the supertype passes all constraints. but that has to include
      all e.g. field types"].
-   - If there is no such unique supertype, the location stays a union [design
-     rule; not stated by the owner. In the same 2026-04-25 conversation the
-     owner answered "So the union accumulation the solver already does is
-     correct in principle" with "also wrong"].
-   - **ANSWERED (D2)**, see §10: unions are emittable, so this is not an open
-     question. On 2026-04-25 the owner rejected both the nearest common
-     ancestor ("lmao wrong") and union accumulation as correct in principle
-     ("also wrong").
+   - If there is no such unique supertype, the location is emitted as a union
+     (§10 D2). Backends lower unions to their target's form.
+   - On 2026-04-25 the owner rejected both the nearest common ancestor ("lmao
+     wrong") and union accumulation as correct in principle ("also wrong").
 4. **Most specific,** compared pointwise using the order defined in §3. Typing
    A beats typing B iff A is at least as specific as B at every location, and
    strictly more specific at one or more. Incomparable typings go to rule (5).
@@ -602,15 +593,13 @@ Each of these remains open because it cannot be derived from what is known now.
    inference does not duplicate [design rule].
 6. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
    This is out of scope [user, 2026-10-16: "out of scope but ideally we should
-   be purely 'native'/type-safe as much as possible"]. **ANSWERED (D7)**, see
-   §10: the owner said "no" to `Value` as the interim rule. This document's
-   `Value` assumption for such producers is superseded.
+   be purely 'native'/type-safe as much as possible"]. Builtins and the runtime
+   library are not outside the program: their types are written from their known
+   behaviour, not typed `Value` [user, 2026-10-17, §10 D7].
 
 Decided by this document, but not ratified by the owner [design rule]:
 
 - the cost unit (rule 1);
-- declarations as a tie-break (rule 2);
-- the union fallback when no named supertype passes (rule 3);
 - `null` versus `undefined` (§3).
 
 Grounded in owner statements:
@@ -631,22 +620,17 @@ Grounded in owner statements:
   - GDScript uses a base class or `Variant`.
 
 **Nullability** is `Option` exactly where null can reach (flow plus null
-producers). Annotations count only as rule-(2) evidence (**ANSWERED, D1**,
-see §10: rule 2 is not a tie-break).
+producers). Annotations count only as rule-(2) evidence of intent.
 Silverlight predates C# 8 nullable metadata, so none is available there,
 although `Nullable<T>` exists for value types [unverified].
 
 ## 10. Owner answers, 2026-10-17
 
-The owner's replies to open decisions D1 to D7, in their words. The design text
-above has not been revised to match; where a rule contradicts an answer, the
-answer governs.
+The owner's replies to open decisions D1 to D7, in their words.
 
 - **D1 (declarations as tie-breakers?).** Owner: "no" to tie-breaking. To "does
   inference ignore them entirely": "why". Reading: not authoritative is not the
-  same as not evidence; a declaration is evidence of intent. This supersedes
-  §4.5 rule 2 as a tie-break and the "declarations as a tie-break" entry under
-  §9.
+  same as not evidence; a declaration is evidence of intent (§4.5 rule 2).
 - **D2 (what is emitted when no named supertype fits).** Owner: "how does a
   union get emitted". Reading: unions are emittable (TypeScript `A | B`;
   targets without unions use tagged variants), so this is not an open question.
