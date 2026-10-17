@@ -11,13 +11,14 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+use reincarnate_core::entity::PrimaryMap;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::module::TypeDecl;
-use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, Visibility};
+use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, TypeId, Visibility};
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use reincarnate_core::project::RuntimeConfig;
 
-use crate::types::ts_type;
+use crate::types::ts_type_with_module;
 
 // Re-export public items from sub-modules.
 pub(crate) use class::ClassGroup;
@@ -201,9 +202,9 @@ pub fn emit_module_to_string(
         out.push('\n');
     }
     emit_imports(module, &mut out);
-    emit_structs(module, &mut out);
-    emit_enums(module, &mut out);
-    emit_globals(module, &mut out);
+    emit_structs(module, &mut out)?;
+    emit_enums(module, &mut out)?;
+    emit_globals(module, &mut out)?;
 
     // Single-file mode — globals are in the same scope, no ESM setter rewrite needed.
     let no_mutable_globals = HashSet::new();
@@ -464,7 +465,7 @@ pub(crate) struct RefSets {
 // Structs → interfaces
 // ---------------------------------------------------------------------------
 
-fn emit_structs(module: &Module, out: &mut String) {
+fn emit_structs(module: &Module, out: &mut String) -> Result<(), CoreError> {
     // Pure structs are TypeDecl::Object entries whose TypeId does NOT appear as any
     // ClassDef's type_id.  Class TypeDecls are emitted as `class` declarations elsewhere.
     use reincarnate_core::ir::ty::TypeId;
@@ -483,12 +484,19 @@ fn emit_structs(module: &Module, out: &mut String) {
             if fields.is_empty() {
                 continue;
             }
-            emit_struct_fields(name, *visibility, fields, out);
+            emit_struct_fields(name, *visibility, fields, &module.types, out)?;
         }
     }
+    Ok(())
 }
 
-fn emit_struct_fields(name: &str, visibility: Visibility, fields: &[FieldDef], out: &mut String) {
+fn emit_struct_fields(
+    name: &str,
+    visibility: Visibility,
+    fields: &[FieldDef],
+    module_types: &PrimaryMap<TypeId, TypeDecl>,
+    out: &mut String,
+) -> Result<(), CoreError> {
     let vis = visibility_prefix(visibility);
     let _ = writeln!(out, "{vis}interface {} {{", sanitize_ident(name));
     for field in fields {
@@ -496,17 +504,18 @@ fn emit_struct_fields(name: &str, visibility: Visibility, fields: &[FieldDef], o
             out,
             "  {}: {};",
             sanitize_ident(&field.name),
-            ts_type(&field.ty)
+            ts_type_with_module(&field.ty, module_types)?
         );
     }
     let _ = writeln!(out, "}}\n");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Enums → discriminated union types
 // ---------------------------------------------------------------------------
 
-fn emit_enums(module: &Module, out: &mut String) {
+fn emit_enums(module: &Module, out: &mut String) -> Result<(), CoreError> {
     for def in &module.enums {
         let vis = visibility_prefix(def.visibility);
         let variants: Vec<String> = def
@@ -514,18 +523,23 @@ fn emit_enums(module: &Module, out: &mut String) {
             .iter()
             .map(|v| {
                 if v.fields.is_empty() {
-                    format!("{{ tag: \"{}\" }}", v.name)
+                    Ok(format!("{{ tag: \"{}\" }}", v.name))
                 } else {
                     let fields: Vec<String> = v
                         .fields
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| format!("field{i}: {}", ts_type(t)))
-                        .collect();
-                    format!("{{ tag: \"{}\", {} }}", v.name, fields.join(", "))
+                        .map(|(i, t)| {
+                            Ok(format!(
+                                "field{i}: {}",
+                                ts_type_with_module(t, &module.types)?
+                            ))
+                        })
+                        .collect::<Result<_, CoreError>>()?;
+                    Ok(format!("{{ tag: \"{}\", {} }}", v.name, fields.join(", ")))
                 }
             })
-            .collect();
+            .collect::<Result<_, CoreError>>()?;
         let _ = writeln!(
             out,
             "{vis}type {} = {};",
@@ -534,13 +548,14 @@ fn emit_enums(module: &Module, out: &mut String) {
         );
         out.push('\n');
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Globals
 // ---------------------------------------------------------------------------
 
-fn emit_globals(module: &Module, out: &mut String) {
+fn emit_globals(module: &Module, out: &mut String) -> Result<(), CoreError> {
     for global in &module.globals {
         let vis = visibility_prefix(global.visibility);
         // const without initializer is invalid JS — demote to let.
@@ -550,7 +565,7 @@ fn emit_globals(module: &Module, out: &mut String) {
             "const"
         };
         let ident = sanitize_ident(&global.name);
-        let ts = ts_type(&global.ty);
+        let ts = ts_type_with_module(&global.ty, &module.types)?;
         if let Some(val) = &global.init {
             let _ = writeln!(
                 out,
@@ -564,6 +579,7 @@ fn emit_globals(module: &Module, out: &mut String) {
     if !module.globals.is_empty() {
         out.push('\n');
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +645,7 @@ fn emit_globals_file(
             "const"
         };
         let ident = sanitize_ident(&global.name);
-        let ts = ts_type(&global.ty);
+        let ts = ts_type_with_module(&global.ty, &module.types)?;
         if let Some(val) = &global.init {
             let _ = writeln!(
                 out,

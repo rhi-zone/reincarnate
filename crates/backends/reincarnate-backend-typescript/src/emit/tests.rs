@@ -1766,6 +1766,87 @@ fn construct_super_with_a_superclass_is_an_error() {
     );
 }
 
+/// Emit a one-function module whose only parameter has type `ty`.
+fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error::CoreError> {
+    let mut mb = ModuleBuilder::new("test");
+    let sig = FunctionSig {
+        params: vec![ty],
+        return_ty: Type::Void,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    fb.ret(None);
+    mb.add_function(fb.build());
+    emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+}
+
+#[test]
+fn late_bound_type_check_resolves_its_name_through_the_module_types() {
+    use crate::js_ast::{JsExpr, JsStmt};
+    let mut mb = ModuleBuilder::new("test");
+    let id = mb.intern_type("Monster");
+    let module = mb.build();
+    let late_bound: HashMap<String, String> =
+        [("Monster".to_string(), "classes::Monster".to_string())].into();
+    let mut body = vec![JsStmt::Expr(JsExpr::TypeCheck {
+        expr: Box::new(JsExpr::Var("x".into())),
+        ty: Type::Instance(id),
+        use_instanceof: false,
+    })];
+    rewrites::rewrite_late_bound_types(&mut body, &late_bound, &module.types).unwrap();
+    let JsStmt::Expr(JsExpr::Call { callee, args }) = &body[0] else {
+        panic!("type check was not rewritten: {body:?}");
+    };
+    assert!(matches!(callee.as_ref(), JsExpr::Var(n) if n == "isType"));
+    assert!(matches!(
+        &args[1],
+        JsExpr::Call { args, .. }
+            if matches!(&args[0], JsExpr::Literal(reincarnate_core::ir::Constant::String(q)) if q == "classes::Monster")
+    ));
+
+    // A type id outside the module's type table is an error, not a panic.
+    let stray = <reincarnate_core::ir::TypeId as reincarnate_core::entity::EntityRef>::new(9999);
+    let mut body = vec![JsStmt::Expr(JsExpr::TypeCheck {
+        expr: Box::new(JsExpr::Var("x".into())),
+        ty: Type::Instance(stray),
+        use_instanceof: false,
+    })];
+    assert!(rewrites::rewrite_late_bound_types(&mut body, &late_bound, &module.types).is_err());
+}
+
+#[test]
+fn unprintable_types_are_errors() {
+    let err = emit_function_with_param(Type::fresh_var()).unwrap_err();
+    assert!(
+        err.to_string().contains("InferVar"),
+        "unexpected error: {err}"
+    );
+
+    let mut mb = ModuleBuilder::new("scratch");
+    let class_ref = mb
+        .module_mut()
+        .types
+        .push(reincarnate_core::ir::module::TypeDecl::Object {
+            name: Some("C".into()),
+            namespace: Vec::new(),
+            visibility: Visibility::Public,
+            parent: None,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            class_ref: None,
+        });
+    let err = emit_function_with_param(Type::ClassRef(class_ref)).unwrap_err();
+    assert!(
+        err.to_string().contains("ClassRef"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn unresolved_flash_system_calls_are_errors() {
     let mut mb = ModuleBuilder::new("test");

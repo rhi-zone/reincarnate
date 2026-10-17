@@ -5,10 +5,11 @@
 //! Contains zero engine knowledge — all SystemCall resolution happened during
 //! the `lower` pass.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 
 use reincarnate_core::entity::PrimaryMap;
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{CastKind, CmpKind, Constant, MethodKind, Type, TypeId, Visibility};
 
@@ -24,16 +25,61 @@ thread_local! {
     static BARE_RETURN_UNDEFINED: Cell<bool> = const { Cell::new(false) };
 
     /// Pointer to the current `module_types` map, set around each call to
-    /// `print_function` / `print_class_method`.  All internal helpers use
-    /// `print_type` (which reads this) instead of calling `ts_type` directly,
-    /// so `Instance(id)` is resolved to its short name at print time.
+    /// `print_function` / `print_class_method` by a [`ModuleTypesScope`].  All
+    /// internal helpers use `print_type` (which reads this) instead of calling
+    /// `ts_type` directly, so `Instance(id)` is resolved to its short name at
+    /// print time.
     ///
     /// # Safety
-    /// The caller must ensure the referenced `PrimaryMap` outlives the printer
-    /// call.  We set this to null after the call returns, so the pointer is
-    /// never dangled.
+    /// The scope that sets the pointer borrows the `PrimaryMap` for its whole
+    /// lifetime and clears the pointer when dropped, so it is never dangled.
     static MODULE_TYPES: Cell<*const PrimaryMap<TypeId, TypeDecl>> =
         const { Cell::new(std::ptr::null()) };
+
+    /// The first type-printing error of the current `print_function` /
+    /// `print_class_method` call. The expression printers build `String`s and
+    /// have no error channel; a type that cannot be printed records its error
+    /// here, prints as nothing, and the entry point returns the error (the
+    /// output is then discarded).
+    static PRINT_ERROR: RefCell<Option<CoreError>> = const { RefCell::new(None) };
+}
+
+/// Sets [`MODULE_TYPES`] for the duration of one print call and clears it, and
+/// any pending [`PRINT_ERROR`], on entry and on drop.
+struct ModuleTypesScope;
+
+impl ModuleTypesScope {
+    fn enter(module_types: &PrimaryMap<TypeId, TypeDecl>) -> Self {
+        MODULE_TYPES.with(|cell| cell.set(module_types as *const _));
+        PRINT_ERROR.with(|e| *e.borrow_mut() = None);
+        Self
+    }
+
+    /// The error recorded while printing, if any.
+    fn finish(self) -> Result<(), CoreError> {
+        match PRINT_ERROR.with(|e| e.borrow_mut().take()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ModuleTypesScope {
+    fn drop(&mut self) {
+        MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+        BARE_RETURN_UNDEFINED.set(false);
+    }
+}
+
+/// Record a type-printing error (the first one wins) and print nothing.
+fn print_failed(e: CoreError) -> String {
+    PRINT_ERROR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(e);
+        }
+    });
+    String::new()
 }
 
 /// Format an IR `Type` for TypeScript output, resolving `Instance(id)` via the
@@ -41,13 +87,14 @@ thread_local! {
 fn print_type(ty: &Type) -> String {
     MODULE_TYPES.with(|cell| {
         let ptr = cell.get();
-        if ptr.is_null() {
+        let printed = if ptr.is_null() {
             ts_type(ty)
         } else {
             // SAFETY: pointer is set from a `&PrimaryMap` that outlives the call.
             let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
             ts_type_with_module(ty, module_types)
-        }
+        };
+        printed.unwrap_or_else(print_failed)
     })
 }
 
@@ -55,34 +102,14 @@ fn print_type(ty: &Type) -> String {
 fn print_type_id(id: TypeId) -> String {
     MODULE_TYPES.with(|cell| {
         let ptr = cell.get();
-        assert!(
-            !ptr.is_null(),
-            "print_type_id: Instance({id:?}) printed with no module_types set"
-        );
+        if ptr.is_null() {
+            return print_failed(CoreError::Project(format!(
+                "Instance({id:?}) printed with no module_types set"
+            )));
+        }
+        // SAFETY: pointer is set from a `&PrimaryMap` that outlives the call.
         let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-        ts_type_id(id, module_types)
-    })
-}
-
-/// Return the short (unqualified) TypeScript name for an `Instance(id)` type.
-///
-/// Uses the `MODULE_TYPES` thread-local set during printing.
-///
-/// # Panics
-/// Panics if the thread-local is not set or the id does not resolve to a named type.
-pub fn instance_type_short_name(id: TypeId) -> String {
-    MODULE_TYPES.with(|cell| {
-        let ptr = cell.get();
-        assert!(
-            !ptr.is_null(),
-            "instance_type_short_name: Instance({id:?}) resolved with no module_types set"
-        );
-        let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-        let name = module_types
-            .get(id)
-            .and_then(|decl| decl.name())
-            .unwrap_or_else(|| panic!("instance_type_short_name: {id:?} is not a named type"));
-        name.rsplit("::").next().unwrap_or(name).to_string()
+        ts_type_id(id, module_types).unwrap_or_else(print_failed)
     })
 }
 
@@ -256,8 +283,8 @@ pub fn print_function(
     preamble: Option<&str>,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
-) {
-    MODULE_TYPES.with(|cell| cell.set(module_types as *const _));
+) -> Result<(), CoreError> {
+    let scope = ModuleTypesScope::enter(module_types);
     let vis = visibility_prefix(js.visibility);
     let star = if js.is_generator { "*" } else { "" };
     let sanitized_name = sanitize_ident(&js.name);
@@ -276,10 +303,9 @@ pub fn print_function(
 
     BARE_RETURN_UNDEFINED.set(bare_undefined);
     print_stmts(&js.body, out, "  ");
-    BARE_RETURN_UNDEFINED.set(false);
 
     let _ = writeln!(out, "}}\n");
-    MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+    scope.finish()
 }
 
 /// Print a class method.
@@ -292,8 +318,8 @@ pub fn print_class_method(
     is_override: bool,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
-) {
-    MODULE_TYPES.with(|cell| cell.set(module_types as *const _));
+) -> Result<(), CoreError> {
+    let scope = ModuleTypesScope::enter(module_types);
     let skip = skip_count.min(js.params.len());
     let (params, param_defaults) = if skip > 0 {
         let defaults_offset = js
@@ -313,7 +339,7 @@ pub fn print_class_method(
         let _ = writeln!(out, "  static {{");
         print_stmts(&js.body, out, "    ");
         let _ = writeln!(out, "  }}\n");
-        return;
+        return scope.finish();
     }
 
     let ov = if is_override { "override " } else { "" };
@@ -355,10 +381,9 @@ pub fn print_class_method(
     }
     BARE_RETURN_UNDEFINED.set(bare_undefined);
     print_stmts(&js.body, out, indent);
-    BARE_RETURN_UNDEFINED.set(false);
 
     let _ = writeln!(out, "  }}");
-    MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
+    scope.finish()
 }
 
 fn print_params(

@@ -4,9 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use reincarnate_core::ir::{CastKind, Constant, Type, Visibility};
+use reincarnate_core::entity::PrimaryMap;
+use reincarnate_core::error::CoreError;
+use reincarnate_core::ir::module::TypeDecl;
+use reincarnate_core::ir::{CastKind, Constant, Type, TypeId, Visibility};
 
 use crate::js_ast::{JsExpr, JsStmt};
+use crate::types::instance_short_name;
 
 // ---------------------------------------------------------------------------
 // Late-bound type check rewriting
@@ -15,48 +19,57 @@ use crate::js_ast::{JsExpr, JsStmt};
 /// Replace `isType(x, Foo)` / `asType(x, Foo)` with late-bound variants using
 /// `getDefinitionByName("qualified::Name")` for types whose static import would
 /// create a circular dependency.
-pub(super) fn rewrite_late_bound_types(body: &mut [JsStmt], late_bound: &HashMap<String, String>) {
+pub(super) fn rewrite_late_bound_types(
+    body: &mut [JsStmt],
+    late_bound: &HashMap<String, String>,
+    module_types: &PrimaryMap<TypeId, TypeDecl>,
+) -> Result<(), CoreError> {
     if late_bound.is_empty() {
-        return;
+        return Ok(());
     }
     for stmt in body.iter_mut() {
-        rewrite_late_bound_stmt(stmt, late_bound);
+        rewrite_late_bound_stmt(stmt, late_bound, module_types)?;
     }
+    Ok(())
 }
 
-fn rewrite_late_bound_stmt(stmt: &mut JsStmt, late_bound: &HashMap<String, String>) {
+fn rewrite_late_bound_stmt(
+    stmt: &mut JsStmt,
+    late_bound: &HashMap<String, String>,
+    module_types: &PrimaryMap<TypeId, TypeDecl>,
+) -> Result<(), CoreError> {
     match stmt {
         JsStmt::VarDecl {
             init: Some(expr), ..
         } => {
-            rewrite_late_bound_expr(expr, late_bound);
+            rewrite_late_bound_expr(expr, late_bound, module_types)?;
         }
         JsStmt::Assign { target, value } => {
-            rewrite_late_bound_expr(target, late_bound);
-            rewrite_late_bound_expr(value, late_bound);
+            rewrite_late_bound_expr(target, late_bound, module_types)?;
+            rewrite_late_bound_expr(value, late_bound, module_types)?;
         }
         JsStmt::CompoundAssign { target, value, .. } => {
-            rewrite_late_bound_expr(target, late_bound);
-            rewrite_late_bound_expr(value, late_bound);
+            rewrite_late_bound_expr(target, late_bound, module_types)?;
+            rewrite_late_bound_expr(value, late_bound, module_types)?;
         }
         JsStmt::Expr(expr) | JsStmt::Throw(expr) => {
-            rewrite_late_bound_expr(expr, late_bound);
+            rewrite_late_bound_expr(expr, late_bound, module_types)?;
         }
         JsStmt::Return(Some(expr)) => {
-            rewrite_late_bound_expr(expr, late_bound);
+            rewrite_late_bound_expr(expr, late_bound, module_types)?;
         }
         JsStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            rewrite_late_bound_expr(cond, late_bound);
-            rewrite_late_bound_types(then_body, late_bound);
-            rewrite_late_bound_types(else_body, late_bound);
+            rewrite_late_bound_expr(cond, late_bound, module_types)?;
+            rewrite_late_bound_types(then_body, late_bound, module_types)?;
+            rewrite_late_bound_types(else_body, late_bound, module_types)?;
         }
         JsStmt::While { cond, body } => {
-            rewrite_late_bound_expr(cond, late_bound);
-            rewrite_late_bound_types(body, late_bound);
+            rewrite_late_bound_expr(cond, late_bound, module_types)?;
+            rewrite_late_bound_types(body, late_bound, module_types)?;
         }
         JsStmt::For {
             init,
@@ -64,17 +77,17 @@ fn rewrite_late_bound_stmt(stmt: &mut JsStmt, late_bound: &HashMap<String, Strin
             update,
             body,
         } => {
-            rewrite_late_bound_types(init, late_bound);
-            rewrite_late_bound_expr(cond, late_bound);
-            rewrite_late_bound_types(update, late_bound);
-            rewrite_late_bound_types(body, late_bound);
+            rewrite_late_bound_types(init, late_bound, module_types)?;
+            rewrite_late_bound_expr(cond, late_bound, module_types)?;
+            rewrite_late_bound_types(update, late_bound, module_types)?;
+            rewrite_late_bound_types(body, late_bound, module_types)?;
         }
         JsStmt::Loop { body } => {
-            rewrite_late_bound_types(body, late_bound);
+            rewrite_late_bound_types(body, late_bound, module_types)?;
         }
         JsStmt::ForOf { iterable, body, .. } => {
-            rewrite_late_bound_expr(iterable, late_bound);
-            rewrite_late_bound_types(body, late_bound);
+            rewrite_late_bound_expr(iterable, late_bound, module_types)?;
+            rewrite_late_bound_types(body, late_bound, module_types)?;
         }
         JsStmt::Switch {
             cases,
@@ -82,9 +95,9 @@ fn rewrite_late_bound_stmt(stmt: &mut JsStmt, late_bound: &HashMap<String, Strin
             ..
         } => {
             for (_, body) in cases {
-                rewrite_late_bound_types(body, late_bound);
+                rewrite_late_bound_types(body, late_bound, module_types)?;
             }
-            rewrite_late_bound_types(default_body, late_bound);
+            rewrite_late_bound_types(default_body, late_bound, module_types)?;
         }
         // Remaining leaf statements — no nested type references to rewrite.
         JsStmt::VarDecl { init: None, .. }
@@ -93,26 +106,31 @@ fn rewrite_late_bound_stmt(stmt: &mut JsStmt, late_bound: &HashMap<String, Strin
         | JsStmt::Continue
         | JsStmt::LabeledBreak { .. } => {}
     }
+    Ok(())
 }
 
-pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<String, String>) {
+pub(super) fn rewrite_late_bound_expr(
+    expr: &mut JsExpr,
+    late_bound: &HashMap<String, String>,
+    module_types: &PrimaryMap<TypeId, TypeDecl>,
+) -> Result<(), CoreError> {
     // First, check if this expression itself needs rewriting.
-    // Named types are Instance(TypeId): use the MODULE_TYPES thread-local to
-    // resolve the name for late-bound checks. `late_bound` maps the short name
-    // of each late-bound class to the qualified name resolved at runtime.
+    // Named types are Instance(TypeId): resolve the name through `module_types`
+    // for the late-bound check. `late_bound` maps the short name of each
+    // late-bound class to the qualified name resolved at runtime.
     let late = match expr {
         JsExpr::TypeCheck {
             ty: Type::Instance(id),
             ..
         } => late_bound
-            .get(crate::ast_printer::instance_type_short_name(*id).as_str())
+            .get(instance_short_name(*id, module_types)?.as_str())
             .map(|qualified| ("isType", qualified)),
         JsExpr::Cast {
             ty: Type::Instance(id),
             kind: CastKind::NullableCoerce,
             ..
         } => late_bound
-            .get(crate::ast_printer::instance_type_short_name(*id).as_str())
+            .get(instance_short_name(*id, module_types)?.as_str())
             .map(|qualified| ("asType", qualified)),
         _ => None,
     };
@@ -132,8 +150,7 @@ pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<St
             };
         }
         // Recurse into the newly created expression's children.
-        rewrite_late_bound_expr(expr, late_bound);
-        return;
+        return rewrite_late_bound_expr(expr, late_bound, module_types);
     }
 
     // Recurse into child expressions.
@@ -144,8 +161,8 @@ pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<St
         | JsExpr::LooseNe { lhs, rhs }
         | JsExpr::LogicalOr { lhs, rhs }
         | JsExpr::LogicalAnd { lhs, rhs } => {
-            rewrite_late_bound_expr(lhs, late_bound);
-            rewrite_late_bound_expr(rhs, late_bound);
+            rewrite_late_bound_expr(lhs, late_bound, module_types)?;
+            rewrite_late_bound_expr(rhs, late_bound, module_types)?;
         }
         JsExpr::Unary { expr: inner, .. }
         | JsExpr::Not(inner)
@@ -154,22 +171,22 @@ pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<St
         | JsExpr::TypeOf(inner)
         | JsExpr::GeneratorResume(inner)
         | JsExpr::NonNull(inner) => {
-            rewrite_late_bound_expr(inner, late_bound);
+            rewrite_late_bound_expr(inner, late_bound, module_types)?;
         }
         JsExpr::Cast { expr: inner, .. } | JsExpr::TypeCheck { expr: inner, .. } => {
-            rewrite_late_bound_expr(inner, late_bound);
+            rewrite_late_bound_expr(inner, late_bound, module_types)?;
         }
         JsExpr::Field { object, .. } => {
-            rewrite_late_bound_expr(object, late_bound);
+            rewrite_late_bound_expr(object, late_bound, module_types)?;
         }
         JsExpr::Index { collection, index } => {
-            rewrite_late_bound_expr(collection, late_bound);
-            rewrite_late_bound_expr(index, late_bound);
+            rewrite_late_bound_expr(collection, late_bound, module_types)?;
+            rewrite_late_bound_expr(index, late_bound, module_types)?;
         }
         JsExpr::Call { callee, args } | JsExpr::New { callee, args } => {
-            rewrite_late_bound_expr(callee, late_bound);
+            rewrite_late_bound_expr(callee, late_bound, module_types)?;
             for arg in args {
-                rewrite_late_bound_expr(arg, late_bound);
+                rewrite_late_bound_expr(arg, late_bound, module_types)?;
             }
         }
         JsExpr::Ternary {
@@ -177,55 +194,55 @@ pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<St
             then_val,
             else_val,
         } => {
-            rewrite_late_bound_expr(cond, late_bound);
-            rewrite_late_bound_expr(then_val, late_bound);
-            rewrite_late_bound_expr(else_val, late_bound);
+            rewrite_late_bound_expr(cond, late_bound, module_types)?;
+            rewrite_late_bound_expr(then_val, late_bound, module_types)?;
+            rewrite_late_bound_expr(else_val, late_bound, module_types)?;
         }
         JsExpr::ArrayInit(elems) | JsExpr::TupleInit(elems) => {
             for elem in elems {
-                rewrite_late_bound_expr(elem, late_bound);
+                rewrite_late_bound_expr(elem, late_bound, module_types)?;
             }
         }
         JsExpr::ObjectInit(pairs) => {
             for (_, val) in pairs {
-                rewrite_late_bound_expr(val, late_bound);
+                rewrite_late_bound_expr(val, late_bound, module_types)?;
             }
         }
         JsExpr::In { key, object } | JsExpr::Delete { object, key } => {
-            rewrite_late_bound_expr(key, late_bound);
-            rewrite_late_bound_expr(object, late_bound);
+            rewrite_late_bound_expr(key, late_bound, module_types)?;
+            rewrite_late_bound_expr(object, late_bound, module_types)?;
         }
         JsExpr::SuperCall(args) | JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
-                rewrite_late_bound_expr(arg, late_bound);
+                rewrite_late_bound_expr(arg, late_bound, module_types)?;
             }
         }
         JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
-                rewrite_late_bound_expr(arg, late_bound);
+                rewrite_late_bound_expr(arg, late_bound, module_types)?;
             }
         }
         JsExpr::SuperSet { value, .. } => {
-            rewrite_late_bound_expr(value, late_bound);
+            rewrite_late_bound_expr(value, late_bound, module_types)?;
         }
         JsExpr::Yield(Some(inner)) => {
-            rewrite_late_bound_expr(inner, late_bound);
+            rewrite_late_bound_expr(inner, late_bound, module_types)?;
         }
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
-                rewrite_late_bound_expr(arg, late_bound);
+                rewrite_late_bound_expr(arg, late_bound, module_types)?;
             }
         }
         JsExpr::NullCoalesceAssign { target, value } => {
-            rewrite_late_bound_expr(target, late_bound);
-            rewrite_late_bound_expr(value, late_bound);
+            rewrite_late_bound_expr(target, late_bound, module_types)?;
+            rewrite_late_bound_expr(value, late_bound, module_types)?;
         }
         JsExpr::Assign { lhs, rhs } => {
-            rewrite_late_bound_expr(lhs, late_bound);
-            rewrite_late_bound_expr(rhs, late_bound);
+            rewrite_late_bound_expr(lhs, late_bound, module_types)?;
+            rewrite_late_bound_expr(rhs, late_bound, module_types)?;
         }
         JsExpr::ArrowFunction { body, .. } => {
-            rewrite_late_bound_types(body, late_bound);
+            rewrite_late_bound_types(body, late_bound, module_types)?;
         }
         // Leaf nodes — nothing to recurse into.
         JsExpr::Literal(_)
@@ -236,6 +253,7 @@ pub(super) fn rewrite_late_bound_expr(expr: &mut JsExpr, late_bound: &HashMap<St
         | JsExpr::SuperGet(_)
         | JsExpr::Yield(None) => {}
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

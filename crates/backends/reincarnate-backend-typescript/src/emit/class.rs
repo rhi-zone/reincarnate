@@ -216,8 +216,7 @@ pub(super) fn emit_function(
         None
     };
     ensure_trailing_unreachable(func, &mut js_func);
-    crate::ast_printer::print_function(&js_func, preamble.as_deref(), module_types, out);
-    Ok(())
+    crate::ast_printer::print_function(&js_func, preamble.as_deref(), module_types, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +295,7 @@ pub(super) fn emit_class(
     // Static fields from ClassDef (class-level Slot/Const + promoted instance Consts).
     for f in &group.class_def.static_fields {
         let ident = sanitize_ident(&f.name);
-        let ts = ts_type_with_names_and_module(&f.ty, class_names, &module.types);
+        let ts = ts_type_with_names_and_module(&f.ty, class_names, &module.types)?;
         let ov = if parent_method_names_early.contains(f.name.as_str()) {
             "override "
         } else {
@@ -317,7 +316,7 @@ pub(super) fn emit_class(
     // Instance fields from the class's TypeDecl.
     for field in &group.fields {
         let ident = sanitize_ident(&field.name);
-        let ts = ts_type_with_names_and_module(&field.ty, class_names, &module.types);
+        let ts = ts_type_with_names_and_module(&field.ty, class_names, &module.types)?;
         // A field that shadows a parent-class field/method needs `override`.
         let ov = if parent_method_names_early.contains(field.name.as_str()) {
             "override "
@@ -458,14 +457,14 @@ fn emit_abstract_member(
 ) -> Result<(), CoreError> {
     use crate::types::ts_type_with_module;
     let ident = sanitize_ident(&m.name);
-    let ret_ts = ts_type_with_module(&m.return_ty, module_types);
+    let ret_ts = ts_type_with_module(&m.return_ty, module_types)?;
     match m.kind {
         MethodKind::Getter => {
             let _ = writeln!(out, "  abstract get {ident}(): {ret_ts};");
         }
         MethodKind::Setter => {
             let param_ts = if let Some(p) = m.params.first() {
-                ts_type_with_module(p, module_types)
+                ts_type_with_module(p, module_types)?
             } else {
                 return Err(CoreError::Project(format!(
                     "abstract setter `{}` declares no parameter type",
@@ -481,10 +480,10 @@ fn emit_abstract_member(
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let pts = ts_type_with_module(p, module_types);
-                    format!("p{i}: {pts}")
+                    let pts = ts_type_with_module(p, module_types)?;
+                    Ok(format!("p{i}: {pts}"))
                 })
-                .collect();
+                .collect::<Result<_, CoreError>>()?;
             let _ = writeln!(
                 out,
                 "  abstract {ident}({}): {ret_ts};",
@@ -655,7 +654,7 @@ fn emit_class_method(
         }
     };
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
-    rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound);
+    rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound, module_types)?;
     // Filter cinit: remove assignments that duplicate static readonly field defaults,
     // and skip emitting entirely if the body is empty after filtering.
     if is_cinit {
@@ -724,8 +723,7 @@ fn emit_class_method(
         is_override,
         module_types,
         out,
-    );
-    Ok(())
+    )
 }
 
 /// Append `throw new Error("unreachable")` to a non-void function body if the
