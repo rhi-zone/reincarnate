@@ -1,79 +1,94 @@
-use crate::cursor::{chunk_relative, Cursor};
-use crate::error::Result;
+//! AUDO chunk: embedded audio files.
+//!
+//! Layout: `UndertaleChunkAUDO` (UndertaleChunks.cs:2215-2240) over
+//! `UndertaleListChunk<UndertaleEmbeddedAudio>`: an `UndertalePointerList`
+//! (UndertaleLists.cs:422-490 write, 493-585 read). Each object
+//! (Models/UndertaleEmbeddedAudio.cs:24-28, :38-43) is a `u32` byte length and
+//! the bytes. `UndertaleEmbeddedAudio` is a `PaddedObject`: after every object
+//! except the one in the last slot, zero bytes pad the absolute position to a
+//! multiple of 4 (Models/UndertaleEmbeddedAudio.cs:31-35, :46-50; the rule and
+//! its exception are UndertaleLists.cs:474-483, :569-579).
 
-/// An audio entry in the AUDO chunk.
-#[derive(Debug)]
+use crate::chunk::{ChunkData, ChunkSlice};
+use crate::chunks::sond::layout;
+use crate::context::ParseCx;
+use crate::error::Result;
+use crate::writer::ChunkWriter;
+
+/// One embedded audio file (`UndertaleEmbeddedAudio`). UMT's `Name` field is not
+/// stored in the file (UndertaleChunks.cs:2224-2230 invents "EmbeddedSound N").
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioEntry {
-    /// Absolute file offset of the audio data.
-    pub offset: usize,
-    /// Length of the audio data in bytes.
-    pub length: u32,
+    /// The file's bytes (`Data`, Models/UndertaleEmbeddedAudio.cs:19-20).
+    pub data: Vec<u8>,
 }
 
 /// Parsed AUDO chunk.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audo {
-    /// Audio entries.
-    pub entries: Vec<AudioEntry>,
+    /// The audio slots in pointer-list order; a SOND entry's `audio_id` indexes
+    /// this list. `None` is a removed slot (zero pointer, 2024.11+).
+    pub entries: Vec<Option<AudioEntry>>,
 }
 
 impl Audo {
-    /// Parse the AUDO chunk.
-    ///
-    /// `chunk_data` is the raw chunk content (after the 8-byte header).
-    /// `chunk_data_offset` is the absolute file offset where `chunk_data` begins.
-    pub fn parse(chunk_data: &[u8], chunk_data_offset: usize) -> Result<Self> {
-        let mut c = Cursor::new(chunk_data);
-        let pointers = c.read_pointer_list()?;
-
-        let mut entries = Vec::with_capacity(pointers.len());
-        for ptr in pointers {
-            // Each audio entry starts with a u32 length, followed by the audio bytes
-            let entry_offset = ptr as usize;
-            let relative = chunk_relative(entry_offset, chunk_data_offset)?;
-            let mut ec = Cursor::new(chunk_data);
-            ec.seek(relative);
-            let length = ec.read_u32()?;
-            let data_start = entry_offset + 4;
-
-            entries.push(AudioEntry {
-                offset: data_start,
-                length,
-            });
-        }
-
-        Ok(Self { entries })
-    }
-
-    /// Extract the raw audio data for an entry.
-    pub fn audio_data<'a>(&self, index: usize, data: &'a [u8]) -> Option<&'a [u8]> {
-        let entry = self.entries.get(index)?;
-        let end = entry.offset + entry.length as usize;
-        if end > data.len() {
-            return None;
-        }
-        Some(&data[entry.offset..end])
+    /// The bytes of entry `index`, if the slot exists and is present.
+    pub fn audio_data(&self, index: usize) -> Option<&[u8]> {
+        self.entries.get(index)?.as_ref().map(|e| e.data.as_slice())
     }
 }
 
-// Scaffold: replaced wholesale by the typed implementation of this chunk.
-impl crate::chunk::ChunkData for Audo {
+impl ChunkData for Audo {
     const MAGIC: [u8; 4] = *b"AUDO";
 
-    fn parse(
-        _cx: &crate::context::ParseCx,
-        _chunk: crate::chunk::ChunkSlice,
-    ) -> crate::error::Result<Self> {
-        Err(crate::error::Error::Unsupported {
-            chunk: "AUDO",
-            message: "typed parser not implemented yet".into(),
+    fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
+        let mut c = cx.cursor_at(chunk.start);
+        let pointers = layout::pointer_table(&mut c, chunk, "AUDO")?;
+        let count = pointers.len();
+        let mut entries = Vec::with_capacity(count);
+        for (j, ptr) in pointers.into_iter().enumerate() {
+            let Some(p) = ptr else {
+                entries.push(None);
+                continue;
+            };
+            layout::at_pointer(&c, p, "AUDO")?;
+            let len = c.read_u32()? as usize;
+            layout::room(&c, chunk, len, 1, "AUDO")?;
+            let data = c.read_bytes(len)?.to_vec();
+            if j != count - 1 {
+                layout::zero_padding(&mut c, 4, "AUDO")?;
+            }
+            entries.push(Some(AudioEntry { data }));
+        }
+        layout::finish(cx, &c, chunk, "AUDO")?;
+        Ok(Self { entries })
+    }
+
+    fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
+        let count = self.entries.len();
+        w.write_pointer_list(count, |w, j| match &self.entries[j] {
+            None => Ok(false),
+            Some(e) => {
+                let len = u32::try_from(e.data.len()).map_err(|_| crate::Error::Parse {
+                    context: "AUDO",
+                    message: "audio length does not fit in u32".into(),
+                })?;
+                w.write_u32(len);
+                w.write_bytes(&e.data);
+                if j != count - 1 {
+                    w.align(4);
+                }
+                Ok(true)
+            }
         })
     }
 
-    fn serialize(&self, _w: &mut crate::writer::ChunkWriter) -> crate::error::Result<()> {
-        Err(crate::error::Error::Unsupported {
-            chunk: "AUDO",
-            message: "typed serializer not implemented yet".into(),
-        })
+    /// The null-pointer scan of `UndertalePointerList.Unserialize`
+    /// (UndertaleLists.cs:505-520), which raises a GMS2 file to 2024.11 on a removed
+    /// slot. UMT runs it in the real pass: AUDO's `UnserializeObjectCount`
+    /// (UndertaleChunks.cs:2236-2240) only reads the count and does not scan.
+    fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
+        layout::scan_null_pointers(cx, &mut cx.cursor_at(chunk.start))?;
+        Ok(())
     }
 }
