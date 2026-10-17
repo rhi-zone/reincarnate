@@ -20,7 +20,7 @@
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
     checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_bool32, set_gms2_version, skip_alignment,
+    read_bool32, read_pointer_list, set_gms2_version, skip_alignment,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
@@ -300,7 +300,7 @@ impl ChunkData for Font {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let l = Layout::of(cx.version());
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let mut fonts = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -368,7 +368,7 @@ impl ChunkData for Font {
         check_for_2023_6_and_2024_11(cx, chunk)?;
         check_for_2024_14(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &c.read_nullable_pointer_list()?)
+        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
     }
 }
 
@@ -442,14 +442,8 @@ fn write_font(w: &mut ChunkWriter, f: &FontEntry, l: &Layout, index: usize) -> R
         }
         let n = u16::try_from(g.kerning.len())
             .map_err(|_| parse_error("FONT", "kerning count does not fit in u16".into()))?;
-        // "Count of short SimpleList exceeds maximum number allowed"
-        // (UndertaleLists.cs:290-294).
-        if n > i16::MAX as u16 {
-            return Err(parse_error(
-                "FONT",
-                "kerning count exceeds the short list maximum".into(),
-            ));
-        }
+        // `UndertaleSimpleListShort.Serialize` writes `(ushort)count`
+        // (UndertaleLists.cs:304-309); only `Add` enforces a maximum (:290-294).
         w.write_u16(n);
         for k in &g.kerning {
             w.write_i16(k.character);

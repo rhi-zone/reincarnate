@@ -83,7 +83,7 @@ impl ChunkData for Tpag {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let mut items = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -141,7 +141,7 @@ impl ChunkData for Tpag {
         // without visiting them (UndertaleLists.cs:633-646); only the pointer
         // array is inspected (count pass, UndertaleLists.cs:597-623).
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &c.read_nullable_pointer_list()?)
+        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
     }
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn expect_zero_tail(
     name: &'static str,
 ) -> Result<()> {
     let at = c.position();
-    if at > chunk.end {
+    if at > chunk.end || chunk.end > cx.file().len() {
         return Err(parse_error(
             "chunk extent",
             format!(
@@ -281,6 +281,18 @@ pub(crate) fn note_null_pointers(cx: &ParseCx, pointers: &[Option<u32>]) -> Resu
         set_gms2_version(cx, (2024, 11, 0, 0), None)?;
     }
     Ok(())
+}
+
+/// A pointer list's count and pointers (0 is `None`), refusing a count that
+/// cannot fit in the file instead of allocating for it.
+pub(crate) fn read_pointer_list(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<Option<u32>>> {
+    let count = checked_count(cx, c.read_u32()?, 4, "pointer list")?;
+    let mut pointers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let p = c.read_u32()?;
+        pointers.push((p != 0).then_some(p));
+    }
+    Ok(pointers)
 }
 
 /// `u32` count to `usize` index space with a check against the file size, so a

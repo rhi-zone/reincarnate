@@ -20,8 +20,8 @@
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
-    expect_object_at, expect_zero_tail, note_null_pointers, parse_error, set_gms2_version,
-    skip_alignment,
+    expect_object_at, expect_zero_tail, note_null_pointers, parse_error, read_pointer_list,
+    set_gms2_version, skip_alignment,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
@@ -156,7 +156,7 @@ impl ChunkData for Txtr {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let l = EntryLayout::of(cx.version());
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let mut raw = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -324,7 +324,7 @@ impl ChunkData for Txtr {
         check_for_2022_3_and_5(cx, chunk)?;
         check_for_gms2_0_6(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &c.read_nullable_pointer_list()?)
+        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
     }
 }
 

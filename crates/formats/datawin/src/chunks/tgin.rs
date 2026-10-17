@@ -14,7 +14,7 @@
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
     checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    set_gms2_version,
+    read_pointer_list, set_gms2_version,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
@@ -140,7 +140,7 @@ impl ChunkData for Tgin {
         require_gms2(v.is_gms2())?;
         let mut c = cx.cursor_at(chunk.start);
         read_version(&mut c)?;
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let has_files = v.is_at_least(2022, 9, 0, 0);
         let has_spine = !v.is_non_lts_at_least(2023, 1, 0, 0);
         let mut groups = Vec::with_capacity(pointers.len());
@@ -302,7 +302,7 @@ impl ChunkData for Tgin {
 /// (UndertaleLists.cs:600-612).
 fn note_null_pointers_of_chunk(cx: &ParseCx, list_start: usize) -> Result<()> {
     let mut c = cx.cursor_at(list_start);
-    note_null_pointers(cx, &c.read_nullable_pointer_list()?)
+    note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
 }
 
 fn read_version(c: &mut Cursor) -> Result<()> {

@@ -22,7 +22,7 @@
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
     checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_bool32, set_gms2_version, skip_alignment,
+    read_bool32, read_pointer_list, set_gms2_version, skip_alignment,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
@@ -1980,7 +1980,7 @@ impl ChunkData for Sprt {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let v = cx.version();
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let mut sprites = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -2023,7 +2023,7 @@ impl ChunkData for Sprt {
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         check_for_2024_6(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         note_null_pointers(cx, &pointers)?;
         let mut vector_4 = false;
         let mut sequences = Vec::new();

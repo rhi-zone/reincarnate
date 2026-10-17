@@ -28,7 +28,7 @@
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::tpag::{
     checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    skip_alignment,
+    read_pointer_list, skip_alignment,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
@@ -320,7 +320,7 @@ impl ChunkData for Shdr {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = c.read_nullable_pointer_list()?;
+        let pointers = read_pointer_list(cx, &mut c)?;
         let present: Vec<u32> = pointers.iter().flatten().copied().collect();
         let mut shaders = Vec::with_capacity(pointers.len());
         let mut k = 0;
@@ -355,7 +355,7 @@ impl ChunkData for Shdr {
         // SHDR has no layout probe; only the pointer list's null rule applies
         // (UndertaleLists.cs:600-612).
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &c.read_nullable_pointer_list()?)
+        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
     }
 }
 
