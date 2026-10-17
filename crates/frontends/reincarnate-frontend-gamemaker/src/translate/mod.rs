@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use datawin::bytecode::decode::{self, Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, InstanceType, VariableRef};
+use datawin::chunks::code::CodeRef;
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::func::{FuncId, Function, Visibility};
@@ -36,12 +37,12 @@ pub struct TranslateCtx<'a> {
     pub asset_ref_names: &'a HashMap<u32, String>,
     /// VARI variable entries: entry_index → (name, instance_type).
     pub variables: &'a [(String, i32)],
-    /// FUNC linked-list reference map: absolute bytecode address → func entry index.
-    pub func_ref_map: &'a HashMap<usize, usize>,
-    /// VARI linked-list reference map: absolute bytecode address → vari entry index.
-    pub vari_ref_map: &'a HashMap<usize, usize>,
-    /// Absolute file offset where this code entry's bytecode begins.
-    pub bytecode_offset: usize,
+    /// FUNC reference-chain map: CODE position of an instruction → func entry index.
+    pub func_ref_map: &'a HashMap<CodeRef, usize>,
+    /// VARI reference-chain map: CODE position of an instruction → vari entry index.
+    pub vari_ref_map: &'a HashMap<CodeRef, usize>,
+    /// The CODE position where this code entry's bytecode begins.
+    pub code_base: CodeRef,
     /// Pre-resolved local variable names: `(local_index, name)` pairs.
     /// Derived from `CodeLocals` by the caller before constructing `TranslateCtx`.
     /// Empty when no debug info is available.
@@ -140,6 +141,12 @@ pub struct TranslateCtx<'a> {
 }
 
 impl TranslateCtx<'_> {
+    /// The CODE position of the instruction at byte offset `offset` of this entry's
+    /// bytecode.
+    pub(crate) fn code_ref(&self, offset: usize) -> CodeRef {
+        crate::code_refs::code_ref_at(self.code_base, offset)
+    }
+
     /// The entry-block parameter that holds `self`.
     ///
     /// This is the single definition of the translated parameter layout:
@@ -289,7 +296,7 @@ pub fn translate_code_entry(
         &self_with_indices,
         0,
         ctx.function_names,
-        ctx.bytecode_offset,
+        ctx.code_base,
         ctx.func_ref_map,
         &all_with_indices,
         &classref_with_indices,
@@ -541,10 +548,9 @@ fn build_empty_function(name: &str, ctx: &TranslateCtx) -> Result<Function, Stri
 ///
 /// A variable operand the VARI chunk does not resolve is a decoding error.
 fn resolve_variable_name(inst: &Instruction, ctx: &TranslateCtx) -> Result<String, String> {
-    // first_address points to the instruction word; lookup by instruction address.
-    let abs_addr = ctx.bytecode_offset + inst.offset;
+    // The chain names the instruction word; look it up by the instruction's position.
     ctx.vari_ref_map
-        .get(&abs_addr)
+        .get(&ctx.code_ref(inst.offset))
         .and_then(|&vari_idx| ctx.variables.get(vari_idx))
         .map(|(name, _)| name.clone())
         .ok_or_else(|| {

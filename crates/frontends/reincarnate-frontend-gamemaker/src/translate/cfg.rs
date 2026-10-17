@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use datawin::bytecode::decode::Instruction;
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, InstanceType};
+use datawin::chunks::code::CodeRef;
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::ty::Type;
@@ -174,8 +175,8 @@ pub(super) fn setup_blocks(
     self_with_indices: &HashSet<usize>,
     entry_offset: usize,
     function_names: &HashMap<u32, String>,
-    bytecode_offset: usize,
-    func_ref_map: &HashMap<usize, usize>,
+    code_base: CodeRef,
+    func_ref_map: &HashMap<CodeRef, usize>,
     all_with_indices: &HashSet<usize>,
     classref_with_indices: &HashSet<usize>,
 ) -> Result<
@@ -191,7 +192,7 @@ pub(super) fn setup_blocks(
         instructions,
         &block_starts,
         function_names,
-        bytecode_offset,
+        code_base,
         func_ref_map,
         entry_offset,
     )?;
@@ -292,8 +293,8 @@ pub(super) fn compute_block_stack_depths(
     instructions: &[Instruction],
     block_starts: &BTreeSet<usize>,
     function_names: &HashMap<u32, String>,
-    bytecode_offset: usize,
-    func_ref_map: &HashMap<usize, usize>,
+    code_base: CodeRef,
+    func_ref_map: &HashMap<CodeRef, usize>,
     entry_offset: usize,
 ) -> Result<HashMap<usize, usize>, String> {
     let mut depths: HashMap<usize, usize> = HashMap::new();
@@ -464,21 +465,15 @@ pub(super) fn compute_block_stack_depths(
             }
 
             Opcode::Call => {
-                if let Operand::Call {
-                    function_id, argc, ..
-                } = inst.operand
-                {
+                if let Operand::Call { argc, .. } = inst.operand {
                     ws_pop(&mut ws, argc as usize, inst)?;
                     // Detect Call @@Global@@ (argc=0) to set global_scope_on_stack.
-                    // Use func_ref_map (absolute address → FUNC index) for resolution,
+                    // Use func_ref_map (CODE position → FUNC index) for resolution,
                     // matching the translation path in translate_call_op.
                     if argc == 0 {
-                        let abs_addr = bytecode_offset + inst.offset;
-                        let resolved_name = func_ref_map
-                            .get(&abs_addr)
+                        let name = func_ref_map
+                            .get(&crate::code_refs::code_ref_at(code_base, inst.offset))
                             .and_then(|&idx| function_names.get(&(idx as u32)));
-                        let fallback_name = function_names.get(&function_id);
-                        let name = resolved_name.or(fallback_name);
                         if matches!(name, Some(n) if n == "@@Global@@") {
                             global_scope_on_stack = true;
                         }

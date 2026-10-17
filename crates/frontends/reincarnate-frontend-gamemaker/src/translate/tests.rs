@@ -3,6 +3,7 @@ use datawin::bytecode::decode::Instruction;
 use datawin::bytecode::encode::encode;
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, VariableRef};
+use datawin::chunks::code::CodeRef;
 use reincarnate_core::entity::EntityRef as _;
 use reincarnate_core::ir::inst::{CmpKind, Op, Terminator};
 use reincarnate_core::ir::module::Module;
@@ -58,16 +59,21 @@ fn gml_func_name(fid: FuncId) -> &'static str {
         .unwrap_or("<unknown>")
 }
 
+/// The CODE position of byte `offset` of entry 0.
+fn at(offset: u32) -> CodeRef {
+    CodeRef { entry: 0, offset }
+}
+
 /// Build a minimal `TranslateCtx` for tests.
 ///
-/// `bytecode_offset = 0` so vari_ref_map keys equal decoded instruction offsets.
+/// `code_base = at(0)` so ref-map keys are the decoded instruction offsets of entry 0.
 #[allow(clippy::too_many_arguments)]
 fn make_ctx<'a>(
     has_self: bool,
     arg_count: u16,
     variables: &'a [(String, i32)],
-    vari_ref_map: &'a HashMap<usize, usize>,
-    func_ref_map: &'a HashMap<usize, usize>,
+    vari_ref_map: &'a HashMap<CodeRef, usize>,
+    func_ref_map: &'a HashMap<CodeRef, usize>,
     obj_names: &'a [String],
     function_names: &'a HashMap<u32, String>,
     script_names: &'a HashSet<String>,
@@ -79,7 +85,7 @@ fn make_ctx<'a>(
         variables,
         func_ref_map,
         vari_ref_map,
-        bytecode_offset: 0,
+        code_base: at(0),
         local_names: &[],
         string_table: &[],
         has_self,
@@ -197,7 +203,7 @@ fn ret_inst() -> Instruction {
 /// instead of a `SetIndex`, or the wrong value is stored.
 #[test]
 fn test_2d_array_write_nonscalar_emits_set_index() {
-    // Instructions (bytecode_offset=0):
+    // Instructions (code_base=at(0)):
     // offset 0:  PushI.i 42   (value)           4 bytes
     // offset 4:  PushI.i -1   (dim2, don't care) 4 bytes
     // offset 8:  PushI.i 0    (dim1 = index)     4 bytes
@@ -214,9 +220,9 @@ fn test_2d_array_write_nonscalar_emits_set_index() {
 
     let vars: Vec<(String, i32)> = vec![("myarray".into(), -1)];
     // Pop.v.v is at decoded offset 12 (4+4+4 bytes before it).
-    let vari_ref_map: HashMap<usize, usize> = [(12, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec!["Obj0".into(); 4]; // 4 so index 3 is valid
     let script_names: HashSet<String> = HashSet::new();
     let mut ctx = make_ctx(
@@ -270,9 +276,9 @@ fn test_2d_array_write_scalar_emits_set_field() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("myfield".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(12, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec!["Obj0".into(); 4];
     let script_names: HashSet<String> = HashSet::new();
     let mut ctx = make_ctx(
@@ -376,9 +382,9 @@ fn test_2d_array_compound_write_uses_correct_operands() {
 
     let vars: Vec<(String, i32)> = vec![("myarray".into(), -1)];
     // Push.v.v is at offset 12, Pop.v.v is at offset 28.
-    let vari_ref_map: HashMap<usize, usize> = [(12, 0), (28, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0), (at(28), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec!["Obj0".into(); 4]; // index 3 valid
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -497,9 +503,9 @@ fn test_popenv_fall_through_reaches_post_with_code() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -585,9 +591,9 @@ fn test_argument_2d_array_push_maps_to_param() {
 
     let vars: Vec<(String, i32)> = vec![("argument".into(), -2)]; // -2 = Builtin
                                                                   // Push.v.v is at decoded offset 8.
-    let vari_ref_map: HashMap<usize, usize> = [(8, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(8), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec!["Obj0".into()];
     let script_names: HashSet<String> = HashSet::new();
     // No has_self; arg_count=0 (scan_implicit_args will detect argument[1]).
@@ -642,9 +648,9 @@ fn test_self_field_read_emits_get_field() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(8, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(8), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -689,9 +695,9 @@ fn test_self_field_write_emits_set_field() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(12, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -750,11 +756,11 @@ fn test_call_opcode_emits_ir_call() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = [(0, "show_debug_message".to_string())]
         .into_iter()
         .collect();
-    let func_ref_map: HashMap<usize, usize> = [(4, 0)].into_iter().collect();
+    let func_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     // Build a per-test module that registers the user function stub so
@@ -841,9 +847,9 @@ fn test_arithmetic_add_sub_mul() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -896,9 +902,9 @@ fn test_arithmetic_add_sub_mul() {
 fn translate_gml(instructions: Vec<Instruction>) -> reincarnate_core::ir::func::Function {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -1151,9 +1157,9 @@ fn test_bf_produces_br_if() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -1209,9 +1215,9 @@ fn test_push_string_constant() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let string_table = vec!["hello".to_string()];
@@ -1262,9 +1268,9 @@ fn test_push_double_constant() {
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -1300,9 +1306,9 @@ fn test_push_double_constant() {
 fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -1395,9 +1401,9 @@ fn translate_tables_expecting_error(
     instructions: Vec<Instruction>,
     arg_count: u16,
     vars: &[(String, i32)],
-    vari_ref_map: &HashMap<usize, usize>,
+    vari_ref_map: &HashMap<CodeRef, usize>,
     fn_names: &HashMap<u32, String>,
-    func_ref_map: &HashMap<usize, usize>,
+    func_ref_map: &HashMap<CodeRef, usize>,
 ) -> String {
     let bytecode = encode(&instructions).expect("encode");
     let obj_names: Vec<String> = vec![];
@@ -1759,9 +1765,9 @@ fn translate_array_literal(
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = [(0, "@@NewGMLArray@@".to_string())].into_iter().collect();
-    let func_ref_map: HashMap<usize, usize> = [(call_offset, 0)].into_iter().collect();
+    let func_ref_map: HashMap<CodeRef, usize> = [(at(call_offset as u32), 0)].into_iter().collect();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -1867,7 +1873,7 @@ fn test_new_gml_array_element_type_is_an_inference_variable() {
 fn test_argument_write_is_an_error() {
     let vars: Vec<(String, i32)> = vec![("argument0".into(), -1)];
     // pushi at offset 0 (4 bytes); the Pop.v.v is at offset 4.
-    let vari_ref_map: HashMap<usize, usize> = [(4, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
         vec![pushi(1), pop_var(-1, 0), exit_inst()],
         1,
@@ -1884,7 +1890,7 @@ fn test_argument_write_is_an_error() {
 #[test]
 fn test_argument_count_with_formal_parameters_is_an_error() {
     let vars: Vec<(String, i32)> = vec![("argument_count".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
         vec![push_var(-1, 0), popz_any(), exit_inst()],
         1,
@@ -1900,7 +1906,7 @@ fn test_argument_count_with_formal_parameters_is_an_error() {
 #[test]
 fn test_pointer_constant_is_an_error() {
     let vars: Vec<(String, i32)> = vec![("pointer_null".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
         vec![push_var(-1, 0), popz_any(), exit_inst()],
         0,
@@ -1919,7 +1925,7 @@ fn test_single_precision_builtin_write_is_an_error() {
     for name in super::variable_access::SINGLE_PRECISION_BUILTINS {
         for instance in [-1, -5] {
             let vars: Vec<(String, i32)> = vec![((*name).into(), instance as i32)];
-            let vari_ref_map: HashMap<usize, usize> = [(4, 0)].into_iter().collect();
+            let vari_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
             let err = translate_tables_expecting_error(
                 vec![pushi(1), pop_var(instance, 0), exit_inst()],
                 0,
@@ -2019,9 +2025,9 @@ fn test_with_body_self_field_read_uses_iteration_target() {
     ];
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<usize, usize> = [(16, 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(16), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(
@@ -2083,10 +2089,10 @@ fn test_function_reference_push_is_refused_not_a_float() {
     ];
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> =
         [(0, "gml_Script_anon_f".to_string())].into_iter().collect();
-    let func_ref_map: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
+    let func_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(

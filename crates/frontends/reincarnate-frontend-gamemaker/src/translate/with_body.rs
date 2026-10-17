@@ -206,8 +206,9 @@ pub(super) fn scan_body_argument_indices(
         if let Operand::Variable { var_ref, instance } = &inst.operand {
             let instance_ty = InstanceType::from_i16(*instance);
             let found: Option<usize> = if matches!(instance_ty, Some(InstanceType::Arg)) {
-                // variable_id is the VARI table index, not the argument index —
-                // extract the actual index from the variable name ("argument3" → 3).
+                // variable_id is reference-chain data, not the argument index —
+                // resolve the VARI entry through the chain and extract the actual
+                // index from its name ("argument3" → 3).
                 parse_argument_index(&resolve_variable_name(inst, ctx)?)
             } else if matches!(
                 instance_ty,
@@ -359,7 +360,7 @@ pub(super) fn translate_with_body(
         &inner_self_with_indices,
         entry_offset,
         wctx.ctx.function_names,
-        wctx.ctx.bytecode_offset,
+        wctx.ctx.code_base,
         wctx.ctx.func_ref_map,
         &inner_all_with_indices,
         &inner_classref_with_indices,
@@ -410,7 +411,7 @@ pub(super) fn translate_with_body(
         variables: ctx.variables,
         func_ref_map: ctx.func_ref_map,
         vari_ref_map: ctx.vari_ref_map,
-        bytecode_offset: ctx.bytecode_offset,
+        code_base: ctx.code_base,
         local_names: ctx.local_names,
         string_table: ctx.string_table,
         obj_names: ctx.obj_names,

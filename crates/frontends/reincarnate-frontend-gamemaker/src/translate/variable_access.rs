@@ -61,7 +61,7 @@ fn const_instance_id(
 /// address is an occurrence in the FUNC chunk's reference chain.
 fn function_reference_name<'a>(inst: &Instruction, ctx: &'a TranslateCtx) -> Option<&'a String> {
     ctx.func_ref_map
-        .get(&(ctx.bytecode_offset + inst.offset))
+        .get(&ctx.code_ref(inst.offset))
         .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
 }
 
@@ -74,7 +74,7 @@ fn feeds_new_gml_object(rest: &[Instruction], ctx: &TranslateCtx) -> bool {
             next.opcode == datawin::bytecode::opcode::Opcode::Call
                 && ctx
                     .func_ref_map
-                    .get(&(ctx.bytecode_offset + next.offset))
+                    .get(&ctx.code_ref(next.offset))
                     .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
                     .is_some_and(|n| n == "@@NewGMLObject@@")
         })
@@ -661,8 +661,9 @@ pub(super) fn translate_push_variable(
         }
         Some(InstanceType::Arg) => {
             // Argument variable: map to function parameter (or captured slot).
-            // variable_id is the VARI table index, not the argument index —
-            // extract the actual index from the variable name ("argument3" → 3).
+            // variable_id is reference-chain data, not the argument index —
+            // resolve the VARI entry through the chain and extract the actual
+            // index from its name ("argument3" → 3).
             if let Some(arg_idx) = parse_argument_index(&var_name) {
                 if let Some(&slot) = locals.get(&format!("_argument{arg_idx}")) {
                     let ty = fb.fresh_var();

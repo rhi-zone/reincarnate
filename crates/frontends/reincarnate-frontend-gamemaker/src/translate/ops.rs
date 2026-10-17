@@ -1052,11 +1052,9 @@ fn translate_call_op(
     match inst.opcode {
         Opcode::Call => {
             if let Operand::Call { function_id, argc } = inst.operand {
-                // first_address points to the Call instruction word.
-                let abs_addr = ctx.bytecode_offset + inst.offset;
                 let func_name = ctx
                     .func_ref_map
-                    .get(&abs_addr)
+                    .get(&ctx.code_ref(inst.offset))
                     .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
                     .cloned()
                     .ok_or_else(|| {
@@ -1258,9 +1256,8 @@ fn translate_call_op(
                         break;
                     }
                     let ctor_name = push_inst.and_then(|push_inst| {
-                        let abs_addr = ctx.bytecode_offset + push_inst.offset;
                         ctx.func_ref_map
-                            .get(&abs_addr)
+                            .get(&ctx.code_ref(push_inst.offset))
                             .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
                     });
                     // Only treat the resolved name as a constructor reference
@@ -1711,9 +1708,8 @@ fn translate_break_op(
                     None
                 }
                 .or_else(|| {
-                    let abs_addr = ctx.bytecode_offset + inst.offset;
                     ctx.func_ref_map
-                        .get(&abs_addr)
+                        .get(&ctx.code_ref(inst.offset))
                         .and_then(|&i| ctx.function_names.get(&(i as u32)))
                         .cloned()
                 })

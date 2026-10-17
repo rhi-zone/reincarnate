@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use datawin::chunks::txtr::{TextureData, TextureImage};
 use datawin::DataWin;
 use reincarnate_core::project::{Asset, AssetCatalog, AssetKind};
 
@@ -27,12 +28,37 @@ fn extract_textures(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), Stri
     }
     let txtr = dw.txtr().map_err(|e| format!("TXTR: {e}"))?;
 
-    for (i, _entry) in txtr.textures.iter().enumerate() {
-        let data = txtr.texture_data(i, dw.data()).ok_or_else(|| {
-            format!("TXTR: texture page {i} is not embedded in the data file (external textures are not extracted)")
-        })?;
+    for (i, entry) in txtr.textures.iter().enumerate() {
+        let image = match &entry.data {
+            TextureData::Embedded(image) => image,
+            TextureData::External { .. } => {
+                return Err(format!(
+                    "TXTR: texture page {i} is not embedded in the data file (external textures are not extracted)"
+                ));
+            }
+        };
+        // The catalog entry is a PNG file; any other stored format would need
+        // a conversion that is not implemented, and must not be mislabelled.
+        let data = match image {
+            TextureImage::Png(bytes) => bytes,
+            TextureImage::Qoi(_) => {
+                return Err(format!("TXTR: texture page {i} is stored as QOI, not PNG"));
+            }
+            TextureImage::Bz2Qoi { .. } => {
+                return Err(format!(
+                    "TXTR: texture page {i} is stored as BZip2-compressed QOI, not PNG"
+                ));
+            }
+            TextureImage::Dds(_) => {
+                return Err(format!("TXTR: texture page {i} is stored as DDS, not PNG"));
+            }
+            TextureImage::Unknown(_) => {
+                return Err(format!(
+                    "TXTR: texture page {i} is stored in an unrecognised image format, not PNG"
+                ));
+            }
+        };
 
-        // Texture pages are stored as PNG in the data.win file.
         let name = format!("texture_{i}");
         catalog.add(Asset {
             id: format!("txtr_{i}"),
@@ -56,10 +82,12 @@ fn extract_audio(dw: &DataWin, catalog: &mut AssetCatalog) -> Result<(), String>
     // Build audio_id → sound name mapping from SOND.
     let sound_names = build_sound_names(dw)?;
 
-    for (i, _entry) in audo.entries.iter().enumerate() {
-        let data = audo
-            .audio_data(i, dw.data())
-            .ok_or_else(|| format!("AUDO: audio entry {i} lies outside the data file"))?;
+    for (i, entry) in audo.entries.iter().enumerate() {
+        // A removed slot (a zero pointer, GM 2024.11+) holds no audio.
+        let Some(entry) = entry else {
+            continue;
+        };
+        let data = entry.data.as_slice();
 
         let name = sound_names
             .get(&(i as i32))
@@ -89,12 +117,18 @@ fn build_sound_names(dw: &DataWin) -> Result<std::collections::HashMap<i32, Stri
     }
     let sond = dw.sond().map_err(|e| format!("SOND: {e}"))?;
 
-    for sound in &sond.sounds {
+    for (i, sound) in sond.sounds.iter().enumerate() {
+        let Some(sound) = sound else {
+            continue;
+        };
         if sound.audio_id >= 0 {
+            let name = sound
+                .name
+                .ok_or_else(|| format!("SOND entry {i}: has an audio id but no name"))?;
             let name = dw
-                .resolve_string(sound.name)
-                .map_err(|e| format!("SOND entry: cannot resolve name: {e}"))?;
-            names.insert(sound.audio_id, name);
+                .string(name)
+                .map_err(|e| format!("SOND entry {i}: cannot resolve name: {e}"))?;
+            names.insert(sound.audio_id, name.to_string());
         }
     }
     Ok(names)

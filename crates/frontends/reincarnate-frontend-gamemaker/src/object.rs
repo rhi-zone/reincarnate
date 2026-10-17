@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use datawin::chunks::code::CodeRef;
 use datawin::chunks::objt::{event_type, ObjectEntry};
 use datawin::DataWin;
 use reincarnate_core::ir::builder::ModuleBuilder;
@@ -8,6 +9,7 @@ use reincarnate_core::ir::module::{ClassDef, FieldDef, StructDef};
 use reincarnate_core::ir::ty::TypeId;
 use reincarnate_core::ir::{Constant, Type};
 
+use crate::code_refs;
 use crate::translate::{self, TranslateCtx};
 
 /// Translate all objects from the OBJT chunk into ClassDefs.
@@ -18,8 +20,8 @@ pub fn translate_objects(
     function_names: &HashMap<u32, String>,
     asset_ref_names: &HashMap<u32, String>,
     variables: &[(String, i32)],
-    func_ref_map: &HashMap<usize, usize>,
-    vari_ref_map: &HashMap<usize, usize>,
+    func_ref_map: &HashMap<CodeRef, usize>,
+    vari_ref_map: &HashMap<CodeRef, usize>,
     code_locals_map: &HashMap<String, &datawin::chunks::func::CodeLocals>,
     string_table: &[String],
     mb: &mut ModuleBuilder,
@@ -62,6 +64,11 @@ pub fn translate_objects(
 
     for (obj_idx, obj) in objt.objects.iter().enumerate() {
         let obj_name = &obj_names[obj_idx];
+        // `obj_names` has an entry for every object slot only if no object was
+        // removed; extraction refuses a removed object before reaching here.
+        let obj = obj.as_ref().ok_or_else(|| {
+            format!("{obj_name}: OBJT entry {obj_idx} was removed from the data file")
+        })?;
 
         // Build instance field defaults from OBJT properties.
         let mut fields = Vec::new();
@@ -113,32 +120,36 @@ pub fn translate_objects(
         for (event_type_idx, event_entries) in obj.events.iter().enumerate() {
             for event in event_entries {
                 for action in &event.actions {
-                    // 0xFFFFFFFF (-1) is the action's "no code" CODE index: the event has
-                    // no code to translate.
-                    if action.code_id == u32::MAX {
+                    // -1 is the action's "no code" CODE index: the event has no code to
+                    // translate.
+                    if action.code_id == -1 {
                         continue;
                     }
-                    let code_idx = action.code_id as usize;
                     let event_name = make_event_name(event_type_idx, event.subtype)
                         .map_err(|e| format!("{obj_name}: {e}"))?;
                     let func_name = format!("{obj_name}::{event_name}");
-                    let code_entry = code.entries.get(code_idx).ok_or_else(|| {
+                    let code_idx = usize::try_from(action.code_id).map_err(|_| {
                         format!(
-                            "{func_name}: event action references CODE entry {code_idx}, but the CODE chunk has {} entries",
-                            code.entries.len()
+                            "{func_name}: event action has the invalid CODE index {}",
+                            action.code_id
                         )
                     })?;
-                    let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
-                        format!("{func_name}: CODE entry {code_idx} lies outside the file")
+                    let code_entry = code.entries().get(code_idx).ok_or_else(|| {
+                        format!(
+                            "{func_name}: event action references CODE entry {code_idx}, but the CODE chunk has {} entries",
+                            code.entries().len()
+                        )
                     })?;
+                    let entry_code = code_refs::entry_code(code, code_idx)
+                        .map_err(|e| format!("{func_name}: {e}"))?;
                     let code_name = dw
-                        .resolve_string(code_entry.name)
+                        .string(code_entry.name)
                         .map_err(|e| format!("{func_name}: CODE entry name: {e}"))?;
-                    let locals = code_locals_map.get(&code_name).copied();
+                    let locals = code_locals_map.get(code_name).copied();
 
                     let is_collision = event_type_idx == event_type::COLLISION;
 
-                    let local_names = crate::resolve_local_names(locals, dw.data())
+                    let local_names = crate::resolve_local_names(locals, dw)
                         .map_err(|e| format!("{func_name}: {e}"))?;
                     let ctx = TranslateCtx {
                         function_names,
@@ -146,12 +157,12 @@ pub fn translate_objects(
                         variables,
                         func_ref_map,
                         vari_ref_map,
-                        bytecode_offset: code_entry.bytecode_offset,
+                        code_base: entry_code.base,
                         local_names: &local_names,
                         string_table,
                         has_self: true,
                         has_other: is_collision,
-                        arg_count: code_entry.args_count & 0x7FFF,
+                        arg_count: code_entry.header.map_or(0, |h| h.args_count),
                         obj_names,
                         class_name: Some(obj_name),
                         self_object_index: Some(obj_idx),
@@ -173,7 +184,7 @@ pub fn translate_objects(
                         gms23_constructor_names,
                     };
 
-                    match translate::translate_code_entry(bytecode, &func_name, &ctx) {
+                    match translate::translate_code_entry(entry_code.bytes, &func_name, &ctx) {
                         Ok((mut func, extra_funcs)) => {
                             func.namespace = ns.clone();
                             func.class = Some(obj_name.clone());
@@ -250,11 +261,17 @@ fn resolve_parent(obj: &ObjectEntry, obj_names: &[String]) -> Result<Option<Stri
 }
 
 /// Walk the parent chain collecting all ancestor object indices.
-fn build_ancestor_chain(objs: &[ObjectEntry], obj_idx: usize) -> Result<HashSet<usize>, String> {
+fn build_ancestor_chain(
+    objs: &[Option<ObjectEntry>],
+    obj_idx: usize,
+) -> Result<HashSet<usize>, String> {
     let mut ancestors = HashSet::new();
     let mut current = obj_idx;
     loop {
-        let parent = objs[current].parent_index;
+        let parent = objs[current]
+            .as_ref()
+            .ok_or_else(|| format!("object {current} was removed from the data file"))?
+            .parent_index;
         if parent < 0 {
             break;
         }
