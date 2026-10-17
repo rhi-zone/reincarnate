@@ -19,11 +19,5 @@
   },
   "class_preamble": null,
   "type_definitions": {},
-  "function_signatures": {},
-  "function_modules": [
-    {
-      "names": ["clone", "ushr", "instanceof_"],
-      "path": "sugarcube/engine"
-    }
-  ]
+  "function_signatures": {}
 }

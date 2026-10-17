@@ -2,9 +2,7 @@
 //!
 //! Converts `SugarCube.Engine.*` SystemCall nodes into native JavaScript
 //! constructs: `new`, `typeof`, `delete`, `in`, `Math.pow`, `String()`,
-//! null-checks (`def`/`ndef`/`is_nullish`), closure inlining, and direct
-//! calls to standalone pure functions exported from `sugarcube/engine.ts`
-//! (`clone`, `ushr`, `instanceof_`).
+//! null-checks (`def`/`ndef`/`is_nullish`) and closure inlining.
 
 use std::collections::HashMap;
 
@@ -15,23 +13,12 @@ use reincarnate_core::ir::CmpKind;
 use crate::js_ast::{JsExpr, JsFunction};
 use crate::rewrites::take_arg;
 
-/// Returns the bare function names that a `SugarCube.Engine.*` rewrite
-/// will introduce, if any. Used by import generation to emit correct imports.
-pub(super) fn rewrite_introduced_calls(method: &str) -> &'static [&'static str] {
-    match method {
-        "clone" => &["clone"],
-        "ushr" => &["ushr"],
-        "instanceof" => &["instanceof_"],
-        _ => &[],
-    }
-}
-
 /// Fails if a method this module rewrites is called with an argument count
 /// the frontend never emits. The runtime has no function to pass such a call to.
 fn check_arity(method: &str, n_args: usize) -> Result<(), CoreError> {
     let ok = match method {
         "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" => n_args == 1,
-        "in" | "pow" | "ushr" | "instanceof" | "loose_eq" | "loose_ne" => n_args == 2,
+        "in" | "pow" | "loose_eq" | "loose_ne" => n_args == 2,
         "new" | "closure" => n_args >= 1,
         _ => true,
     };
@@ -237,33 +224,6 @@ pub(super) fn try_rewrite(
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Var("String".into())),
                 args: vec![v],
-            })
-        }
-
-        // clone(v) → clone(v)  (standalone pure function from sugarcube/engine.ts)
-        "clone" => {
-            let a = std::mem::take(args);
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::Var("clone".into())),
-                args: a,
-            })
-        }
-
-        // ushr(a, b) → ushr(a, b)
-        "ushr" => {
-            let a = std::mem::take(args);
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::Var("ushr".into())),
-                args: a,
-            })
-        }
-
-        // instanceof(v, t) → instanceof_(v, t)
-        "instanceof" => {
-            let a = std::mem::take(args);
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::Var("instanceof_".into())),
-                args: a,
             })
         }
 
@@ -569,63 +529,5 @@ mod tests {
                 .contains("operand must be a property or index access"),
             "unexpected error: {err}"
         );
-    }
-
-    fn sc_engine_call(method: &str, args: Vec<JsExpr>) -> JsExpr {
-        JsExpr::SystemCall {
-            system: "SugarCube.Engine".into(),
-            method: method.into(),
-            args,
-        }
-    }
-
-    fn var(name: &str) -> JsExpr {
-        JsExpr::Var(name.into())
-    }
-
-    fn assert_direct_call(func: &JsFunction, expected_callee: &str, expected_arity: usize) {
-        match extract_expr(func) {
-            JsExpr::Call { callee, args } => {
-                assert!(
-                    matches!(callee.as_ref(), JsExpr::Var(n) if n == expected_callee),
-                    "expected callee {expected_callee}, got {callee:?}"
-                );
-                assert_eq!(args.len(), expected_arity);
-            }
-            other => panic!("expected Call to {expected_callee}, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rewrite_clone() {
-        let expr = sc_engine_call("clone", vec![var("x")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "clone", 1);
-    }
-
-    #[test]
-    fn rewrite_ushr() {
-        let expr = sc_engine_call("ushr", vec![var("a"), var("b")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "ushr", 2);
-    }
-
-    #[test]
-    fn rewrite_instanceof() {
-        let expr = sc_engine_call("instanceof", vec![var("v"), var("T")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "instanceof_", 2);
-    }
-
-    #[test]
-    fn introduced_calls_sugarcube() {
-        assert_eq!(rewrite_introduced_calls("clone"), &["clone"]);
-        assert_eq!(rewrite_introduced_calls("ushr"), &["ushr"]);
-        assert_eq!(rewrite_introduced_calls("instanceof"), &["instanceof_"]);
-        assert!(rewrite_introduced_calls("eval").is_empty());
-        assert!(rewrite_introduced_calls("resolve").is_empty());
     }
 }

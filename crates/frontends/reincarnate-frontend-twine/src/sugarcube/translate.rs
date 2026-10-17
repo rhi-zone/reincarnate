@@ -597,9 +597,8 @@ impl TranslateCtx {
                     .system_call("SugarCube.Engine", "ndef", &[val], Type::Bool);
             }
             if pp.clone_positions.contains(&expr_start) {
-                let val = self.lower_oxc_expr(&unary.argument, pp);
-                let ty = self.fb.fresh_var();
-                return self.fb.system_call("SugarCube.Engine", "clone", &[val], ty);
+                self.lower_oxc_expr(&unary.argument, pp);
+                return self.unhandled("`clone` (deep copy) is not implemented");
             }
         }
 
@@ -753,17 +752,13 @@ impl TranslateCtx {
             js::BinaryOperator::ShiftLeft => self.fb.shl(lhs, rhs),
             js::BinaryOperator::ShiftRight => self.fb.shr(lhs, rhs),
             js::BinaryOperator::ShiftRightZeroFill => {
-                self.fb
-                    .system_call("SugarCube.Engine", "ushr", &[lhs, rhs], ty)
+                self.unhandled("unsigned right shift `>>>` is not implemented")
             }
             js::BinaryOperator::In => {
                 self.fb
                     .system_call("SugarCube.Engine", "in", &[lhs, rhs], Type::Bool)
             }
-            js::BinaryOperator::Instanceof => {
-                self.fb
-                    .system_call("SugarCube.Engine", "instanceof", &[lhs, rhs], Type::Bool)
-            }
+            js::BinaryOperator::Instanceof => self.unhandled("`instanceof` is not implemented"),
         }
     }
 
@@ -898,8 +893,7 @@ impl TranslateCtx {
             js::AssignmentOperator::ShiftLeft => self.fb.shl(lhs, rhs),
             js::AssignmentOperator::ShiftRight => self.fb.shr(lhs, rhs),
             js::AssignmentOperator::ShiftRightZeroFill => {
-                self.fb
-                    .system_call("SugarCube.Engine", "ushr", &[lhs, rhs], ty)
+                self.unhandled("unsigned right shift assignment `>>>=` is not implemented")
             }
             js::AssignmentOperator::LogicalAnd
             | js::AssignmentOperator::LogicalOr
@@ -2278,6 +2272,27 @@ mod tests {
                 translate_passage("test", &ast, &HashSet::new()).is_err(),
                 "expected a hard error for {src}"
             );
+        }
+    }
+
+    /// `clone`, `>>>`, `>>>=` and `instanceof` have no runtime function to lower to.
+    #[test]
+    fn clone_ushr_and_instanceof_are_refused() {
+        for (src, refusal) in [
+            ("<<set $y to clone $x>>", "`clone`"),
+            ("<<set $y to clone($x)>>", "`clone`"),
+            ("[[Go|Next][$y to $x >>> 1]]", "`>>>`"),
+            ("[[Go|Next][$y >>>= 1]]", "`>>>=`"),
+            ("<<set $y to $x instanceof Array>>", "`instanceof`"),
+        ] {
+            let ast = parser::parse(src);
+            match translate_passage("test", &ast, &HashSet::new()) {
+                Ok(_) => panic!("expected a hard error for {src}"),
+                Err(e) => assert!(
+                    e.to_string().contains(refusal),
+                    "expected the {refusal} refusal for {src}, got: {e}"
+                ),
+            }
         }
     }
 

@@ -22,8 +22,6 @@ use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 pub fn rewrite_introduced_calls(system: &str, method: &str) -> &'static [&'static str] {
     if system == "Harlowe.Engine" {
         engine::rewrite_introduced_calls(method)
-    } else if system == "SugarCube.Engine" {
-        sugarcube::rewrite_introduced_calls(method)
     } else {
         &[]
     }
