@@ -7,6 +7,8 @@
 //! one caused by a missing probe elsewhere can be told from one in these chunks.
 
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use datawin::bytecode::{decode, encode};
 use datawin::chunks::code::{Code, CodeBody};
@@ -17,19 +19,19 @@ use datawin::DataWin;
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn code_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Code>();
+    roundtrip::assert_chunk_roundtrip::<Code>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn vari_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Vari>();
+    roundtrip::assert_chunk_roundtrip::<Vari>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn func_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Func>();
+    roundtrip::assert_chunk_roundtrip::<Func>();
 }
 
 /// The version the corpus parses under, for failure messages.

@@ -1,12 +1,14 @@
 //! Corpus tests for the OBJT, ROOM and UILR chunks.
 //!
-//! Round trips use `common::assert_chunk_roundtrip`. The bytecode 17 corpora need the
+//! Round trips use `roundtrip::assert_chunk_roundtrip`. The bytecode 17 corpora need the
 //! version probes of every chunk to be detected correctly; a parse failure of one of
 //! these chunks on a bytecode 17 corpus can therefore also come from a probe that
 //! belongs to another chunk and has not raised the version (the failure message of
 //! `world_probes_find_the_versions_the_data_shows` prints the detected version).
 
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use datawin::chunks::objt::Objt;
 use datawin::chunks::room::{LayerData, Room};
@@ -16,19 +18,19 @@ use datawin::version::RuntimeVersion;
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn objt_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Objt>();
+    roundtrip::assert_chunk_roundtrip::<Objt>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn room_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Room>();
+    roundtrip::assert_chunk_roundtrip::<Room>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn uilr_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Uilr>();
+    roundtrip::assert_chunk_roundtrip::<Uilr>();
 }
 
 /// The versions our own probes must reach on these files, whatever other chunks

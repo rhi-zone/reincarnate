@@ -5,12 +5,14 @@
 //! whose data file is absent is reported on stderr as `SKIPPED`; if no corpus
 //! data exists at all the test fails, so a machine without game files cannot
 //! pass silently. Run with `--nocapture` to see the per-corpus lines.
-#![allow(dead_code)]
+//!
+//! The per-chunk round trip is in `common/roundtrip.rs`, which a test file declares
+//! with `#[path = "common/roundtrip.rs"] mod roundtrip;` when it uses it: every test
+//! file is its own crate, and a shared module an item of which a crate does not use
+//! is dead code there.
 
 use std::path::PathBuf;
 
-use datawin::chunk::ChunkData;
-use datawin::roundtrip::check_chunk_roundtrip;
 use datawin::DataWin;
 
 pub struct Corpus {
@@ -95,32 +97,5 @@ pub fn each_corpus(test: &str, mut f: impl FnMut(&Corpus, &DataWin) -> Result<St
         "{test}: {} failure(s):\n{}",
         failures.len(),
         failures.join("\n")
-    );
-}
-
-/// Round-trip chunk `T` on every present corpus (see
-/// [`datawin::roundtrip::check_chunk_roundtrip`]). A corpus without the chunk is
-/// reported as such, not counted as a pass for that chunk.
-pub fn assert_chunk_roundtrip<T: ChunkData + 'static>() {
-    let magic = String::from_utf8_lossy(&T::MAGIC).into_owned();
-    let mut with_chunk = 0;
-    each_corpus(
-        &format!("{magic} round trip"),
-        |_, dw| match check_chunk_roundtrip::<T>(dw) {
-            Ok(Some(r)) => {
-                with_chunk += 1;
-                Ok(format!(
-                    "byte-identical ({} bytes, {} padding)",
-                    r.serialized_len,
-                    r.original_len - r.serialized_len
-                ))
-            }
-            Ok(None) => Ok("no such chunk in this file".into()),
-            Err(e) => Err(e.to_string()),
-        },
-    );
-    assert!(
-        with_chunk > 0,
-        "{magic}: no present corpus has this chunk; nothing was round-tripped"
     );
 }

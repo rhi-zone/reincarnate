@@ -14,6 +14,8 @@
 //! GEN8, EXTN and AGRP themselves establish.
 
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use datawin::chunks::agrp::Agrp;
 use datawin::chunks::dafl::Dafl;
@@ -32,7 +34,7 @@ macro_rules! round_trip {
         #[test]
         #[ignore = "requires local game files; run with --include-ignored"]
         fn $name() {
-            common::assert_chunk_roundtrip::<$t>();
+            roundtrip::assert_chunk_roundtrip::<$t>();
         }
     };
 }

@@ -7,6 +7,8 @@
 //! chunk has not implemented yet.
 
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use datawin::chunks::acrv::Acrv;
 use datawin::chunks::audo::Audo;
@@ -18,37 +20,37 @@ use datawin::chunks::tmln::Tmln;
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn sond_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Sond>();
+    roundtrip::assert_chunk_roundtrip::<Sond>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn audo_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Audo>();
+    roundtrip::assert_chunk_roundtrip::<Audo>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn path_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Path>();
+    roundtrip::assert_chunk_roundtrip::<Path>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn tmln_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Tmln>();
+    roundtrip::assert_chunk_roundtrip::<Tmln>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn acrv_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Acrv>();
+    roundtrip::assert_chunk_roundtrip::<Acrv>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn feds_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Feds>();
+    roundtrip::assert_chunk_roundtrip::<Feds>();
 }
 
 /// Ported from the old `undertale_sond` / `undertale_audo` tests

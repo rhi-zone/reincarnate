@@ -4,6 +4,8 @@
 //! a failure that names a chunk other than SEQN, PSEM or PSYS, or that disappears
 //! when the other chunks' probes exist, is not this group's.
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use std::collections::BTreeSet;
 
@@ -15,19 +17,19 @@ use datawin::chunks::strg::Strg;
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn seqn_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Seqn>();
+    roundtrip::assert_chunk_roundtrip::<Seqn>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn psem_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Psem>();
+    roundtrip::assert_chunk_roundtrip::<Psem>();
 }
 
 #[test]
 #[ignore = "requires local game files; run with --include-ignored"]
 fn psys_round_trip_on_corpora() {
-    common::assert_chunk_roundtrip::<Psys>();
+    roundtrip::assert_chunk_roundtrip::<Psys>();
 }
 
 fn models_without_keyframes(strg: &Strg, t: &Track, out: &mut BTreeSet<String>) {

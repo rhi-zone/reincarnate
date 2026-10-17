@@ -6,6 +6,8 @@
 //! group's probes points at a probe another chunk's owner has to deliver.
 
 mod common;
+#[path = "common/roundtrip.rs"]
+mod roundtrip;
 
 use datawin::chunks::bgnd::Bgnd;
 use datawin::chunks::embi::Embi;
@@ -21,7 +23,7 @@ macro_rules! round_trip {
         #[test]
         #[ignore = "requires local game files; run with --include-ignored"]
         fn $name() {
-            common::assert_chunk_roundtrip::<$chunk>();
+            roundtrip::assert_chunk_roundtrip::<$chunk>();
         }
     };
 }
