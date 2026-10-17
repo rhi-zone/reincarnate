@@ -15,6 +15,7 @@ mod variables;
 use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, Stmt};
+use super::inst::CmpKind;
 
 // Re-export all public pass functions so existing call sites (`ast_passes::foo`)
 // continue to work unchanged.
@@ -111,10 +112,18 @@ pub(crate) fn recurse_into_stmt(stmt: &mut Stmt, pass: fn(&mut [Stmt])) {
 }
 
 /// Negate an expression, folding into comparisons when possible.
+///
+/// Only `==`/`!=` are flipped: the AST carries no operand types, and for
+/// ordered comparisons the flip is wrong when an operand is NaN/undefined
+/// (`!(a < b)` is not `a >= b`; see `CmpKind::inverse_is_exact`).
 pub(crate) fn negate_expr(expr: Expr) -> Expr {
     match expr {
         Expr::Not(inner) => *inner,
-        Expr::Cmp { kind, lhs, rhs } => Expr::Cmp {
+        Expr::Cmp {
+            kind: kind @ (CmpKind::Eq | CmpKind::Ne),
+            lhs,
+            rhs,
+        } => Expr::Cmp {
             kind: kind.inverse(),
             lhs,
             rhs,

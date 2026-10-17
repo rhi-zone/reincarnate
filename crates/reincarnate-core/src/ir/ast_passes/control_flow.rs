@@ -1511,6 +1511,37 @@ mod tests {
         }
     }
 
+    /// `loop { if (a < b) break; ... }` becomes `while (!(a < b))`, not
+    /// `while (a >= b)` (wrong for NaN); `==` still flips to `!=`.
+    #[test]
+    fn loop_to_while_keeps_ordered_negation() {
+        let cmp = |kind| Expr::Cmp {
+            kind,
+            lhs: Box::new(var("a")),
+            rhs: Box::new(var("b")),
+        };
+        for (kind, expected) in [
+            (CmpKind::Lt, Expr::Not(Box::new(cmp(CmpKind::Lt)))),
+            (CmpKind::Eq, cmp(CmpKind::Ne)),
+        ] {
+            let mut body = vec![Stmt::Loop {
+                body: vec![
+                    Stmt::If {
+                        cond: cmp(kind),
+                        then_body: vec![Stmt::Break],
+                        else_body: vec![],
+                    },
+                    assign(var("y"), int(2)),
+                ],
+            }];
+            rewrite_loop_to_while(&mut body);
+            match &body[0] {
+                Stmt::While { cond, .. } => assert_eq!(*cond, expected),
+                other => panic!("Expected While, got: {other:?}"),
+            }
+        }
+    }
+
     /// A `Loop` with no leading guard must not be rewritten.
     #[test]
     fn loop_to_while_no_guard_unchanged() {
