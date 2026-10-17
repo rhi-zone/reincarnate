@@ -377,14 +377,8 @@ fn empty_if_keeps_side_effecting_condition() {
     let shape = structurize(&mut func).unwrap();
     let mut config = LoweringConfig::with_core_module();
     config.func_names.insert(probe, "probe".to_string());
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
 
     let calls_probe = |s: &Stmt| match s {
         Stmt::Expr(Expr::Call { func, .. }) => func == "probe",
@@ -903,14 +897,8 @@ fn short_circuit_lowering_keeps_call_unconditional() {
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
     let config = LoweringConfig::default().with_module(&module);
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
     let ret = ast
         .body
         .iter()
@@ -962,14 +950,8 @@ fn logical_or_no_double_build() {
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
     let config = LoweringConfig::with_core_module();
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
 
     // Should not panic. Output should contain a LogicalOr or similar.
     assert!(!ast.body.is_empty(), "Expected non-empty body");
@@ -1358,14 +1340,8 @@ fn while_loop_condition_hoisted() {
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
     let config = LoweringConfig::with_core_module();
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
 
     // With while_condition_hoisting enabled (default), should be While
     // with a real condition, not `While { cond: Literal(true), ... }`.
@@ -1461,14 +1437,8 @@ fn switch_se_inline_flushed_to_outer_scope() {
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
     let config = LoweringConfig::default().with_module(&mb.build());
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
 
     // The Switch must appear in the output.
     assert!(
@@ -1686,14 +1656,8 @@ fn logical_or_in_branch_no_duplicate_decl() {
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
     let config = LoweringConfig::with_core_module();
-    let ast = lower_function_linear(
-        &func,
-        &func.name,
-        &shape,
-        &config,
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
 
     // The phi variable name must appear in at most ONE VarDecl across
     // the entire body.  Two VarDecls = duplicate declaration error.

@@ -594,13 +594,11 @@ impl<'a> EmitCtx<'a> {
                 system,
                 method,
                 args,
-            } => {
-                Expr::SystemCall {
-                    system: system.clone(),
-                    method: method.clone(),
-                    args: args.iter().map(|a| self.build_val(*a)).collect(),
-                }
-            }
+            } => Expr::SystemCall {
+                system: system.clone(),
+                method: method.clone(),
+                args: args.iter().map(|a| self.build_val(*a)).collect(),
+            },
 
             Op::MethodCall {
                 receiver,
