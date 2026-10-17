@@ -2,7 +2,7 @@
 
 What the repo has today, one line each, with its entry point.
 
-Status: present in code; not tested working, except as stated here. Ran on 2026-10-18: `cargo test --workspace -- --include-ignored` (899 passed, 0 failed) and `tooling/claude-hooks/verify-hooks.sh` (passed). The `#[ignore]` corpus tests return early when their local game files are absent, so their passing does not show they exercised a corpus. Nothing else was run: no `extract`, `emit` or `check` against a project.
+Status: present in code; not tested working, except as stated here. Ran on 2026-10-18: `cargo test --workspace --offline -- --include-ignored` (1261 passed, 0 failed) and `cargo clippy --workspace --all-targets --offline` (no warnings). The datawin corpus tests (`#[ignore]`) read the manifests in `~/reincarnate/gamemaker/*/reincarnate.json`; a corpus whose data file is missing prints `SKIPPED` and the test fails if no corpus has data. On that run 13 of 18 corpora had data (absent: chronicon, csd2, downwell, forager, momodora). Nothing else was run: no `extract`, `emit` or `check` against a project; during the frontend migration `emit` was observed to fail identically before and after on all 13 games.
 
 ## core (`crates/reincarnate-core`)
 
@@ -33,11 +33,15 @@ Status: present in code; not tested working, except as stated here. Ran on 2026-
 
 ## datawin (`crates/formats/datawin`)
 
-- Reads: `DataWin::parse` (`datawin.rs`) indexes every chunk; typed parsers exist for GEN8, OPTN, EXTN, SOND, SPRT, BGND, SCPT, SHDR, FONT, SEQN, OBJT, ROOM, TPAG, CODE, VARI, FUNC, STRG, TXTR, AUDO, GLOB, LANG (`chunks/`, `string_table.rs`). AGRP, PATH, TMLN and DAFL have no typed parser.
-- Bytecode: `bytecode::decode` and `bytecode::encode`; round-trip tests in `tests/read_files.rs`.
-- Writing: `writer::assemble_form` wraps caller-supplied chunk bytes in a FORM envelope; `writer::extract_chunks` plus `assemble_form` reproduces a parsed file's bytes. There is no typed chunk serializer: no function turns a `Gen8`, `Code`, `Strg` or any other parsed chunk struct back into chunk bytes.
-- Building from nothing: yes, but only as test fixtures. `src/bin/gen_fixtures.rs` hand-builds each chunk's bytes (`build_gen8`, `build_strg`, `build_code_v15`, `build_vari_v15`, `build_func_v15`, `build_scpt`, and others) with `cursor::Writer`, then calls `assemble_form`. These are minimal synthetic files (for example `build_v15_minimal`: GEN8, STRG, CODE), not a general builder, and the helpers are private to that binary. Output: `tests/fixtures/*.bin` for v14, v15 and v17 (`v17_extn`).
-- Kaitai specs: `game_maker_data.ksy`, `gml_bytecode.ksy`.
+- Chunks: every chunk in UndertaleModTool's table has a typed struct in `chunks/` implementing `ChunkData` (`chunk.rs`): GEN8, OPTN, LANG, EXTN, SOND, AGRP, SPRT, BGND, PATH, SCPT, GLOB, GMEN, SHDR, FONT, TMLN, OBJT, ROOM, UILR, DAFL, EMBI, TPAG, TGIN, CODE, VARI, FUNC, STRG, TXTR, AUDO, ACRV, SEQN, TAGS, FEAT, FEDS, PSEM, PSYS. Layouts cite UndertaleModTool file:line at commit f43e12c445c37d50dc6244caa12ccab232983f3f. Parsing does not skip fields; layouts no source establishes return `Error::Unsupported`.
+- Versions: `FormatVersion` (`version.rs`) carries bytecode version, runtime version and branch; `detect::detect_version` ports UndertaleModTool's version probes (chunk set plus per-chunk `ChunkData::detect_version`). Bytecode 14 to 17 are accepted (14 by fixtures only; GEN8 also accepts 13). Lower or higher bytecode versions are refused.
+- References: string references are indices into `Strg::strings`; cross-chunk pointers are slot indices; VARI/FUNC reference-chain heads are `CodeRef` (entry, offset). Absolute offsets exist only on disk.
+- Reading: `DataWin` (`datawin.rs`) is the lazy typed wrapper (`chunk::<T>()`, `require::<T>()`, named accessors, `version()`); `Form::parse` (`form.rs`) parses a whole file into typed chunks, including a PE-embedded FORM.
+- Writing: `ChunkData::serialize` into `ChunkWriter`; `FormWriter` lays chunks out, applies chunk alignment padding, and resolves string, object and CODE-blob pointers (`writer.rs`); `Form::to_bytes` serializes a whole `Form`. A complete data.win can be built from typed values with no hand-computed offsets; `src/bin/gen_fixtures.rs` does so for the fixtures.
+- Not recomputed on write: the next-occurrence words inside CODE bytes and the `occurrences` counts of VARI/FUNC references must agree with the heads (UndertaleModTool recomputes them, `UndertaleCode.cs:400-465`; this crate does not). Instruction starts of `CodeRef`s are checked when parsing, not when writing.
+- Round trip (`roundtrip.rs`, `tests/common`): per chunk, parse then serialize equals the original bytes (modulo zero alignment padding), and `Form::parse` then `Form::to_bytes` is byte-identical for the 13 corpora that were present (bytecode 15, 16, 17; runtime 1.0.0.466 to 2024.13), `tests/form_roundtrip.rs`.
+- Bytecode: `bytecode::decode` and `bytecode::encode`. `Push.Float`/`Push.Bool` size differently in them (4-byte operand) than in CODE's instruction scan (UndertaleModTool's reader reads no operand); unresolved, see TODO.md.
+- Kaitai specs: `game_maker_data.ksy`, `gml_bytecode.ksy`; they no longer describe several layouts (LANG, FONT glyphs, SPRT masks and others, listed in TODO.md); `tests/kaitai_validate.py` fails on `lang.entry_count`.
 
 ## tools and scripts
 
@@ -60,6 +64,6 @@ Status: present in code; not tested working, except as stated here. Ran on 2026-
 
 ## tests
 
-- 899 tests passed in the run above: datawin 122 (5 unit, 66 fixture, 51 corpus), core 319 (318 unit, 1 doc test), backend-typescript 121, twine 206, gamemaker 70, flash 56, checker-typescript 5.
-- Fixtures: `crates/formats/datawin/tests/fixtures` (v14, v15, v17).
-- `#[ignore]` corpus tests: `datawin/tests/read_files.rs` (51), `reincarnate-frontend-twine/tests` (`debug_errors.rs` 2, `sugarcube_e2e.rs` 2).
+- 1261 tests passed in the run above: datawin 473 (5 lib unit tests, the rest integration tests under `tests/`, including the `#[ignore]` corpus tests listed below), core 318 plus 1 doc test, backend-typescript 121, twine 206, gamemaker 81, flash 56, checker-typescript 5.
+- Fixtures: `crates/formats/datawin/tests/fixtures` (18 files, built by `src/bin/gen_fixtures.rs` from typed values), plus hand-derived golden byte sequences in `tests/*_fixtures.rs`.
+- `#[ignore]` corpus tests: datawin `tests/{meta,gfx,audio,code,world,seq}_corpus.rs`, `strg.rs`, `form_roundtrip.rs`, `envelope_corpus.rs`, `linkage_corpus.rs`, `chronicon_corpus.rs`; `reincarnate-frontend-twine/tests` (`debug_errors.rs` 2, `sugarcube_e2e.rs` 2).
