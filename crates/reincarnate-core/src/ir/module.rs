@@ -401,12 +401,6 @@ pub struct Module {
     /// Used by the scaffold to build a `sourceMap` for `(source:)` at runtime.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passage_sources: BTreeMap<String, String>,
-    /// Storylet conditions: passage display name → condition function name.
-    /// Populated by the Harlowe frontend when `(storylet: when expr)` is
-    /// encountered. The scaffold uses this to register each passage's
-    /// availability condition with the runtime's storylet system.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub passage_storylets: BTreeMap<String, String>,
     /// Diagnostics accumulated during compilation (transforms, backend, etc.).
     ///
     /// These include warnings about the source program (e.g. game-author bugs
@@ -664,7 +658,6 @@ impl Module {
             passage_names: BTreeMap::new(),
             passage_tags: BTreeMap::new(),
             passage_sources: BTreeMap::new(),
-            passage_storylets: BTreeMap::new(),
             diagnostics: Vec::new(),
             runtime_type_id: None,
             func_index: HashMap::new(),
