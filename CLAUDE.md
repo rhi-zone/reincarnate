@@ -14,11 +14,11 @@ Reincarnate translates games from any source engine into working, type-safe, hig
 
 **`Type::Value` is concrete and honest; `Type::InferVar` is the solvable variable; unresolved inference is LOUD.** These are two distinct variants — the split that replaced the single overloaded `Type::Unknown`.
 
-`Type::Value` is the honest type of a value whose producers are genuinely dynamic — e.g. the result of `json_parse`, `variable_instance_get` with a non-constant name, or code outside the analysed program declared as returning anything. An untyped variable, or a `*`/`Object` annotation, is not itself dynamic: its type is what inference recovers from all the evidence (`docs/design/type-inference.md`). `is_concrete(Value) == true` by design — it is a real terminal/top type, not a free variable — and each backend presents it idiomatically (TS `unknown`). `Value` is never chosen for a location that no dynamic producer reaches; where the consumers of dynamic data determine a type, that data gets the type through an explicit checked conversion, placed where the source would fail or earlier only where that cannot change behaviour. Do not report `is_concrete(Value) == true` as a bug. Emit quality is a separate axis: emitting `Value`/`unknown` where the source value has a determinate type that better inference would recover is a defect — improve the inference, never suppress at emit, and never resolve a type from partial evidence.
+`Type::Value` is the honest type of a value whose producers are genuinely dynamic — e.g. the result of `json_parse`, or code outside the analysed program declared as returning anything. An untyped variable, or a `*`/`Object` annotation, is not itself dynamic: its type is what inference recovers from all the evidence (`docs/design/type-inference.md`). `is_concrete(Value) == true` by design — it is a real terminal/top type, not a free variable — and each backend presents it idiomatically (TS `unknown`). `Value` is never chosen for a location that no dynamic producer reaches; where the consumers of dynamic data determine a type, that data gets the type through an explicit checked conversion, placed where the source would fail or earlier only where that cannot change behaviour. Do not report `is_concrete(Value) == true` as a bug. Emit quality is a separate axis: emitting `Value`/`unknown` where the source value has a determinate type that better inference would recover is a defect — improve the inference, never suppress at emit, and never resolve a type from partial evidence.
 
 `Type::InferVar` is the solvable, not-yet-resolved inference variable: `is_concrete(InferVar) == false`, and it MUST NEVER persist past inference silently.
 
-Unresolved inference is loud, not silent. The requirement: every location inference could not resolve is reported as an error-severity diagnostic naming the location and why it is unresolved (which producer is missing or undeclared), and is never silently emitted as a concrete or `Value` type. Soft, filtered inference-gap diagnostics permit sloppiness; here inference completeness is enforced. The current mechanism is the `ValidateNoEscapedTypeVars` pass and its `RC0006` diagnostic — a mechanism that may change; the requirement does not.
+Unresolved inference is loud, not silent. The requirement: every location inference could not resolve is reported as an error-severity diagnostic naming the location and why it is unresolved (which producer is missing or undeclared), and is never silently emitted as a concrete or `Value` type. Soft, filtered inference-gap diagnostics permit sloppiness; here inference completeness is enforced. The `ValidateNoEscapedTypeVars` pass and its `RC0006` diagnostic provide partial enforcement of this requirement; gaps are tracked in TODO.md.
 
 Historical hazard: a single `Type::Unknown` variant once conflated the genuinely-dynamic type with the solvable placeholder, which is why sessions repeatedly misread `is_concrete(Unknown) == true` as a bug. The split removed the conflation — do not reintroduce it: do not lower an unresolved `InferVar` to `Value`, and do not spell solvable placeholders as `Value`.
 
@@ -46,13 +46,13 @@ Invariant. When a violation appears, adjust the law — don't add a corollary.
 
 **3. Behavioral Equivalence.** Emitted code produces identical observable output for any input. Preserve source-language bugs.
 
-**4. Honest Representation.** IR types are the *intended* types a skilled human port would write, not the source's raw representation or VM storage format (GML `visible = false` / `visible = 0` is `Bool`, not `Bool | Float`). Behaviour is preserved by explicit conversion, check, and dispatch ops wherever the chosen types differ from what the source runtime does implicitly — a source inconsistency or bug becomes a visible conversion where it occurs, not the type of everything it touches. The authority on source semantics is what the source runtime does — not this file. Operations the source would fail on are kept as explicit check ops that fail the same way, with a diagnostic; emitted code type-checks. The model is `docs/design/type-inference.md`. Prohibited:
+**4. Honest Representation.** IR types are the *intended* types a skilled human port would write, not the source's raw representation or VM storage format. Behaviour is preserved by explicit conversion, check, and dispatch ops wherever the chosen types differ from what the source runtime does implicitly — a source inconsistency or bug becomes a visible conversion where it occurs, not the type of everything it touches. The authority on source semantics is what the source runtime does — not this file. Operations the source would fail on are kept as explicit check ops that fail the same way, with a diagnostic; emitted code type-checks. The model is `docs/design/type-inference.md`. Prohibited:
 - Type escape of any kind. Every value has a type; every field is statically known. If something can't be typed, inference is wrong — fix the model. No cast, suppression, widening, or type-system workaround is correct; an explicit conversion/check op whose behaviour matches the source is not an escape.
 - Resolving a type from partial evidence. Inference solves for each location's intended type from *all* program evidence — producers, consumers, engine contracts, and runtime coercions and checks (explicit IR ops). Declared types are evidence of intent only: never authoritative, never outweighing behaviour evidence. Locations a value flows between are not forced to share one type.
-- Dropping evidence: no conversion may change behaviour (admissibility, design §5.3). Conflicting evidence is resolved by the design's stated objective (fewest inserted runtime conversions/checks/dispatches, then declarations, then named types, then specificity) — never by target-language diagnostic counts.
+- Dropping evidence: no conversion may change behaviour. Conflicting evidence is resolved by the design's stated objective (see `docs/design/type-inference.md` §5.5) — never by target-language diagnostic counts.
 - Type fixups applied after or outside the solver to compensate for missing evidence.
 
-**5. Instantiability.** All mutable runtime state lives on root runtime instances. No module-level mutable variables. Multiple game instances must be able to coexist on one page. The correct mechanism for instanced runtimes is to pass the runtime object as an explicit first parameter (`rt`) to all translated functions. An optional dead parameter elimination pass removes `rt` from functions that never use it. No special-casing in the IR — the runtime is just a typed value like any other.
+**5. Instantiability.** All mutable runtime state lives on root runtime instances. No module-level mutable variables. Multiple game instances must be able to coexist on one page. The correct mechanism for instanced runtimes is to pass the runtime object as an explicit first parameter (`rt`) to all translated functions. No special-casing in the IR — the runtime is just a typed value like any other.
 
 
 ## Workflow
@@ -116,11 +116,15 @@ The single authoritative type representation. `TypeDecl::Object` carries `name`,
 
 ## Crate Structure
 
-All crates use the `reincarnate-` prefix:
+Most crates use the `reincarnate-` prefix:
 - `reincarnate-core` — Core types and traits
 - `reincarnate-cli` — CLI binary (`reincarnate`)
-- `reincarnate-frontend-flash` — Flash/SWF (in `crates/frontends/`)
 - `reincarnate-frontend-gamemaker` — GML/GameMaker (in `crates/frontends/`)
+- `reincarnate-frontend-flash` — Flash/SWF (in `crates/frontends/`)
+- `reincarnate-frontend-twine` — Twine (in `crates/frontends/`)
+- `reincarnate-backend-typescript` — TypeScript output (in `crates/backends/`)
+- `reincarnate-checker-typescript` — TypeScript type checking (in `crates/checkers/`)
+- `datawin` — GameMaker datafile format (in `crates/formats/`)
 
 ## CLI
 
