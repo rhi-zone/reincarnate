@@ -91,11 +91,6 @@ fn rewrite_stmt(stmt: &mut JsStmt, closures: &HashMap<String, JsFunction>) {
             rewrite_stmts(body, closures);
         }
         JsStmt::Throw(e) => rewrite_expr(e, closures),
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                rewrite_stmts(stmts, closures);
-            }
-        }
         JsStmt::Switch {
             value,
             cases,

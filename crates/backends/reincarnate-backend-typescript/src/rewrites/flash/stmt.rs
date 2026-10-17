@@ -143,14 +143,6 @@ pub(super) fn rewrite_stmt(stmt: JsStmt, ctx: &FlashRewriteCtx) -> Option<JsStmt
         JsStmt::Throw(expr) => JsStmt::Throw(rewrite_expr(expr, ctx)),
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => stmt,
 
-        JsStmt::Dispatch { blocks, entry } => JsStmt::Dispatch {
-            blocks: blocks
-                .into_iter()
-                .map(|(idx, stmts)| (idx, rewrite_stmts(stmts, ctx)))
-                .collect(),
-            entry,
-        },
-
         JsStmt::Switch {
             value,
             cases,

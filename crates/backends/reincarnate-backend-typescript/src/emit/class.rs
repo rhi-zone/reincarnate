@@ -218,7 +218,7 @@ pub(super) fn emit_function(
     }
 
     func.hoist_allocs();
-    let shape = structurize::structurize(func);
+    let shape = structurize::structurize(func)?;
     let effective_config = lowering_config_for_engine(lowering_config, engine, None);
     let ast = linear::lower_function_linear(
         func,
@@ -791,7 +791,7 @@ pub(super) fn compile_closures(
         let short = name.rsplit("::").next().unwrap_or(&name).to_string();
         let func = &mut module.functions[fid];
         func.hoist_allocs();
-        let shape = structurize::structurize(func);
+        let shape = structurize::structurize(func)?;
         let ast = linear::lower_function_linear(
             func,
             &name,
@@ -875,7 +875,7 @@ fn emit_class_method(
     }
 
     func.hoist_allocs();
-    let shape = structurize::structurize(func);
+    let shape = structurize::structurize(func)?;
     let effective_config = lowering_config_for_engine(lowering_config, engine, None);
     let ast = linear::lower_function_linear(
         func,

@@ -259,11 +259,6 @@ pub enum JsStmt {
     Continue,
     /// Labeled break.
     LabeledBreak { depth: usize },
-    /// Dispatch (irreducible CFG fallback).
-    Dispatch {
-        blocks: Vec<(usize, Vec<JsStmt>)>,
-        entry: usize,
-    },
     /// Switch statement: `switch (value) { case X: ...; default: ...; }`.
     /// Case labels are `JsExpr` (not just `Constant`) so that switch recovery
     /// can produce non-literal labels like `Keyboard.UP` or `CockTypesEnum.ANEMONE`.

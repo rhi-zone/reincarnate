@@ -84,11 +84,6 @@ fn rewrite_late_bound_stmt(
             rewrite_late_bound_expr(iterable, late_bound, short_to_qualified);
             rewrite_late_bound_types(body, late_bound, short_to_qualified);
         }
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                rewrite_late_bound_types(stmts, late_bound, short_to_qualified);
-            }
-        }
         JsStmt::Switch {
             cases,
             default_body,
@@ -389,11 +384,6 @@ fn rewrite_global_assignments_inner(
                 rewrite_global_assignments_inner(init, mutable_globals, &local_decls);
                 rewrite_global_assignments_inner(body, mutable_globals, &local_decls);
                 rewrite_global_assignments_inner(update, mutable_globals, &local_decls);
-            }
-            JsStmt::Dispatch { blocks, .. } => {
-                for (_, stmts) in blocks {
-                    rewrite_global_assignments_inner(stmts, mutable_globals, &local_decls);
-                }
             }
             JsStmt::Switch {
                 cases,

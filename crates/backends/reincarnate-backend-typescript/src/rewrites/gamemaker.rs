@@ -407,18 +407,6 @@ fn rewrite_stmt(
             event_name,
             name_map,
         ),
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                rewrite_stmts(
-                    stmts,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
-            }
-        }
         JsStmt::Switch {
             value,
             cases,

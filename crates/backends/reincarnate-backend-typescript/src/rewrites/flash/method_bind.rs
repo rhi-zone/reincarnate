@@ -72,11 +72,6 @@ fn bind_method_refs_stmt(stmt: &mut JsStmt, bindable: &HashSet<String>) {
         JsStmt::Return(Some(e)) | JsStmt::Throw(e) => {
             bind_method_refs_expr(e, bindable, false);
         }
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks.iter_mut() {
-                bind_method_refs_stmts(stmts, bindable);
-            }
-        }
         JsStmt::Switch {
             value,
             cases,

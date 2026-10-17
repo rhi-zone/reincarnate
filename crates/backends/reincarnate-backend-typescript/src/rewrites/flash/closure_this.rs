@@ -61,11 +61,6 @@ fn subst_var_to_this_stmt(stmt: &mut JsStmt, var_name: &str) {
             subst_var_to_this_stmts(body, var_name);
         }
         JsStmt::Return(Some(e)) | JsStmt::Throw(e) => subst_var_to_this_expr(e, var_name),
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks.iter_mut() {
-                subst_var_to_this_stmts(stmts, var_name);
-            }
-        }
         JsStmt::Switch {
             value,
             cases,

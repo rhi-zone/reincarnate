@@ -45,11 +45,6 @@ pub fn simplify_boolean_returns(body: &mut [JsStmt]) {
                 }
                 simplify_boolean_returns(default_body);
             }
-            JsStmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    simplify_boolean_returns(block_body);
-                }
-            }
             _ => {}
         }
     }
@@ -123,11 +118,6 @@ pub fn hoist_else_after_terminal(body: &mut Vec<JsStmt>) {
                 }
                 hoist_else_after_terminal(default_body);
             }
-            JsStmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    hoist_else_after_terminal(block_body);
-                }
-            }
             _ => {}
         }
     }
@@ -174,7 +164,7 @@ fn hoist_else_in_stmt_exprs(stmt: &mut JsStmt) {
             hoist_else_in_expr(value);
         }
         JsStmt::Throw(e) => hoist_else_in_expr(e),
-        // If/While/Loop/For/ForOf/Switch/Dispatch are handled by the main recursion
+        // If/While/Loop/For/ForOf/Switch are handled by the main recursion
         _ => {}
     }
 }

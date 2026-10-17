@@ -225,13 +225,6 @@ fn has_bare_return(stmts: &[JsStmt]) -> bool {
                     return true;
                 }
             }
-            JsStmt::Dispatch { blocks, .. } => {
-                for (_, block_body) in blocks {
-                    if has_bare_return(block_body) {
-                        return true;
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -443,11 +436,6 @@ fn body_has_reachable_break(stmts: &[JsStmt]) -> bool {
                 ..
             } => {
                 if body_has_reachable_break(then_body) || body_has_reachable_break(else_body) {
-                    return true;
-                }
-            }
-            JsStmt::Dispatch { blocks, .. } => {
-                if blocks.iter().any(|(_, b)| body_has_reachable_break(b)) {
                     return true;
                 }
             }
@@ -732,28 +720,6 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
 
         JsStmt::LabeledBreak { depth } => {
             let _ = writeln!(out, "{indent}break L{depth};");
-        }
-
-        JsStmt::Dispatch { blocks, entry } => {
-            // A single-block dispatch is a degenerate case: the while/switch wrapper
-            // would create an infinite loop with no exit, making subsequent code
-            // unreachable (TS7027). Inline the block body directly.
-            if blocks.len() == 1 {
-                let (_, block_stmts) = &blocks[0];
-                print_stmts(block_stmts, out, indent);
-            } else {
-                let _ = writeln!(out, "{indent}let $block = {entry};");
-                let _ = writeln!(out, "{indent}while (true) {{");
-                let _ = writeln!(out, "{indent}  switch ($block) {{");
-                for (idx, block_stmts) in blocks {
-                    let _ = writeln!(out, "{indent}    case {idx}: {{");
-                    let case_indent = format!("{indent}      ");
-                    print_stmts(block_stmts, out, &case_indent);
-                    let _ = writeln!(out, "{indent}    }}");
-                }
-                let _ = writeln!(out, "{indent}  }}");
-                let _ = writeln!(out, "{indent}}}");
-            }
         }
 
         JsStmt::Switch {

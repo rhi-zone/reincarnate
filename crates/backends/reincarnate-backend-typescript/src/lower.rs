@@ -7,7 +7,7 @@
 
 use reincarnate_core::ir::ast::{AstFunction, Expr, Stmt};
 use reincarnate_core::ir::module::Module;
-use reincarnate_core::ir::{CastKind, CmpKind, Type};
+use reincarnate_core::ir::{CmpKind, Type};
 
 /// Collect the names of all runtime functions whose IR signature begins with
 /// `_rt: Type::Instance(module.runtime_type_id)`.
@@ -152,14 +152,6 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
         Stmt::Break => JsStmt::Break,
         Stmt::Continue => JsStmt::Continue,
         Stmt::LabeledBreak { depth } => JsStmt::LabeledBreak { depth: *depth },
-
-        Stmt::Dispatch { blocks, entry } => JsStmt::Dispatch {
-            blocks: blocks
-                .iter()
-                .map(|(idx, stmts)| (*idx, lower_stmts(stmts, ctx)))
-                .collect(),
-            entry: *entry,
-        },
 
         Stmt::Switch {
             value,
@@ -511,39 +503,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // --- Boolean NOT ---
         "not_bool" => Some(JsExpr::Not(Box::new(lower_expr(&args[0], ctx)))),
 
-        // --- Bitwise bool workarounds (TS2447) ---
-        "bitand_bool_i32" => Some(JsExpr::Binary {
-            op: BinOp::BitAnd,
-            lhs: Box::new(JsExpr::Cast {
-                expr: Box::new(lower_expr(&args[0], ctx)),
-                ty: Type::Float(64),
-                kind: CastKind::Coerce,
-            }),
-            rhs: Box::new(JsExpr::Cast {
-                expr: Box::new(lower_expr(&args[1], ctx)),
-                ty: Type::Float(64),
-                kind: CastKind::Coerce,
-            }),
-        }),
-        "bitor_bool_i32" => Some(JsExpr::Binary {
-            op: BinOp::BitOr,
-            lhs: Box::new(JsExpr::Cast {
-                expr: Box::new(lower_expr(&args[0], ctx)),
-                ty: Type::Float(64),
-                kind: CastKind::Coerce,
-            }),
-            rhs: Box::new(JsExpr::Cast {
-                expr: Box::new(lower_expr(&args[1], ctx)),
-                ty: Type::Float(64),
-                kind: CastKind::Coerce,
-            }),
-        }),
-        "bitxor_bool_i32" => Some(JsExpr::Cmp {
-            kind: CmpKind::Ne,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
-        }),
-
         // --- Math 1-arg ---
         "sin_f64" => Some(math_call_1("sin", args, ctx)),
         "cos_f64" => Some(math_call_1("cos", args, ctx)),
@@ -637,56 +596,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         }),
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
         "array_get_index_arr" => Some(method_call(0, "indexOf", &[1], args, ctx)),
-        // array_sort_arr(arr, ascending) -> arr.sort((a, b) => ascending ? a - b : b - a)
-        // .sort() returns the sorted array (same ref); GML array_sort returns void so the
-        // result is discarded, but the call expression is well-typed either way.
-        "array_sort_arr" => {
-            let arr = lower_expr(&args[0], ctx);
-            let ascending = lower_expr(&args[1], ctx);
-            let a_minus_b = JsExpr::Binary {
-                op: BinOp::Sub,
-                lhs: Box::new(JsExpr::Var("a".to_string())),
-                rhs: Box::new(JsExpr::Var("b".to_string())),
-            };
-            let b_minus_a = JsExpr::Binary {
-                op: BinOp::Sub,
-                lhs: Box::new(JsExpr::Var("b".to_string())),
-                rhs: Box::new(JsExpr::Var("a".to_string())),
-            };
-            let comparator = JsExpr::ArrowFunction {
-                params: vec![
-                    ("a".to_string(), Type::Value),
-                    ("b".to_string(), Type::Value),
-                ],
-                return_ty: Type::Float(64),
-                body: vec![JsStmt::Return(Some(JsExpr::Ternary {
-                    cond: Box::new(ascending),
-                    then_val: Box::new(a_minus_b),
-                    else_val: Box::new(b_minus_a),
-                }))],
-                has_rest_param: false,
-                cast_as: None,
-                infer_param_types: true,
-            };
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::Field {
-                    object: Box::new(arr),
-                    field: "sort".to_string(),
-                }),
-                args: vec![comparator],
-            })
-        }
-        // array_unique_arr(arr) -> [...new Set(arr)]
-        "array_unique_arr" => {
-            let arr = lower_expr(&args[0], ctx);
-            Some(JsExpr::ArrayInit(vec![JsExpr::Spread(Box::new(
-                JsExpr::New {
-                    callee: Box::new(JsExpr::Var("Set".to_string())),
-                    args: vec![arr],
-                },
-            ))]))
-        }
-
         // --- Other ---
         "chr_f64" => Some(JsExpr::Call {
             callee: Box::new(build_dotted_path("String.fromCharCode")),
@@ -742,21 +651,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
                 }),
                 rhs: Box::new(not_array),
             })
-        }
-
-        // is_numeric_unknown: (Unknown) -> Bool
-        // emit as: !isNaN(Number(val))
-        "is_numeric_unknown" => {
-            let arg = lower_expr(&args[0], ctx);
-            let number_call = JsExpr::Call {
-                callee: Box::new(JsExpr::Var("Number".to_string())),
-                args: vec![arg],
-            };
-            let is_nan_call = JsExpr::Call {
-                callee: Box::new(build_dotted_path("Number.isNaN")),
-                args: vec![number_call],
-            };
-            Some(JsExpr::Not(Box::new(is_nan_call)))
         }
 
         // typeof_gml: (Unknown) -> String
