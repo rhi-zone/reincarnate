@@ -928,8 +928,8 @@ pub(crate) fn read_instruction(
                 return Err(err);
             }
             match typed(b2) {
-            TYPE_DOUBLE | TYPE_INT64 => end += 8,
-            TYPE_INT32 | TYPE_VARIABLE | TYPE_STRING => end += 4,
+                TYPE_DOUBLE | TYPE_INT64 => end += 8,
+                TYPE_INT32 | TYPE_VARIABLE | TYPE_STRING => end += 4,
                 _ => {}
             }
         }
