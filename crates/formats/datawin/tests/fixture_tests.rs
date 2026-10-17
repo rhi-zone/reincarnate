@@ -1304,6 +1304,43 @@ fn extn_parse_both_layouts() {
     }
 }
 
+/// The BC17 option list decodes in file order; the BC15 layout has none.
+#[test]
+fn extn_options() {
+    use datawin::chunks::extn::ExtOptionKind;
+    let v15 = parse_extn_fixture(EXTN_V15, 15).unwrap();
+    assert!(v15.extensions[0].options.is_empty());
+
+    let extn = parse_extn_fixture(EXTN_V17, 17).unwrap();
+    let options = &extn.extensions[0].options;
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].name.resolve(EXTN_V17).unwrap(), "appID");
+    assert_eq!(options[0].value.resolve(EXTN_V17).unwrap(), "MTIzNDU=");
+    assert_eq!(options[0].kind, ExtOptionKind::String);
+    assert_eq!(options[1].name.resolve(EXTN_V17).unwrap(), "debug");
+    assert_eq!(options[1].value.resolve(EXTN_V17).unwrap(), "MA==");
+    assert_eq!(options[1].kind, ExtOptionKind::Boolean);
+}
+
+/// An option kind other than Boolean/Number/String is an error, not a guess.
+#[test]
+fn extn_unknown_option_kind_is_error() {
+    let extn = parse_extn_fixture(EXTN_V17, 17).unwrap();
+    let first = &extn.extensions[0].options[0];
+    // The option struct is `name, value, kind` (u32 each); find it and corrupt the kind.
+    let mut needle = first.name.0.to_le_bytes().to_vec();
+    needle.extend_from_slice(&first.value.0.to_le_bytes());
+    let at = EXTN_V17
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .unwrap()
+        + needle.len();
+    let mut bytes = EXTN_V17.to_vec();
+    bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+    let err = parse_extn_fixture(&bytes, 17).unwrap_err();
+    assert!(err.to_string().contains("option kind 9"), "{err}");
+}
+
 /// Decoding one layout's bytes as the other is caught, not silently accepted.
 #[test]
 fn extn_wrong_layout_is_error() {

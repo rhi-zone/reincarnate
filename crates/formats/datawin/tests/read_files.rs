@@ -1210,3 +1210,31 @@ fn undertale_bytecode_round_trip() {
         matched, total
     );
 }
+
+const DEAD_ESTATE_PATH: &str = "/mnt/ssd/steam/steamapps/common/Dead Estate/data.win";
+
+/// Dead Estate carries the Steamworks extension, whose `appID` and `debug` options are
+/// stored in the extension's option list.
+#[test]
+#[ignore = "requires local game files; run with --include-ignored"]
+fn parse_dead_estate_extension_options() {
+    let Some(data) = load_if_exists(DEAD_ESTATE_PATH) else {
+        eprintln!("skipping: Dead Estate data.win not found");
+        return;
+    };
+    let dw = DataWin::parse(data).expect("failed to parse Dead Estate data.win");
+    let extn = dw.extn().unwrap().expect("Dead Estate has an EXTN chunk");
+    let steam = extn
+        .extensions
+        .iter()
+        .find(|e| e.name.resolve(dw.data()).unwrap().contains("Steam"))
+        .expect("a Steamworks extension");
+    let names: Vec<String> = steam
+        .options
+        .iter()
+        .map(|o| o.name.resolve(dw.data()).unwrap())
+        .collect();
+    eprintln!("Steamworks options: {names:?}");
+    assert!(names.iter().any(|n| n == "appID"), "{names:?}");
+    assert!(names.iter().any(|n| n == "debug"), "{names:?}");
+}

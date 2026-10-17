@@ -27,6 +27,48 @@ impl ExtArgType {
     }
 }
 
+/// How an extension option's value is to be read.
+///
+/// Values 0, 1 and 2 are those of UndertaleModTool's `UndertaleExtensionOption.OptionKind`
+/// (Boolean, Number, String). The value itself is always stored as a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtOptionKind {
+    /// Boolean (kind 0).
+    Boolean,
+    /// Number (kind 1).
+    Number,
+    /// String (kind 2).
+    String,
+}
+
+impl ExtOptionKind {
+    /// Decode a kind tag; any other tag is an error rather than a guess.
+    fn from_u32(v: u32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Boolean),
+            1 => Ok(Self::Number),
+            2 => Ok(Self::String),
+            v => Err(Error::Parse {
+                context: "EXTN",
+                message: format!("unknown extension option kind {v}"),
+            }),
+        }
+    }
+}
+
+/// A single extension option: a `(name, value, kind)` triple, e.g. the Steamworks
+/// `appID` and `debug` options.
+#[derive(Debug)]
+pub struct ExtOption {
+    /// Option name (e.g. `appID`).
+    pub name: StringRef,
+    /// Option value, as the string stored in the file. It is not decoded: in the
+    /// corpora it is base64 text.
+    pub value: StringRef,
+    /// How the value is to be read.
+    pub kind: ExtOptionKind,
+}
+
 /// A single exported function from an extension include file.
 #[derive(Debug)]
 pub struct ExtFunction {
@@ -64,6 +106,9 @@ pub struct ExtEntry {
     pub class_name: StringRef,
     /// Include files (DLLs or GML placeholder files).
     pub includes: Vec<ExtInclude>,
+    /// Extension options, in file order. Only the BC17 entry layout has an option
+    /// list; under the BC15 layout this is empty.
+    pub options: Vec<ExtOption>,
 }
 
 /// Parsed EXTN chunk.
@@ -157,20 +202,21 @@ fn parse_extension(p: usize, data: &[u8], layout: Layout, chunk: &Chunk) -> Resu
 
     let _folder_name = StringRef(c.read_u32()?); // "" in every corpus
     let name = StringRef(c.read_u32()?);
-    let (class_name, inc_ptrs) = match layout {
+    let (class_name, inc_ptrs, opt_ptrs) = match layout {
         Layout::Inline => {
             let class_name = StringRef(c.read_u32()?);
-            (class_name, c.read_pointer_list()?)
+            (class_name, c.read_pointer_list()?, Vec::new())
         }
         Layout::Referenced => {
             let _version = StringRef(c.read_u32()?); // e.g. "2.0.0"; not read
             let class_name = StringRef(c.read_u32()?);
             let includes_ptr = chunk.check(c.read_u32()?, "include list")?;
-            // The options list (name, value, kind triples) is not read.
-            let _options_ptr = chunk.check(c.read_u32()?, "option list")?;
+            let options_ptr = chunk.check(c.read_u32()?, "option list")?;
             let mut lc = Cursor::new(data);
             lc.seek(includes_ptr);
-            (class_name, lc.read_pointer_list()?)
+            let inc_ptrs = lc.read_pointer_list()?;
+            lc.seek(options_ptr);
+            (class_name, inc_ptrs, lc.read_pointer_list()?)
         }
     };
 
@@ -179,11 +225,28 @@ fn parse_extension(p: usize, data: &[u8], layout: Layout, chunk: &Chunk) -> Resu
         includes.push(parse_include(chunk.check(inc_p, "include")?, data, chunk)?);
     }
 
+    let mut options = Vec::with_capacity(opt_ptrs.len());
+    for opt_p in opt_ptrs {
+        options.push(parse_option(chunk.check(opt_p, "option")?, data)?);
+    }
+
     Ok(ExtEntry {
         name,
         class_name,
         includes,
+        options,
     })
+}
+
+fn parse_option(p: usize, data: &[u8]) -> Result<ExtOption> {
+    let mut c = Cursor::new(data);
+    c.seek(p);
+
+    let name = StringRef(c.read_u32()?);
+    let value = StringRef(c.read_u32()?);
+    let kind = ExtOptionKind::from_u32(c.read_u32()?)?;
+
+    Ok(ExtOption { name, value, kind })
 }
 
 fn parse_include(p: usize, data: &[u8], chunk: &Chunk) -> Result<ExtInclude> {

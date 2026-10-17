@@ -2826,7 +2826,9 @@ fn encode_instructions(instructions: &[Instruction]) -> Vec<u8> {
 ///
 /// BC15 entry: `folder, name, class_name`, include pointer list inline.
 /// BC17 entry: `folder, name, version, class_name, includes_ptr, options_ptr`;
-/// both pointers address pointer lists elsewhere in the chunk (options empty).
+/// both pointers address pointer lists elsewhere in the chunk. BC17 has two options
+/// (`appID`/`debug`-shaped: a string option and a boolean option); BC15 has none.
+/// Option: `name, value, kind`.
 /// Include: `filename, final_fn, init_fn, kind`, function pointer list inline.
 /// Function: `name, id, kind, return_type, external_name`, arg type list inline.
 pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
@@ -2842,6 +2844,10 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
         "my.dll",
         "my_fn",
         "my_native",
+        "appID",
+        "MTIzNDU=",
+        "debug",
+        "MA==",
     ];
 
     let gen8_data_abs = FORM_HDR + CHUNK_HDR;
@@ -2882,7 +2888,21 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
         let options = abs(&w);
         w.patch_u32(options_ptr_at, options)
             .expect("fixture backpatch out of range");
-        w.write_u32(0); // option count
+        w.write_u32(2); // option count
+        let opt_ptrs_at = w.position();
+        w.write_u32(0);
+        w.write_u32(0);
+        for (n, (name, value, kind)) in [(s(7), s(8), 2u32), (s(9), s(10), 0u32)]
+            .into_iter()
+            .enumerate()
+        {
+            let o = abs(&w);
+            w.patch_u32(opt_ptrs_at + 4 * n, o)
+                .expect("fixture backpatch out of range");
+            w.write_u32(name);
+            w.write_u32(value);
+            w.write_u32(kind);
+        }
     } else {
         w.write_u32(s(0)); // class_name ""
         w.write_u32(1); // include count
@@ -2952,8 +2972,8 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
     "room_count": 0
   }},
   "strg": {{
-    "count": 7,
-    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native"]
+    "count": 11,
+    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native", "appID", "MTIzNDU=", "debug", "MA=="]
   }},
   "extn": {{
     "count": 1,

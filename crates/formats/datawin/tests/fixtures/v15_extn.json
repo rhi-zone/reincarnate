@@ -8,10 +8,10 @@
   ],
   "fixture": "v15_extn",
   "description": "EXTN (BC15 entry layout): one extension, one include, one function with one argument",
-  "file_size": 350,
+  "file_size": 408,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 106},
+    {"magic": "STRG", "data_size": 164},
     {"magic": "EXTN", "data_size": 80}
   ],
   "gen8": {
@@ -23,8 +23,8 @@
     "room_count": 0
   },
   "strg": {
-    "count": 7,
-    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native"]
+    "count": 11,
+    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native", "appID", "MTIzNDU=", "debug", "MA=="]
   },
   "extn": {
     "count": 1,
