@@ -1020,11 +1020,8 @@ fn v15_vari_func() -> Res<Built> {
 ///   - Pop.Variable                        (variable write)
 ///   - Backward Bf branch                  (negative 23-bit signed offset)
 ///
-/// `Push.Float` and `Push.Bool` are not here: `bytecode::decode` reads them with a
-/// 4-byte operand, but CODE's instruction scan (the version probes, and the positions
-/// the heads of VARI and FUNC are checked against) sizes a push of those types as the
-/// instruction word alone, so no file holding one parses. The decoder's reading of
-/// them is tested without a file (`tests/fixture_tests.rs`).
+/// `Push.Float` and `Push.Bool` are not here: their operand size is unestablished and
+/// `bytecode::decode` and `bytecode::encode` refuse them (`tests/fixture_tests.rs`).
 fn v15_more_opcodes() -> Res<Built> {
     let st = Strings::new(&["", "more_game", "gml_Script_more"]);
     let name = st[2];

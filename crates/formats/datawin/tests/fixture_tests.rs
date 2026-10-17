@@ -913,33 +913,45 @@ fn more_opcodes_round_trip() {
     assert_bytecode_round_trip(dw.code().unwrap(), 0);
 }
 
-/// `Push.Float` and `Push.Bool` are not in a fixture file (CODE's instruction scan sizes a
-/// push of those types as the instruction word alone, so a file holding one does not
-/// parse; see `gen_fixtures.rs`), but the decoder reads and the encoder writes them with a
-/// 4-byte operand, which the former `v15_more_opcodes` fixture checked.
+/// `Push.Float` and `Push.Bool` are refused by `decode` and `encode`: UndertaleModTool's
+/// reader reads no operand for them (UndertaleCode.cs:742-770) while its
+/// `CalculateInstructionSize` counts two words (UndertaleCode.cs:1165-1185), so their size
+/// is unestablished and neither is picked (TODO.md).
 #[test]
-fn push_float_and_bool_decode_and_encode() {
-    let push = |offset, type1, operand| Instruction {
-        offset,
-        opcode: Opcode::Push,
-        type1,
-        type2: DataType::Double,
-        operand,
-    };
-    let instructions = [
-        push(0, DataType::Float, Operand::Float(2.5)),
-        push(8, DataType::Bool, Operand::Bool(true)),
-    ];
-    let bytes = encode::encode(&instructions).unwrap();
-    assert_eq!(bytes.len(), 16);
-    let decoded = decode::decode(&bytes).unwrap();
-    assert_eq!(decoded.len(), 2);
-    assert_eq!(decoded[0].opcode, Opcode::Push);
-    assert_eq!(decoded[0].type1, DataType::Float);
-    assert!(matches!(decoded[0].operand, Operand::Float(v) if (v - 2.5_f32).abs() < 1e-6));
-    assert_eq!(decoded[1].type1, DataType::Bool);
-    assert!(matches!(decoded[1].operand, Operand::Bool(true)));
-    assert_eq!(encode::encode(&decoded).unwrap(), bytes);
+fn push_float_and_bool_are_refused() {
+    for (opcode, type1) in [
+        (Opcode::Push, DataType::Float),
+        (Opcode::Push, DataType::Bool),
+        (Opcode::PushLoc, DataType::Float),
+        (Opcode::PushGlb, DataType::Bool),
+        (Opcode::PushBltn, DataType::Float),
+        (Opcode::PushI, DataType::Bool),
+    ] {
+        // Encode refuses whatever the operand is, including none.
+        for operand in [Operand::Float(2.5), Operand::Bool(true), Operand::None] {
+            let inst = Instruction {
+                offset: 0,
+                opcode,
+                type1,
+                type2: DataType::Double,
+                operand,
+            };
+            let err = encode::encode(&[inst]).unwrap_err().to_string();
+            assert!(
+                err.contains("742-770") && err.contains("1165-1185"),
+                "{opcode:?}.{type1:?}: {err}"
+            );
+        }
+        // Decode refuses a word of that opcode and type, and says where.
+        let word = ((opcode as u32) << 24) | ((type1.as_u8() as u32) << 16);
+        let mut bytes = word.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let err = decode::decode(&bytes).unwrap_err().to_string();
+        assert!(
+            err.contains("offset 0x0") && err.contains("742-770") && err.contains("1165-1185"),
+            "{opcode:?}.{type1:?}: {err}"
+        );
+    }
 }
 
 // ── v15_scpt ──────────────────────────────────────────────────────────────────

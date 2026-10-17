@@ -30,9 +30,11 @@ pub enum Operand {
     Int64(i64),
     /// 64-bit float value.
     Double(f64),
-    /// 32-bit float value.
+    /// 32-bit float value. [`decode`] never produces it and [`crate::bytecode::encode`]
+    /// refuses it: the operand size of a push of this type is unestablished (see
+    /// `bytecode::push_float_or_bool`).
     Float(f32),
-    /// Boolean value.
+    /// Boolean value. Same as [`Operand::Float`].
     Bool(bool),
     /// String reference (index into STRG).
     StringIndex(u32),
@@ -96,6 +98,12 @@ pub fn decode(bytecode: &[u8]) -> Result<Vec<Instruction>> {
         let type1 = DataType::from_u8(type1_raw);
         let type2 = DataType::from_u8(type2_raw);
 
+        crate::bytecode::refuse_push_float_or_bool(
+            opcode,
+            type1,
+            "bytecode",
+            Some(inst_offset),
+        )?;
         let operand = decode_operand(opcode, type1, type2, val16, word, bytecode, &mut pos)?;
 
         instructions.push(Instruction {
@@ -173,23 +181,6 @@ fn read_i64(bytecode: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(v)
 }
 
-fn read_f32(bytecode: &[u8], pos: &mut usize) -> Result<f32> {
-    if *pos + 4 > bytecode.len() {
-        return Err(Error::Parse {
-            context: "bytecode",
-            message: format!("truncated f32 at offset {:#x}", pos),
-        });
-    }
-    let v = f32::from_le_bytes([
-        bytecode[*pos],
-        bytecode[*pos + 1],
-        bytecode[*pos + 2],
-        bytecode[*pos + 3],
-    ]);
-    *pos += 4;
-    Ok(v)
-}
-
 fn decode_operand(
     opcode: Opcode,
     type1: DataType,
@@ -202,7 +193,7 @@ fn decode_operand(
     match opcode {
         // Push variants: read operand based on type1
         Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn => {
-            decode_push_operand(type1, val16, bytecode, pos)
+            decode_push_operand(opcode, type1, val16, bytecode, pos)
         }
 
         Opcode::PushI => match type1 {
@@ -279,6 +270,7 @@ fn decode_operand(
 }
 
 fn decode_push_operand(
+    opcode: Opcode,
     type1: DataType,
     val16: u16,
     bytecode: &[u8],
@@ -286,13 +278,12 @@ fn decode_push_operand(
 ) -> Result<Operand> {
     match type1 {
         DataType::Double => Ok(Operand::Double(read_f64(bytecode, pos)?)),
-        DataType::Float => Ok(Operand::Float(read_f32(bytecode, pos)?)),
+        DataType::Float | DataType::Bool => Err(crate::bytecode::push_float_or_bool(
+            opcode, type1, "bytecode", None,
+        )
+        .expect("the type is Float or Boolean")),
         DataType::Int32 => Ok(Operand::Int32(read_i32(bytecode, pos)?)),
         DataType::Int64 => Ok(Operand::Int64(read_i64(bytecode, pos)?)),
-        // DataType::Bool (0x4) exists in the spec and is handled defensively,
-        // but the GML compiler does not appear to emit Push.Bool in practice.
-        // Verified against Bounty (GMS1) and Dead Estate (GMS2.3+): zero occurrences.
-        DataType::Bool => Ok(Operand::Bool(read_u32(bytecode, pos)? != 0)),
         DataType::String => Ok(Operand::StringIndex(read_u32(bytecode, pos)?)),
         DataType::Variable => {
             let instance = val16 as i16;

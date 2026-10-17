@@ -31,6 +31,8 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
         });
     }
 
+    crate::bytecode::refuse_push_float_or_bool(inst.opcode, inst.type1, "bytecode encode", None)?;
+
     // Build the primary 32-bit word.
     // Layout: [bits 31-24: opcode] [bits 23-20: type2] [bits 19-16: type1] [bits 15-0: val16]
     //
@@ -154,17 +156,18 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
             out.extend_from_slice(&v.to_le_bytes());
         }
 
-        Operand::Float(v) => {
-            let word = ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16);
-            out.extend_from_slice(&word.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-
-        Operand::Bool(v) => {
-            let word = ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16);
-            out.extend_from_slice(&word.to_le_bytes());
-            let bool_val: u32 = if *v { 1 } else { 0 };
-            out.extend_from_slice(&bool_val.to_le_bytes());
+        // Their size is unestablished (see `refuse_push_float_or_bool`), and the opcode
+        // is not necessarily a push, so refuse here as well.
+        Operand::Float(_) | Operand::Bool(_) => {
+            return Err(Error::Parse {
+                context: "bytecode encode",
+                message: format!(
+                    "{:?} with a Float or Boolean operand: the operand size is unestablished \
+                     (UndertaleModTool f43e12c4 contradicts itself, UndertaleCode.cs:742-770 \
+                     against :1165-1185; TODO.md)",
+                    inst.opcode
+                ),
+            });
         }
 
         Operand::StringIndex(idx) => {
