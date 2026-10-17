@@ -102,7 +102,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
     use reincarnate_core::ir::func::Visibility;
@@ -213,26 +213,11 @@ mod tests {
     }
 
     /// Build the module the way `extract` does, minus the data.win-derived parts.
-    fn gml_module() -> (Module, HashSet<FuncId>) {
+    pub(crate) fn gml_module() -> (Module, HashSet<FuncId>) {
         let mut mb = ModuleBuilder::new("t");
         let rt_type_id = mb.intern_type("GameRuntime");
         let rt_ty = Type::Instance(rt_type_id);
-        for (name, sig, aliases) in crate::builtins_generated::gml_builtins() {
-            let fid = mb.register_runtime(name.to_string(), sig);
-            for alias in aliases {
-                // Alias collisions in the generated table are `extract`'s concern, not this check's.
-                let _ = mb.module_mut().register_alias(*alias, fid);
-            }
-        }
-        mb.module_mut().runtime_type_id = Some(rt_type_id);
-        for name in crate::stateful_funs::STATEFUL_RUNTIME_FUNS.iter() {
-            if let Some(&fid) = mb.runtime_registry().get(*name) {
-                mb.module_mut().functions[fid]
-                    .sig
-                    .params
-                    .insert(0, rt_ty.clone());
-            }
-        }
+        crate::register_gml_builtins(&mut mb, rt_type_id).unwrap();
         let mut declared: HashSet<FuncId> =
             crate::register_gml_syscall_intrinsics(mb.module_mut(), rt_ty)
                 .into_iter()
@@ -269,6 +254,11 @@ mod tests {
             "color_get_value",
             "color_get_saturation",
             "color_get_hue",
+            "is_numeric",
+            "string_byte_at",
+            "string_length",
+            "chr",
+            "ord",
         ] {
             let (module, declared) = gml_module();
             let module = call_in_user_function(module, name);
@@ -289,32 +279,5 @@ mod tests {
             let module = call_in_user_function(module, name);
             refuse_unimplemented_runtime_calls(&module, &declared, src()).expect(name);
         }
-    }
-
-    /// Every function the frontend treats as runtime-implemented must have a
-    /// `stateful` `function_modules` entry in the runtime package.
-    #[test]
-    fn stateful_runtime_funs_are_implemented_by_the_runtime_package() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../runtime/gamemaker/ts/runtime.json");
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let provided: HashSet<&str> = json["function_modules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|g| g["stateful"].as_bool() == Some(true))
-            .flat_map(|g| g["names"].as_array().unwrap())
-            .map(|n| n.as_str().unwrap())
-            .collect();
-        let registered: HashSet<&str> = crate::builtins_generated::gml_builtins()
-            .into_iter()
-            .flat_map(|(name, _, aliases)| std::iter::once(name).chain(aliases.iter().copied()))
-            .collect();
-        let missing: Vec<&&str> = crate::stateful_funs::STATEFUL_RUNTIME_FUNS
-            .iter()
-            .filter(|n| registered.contains(**n) && !provided.contains(**n))
-            .collect();
-        assert!(missing.is_empty(), "{missing:?}");
     }
 }

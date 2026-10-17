@@ -65,13 +65,6 @@
       "aliases": []
     },
     {
-      "name": "alarm",
-      "params": [],
-      "return_type": "Unknown",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "alarm_get",
       "params": [
         {
@@ -179,10 +172,7 @@
       "params": [],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "animcurvetype_linear",
-        "animcurvetype_catmullrom"
-      ]
+      "aliases": []
     },
     {
       "name": "animcurve_create",
@@ -674,9 +664,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "array_height_2d (Deprecated)"
-      ]
+      "aliases": []
     },
     {
       "name": "array_insert",
@@ -761,9 +749,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "array_length_1d (Deprecated)"
-      ]
+      "aliases": []
     },
     {
       "name": "array_length_2d",
@@ -781,9 +767,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "array_length_2d (Deprecated)"
-      ]
+      "aliases": []
     },
     {
       "name": "array_map",
@@ -1129,22 +1113,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence",
-        "asset_particlesystem",
-        "asset_unknown"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_clear_tags",
@@ -1162,20 +1131,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_get_ids",
@@ -1219,20 +1175,7 @@
       ],
       "return_type": "Array",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_get_type",
@@ -1245,21 +1188,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence",
-        "asset_unknown"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_has_any_tag",
@@ -1282,19 +1211,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_has_tags",
@@ -1317,20 +1234,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "asset_remove_tags",
@@ -1353,20 +1257,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "audio_bus_clear_emitters",
@@ -1480,11 +1371,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "audio_mono",
-        "audio_stereo",
-        "audio_3d"
-      ]
+      "aliases": []
     },
     {
       "name": "audio_create_stream",
@@ -1799,9 +1686,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "audio_emitter_get_y"
-      ]
+      "aliases": []
     },
     {
       "name": "audio_emitter_pitch",
@@ -1919,17 +1804,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "audio_falloff_exponent_distance",
-        "audio_falloff_exponent_distance_clamped",
-        "audio_falloff_inverse_distance",
-        "audio_falloff_inverse_distance_clamped",
-        "audio_falloff_linear_distance",
-        "audio_falloff_linear_distance_clamped",
-        "audio_falloff_none",
-        "audio_falloff_exponent_distance_scaled",
-        "audio_falloff_inverse_distance_scaled"
-      ]
+      "aliases": []
     },
     {
       "name": "audio_free_buffer_sound",
@@ -3529,13 +3404,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "buffer_fixed",
-        "buffer_grow",
-        "buffer_wrap",
-        "buffer_fast",
-        "buffer_vbuffer"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_create_from_vertex_buffer",
@@ -3663,21 +3532,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "buffer_u8",
-        "buffer_s8",
-        "buffer_u16",
-        "buffer_s16",
-        "buffer_u32",
-        "buffer_s32",
-        "buffer_u64",
-        "buffer_f16",
-        "buffer_f32",
-        "buffer_f64",
-        "buffer_bool",
-        "buffer_string",
-        "buffer_text"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_get_address",
@@ -3739,9 +3594,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "buffer_surface_copy (Deprecated)"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_get_surface_depth",
@@ -3933,21 +3786,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "buffer_u8",
-        "buffer_s8",
-        "buffer_u16",
-        "buffer_s16",
-        "buffer_u32",
-        "buffer_s32",
-        "buffer_u64",
-        "buffer_f16",
-        "buffer_f32",
-        "buffer_f64",
-        "buffer_bool",
-        "buffer_string",
-        "buffer_text"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_poke",
@@ -3975,21 +3814,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "buffer_u8",
-        "buffer_s8",
-        "buffer_u16",
-        "buffer_s16",
-        "buffer_u32",
-        "buffer_s32",
-        "buffer_u64",
-        "buffer_f16",
-        "buffer_f32",
-        "buffer_f64",
-        "buffer_bool",
-        "buffer_string",
-        "buffer_text"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_read",
@@ -4007,21 +3832,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "buffer_u8",
-        "buffer_s8",
-        "buffer_u16",
-        "buffer_s16",
-        "buffer_u32",
-        "buffer_s32",
-        "buffer_u64",
-        "buffer_f16",
-        "buffer_f32",
-        "buffer_f64",
-        "buffer_bool",
-        "buffer_string",
-        "buffer_text"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_resize",
@@ -4136,11 +3947,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "buffer_seek_start",
-        "buffer_seek_relative",
-        "buffer_seek_end"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_set_surface",
@@ -4163,9 +3970,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "buffer_surface_copy (Deprecated)"
-      ]
+      "aliases": []
     },
     {
       "name": "buffer_set_surface_depth",
@@ -4278,21 +4083,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "buffer_u8",
-        "buffer_s8",
-        "buffer_u16",
-        "buffer_s16",
-        "buffer_u32",
-        "buffer_s32",
-        "buffer_u64",
-        "buffer_f16",
-        "buffer_f32",
-        "buffer_f64",
-        "buffer_bool",
-        "buffer_string",
-        "buffer_text"
-      ]
+      "aliases": []
     },
     {
       "name": "cache_directory",
@@ -6210,10 +6001,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "timezone_local",
-        "timezone_utc"
-      ]
+      "aliases": []
     },
     {
       "name": "date_get_week",
@@ -6489,10 +6277,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "timezone_local",
-        "timezone_utc"
-      ]
+      "aliases": []
     },
     {
       "name": "date_time_of",
@@ -7208,13 +6993,6 @@
       "aliases": []
     },
     {
-      "name": "depth",
-      "params": [],
-      "return_type": "Real",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "device_get_tilt_x",
       "params": [],
       "return_type": "Real",
@@ -7480,12 +7258,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "display_landscape",
-        "display_landscape_flipped",
-        "display_portrait",
-        "display_portrait_flipped"
-      ]
+      "aliases": []
     },
     {
       "name": "display_get_sleep_margin",
@@ -7556,9 +7329,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "display_aa"
-      ]
+      "aliases": []
     },
     {
       "name": "display_set_gui_maximise",
@@ -7632,12 +7403,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "tm_sleep",
-        "tm_countvsyncs",
-        "tm_systemtiming",
-        "tm_countvsyncs_winalt"
-      ]
+      "aliases": []
     },
     {
       "name": "display_set_ui_visibility",
@@ -8230,11 +7996,7 @@
       "params": [],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "fa_left",
-        "fa_center",
-        "fa_right"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_get_lighting",
@@ -8262,11 +8024,7 @@
       "params": [],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "fa_top",
-        "fa_middle",
-        "fa_bottom"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_getpixel",
@@ -8508,10 +8266,7 @@
       ],
       "return_type": "Array",
       "variadic": false,
-      "aliases": [
-        "lighttype_dir",
-        "lighttype_point"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_light_get_ambient",
@@ -8748,14 +8503,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "pr_pointlist",
-        "pr_linelist",
-        "pr_linestrip",
-        "pr_trianglelist",
-        "pr_trianglefan",
-        "pr_trianglestrip"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_primitive_begin_texture",
@@ -9116,11 +8864,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "fa_left",
-        "fa_center",
-        "fa_right"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_set_lighting",
@@ -9172,11 +8916,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "fa_top",
-        "fa_middle",
-        "fa_bottom"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_skeleton",
@@ -10757,12 +10497,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "tile_rotate",
-        "tile_mirror",
-        "tile_flip",
-        "tile_index_mask"
-      ]
+      "aliases": []
     },
     {
       "name": "draw_tilemap",
@@ -11001,14 +10736,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "ds_type_priority",
-        "ds_type_queue",
-        "ds_type_grid",
-        "ds_type_stack",
-        "ds_type_list",
-        "ds_type_map"
-      ]
+      "aliases": []
     },
     {
       "name": "ds_grid_add",
@@ -13689,20 +13417,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "ef_cloud",
-        "ef_ellipse",
-        "ef_explosion",
-        "ef_firework",
-        "ef_flare",
-        "ef_rain",
-        "ef_ring",
-        "ef_smoke",
-        "ef_smokeup",
-        "ef_snow",
-        "ef_spark",
-        "ef_star"
-      ]
+      "aliases": []
     },
     {
       "name": "effect_create_below",
@@ -13735,20 +13450,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "ef_cloud",
-        "ef_ellipse",
-        "ef_explosion",
-        "ef_firework",
-        "ef_flare",
-        "ef_rain",
-        "ef_ring",
-        "ef_smoke",
-        "ef_smokeup",
-        "ef_snow",
-        "ef_spark",
-        "ef_star"
-      ]
+      "aliases": []
     },
     {
       "name": "effect_create_depth",
@@ -13890,128 +13592,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "ev_create",
-        "ev_destroy",
-        "ev_cleanup",
-        "ev_step",
-        "ev_step_normal",
-        "ev_step_begin",
-        "ev_step_end",
-        "ev_alarm",
-        "ev_keyboard",
-        "ev_keypress",
-        "ev_keyrelease",
-        "ev_mouse",
-        "ev_left_button",
-        "ev_right_button",
-        "ev_middle_button",
-        "ev_no_button",
-        "ev_left_press",
-        "ev_right_press",
-        "ev_middle_press",
-        "ev_left_release",
-        "ev_right_release",
-        "ev_middle_release",
-        "ev_mouse_enter",
-        "ev_mouse_leave",
-        "ev_mouse_wheel_up",
-        "ev_mouse_wheel_down",
-        "ev_global_left_button",
-        "ev_global_right_button",
-        "ev_global_middle_button",
-        "ev_global_left_press",
-        "ev_global_right_press",
-        "ev_global_middle_press",
-        "ev_global_left_release",
-        "ev_global_right_release",
-        "ev_global_middle_release",
-        "ev_gesture",
-        "ev_gesture_tap",
-        "ev_gesture_double_tap",
-        "ev_gesture_drag_start",
-        "ev_gesture_dragging",
-        "ev_gesture_drag_end",
-        "ev_gesture_flick",
-        "ev_gesture_pinch_start",
-        "ev_gesture_pinch_in",
-        "ev_gesture_pinch_out",
-        "ev_gesture_pinch_end",
-        "ev_gesture_rotate_start",
-        "ev_gesture_rotating",
-        "ev_gesture_rotate_end",
-        "ev_global_gesture_tap",
-        "ev_global_gesture_double_tap",
-        "ev_global_gesture_drag_start",
-        "ev_global_gesture_dragging",
-        "ev_global_gesture_drag_end",
-        "ev_global_gesture_flick",
-        "ev_global_gesture_pinch_start",
-        "ev_global_gesture_pinch_in",
-        "ev_global_gesture_pinch_out",
-        "ev_global_gesture_pinch_end",
-        "ev_global_gesture_rotate_start",
-        "ev_global_gesture_rotating",
-        "ev_global_gesture_rotate_end",
-        "ev_collision",
-        "ev_other",
-        "ev_outside",
-        "ev_boundary",
-        "ev_game_start",
-        "ev_game_end",
-        "ev_room_start",
-        "ev_room_end",
-        "ev_no_more_lives",
-        "ev_no_more_health",
-        "ev_animation_end",
-        "ev_end_of_path",
-        "ev_close_button",
-        "ev_user",
-        "ev_draw",
-        "ev_draw_begin",
-        "ev_draw_end",
-        "ev_draw_pre",
-        "ev_draw_post",
-        "ev_gui",
-        "ev_gui_begin",
-        "ev_gui_end",
-        "ev_outside_view0",
-        "ev_outside_view1",
-        "ev_outside_view2",
-        "ev_outside_view3",
-        "ev_outside_view4",
-        "ev_outside_view5",
-        "ev_outside_view6",
-        "ev_outside_view7",
-        "ev_boundary_view0",
-        "ev_boundary_view1",
-        "ev_boundary_view2",
-        "ev_boundary_view3",
-        "ev_boundary_view4",
-        "ev_boundary_view5",
-        "ev_boundary_view6",
-        "ev_boundary_view7",
-        "ev_animation_update",
-        "ev_animation_event",
-        "ev_user0",
-        "ev_user1",
-        "ev_user2",
-        "ev_user3",
-        "ev_user4",
-        "ev_user5",
-        "ev_user6",
-        "ev_user7",
-        "ev_user8",
-        "ev_user9",
-        "ev_user10",
-        "ev_user11",
-        "ev_user12",
-        "ev_user13",
-        "ev_user14",
-        "ev_user15",
-        "ev_broadcast_message",
-        "ev_draw_normal"
-      ]
+      "aliases": []
     },
     {
       "name": "event_perform_async",
@@ -14029,27 +13610,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "ev_async_web_image_loaded",
-        "ev_async_web_image_load",
-        "ev_async_web_sound_load",
-        "ev_async_web_async",
-        "ev_async_dialog_async",
-        "ev_async_web_iap",
-        "ev_async_web_cloud",
-        "ev_async_web_networking",
-        "ev_async_web_steam",
-        "ev_async_social",
-        "ev_async_push_notification",
-        "ev_async_audio_recording",
-        "ev_async_audio_playback",
-        "ev_async_system_event",
-        "ev_async_message_event",
-        "ev_async_audio_playback_ended",
-        "ev_async_dialog",
-        "ev_async_web",
-        "ev_async_save_load"
-      ]
+      "aliases": []
     },
     {
       "name": "event_perform_object",
@@ -14079,20 +13640,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "ev_create",
-        "ev_destroy",
-        "ev_step",
-        "ev_alarm",
-        "ev_keyboard",
-        "ev_keypress",
-        "ev_keyrelease",
-        "ev_mouse",
-        "ev_collision",
-        "ev_other",
-        "ev_draw",
-        "ev_gesture"
-      ]
+      "aliases": []
     },
     {
       "name": "event_user",
@@ -14270,12 +13818,7 @@
       ],
       "return_type": "Unknown",
       "variadic": true,
-      "aliases": [
-        "dll_cdecl",
-        "dll_stdcall",
-        "ty_real",
-        "ty_string"
-      ]
+      "aliases": []
     },
     {
       "name": "external_free",
@@ -14306,14 +13849,7 @@
       ],
       "return_type": "Bool",
       "variadic": false,
-      "aliases": [
-        "fa_readonly",
-        "fa_hidden",
-        "fa_sysfile",
-        "fa_volumeid",
-        "fa_directory",
-        "fa_archive"
-      ]
+      "aliases": []
     },
     {
       "name": "file_bin_close",
@@ -14501,15 +14037,7 @@
       ],
       "return_type": "String",
       "variadic": false,
-      "aliases": [
-        "fa_readonly",
-        "fa_hidden",
-        "fa_sysfile",
-        "fa_volumeid",
-        "fa_directory",
-        "fa_archive",
-        "fa_none"
-      ]
+      "aliases": []
     },
     {
       "name": "file_find_next",
@@ -16656,10 +16184,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "gamespeed_fps",
-        "gamespeed_microseconds"
-      ]
+      "aliases": []
     },
     {
       "name": "game_id",
@@ -16757,10 +16282,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "gamespeed_fps",
-        "gamespeed_microseconds"
-      ]
+      "aliases": []
     },
     {
       "name": "gamepad_axis_count",
@@ -17746,150 +17268,49 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bm_normal",
-        "bm_add",
-        "bm_subtract",
-        "bm_max"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_dest",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_destalpha",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_ext",
       "params": [],
       "return_type": "Array",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_ext_sepalpha",
       "params": [],
       "return_type": "Array",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_src",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_blendmode_srcalpha",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_colourwriteenable",
@@ -17905,11 +17326,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "cull_noculling",
-        "cull_clockwise",
-        "cull_counterclockwise"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_depth",
@@ -18087,11 +17504,7 @@
       "params": [],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "mip_off",
-        "mip_on",
-        "mip_markedonly"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_tex_mip_enable_ext",
@@ -18104,22 +17517,14 @@
       ],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "mip_off",
-        "mip_on",
-        "mip_markedonly"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_tex_mip_filter",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "tf_point",
-        "tf_linear",
-        "tf_anisotropic"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_tex_mip_filter_ext",
@@ -18132,11 +17537,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "tf_point",
-        "tf_linear",
-        "tf_anisotropic"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_texfilter",
@@ -18183,16 +17584,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "cmpfunc_never",
-        "cmpfunc_less",
-        "cmpfunc_equal",
-        "cmpfunc_lessequal",
-        "cmpfunc_greater",
-        "cmpfunc_notequal",
-        "cmpfunc_greaterequal",
-        "cmpfunc_always"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_get_ztestenable",
@@ -18272,13 +17664,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bm_eq_add",
-        "bm_eq_subtract",
-        "bm_eq_reverse_subtract",
-        "bm_eq_min",
-        "bm_eq_max"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_blendequation_sepalpha",
@@ -18296,13 +17682,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bm_eq_add",
-        "bm_eq_subtract",
-        "bm_eq_reverse_subtract",
-        "bm_eq_min",
-        "bm_eq_max"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_blendmode",
@@ -18315,14 +17695,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bm_normal",
-        "bm_add",
-        "bm_subtract",
-        "bm_reverse_subtract",
-        "bm_min",
-        "bm_max"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_blendmode_ext",
@@ -18340,23 +17713,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_blendmode_ext_sepalpha",
@@ -18384,23 +17741,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bm_zero",
-        "bm_one",
-        "bm_src_colour",
-        "bm_inv_src_colour",
-        "bm_src_alpha",
-        "bm_inv_src_alpha",
-        "bm_dest_alpha",
-        "bm_inv_dest_alpha",
-        "bm_dest_colour",
-        "bm_inv_dest_colour",
-        "bm_src_alpha_sat",
-        "bm_src_color",
-        "bm_inv_src_color",
-        "bm_dest_color",
-        "bm_inv_dest_colour"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_colourwriteenable",
@@ -18443,11 +17784,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "cull_noculling",
-        "cull_clockwise",
-        "cull_counterclockwise"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_depth",
@@ -18783,11 +18120,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "mip_off",
-        "mip_on",
-        "mip_markedonly"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_tex_mip_enable_ext",
@@ -18805,11 +18138,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "mip_off",
-        "mip_on",
-        "mip_markedonly"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_tex_mip_filter",
@@ -18822,11 +18151,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "tf_point",
-        "tf_linear",
-        "tf_anisotropic"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_tex_mip_filter_ext",
@@ -18844,11 +18169,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "tf_point",
-        "tf_linear",
-        "tf_anisotropic"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_texfilter",
@@ -18931,16 +18252,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "cmpfunc_never",
-        "cmpfunc_less",
-        "cmpfunc_equal",
-        "cmpfunc_lessequal",
-        "cmpfunc_greater",
-        "cmpfunc_notequal",
-        "cmpfunc_greaterequal",
-        "cmpfunc_always"
-      ]
+      "aliases": []
     },
     {
       "name": "gpu_set_ztestenable",
@@ -19212,13 +18524,6 @@
       "aliases": []
     },
     {
-      "name": "id",
-      "params": [],
-      "return_type": "Instance",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "image_alpha",
       "params": [],
       "return_type": "Real",
@@ -19229,13 +18534,6 @@
       "name": "image_angle",
       "params": [],
       "return_type": "Real",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "image_blend",
-      "params": [],
-      "return_type": "Constant",
       "variadic": false,
       "aliases": []
     },
@@ -20867,9 +20165,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "layer_background_change"
-      ]
+      "aliases": []
     },
     {
       "name": "layer_background_stretch",
@@ -21173,17 +20469,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "layerelementtype_background",
-        "layerelementtype_instance",
-        "layerelementtype_tilemap",
-        "layerelementtype_sprite",
-        "layerelementtype_particlesystem",
-        "layerelementtype_tile",
-        "layerelementtype_sequence",
-        "layerelementtype_undefined",
-        "layerelementtype_oldtilemap"
-      ]
+      "aliases": []
     },
     {
       "name": "layer_get_flexpanel_node",
@@ -21757,9 +21043,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "layer_sequence_y"
-      ]
+      "aliases": []
     },
     {
       "name": "layer_sequence_create",
@@ -21979,10 +21263,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "seq_dir_right",
-        "seq_dir_left"
-      ]
+      "aliases": []
     },
     {
       "name": "layer_sequence_headpos",
@@ -23705,13 +22986,6 @@
       "aliases": []
     },
     {
-      "name": "mask_index",
-      "params": [],
-      "return_type": "Asset",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "math_get_epsilon",
       "params": [],
       "return_type": "Real",
@@ -23969,11 +23243,7 @@
       ],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "matrix_view",
-        "matrix_projection",
-        "matrix_world"
-      ]
+      "aliases": []
     },
     {
       "name": "matrix_inverse",
@@ -24032,11 +23302,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "matrix_view",
-        "matrix_projection",
-        "matrix_world"
-      ]
+      "aliases": []
     },
     {
       "name": "matrix_stack_clear",
@@ -25380,12 +24646,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "network_socket_tcp",
-        "network_socket_udp",
-        "network_socket_ws",
-        "network_socket_bluetooth"
-      ]
+      "aliases": []
     },
     {
       "name": "network_create_server_raw",
@@ -25408,11 +24669,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "network_socket_tcp",
-        "network_socket_udp",
-        "network_socket_ws"
-      ]
+      "aliases": []
     },
     {
       "name": "network_create_socket",
@@ -25425,12 +24682,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "network_socket_tcp",
-        "network_socket_udp",
-        "network_socket_ws",
-        "network_socket_wss"
-      ]
+      "aliases": []
     },
     {
       "name": "network_create_socket_ext",
@@ -25448,11 +24700,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "network_socket_tcp",
-        "network_socket_udp",
-        "network_socket_ws"
-      ]
+      "aliases": []
     },
     {
       "name": "network_destroy",
@@ -25557,10 +24805,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "network_send_binary",
-        "network_send_text"
-      ]
+      "aliases": []
     },
     {
       "name": "network_send_udp",
@@ -25649,15 +24894,7 @@
       ],
       "return_type": "String",
       "variadic": false,
-      "aliases": [
-        "network_config_connect_timeout",
-        "network_config_use_non_blocking_socket",
-        "network_config_enable_reliable_udp",
-        "network_config_disable_reliable_udp",
-        "network_config_avoid_time_wait",
-        "network_config_enable_multicast",
-        "network_config_disable_multicast"
-      ]
+      "aliases": []
     },
     {
       "name": "network_set_timeout",
@@ -25800,13 +25037,6 @@
       "aliases": []
     },
     {
-      "name": "object_index",
-      "params": [],
-      "return_type": "Instance",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "object_is_ancestor",
       "params": [
         {
@@ -25939,20 +25169,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "browser_not_a_browser",
-        "browser_unknown",
-        "browser_ie",
-        "browser_ie_mobile",
-        "browser_firefox",
-        "browser_chrome",
-        "browser_safari",
-        "browser_safari_mobile",
-        "browser_opera",
-        "browser_tizen",
-        "browser_windows_store",
-        "browser_edge"
-      ]
+      "aliases": []
     },
     {
       "name": "os_check_permission",
@@ -25965,29 +25182,14 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "os_permission_granted",
-        "os_permission_denied",
-        "os_permission_denied_dont_request"
-      ]
+      "aliases": []
     },
     {
       "name": "os_device",
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "device_ios_ipad",
-        "device_ios_ipad_retina",
-        "device_ios_iphone6",
-        "device_ios_iphone6plus",
-        "device_ios_iphone5",
-        "device_ios_iphone",
-        "device_ios_iphone_retina",
-        "device_emulator",
-        "device_tablet",
-        "device_ios_unknown"
-      ]
+      "aliases": []
     },
     {
       "name": "os_get_config",
@@ -26028,13 +25230,7 @@
       ],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "network_connect_none",
-        "network_connect_blocking",
-        "network_connect_nonblocking",
-        "network_connect_active",
-        "network_connect_passive"
-      ]
+      "aliases": []
     },
     {
       "name": "os_is_paused",
@@ -26080,10 +25276,7 @@
       ],
       "return_type": "Void",
       "variadic": true,
-      "aliases": [
-        "os_permission_granted",
-        "os_permission_denied"
-      ]
+      "aliases": []
     },
     {
       "name": "os_set_orientation_lock",
@@ -26108,24 +25301,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "os_windows",
-        "os_uwp",
-        "os_linux",
-        "os_macosx",
-        "os_ios",
-        "os_tvos",
-        "os_android",
-        "os_ps4",
-        "os_xboxone",
-        "os_switch",
-        "os_unknown",
-        "os_ps5",
-        "os_xboxseriesxs",
-        "os_gdk",
-        "os_gxgames",
-        "os_operagx"
-      ]
+      "aliases": []
     },
     {
       "name": "os_version",
@@ -26391,15 +25567,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "ps_shape_rectangle",
-        "ps_shape_ellipse",
-        "ps_shape_diamond",
-        "ps_shape_line",
-        "ps_distr_linear",
-        "ps_distr_gaussian",
-        "ps_distr_invgaussian"
-      ]
+      "aliases": []
     },
     {
       "name": "part_emitter_relative",
@@ -27382,22 +26550,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "pt_shape_pixel",
-        "pt_shape_disk",
-        "pt_shape_square",
-        "pt_shape_line",
-        "pt_shape_star",
-        "pt_shape_circle",
-        "pt_shape_ring",
-        "pt_shape_sphere",
-        "pt_shape_flare",
-        "pt_shape_spark",
-        "pt_shape_explosion",
-        "pt_shape_cloud",
-        "pt_shape_smoke",
-        "pt_shape_snow"
-      ]
+      "aliases": []
     },
     {
       "name": "part_type_size",
@@ -27655,10 +26808,7 @@
       ],
       "return_type": "Unknown",
       "variadic": false,
-      "aliases": [
-        "ps_mode_stream",
-        "ps_mode_burst"
-      ]
+      "aliases": []
     },
     {
       "name": "path_add",
@@ -27825,13 +26975,6 @@
       "name": "path_end",
       "params": [],
       "return_type": "Void",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "path_endaction",
-      "params": [],
-      "return_type": "Constant",
       "variadic": false,
       "aliases": []
     },
@@ -28044,13 +27187,6 @@
         }
       ],
       "return_type": "Real",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "path_index",
-      "params": [],
-      "return_type": "Asset",
       "variadic": false,
       "aliases": []
     },
@@ -28291,18 +27427,6 @@
         }
       ],
       "return_type": "Void",
-      "variadic": false,
-      "aliases": [
-        "path_action_stop",
-        "path_action_restart",
-        "path_action_continue",
-        "path_action_reverse"
-      ]
-    },
-    {
-      "name": "persistent",
-      "params": [],
-      "return_type": "Bool",
       "variadic": false,
       "aliases": []
     },
@@ -29690,18 +28814,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "phy_particle_flag_water",
-        "phy_particle_flag_zombie",
-        "phy_particle_flag_wall",
-        "phy_particle_flag_spring",
-        "phy_particle_flag_elastic",
-        "phy_particle_flag_viscous",
-        "phy_particle_flag_powder",
-        "phy_particle_flag_tensile",
-        "phy_particle_flag_colourmixing",
-        "phy_particle_flag_colormixing"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_delete",
@@ -29884,14 +28997,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_data_flag_typeflags",
-        "phy_particle_data_flag_position",
-        "phy_particle_data_flag_velocity",
-        "phy_particle_data_flag_colour",
-        "phy_particle_data_flag_category",
-        "phy_particle_data_flag_color"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_get_data_particle",
@@ -29914,14 +29020,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_data_flag_typeflags",
-        "phy_particle_data_flag_position",
-        "phy_particle_data_flag_velocity",
-        "phy_particle_data_flag_colour",
-        "phy_particle_data_flag_category",
-        "phy_particle_data_flag_color"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_get_density",
@@ -30048,10 +29147,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_group_flag_solid",
-        "phy_particle_group_flag_rigid"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_group_box",
@@ -30190,14 +29286,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_data_flag_typeflags",
-        "phy_particle_data_flag_position",
-        "phy_particle_data_flag_velocity",
-        "phy_particle_data_flag_colour",
-        "phy_particle_data_flag_category",
-        "phy_particle_data_flag_color"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_group_get_inertia",
@@ -30318,18 +29407,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_flag_water",
-        "phy_particle_flag_zombie",
-        "phy_particle_flag_wall",
-        "phy_particle_flag_spring",
-        "phy_particle_flag_elastic",
-        "phy_particle_flag_viscous",
-        "phy_particle_flag_powder",
-        "phy_particle_flag_tensile",
-        "phy_particle_flag_colourmixing",
-        "phy_particle_flag_colormixing"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_set_damping",
@@ -30373,18 +29451,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "phy_particle_flag_water",
-        "phy_particle_flag_zombie",
-        "phy_particle_flag_wall",
-        "phy_particle_flag_spring",
-        "phy_particle_flag_elastic",
-        "phy_particle_flag_viscous",
-        "phy_particle_flag_powder",
-        "phy_particle_flag_tensile",
-        "phy_particle_flag_colourmixing",
-        "phy_particle_flag_colormixing"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_set_gravity_scale",
@@ -30415,10 +29482,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_particle_group_flag_solid",
-        "phy_particle_group_flag_rigid"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_particle_set_max_count",
@@ -30626,15 +29690,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "phy_debug_render_aabb",
-        "phy_debug_render_collision_pairs",
-        "phy_debug_render_coms",
-        "phy_debug_render_core_shapes",
-        "phy_debug_render_joints",
-        "phy_debug_render_obb",
-        "phy_debug_render_shapes"
-      ]
+      "aliases": []
     },
     {
       "name": "physics_world_gravity",
@@ -33684,13 +32740,6 @@
       "aliases": []
     },
     {
-      "name": "solid",
-      "params": [],
-      "return_type": "Bool",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "speed",
       "params": [],
       "return_type": "Real",
@@ -33794,14 +32843,7 @@
       ],
       "return_type": "Asset",
       "variadic": false,
-      "aliases": [
-        "sprite_add_ext_error_unknown",
-        "sprite_add_ext_error_cancelled",
-        "sprite_add_ext_error_spritenotfound",
-        "sprite_add_ext_error_loadfailed",
-        "sprite_add_ext_error_decompressfailed",
-        "sprite_add_ext_error_setupfailed"
-      ]
+      "aliases": []
     },
     {
       "name": "sprite_add_from_surface",
@@ -33920,13 +32962,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "bboxkind_precise",
-        "bboxkind_diamond",
-        "bboxkind_ellipse",
-        "bboxkind_rectangular",
-        "bboxkind_spine"
-      ]
+      "aliases": []
     },
     {
       "name": "sprite_create_from_surface",
@@ -34083,11 +33119,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "bboxmode_automatic",
-        "bboxmode_fullimage",
-        "bboxmode_manual"
-      ]
+      "aliases": []
     },
     {
       "name": "sprite_get_bbox_right",
@@ -34227,10 +33259,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "spritespeed_framespersecond",
-        "spritespeed_framespergameframe"
-      ]
+      "aliases": []
     },
     {
       "name": "sprite_get_texture",
@@ -34329,13 +33358,6 @@
       "name": "sprite_height",
       "params": [],
       "return_type": "Real",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "sprite_index",
-      "params": [],
-      "return_type": "Asset",
       "variadic": false,
       "aliases": []
     },
@@ -35844,16 +34866,7 @@
       ],
       "return_type": "Id",
       "variadic": false,
-      "aliases": [
-        "surface_rgba8unorm",
-        "surface_r16float",
-        "surface_r32float",
-        "surface_rgba4unorm",
-        "surface_r8unorm",
-        "surface_rg8unorm",
-        "surface_rgba16float",
-        "surface_rgba32float"
-      ]
+      "aliases": []
     },
     {
       "name": "surface_create_ext",
@@ -36226,20 +35239,7 @@
       ],
       "return_type": "Array",
       "variadic": false,
-      "aliases": [
-        "asset_object",
-        "asset_sprite",
-        "asset_sound",
-        "asset_room",
-        "asset_tiles",
-        "asset_path",
-        "asset_script",
-        "asset_font",
-        "asset_timeline",
-        "asset_shader",
-        "asset_animationcurve",
-        "asset_sequence"
-      ]
+      "aliases": []
     },
     {
       "name": "tag_get_assets",
@@ -36515,12 +35515,7 @@
       ],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "texturegroup_status_unloaded",
-        "texturegroup_status_loading",
-        "texturegroup_status_loaded",
-        "texturegroup_status_fetched"
-      ]
+      "aliases": []
     },
     {
       "name": "texturegroup_get_textures",
@@ -37053,12 +36048,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "tile_rotate",
-        "tile_mirror",
-        "tile_flip",
-        "tile_index_mask"
-      ]
+      "aliases": []
     },
     {
       "name": "tilemap_set_height",
@@ -37094,12 +36084,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "tile_rotate",
-        "tile_mirror",
-        "tile_flip",
-        "tile_index_mask"
-      ]
+      "aliases": []
     },
     {
       "name": "tilemap_set_width",
@@ -37597,20 +36582,6 @@
       "aliases": []
     },
     {
-      "name": "timeline_index",
-      "params": [],
-      "return_type": "Asset",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "timeline_loop",
-      "params": [],
-      "return_type": "Bool",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "timeline_max_moment",
       "params": [
         {
@@ -37668,13 +36639,6 @@
       "name": "timeline_position",
       "params": [],
       "return_type": "Real",
-      "variadic": false,
-      "aliases": []
-    },
-    {
-      "name": "timeline_running",
-      "params": [],
-      "return_type": "Bool",
       "variadic": false,
       "aliases": []
     },
@@ -38306,25 +37270,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "vertex_type_float1",
-        "vertex_type_float2",
-        "vertex_type_float3",
-        "vertex_type_float4",
-        "vertex_type_colour",
-        "vertex_type_ubyte4",
-        "vertex_usage_position",
-        "vertex_usage_colour",
-        "vertex_usage_normal",
-        "vertex_usage_textcoord",
-        "vertex_usage_blendweight",
-        "vertex_usage_blendindices",
-        "vertex_usage_depth",
-        "vertex_usage_tangent",
-        "vertex_usage_binormal",
-        "vertex_usage_fog",
-        "vertex_usage_sample"
-      ]
+      "aliases": []
     },
     {
       "name": "vertex_format_add_normal",
@@ -38546,13 +37492,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "pr_pointlist",
-        "pr_linelist",
-        "pr_linestrip",
-        "pr_trianglelist",
-        "pr_trianglestrip"
-      ]
+      "aliases": []
     },
     {
       "name": "vertex_submit_ext",
@@ -38748,10 +37688,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "video_format_rgba",
-        "video_format_yuv"
-      ]
+      "aliases": []
     },
     {
       "name": "video_get_position",
@@ -38765,12 +37702,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "video_status_closed",
-        "video_status_preparing",
-        "video_status_playing",
-        "video_status_paused"
-      ]
+      "aliases": []
     },
     {
       "name": "video_get_volume",
@@ -39120,13 +38052,6 @@
       "aliases": []
     },
     {
-      "name": "visible",
-      "params": [],
-      "return_type": "Bool",
-      "variadic": false,
-      "aliases": []
-    },
-    {
       "name": "vspeed",
       "params": [],
       "return_type": "Real",
@@ -39270,23 +38195,7 @@
       "params": [],
       "return_type": "Constant",
       "variadic": false,
-      "aliases": [
-        "cr_none",
-        "cr_default",
-        "cr_arrow",
-        "cr_cross",
-        "cr_beam",
-        "cr_size_nesw",
-        "cr_size_ns",
-        "cr_size_nwse",
-        "cr_size_we",
-        "cr_uparrow",
-        "cr_hourglass",
-        "cr_drag",
-        "cr_appstart",
-        "cr_handpoint",
-        "cr_size_all"
-      ]
+      "aliases": []
     },
     {
       "name": "window_get_fullscreen",
@@ -39504,23 +38413,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "cr_none",
-        "cr_default",
-        "cr_arrow",
-        "cr_cross",
-        "cr_beam",
-        "cr_size_nesw",
-        "cr_size_ns",
-        "cr_size_nwse",
-        "cr_size_we",
-        "cr_uparrow",
-        "cr_hourglass",
-        "cr_drag",
-        "cr_appstart",
-        "cr_handpoint",
-        "cr_size_all"
-      ]
+      "aliases": []
     },
     {
       "name": "window_set_fullscreen",
@@ -39710,9 +38603,7 @@
       "params": [],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "achievement_load_friends"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_achievement_load_leaderboard",
@@ -39740,21 +38631,14 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "achievement_load_leaderboard",
-        "achievement_leaderboard_info",
-        "achievement_filter_friends_only",
-        "achievement_filter_all_players"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_achievement_show_achievements",
       "params": [],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "achievement_show_achievements"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_read_player_leaderboard",
@@ -39782,14 +38666,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "achievement_filter_all_players",
-        "achievement_filter_friends_only",
-        "achievement_filter_favorites_only",
-        "achievement_filter_friends_alt",
-        "achievement_filter_favorites_alt",
-        "achievement_leaderboard_info"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_stats_add_user",
@@ -39802,9 +38679,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "achievement_stat_event"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_stats_flush_user",
@@ -39822,9 +38697,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "achievement_stat_event"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_stats_get_leaderboard",
@@ -39862,9 +38735,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "achievement_stat_event"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_stats_get_social_leaderboard",
@@ -39902,9 +38773,7 @@
       ],
       "return_type": "Void",
       "variadic": false,
-      "aliases": [
-        "achievement_stat_event"
-      ]
+      "aliases": []
     },
     {
       "name": "xboxlive_stats_remove_user",
@@ -39917,9 +38786,7 @@
       ],
       "return_type": "Real",
       "variadic": false,
-      "aliases": [
-        "achievement_stat_event"
-      ]
+      "aliases": []
     },
     {
       "name": "xprevious",

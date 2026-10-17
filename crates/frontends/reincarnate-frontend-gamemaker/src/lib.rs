@@ -120,30 +120,7 @@ impl Frontend for GameMakerFrontend {
         let rt_type_id = mb.intern_type("GameRuntime");
         let rt_ty = Type::Instance(rt_type_id);
 
-        // Populate extern sigs from the GML builtin signature table.
-        for (name, sig, aliases) in builtins_generated::gml_builtins() {
-            let fid = mb.register_runtime(name.to_string(), sig);
-            for alias in aliases {
-                mb.module_mut().register_alias(*alias, fid);
-            }
-        }
-
-        // Inject `_rt: GameRuntime` as param 0 on every stateful runtime stub.
-        // Stateful funcs are those that the runtime marks `stateful: true` in
-        // runtime.json minus those that already have IR bodies in
-        // runtime_bodies.rs (those bodies use the original signature and would
-        // misalign on inlining if _rt were prepended).  Backends see the _rt
-        // param 0 and lower calls as `arg0.fname(rest_args)` — replacing the
-        // earlier `rewrite_stateful_calls` AST hack.
-        mb.module_mut().runtime_type_id = Some(rt_type_id);
-        for name in stateful_funs::STATEFUL_RUNTIME_FUNS.iter() {
-            if let Some(&fid) = mb.runtime_registry().get(*name) {
-                mb.module_mut().functions[fid]
-                    .sig
-                    .params
-                    .insert(0, rt_ty.clone());
-            }
-        }
+        register_gml_builtins(&mut mb, rt_type_id)?;
 
         // Register GML syscall intrinsics as plain runtime functions.
         // Functions this frontend declares as lowered by the backend; see `refuse`.
@@ -1457,6 +1434,37 @@ fn build_asset_ref_names(
     }
 
     Ok(map)
+}
+
+/// Register every GML builtin (and its aliases) as a bodyless runtime stub, and
+/// inject `_rt: GameRuntime` as param 0 of every stateful runtime function.
+///
+/// Stateful functions are those in [`stateful_funs::STATEFUL_RUNTIME_FUNS`]: the
+/// runtime marks them `stateful: true` in runtime.json, and they have no IR body
+/// (a body uses the original signature and would misalign on inlining if `_rt`
+/// were prepended). Backends see the `_rt` param 0 and lower calls as
+/// `arg0.fname(rest_args)`. Every spelling of a function shares one `FuncId`,
+/// so the parameter is injected once per function, not once per spelling.
+fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(), CoreError> {
+    for (name, sig, aliases) in builtins_generated::gml_builtins() {
+        let fid = mb.register_runtime(name.to_string(), sig);
+        for alias in aliases {
+            mb.module_mut().register_alias(*alias, fid)?;
+        }
+    }
+
+    mb.module_mut().runtime_type_id = Some(rt_type_id);
+    let stateful: HashSet<FuncId> = stateful_funs::STATEFUL_RUNTIME_FUNS
+        .iter()
+        .filter_map(|name| mb.runtime_registry().get(*name).copied())
+        .collect();
+    for fid in stateful {
+        mb.module_mut().functions[fid]
+            .sig
+            .params
+            .insert(0, Type::Instance(rt_type_id));
+    }
+    Ok(())
 }
 
 /// Whether `name` is a FUNC-chunk function with no definition anywhere in the

@@ -173,8 +173,67 @@ fn extract_aliases(content: &str, canonical: &str) -> Vec<String> {
         .split(',')
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s != canonical)
-        .collect()
+        .filter(|s| is_same_function_spelling(s, canonical))
+        .fold(Vec::new(), |mut acc, s| {
+            if !acc.contains(&s) {
+                acc.push(s);
+            }
+            acc
+        })
 }
+
+/// Whether `alias`, taken from a page's `rh-index-keywords`, names the same
+/// function as `canonical`.
+///
+/// The keywords list everything the page documents or relates to: the
+/// constants the function takes (`fa_left`, `bm_add`), its getter/setter
+/// counterpart, sibling functions, and the page's own deprecation marker.
+/// None of those are names for this function. The manual's evidence that two
+/// names are one function is only: the same word in British and American
+/// spelling (`colour`/`color`, `normalised`/`normalized`, `maximise`/`maximize`),
+/// the same words with and without an underscore in `tex_filter`/`tex_repeat`,
+/// and the `variable_` prefix on the struct functions (the page file is
+/// `variable_struct_get.htm`). Everything else is dropped, so a call to it
+/// refuses instead of resolving to a different function.
+fn is_same_function_spelling(alias: &str, canonical: &str) -> bool {
+    fn american(s: &str) -> String {
+        s.replace("colour", "color")
+            .replace("normalised", "normalized")
+            .replace("maximise", "maximize")
+            .replace("texfilter", "tex_filter")
+            .replace("texrepeat", "tex_repeat")
+    }
+    if american(alias) == american(canonical) {
+        return true;
+    }
+    canonical
+        .strip_prefix("struct_")
+        .is_some_and(|rest| alias == format!("variable_struct_{rest}"))
+}
+
+/// Built-in instance variables whose GML type the manual states only for
+/// current GameMaker (Boolean, asset and instance handles, colour and
+/// path-action constants, an integer-truncated depth, an alarm array), while
+/// the data file does not establish which of those holds for the bytecode
+/// versions it can contain (before 2.3 an instance or asset handle is a plain
+/// number and a Boolean is a Real). They get no entry in the table.
+const UNPROVEN_INSTANCE_VARIABLES: &[&str] = &[
+    "alarm",
+    "depth",
+    "id",
+    "image_blend",
+    "mask_index",
+    "object_index",
+    "path_endaction",
+    "path_index",
+    "persistent",
+    "solid",
+    "sprite_index",
+    "timeline_index",
+    "timeline_loop",
+    "timeline_running",
+    "visible",
+];
 
 /// Parse one `.htm` file. Returns `None` if it is not a function page.
 fn parse_page(path: &Path) -> Result<Option<GmlFunction>> {
@@ -196,6 +255,15 @@ fn parse_page(path: &Path) -> Result<Option<GmlFunction>> {
         Some(el) => el.text().collect::<String>().trim().to_owned(),
         None => return Ok(None),
     };
+
+    // These pages document instance variables, not functions (`depth()` is not
+    // GML), and the type they state is not established for the data files this
+    // table serves. A signature cannot be left untyped (an unresolved return
+    // type on a registered function is reported for every program), so there is
+    // none: the variable is read as an instance field, typed by inference.
+    if UNPROVEN_INSTANCE_VARIABLES.contains(&name.as_str()) {
+        return Ok(None);
+    }
 
     // Skip if name is the template placeholder "title" (RoboHelp pages where the
     // data-field="title" span was never substituted with the actual function name).

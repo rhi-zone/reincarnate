@@ -180,12 +180,6 @@
       ],
       "returns": "string"
     },
-    "_typeof": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "string"
-    },
     "abs": {
       "params": [
         "number"
@@ -220,17 +214,6 @@
       ],
       "returns": "void"
     },
-    "action_create_object_random": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "action_end_game": {
       "params": [],
       "returns": "void"
@@ -240,20 +223,6 @@
         "number"
       ],
       "returns": "unknown"
-    },
-    "action_if_health": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "action_if_life": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
     },
     "action_if_variable": {
       "params": [
@@ -275,37 +244,13 @@
       ],
       "returns": "void"
     },
-    "action_inherited": {
-      "params": [],
-      "returns": "void"
-    },
     "action_kill_object": {
       "params": [],
-      "returns": "void"
-    },
-    "action_message": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "action_move": {
-      "params": [
-        "string",
-        "number"
-      ],
       "returns": "void"
     },
     "action_move_point": {
       "params": [
         "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "action_move_random": {
-      "params": [
         "number",
         "number"
       ],
@@ -318,14 +263,6 @@
     "action_move_to": {
       "params": [
         "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "action_replace_sprite": {
-      "params": [
-        "number",
-        "string",
         "number"
       ],
       "returns": "void"
@@ -362,19 +299,7 @@
       ],
       "returns": "void"
     },
-    "action_set_health": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "action_set_hspeed": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "action_set_life": {
       "params": [
         "number"
       ],
@@ -383,18 +308,6 @@
     "action_set_motion": {
       "params": [
         "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "action_set_relative": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "action_set_score": {
-      "params": [
         "number"
       ],
       "returns": "void"
@@ -411,38 +324,11 @@
       ],
       "returns": "void"
     },
-    "action_sleep": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "action_sprite_set": {
       "params": [
         "number",
         "number",
         "number"
-      ],
-      "returns": "void"
-    },
-    "action_wrap": {
-      "params": [
-        "boolean",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "action_bounce": {
-      "params": [
-        "boolean",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "action_change_object": {
-      "params": [
-        "number",
-        "boolean"
       ],
       "returns": "void"
     },
@@ -495,24 +381,6 @@
       ],
       "returns": "void"
     },
-    "action_path": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "achievement_load_leaderboard": {
-      "params": [
-        "string",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "alarm_get": {
       "params": [
         "int"
@@ -532,18 +400,6 @@
         "number"
       ],
       "returns": "number"
-    },
-    "application_surface_draw_enable": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "application_surface_enable": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
     },
     "approach": {
       "params": [
@@ -712,38 +568,11 @@
       ],
       "returns": "void"
     },
-    "asset_get_index": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
     "asset_get_type": {
       "params": [
         "string"
       ],
       "returns": "number"
-    },
-    "asset_get_tags": {
-      "params": [
-        "unknown",
-        "int"
-      ],
-      "returns": "unknown"
-    },
-    "asset_has_tags": {
-      "params": [
-        "number",
-        "unknown",
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
-    "audio_channel_num": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
     },
     "audio_emitter_create": {
       "params": [],
@@ -797,44 +626,6 @@
       ],
       "returns": "number"
     },
-    "audio_emitter_gain": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_emitter_pitch": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "audio_get_name": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "audio_group_is_loaded": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "audio_group_load": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "audio_group_set_gain": {
       "params": [
         "number",
@@ -844,12 +635,6 @@
       "returns": "void"
     },
     "audio_group_stop_all": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_group_unload": {
       "params": [
         "number"
       ],
@@ -974,58 +759,6 @@
     "audio_stop_sound": {
       "params": [
         "int"
-      ],
-      "returns": "void"
-    },
-    "background_add": {
-      "params": [
-        "string",
-        "boolean",
-        "boolean"
-      ],
-      "returns": "number"
-    },
-    "background_get_height": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "background_get_width": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "background_replace": {
-      "params": [
-        "number",
-        "string",
-        "boolean",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "background_save": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "buffer_async_group_begin": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "buffer_async_group_end": {
-      "returns": "int"
-    },
-    "buffer_async_group_option": {
-      "params": [
-        "string",
-        "unknown"
       ],
       "returns": "void"
     },
@@ -1230,12 +963,6 @@
     "choose": {
       "returns": "unknown"
     },
-    "chr": {
-      "params": [
-        "int"
-      ],
-      "returns": "string"
-    },
     "clamp": {
       "params": [
         "number",
@@ -1366,42 +1093,6 @@
       ],
       "returns": "int"
     },
-    "color_get_blue": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
-    "color_get_green": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
-    "color_get_hue": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "color_get_red": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
-    "color_get_saturation": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "color_get_value": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
     "colour_get_blue": {
       "params": [
         "int"
@@ -1414,25 +1105,7 @@
       ],
       "returns": "int"
     },
-    "colour_get_hue": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
     "colour_get_red": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
-    "colour_get_saturation": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "colour_get_value": {
       "params": [
         "int"
       ],
@@ -1469,20 +1142,6 @@
       ],
       "returns": "number"
     },
-    "d3d_model_load": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "boolean"
-    },
-    "d3d_model_save": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "boolean"
-    },
     "date_current_date": {
       "params": [],
       "returns": "number"
@@ -1507,18 +1166,6 @@
       ],
       "returns": "number"
     },
-    "directory_create": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "directory_exists": {
-      "params": [
-        "string"
-      ],
-      "returns": "boolean"
-    },
     "display_get_gui_height": {
       "params": [],
       "returns": "number"
@@ -1535,29 +1182,6 @@
       "params": [],
       "returns": "number"
     },
-    "display_reset": {
-      "params": [
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "display_set_gui_maximize": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "display_set_gui_size": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "distance_to_object": {
       "params": [
         "classref"
@@ -1570,61 +1194,6 @@
         "number"
       ],
       "returns": "number"
-    },
-    "draw_background": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_background_ext": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_background_part_ext": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_background_stretched": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_background_tiled": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
     },
     "draw_circle": {
       "params": [
@@ -1681,17 +1250,8 @@
       ],
       "returns": "void"
     },
-    "draw_enable_alphablend": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
     "draw_get_alpha": {
       "returns": "number"
-    },
-    "draw_get_color": {
-      "returns": "int"
     },
     "draw_get_colour": {
       "returns": "int"
@@ -1705,29 +1265,6 @@
     },
     "draw_get_valign": {
       "returns": "int"
-    },
-    "draw_getpixel": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "draw_healthbar": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "boolean",
-        "boolean"
-      ],
-      "returns": "void"
     },
     "draw_line": {
       "params": [
@@ -1759,35 +1296,6 @@
       ],
       "returns": "void"
     },
-    "draw_line_width_color": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_path": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "draw_point_color": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "draw_primitive_begin": {
       "params": [
         "int"
@@ -1807,20 +1315,6 @@
     },
     "draw_rectangle": {
       "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "draw_rectangle_color": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
         "number",
         "number",
         "number",
@@ -1887,18 +1381,6 @@
       ],
       "returns": "void"
     },
-    "draw_set_circle_precision": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_set_color": {
-      "params": [
-        "int"
-      ],
-      "returns": "void"
-    },
     "draw_set_colour": {
       "params": [
         "int"
@@ -1939,92 +1421,12 @@
       ],
       "returns": "void"
     },
-    "draw_sprite_ext": {
-      "params": [
-        "int",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "int",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_sprite_part": {
-      "params": [
-        "int",
-        "int",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_sprite_part_ext": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_sprite_pos": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_sprite_stretched": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "draw_sprite_stretched_ext": {
       "params": [
         "number",
         "number",
         "number",
         "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_sprite_tiled": {
-      "params": [
         "number",
         "number",
         "number",
@@ -2100,23 +1502,6 @@
       ],
       "returns": "void"
     },
-    "draw_text": {
-      "params": [
-        "number",
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "draw_text_color": {
-      "params": [
-        "number",
-        "number",
-        "string",
-        "int"
-      ],
-      "returns": "void"
-    },
     "draw_text_colour": {
       "params": [
         "number",
@@ -2137,17 +1522,6 @@
         "string",
         "number",
         "number"
-      ],
-      "returns": "void"
-    },
-    "draw_text_ext_color": {
-      "params": [
-        "number",
-        "number",
-        "string",
-        "number",
-        "number",
-        "int"
       ],
       "returns": "void"
     },
@@ -2200,22 +1574,6 @@
         "string",
         "number",
         "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_text_transformed_color": {
-      "params": [
-        "number",
-        "number",
-        "string",
-        "number",
-        "number",
-        "number",
-        "int",
-        "int",
-        "int",
-        "int",
         "number"
       ],
       "returns": "void"
@@ -2285,31 +1643,7 @@
       ],
       "returns": "void"
     },
-    "draw_vertex_color": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "draw_vertex_end": {
-      "params": [],
-      "returns": "void"
-    },
-    "draw_vertex_texture_color": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_texture_flush": {
       "params": [],
       "returns": "void"
     },
@@ -2718,12 +2052,6 @@
       ],
       "returns": "boolean"
     },
-    "ds_map_secure_load": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
     "ds_map_secure_save": {
       "params": [
         "int",
@@ -2914,9 +2242,6 @@
       ],
       "returns": "number"
     },
-    "event_inherited": {
-      "returns": "void"
-    },
     "event_perform": {
       "params": [
         "int",
@@ -2929,20 +2254,6 @@
         "int"
       ],
       "returns": "void"
-    },
-    "extension_stubfunc_real": {
-      "params": [],
-      "returns": "number"
-    },
-    "extension_stubfunc_string": {
-      "params": [],
-      "returns": "string"
-    },
-    "execute_string": {
-      "params": [
-        "string"
-      ],
-      "returns": "unknown"
     },
     "exp": {
       "params": [
@@ -2958,24 +2269,6 @@
     },
     "file_exists": {
       "params": [
-        "string"
-      ],
-      "returns": "boolean"
-    },
-    "file_find_first": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "string"
-    },
-    "file_find_next": {
-      "params": [],
-      "returns": "string"
-    },
-    "file_rename": {
-      "params": [
-        "string",
         "string"
       ],
       "returns": "boolean"
@@ -3054,44 +2347,6 @@
       ],
       "returns": "number"
     },
-    "font_add": {
-      "params": [
-        "string",
-        "number",
-        "boolean",
-        "boolean",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "font_add_sprite_ext": {
-      "params": [
-        "number",
-        "string",
-        "number",
-        "boolean"
-      ],
-      "returns": "number"
-    },
-    "font_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "font_get_name": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "font_get_size": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
     "frac": {
       "params": [
         "number"
@@ -3100,12 +2355,6 @@
     },
     "game_end": {
       "returns": "void"
-    },
-    "game_get_speed": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
     },
     "game_restart": {
       "returns": "void"
@@ -3165,21 +2414,6 @@
       ],
       "returns": "void"
     },
-    "gamepad_set_color": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "gamepad_set_vibration": {
-      "params": [
-        "int",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "gc_collect": {
       "params": [],
       "returns": "void"
@@ -3216,21 +2450,7 @@
       ],
       "returns": "number"
     },
-    "get_integer_async": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "number"
-    },
     "get_string": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "string"
-    },
-    "get_string_async": {
       "params": [
         "string",
         "string"
@@ -3240,22 +2460,6 @@
     "global": {
       "params": [],
       "returns": "any"
-    },
-    "gpu_get_colourwriteenable": {
-      "params": [],
-      "returns": "unknown"
-    },
-    "gpu_set_alphatestenable": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "gpu_set_alphatestref": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
     },
     "gpu_set_blendmode": {
       "params": [
@@ -3279,43 +2483,7 @@
       ],
       "returns": "void"
     },
-    "gpu_set_colourwriteenable": {
-      "params": [
-        "boolean",
-        "boolean",
-        "boolean",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "gpu_set_cullmode": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "gpu_set_fog": {
-      "params": [
-        "boolean",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "gpu_set_texfilter": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "gpu_set_ztestenable": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "gpu_set_zwriteenable": {
       "params": [
         "boolean"
       ],
@@ -3443,12 +2611,6 @@
       ],
       "returns": "void"
     },
-    "instance_deactivate_layer": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "instance_deactivate_object": {
       "params": [
         "classref",
@@ -3541,12 +2703,6 @@
       ],
       "returns": "int"
     },
-    "int64": {
-      "params": [
-        "number"
-      ],
-      "returns": "int"
-    },
     "irandom": {
       "params": [
         "number"
@@ -3564,10 +2720,6 @@
       "params": [
         "unknown"
       ],
-      "returns": "boolean"
-    },
-    "is_debug_overlay_open": {
-      "params": [],
       "returns": "boolean"
     },
     "is_infinity": {
@@ -3595,12 +2747,6 @@
       ],
       "returns": "boolean"
     },
-    "is_numeric": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
     "is_real": {
       "params": [
         "unknown"
@@ -3613,66 +2759,11 @@
       ],
       "returns": "boolean"
     },
-    "is_struct": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
     "is_undefined": {
       "params": [
         "unknown"
       ],
       "returns": "boolean"
-    },
-    "joystick_buttons": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "joystick_check_button": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "joystick_direction": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "joystick_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "joystick_pov": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "joystick_has_pov": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "joystick_xpos": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "joystick_ypos": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
     },
     "json_decode": {
       "params": [
@@ -3758,13 +2849,6 @@
       ],
       "returns": "number"
     },
-    "layer_background_index": {
-      "params": [
-        "int",
-        "int"
-      ],
-      "returns": "void"
-    },
     "layer_background_set_sprite": {
       "params": [
         "number",
@@ -3779,83 +2863,11 @@
       ],
       "returns": "unknown"
     },
-    "layer_background_visible": {
-      "params": [
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "layer_depth": {
-      "params": [
-        "unknown",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "layer_exists": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
-    "layer_get_depth": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
     "layer_get_id": {
       "params": [
         "string"
       ],
       "returns": "number"
-    },
-    "layer_get_visible": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "layer_get_x": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "layer_get_y": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "layer_sequence_create": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "layer_sequence_destroy": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_sequence_is_finished": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "layer_set_visible": {
-      "params": [
-        "unknown",
-        "boolean"
-      ],
-      "returns": "void"
     },
     "layer_vspeed": {
       "params": [
@@ -3925,22 +2937,6 @@
       ],
       "returns": "number"
     },
-    "make_color_hsv": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "make_color_rgb": {
-      "params": [
-        "int",
-        "int",
-        "int"
-      ],
-      "returns": "int"
-    },
     "make_colour_rgb": {
       "params": [
         "int",
@@ -3987,13 +2983,6 @@
       ],
       "returns": "any[]"
     },
-    "matrix_set": {
-      "params": [
-        "number",
-        "any[]"
-      ],
-      "returns": "void"
-    },
     "max": {
       "returns": "number"
     },
@@ -4002,22 +2991,6 @@
     },
     "median": {
       "returns": "number"
-    },
-    "merge_color": {
-      "params": [
-        "int",
-        "int",
-        "number"
-      ],
-      "returns": "int"
-    },
-    "merge_colour": {
-      "params": [
-        "int",
-        "int",
-        "number"
-      ],
-      "returns": "int"
     },
     "method": {
       "params": [
@@ -4081,53 +3054,6 @@
     "mouse_y": {
       "returns": "number"
     },
-    "move_bounce_all": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "move_bounce_solid": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "move_contact_all": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "move_contact_solid": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "move_outside_all": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "move_outside_solid": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "move_random": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "move_snap": {
       "params": [
         "number",
@@ -4139,14 +3065,6 @@
       "params": [
         "number",
         "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "move_wrap": {
-      "params": [
-        "boolean",
-        "boolean",
         "number"
       ],
       "returns": "void"
@@ -4214,51 +3132,6 @@
       ],
       "returns": "boolean"
     },
-    "mp_linear_step": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "boolean"
-    },
-    "mp_linear_step_object": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "mp_potential_settings": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "mp_potential_step": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "boolean"
-    },
-    "mp_potential_step_object": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
     "object_exists": {
       "params": [
         "classref"
@@ -4290,37 +3163,13 @@
       ],
       "returns": "boolean"
     },
-    "ord": {
-      "params": [
-        "string"
-      ],
-      "returns": "int"
-    },
-    "os_get_language": {
-      "params": [],
-      "returns": "string"
-    },
     "os_get_region": {
       "params": [],
       "returns": "string"
     },
-    "os_is_paused": {
-      "params": [],
-      "returns": "boolean"
-    },
     "other": {
       "params": [],
       "returns": "any"
-    },
-    "parameter_count": {
-      "params": [],
-      "returns": "int"
-    },
-    "parameter_string": {
-      "params": [
-        "int"
-      ],
-      "returns": "string"
     },
     "part_emitter_burst": {
       "params": [
@@ -4374,17 +3223,6 @@
     },
     "part_particles_create": {
       "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "part_particles_create_color": {
-      "params": [
-        "number",
         "number",
         "number",
         "number",
@@ -4487,13 +3325,6 @@
       ],
       "returns": "void"
     },
-    "part_type_color1": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "part_type_colour2": {
       "params": [
         "number",
@@ -4526,14 +3357,6 @@
     "part_type_create": {
       "params": [],
       "returns": "number"
-    },
-    "part_type_death": {
-      "params": [
-        "int",
-        "int",
-        "number"
-      ],
-      "returns": "void"
     },
     "part_type_destroy": {
       "params": [
@@ -4657,50 +3480,11 @@
       "params": [],
       "returns": "number"
     },
-    "path_delete": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "path_end": {
-      "params": [],
-      "returns": "void"
-    },
-    "path_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
     "path_get_length": {
       "params": [
         "number"
       ],
       "returns": "number"
-    },
-    "path_start": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "place_empty": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "place_free": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
     },
     "place_meeting": {
       "params": [
@@ -4795,49 +3579,11 @@
       ],
       "returns": "number"
     },
-    "ps5_gamepad_set_trigger_effect_vibration": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "ps5_gamepad_set_vibration_mode": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "psn_check_np_availability": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "psn_communication_restriction_status": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
     "psn_get_trophy_unlock_state": {
       "params": [
         "number"
       ],
       "returns": "number"
-    },
-    "psn_init_np_libs": {
-      "params": [
-        "string",
-        "string",
-        "string"
-      ],
-      "returns": "void"
     },
     "psn_init_trophy": {
       "params": [
@@ -4846,35 +3592,7 @@
       ],
       "returns": "void"
     },
-    "psn_name_for_pad": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "psn_np_commerce_dialog_tick": {
-      "params": [],
-      "returns": "void"
-    },
-    "psn_post_uds_event": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "psn_setup_trophies": {
-      "params": [],
-      "returns": "number"
-    },
-    "psn_save_data_backup": {
-      "params": [],
-      "returns": "void"
-    },
     "psn_tick": {
-      "params": [],
-      "returns": "void"
-    },
-    "psn_tick_error_dialog": {
       "params": [],
       "returns": "void"
     },
@@ -4932,47 +3650,17 @@
       ],
       "returns": "number"
     },
-    "room_duplicate": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
     "room_exists": {
       "params": [
         "number"
       ],
       "returns": "boolean"
     },
-    "room_get_name": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "room_goto": {
-      "params": [
-        "int"
-      ],
-      "returns": "void"
-    },
     "room_goto_next": {
       "returns": "void"
     },
     "room_goto_previous": {
       "returns": "void"
-    },
-    "room_instance_clear": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "room_next": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
     },
     "room_previous": {
       "params": [
@@ -4983,37 +3671,11 @@
     "room_restart": {
       "returns": "void"
     },
-    "room_set_persistent": {
-      "params": [
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "round": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
     "screen_save": {
       "params": [
         "string"
       ],
       "returns": "void"
-    },
-    "screen_save_part": {
-      "params": [
-        "string",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "script_execute": {
-      "returns": "unknown"
     },
     "script_exists": {
       "params": [
@@ -5053,61 +3715,6 @@
       ],
       "returns": "void"
     },
-    "shader_get_sampler_index": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "number"
-    },
-    "shader_get_uniform": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "number"
-    },
-    "shader_is_compiled": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "shader_current": {
-      "params": [],
-      "returns": "number"
-    },
-    "shader_reset": {
-      "params": [],
-      "returns": "void"
-    },
-    "shader_set": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "shader_set_uniform_f": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "shader_set_uniform_f_array": {
-      "params": [
-        "int",
-        "number[]"
-      ],
-      "returns": "void"
-    },
-    "shader_set_uniform_i": {
-      "params": [
-        "number",
-        "int"
-      ],
-      "returns": "void"
-    },
     "show_debug_log": {
       "params": [
         "string"
@@ -5120,28 +3727,10 @@
       ],
       "returns": "void"
     },
-    "show_debug_overlay": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
     "show_error": {
       "params": [
         "string",
         "boolean"
-      ],
-      "returns": "void"
-    },
-    "show_message": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "show_message_async": {
-      "params": [
-        "string"
       ],
       "returns": "void"
     },
@@ -5157,193 +3746,14 @@
       ],
       "returns": "number"
     },
-    "sprite_add": {
-      "params": [
-        "string",
-        "number",
-        "boolean",
-        "boolean",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "sprite_add_from_surface": {
-      "params": [
-        "int",
-        "int",
-        "number",
-        "number",
-        "number",
-        "number",
-        "boolean",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "sprite_collision_mask": {
-      "params": [
-        "number",
-        "boolean",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "sprite_create_from_surface": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "boolean",
-        "boolean",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "sprite_delete": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "sprite_duplicate": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "sprite_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "sprite_get_bbox_bottom": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_bbox_left": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_bbox_right": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_bbox_top": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_height": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_name": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "sprite_get_number": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
     "sprite_get_speed": {
       "params": [
         "number"
       ],
       "returns": "number"
     },
-    "sprite_get_texture": {
-      "params": [
-        "int",
-        "int"
-      ],
-      "returns": "int"
-    },
-    "sprite_get_uvs": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number[]"
-    },
-    "sprite_get_width": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_xoffset": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
-    "sprite_get_yoffset": {
-      "params": [
-        "int"
-      ],
-      "returns": "number"
-    },
     "sprite_prefetch": {
       "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "sprite_replace": {
-      "params": [
-        "number",
-        "string",
-        "number",
-        "boolean",
-        "boolean",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "sprite_save": {
-      "params": [
-        "number",
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "sprite_save_strip": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "sprite_set_offset": {
-      "params": [
-        "int",
-        "number",
         "number"
       ],
       "returns": "void"
@@ -5368,28 +3778,9 @@
       ],
       "returns": "number"
     },
-    "steam_activate_overlay": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
     "steam_activate_overlay_browser": {
       "params": [
         "string"
-      ],
-      "returns": "void"
-    },
-    "steam_activate_overlay_store": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_activate_overlay_user": {
-      "params": [
-        "string",
-        "number"
       ],
       "returns": "void"
     },
@@ -5403,38 +3794,9 @@
       ],
       "returns": "void"
     },
-    "steam_create_leaderboard": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "steam_current_game_language": {
       "params": [],
       "returns": "string"
-    },
-    "steam_download_friends_scores": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_download_scores": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_download_scores_around_user": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "void"
     },
     "steam_file_delete": {
       "params": [
@@ -5470,12 +3832,6 @@
       ],
       "returns": "number"
     },
-    "steam_file_share": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
     "steam_file_size": {
       "params": [
         "string"
@@ -5498,92 +3854,11 @@
       ],
       "returns": "boolean"
     },
-    "steam_file_write_file": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "boolean"
-    },
     "steam_get_achievement": {
       "params": [
         "string"
       ],
       "returns": "boolean"
-    },
-    "steam_get_achievement_progress_limits_int": {
-      "params": [
-        "string"
-      ],
-      "returns": "unknown"
-    },
-    "steam_get_app_id": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_get_app_ownership_ticket_data": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "steam_get_global_stat_history_int": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_get_global_stat_history_real": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_get_global_stat_int": {
-      "params": [
-        "string"
-      ],
-      "returns": "int"
-    },
-    "steam_get_global_stat_real": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
-    "steam_get_local_file_change": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "steam_get_local_file_change_count": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_get_most_achieved_achievement_info": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
-    "steam_get_number_of_current_players": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_get_persona_name": {
-      "params": [],
-      "returns": "string"
-    },
-    "steam_get_quota_free": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_get_quota_total": {
-      "params": [],
-      "returns": "number"
     },
     "steam_get_stat_float": {
       "params": [
@@ -5597,392 +3872,13 @@
       ],
       "returns": "number"
     },
-    "steam_get_user_account_id": {
-      "returns": "int"
-    },
-    "steam_get_user_persona_name_sync": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "steam_get_user_steam_id": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_image_get_rgba": {
-      "params": [
-        "int",
-        "int",
-        "int"
-      ],
-      "returns": "boolean"
-    },
-    "steam_image_get_size": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "steam_indicate_achievement_progress": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_init": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_initialised": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_input_activate_action_set": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_input_enable_device_callbacks": {
-      "returns": "void"
-    },
-    "steam_input_get_action_origin_from_xbox_origin": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_input_get_action_set_handle": {
-      "params": [
-        "string"
-      ],
-      "returns": "int"
-    },
-    "steam_input_get_analog_action_handle": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
-    "steam_input_get_connected_controllers": {
-      "params": [],
-      "returns": "unknown"
-    },
-    "steam_input_get_digital_action_data": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "steam_input_get_digital_action_handle": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
-    "steam_input_get_digital_action_origins": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "steam_input_get_glyph_png_for_action_origin": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "string"
-    },
-    "steam_input_init": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "steam_input_run_frame": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_inventory_get_all_items": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "steam_inventory_result_destroy": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_inventory_result_get_items": {
-      "params": [
-        "int"
-      ],
-      "returns": "unknown"
-    },
-    "steam_inventory_trigger_item_drop": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_is_cloud_enabled_for_account": {
-      "returns": "boolean"
-    },
-    "steam_is_cloud_enabled_for_app": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_is_overlay_activated": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_is_overlay_enabled": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_is_screenshot_requested": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_is_subscribed": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_is_user_logged_on": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_lobby_activate_invite_overlay": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_lobby_create": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_lobby_get_chat_message_data": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_lobby_get_chat_message_text": {
-      "params": [
-        "int"
-      ],
-      "returns": "string"
-    },
-    "steam_lobby_get_data": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "string"
-    },
-    "steam_lobby_get_lobby_id": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_lobby_get_member_count": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_lobby_get_member_id": {
-      "params": [
-        "int"
-      ],
-      "returns": "int"
-    },
-    "steam_lobby_get_owner_id": {
-      "returns": "int"
-    },
-    "steam_lobby_is_owner": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "steam_lobby_join_id": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_lobby_leave": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_lobby_list_add_string_filter": {
-      "params": [
-        "string",
-        "string",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_lobby_list_get_count": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_lobby_list_get_data": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "string"
-    },
-    "steam_lobby_list_get_lobby_id": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_lobby_list_join": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_lobby_list_request": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_lobby_send_chat_message_buffer": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "steam_lobby_set_data": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_lobby_set_owner_id": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_music_get_status": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_music_is_enabled": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_music_is_playing": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_music_pause": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_music_play": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_music_play_next": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_music_play_previous": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_music_set_volume": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_net_packet_get_data": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_net_packet_get_sender_id": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_net_packet_receive": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "steam_net_packet_send": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_request_friend_rich_presence": {
-      "params": [
-        "int"
-      ],
-      "returns": "void"
-    },
-    "steam_request_global_achievement_percentages": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_request_global_stats": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
     "steam_reset_all_stats_achievements": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_send_screenshot": {
       "params": [],
       "returns": "void"
     },
     "steam_set_achievement": {
       "params": [
         "string"
-      ],
-      "returns": "void"
-    },
-    "steam_set_rich_presence": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_set_stat_avg_rate": {
-      "params": [
-        "string",
-        "number",
-        "number"
       ],
       "returns": "void"
     },
@@ -6000,247 +3896,12 @@
       ],
       "returns": "void"
     },
-    "steam_show_floating_gamepad_text_input": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_shutdown": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_stats_ready": {
-      "params": [],
-      "returns": "boolean"
-    },
     "steam_store_stats": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_ugc_create_item": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_create_query_all": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_ugc_create_query_user": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_ugc_delete_item": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_get_item_install_info": {
-      "params": [
-        "number",
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
-    "steam_ugc_get_item_update_info": {
-      "params": [
-        "int",
-        "unknown"
-      ],
-      "returns": "boolean"
-    },
-    "steam_ugc_get_subscribed_items": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "steam_ugc_num_subscribed_items": {
-      "params": [],
-      "returns": "number"
-    },
-    "steam_ugc_request_item_details": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_send_query": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_content": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_description": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_preview": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_tags": {
-      "params": [
-        "number",
-        "string[]"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_title": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_set_item_visibility": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_start_item_update": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "steam_ugc_submit_item_update": {
-      "params": [
-        "int",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_subscribe_item": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_ugc_unsubscribe_item": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_update": {
-      "params": [],
-      "returns": "void"
-    },
-    "steam_upload_score": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_upload_score_buffer_ext": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_upload_score_ext": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_user_cancel_auth_ticket": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "steam_user_get_auth_session_ticket": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "steam_user_installed_dlc": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "steam_user_owns_dlc": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "steam_user_request_encrypted_app_ticket": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "void"
-    },
-    "steam_utils_enable_callbacks": {
       "params": [],
       "returns": "void"
     },
     "steam_utils_get_server_real_time": {
       "params": [],
-      "returns": "number"
-    },
-    "steam_utils_is_steam_running_on_steam_deck": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "string": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "string"
-    },
-    "string_byte_at": {
-      "params": [
-        "string",
-        "number"
-      ],
       "returns": "number"
     },
     "string_byte_length": {
@@ -6249,47 +3910,9 @@
       ],
       "returns": "number"
     },
-    "string_char_at": {
-      "params": [
-        "string",
-        "int"
-      ],
-      "returns": "string"
-    },
-    "string_copy": {
-      "params": [
-        "string",
-        "int",
-        "int"
-      ],
-      "returns": "string"
-    },
-    "string_count": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "int"
-    },
-    "string_delete": {
-      "params": [
-        "string",
-        "int",
-        "int"
-      ],
-      "returns": "string"
-    },
     "string_digits": {
       "params": [
         "string"
-      ],
-      "returns": "string"
-    },
-    "string_format": {
-      "params": [
-        "number",
-        "number",
-        "number"
       ],
       "returns": "string"
     },
@@ -6299,52 +3922,11 @@
       ],
       "returns": "string"
     },
-    "string_height": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
-    "string_height_ext": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "string_insert": {
-      "params": [
-        "string",
-        "string",
-        "int"
-      ],
-      "returns": "string"
-    },
-    "string_length": {
-      "params": [
-        "string"
-      ],
-      "returns": "int"
-    },
     "string_letters": {
       "params": [
         "string"
       ],
       "returns": "string"
-    },
-    "string_lower": {
-      "params": [
-        "string"
-      ],
-      "returns": "string"
-    },
-    "string_pos": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "int"
     },
     "string_repeat": {
       "params": [
@@ -6352,49 +3934,6 @@
         "number"
       ],
       "returns": "string"
-    },
-    "string_replace": {
-      "params": [
-        "string",
-        "string",
-        "string"
-      ],
-      "returns": "string"
-    },
-    "string_replace_all": {
-      "params": [
-        "string",
-        "string",
-        "string"
-      ],
-      "returns": "string"
-    },
-    "string_trim": {
-      "params": [
-        "string",
-        "string[]"
-      ],
-      "returns": "string"
-    },
-    "string_upper": {
-      "params": [
-        "string"
-      ],
-      "returns": "string"
-    },
-    "string_width": {
-      "params": [
-        "string"
-      ],
-      "returns": "number"
-    },
-    "string_width_ext": {
-      "params": [
-        "string",
-        "number",
-        "number"
-      ],
-      "returns": "number"
     },
     "struct_exists": {
       "params": [
@@ -6502,59 +4041,17 @@
       ],
       "returns": "void"
     },
-    "surface_save": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "surface_save_part": {
-      "params": [
-        "number",
-        "string",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "surface_set_target": {
       "params": [
         "int"
       ],
       "returns": "void"
     },
-    "tag_get_assets": {
-      "params": [
-        "string"
-      ],
-      "returns": "unknown"
-    },
     "tan": {
       "params": [
         "number"
       ],
       "returns": "number"
-    },
-    "texture_get_texel_height": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "texture_get_texel_width": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "texture_is_ready": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
     },
     "texture_prefetch": {
       "params": [
@@ -6567,111 +4064,6 @@
         "boolean"
       ],
       "returns": "void"
-    },
-    "texture_set_stage": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_add": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "tile_delete": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_exists": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "tile_get_x": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "tile_get_y": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "tile_layer_delete": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_layer_depth": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_layer_find": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "tile_layer_hide": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_layer_shift": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_layer_show": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_set_position": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tile_set_scale": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "url_get_domain": {
-      "params": [],
-      "returns": "string"
     },
     "url_open_ext": {
       "params": [
@@ -6724,39 +4116,6 @@
         "number",
         "string",
         "unknown"
-      ],
-      "returns": "void"
-    },
-    "variable_struct_exists": {
-      "params": [
-        "unknown",
-        "string"
-      ],
-      "returns": "boolean"
-    },
-    "variable_struct_get": {
-      "params": [
-        "unknown",
-        "string"
-      ],
-      "returns": "unknown"
-    },
-    "variable_struct_get_names": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "string[]"
-    },
-    "variable_struct_names_count": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "number"
-    },
-    "variable_struct_remove": {
-      "params": [
-        "unknown",
-        "string"
       ],
       "returns": "void"
     },
@@ -6844,10 +4203,6 @@
       "params": [],
       "returns": "number"
     },
-    "video_get_format": {
-      "params": [],
-      "returns": "number"
-    },
     "video_get_position": {
       "params": [],
       "returns": "number"
@@ -6880,45 +4235,6 @@
       ],
       "returns": "number"
     },
-    "view_set_camera": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "view_set_hport": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "view_set_surface_id": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "view_set_visible": {
-      "params": [
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "view_set_wport": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "window_center": {
-      "params": [],
-      "returns": "void"
-    },
     "window_get_fullscreen": {
       "params": [],
       "returns": "boolean"
@@ -6947,13 +4263,6 @@
       "params": [],
       "returns": "number"
     },
-    "window_mouse_set": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "window_set_caption": {
       "params": [
         "string"
@@ -6969,20 +4278,6 @@
     "window_set_fullscreen": {
       "params": [
         "boolean"
-      ],
-      "returns": "void"
-    },
-    "window_set_position": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "window_set_size": {
-      "params": [
-        "number",
-        "number"
       ],
       "returns": "void"
     },
@@ -7003,7 +4298,9 @@
       "returns": "any"
     },
     "getInstancesOf": {
-      "params": ["any"],
+      "params": [
+        "any"
+      ],
       "returns": "any"
     },
     "withInstances": {
@@ -7012,34 +4309,6 @@
         "unknown"
       ],
       "returns": "unknown"
-    },
-    "xboxone_fire_event": {
-      "params": [
-        "string",
-        "string",
-        "string",
-        "unknown",
-        "unknown"
-      ],
-      "returns": "void"
-    },
-    "xboxone_user_for_pad": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "xboxone_user_id_for_user": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "xboxone_gamedisplayname_for_user": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
     },
     "sound_isplaying": {
       "params": [
@@ -7053,100 +4322,9 @@
       ],
       "returns": "void"
     },
-    "sound_volume": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_set_master_gain": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_group_get_gain": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "audio_listener_position": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_listener_orientation": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "audio_falloff_set_model": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "draw_enable_drawevent": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "draw_set_alpha_test": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "draw_set_alpha_test_ref_value": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "display_set_gui_maximise": {
-      "params": [],
-      "returns": "void"
-    },
-    "display_set_windows_alternate_sync": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
     "os_is_network_connected": {
       "params": [],
       "returns": "boolean"
-    },
-    "os_get_info": {
-      "params": [],
-      "returns": "unknown"
-    },
-    "keyboard_set_map": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "gamepad_set_button_threshold": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
     },
     "instance_activate_region": {
       "params": [
@@ -7198,13 +4376,6 @@
       ],
       "returns": "void"
     },
-    "mp_grid_to_ds_grid": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "mp_grid_destroy": {
       "params": [
         "number"
@@ -7228,95 +4399,9 @@
       "params": [],
       "returns": "number"
     },
-    "tile_set_blend": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "part_type_colour1": {
       "params": [
         "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "part_type_blend": {
-      "params": [
-        "number",
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "part_particles_count": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "effect_create_above": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "effect_create_below": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_create": {
-      "params": [
-        "number",
-        "string"
-      ],
-      "returns": "number"
-    },
-    "layer_destroy": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_force_draw_depth": {
-      "params": [
-        "boolean",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_sequence_x": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_sequence_y": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_sequence_pause": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "layer_sequence_play": {
-      "params": [
         "number"
       ],
       "returns": "void"
@@ -7327,91 +4412,9 @@
       ],
       "returns": "number"
     },
-    "tilemap_set": {
-      "params": [
-        "number",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "tilemap_tileset": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "camera_create": {
       "params": [],
       "returns": "number"
-    },
-    "camera_get_view_angle": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_set_view_angle": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "camera_get_view_border_x": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_get_view_border_y": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_set_view_border": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "camera_get_view_speed_x": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_get_view_speed_y": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_set_view_speed": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "camera_get_view_target": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "camera_set_view_target": {
-      "params": [
-        "number",
-        "unknown"
-      ],
-      "returns": "void"
     },
     "view_get_wport": {
       "params": [
@@ -7425,52 +4428,16 @@
       ],
       "returns": "number"
     },
-    "view_get_xport": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "view_get_yport": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "view_set_xport": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "view_set_yport": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "view_get_visible": {
       "params": [
         "number"
       ],
       "returns": "boolean"
     },
-    "view_get_surface_id": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
     "vertex_freeze": {
       "params": [
         "number"
       ],
-      "returns": "void"
-    },
-    "vertex_format_add_color": {
-      "params": [],
       "returns": "void"
     },
     "vertex_format_add_colour": {
@@ -7485,13 +4452,6 @@
       "params": [],
       "returns": "void"
     },
-    "vertex_format_add_custom": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "vertex_format_add_position": {
       "params": [],
       "returns": "void"
@@ -7499,22 +4459,6 @@
     "vertex_format_add_position_3d": {
       "params": [],
       "returns": "void"
-    },
-    "gpu_get_tex_filter": {
-      "params": [],
-      "returns": "boolean"
-    },
-    "gpu_set_tex_filter": {
-      "params": [
-        "boolean"
-      ],
-      "returns": "void"
-    },
-    "matrix_get": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
     },
     "dot_product": {
       "params": [
@@ -7546,57 +4490,11 @@
       ],
       "returns": "boolean"
     },
-    "string_ord_at": {
-      "params": [
-        "string",
-        "number"
-      ],
-      "returns": "number"
-    },
     "script_get_name": {
       "params": [
         "unknown"
       ],
       "returns": "string"
-    },
-    "font_add_sprite": {
-      "params": [
-        "number",
-        "number",
-        "boolean",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "font_get_info": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "font_get_texture": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "font_get_uvs": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "sprite_get_info": {
-      "params": [
-        "number"
-      ],
-      "returns": "unknown"
-    },
-    "sprite_get_speed_type": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
     },
     "array_pop": {
       "params": [
@@ -7632,14 +4530,6 @@
       ],
       "returns": "void"
     },
-    "buffer_get_surface": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "url_open": {
       "params": [
         "string"
@@ -7650,29 +4540,6 @@
       "params": [],
       "returns": "boolean"
     },
-    "file_copy": {
-      "params": [
-        "string",
-        "string"
-      ],
-      "returns": "void"
-    },
-    "skeleton_skin_set": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "skeleton_animation_set": {
-      "params": [
-        "string"
-      ],
-      "returns": "void"
-    },
-    "skeleton_animation_get": {
-      "params": [],
-      "returns": "string"
-    },
     "action_sound": {
       "params": [
         "number",
@@ -7680,152 +4547,9 @@
       ],
       "returns": "void"
     },
-    "action_snap": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
     "action_current_room": {
       "params": [],
       "returns": "number"
-    },
-    "psn_get_leaderboard_score_range": {
-      "params": [
-        "string",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "psn_get_leaderboard_score": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "psn_get_friends_scores": {
-      "params": [
-        "string",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "psn_np_status": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "psn_net_check": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "psn_default_user": {
-      "params": [],
-      "returns": "number"
-    },
-    "psn_set_content_restriction": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "psn_post_leaderboard_score": {
-      "params": [
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "psn_name_for_user": {
-      "params": [
-        "number"
-      ],
-      "returns": "string"
-    },
-    "psn_load_modules": {
-      "params": [],
-      "returns": "void"
-    },
-    "psn_user_for_pad": {
-      "params": [
-        "number"
-      ],
-      "returns": "number"
-    },
-    "xboxone_read_player_leaderboard": {
-      "params": [
-        "string",
-        "number",
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "xboxone_show_account_picker": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "xboxone_show_profile_card_for_user": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "xboxone_set_rich_presence": {
-      "params": [
-        "string",
-        "number",
-        "unknown"
-      ],
-      "returns": "void"
-    },
-    "xboxone_user_is_signed_in": {
-      "params": [
-        "number"
-      ],
-      "returns": "boolean"
-    },
-    "xboxone_suspend": {
-      "params": [],
-      "returns": "void"
-    },
-    "xboxone_stats_setup": {
-      "params": [
-        "number",
-        "string",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "xboxone_show_help": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "xboxone_set_savedata_user": {
-      "params": [
-        "number"
-      ],
-      "returns": "void"
-    },
-    "xboxone_is_suspending": {
-      "params": [],
-      "returns": "boolean"
     }
   },
   "function_modules": [
@@ -7850,7 +4574,6 @@
     },
     {
       "names": [
-        "draw_set_color",
         "draw_set_font",
         "draw_set_halign",
         "draw_set_valign",
@@ -7858,24 +4581,16 @@
         "draw_get_alpha",
         "draw_get_colour",
         "draw_sprite",
-        "draw_sprite_ext",
         "draw_self",
-        "sprite_get_width",
-        "sprite_get_height",
-        "draw_text",
         "draw_text_ext",
-        "draw_text_color",
         "draw_text_colour",
         "draw_text_transformed",
-        "draw_text_ext_color",
         "draw_text_ext_colour",
         "draw_text_ext_transformed",
-        "draw_text_transformed_color",
         "draw_text_transformed_colour",
         "draw_text_ext_transformed_colour",
         "draw_rectangle",
-        "draw_set_ext",
-        "string_height_ext"
+        "draw_set_ext"
       ],
       "path": "gamemaker/draw",
       "stateful": true
@@ -7924,42 +4639,18 @@
         "instance_position_list",
         "object_is_ancestor",
         "layer_get_id",
-        "layer_get_visible",
-        "room_goto",
         "room_goto_next",
         "room_goto_previous",
         "room_restart",
         "game_restart",
-        "sprite_get_xoffset",
-        "sprite_get_yoffset",
-        "sprite_get_number",
         "sprite_get_speed",
-        "sprite_get_bbox_left",
-        "sprite_get_bbox_right",
-        "sprite_get_bbox_top",
-        "sprite_get_bbox_bottom",
-        "sprite_exists",
         "alarm_set",
         "alarm_get",
-        "asset_get_index",
-        "asset_get_tags",
-        "asset_has_tags",
         "array_create",
         "array_concat",
-        "array_delete",
-        "array_insert",
-        "array_get",
-        "array_set",
         "arrayLocalSet",
-        "array_sort",
         "array_shuffle",
         "array_shuffle_ext",
-        "array_get_index",
-        "array_contains",
-        "array_resize",
-        "is_nan",
-        "is_infinity",
-        "is_numeric",
         "surface_exists",
         "surface_create",
         "surface_free",
@@ -7971,23 +4662,8 @@
         "surface_get_width",
         "surface_get_height",
         "surface_getpixel",
-        "shader_is_compiled",
-        "shader_set",
-        "shader_reset",
-        "shader_get_uniform",
-        "shader_set_uniform_f",
-        "shader_set_uniform_i",
-        "shader_get_sampler_index",
-        "gpu_set_colourwriteenable",
-        "gpu_get_colourwriteenable",
-        "gpu_set_fog",
         "gpu_set_blendmode",
         "gpu_set_blendmode_ext",
-        "gpu_set_alphatestenable",
-        "gpu_set_alphatestref",
-        "gpu_set_ztestenable",
-        "gpu_set_zwriteenable",
-        "gpu_set_cullmode",
         "audio_play_sound",
         "audio_play_sound_at",
         "audio_is_playing",
@@ -7998,17 +4674,11 @@
         "audio_resume_sound",
         "audio_resume_all",
         "audio_pause_all",
-        "audio_channel_num",
-        "audio_exists",
-        "audio_get_name",
         "audio_sound_gain",
         "audio_sound_get_gain",
         "audio_sound_get_pan",
         "audio_sound_pitch",
         "audio_master_gain",
-        "audio_group_is_loaded",
-        "audio_group_load",
-        "audio_group_unload",
         "audio_group_stop_all",
         "audio_group_set_gain",
         "audio_emitter_create",
@@ -8018,8 +4688,6 @@
         "audio_emitter_velocity",
         "audio_emitter_falloff",
         "audio_play_sound_on",
-        "audio_emitter_gain",
-        "audio_emitter_pitch",
         "part_system_create",
         "part_system_destroy",
         "part_type_create",
@@ -8028,7 +4696,6 @@
         "part_type_direction",
         "part_type_speed",
         "part_type_sprite",
-        "part_type_color1",
         "part_type_colour2",
         "part_type_colour3",
         "part_type_alpha1",
@@ -8038,7 +4705,6 @@
         "part_type_size",
         "part_type_orientation",
         "part_particles_create",
-        "part_particles_create_color",
         "part_emitter_create",
         "part_emitter_destroy",
         "part_emitter_region",
@@ -8092,15 +4758,6 @@
         "ds_queue_size",
         "ds_queue_empty",
         "steam_current_game_language",
-        "steam_inventory_result_destroy",
-        "steam_ugc_get_item_install_info",
-        "steam_ugc_get_subscribed_items",
-        "steam_lobby_get_lobby_id",
-        "steam_lobby_join_id",
-        "steam_lobby_set_data",
-        "steam_lobby_get_data",
-        "steam_activate_overlay_store",
-        "steam_input_get_digital_action_handle",
         "__SetStatic__",
         "__CopyStatic__",
         "__NullObject__",
@@ -8108,13 +4765,7 @@
         "__NewGMLObject__",
         "__throw__",
         "method",
-        "variable_struct_exists",
         "variable_get_hash",
-        "struct_set",
-        "variable_struct_get",
-        "variable_struct_remove",
-        "variable_struct_names_count",
-        "variable_struct_get_names",
         "variable_instance_set",
         "is_instanceof",
         "point_in_triangle",
@@ -8128,13 +4779,7 @@
         "object_get_name",
         "object_exists",
         "object_get_sprite",
-        "make_color_hsv",
-        "string_width",
-        "string_height",
-        "string_format",
         "string_repeat",
-        "font_get_name",
-        "font_exists",
         "camera_get_view_x",
         "camera_get_view_y",
         "camera_set_view_pos",
@@ -8144,9 +4789,6 @@
         "layer_background_get_id",
         "layer_background_get_sprite",
         "layer_background_set_sprite",
-        "layer_background_visible",
-        "layer_sequence_create",
-        "layer_sequence_is_finished",
         "window_get_width",
         "window_get_height",
         "window_get_fullscreen",
@@ -8156,7 +4798,6 @@
         "draw_circle",
         "draw_vertex",
         "draw_primitive_end",
-        "draw_rectangle_color",
         "draw_rectangle_colour",
         "draw_sprite_tiled_ext",
         "draw_vertex_texture",
@@ -8172,9 +4813,6 @@
         "show_debug_message",
         "event_user",
         "event_perform",
-        "event_inherited",
-        "sprite_create_from_surface",
-        "sprite_delete",
         "vertex_normal",
         "ds_exists",
         "buffer_create",
@@ -8184,7 +4822,6 @@
         "buffer_seek",
         "buffer_tell",
         "buffer_base64_encode",
-        "buffer_async_group_option",
         "file_text_write_string",
         "file_text_write_real",
         "file_text_writeln",
@@ -8192,15 +4829,7 @@
         "file_exists",
         "file_text_open_write",
         "file_text_open_append",
-        "room_duplicate",
-        "room_set_persistent",
-        "is_debug_overlay_open",
-        "path_exists",
-        "path_delete",
         "surface_get_texture",
-        "array_height_2d",
-        "array_length",
-        "array_length_1d",
         "array_length_2d",
         "gamepad_get_device_count",
         "gamepad_axis_value",
@@ -8213,84 +4842,39 @@
         "json_parse",
         "draw_surface_stretched",
         "draw_circle_colour",
-        "draw_path",
         "buffer_get_size",
         "buffer_exists",
-        "layer_get_x",
-        "layer_get_y",
-        "layer_depth",
-        "layer_sequence_destroy",
         "collision_ellipse_list",
         "instance_change",
         "instance_activate_all",
-        "steam_activate_overlay",
-        "steam_activate_overlay_user",
-        "steam_get_app_id",
-        "steam_get_user_persona_name_sync",
         "steam_get_stat_int",
         "steam_set_stat_int",
-        "steam_get_global_stat_history_int",
-        "steam_is_overlay_activated",
-        "steam_image_get_size",
-        "steam_lobby_get_member_count",
-        "steam_lobby_list_add_string_filter",
-        "steam_lobby_get_chat_message_data",
-        "steam_ugc_subscribe_item",
-        "steam_ugc_create_query_user",
-        "steam_input_run_frame",
         "steam_file_write",
         "steam_file_exists",
-        "steam_init",
-        "steam_initialised",
-        "steam_indicate_achievement_progress",
-        "steam_get_user_steam_id",
-        "steam_get_persona_name",
         "steam_set_achievement",
         "steam_get_achievement",
         "steam_store_stats",
-        "steam_request_global_achievement_percentages",
-        "steam_net_packet_get_sender_id",
-        "steam_is_cloud_enabled_for_app",
-        "psn_post_uds_event",
-        "show_message_async",
-        "sprite_get_name",
         "room_exists",
-        "string_byte_at",
         "video_seek_to",
         "video_get_position",
         "__This__",
         "collision_circle_list",
         "draw_roundrect",
         "draw_roundrect_colour",
-        "draw_sprite_stretched",
         "draw_line_width",
         "draw_ellipse",
-        "string_width_ext",
-        "string_replace",
         "audio_sound_set_track_position",
         "audio_sound_get_track_position",
         "clipboard_set_text",
         "clipboard_get_text",
         "window_mouse_get_x",
         "window_mouse_get_y",
-        "window_mouse_set",
         "window_get_x",
         "window_get_y",
-        "window_set_size",
-        "window_set_position",
-        "view_set_visible",
         "view_get_camera",
-        "view_set_camera",
-        "view_set_surface_id",
-        "display_set_gui_maximize",
-        "display_set_gui_size",
-        "room_get_name",
-        "font_get_size",
         "json_encode",
         "json_decode",
         "game_end",
-        "parameter_count",
-        "parameter_string",
         "ds_priority_create",
         "ds_priority_find_max",
         "ds_priority_add",
@@ -8301,23 +4885,15 @@
         "ds_map_write",
         "ds_map_keys_to_array",
         "method_get_self",
-        "sprite_duplicate",
-        "sprite_collision_mask",
         "path_add",
-        "path_end",
         "part_system_exists",
         "part_system_position",
         "part_system_draw_order",
-        "layer_exists",
         "layer_vspeed",
         "layer_background_sprite",
         "gpu_set_texfilter",
         "texture_prefetch",
-        "texture_set_stage",
         "texture_set_interpolation",
-        "texture_is_ready",
-        "texture_get_texel_height",
-        "texture_get_texel_width",
         "vertex_create_buffer",
         "vertex_delete_buffer",
         "vertex_begin",
@@ -8334,42 +4910,13 @@
         "mouse_wheel_up",
         "mouse_wheel_down",
         "mp_grid_path",
-        "struct_exists",
-        "struct_get_names",
         "camera_create_view",
         "gc_collect",
         "screen_save",
         "get_integer",
-        "get_integer_async",
-        "show_message",
-        "chr",
         "buffer_peek",
-        "steam_utils_enable_callbacks",
-        "steam_upload_score_buffer_ext",
-        "steam_upload_score",
-        "steam_upload_score_ext",
-        "steam_ugc_start_item_update",
-        "steam_ugc_set_item_description",
-        "steam_net_packet_get_data",
-        "steam_net_packet_receive",
-        "steam_net_packet_send",
-        "steam_music_play",
-        "steam_music_is_enabled",
-        "steam_music_get_status",
-        "steam_lobby_list_request",
-        "steam_lobby_list_get_lobby_id",
-        "steam_lobby_list_get_count",
-        "steam_get_most_achieved_achievement_info",
-        "steam_get_local_file_change_count",
         "steam_available_languages",
-        "steam_inventory_get_all_items",
-        "steam_get_quota_total",
-        "steam_get_global_stat_history_real",
         "steam_file_read",
-        "steam_set_rich_presence",
-        "steam_user_get_auth_session_ticket",
-        "ps5_gamepad_set_vibration_mode",
-        "ps5_gamepad_set_trigger_effect_vibration",
         "collision_point",
         "collision_circle",
         "collision_ellipse",
@@ -8378,14 +4925,9 @@
         "distance_to_point",
         "draw_line",
         "draw_line_colour",
-        "draw_point_color",
         "draw_triangle",
         "draw_triangle_colour",
         "draw_primitive_begin_texture",
-        "draw_set_circle_precision",
-        "draw_sprite_part_ext",
-        "draw_sprite_pos",
-        "draw_sprite_tiled",
         "draw_surface_stretched_ext",
         "draw_get_font",
         "ds_grid_read",
@@ -8396,17 +4938,12 @@
         "ds_list_empty",
         "ds_list_replace",
         "ds_map_read",
-        "ds_map_secure_load",
         "ds_priority_clear",
         "ds_priority_delete_max",
         "file_text_open_read",
         "file_text_read_string",
         "file_text_read_real",
         "file_delete",
-        "file_find_first",
-        "file_find_next",
-        "directory_create",
-        "directory_exists",
         "audio_sound_length",
         "buffer_base64_decode",
         "buffer_load_async",
@@ -8414,96 +4951,31 @@
         "buffer_set_surface",
         "display_get_gui_width",
         "display_get_gui_height",
-        "display_reset",
-        "font_add",
-        "font_add_sprite_ext",
         "string_byte_length",
-        "string_digits",
-        "string_letters",
-        "struct_get",
         "struct_get_from_hash",
         "surface_copy",
-        "tag_get_assets",
-        "url_get_domain",
         "url_open_ext",
-        "view_set_hport",
-        "view_set_wport",
         "window_set_caption",
         "window_set_cursor",
         "window_set_fullscreen",
-        "steam_update",
-        "steam_ugc_set_item_tags",
-        "steam_ugc_set_item_content",
-        "steam_ugc_send_query",
-        "steam_ugc_request_item_details",
-        "steam_ugc_num_subscribed_items",
-        "steam_ugc_create_item",
-        "steam_ugc_create_query_all",
-        "steam_ugc_delete_item",
-        "steam_ugc_unsubscribe_item",
-        "steam_ugc_set_item_preview",
-        "steam_ugc_set_item_title",
-        "steam_ugc_set_item_visibility",
-        "steam_stats_ready",
-        "steam_send_screenshot",
-        "steam_request_global_stats",
         "steam_reset_all_stats_achievements",
-        "steam_set_stat_avg_rate",
         "steam_set_stat_float",
-        "steam_show_floating_gamepad_text_input",
-        "steam_shutdown",
-        "steam_lobby_set_owner_id",
-        "steam_lobby_send_chat_message_buffer",
-        "steam_lobby_is_owner",
-        "steam_lobby_create",
-        "steam_lobby_activate_invite_overlay",
-        "steam_lobby_list_get_data",
-        "steam_lobby_list_join",
-        "steam_is_user_logged_on",
-        "steam_is_screenshot_requested",
-        "steam_is_overlay_enabled",
-        "steam_get_quota_free",
-        "steam_get_number_of_current_players",
-        "steam_get_app_ownership_ticket_data",
         "steam_file_read_buffer",
         "steam_file_persisted",
-        "steam_download_scores_around_user",
-        "steam_download_scores",
-        "steam_download_friends_scores",
-        "steam_music_pause",
-        "steam_music_play_next",
-        "steam_music_play_previous",
-        "steam_music_set_volume",
-        "steam_music_is_playing",
-        "steam_user_cancel_auth_ticket",
-        "steam_user_installed_dlc",
-        "steam_user_owns_dlc",
-        "steam_user_request_encrypted_app_ticket",
         "steam_utils_get_server_real_time",
-        "steam_utils_is_steam_running_on_steam_deck",
-        "sprite_save",
-        "sprite_add",
-        "sprite_get_uvs",
         "sprite_prefetch",
         "sprite_set_speed",
-        "ord",
         "_instanceof",
-        "game_get_speed",
-        "layer_get_depth",
-        "layer_set_visible",
         "layer_x",
         "layer_y",
         "instance_deactivate_all",
         "instance_furthest",
         "instance_position",
         "object_get_parent",
-        "point_distance_3d",
-        "room_instance_clear",
         "gpu_set_blendmode_ext_sepalpha",
         "gamepad_get_description",
         "gamepad_is_supported",
         "gamepad_set_axis_deadzone",
-        "gamepad_set_color",
         "gc_enable",
         "mp_grid_create",
         "mp_grid_add_rectangle",
@@ -8517,69 +4989,29 @@
         "part_system_drawit",
         "part_system_clear",
         "path_get_length",
-        "path_start",
         "show_debug_log",
-        "show_debug_overlay",
         "get_string",
-        "get_string_async",
-        "video_get_format",
         "psn_init_trophy",
         "psn_unlock_trophy",
         "psn_get_trophy_unlock_state",
         "psn_tick",
-        "psn_tick_error_dialog",
-        "psn_np_commerce_dialog_tick",
-        "psn_save_data_backup",
-        "psn_communication_restriction_status",
-        "psn_init_np_libs",
-        "psn_setup_trophies",
-        "psn_check_np_availability",
-        "psn_name_for_pad",
         "steam_activate_overlay_browser",
         "steam_clear_achievement",
-        "steam_create_leaderboard",
         "steam_file_delete",
         "steam_file_get_list",
-        "steam_file_share",
         "steam_file_size",
         "steam_file_write_buffer",
-        "steam_file_write_file",
-        "steam_get_achievement_progress_limits_int",
-        "steam_get_global_stat_real",
-        "steam_get_local_file_change",
-        "steam_input_activate_action_set",
-        "steam_input_get_action_origin_from_xbox_origin",
-        "steam_input_get_analog_action_handle",
-        "steam_input_get_connected_controllers",
-        "steam_input_get_digital_action_data",
-        "steam_input_get_digital_action_origins",
-        "steam_input_get_glyph_png_for_action_origin",
-        "steam_input_init",
-        "steam_inventory_trigger_item_drop",
-        "steam_is_subscribed",
-        "steam_lobby_leave",
-        "draw_get_color",
         "draw_get_halign",
         "draw_get_valign",
         "draw_ellipse_colour",
-        "draw_sprite_part",
         "draw_primitive_begin",
-        "sprite_set_offset",
-        "sprite_get_texture",
-        "sprite_add_from_surface",
         "surface_resize",
         "surface_get_target",
-        "application_surface_draw_enable",
-        "application_surface_enable",
-        "shader_set_uniform_f_array",
         "instance_activate_object",
         "instance_deactivate_object",
-        "instance_deactivate_layer",
         "instance_deactivate_region",
-        "layer_background_index",
         "layer_background_get_index",
         "part_type_shape",
-        "part_type_death",
         "part_type_colour_hsv",
         "part_type_clear",
         "part_type_size_x",
@@ -8594,43 +5026,16 @@
         "variable_instance_exists",
         "audio_sound_get_pitch",
         "buffer_load",
-        "buffer_async_group_begin",
-        "buffer_async_group_end",
         "gamepad_is_connected",
-        "gamepad_set_vibration",
-        "steam_is_cloud_enabled_for_account",
-        "steam_inventory_result_get_items",
-        "steam_lobby_get_member_id",
-        "steam_input_get_action_set_handle",
         "steam_get_stat_float",
-        "steam_get_global_stat_int",
-        "steam_get_user_account_id",
-        "steam_image_get_rgba",
-        "steam_input_enable_device_callbacks",
-        "steam_lobby_get_chat_message_text",
-        "steam_lobby_get_owner_id",
-        "steam_request_friend_rich_presence",
-        "steam_ugc_get_item_update_info",
-        "steam_ugc_submit_item_update",
-        "script_execute",
         "move_towards_point",
-        "sprite_replace",
         "action_kill_object",
-        "tile_layer_shift",
         "date_current_datetime",
         "file_text_eof",
         "date_current_date",
         "date_current_time",
         "motion_set",
-        "move_wrap",
-        "move_bounce_all",
-        "move_bounce_solid",
-        "move_contact_all",
-        "move_contact_solid",
-        "move_outside_all",
-        "move_outside_solid",
         "move_snap",
-        "move_random",
         "action_move_to",
         "action_set_motion",
         "action_set_speed",
@@ -8639,96 +5044,32 @@
         "action_set_gravity",
         "action_set_friction",
         "action_move_start",
-        "action_move_random",
         "action_reverse_xdir",
         "action_reverse_ydir",
-        "action_wrap",
         "action_create_object",
         "action_create_object_motion",
-        "action_create_object_random",
-        "action_inherited",
         "action_if_variable",
         "action_set_alarm",
         "action_execute_script",
         "action_another_room",
         "action_previous_room",
-        "action_sleep",
-        "action_message",
         "action_sprite_set",
-        "action_set_health",
-        "action_set_score",
-        "action_if_health",
-        "action_set_life",
-        "action_if_life",
-        "action_replace_sprite",
-        "place_free",
-        "place_empty",
         "place_snapped",
-        "mp_linear_step",
-        "mp_linear_step_object",
-        "mp_potential_step",
-        "mp_potential_step_object",
-        "execute_string",
-        "action_set_relative",
-        "action_move",
         "keyboard_check_direct",
         "keyboard_clear",
         "keyboard_key_press",
         "keyboard_key_release",
-        "draw_background",
-        "draw_background_part_ext",
-        "draw_line_width_color",
-        "draw_enable_alphablend",
         "draw_set_blend_mode",
         "draw_set_blend_mode_ext",
-        "draw_healthbar",
-        "joystick_buttons",
-        "joystick_check_button",
-        "joystick_xpos",
-        "joystick_ypos",
-        "joystick_exists",
-        "joystick_direction",
-        "joystick_pov",
         "file_text_readln",
-        "tile_layer_hide",
-        "room_next",
         "room_previous",
-        "tile_layer_find",
-        "tile_layer_delete",
-        "tile_layer_depth",
-        "tile_set_position",
-        "tile_set_scale",
-        "tile_get_x",
-        "tile_get_y",
-        "tile_exists",
-        "tile_delete",
-        "tile_add",
-        "background_get_width",
-        "background_get_height",
-        "draw_background_ext",
-        "draw_background_tiled",
-        "draw_background_stretched",
         "motion_add",
-        "mp_potential_settings",
-        "draw_getpixel",
         "draw_set_colour",
-        "window_center",
-        "file_rename",
-        "joystick_has_pov",
-        "os_is_paused",
-        "os_get_language",
         "os_get_region",
-        "extension_stubfunc_real",
-        "extension_stubfunc_string",
-        "tile_layer_show",
         "action_move_point",
         "weak_ref_alive",
         "weak_ref_create",
-        "matrix_set",
         "matrix_multiply",
-        "xboxone_fire_event",
-        "xboxone_user_for_pad",
-        "xboxone_user_id_for_user",
         "ds_grid_resize",
         "ds_grid_set_region",
         "ds_grid_set_grid_region",
@@ -8742,159 +5083,57 @@
         "buffer_copy",
         "action_end_game",
         "action_restart_game",
-        "background_save",
-        "surface_save",
-        "surface_save_part",
-        "screen_save_part",
-        "sprite_save_strip",
-        "background_add",
-        "background_replace",
         "action_if_object",
         "action_if_empty",
         "action_if_number",
         "action_if_collision",
-        "action_bounce",
         "action_move_contact",
-        "action_change_object",
-        "action_path",
         "action_draw_sprite",
         "action_if",
         "action_color",
         "script_exists",
-        "shader_current",
-        "draw_texture_flush",
         "make_colour_hsv",
-        "draw_vertex_color",
         "draw_vertex_begin",
         "draw_vertex_end",
-        "draw_vertex_texture_color",
         "matrix_transform_vertex",
         "buffer_save",
         "buffer_save_ext",
         "buffer_load_ext",
-        "d3d_model_load",
-        "d3d_model_save",
         "ptr",
-        "achievement_load_leaderboard",
-        "xboxone_gamedisplayname_for_user",
         "sound_isplaying",
         "sound_stop",
-        "sound_volume",
-        "audio_set_master_gain",
-        "audio_group_get_gain",
-        "audio_listener_position",
-        "audio_listener_orientation",
-        "audio_falloff_set_model",
-        "draw_enable_drawevent",
-        "draw_set_alpha_test",
-        "draw_set_alpha_test_ref_value",
-        "display_set_gui_maximise",
-        "display_set_windows_alternate_sync",
         "os_is_network_connected",
-        "os_get_info",
-        "keyboard_set_map",
-        "gamepad_set_button_threshold",
         "instance_activate_region",
         "ds_map_empty",
         "ds_map_copy",
         "ds_grid_add_grid_region",
         "ds_priority_delete_min",
         "mp_grid_add_cell",
-        "mp_grid_to_ds_grid",
         "mp_grid_destroy",
         "date_second_span",
         "date_datetime_string",
         "get_timer",
-        "tile_set_blend",
         "part_type_colour1",
-        "part_type_blend",
-        "part_particles_count",
-        "effect_create_above",
-        "effect_create_below",
-        "layer_create",
-        "layer_destroy",
-        "layer_force_draw_depth",
-        "layer_sequence_x",
-        "layer_sequence_y",
-        "layer_sequence_pause",
-        "layer_sequence_play",
         "layer_tilemap_get_id",
-        "tilemap_set",
-        "tilemap_tileset",
         "camera_create",
-        "camera_get_view_angle",
-        "camera_set_view_angle",
-        "camera_get_view_border_x",
-        "camera_get_view_border_y",
-        "camera_set_view_border",
-        "camera_get_view_speed_x",
-        "camera_get_view_speed_y",
-        "camera_set_view_speed",
-        "camera_get_view_target",
-        "camera_set_view_target",
         "view_get_wport",
         "view_get_hport",
-        "view_get_xport",
-        "view_get_yport",
-        "view_set_xport",
-        "view_set_yport",
         "view_get_visible",
-        "view_get_surface_id",
         "vertex_freeze",
-        "vertex_format_add_color",
         "vertex_format_add_colour",
         "vertex_format_add_texcoord",
         "vertex_format_add_normal",
-        "vertex_format_add_custom",
         "vertex_format_add_position",
         "vertex_format_add_position_3d",
-        "gpu_get_tex_filter",
-        "gpu_set_tex_filter",
-        "matrix_get",
         "script_get_name",
-        "font_add_sprite",
-        "font_get_info",
-        "font_get_texture",
-        "font_get_uvs",
-        "sprite_get_info",
-        "sprite_get_speed_type",
-        "array_pop",
         "array_shift",
         "array_unique",
         "buffer_poke",
         "buffer_resize",
-        "buffer_get_surface",
         "url_open",
         "window_has_focus",
-        "file_copy",
-        "skeleton_skin_set",
-        "skeleton_animation_set",
-        "skeleton_animation_get",
         "action_sound",
-        "action_snap",
-        "action_current_room",
-        "psn_get_leaderboard_score_range",
-        "psn_get_leaderboard_score",
-        "psn_get_friends_scores",
-        "psn_np_status",
-        "psn_net_check",
-        "psn_default_user",
-        "psn_set_content_restriction",
-        "psn_post_leaderboard_score",
-        "psn_name_for_user",
-        "psn_load_modules",
-        "psn_user_for_pad",
-        "xboxone_read_player_leaderboard",
-        "xboxone_show_account_picker",
-        "xboxone_show_profile_card_for_user",
-        "xboxone_set_rich_presence",
-        "xboxone_user_is_signed_in",
-        "xboxone_suspend",
-        "xboxone_stats_setup",
-        "xboxone_show_help",
-        "xboxone_set_savedata_user",
-        "xboxone_is_suspending",
-        "_typeof"
+        "action_current_room"
       ],
       "path": "gamemaker/runtime",
       "stateful": true
