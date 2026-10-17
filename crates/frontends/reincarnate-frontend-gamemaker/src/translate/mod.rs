@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use datawin::bytecode::decode::{self, Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::{ComparisonKind, DataType, InstanceType, VariableRef};
+use datawin::bytecode::types::{DataType, InstanceType, VariableRef};
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::func::{FuncId, Function, Visibility};
@@ -526,18 +526,6 @@ fn datatype_to_ir_type(
             "{:#x}: {:?} has unknown data type tag {tag:#x}",
             inst.offset, inst.opcode
         )),
-    }
-}
-
-/// Map GML ComparisonKind to IR CmpKind.
-fn comparison_to_cmp_kind(cmp: ComparisonKind) -> CmpKind {
-    match cmp {
-        ComparisonKind::Less => CmpKind::Lt,
-        ComparisonKind::LessEqual => CmpKind::Le,
-        ComparisonKind::Equal => CmpKind::Eq,
-        ComparisonKind::NotEqual => CmpKind::Ne,
-        ComparisonKind::GreaterEqual => CmpKind::Ge,
-        ComparisonKind::Greater => CmpKind::Gt,
     }
 }
 

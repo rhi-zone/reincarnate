@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use datawin::bytecode::decode::{Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::{ComparisonKind, DataType};
+use datawin::bytecode::types::DataType;
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::inst::CmpKind;
@@ -12,8 +12,8 @@ use reincarnate_core::ir::value::ValueId;
 use super::cfg::{get_branch_args, gml_slot_units, POPENV_EXIT_SENTINEL_BELOW};
 use super::variable_access::{translate_pop, translate_push};
 use super::{
-    comparison_to_cmp_kind, datatype_to_ir_type, is_next_stacktop_ref_access, pop,
-    resolve_branch_target, resolve_fallthrough, TranslateCtx,
+    datatype_to_ir_type, is_next_stacktop_ref_access, pop, resolve_branch_target,
+    resolve_fallthrough, TranslateCtx,
 };
 
 /// Translate a single instruction — thin dispatcher to themed helpers.
@@ -527,24 +527,18 @@ fn translate_bitwise_cmp_op(
             stack.push(r);
         }
         Opcode::Cmp => {
-            let b = pop(stack, inst)?;
-            let a = pop(stack, inst)?;
             if let Operand::Comparison(kind) = inst.operand {
-                // The manual says only that comparisons work for strings; the
-                // ordering of two strings (code unit, code point, collation) is
-                // not stated, and the emitted `<` orders UTF-16 code units.
-                if !matches!(kind, ComparisonKind::Equal | ComparisonKind::NotEqual)
-                    && (inst.type1 == DataType::String || inst.type2 == DataType::String)
-                {
-                    return Err(format!(
-                        "{:#x}: {:?} comparison of String operands (string ordering) is not translated",
-                        inst.offset, kind
-                    ));
-                }
-                let cmp_kind = comparison_to_cmp_kind(kind);
-                let r = fb.cmp(cmp_kind, a, b);
-                gml_sizes.insert(r, result_units);
-                stack.push(r);
+                // The manual states that the epsilon of math_set_epsilon
+                // (default 0.00001) applies to every comparison operator on
+                // numbers (`<`, `<=`, `==`, `!=`, `>`, `>=`), so the emitted
+                // strict JS comparison is not equivalent. It says only that
+                // comparisons "also work for strings" (no equality or
+                // ordering rule) and nothing about mixed or Variable operands.
+                // No operand combination is proven equivalent.
+                return Err(format!(
+                    "{:#x}: Cmp {:?} on {:?} and {:?} operands is not translated",
+                    inst.offset, kind, inst.type1, inst.type2
+                ));
             } else {
                 return Err(format!(
                     "{:#x}: Cmp without comparison operand",

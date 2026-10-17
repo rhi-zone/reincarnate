@@ -885,61 +885,51 @@ fn test_arithmetic_add_sub_mul() {
 }
 
 // -----------------------------------------------------------------------
-// Comparison (Cmp with Equal)
+// Comparison (Cmp): never translated
 // -----------------------------------------------------------------------
 
+/// The manual applies the math_set_epsilon epsilon to every number
+/// comparison and states no string, mixed or Variable comparison rule, so no
+/// Cmp is proven equivalent to the emitted strict comparison.
 #[test]
-fn test_cmp_equal_emits_cmp_eq() {
+fn test_cmp_is_an_error_for_every_kind_and_operand_type() {
     use datawin::bytecode::types::ComparisonKind;
-
-    let instructions = vec![
-        pushi(10),
-        pushi(20),
-        Instruction {
-            offset: 0,
-            opcode: Opcode::Cmp,
-            type1: DataType::Int16,
-            type2: DataType::Int16,
-            operand: Operand::Comparison(ComparisonKind::Equal),
-        },
-        ret_inst(),
-    ];
-    let bytecode = encode(&instructions).expect("encode");
-
-    let vars: Vec<(String, i32)> = vec![];
-    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
-    let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<usize, usize> = HashMap::new();
-    let obj_names: Vec<String> = vec![];
-    let script_names: HashSet<String> = HashSet::new();
-    let ctx = make_ctx(
-        false,
-        0,
-        &vars,
-        &vari_ref_map,
-        &func_ref_map,
-        &obj_names,
-        &fn_names,
-        &script_names,
-        &CORE_MODULE.runtime_registry,
-    );
-
-    let cmp_eq_fid = CORE_MODULE
-        .runtime_registry
-        .get("cmp_eq")
-        .copied()
-        .expect("cmp_eq must be registered in CORE_MODULE");
-
-    let (func, _) = translate_code_entry(&bytecode, "test_cmp", &ctx).expect("translation failed");
-    let ops = collect_ops(&func);
-
-    let has_cmp_eq = ops
-        .iter()
-        .any(|op| matches!(op, Op::Call { func: f, args } if *f == cmp_eq_fid && args.len() == 2));
-    assert!(
-        has_cmp_eq,
-        "Cmp with Equal must produce Op::Call to cmp_eq; ops: {ops:?}"
-    );
+    for kind in [
+        ComparisonKind::Less,
+        ComparisonKind::LessEqual,
+        ComparisonKind::Equal,
+        ComparisonKind::NotEqual,
+        ComparisonKind::GreaterEqual,
+        ComparisonKind::Greater,
+    ] {
+        for (t1, t2) in [
+            (DataType::Double, DataType::Double),
+            (DataType::Int16, DataType::Int16),
+            (DataType::String, DataType::String),
+            (DataType::Variable, DataType::Variable),
+            (DataType::Variable, DataType::Double),
+        ] {
+            let err = translate_expecting_error(vec![
+                pushi(1),
+                pushi(2),
+                Instruction {
+                    offset: 0,
+                    opcode: Opcode::Cmp,
+                    type1: t1,
+                    type2: t2,
+                    operand: Operand::Comparison(kind),
+                },
+                popz_any(),
+                exit_inst(),
+            ]);
+            assert!(
+                err.contains(&format!(
+                    "Cmp {kind:?} on {t1:?} and {t2:?} operands is not translated"
+                )),
+                "{kind:?} {t1:?} {t2:?}: {err}"
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -1357,33 +1347,6 @@ fn test_non_double_arithmetic_is_an_error() {
     assert!(err.contains("is not translated"), "{err}");
 }
 
-/// The ordering of two strings is not stated by the manual.
-#[test]
-fn test_string_ordering_comparison_is_an_error() {
-    use datawin::bytecode::types::ComparisonKind;
-    for kind in [
-        ComparisonKind::Less,
-        ComparisonKind::LessEqual,
-        ComparisonKind::GreaterEqual,
-        ComparisonKind::Greater,
-    ] {
-        let err = translate_expecting_error(vec![
-            pushi(1),
-            pushi(2),
-            Instruction {
-                offset: 0,
-                opcode: Opcode::Cmp,
-                type1: DataType::String,
-                type2: DataType::String,
-                operand: Operand::Comparison(kind),
-            },
-            popz_any(),
-            exit_inst(),
-        ]);
-        assert!(err.contains("string ordering"), "{kind:?}: {err}");
-    }
-}
-
 /// The emitted code has no single-precision rounding, so Float (f32)
 /// operations are not translated.
 #[test]
@@ -1499,4 +1462,39 @@ fn test_pointer_constant_is_an_error() {
         &HashMap::new(),
     );
     assert!(err.contains("pointer constant"), "{err}");
+}
+
+/// Writes to a builtin the manual states is single precision are refused:
+/// the IR cannot round to float32.
+#[test]
+fn test_single_precision_builtin_write_is_an_error() {
+    for name in super::variable_access::SINGLE_PRECISION_BUILTINS {
+        for instance in [-1, -5] {
+            let vars: Vec<(String, i32)> = vec![((*name).into(), instance as i32)];
+            let vari_ref_map: HashMap<usize, usize> = [(4, 0)].into_iter().collect();
+            let err = translate_tables_expecting_error(
+                vec![pushi(1), pop_var(instance, 0), exit_inst()],
+                0,
+                &vars,
+                &vari_ref_map,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            assert!(
+                err.contains(&format!("write to {name} (a single precision")),
+                "{name}: {err}"
+            );
+        }
+    }
+}
+
+/// The builtins whose precision the manual does not state are not refused.
+#[test]
+fn test_unstated_precision_builtin_is_not_in_the_refused_set() {
+    for name in ["image_angle", "image_alpha", "phy_col_normal_x"] {
+        assert!(
+            !super::variable_access::SINGLE_PRECISION_BUILTINS.contains(&name),
+            "{name}"
+        );
+    }
 }

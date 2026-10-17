@@ -674,6 +674,62 @@ pub(super) fn translate_push_variable(
     Ok(())
 }
 
+/// Builtin variables the manual states are single precision floating point
+/// values (each variable's page gives its type as "Real (single precision
+/// floating point value)", including the physics variables and the builtin
+/// globals `score`, `lives` and `health`).
+///
+/// The IR has no float32 rounding, so a write to one would store the double
+/// the program computed instead of its single precision rounding (Law 3). A
+/// read is not affected: a single precision value is exactly representable as
+/// the f64 the read yields, so `Float(64)` is a true type for it.
+pub(super) const SINGLE_PRECISION_BUILTINS: &[&str] = &[
+    "x",
+    "y",
+    "xprevious",
+    "yprevious",
+    "xstart",
+    "ystart",
+    "speed",
+    "hspeed",
+    "vspeed",
+    "direction",
+    "friction",
+    "gravity",
+    "gravity_direction",
+    "depth",
+    "image_index",
+    "image_number",
+    "image_speed",
+    "image_xscale",
+    "image_yscale",
+    "timeline_position",
+    "timeline_speed",
+    "score",
+    "lives",
+    "health",
+    "phy_com_x",
+    "phy_com_y",
+    "phy_linear_velocity_x",
+    "phy_linear_velocity_y",
+    "phy_angular_velocity",
+    "phy_mass",
+    "phy_inertia",
+    "phy_position_x",
+    "phy_position_y",
+    "phy_position_xprevious",
+    "phy_position_yprevious",
+    "phy_speed",
+    "phy_speed_x",
+    "phy_speed_y",
+    "phy_rotation",
+    "phy_linear_damping",
+    "phy_angular_damping",
+    "phy_collision_x",
+    "phy_collision_y",
+    "phy_col_normal_y",
+];
+
 /// Translate a Pop instruction (store to variable).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn translate_pop(
@@ -687,6 +743,16 @@ pub(super) fn translate_pop(
 ) -> Result<(), String> {
     if let Operand::Variable { var_ref, instance } = &inst.operand {
         let var_name = resolve_variable_name(inst, ctx)?;
+
+        // A local of the same name is not the builtin.
+        let is_local = matches!(InstanceType::from_i16(*instance), Some(InstanceType::Local))
+            || locals.contains_key(&var_name);
+        if !is_local && SINGLE_PRECISION_BUILTINS.contains(&var_name.as_str()) {
+            return Err(format!(
+                "{:#x}: write to {var_name} (a single precision floating point builtin variable; the IR cannot express float32 rounding) is not translated",
+                inst.offset
+            ));
+        }
 
         // Handle stacktop-via-ref_type (ref_type == 0x80 with instance >= 0).
         // The target instance is on the stack (top), value to store is below.
