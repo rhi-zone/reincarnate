@@ -9,6 +9,7 @@
 use crate::entity::EntityRef;
 use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
 use crate::ir::ty::FunctionSig;
+use crate::ir::TypeVarAllocator;
 use crate::ir::{FuncId, Module, Type, Visibility};
 use crate::pipeline::Transform;
 use crate::transforms::util::test_helpers::assert_well_formed;
@@ -51,7 +52,7 @@ fn build_linear_chain(n: usize, ty: Type) -> crate::ir::Function {
         return_ty: ty.clone(),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("chain", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("chain", sig, Visibility::Private, &TypeVarAllocator::new());
     let mut current = fb.param(0);
 
     for _ in 0..n {
@@ -73,7 +74,12 @@ fn build_diamond(ty: Type) -> crate::ir::Function {
         return_ty: ty.clone(),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("diamond", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new(
+        "diamond",
+        sig,
+        Visibility::Private,
+        &TypeVarAllocator::new(),
+    );
     let cond = fb.param(0);
     let val = fb.param(1);
 
@@ -104,7 +110,7 @@ fn build_loop(ty: Type) -> crate::ir::Function {
         return_ty: ty.clone(),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("loopy", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("loopy", sig, Visibility::Private, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let init = fb.param(1);
 
@@ -136,7 +142,12 @@ fn build_alloc_pattern(ty: Type) -> crate::ir::Function {
         return_ty: ty.clone(),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("alloc_test", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new(
+        "alloc_test",
+        sig,
+        Visibility::Private,
+        &TypeVarAllocator::new(),
+    );
     let val = fb.param(0);
     let ptr = fb.alloc(ty.clone());
     fb.store(ptr, val);
@@ -152,7 +163,12 @@ fn build_cast_chain(ty: Type) -> crate::ir::Function {
         return_ty: ty.clone(),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("cast_chain", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new(
+        "cast_chain",
+        sig,
+        Visibility::Private,
+        &TypeVarAllocator::new(),
+    );
     let val = fb.param(0);
     let c1 = fb.cast(val, ty.clone());
     let c2 = fb.coerce(c1, ty.clone());
@@ -168,7 +184,12 @@ fn build_bool_return() -> crate::ir::Function {
         return_ty: Type::Value,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("bool_ret", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "bool_ret",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     let cond = fb.param(0);
     let then_b = fb.create_block();
     let else_b = fb.create_block();
@@ -193,7 +214,7 @@ fn build_diamond_chain(depth: usize) -> crate::ir::Function {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("nested", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("nested", sig, Visibility::Private, &TypeVarAllocator::new());
     let cond = fb.param(0);
 
     // Build a chain of sequential if-else diamonds.

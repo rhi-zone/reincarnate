@@ -624,6 +624,7 @@ fn func_call_name(module: &Module, fid: FuncId) -> Result<String, CoreError> {
 mod tests {
     use super::*;
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
+    use reincarnate_core::ir::TypeVarAllocator;
     use reincarnate_core::ir::{FunctionSig, MethodKind, Type};
 
     #[test]
@@ -634,7 +635,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("update", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("update", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
         let module = mb.build();
@@ -654,7 +656,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("MyApp::new", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "MyApp::new",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.set_class(Vec::new(), "MyApp".into(), MethodKind::Constructor);
         fb.ret(None);
         let ctor_id = mb.add_function(fb.build()).unwrap();
@@ -702,7 +709,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("start_game", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "start_game",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.ret(None);
         let fid = mb.add_function(fb.build()).unwrap();
 
@@ -733,7 +745,12 @@ mod tests {
             ..Default::default()
         };
 
-        let mut fb_ctor = FunctionBuilder::new("App::new", sig, Visibility::Public);
+        let mut fb_ctor = FunctionBuilder::new(
+            "App::new",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb_ctor.set_class(Vec::new(), "App".into(), MethodKind::Constructor);
         fb_ctor.ret(None);
         let ctor_id = mb.add_function(fb_ctor.build()).unwrap();

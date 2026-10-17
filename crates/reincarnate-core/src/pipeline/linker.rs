@@ -177,6 +177,7 @@ fn validate_imports(modules: &[Module], table: &SymbolTable) -> Vec<CoreError> {
 mod tests {
     use super::*;
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{FieldDef, FunctionSig, Global, Import, StructDef, Type, Visibility};
 
     #[test]
@@ -187,7 +188,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("helper", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("helper", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.ret(None);
         mb_a.add_function(fb.build()).unwrap();
         let mod_a = mb_a.build();
@@ -250,7 +252,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("secret", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("secret", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.ret(None);
         mb_a.add_function(fb.build()).unwrap();
         let mod_a = mb_a.build();
@@ -338,7 +341,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("main", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("main", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
         let module = mb.build();
@@ -355,10 +359,15 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("f1", sig.clone(), Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "f1",
+            sig.clone(),
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
-        let mut fb2 = FunctionBuilder::new("f2", sig, Visibility::Public);
+        let mut fb2 = FunctionBuilder::new("f2", sig, Visibility::Public, &TypeVarAllocator::new());
         fb2.ret(None);
         mb.add_function(fb2.build()).unwrap();
         let mod_a = mb.build();
@@ -374,7 +383,12 @@ mod tests {
     #[test]
     fn duplicate_public_symbol_in_one_module_is_an_error() {
         let mut mb = ModuleBuilder::new("mod_a");
-        let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "twice",
+            FunctionSig::default(),
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
         mb.add_global(Global {
@@ -397,7 +411,12 @@ mod tests {
     fn duplicate_function_name_is_refused_by_the_builder() {
         let mut mb = ModuleBuilder::new("mod_a");
         for n in 0..2 {
-            let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
+            let mut fb = FunctionBuilder::new(
+                "twice",
+                FunctionSig::default(),
+                Visibility::Public,
+                &TypeVarAllocator::new(),
+            );
             fb.ret(None);
             let added = mb.add_function(fb.build());
             assert_eq!(added.is_err(), n == 1);

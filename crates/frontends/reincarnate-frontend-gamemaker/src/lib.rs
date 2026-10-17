@@ -189,6 +189,9 @@ impl Frontend for GameMakerFrontend {
             .map(|(k, v)| (k.clone(), *v))
             .chain(user_func_registry.iter().map(|(k, v)| (k.clone(), *v)))
             .collect();
+        // The module's `InferVar` source, cloned out of `mb` so translation
+        // contexts can hold it while `mb` is mutated.
+        let type_vars = mb.type_vars().clone();
 
         // Names of all pre-registered user functions (Phase 1 guarantee: each has _rt as param 0).
         // Used in translate_call_op to prepend rt_val when calling a user function.
@@ -368,6 +371,7 @@ impl Frontend for GameMakerFrontend {
                     instance_types: &instance_types,
                     gml_object_type_id: gml_object_id,
                     registry: &combined_registry,
+                    type_vars: &type_vars,
                     user_func_names: &user_func_names,
                     rt_ty: rt_ty.clone(),
                     stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
@@ -510,27 +514,27 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
             },
             FieldDef {
                 name: "visible".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "solid".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "persistent".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "depth".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "sprite_index".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -570,22 +574,22 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
             },
             FieldDef {
                 name: "image_blend".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "mask_index".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "object_index".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "id".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -595,7 +599,7 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
             },
             FieldDef {
                 name: "path_index".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -620,12 +624,12 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
             },
             FieldDef {
                 name: "path_endaction".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "timeline_index".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -640,12 +644,12 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
             },
             FieldDef {
                 name: "timeline_running".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
                 name: "timeline_loop".to_string(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: None,
             },
             FieldDef {
@@ -716,6 +720,7 @@ fn translate_scripts(
     let gml_object_id = mb.intern_type("GMLObject");
     ensure_gml_object_struct(mb)?;
     instance_types.insert("GMLObject".to_string(), gml_object_id);
+    let type_vars = mb.type_vars().clone();
 
     // Borrowed lookup set for extract_script_owner — owner strings extracted
     // from CODE names are matched against real object names here.
@@ -821,6 +826,7 @@ fn translate_scripts(
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
             registry,
+            type_vars: &type_vars,
             user_func_names,
             rt_ty: rt_ty.clone(),
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
@@ -897,6 +903,7 @@ fn translate_global_inits(
     let gml_object_id = mb.intern_type("GMLObject");
     ensure_gml_object_struct(mb)?;
     instance_types.insert("GMLObject".to_string(), gml_object_id);
+    let type_vars = mb.type_vars().clone();
 
     let mut count = 0;
     for &script_id in &glob.script_ids {
@@ -948,6 +955,7 @@ fn translate_global_inits(
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
             registry,
+            type_vars: &type_vars,
             user_func_names,
             rt_ty: rt_ty.clone(),
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
@@ -1544,7 +1552,7 @@ fn add_extension_stubs(
             ..Default::default()
         };
 
-        let mut fb = FunctionBuilder::new(&name, sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(&name, sig, Visibility::Public, mb.type_vars());
         fb.set_registry(mb.runtime_registry().clone());
         // Call the runtime throw-stub — causes `_rt` to be injected as first param at emit.
         // A stub function missing from the registry is an error, not a panic.

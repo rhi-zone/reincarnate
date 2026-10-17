@@ -3,6 +3,7 @@
 use crate::entity::EntityRef;
 use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
 use crate::ir::ty::FunctionSig;
+use crate::ir::TypeVarAllocator;
 use crate::ir::{FuncId, Module, Op, Type, Visibility};
 use crate::pipeline::{PassConfig, Transform};
 use crate::transforms::util::test_helpers::assert_well_formed;
@@ -17,7 +18,7 @@ fn const_fold_then_dce() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
     let a = fb.const_float(1.0);
     let b = fb.const_float(2.0);
     let sum = fb.add(a, b).unwrap();
@@ -65,7 +66,7 @@ fn mem2reg_then_dce() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
     let ptr = fb.alloc(Type::Float(64));
     let val = fb.const_float(42.0);
     fb.store(ptr, val);
@@ -112,7 +113,7 @@ fn cfg_simplify_then_mem2reg() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
     let ptr = fb.alloc(Type::Int(64));
     let val = fb.const_int(99, 64);
     fb.store(ptr, val);
@@ -157,7 +158,7 @@ fn full_pipeline_well_formed() {
         return_ty: Type::Value,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let ptr = fb.alloc(Type::Float(64));
 
@@ -208,7 +209,7 @@ fn full_pipeline_idempotent() {
         return_ty: Type::Value,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let then_b = fb.create_block();
     let else_b = fb.create_block();

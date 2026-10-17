@@ -100,6 +100,7 @@ fn make_ctx<'a>(
         // TypeId::new(0) is a harmless sentinel for the struct field requirement.
         gml_object_type_id: TypeId::new(0),
         registry,
+        type_vars: &GML_MODULE.type_vars,
         user_func_names: &EMPTY_USER_FUNC_NAMES,
         // Tests use a dummy GameRuntime TypeId (0); the type is only used for
         // signature construction and will not be validated against a real module.

@@ -250,7 +250,13 @@ impl TwineFrontend {
             };
 
             let func_name = translate::passage_func_name(&passage.name);
-            let result = translate::translate_passage(&passage.name, ast, &widget_names, &registry)?;
+            let result = translate::translate_passage(
+                &passage.name,
+                ast,
+                &widget_names,
+                &registry,
+                mb.type_vars(),
+            )?;
             let func_id = mb.add_function(result.func)?;
 
             // Register passage name → function name mapping for the passage registry
@@ -270,6 +276,7 @@ impl TwineFrontend {
                     widget_source,
                     &widget_names,
                     &registry,
+                    mb.type_vars(),
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
@@ -376,8 +383,12 @@ impl TwineFrontend {
             }
 
             let func_name = harlowe::translate::passage_func_name(&passage.name);
-            let result =
-                harlowe::translate::translate_passage(&passage.name, &ast, &passage.source)?;
+            let result = harlowe::translate::translate_passage(
+                &passage.name,
+                &ast,
+                &passage.source,
+                mb.type_vars(),
+            )?;
             let func_id = mb.add_function(result.func)?;
 
             // Register passage name → function name mapping

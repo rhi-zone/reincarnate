@@ -118,7 +118,7 @@ pub(crate) mod tests {
 
     /// Add a user function `name` that calls each of `callees` once.
     fn add_caller(mb: &mut ModuleBuilder, name: &str, callees: &[&str]) {
-        let mut fb = FunctionBuilder::new(name, void_sig(), Visibility::Public);
+        let mut fb = FunctionBuilder::new(name, void_sig(), Visibility::Public, mb.type_vars());
         fb.set_registry(mb.runtime_registry().clone());
         for callee in callees {
             fb.try_call_named(callee, &[], Type::Void).unwrap();
@@ -188,7 +188,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         // `stateful` takes `_rt`, so the call passes it a runtime value.
-        let mut fb = FunctionBuilder::new("user", void_sig(), Visibility::Public);
+        let mut fb = FunctionBuilder::new("user", void_sig(), Visibility::Public, mb.type_vars());
         fb.set_registry(mb.runtime_registry().clone());
         fb.try_call_named("with_body", &[], Type::Void).unwrap();
         fb.try_call_named("declared", &[], Type::Void).unwrap();
@@ -232,8 +232,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        crate::register_gml_operator_builtins(mb.module_mut(), Type::Instance(rt_type_id))
-            .unwrap();
+        crate::register_gml_operator_builtins(mb.module_mut(), Type::Instance(rt_type_id)).unwrap();
         let mut module = mb.build();
         declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
         crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();
@@ -242,7 +241,8 @@ pub(crate) mod tests {
 
     fn call_in_user_function(module: Module, callee: &str) -> Module {
         let mut module = module;
-        let mut fb = FunctionBuilder::new("user", void_sig(), Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("user", void_sig(), Visibility::Public, &module.type_vars);
         fb.set_registry(module.runtime_registry.clone());
         let ret = module.functions[module.runtime_registry[callee]]
             .sig

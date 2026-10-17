@@ -1,9 +1,85 @@
-use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::define_entity;
 
 define_entity!(TypeVarId);
 define_entity!(TypeId);
+
+/// Source of distinct [`Type::InferVar`] ids for one module.
+///
+/// Every untyped location gets its own [`TypeVarId`], so two placeholders
+/// compare equal only if they are the same variable. The ids are unique within
+/// the module that owns the allocator: the type solver reasons over the whole
+/// module (type-inference.md section 4.1), and passes such as the inliner move
+/// types between functions, so function-local ids would collide.
+///
+/// This is per-module state, not global state: each [`Module`](super::Module)
+/// owns one, and independent modules allocate independently.
+///
+/// Cloning a `TypeVarAllocator` yields a handle to the *same* counter. That is
+/// how a [`FunctionBuilder`](super::builder::FunctionBuilder) built outside the
+/// module (frontends translate function bodies before adding them) draws ids
+/// from the module it will be added to. It is deliberately not independent: an
+/// independent copy would re-issue ids already in use.
+///
+/// A serialized allocator is its next unissued id, so a deserialized module
+/// keeps issuing ids that do not collide with those already in the IR.
+#[derive(Debug, Clone)]
+pub struct TypeVarAllocator {
+    next: Arc<AtomicU32>,
+}
+
+impl TypeVarAllocator {
+    /// An allocator that has issued no ids. Use the one a [`Module`](super::Module)
+    /// or [`ModuleBuilder`](super::builder::ModuleBuilder) owns for anything
+    /// that ends up in that module; a fresh one is only for code that builds
+    /// IR in isolation (tests).
+    // No `Default`: a defaulted allocator would restart at 0 anywhere a
+    // struct is built with `..Default::default()`, which is how a second
+    // id space would slip into a module unnoticed.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            next: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// Issue an id never issued by this allocator (or any handle to it).
+    ///
+    /// # Panics
+    /// Panics if `u32::MAX` ids have been issued: wrapping would silently
+    /// re-issue an id in use.
+    pub fn fresh_id(&self) -> TypeVarId {
+        use crate::entity::EntityRef;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        assert!(id != u32::MAX, "TypeVarAllocator exhausted");
+        TypeVarId::new(id)
+    }
+
+    /// An untyped placeholder, [`Type::InferVar`] with an id no other
+    /// placeholder from this allocator has. Distinct from [`Type::Value`], the
+    /// honest, concrete type of a genuinely-dynamic value.
+    pub fn fresh_var(&self) -> Type {
+        Type::InferVar(self.fresh_id())
+    }
+}
+
+impl Serialize for TypeVarAllocator {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.next.load(Ordering::Relaxed).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TypeVarAllocator {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            next: Arc::new(AtomicU32::new(u32::deserialize(deserializer)?)),
+        })
+    }
+}
 
 /// A resolved type in the IR.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,7 +122,9 @@ pub enum Type {
         return_ty: Box<Type>,
     },
     /// A location that has no type yet. Frontends spell "the source does not
-    /// type this" as `InferVar`.
+    /// type this" as `InferVar`. Each such location has its own id, issued by
+    /// the module's [`TypeVarAllocator`]; two `InferVar`s are equal only if
+    /// they are the same variable.
     ///
     /// INVARIANT: never persists past the pipeline. `ValidateNoEscapedTypeVars`
     /// reports every surviving `InferVar` as RC0006 and stops the pipeline
@@ -61,16 +139,6 @@ pub enum Type {
 }
 
 impl Type {
-    /// Returns an untyped placeholder: [`Type::InferVar`] with a fixed id (`0`).
-    ///
-    /// The id does not identify a variable: every placeholder from this
-    /// function compares equal to every other. Distinct from [`Type::Value`],
-    /// the honest, concrete type of a genuinely-dynamic value.
-    pub fn fresh_var() -> Type {
-        use crate::entity::EntityRef;
-        Type::InferVar(TypeVarId::new(0))
-    }
-
     /// Returns true for heap-allocated reference types where `GetField`/`GetIndex`
     /// returns a live reference — mutations through the result propagate back to the
     /// source. All backends must preserve this contract.
@@ -172,4 +240,95 @@ pub enum TypeConstraint {
         index_ty: Type,
         elem_ty: Type,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
+    use crate::ir::func::Visibility;
+
+    #[test]
+    fn every_fresh_var_is_distinct() {
+        let alloc = TypeVarAllocator::new();
+        let vars: HashSet<Type> = (0..100).map(|_| alloc.fresh_var()).collect();
+        assert_eq!(vars.len(), 100);
+        assert_ne!(alloc.fresh_var(), alloc.fresh_var());
+    }
+
+    #[test]
+    fn clones_draw_from_the_same_counter() {
+        let alloc = TypeVarAllocator::new();
+        let handle = alloc.clone();
+        let a = alloc.fresh_var();
+        let b = handle.fresh_var();
+        let c = alloc.fresh_var();
+        assert_eq!(
+            [&a, &b, &c].into_iter().collect::<HashSet<_>>().len(),
+            3,
+            "a handle must not re-issue an id the original issued"
+        );
+    }
+
+    #[test]
+    fn separate_allocators_are_independent() {
+        // No shared state: a second allocator is not advanced by the first.
+        let a = TypeVarAllocator::new();
+        let b = TypeVarAllocator::new();
+        a.fresh_var();
+        a.fresh_var();
+        assert_eq!(b.fresh_var(), TypeVarAllocator::new().fresh_var());
+    }
+
+    #[test]
+    fn serialized_allocator_resumes_without_reissuing() {
+        let alloc = TypeVarAllocator::new();
+        let issued: Vec<Type> = (0..5).map(|_| alloc.fresh_var()).collect();
+        let json = serde_json::to_string(&alloc).unwrap();
+        let restored: TypeVarAllocator = serde_json::from_str(&json).unwrap();
+        let next = restored.fresh_var();
+        assert!(!issued.contains(&next));
+    }
+
+    /// The module's builders, its signature types and its own `fresh_var` all
+    /// draw from one counter, so no two placeholders in a module are equal.
+    #[test]
+    fn module_functions_and_signatures_share_one_id_space() {
+        let mb = ModuleBuilder::new("m");
+        let sig_var = mb.fresh_var();
+        let sig = FunctionSig {
+            params: vec![sig_var.clone()],
+            return_ty: mb.fresh_var(),
+            ..Default::default()
+        };
+        let mut f = FunctionBuilder::new("f", sig.clone(), Visibility::Public, mb.type_vars());
+        let mut g = FunctionBuilder::new("g", sig, Visibility::Public, mb.type_vars());
+        let in_f = f.fresh_var();
+        let in_g = g.fresh_var();
+        let in_module = mb.fresh_var();
+        let all = [sig_var, in_f, in_g, in_module];
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn independent_modules_do_not_share_ids() {
+        let a = ModuleBuilder::new("a");
+        let b = ModuleBuilder::new("b");
+        a.fresh_var();
+        a.fresh_var();
+        assert_eq!(b.fresh_var(), ModuleBuilder::new("c").fresh_var());
+    }
+
+    /// A deserialized module keeps allocating past the ids already in its IR.
+    #[test]
+    fn deserialized_module_does_not_reissue_ids() {
+        let mb = ModuleBuilder::new("m");
+        let before: Vec<Type> = (0..3).map(|_| mb.fresh_var()).collect();
+        let module = mb.build();
+        let json = serde_json::to_string(&module).unwrap();
+        let restored: crate::ir::Module = serde_json::from_str(&json).unwrap();
+        assert!(!before.contains(&restored.fresh_var()));
+    }
 }

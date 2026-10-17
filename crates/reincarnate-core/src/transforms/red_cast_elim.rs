@@ -148,6 +148,7 @@ mod tests {
     use crate::entity::EntityRef;
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{FuncId, Type, Visibility};
 
     // ---- Identity & idempotency tests ----
@@ -160,7 +161,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let val = fb.const_int(1, 64); // Int(64)
         let cast = fb.cast(val, Type::Bool);
         fb.ret(Some(cast));
@@ -181,7 +183,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let a = fb.const_int(1, 64);
         let b = fb.const_int(1, 64);
         let val = fb.cmp(crate::ir::CmpKind::Eq, a, b);
@@ -199,7 +202,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let a = fb.const_int(1, 64);
         let b = fb.const_int(1, 64);
         let val = fb.cmp(crate::ir::CmpKind::Eq, a, b);
@@ -239,7 +243,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         let coerced = fb.coerce(p, Type::Int(64));
         fb.ret(Some(coerced));
@@ -264,7 +269,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         let c1 = fb.cast(p, Type::Int(64));
         let c2 = fb.cast(c1, Type::Int(64));
@@ -301,7 +307,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0); // Unknown
         let cast = fb.cast(p, Type::Int(64));
         fb.ret(Some(cast));
@@ -322,7 +329,8 @@ mod tests {
             return_ty: Type::Instance(foo_id),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         // cast() produces NullableCoerce kind.
         let cast = fb.cast(p, Type::Instance(foo_id));
@@ -350,7 +358,8 @@ mod tests {
             return_ty: Type::Int(32),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         let coerced = fb.coerce(p, Type::Int(32));
         fb.ret(Some(coerced));
@@ -377,7 +386,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let val = fb.const_int(1, 64); // Type::Int(64)
         let cast = fb.cast(val, Type::Bool);
         fb.ret(Some(cast));

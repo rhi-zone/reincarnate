@@ -257,11 +257,12 @@ pub fn resolve_type(
     pool: &ConstantPool,
     index: &Index<Multiname>,
     program_classes: &HashSet<String>,
+    type_vars: &reincarnate_core::ir::TypeVarAllocator,
 ) -> Result<reincarnate_core::ir::Type, String> {
     use reincarnate_core::ir::Type;
 
     if index.0 == 0 {
-        return Ok(Type::fresh_var());
+        return Ok(type_vars.fresh_var());
     }
 
     let name = resolve_class_ref(pool, index)?;
@@ -278,8 +279,8 @@ pub fn resolve_type(
                     .to_string(),
             );
         }
-        "Object" => Type::fresh_var(),
-        _ if program_classes.contains(&name) => Type::fresh_var(),
+        "Object" => type_vars.fresh_var(),
+        _ if program_classes.contains(&name) => type_vars.fresh_var(),
         _ => {
             return Err(format!(
                 "type `{name}` is a class defined outside the program; an external class reference has no IR representation"
@@ -398,19 +399,21 @@ mod tests {
         }); // mn 6 = MyClass
 
         let classes: HashSet<String> = ["MyClass".to_string()].into();
-        let ty = |i| resolve_type(&pool, &Index::new(i), &classes).unwrap();
-        // Every InferVar placeholder compares equal (id 0); this pins "untyped", not a shared variable.
-        assert_eq!(ty(0), Type::fresh_var()); // index 0 = *
+        let type_vars = reincarnate_core::ir::TypeVarAllocator::new();
+        let ty = |i| resolve_type(&pool, &Index::new(i), &classes, &type_vars).unwrap();
+        // `*` is untyped: an InferVar, and a distinct one on every resolution.
+        assert!(matches!(ty(0), Type::InferVar(_))); // index 0 = *
+        assert_ne!(ty(0), ty(0));
         assert_eq!(ty(1), Type::Int(32));
         assert_eq!(ty(2), Type::Float(64));
         assert_eq!(ty(3), Type::Bool);
         assert_eq!(ty(4), Type::String);
         assert_eq!(ty(5), Type::Void);
         // The program's own class types are left untyped.
-        assert_eq!(ty(6), Type::fresh_var());
+        assert!(matches!(ty(6), Type::InferVar(_)));
         // A class outside the program is an error, as is a bad index.
-        assert!(resolve_type(&pool, &Index::new(6), &HashSet::new()).is_err());
-        assert!(resolve_type(&pool, &Index::new(7), &classes).is_err());
+        assert!(resolve_type(&pool, &Index::new(6), &HashSet::new(), &type_vars).is_err());
+        assert!(resolve_type(&pool, &Index::new(7), &classes, &type_vars).is_err());
     }
 
     #[test]

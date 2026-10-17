@@ -22,7 +22,7 @@ use super::module::{
     ClassDef, CoreFuncs, EntryPoint, EnumDef, ExternalImport, Global, Import, Module, StructDef,
     TypeDecl,
 };
-use super::ty::{FunctionSig, Type, TypeId};
+use super::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
 use super::value::{Constant, ValueId};
 
 /// Builder for constructing a single [`Function`].
@@ -39,13 +39,27 @@ pub struct FunctionBuilder {
     /// Empty by default — test code that builds functions without a module
     /// registry must use [`call`] with a `FuncId` directly.
     registry: HashMap<String, super::func::FuncId>,
+    /// Where [`fresh_var`](Self::fresh_var) draws its ids. For a function that
+    /// will be added to a module this is that module's allocator, so the
+    /// variables are distinct from every other variable in the module.
+    type_vars: TypeVarAllocator,
 }
 
 impl FunctionBuilder {
     /// Create a new function builder.
     ///
     /// Creates the entry block and allocates `ValueId`s for each parameter.
-    pub fn new(name: impl Into<String>, sig: FunctionSig, visibility: Visibility) -> Self {
+    ///
+    /// `type_vars` must be the allocator of the module the function will be
+    /// added to ([`Module::type_vars`], [`ModuleBuilder::type_vars`]), and the
+    /// same one that produced any `InferVar` already in `sig`. Tests that build
+    /// a function in isolation may pass a fresh [`TypeVarAllocator::new`].
+    pub fn new(
+        name: impl Into<String>,
+        sig: FunctionSig,
+        visibility: Visibility,
+        type_vars: &TypeVarAllocator,
+    ) -> Self {
         let name = name.into();
         let mut blocks = PrimaryMap::new();
         let mut value_types = PrimaryMap::new();
@@ -87,6 +101,7 @@ impl FunctionBuilder {
             func,
             current_block: entry,
             registry: HashMap::new(),
+            type_vars: type_vars.clone(),
         }
     }
 
@@ -935,13 +950,15 @@ impl FunctionBuilder {
     }
 
     /// Return an untyped placeholder for a value whose type the frontend does
-    /// not know. Delegates to [`Type::fresh_var`]; the placeholder must not
+    /// not know. Each call returns a distinct variable, drawn from the
+    /// [`TypeVarAllocator`] the builder was created with (the module's, for a
+    /// function that will be added to that module); the placeholder must not
     /// survive the pipeline (RC0006). Distinct from [`Type::Value`], the
     /// honest type of a genuinely-dynamic value.
     /// Frontends should call this wherever a value's concrete type is an
     /// inference gap (not where it is genuinely dynamic).
     pub fn fresh_var(&mut self) -> Type {
-        Type::fresh_var()
+        self.type_vars.fresh_var()
     }
 }
 
@@ -1148,8 +1165,17 @@ impl ModuleBuilder {
     /// frontend does not yet know a value's type.
     ///
     /// Delegates to [`Module::fresh_var`].
-    pub fn fresh_var(&mut self) -> crate::ir::ty::Type {
+    pub fn fresh_var(&self) -> crate::ir::ty::Type {
         self.module.fresh_var()
+    }
+
+    /// The allocator that issues this module's [`Type::InferVar`] ids.
+    ///
+    /// Hand it to [`FunctionBuilder::new`] for every function that will be
+    /// added to this module, and use it to type function signatures built
+    /// before their builder exists.
+    pub fn type_vars(&self) -> &TypeVarAllocator {
+        &self.module.type_vars
     }
 
     /// Intern a named type and return its [`TypeId`].
@@ -1204,7 +1230,12 @@ mod tests {
     use super::*;
 
     fn void_fn(name: &str) -> FunctionBuilder {
-        FunctionBuilder::new(name, FunctionSig::default(), Visibility::Public)
+        FunctionBuilder::new(
+            name,
+            FunctionSig::default(),
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        )
     }
 
     #[test]
@@ -1339,7 +1370,7 @@ mod tests {
         let mb = ModuleBuilder::new("test");
         let registry = mb.runtime_registry().clone();
 
-        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(registry);
 
         let a = fb.param(0);
@@ -1382,7 +1413,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("choose", sig, Visibility::Public, &TypeVarAllocator::new());
 
         let cond = fb.param(0);
         let x = fb.param(1);
@@ -1415,7 +1447,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("main", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("main", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.ret(None);
         let func = fb.build();
 
@@ -1447,7 +1480,7 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
         let a = fb.const_int(1, 32);
         let b = fb.const_int(2, 32);
         assert!(matches!(

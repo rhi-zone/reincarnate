@@ -279,13 +279,13 @@ pub(super) fn translate_with_body(
     let self_ty = wctx
         .instance_class
         .and_then(|n| instance_types.get(n).copied())
-        .map_or_else(Type::fresh_var, Type::Instance);
+        .map_or_else(|| wctx.ctx.type_vars.fresh_var(), Type::Instance);
     let sig = FunctionSig {
         params: vec![self_ty], // _self
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new(wctx.inner_name, sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(wctx.inner_name, sig, Visibility::Public, wctx.ctx.type_vars);
     fb.set_registry(wctx.ctx.registry.clone());
     fb.name_value(fb.param(0), "_self".to_string());
 
@@ -301,7 +301,7 @@ pub(super) fn translate_with_body(
         .ctx
         .class_name
         .and_then(|n| instance_types.get(n).copied())
-        .map_or_else(Type::fresh_var, Type::Instance);
+        .map_or_else(|| wctx.ctx.type_vars.fresh_var(), Type::Instance);
     // Pre-allocate capture types before calling add_capture_params to avoid
     // double-borrowing fb inside the map closure.
     // captured_names[0] is always "_rt" (the runtime handle).
@@ -422,6 +422,7 @@ pub(super) fn translate_with_body(
         instance_types: ctx.instance_types,
         gml_object_type_id: ctx.gml_object_type_id,
         registry: ctx.registry,
+        type_vars: ctx.type_vars,
         user_func_names: ctx.user_func_names,
         rt_ty: ctx.rt_ty.clone(),
         stateful_runtime_names: ctx.stateful_runtime_names,

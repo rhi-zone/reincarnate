@@ -1724,6 +1724,7 @@ pub fn structurize(func: &mut Function) -> Result<Shape, CoreError> {
 mod tests {
     use super::*;
     use crate::ir::builder::FunctionBuilder;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{CmpKind, FunctionSig, Type, Visibility};
 
     #[test]
@@ -1733,7 +1734,7 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("id", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("id", sig, Visibility::Public, &TypeVarAllocator::new());
         let a = fb.param(0);
         fb.ret(Some(a));
 
@@ -1750,7 +1751,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("chain", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("chain", sig, Visibility::Public, &TypeVarAllocator::new());
 
         let b1 = fb.create_block();
         let b2 = fb.create_block();
@@ -1785,7 +1787,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("diamond", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("diamond", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1827,7 +1830,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("if_then", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("if_then", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1878,7 +1882,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("while_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "while_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let header = fb.create_block();
@@ -1920,7 +1929,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("for_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "for_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
 
         let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
         let body = fb.create_block();
@@ -1967,7 +1981,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("general_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "general_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let header = fb.create_block();
@@ -2013,7 +2032,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("nested", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("nested", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let loop_cond = fb.param(1);
 
@@ -2064,7 +2084,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("dom_test", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "dom_test",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let a = fb.create_block();
@@ -2112,7 +2137,12 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("trailing_else", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "trailing_else",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let a = fb.param(1);
         let b = fb.param(2);
@@ -2175,7 +2205,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("trailing_both", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "trailing_both",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let then_mid = fb.create_block();
@@ -2243,7 +2278,12 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("logical_and", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "logical_and",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let a = fb.param(1);
         let b = fb.param(2);
@@ -2303,7 +2343,12 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("or_simple", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "or_simple",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let other = fb.param(1);
 
@@ -2360,7 +2405,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("inv_and", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("inv_and", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let y = fb.param(1);
 
@@ -2452,7 +2498,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("inv_or", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("inv_or", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let y = fb.param(1);
 
@@ -2541,7 +2588,12 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("inv_and_not", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "inv_and_not",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let x = fb.param(0);
         let y = fb.param(1);
 
@@ -2609,7 +2661,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("loop_exit_insts", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "loop_exit_insts",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let inner_cond = fb.param(1);
 
@@ -2697,7 +2754,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("switch_trailing", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "switch_trailing",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let val = fb.param(0);
 
         let case0 = fb.create_block();
@@ -2789,7 +2851,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("not_greedy", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "not_greedy",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let inner = fb.param(1);
 
@@ -2899,7 +2966,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("repeat_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "repeat_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
 
         let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
         let exit = fb.create_block();
@@ -2956,7 +3028,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("implicit_exit", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "implicit_exit",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -3016,7 +3093,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("switch_fallthrough", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "switch_fallthrough",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let val = fb.param(0);
 
         let shared_block = fb.create_block();
@@ -3121,7 +3203,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("loop_exit_test", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "loop_exit_test",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let param = fb.param(0);
 
         let header = fb.create_block();

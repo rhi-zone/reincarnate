@@ -8,6 +8,7 @@ use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use std::fs;
 
 use super::imports::relative_import_path;
+use reincarnate_core::ir::TypeVarAllocator;
 
 /// Runtime config declaring no system modules, as `runtime/flash/ts/runtime.json`
 /// does: the Flash frontend emits no system call that survives the rewrite.
@@ -42,7 +43,7 @@ fn simple_add_function() {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
@@ -73,7 +74,8 @@ fn branching_with_block_args() {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("choose", sig, Visibility::Public, &TypeVarAllocator::new());
 
         let cond = fb.param(0);
         let x = fb.param(1);
@@ -213,7 +215,8 @@ fn no_runtime_import_without_system_calls() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("noop", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("noop", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
     });
@@ -238,7 +241,12 @@ fn constants_all_types() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("constants", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "constants",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.set_registry(mb.runtime_registry().clone());
         // Each constant is passed to a call so it actually appears in output.
         let a = fb.const_null();
@@ -286,7 +294,8 @@ fn array_and_struct_init() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("init", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("init", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
 
         let a = fb.const_int(1, 64);
@@ -324,7 +333,12 @@ fn mem2reg_plus_emit_eliminates_alloc_store_load() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("identity", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "identity",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     let param = fb.param(0);
     // Alloc → Store → Load chain (typical local variable pattern).
     let ptr = fb.alloc(Type::Int(64));
@@ -388,7 +402,12 @@ fn bracket_notation_for_non_ident_fields() {
             return_ty: Type::Value,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("get_prop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "get_prop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let obj = fb.param(0);
         // Qualified field → short name extraction.
         let result = fb.get_field(obj, "flash.display::Loader", Type::Value);
@@ -416,7 +435,8 @@ fn emit_structured_if_else() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("diamond", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("diamond", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -461,7 +481,12 @@ fn emit_while_loop() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("while_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "while_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let header = fb.create_block();
@@ -499,7 +524,12 @@ fn emit_for_loop() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("for_loop", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "for_loop",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         fb.set_registry(mb.runtime_registry().clone());
 
         let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
@@ -569,7 +599,12 @@ fn emit_class_with_methods() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Fighter::new", ctor_sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Fighter::new",
+        ctor_sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Fighter".into(),
@@ -584,7 +619,12 @@ fn emit_class_with_methods() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Fighter::attack", method_sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Fighter::attack",
+        method_sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Fighter".into(),
@@ -603,7 +643,12 @@ fn emit_class_with_methods() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Fighter::create", static_sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Fighter::create",
+        static_sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Fighter".into(),
@@ -620,7 +665,12 @@ fn emit_class_with_methods() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Fighter::get_health", getter_sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Fighter::get_health",
+        getter_sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Fighter".into(),
@@ -707,7 +757,12 @@ fn emit_class_and_free_functions() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Foo::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Foo::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(Vec::new(), "Foo".into(), MethodKind::Constructor);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build()).unwrap();
@@ -733,7 +788,7 @@ fn emit_class_and_free_functions() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("init", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("init", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
 
@@ -816,7 +871,12 @@ fn emit_nested_class_directory() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Swamp::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Swamp::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Swamp".into(),
@@ -882,7 +942,12 @@ fn emit_class_extending(
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Child::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build()).unwrap();
@@ -965,7 +1030,12 @@ fn emit_intra_module_imports() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Monster::new", sig.clone(), Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Monster::new",
+        sig.clone(),
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into()],
         "Monster".into(),
@@ -974,7 +1044,12 @@ fn emit_intra_module_imports() {
     fb.ret(None);
     let monster_ctor = mb.add_function(fb.build()).unwrap();
 
-    let mut fb = FunctionBuilder::new("Swamp::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Swamp::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(
         vec!["classes".into(), "Scenes".into()],
         "Swamp".into(),
@@ -1041,7 +1116,8 @@ fn qualified_call_emits_method_dispatch() {
             return_ty: Type::Value,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let receiver = fb.param(0);
         let arg1 = fb.const_string("text");
         let arg2 = fb.const_bool(true);
@@ -1069,7 +1145,8 @@ fn qualified_get_field_emits_short_name() {
             return_ty: Type::Value,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let obj = fb.param(0);
         let result = fb.get_field(obj, "classes:BaseContent::flags", Type::Value);
         fb.ret(Some(result));
@@ -1094,7 +1171,8 @@ fn qualified_set_field_emits_short_name() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let obj = fb.param(0);
         let val = fb.param(1);
         fb.set_field(obj, "classes:BaseContent::flags", val);
@@ -1121,7 +1199,8 @@ fn call_method_emits_receiver_dot_method() {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let a = fb.param(0);
         let b = fb.param(1);
         let result = fb.call_method(a, "add", &[b], Type::Int(64));
@@ -1144,7 +1223,8 @@ fn unqualified_callproperty_emits_receiver_dot_method() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let player = fb.param(0);
         let result = fb.call_method(player, "isNaga", &[], Type::Bool);
         fb.ret(Some(result));
@@ -1166,7 +1246,8 @@ fn cast_elided_when_source_type_matches() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         fb.ret(Some(casted));
@@ -1188,7 +1269,8 @@ fn cast_inlined_uses_as_t() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         fb.ret(Some(casted));
@@ -1211,7 +1293,8 @@ fn cast_binding_uses_type_annotation() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         // Use the cast result in a non-dead side-effecting call to keep both uses alive.
@@ -1239,7 +1322,8 @@ fn if_else_empty_else_suppressed() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1279,7 +1363,8 @@ fn if_else_empty_then_flips_condition() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1322,7 +1407,8 @@ fn if_else_both_empty_omits_entire_if() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1359,7 +1445,8 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let cond = fb.param(0);
         let not_cond = fb.not(cond);
@@ -1402,7 +1489,8 @@ fn if_else_empty_then_flips_cmp_operator() {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let a = fb.param(0);
         let b = fb.param(1);
         let cmp = fb.cmp(CmpKind::Ge, a, b);
@@ -1454,7 +1542,12 @@ fn emit_interface_class() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("IEventListener::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "IEventListener::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(Vec::new(), "IEventListener".into(), MethodKind::Constructor);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build()).unwrap();
@@ -1502,7 +1595,8 @@ fn type_check_struct_uses_is_type() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let check = fb.type_check(x, Type::Instance(monster_id));
         fb.ret(Some(check));
@@ -1528,7 +1622,8 @@ fn cast_struct_uses_as_type() {
             return_ty: Type::Instance(monster_id),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Instance(monster_id));
         fb.ret(Some(casted));
@@ -1553,7 +1648,8 @@ fn coerce_int_emits_inline_bitor() {
             return_ty: Type::Int(32),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Int(32));
         fb.ret(Some(coerced));
@@ -1574,7 +1670,8 @@ fn coerce_float_emits_number_call() {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Float(64));
         fb.ret(Some(coerced));
@@ -1595,7 +1692,8 @@ fn coerce_uint_emits_inline_ushr() {
             return_ty: Type::UInt(32),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::UInt(32));
         fb.ret(Some(coerced));
@@ -1616,7 +1714,8 @@ fn coerce_string_emits_string_call() {
             return_ty: Type::String,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::String);
         fb.ret(Some(coerced));
@@ -1637,7 +1736,8 @@ fn coerce_bool_emits_boolean_call() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Bool);
         fb.ret(Some(coerced));
@@ -1659,7 +1759,8 @@ fn coerce_struct_emits_ts_assertion() {
             return_ty: Type::Instance(monster_id),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Instance(monster_id));
         fb.ret(Some(coerced));
@@ -1686,7 +1787,8 @@ fn redundant_astype_eliminated() {
             return_ty: Type::Instance(monster_id),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let x = fb.param(0);
         // Cast to same type — should be eliminated by linear lowering.
         let casted = fb.cast(x, Type::Instance(monster_id));
@@ -1744,7 +1846,12 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "Child::new",
+        sig,
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
     let this = fb.param(0);
     fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
@@ -1809,7 +1916,7 @@ fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error:
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
     emit_module_to_string(
@@ -1822,7 +1929,7 @@ fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error:
 
 #[test]
 fn unprintable_types_are_errors() {
-    let err = emit_function_with_param(Type::fresh_var()).unwrap_err();
+    let err = emit_function_with_param(TypeVarAllocator::new().fresh_var()).unwrap_err();
     assert!(
         err.to_string().contains("InferVar"),
         "unexpected error: {err}"
@@ -1856,7 +1963,7 @@ fn unresolved_flash_system_calls_are_errors() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.system_call("renderer", "clear", &[], Type::Void);
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
@@ -1886,7 +1993,12 @@ fn emit_calling(callee: &str) -> Result<String, CoreError> {
         },
     )
     .unwrap();
-    let mut fb = FunctionBuilder::new("caller", FunctionSig::default(), Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "caller",
+        FunctionSig::default(),
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_registry(mb.runtime_registry().clone());
     fb.try_call_named(callee, &[], Type::Void).unwrap();
     fb.ret(None);
@@ -1927,7 +2039,12 @@ fn natively_lowered_builtins_are_exactly_the_lowering_arms() {
 #[test]
 fn closure_reference_is_refused() {
     let mut mb = ModuleBuilder::new("test");
-    let mut fb = FunctionBuilder::new("outer", FunctionSig::default(), Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "outer",
+        FunctionSig::default(),
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     let c = fb.const_int(1, 64);
     let f = fb.make_closure("inner", &[c], Type::Value);
     fb.ret(Some(f));
@@ -2046,7 +2163,12 @@ fn flat_output_refuses_a_generated_runtime_function_naming_the_cause() {
         },
     )
     .unwrap();
-    let mut fb = FunctionBuilder::new("caller", FunctionSig::default(), Visibility::Public);
+    let mut fb = FunctionBuilder::new(
+        "caller",
+        FunctionSig::default(),
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
     fb.set_registry(mb.runtime_registry().clone());
     fb.try_call_named("gen_fn", &[], Type::Void).unwrap();
     fb.ret(None);
@@ -2160,7 +2282,8 @@ fn ushr_emits_native_unsigned_shift() {
             return_ty: Type::UInt(32),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("shift", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("shift", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
@@ -2192,7 +2315,8 @@ fn instanceof_val_emits_native_instanceof() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("check", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("check", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
@@ -2216,7 +2340,7 @@ fn emit_int32_builtin(name: &'static str) -> String {
             return_ty: Type::Int(32),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("op", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("op", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
@@ -2276,7 +2400,8 @@ fn dynamic_value_primitives_emit_native_operators() {
                 return_ty: ret.clone(),
                 ..Default::default()
             };
-            let mut fb = FunctionBuilder::new("op", sig, Visibility::Public);
+            let mut fb =
+                FunctionBuilder::new("op", sig, Visibility::Public, &TypeVarAllocator::new());
             fb.set_registry(mb.runtime_registry().clone());
             let a = fb.param(0);
             let b = fb.param(1);
@@ -2310,7 +2435,8 @@ fn strict_equality_with_null_stays_strict() {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("is_null", sig, Visibility::Public);
+        let mut fb =
+            FunctionBuilder::new("is_null", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let n = fb.const_null();

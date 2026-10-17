@@ -30,7 +30,7 @@ No frontend crate exists for other engines.
 
 The `Frontend` trait (`pipeline/frontend.rs`) has `supported_engines` and `extract`, which returns a `FrontendOutput`: `modules`, `assets`, `runtime_variant`, and `frontend_passes: Vec<Box<dyn PureIrPass>>`. `PureIrPass` is a marker trait on `Transform` (`pipeline/transform.rs`). The CLI appends `frontend_passes` after the whole standard pipeline, so they run after `validate-no-escaped-type-vars` and before structurization.
 
-Frontends assign the types they know (e.g. `fb.system_call("Flash.Object", "newObject", &pairs, ty)` in `reincarnate-frontend-flash/src/translate.rs`) and use `Type::fresh_var()` placeholders elsewhere (e.g. `reincarnate-frontend-gamemaker/src/translate/mod.rs`).
+Frontends assign the types they know (e.g. `fb.system_call("Flash.Object", "newObject", &pairs, ty)` in `reincarnate-frontend-flash/src/translate.rs`) and use `fresh_var()` placeholders elsewhere (e.g. `reincarnate-frontend-gamemaker/src/translate/mod.rs`). Each placeholder is a distinct `InferVar`, drawn from the module's `TypeVarAllocator` (`ModuleBuilder::type_vars()`), which `FunctionBuilder::new` takes so that functions built outside the module still allocate from it.
 
 ## Transform pipeline
 

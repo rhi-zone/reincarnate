@@ -28,5 +28,7 @@ pub use module::{
 pub use name_interner::NameInterner;
 pub use name_table::NameTable;
 pub use structurize::structurize;
-pub use ty::{parse_type_notation, FunctionSig, Type, TypeConstraint, TypeId, TypeVarId};
+pub use ty::{
+    parse_type_notation, FunctionSig, Type, TypeConstraint, TypeId, TypeVarAllocator, TypeVarId,
+};
 pub use value::{Constant, ValueId};

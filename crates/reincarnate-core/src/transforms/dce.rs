@@ -466,6 +466,7 @@ mod tests {
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::inst::Terminator;
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{Type, Visibility};
 
     fn apply_dce(func: Function) -> (Function, crate::ir::Module) {
@@ -481,7 +482,7 @@ mod tests {
     fn fb_with_registry(name: &str, sig: FunctionSig) -> FunctionBuilder {
         let mb = ModuleBuilder::new("test");
         let registry = mb.runtime_registry().clone();
-        let mut fb = FunctionBuilder::new(name, sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(name, sig, Visibility::Private, &TypeVarAllocator::new());
         fb.set_registry(registry);
         fb
     }
@@ -556,7 +557,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         // Call a non-builtin — it has side effects and must be kept.
         let _call_result = fb.call(side_effect_fid, &[], Type::Void);
         fb.ret(None);

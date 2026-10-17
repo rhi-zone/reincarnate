@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use reincarnate_core::ir::{
     AbstractMember, ClassDef, Constant, EntryPoint, FieldDef, FuncId, Function, FunctionSig,
-    MethodKind, Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, Visibility,
+    MethodKind, Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, TypeVarAllocator,
+    Visibility,
 };
 use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, Trait, TraitKind};
 
@@ -35,6 +36,7 @@ pub fn translate_class(
     class_idx: usize,
     class_type_ids: &HashMap<String, TypeId>,
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<ClassInfo, String> {
     let instance = &abc.instances[class_idx];
@@ -69,7 +71,8 @@ pub fn translate_class(
     check_trait_names(pool, &class.traits, "static")?;
 
     // Build StructDef from instance Slot traits (mutable instance fields).
-    let instance_fields = extract_instance_fields(pool, &instance.traits, program_classes)?;
+    let instance_fields =
+        extract_instance_fields(pool, &instance.traits, program_classes, type_vars)?;
     let struct_def = StructDef {
         name: class_short_name.clone(),
         namespace: class_ns.clone(),
@@ -97,6 +100,7 @@ pub fn translate_class(
         Some(&class_short_name),
         class_type_ids,
         program_classes,
+        type_vars,
         registry,
     )?;
     if let Some(mut func) = ctor {
@@ -125,6 +129,7 @@ pub fn translate_class(
                 Some(&class_short_name),
                 class_type_ids,
                 program_classes,
+                type_vars,
                 registry,
             )? {
                 func.namespace = class_ns.clone();
@@ -144,11 +149,12 @@ pub fn translate_class(
                         "{func_name}: an abstract member cannot carry rest or optional parameters"
                     ));
                 }
-                let return_ty = resolve_type(pool, &method.return_type, program_classes)?;
+                let return_ty =
+                    resolve_type(pool, &method.return_type, program_classes, type_vars)?;
                 let params: Vec<Type> = method
                     .params
                     .iter()
-                    .map(|p| resolve_type(pool, &p.kind, program_classes))
+                    .map(|p| resolve_type(pool, &p.kind, program_classes, type_vars))
                     .collect::<Result<_, _>>()?;
                 abstract_members.push(AbstractMember {
                     name: bare_name,
@@ -173,6 +179,7 @@ pub fn translate_class(
         None,
         class_type_ids,
         program_classes,
+        type_vars,
         registry,
     )?;
     if let Some(mut func) = cinit {
@@ -188,7 +195,7 @@ pub fn translate_class(
     }
 
     // Static fields: class-level slot/const traits.
-    let static_fields = extract_fields(pool, &class.traits, program_classes)?;
+    let static_fields = extract_fields(pool, &class.traits, program_classes, type_vars)?;
 
     // Static methods from class traits.
     // AVM2 register 0 is always reserved (global scope for statics), so
@@ -206,6 +213,7 @@ pub fn translate_class(
                 None,
                 class_type_ids,
                 program_classes,
+                type_vars,
                 registry,
             )?
             else {
@@ -296,6 +304,7 @@ fn extract_instance_fields(
     pool: &ConstantPool,
     traits: &[Trait],
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
 ) -> Result<StructFieldVec, String> {
     let mut slots = Vec::new();
     for trait_ in traits {
@@ -304,7 +313,7 @@ fn extract_instance_fields(
                 type_name, value, ..
             } => {
                 let name = resolve_trait_bare_name(pool, trait_)?;
-                let ty = resolve_type(pool, type_name, program_classes)?;
+                let ty = resolve_type(pool, type_name, program_classes, type_vars)?;
                 let default = explicit_default(pool, &name, value.as_ref())?;
                 slots.push(FieldDef { name, ty, default });
             }
@@ -329,6 +338,7 @@ fn extract_fields(
     pool: &ConstantPool,
     traits: &[Trait],
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
 ) -> Result<Vec<StaticField>, String> {
     let mut fields = Vec::new();
     for trait_ in traits {
@@ -346,7 +356,7 @@ fn extract_fields(
             | TraitKind::Class { .. } => continue,
         };
         let name = resolve_trait_bare_name(pool, trait_)?;
-        let ty = resolve_type(pool, type_name, program_classes)?;
+        let ty = resolve_type(pool, type_name, program_classes, type_vars)?;
         let default = explicit_default(pool, &name, value.as_ref())?;
         fields.push(StaticField {
             name,
@@ -453,6 +463,7 @@ fn translate_class_method(
     class_name: Option<&str>,
     class_type_ids: &HashMap<String, TypeId>,
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<Option<Function>, String> {
     let idx = method_idx.0 as usize;
@@ -489,7 +500,7 @@ fn translate_class_method(
         }
         // Static methods and the static initializer: register 0 is the class/global
         // scope object, which has no declared type.
-        None => Type::fresh_var(),
+        None => type_vars.fresh_var(),
     };
     param_types.push(self_ty);
     param_names.push(None); // `this` — backend handles via self_value
@@ -501,7 +512,7 @@ fn translate_class_method(
     let mut defaults: Vec<Option<Constant>> = Vec::new();
     defaults.push(None); // `this` has no default
     for param in &method.params {
-        param_types.push(resolve_type(pool, &param.kind, program_classes)?);
+        param_types.push(resolve_type(pool, &param.kind, program_classes, type_vars)?);
         param_names.push(None);
         defaults.push(
             param
@@ -517,7 +528,7 @@ fn translate_class_method(
         defaults.pop();
     }
 
-    let return_type = resolve_type(pool, &method.return_type, program_classes)?;
+    let return_type = resolve_type(pool, &method.return_type, program_classes, type_vars)?;
 
     let sig = FunctionSig {
         params: param_types,
@@ -535,6 +546,7 @@ fn translate_class_method(
         true,
         context,
         program_classes,
+        type_vars,
         registry,
     )?;
     Ok(Some(func))
@@ -679,8 +691,15 @@ pub fn translate_abc_to_module(
     // Translate classes
     let mut entry_class_found = false;
     for i in 0..abc.instances.len() {
-        let info = translate_class(abc, i, &class_type_ids, program_classes, &registry)
-            .map_err(|e| format!("class #{i}: {e}"))?;
+        let info = translate_class(
+            abc,
+            i,
+            &class_type_ids,
+            program_classes,
+            mb.type_vars(),
+            &registry,
+        )
+        .map_err(|e| format!("class #{i}: {e}"))?;
         if document_class == Some(dotted_name(&info.namespace, &info.name).as_str()) {
             entry_class_found = true;
         }

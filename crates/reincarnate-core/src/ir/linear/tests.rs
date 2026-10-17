@@ -11,6 +11,7 @@ use crate::ir::inst::CmpKind;
 use crate::ir::structurize::structurize;
 use crate::ir::ty::{FunctionSig, Type};
 use crate::ir::value::Constant;
+use crate::ir::TypeVarAllocator;
 
 /// Build a `pure_fids` set containing all core builtin FuncIds from a core module.
 fn core_pure_fids() -> std::collections::HashSet<crate::ir::func::FuncId> {
@@ -25,7 +26,7 @@ fn linearize_simple_block() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let sum = fb.add(a, b).unwrap();
@@ -48,7 +49,7 @@ fn linearize_if_else() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let x = fb.param(1);
     let y = fb.param(2);
@@ -80,7 +81,7 @@ fn linearize_constant_def() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let c = fb.const_int(42, 64);
     fb.ret(Some(c));
     let func = fb.build();
@@ -111,7 +112,7 @@ fn resolve_constant_classified() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let c = fb.const_float(42.0);
     let sum = fb.add(a, c).unwrap();
@@ -134,7 +135,7 @@ fn resolve_dead_pure_eliminated() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let _dead = fb.add(a, b).unwrap(); // unused
@@ -158,7 +159,7 @@ fn resolve_cascading_dead_code() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let sum = fb.add(a, b).unwrap();
@@ -182,7 +183,7 @@ fn resolve_multi_use_not_lazy() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let sum = fb.add(a, b).unwrap();
@@ -210,7 +211,7 @@ fn full_pipeline_simple_add() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let sum = fb.add(a, b).unwrap();
@@ -244,7 +245,7 @@ fn full_pipeline_constant_inlining() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let c = fb.const_float(42.0);
     let sum = fb.add(a, c).unwrap();
@@ -278,7 +279,7 @@ fn full_pipeline_dead_pure_eliminated() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let _dead = fb.add(a, b).unwrap();
@@ -309,7 +310,7 @@ fn full_pipeline_if_else() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("choose", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let x = fb.param(1);
     let y = fb.param(2);
@@ -360,7 +361,7 @@ fn empty_if_keeps_side_effecting_condition() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.call(probe, &[], Type::Bool);
     let (then_block, _) = fb.create_block_with_params(&[]);
     let (else_block, _) = fb.create_block_with_params(&[]);
@@ -518,7 +519,7 @@ fn loop_init_assigns_emitted() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let (header, header_vals) = fb.create_block_with_params(&[Type::Int(64)]);
     let body_block = fb.create_block();
     let exit = fb.create_block();
@@ -570,7 +571,7 @@ fn pipeline_deterministic() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let a = fb.param(1);
     let b = fb.param(2);
@@ -632,7 +633,7 @@ fn shared_name_gets_decl() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let v_src = fb.param(0);
     fb.name_value(v_src, "x".to_string());
     let v_cast = fb.cast(v_src, Type::Int(32));
@@ -665,7 +666,7 @@ fn shared_name_with_different_types_is_an_error() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let v_src = fb.param(0);
     fb.name_value(v_src, "x".to_string());
     let v_cast = fb.cast(v_src, Type::Int(32));
@@ -696,7 +697,7 @@ fn duplicate_param_names_deduped() {
         return_ty: Type::Float(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     // Name both params the same.
@@ -736,7 +737,7 @@ fn reassigned_self_param_renamed() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("method", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("method", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_class(vec![], "Foo".to_string(), MethodKind::Instance);
 
     let self_param = fb.param(0);
@@ -782,7 +783,7 @@ fn store_target_uses_var_name() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let p0 = fb.param(0);
     let p1 = fb.param(1);
     let ptr = fb.alloc(Type::Int(64));
@@ -830,7 +831,7 @@ fn debug_name_propagates_through_cast() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let obj = fb.param(0);
     let v_field = fb.get_field(obj, "hp", Type::Value);
     // Don't name v_field — only name the cast result.
@@ -878,6 +879,7 @@ fn short_circuit_lowering_keeps_call_unconditional() {
                     ..Default::default()
                 },
                 Visibility::Public,
+                &TypeVarAllocator::new(),
             )
             .build(),
         )
@@ -887,7 +889,7 @@ fn short_circuit_lowering_keeps_call_unconditional() {
         return_ty: Type::Bool,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("g", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("g", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_registry(mb.runtime_registry().clone());
     let c = fb.param(0);
     let v = fb.call(f, &[], Type::Bool);
@@ -932,7 +934,7 @@ fn logical_or_no_double_build() {
         return_ty: Type::Bool,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let cond = fb.param(0);
     let other = fb.param(1);
 
@@ -974,7 +976,7 @@ fn flush_skips_consumed_values() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let obj = fb.param(0);
     let v1 = fb.get_field(obj, "a", Type::Value);
     let v2 = fb.get_field(v1, "b", Type::Value);
@@ -1013,7 +1015,7 @@ fn flush_scoped_to_prevent_use_before_def() {
         return_ty: Type::Value,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let obj = fb.param(0);
     let cond = fb.param(1);
     let v_field = fb.get_field(obj, "x", Type::Value);
@@ -1076,7 +1078,7 @@ fn se_chain_through_cast() {
         return_ty: Type::Int(32),
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("g", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("g", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_registry(mb.runtime_registry().clone());
     let v_call = fb.try_call_named("f", &[], Type::Int(32)).unwrap();
     fb.name_value(v_call, "result".to_string());
@@ -1122,7 +1124,7 @@ fn inverted_cmp_not_wrapped_in_not() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let a = fb.param(0);
     let b = fb.param(1);
     let v_cmp = fb.cmp(CmpKind::Lt, a, b);
@@ -1192,7 +1194,7 @@ fn logical_and_no_duplicate_decl() {
         },
     )
     .unwrap();
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_registry(mb.runtime_registry().clone());
     let cond = fb.param(0);
 
@@ -1259,7 +1261,7 @@ fn minmax_se_flush_correct() {
     };
     mb.register_runtime("getA", geta_sig.clone()).unwrap();
     mb.register_runtime("getB", geta_sig).unwrap();
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_registry(mb.runtime_registry().clone());
     let v_a = fb.try_call_named("getA", &[], Type::Int(64)).unwrap();
     let v_b = fb.try_call_named("getB", &[], Type::Int(64)).unwrap();
@@ -1316,7 +1318,7 @@ fn while_loop_condition_hoisted() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let n = fb.param(0);
     fb.name_value(n, "n".to_string());
 
@@ -1396,7 +1398,7 @@ fn switch_se_inline_flushed_to_outer_scope() {
         },
     )
     .unwrap();
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.set_registry(mb.runtime_registry().clone());
     let v_key = fb.param(0);
     let v_cond = fb.param(1);
@@ -1615,7 +1617,7 @@ fn logical_or_in_branch_no_duplicate_decl() {
         return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     let p0 = fb.param(0);
     let p1 = fb.param(1);
 

@@ -843,6 +843,7 @@ mod tests {
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::inst::Terminator;
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{Type, Visibility};
 
     fn apply_cfg_simplify(func: Function) -> Function {
@@ -875,7 +876,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let block_b = fb.create_block();
         let block_c = fb.create_block();
@@ -915,7 +917,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let (block_b, b_params) = fb.create_block_with_params(&[Type::Int(64)]);
         let (block_c, _c_params) = fb.create_block_with_params(&[Type::Int(64)]);
@@ -953,7 +956,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let (block_b, b_params) = fb.create_block_with_params(&[Type::Int(64), Type::Int(64)]);
         let (block_c, c_params) = fb.create_block_with_params(&[Type::Int(64), Type::Int(64)]);
@@ -991,7 +995,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let block_b = fb.create_block();
 
@@ -1032,7 +1037,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let block_b = fb.create_block();
 
@@ -1062,7 +1068,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let loop_block = fb.create_block();
 
@@ -1101,7 +1108,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let block_a = fb.create_block();
         let block_b = fb.create_block();
@@ -1139,7 +1147,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let block_b = fb.create_block();
         let block_c = fb.create_block();
@@ -1183,7 +1192,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Int(64)]);
         let then_block = fb.create_block();
@@ -1224,7 +1234,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Int(64)]);
         let then_block = fb.create_block();
@@ -1270,7 +1281,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let (merge, merge_params) =
             fb.create_block_with_params(&[Type::Int(64), Type::Int(64), Type::Int(64)]);
@@ -1322,7 +1334,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let val = fb.param(1);
 
@@ -1360,7 +1373,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let a = fb.param(1);
         let b = fb.param(2);
@@ -1401,7 +1415,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         fb.ret(Some(p));
 
@@ -1421,7 +1436,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let block_b = fb.create_block();
         fb.br(block_b, &[]).unwrap();
         fb.switch_to_block(block_b);
@@ -1437,7 +1453,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let block_a = fb.create_block();
@@ -1471,7 +1488,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let b = fb.create_block();
         let c = fb.create_block();
         let d = fb.create_block();
@@ -1500,7 +1518,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let dead = fb.create_block();
         fb.ret(None);
 
@@ -1531,7 +1550,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_b = fb.create_block();
@@ -1605,7 +1625,8 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let then_b = fb.create_block();
         let else_b = fb.create_block();
@@ -1634,7 +1655,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let k1 = fb.const_int(1, 64);
         let k2 = fb.const_int(2, 64);
@@ -1710,7 +1732,8 @@ mod tests {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
 
         let then_b = fb.create_block();
@@ -1779,7 +1802,8 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let mut blocks = Vec::new();
         for _ in 0..20 {
@@ -1810,7 +1834,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let then_b = fb.create_block();
         let else_b = fb.create_block();
@@ -1846,7 +1871,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let then_b = fb.create_block();
         let else_b = fb.create_block();

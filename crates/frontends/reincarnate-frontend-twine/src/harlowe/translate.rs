@@ -17,7 +17,8 @@ use std::collections::HashMap;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
+    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, Type, TypeVarAllocator, ValueId,
+    Visibility,
 };
 
 use super::ast::*;
@@ -49,17 +50,18 @@ pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     source: &str,
+    type_vars: &TypeVarAllocator,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
     // The h param is the Harlowe renderer — supplied by the TypeScript runtime,
     // not by passage source. Its type is not known to this frontend: untyped.
     let sig = FunctionSig {
-        params: vec![Type::fresh_var()],
+        params: vec![type_vars.fresh_var()],
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
     };
-    let mut fb = FunctionBuilder::new(&func_name, sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(&func_name, sig, Visibility::Public, type_vars);
     let h_param = fb.param(0);
     fb.name_value(h_param, "h".to_string());
     let mut ctx = TranslateCtx {
@@ -1740,7 +1742,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, "").is_err(),
+                translate_passage("test", &ast, "", &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1749,7 +1751,7 @@ mod tests {
     #[test]
     fn test_plain_text_emits_h_text() {
         let ast = parser::parse("Hello world");
-        let result = translate_passage("test", &ast, "").unwrap();
+        let result = translate_passage("test", &ast, "", &TypeVarAllocator::new()).unwrap();
         assert_eq!(result.func.name, "passage_test");
         // Passage takes the h param, returns void
         assert_eq!(result.func.sig.params.len(), 1);
@@ -1761,7 +1763,7 @@ mod tests {
     fn test_h_text_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello");
-        let result = translate_passage("test_text", &ast, "").unwrap();
+        let result = translate_passage("test_text", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         let has_h_text = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1775,14 +1777,14 @@ mod tests {
     #[test]
     fn test_set_produces_state_set() {
         let ast = parser::parse("(set: $x to 1)");
-        let result = translate_passage("test_set", &ast, "").unwrap();
+        let result = translate_passage("test_set", &ast, "", &TypeVarAllocator::new()).unwrap();
         assert_eq!(result.func.name, "passage_test_set");
     }
 
     #[test]
     fn test_if_creates_blocks() {
         let ast = parser::parse("(if: $x < 1)[yes](else:)[no]");
-        let result = translate_passage("test_if", &ast, "").unwrap();
+        let result = translate_passage("test_if", &ast, "", &TypeVarAllocator::new()).unwrap();
         // Should have multiple blocks for the if/else
         assert!(result.func.blocks.len() >= 3);
     }
@@ -1791,7 +1793,7 @@ mod tests {
     fn test_link_produces_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("[[Start->Begin]]");
-        let result = translate_passage("test_link", &ast, "").unwrap();
+        let result = translate_passage("test_link", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         let has_h_link = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1805,7 +1807,7 @@ mod tests {
     #[test]
     fn test_goto_produces_navigation() {
         let ast = parser::parse("(goto: \"Some Passage\")");
-        let result = translate_passage("test_goto", &ast, "").unwrap();
+        let result = translate_passage("test_goto", &ast, "", &TypeVarAllocator::new()).unwrap();
         assert_eq!(result.func.name, "passage_test_goto");
     }
 
@@ -1813,7 +1815,7 @@ mod tests {
     fn test_color_changer() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(color: green)[Hello]");
-        let result = translate_passage("test_color", &ast, "").unwrap();
+        let result = translate_passage("test_color", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         let has_h_color = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1837,7 +1839,7 @@ You are at the plaza
 
 (if: $fearStat < 70)[Normal text](else:)[(color: magenta+white)[Spooked text]]"#;
         let ast = parser::parse(src);
-        let result = translate_passage("complex", &ast, src).unwrap();
+        let result = translate_passage("complex", &ast, src, &TypeVarAllocator::new()).unwrap();
         assert!(!result.func.blocks.is_empty());
     }
 
@@ -1847,7 +1849,8 @@ You are at the plaza
         // (color: red) + (text-style: "bold") must route through Harlowe.Engine.plus(),
         // not JS `+`. Changer composition is type-dispatched at runtime.
         let ast = parser::parse("(set: $ch to (color: red) + (background: blue))");
-        let result = translate_passage("test_changer_plus", &ast, "").unwrap();
+        let result =
+            translate_passage("test_changer_plus", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1885,7 +1888,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src).is_err(),
+                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1950,7 +1953,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src).is_err(),
+                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1960,7 +1963,7 @@ You are at the plaza
     fn test_it_in_set_reads_target_variable() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(set: $x to it + 1)");
-        let result = translate_passage("test_it_set", &ast, "").unwrap();
+        let result = translate_passage("test_it_set", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         let has_get_it = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1997,7 +2000,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src).is_err(),
+                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2007,7 +2010,8 @@ You are at the plaza
     fn test_no_content_array_in_ir() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello world");
-        let result = translate_passage("test_no_array", &ast, "").unwrap();
+        let result =
+            translate_passage("test_no_array", &ast, "", &TypeVarAllocator::new()).unwrap();
         let func = &result.func;
         // Should NOT have content_array, new_buffer, push, text_node
         let has_old_output = func.blocks.values().any(|block| {
@@ -2036,7 +2040,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src).is_err(),
+                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }

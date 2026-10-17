@@ -22,7 +22,8 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, FuncId, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
+    BlockId, CmpKind, FuncId, Function, FunctionBuilder, FunctionSig, Type, TypeVarAllocator, ValueId,
+    Visibility,
 };
 
 use super::ast::*;
@@ -73,14 +74,19 @@ pub struct TranslateCtx {
 }
 
 impl TranslateCtx {
-    pub fn new(name: &str, source: &str, registry: &HashMap<String, FuncId>) -> Self {
+    pub fn new(
+        name: &str,
+        source: &str,
+        registry: &HashMap<String, FuncId>,
+        type_vars: &TypeVarAllocator,
+    ) -> Self {
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
         };
-        let mut fb = FunctionBuilder::new(name, sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(name, sig, Visibility::Public, type_vars);
         fb.set_registry(registry.clone());
         Self {
             fb,
@@ -2148,9 +2154,10 @@ pub fn translate_passage(
     ast: &PassageAst,
     widgets: &HashSet<String>,
     registry: &HashMap<String, FuncId>,
+    type_vars: &TypeVarAllocator,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    let mut ctx = TranslateCtx::new(&func_name, &ast.source, registry);
+    let mut ctx = TranslateCtx::new(&func_name, &ast.source, registry, type_vars);
     ctx.known_widgets = widgets.clone();
 
     ctx.lower_nodes(&ast.body);
@@ -2173,9 +2180,10 @@ pub fn translate_widget(
     source: &str,
     widgets: &HashSet<String>,
     registry: &HashMap<String, FuncId>,
+    type_vars: &TypeVarAllocator,
 ) -> Result<Function, CoreError> {
     let func_name = format!("widget_{name}");
-    let mut ctx = TranslateCtx::new(&func_name, source, registry);
+    let mut ctx = TranslateCtx::new(&func_name, source, registry, type_vars);
     ctx.known_widgets = widgets.clone();
     ctx.lower_nodes(body);
     ctx.fb.ret(None);
@@ -2223,7 +2231,7 @@ mod tests {
     fn translate(source: &str) -> Function {
         let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).unwrap();
         result.func
     }
 
@@ -2254,7 +2262,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2266,7 +2274,7 @@ mod tests {
     fn clone_is_refused() {
         for src in ["<<set $y to clone $x>>", "<<set $y to clone($x)>>"] {
             let ast = parser::parse(src);
-            match translate_passage("test", &ast, &HashSet::new(), &test_registry()) {
+            match translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()) {
                 Ok(_) => panic!("expected a hard error for {src}"),
                 Err(e) => assert!(
                     e.to_string().contains("`clone`"),
@@ -2280,7 +2288,7 @@ mod tests {
     #[test]
     fn throw_is_refused() {
         let ast = parser::parse("<<run throw new Error('x')>>");
-        match translate_passage("test", &ast, &HashSet::new(), &test_registry()) {
+        match translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()) {
             Ok(_) => panic!("expected a hard error for `throw`"),
             Err(e) => assert!(
                 e.to_string().contains("`throw`"),
@@ -2381,7 +2389,7 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2395,7 +2403,7 @@ mod tests {
             let ast = parser::parse(source);
             assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
             assert!(
-                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {source}"
             );
         }
@@ -2411,7 +2419,7 @@ mod tests {
     #[test]
     fn undefined_is_an_error() {
         let ast = parser::parse("<<set $x to undefined>>");
-        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err());
     }
 
     #[test]
@@ -2425,7 +2433,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2434,16 +2442,16 @@ mod tests {
     #[test]
     fn unknown_macro_is_an_error_unless_widget_is_defined() {
         let ast = parser::parse("<<mystery>>");
-        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err());
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, &widgets, &test_registry()).is_ok());
+        assert!(translate_passage("test", &ast, &widgets, &test_registry(), &TypeVarAllocator::new()).is_ok());
     }
 
     #[test]
     fn widget_call_with_content_block_is_an_error() {
         let ast = parser::parse("<<mystery>>body<</mystery>>");
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, &widgets, &test_registry()).is_err());
+        assert!(translate_passage("test", &ast, &widgets, &test_registry(), &TypeVarAllocator::new()).is_err());
     }
 
     #[test]
@@ -2455,7 +2463,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2464,9 +2472,9 @@ mod tests {
     #[test]
     fn deferred_body_with_macro_is_an_error() {
         let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>");
-        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err());
         let ast = parser::parse("<<link \"go\">>plain text<</link>>");
-        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_ok());
+        assert!(translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_ok());
     }
 
     #[test]
@@ -2474,7 +2482,7 @@ mod tests {
         for src in ["don't", "a //b// c", "<<for _i range [1, 2]>>x<</for>>"] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, &HashSet::new(), &test_registry()).is_err(),
+                translate_passage("test", &ast, &HashSet::new(), &test_registry(), &TypeVarAllocator::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }

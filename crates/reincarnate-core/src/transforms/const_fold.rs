@@ -175,9 +175,9 @@ fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Cons
         // `lshr_i32`: both operands are int32 bit patterns, the count is the
         // low 5 bits of the right operand, the result is the unsigned 32-bit
         // value (`-1 >>> 0` is 4294967295, `1 >>> 32` is 1).
-        ("lshr", Constant::Int(x), Constant::Int(y)) => {
-            Some(Constant::UInt(u64::from((*x as i32 as u32) >> (*y as u32 & 31))))
-        }
+        ("lshr", Constant::Int(x), Constant::Int(y)) => Some(Constant::UInt(u64::from(
+            (*x as i32 as u32) >> (*y as u32 & 31),
+        ))),
 
         _ => None,
     }
@@ -697,6 +697,7 @@ mod tests {
     use super::*;
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::Visibility;
 
     fn apply_fold(func: crate::ir::Function) -> (crate::ir::Function, crate::ir::Module) {
@@ -713,7 +714,7 @@ mod tests {
     fn fb_with_registry(name: &str, sig: FunctionSig) -> FunctionBuilder {
         let mb = ModuleBuilder::new("test");
         let registry = mb.runtime_registry().clone();
-        let mut fb = FunctionBuilder::new(name, sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(name, sig, Visibility::Private, &TypeVarAllocator::new());
         fb.set_registry(registry);
         fb
     }
@@ -741,6 +742,7 @@ mod tests {
                         ..Default::default()
                     },
                     Visibility::Public,
+                    &TypeVarAllocator::new(),
                 )
                 .build(),
             )
@@ -755,6 +757,7 @@ mod tests {
                         ..Default::default()
                     },
                     Visibility::Public,
+                    &TypeVarAllocator::new(),
                 )
                 .build(),
             )
@@ -767,6 +770,7 @@ mod tests {
                 ..Default::default()
             },
             Visibility::Public,
+            &TypeVarAllocator::new(),
         );
         let a = fb.const_int(2, 64);
         let b = fb.const_int(3, 64);

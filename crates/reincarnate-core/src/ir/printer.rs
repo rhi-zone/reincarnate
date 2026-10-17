@@ -607,7 +607,26 @@ mod tests {
     use super::super::func::Visibility;
     use super::super::module::{EnumDef, EnumVariant, FieldDef, Global, Import, StructDef};
     use super::super::ty::{FunctionSig, Type};
+    use crate::ir::TypeVarAllocator;
     use std::collections::HashMap;
+
+    /// Distinct inference variables print as distinct names.
+    #[test]
+    fn distinct_infer_vars_print_distinctly() {
+        let alloc = TypeVarAllocator::new();
+        let (a, b) = (alloc.fresh_var(), alloc.fresh_var());
+        let print = |ty: &Type| {
+            struct T<'a>(&'a Type);
+            impl std::fmt::Display for T<'_> {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    super::fmt_type(self.0, f)
+                }
+            }
+            T(ty).to_string()
+        };
+        assert_eq!(print(&a), "tvar0");
+        assert_eq!(print(&b), "tvar1");
+    }
 
     #[test]
     fn print_simple_add() {
@@ -622,7 +641,7 @@ mod tests {
             .iter()
             .map(|(name, &fid)| (fid, name.clone()))
             .collect();
-        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(registry);
         let a = fb.param(0);
         let b = fb.param(1);
@@ -666,7 +685,8 @@ pub fn add(v0: f64, v1: f64) -> f64 {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("choose", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("choose", sig, Visibility::Private, &TypeVarAllocator::new());
 
         let cond = fb.param(0);
         let x = fb.param(1);
@@ -776,7 +796,7 @@ fn choose(v0: bool, v1: i64, v2: i64) -> i64 {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("add", sig, Visibility::Public, &TypeVarAllocator::new());
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
@@ -824,7 +844,8 @@ pub fn add(v0: f64, v1: f64) -> f64 {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("consts", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("consts", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.const_int(42, 64);
         fb.const_string("hello");
         fb.const_bool(true);
@@ -862,7 +883,8 @@ fn consts() -> void {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("types", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("types", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.ret(None);
         let func = fb.build();
 
@@ -880,7 +902,8 @@ fn consts() -> void {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("draw", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("draw", sig, Visibility::Private, &TypeVarAllocator::new());
         let x = fb.const_int(10, 64);
         let y = fb.const_int(20, 64);
         fb.system_call("Graphics", "drawRect", &[x, y], Type::Void);
@@ -898,7 +921,8 @@ fn consts() -> void {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("noop", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("noop", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.ret(None);
         let func = fb.build();
 

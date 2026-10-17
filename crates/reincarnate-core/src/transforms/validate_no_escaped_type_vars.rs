@@ -192,12 +192,13 @@ mod tests {
     use super::*;
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::module::{FieldDef, TypeDecl};
-    use crate::ir::ty::{FunctionSig, TypeVarId};
+    use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{Type, Visibility};
     use crate::pipeline::Transform;
 
     fn infer_var() -> Type {
-        Type::InferVar(TypeVarId::new(0))
+        TypeVarAllocator::new().fresh_var()
     }
 
     fn unresolved(result: Result<TransformResult, CoreError>) -> Vec<String> {
@@ -216,7 +217,12 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("leaky_fn", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "leaky_fn",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let p = fb.param(0);
         fb.ret(Some(p));
         let mut func = fb.build();
@@ -239,7 +245,12 @@ mod tests {
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("alloc_fn", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "alloc_fn",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let live = fb.alloc(Type::Int(64));
         fb.ret(None);
         let mut func = fb.build();
@@ -260,7 +271,12 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("clean_fn", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "clean_fn",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let p = fb.param(0);
         fb.ret(Some(p));
 
@@ -279,7 +295,12 @@ mod tests {
             return_ty: infer_var(),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("leaky_sig", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "leaky_sig",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         fb.ret(None);
 
         let mut mb = ModuleBuilder::new("test");

@@ -52,7 +52,7 @@ _Avoid:_ variable promotion, phi insertion
 ## InferVar / Value
 _Avoid:_ `Type::Unknown`, `Type::Var` (retired names)
 
-`Type::InferVar(TypeVarId)`: a not-yet-resolved inference variable. `Type::fresh_var()` currently returns `InferVar` with the fixed id `0` for every call, so it does not distinguish placeholders. `ValidateNoEscapedTypeVars` returns `CoreError::UnresolvedInference` (not skippable) if any `InferVar` survives in value types, signatures, globals or type-declaration fields; diagnostic code `RC0006` is named in comments.
+`Type::InferVar(TypeVarId)`: a not-yet-resolved inference variable. Every placeholder has its own id, issued by the owning module's `TypeVarAllocator` (`TypeVarAllocator::fresh_var`, `ModuleBuilder::fresh_var`, `FunctionBuilder::fresh_var`); ids are unique within a module, and two `InferVar`s are equal only if they are the same variable. `ValidateNoEscapedTypeVars` returns `CoreError::UnresolvedInference` (not skippable) if any `InferVar` survives in value types, signatures, globals or type-declaration fields; diagnostic code `RC0006` is named in comments.
 
 `Type::Value`: the honest type of a genuinely dynamic value; backends present it idiomatically (TypeScript: `unknown`). Rules for how the two may and may not be used are in CLAUDE.md ("Quality").
 

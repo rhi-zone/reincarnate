@@ -58,6 +58,7 @@ pub fn translate_objects(
         .collect();
     let gml_object_id = mb.intern_type("GMLObject");
     instance_types.insert("GMLObject".to_string(), gml_object_id);
+    let type_vars = mb.type_vars().clone();
 
     for (obj_idx, obj) in objt.objects.iter().enumerate() {
         let obj_name = &obj_names[obj_idx];
@@ -71,14 +72,14 @@ pub fn translate_objects(
         if obj.sprite_index >= 0 {
             fields.push(FieldDef {
                 name: "sprite_index".into(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: Some(Constant::Int(i64::from(obj.sprite_index))),
             });
         }
         if obj.depth != 0 {
             fields.push(FieldDef {
                 name: "depth".into(),
-                ty: Type::fresh_var(),
+                ty: mb.fresh_var(),
                 default: Some(Constant::Int(i64::from(obj.depth))),
             });
         }
@@ -165,6 +166,7 @@ pub fn translate_objects(
                         instance_types: &instance_types,
                         gml_object_type_id: gml_object_id,
                         registry,
+                        type_vars: &type_vars,
                         user_func_names,
                         rt_ty: rt_ty.clone(),
                         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,

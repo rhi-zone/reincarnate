@@ -123,7 +123,7 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
 
 fn make_builder(module: &Module, name: &str, sig: FunctionSig) -> FunctionBuilder {
     let registry = module.runtime_registry.clone();
-    let mut b = FunctionBuilder::new(name, sig, Visibility::Public);
+    let mut b = FunctionBuilder::new(name, sig, Visibility::Public, &module.type_vars);
     b.set_registry(registry);
     b
 }

@@ -10,7 +10,7 @@ use super::block::{Block, BlockId};
 use super::func::{FuncId, Function, InlineHint, MethodKind, Visibility};
 use super::inst::Terminator;
 use super::name_table::NameTable;
-use super::ty::{FunctionSig, Type, TypeId};
+use super::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
 use super::value::Constant;
 
 /// Describes how the application is started.
@@ -409,6 +409,10 @@ pub struct Module {
     /// on demand when it is out of step with `functions`.
     #[serde(skip)]
     func_index: HashMap<String, FuncId>,
+    /// Source of distinct [`Type::InferVar`] ids for everything in this module.
+    /// Required on deserialization: a missing counter would restart at 0 and
+    /// re-issue ids already present in the IR.
+    pub type_vars: TypeVarAllocator,
 }
 
 impl Module {
@@ -653,6 +657,7 @@ impl Module {
             diagnostics: Vec::new(),
             runtime_type_id: None,
             func_index: HashMap::new(),
+            type_vars: TypeVarAllocator::new(),
         };
         let core = module.register_core_builtins();
         (module, core)
@@ -957,7 +962,8 @@ impl Module {
             defaults: vec![],
             has_rest_param: false,
         };
-        let mut b = super::builder::FunctionBuilder::new(name, sig, Visibility::Public);
+        let mut b =
+            super::builder::FunctionBuilder::new(name, sig, Visibility::Public, &self.type_vars);
         b.set_registry(self.runtime_registry.clone());
         build(&mut b)?;
         let built = b.build();
@@ -1005,11 +1011,12 @@ impl Module {
     }
 
     /// Return an untyped placeholder for use by frontends that do not know a
-    /// value's type. Delegates to [`Type::fresh_var`]; it must not survive
+    /// value's type. Each call returns a distinct variable, drawn from the
+    /// module's [`TypeVarAllocator`]; it must not survive
     /// the pipeline (RC0006). Distinct from [`Type::Value`], the honest type of a genuinely-dynamic
     /// value, which is concrete and pre-binds.
-    pub fn fresh_var(&mut self) -> Type {
-        Type::fresh_var()
+    pub fn fresh_var(&self) -> Type {
+        self.type_vars.fresh_var()
     }
 }
 

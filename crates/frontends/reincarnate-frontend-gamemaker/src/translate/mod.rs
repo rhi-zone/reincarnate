@@ -7,7 +7,7 @@ use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::func::{FuncId, Function, Visibility};
 use reincarnate_core::ir::inst::CmpKind;
-use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
+use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
 use reincarnate_core::ir::value::{Constant, ValueId};
 
 mod cfg;
@@ -106,6 +106,10 @@ pub struct TranslateCtx<'a> {
     /// Callers build this from `mb.runtime_registry()` plus any pre-registered
     /// user function stubs.  Tests may pass an empty map if no named calls appear.
     pub registry: &'a HashMap<String, FuncId>,
+    /// Source of `InferVar` ids for the module the translated functions will be
+    /// added to. Callers pass the module's own allocator, so every placeholder
+    /// the translation creates is distinct from every other in that module.
+    pub type_vars: &'a TypeVarAllocator,
     /// Set of user-defined function names (pre-registered stubs from FUNC chunk).
     ///
     /// All pre-registered user functions receive `_rt` as IR param 0 (Phase 1
@@ -182,11 +186,12 @@ pub fn translate_code_entry(
     // variadic — they accept any number of arguments at the call site, so they
     // take a rest parameter. The source does not type the elements.
     if scan.uses_dynamic_args {
-        sig.params.push(Type::Array(Box::new(Type::fresh_var())));
+        sig.params
+            .push(Type::Array(Box::new(ctx.type_vars.fresh_var())));
         sig.defaults.push(None);
         sig.has_rest_param = true;
     }
-    let mut fb = FunctionBuilder::new(func_name, sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(func_name, sig, Visibility::Public, ctx.type_vars);
     fb.set_registry(ctx.registry.clone());
 
     // Param 0 is _rt: GameRuntime (prepended by build_signature_with_args).
@@ -302,7 +307,7 @@ fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig 
         let self_ty = ctx
             .class_name
             .and_then(|name| ctx.instance_types.get(name).copied())
-            .map_or_else(Type::fresh_var, Type::Instance);
+            .map_or_else(|| ctx.type_vars.fresh_var(), Type::Instance);
         params.push(self_ty);
         defaults.push(None);
     }
@@ -314,7 +319,7 @@ fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig 
     }
     // GML scripts do not type their arguments or return value.
     for _ in 0..arg_count {
-        params.push(Type::fresh_var());
+        params.push(ctx.type_vars.fresh_var());
         defaults.push(None);
     }
     // Event handlers are fire-and-forget: the GML runtime discards their return
@@ -322,7 +327,7 @@ fn build_signature_with_args(ctx: &TranslateCtx, arg_count: u16) -> FunctionSig 
     let return_ty = if ctx.is_event_handler {
         Type::Void
     } else {
-        Type::fresh_var()
+        ctx.type_vars.fresh_var()
     };
     FunctionSig {
         params,
@@ -468,7 +473,7 @@ fn allocate_locals(fb: &mut FunctionBuilder, ctx: &TranslateCtx) -> HashMap<Stri
 /// Build an empty function with just a void return.
 fn build_empty_function(name: &str, ctx: &TranslateCtx) -> Result<Function, String> {
     let sig = build_signature(ctx);
-    let mut fb = FunctionBuilder::new(name, sig, Visibility::Public);
+    let mut fb = FunctionBuilder::new(name, sig, Visibility::Public, ctx.type_vars);
     fb.set_registry(ctx.registry.clone());
     fb.ret(None);
     Ok(fb.build())

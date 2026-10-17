@@ -323,6 +323,7 @@ mod tests {
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::func::InlineHint;
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{Module, Type, Visibility};
 
     /// Build a test module with:
@@ -342,7 +343,12 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("my_abs", callee_sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new(
+            "my_abs",
+            callee_sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let x = fb.param(0);
         let abs_result = fb.call(abs_fid, &[x], Type::Float(64));
         fb.ret(Some(abs_result));
@@ -357,7 +363,12 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb2 = FunctionBuilder::new("caller", caller_sig, Visibility::Public);
+        let mut fb2 = FunctionBuilder::new(
+            "caller",
+            caller_sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
         let v = fb2.param(0);
         let call_result = fb2.call(callee_id, &[v], Type::Float(64));
         fb2.ret(Some(call_result));

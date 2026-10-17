@@ -8,8 +8,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type, ValueId,
-    Visibility,
+    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type,
+    TypeVarAllocator, ValueId, Visibility,
 };
 use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op};
 
@@ -97,6 +97,7 @@ pub fn translate_method_body(
     has_self: bool,
     context: MethodContext,
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<Function, String> {
     check_declared_types(abc, body, func_name)?;
@@ -139,7 +140,7 @@ pub fn translate_method_body(
     let block_start_list: Vec<usize> = block_starts.iter().copied().collect();
 
     // Pass 2: Create IR blocks.
-    let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public);
+    let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public, type_vars);
     fb.set_registry(registry.clone());
 
     // Map from op index → BlockId.
@@ -274,6 +275,7 @@ pub fn translate_method_body(
             context,
             &mut this_values,
             program_classes,
+            type_vars,
         )
         .map_err(|e| format!("{func_name}: {e}"))?;
     }
@@ -454,6 +456,7 @@ fn translate_op(
     context: MethodContext,
     this_values: &mut ThisValues,
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
 ) -> Result<(), String> {
     let pool = &abc.constant_pool;
     let loc = &ops[op_idx];
@@ -801,7 +804,7 @@ fn translate_op(
         }
         Op::Coerce { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, program_classes, loc)?;
+            let ty = typed_operand(pool, index, program_classes, type_vars, loc)?;
             if !matches!(
                 ty,
                 Type::Int(32) | Type::UInt(32) | Type::Float(64) | Type::Bool
@@ -814,7 +817,7 @@ fn translate_op(
 
         Op::IsType { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, program_classes, loc)?;
+            let ty = typed_operand(pool, index, program_classes, type_vars, loc)?;
             // The target's check is `typeof x === "number"` for every numeric
             // type, which is `is Number` but not `is int` or `is uint`.
             if !matches!(ty, Type::Float(64) | Type::Bool | Type::String) {
@@ -1761,9 +1764,10 @@ fn typed_operand(
     pool: &swf::avm2::types::ConstantPool,
     index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
     program_classes: &HashSet<String>,
+    type_vars: &TypeVarAllocator,
     loc: &LocatedOp,
 ) -> Result<Type, String> {
-    let ty = resolve_type(pool, index, program_classes)?;
+    let ty = resolve_type(pool, index, program_classes, type_vars)?;
     if is_untyped(&ty) {
         return Err(unrepresentable(
             loc,
@@ -1847,6 +1851,7 @@ mod tests {
 
     #[test]
     fn translate_simple_return_void() {
+        let tv = TypeVarAllocator::new();
         let pool = empty_pool();
         // Bytecode: returnvoid (opcode 0x47)
         let code = vec![0x47];
@@ -1883,6 +1888,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -1892,6 +1898,7 @@ mod tests {
 
     #[test]
     fn translate_push_int_and_return() {
+        let tv = TypeVarAllocator::new();
         let pool = empty_pool();
         // pushbyte 42 (0x24 0x2A), returnvalue (0x48)
         let code = vec![0x24, 42, 0x48];
@@ -1928,6 +1935,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -1941,6 +1949,7 @@ mod tests {
 
     #[test]
     fn translate_stack_underflow_is_rejected() {
+        let tv = TypeVarAllocator::new();
         // pop on an empty stack, returnvoid
         let (abc, body) = build_abc(empty_pool(), vec![0x29, 0x47], 1, 1);
         let sig = FunctionSig {
@@ -1957,6 +1966,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -1964,9 +1974,9 @@ mod tests {
     }
 
     /// A signature with `this` and no other parameter.
-    fn this_sig(return_ty: Type) -> FunctionSig {
+    fn this_sig(tv: &TypeVarAllocator, return_ty: Type) -> FunctionSig {
         FunctionSig {
-            params: vec![Type::fresh_var()],
+            params: vec![tv.fresh_var()],
             return_ty,
             ..Default::default()
         }
@@ -1979,16 +1989,18 @@ mod tests {
         num_locals: u32,
         context: MethodContext,
     ) -> Result<Function, String> {
+        let tv = TypeVarAllocator::new();
         let (abc, body) = build_abc(pool, code, num_locals, 2);
         translate_method_body(
             &abc,
             &body,
             "C::m",
-            this_sig(Type::fresh_var()),
+            this_sig(&tv, tv.fresh_var()),
             &[None],
             true,
             context,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
     }
@@ -2116,6 +2128,7 @@ mod tests {
 
     #[test]
     fn translate_newobject() {
+        let tv = TypeVarAllocator::new();
         let mut pool = empty_pool();
         pool.strings.push(b"x".to_vec()); // string index 1
         let code = vec![
@@ -2127,7 +2140,7 @@ mod tests {
         let (abc, body) = build_abc(pool, code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
 
@@ -2140,6 +2153,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2156,6 +2170,7 @@ mod tests {
 
     #[test]
     fn translate_coerce_convert_opcodes() {
+        let tv = TypeVarAllocator::new();
         // Test that convert_b and coerce_i opcodes are translated to coerce operations.
         // Two separate functions: one returning the bool result, one returning the i32 result.
         // (Previously this test added them together, but Bool is not a valid arithmetic type.)
@@ -2171,7 +2186,7 @@ mod tests {
         ];
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
 
@@ -2185,6 +2200,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2204,6 +2220,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2216,6 +2233,7 @@ mod tests {
 
     #[test]
     fn translate_pushstring() {
+        let tv = TypeVarAllocator::new();
         let mut pool = empty_pool();
         pool.strings.push(b"hello".to_vec()); // string index 1
         let code = vec![
@@ -2238,6 +2256,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2251,6 +2270,7 @@ mod tests {
 
     #[test]
     fn translate_pushdouble() {
+        let tv = TypeVarAllocator::new();
         let mut pool = empty_pool();
         pool.doubles.push(2.75); // double index 1
         let code = vec![
@@ -2273,6 +2293,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2282,6 +2303,7 @@ mod tests {
 
     #[test]
     fn translate_dup_and_swap() {
+        let tv = TypeVarAllocator::new();
         let code = vec![
             0x24, 7,    // pushbyte 7
             0x2a, // dup
@@ -2294,7 +2316,7 @@ mod tests {
         let (abc, body) = build_abc(empty_pool(), code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
 
@@ -2307,6 +2329,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2317,10 +2340,11 @@ mod tests {
 
     /// Translate raw code expecting a hard error; returns the message.
     fn translate_err(code: Vec<u8>, num_locals: u32) -> String {
+        let tv = TypeVarAllocator::new();
         let (abc, body) = build_abc(empty_pool(), code, num_locals, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         translate_method_body(
@@ -2332,6 +2356,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err()
@@ -2359,6 +2384,7 @@ mod tests {
 
     #[test]
     fn debug_register_out_of_range_is_rejected() {
+        let tv = TypeVarAllocator::new();
         let mut pool = empty_pool();
         pool.strings.push(b"x".to_vec());
         // debug 1, name 1, register 5, extra 0; returnvoid
@@ -2378,6 +2404,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -2407,6 +2434,7 @@ mod tests {
 
     #[test]
     fn coerce_s_and_class_coerce_targets_are_rejected() {
+        let tv = TypeVarAllocator::new();
         let mut pool = pool_with_qname("String");
         pool.multinames.push(Multiname::QName {
             namespace: Index::new(1),
@@ -2416,7 +2444,7 @@ mod tests {
         let (abc, body) = build_abc(pool, vec![0x24, 1, 0x80, 0x01, 0x48], 1, 1);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         let err = translate_method_body(
@@ -2428,6 +2456,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -2436,6 +2465,7 @@ mod tests {
 
     #[test]
     fn object_literal_key_must_be_a_string_constant() {
+        let tv = TypeVarAllocator::new();
         // pushbyte 1, pushbyte 2, newobject 1, returnvalue
         let err = translate_err(vec![0x24, 1, 0x24, 2, 0x55, 0x01, 0x48], 1);
         assert!(err.contains("string constant"), "unexpected error: {err}");
@@ -2445,7 +2475,7 @@ mod tests {
         let (abc, body) = build_abc(pool, vec![0x2c, 0x01, 0x24, 2, 0x55, 0x01, 0x48], 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         let err = translate_method_body(
@@ -2457,6 +2487,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -2561,9 +2592,10 @@ mod tests {
     }
 
     fn translate_typed(abc: &AbcFile, body: &MethodBody) -> Result<Function, String> {
+        let tv = TypeVarAllocator::new();
         let sig = FunctionSig {
-            params: vec![Type::fresh_var(), Type::fresh_var()],
-            return_ty: Type::fresh_var(),
+            params: vec![tv.fresh_var(), tv.fresh_var()],
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         translate_method_body(
@@ -2575,6 +2607,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
     }
@@ -2597,10 +2630,11 @@ mod tests {
 
     #[test]
     fn void_methods_return_nothing() {
+        let tv = TypeVarAllocator::new();
         // getlocal 1, returnvalue in a method declared void
         let (abc, body) = typed_abc(0, 2, vec![0x62, 0x01, 0x48]);
-        let mut sig = this_sig(Type::Void);
-        sig.params.push(Type::fresh_var());
+        let mut sig = this_sig(&tv, Type::Void);
+        sig.params.push(tv.fresh_var());
         let err = translate_method_body(
             &abc,
             &body,
@@ -2610,6 +2644,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -2626,6 +2661,7 @@ mod tests {
             true,
             MethodContext::Instance,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();
@@ -2639,9 +2675,10 @@ mod tests {
 
     #[test]
     fn fewer_registers_than_parameters_is_rejected() {
+        let tv = TypeVarAllocator::new();
         let (abc, body) = build_abc(empty_pool(), vec![0x47], 1, 1);
         let sig = FunctionSig {
-            params: vec![Type::fresh_var(), Type::fresh_var()],
+            params: vec![tv.fresh_var(), tv.fresh_var()],
             return_ty: Type::Void,
             ..Default::default()
         };
@@ -2654,6 +2691,7 @@ mod tests {
             true,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap_err();
@@ -2670,10 +2708,11 @@ mod tests {
     /// Translate `code` for a method with the given parameter types (no
     /// `this`); a parameter read is an untyped (dynamic) value.
     fn translate_with(code: Vec<u8>, params: Vec<Type>) -> Result<Function, String> {
+        let tv = TypeVarAllocator::new();
         let (abc, body) = build_abc(empty_pool(), code, params.len().max(1) as u32, 4);
         let sig = FunctionSig {
             params,
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         translate_method_body(
@@ -2685,6 +2724,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
     }
@@ -2823,6 +2863,7 @@ mod tests {
     /// concatenate, and any other pair is the dynamic primitive.
     #[test]
     fn add_is_typed_by_its_operands() {
+        let tv = TypeVarAllocator::new();
         // pushbyte 3, pushbyte 4, add, returnvalue
         let func = translate_with(vec![0x24, 3, 0x24, 4, 0xA0, 0x48], vec![]).unwrap();
         assert_eq!(calls(&func), vec![named("add_f64", Type::Float(64))]);
@@ -2837,7 +2878,7 @@ mod tests {
             2,
         );
         let sig = FunctionSig {
-            return_ty: Type::fresh_var(),
+            return_ty: tv.fresh_var(),
             ..Default::default()
         };
         let func = translate_method_body(
@@ -2849,6 +2890,7 @@ mod tests {
             false,
             MethodContext::Static,
             &HashSet::new(),
+            &tv,
             &registry(),
         )
         .unwrap();

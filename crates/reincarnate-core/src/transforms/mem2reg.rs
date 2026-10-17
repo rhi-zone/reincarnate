@@ -673,6 +673,7 @@ mod tests {
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::inst::Terminator;
     use crate::ir::ty::FunctionSig;
+    use crate::ir::TypeVarAllocator;
     use crate::ir::{FuncId, Visibility};
 
     fn apply_mem2reg(func: Function) -> Function {
@@ -690,7 +691,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("identity", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "identity",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let param = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         fb.store(ptr, param);
@@ -715,7 +721,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("multi_same", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "multi_same",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let param = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         fb.store(ptr, param);
@@ -749,7 +760,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("diamond", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "diamond",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
         let _param = fb.param(1);
 
@@ -822,7 +838,12 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("loop_phi", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "loop_phi",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let cond = fb.param(0);
 
         let ptr = fb.alloc(Type::Float(64));
@@ -886,7 +907,8 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let ptr = fb.alloc(Type::Float(64));
         let v_load = fb.load(ptr, Type::Float(64)); // load before store
         let one = fb.const_float(1.0);
@@ -926,7 +948,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut fb = FunctionBuilder::new("escaped", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "escaped",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
         let one = fb.const_int(1, 64);
@@ -956,7 +983,12 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("no_store", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new(
+            "no_store",
+            sig,
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
         let ptr = fb.alloc(Type::Int(64));
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
@@ -979,7 +1011,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let p = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         fb.store(ptr, p);
@@ -1007,7 +1040,8 @@ mod tests {
             return_ty: Type::Float(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("add", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("add", sig, Visibility::Private, &TypeVarAllocator::new());
         let a = fb.param(0);
         let b = fb.param(1);
         let sum = fb.add(a, b).unwrap();
@@ -1030,7 +1064,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let ptr = fb.alloc(Type::Int(64));
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
@@ -1053,7 +1088,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let ptr = fb.alloc(Type::Int(64));
         let a = fb.const_int(10, 64);
         fb.store(ptr, a);
@@ -1094,7 +1130,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
         let one = fb.const_int(1, 64);
@@ -1120,7 +1157,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         let init = fb.const_int(0, 64);
@@ -1179,7 +1217,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
 
@@ -1225,7 +1264,8 @@ mod tests {
             return_ty: Type::Int(64),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
         let cond = fb.param(0);
         let ptr = fb.alloc(Type::Int(64));
         let init = fb.const_int(0, 64);
