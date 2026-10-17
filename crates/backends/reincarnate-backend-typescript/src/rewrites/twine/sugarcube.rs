@@ -2,15 +2,13 @@
 //!
 //! Converts `SugarCube.Engine.*` SystemCall nodes into native JavaScript
 //! constructs: `new`, `typeof`, `delete`, `in`, `Math.pow`, `String()`,
-//! null-checks (`def`/`ndef`/`is_nullish`) and closure inlining.
-
-use std::collections::HashMap;
+//! null-checks (`def`/`ndef`/`is_nullish`).
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::value::Constant;
 use reincarnate_core::ir::CmpKind;
 
-use crate::js_ast::{JsExpr, JsFunction};
+use crate::js_ast::JsExpr;
 use crate::rewrites::take_arg;
 
 /// Fails if a method this module rewrites is called with an argument count
@@ -19,7 +17,7 @@ fn check_arity(method: &str, n_args: usize) -> Result<(), CoreError> {
     let ok = match method {
         "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" => n_args == 1,
         "in" | "pow" | "loose_eq" | "loose_ne" => n_args == 2,
-        "new" | "closure" => n_args >= 1,
+        "new" => n_args >= 1,
         _ => true,
     };
     if !ok {
@@ -34,100 +32,9 @@ fn check_arity(method: &str, n_args: usize) -> Result<(), CoreError> {
 pub(super) fn try_rewrite(
     method: &str,
     args: &mut Vec<JsExpr>,
-    closures: &HashMap<String, JsFunction>,
 ) -> Result<Option<JsExpr>, CoreError> {
     check_arity(method, args.len())?;
     Ok(match method {
-        // closure(name[, cap0, cap1, ...]) → arrow function or IIFE
-        //
-        // With no captures (args.len() == 1): inline the closure body as a
-        // plain ArrowFunction.
-        //
-        // With captures (args.len() > 1): emit an IIFE that binds the capture
-        // values at creation time and returns an inner arrow for the actual call:
-        //   ((cap0, cap1) => (reg_params...) => body)(cap_val0, cap_val1)
-        //
-        // The split between capture params and regular params is stored in
-        // `JsFunction::num_capture_params`: the last N params are captures.
-        "closure" => {
-            let name = match &args[0] {
-                JsExpr::Literal(Constant::String(name)) => name.clone(),
-                other => {
-                    return Err(CoreError::Project(format!(
-                        "SugarCube.Engine.closure: first argument must be a string literal \
-                         naming the closure function, got {other:?}"
-                    )))
-                }
-            };
-            let closure_func = closures.get(name.as_str()).cloned().ok_or_else(|| {
-                CoreError::Project(format!(
-                    "SugarCube.Engine.closure: no compiled closure body named `{name}`"
-                ))
-            })?;
-            let n_cap = closure_func.num_capture_params;
-            if args.len() - 1 != n_cap {
-                return Err(CoreError::Project(format!(
-                    "SugarCube.Engine.closure `{name}`: {} capture argument(s) passed but the \
-                     closure declares {n_cap} capture parameter(s)",
-                    args.len() - 1
-                )));
-            }
-            if closure_func
-                .capture_modes
-                .contains(&reincarnate_core::ir::CaptureMode::ByRef)
-            {
-                return Err(CoreError::Project(format!(
-                    "SugarCube.Engine.closure `{name}`: ByRef captures are not handled; the \
-                     IIFE below binds capture values at creation time"
-                )));
-            }
-            let rewritten = super::rewrite_twine_function(closure_func, closures)?;
-            let n_total = rewritten.params.len();
-            let n_reg = n_total.saturating_sub(n_cap);
-
-            if n_cap == 0 {
-                return Ok(Some(JsExpr::ArrowFunction {
-                    params: rewritten.params,
-                    return_ty: rewritten.return_ty,
-                    body: rewritten.body,
-                    has_rest_param: rewritten.has_rest_param,
-                    cast_as: None,
-                    infer_param_types: false,
-                }));
-            }
-
-            // Split params: first n_reg are regular, last n_cap are captures.
-            let mut all_params = rewritten.params;
-            let cap_params = all_params.split_off(n_reg);
-            let reg_params = all_params;
-
-            // Inner arrow: takes regular params, body unchanged.
-            let inner = JsExpr::ArrowFunction {
-                params: reg_params,
-                return_ty: rewritten.return_ty,
-                body: rewritten.body,
-                has_rest_param: rewritten.has_rest_param,
-                cast_as: None,
-                infer_param_types: false,
-            };
-
-            // Outer arrow: takes capture params, returns inner arrow.
-            let outer = JsExpr::ArrowFunction {
-                params: cap_params,
-                return_ty: reincarnate_core::ir::Type::Value,
-                body: vec![crate::js_ast::JsStmt::Return(Some(inner))],
-                has_rest_param: false,
-                cast_as: None,
-                infer_param_types: false,
-            };
-
-            // IIFE: immediately invoke the outer arrow with capture values.
-            let capture_args = args.drain(1..).collect();
-            Some(JsExpr::Call {
-                callee: Box::new(outer),
-                args: capture_args,
-            })
-        }
         // new(callee, ...args) → new callee(...args)
         "new" => {
             let mut a = std::mem::take(args);
@@ -276,10 +183,6 @@ mod tests {
         }
     }
 
-    fn no_closures() -> HashMap<String, JsFunction> {
-        HashMap::new()
-    }
-
     fn extract_expr(func: &JsFunction) -> &JsExpr {
         match &func.body[0] {
             JsStmt::Expr(e) => e,
@@ -297,8 +200,7 @@ mod tests {
                 JsExpr::Literal(Constant::Int(2025)),
             ],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::New { .. }));
     }
 
@@ -309,8 +211,7 @@ mod tests {
             method: "typeof".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::TypeOf(_)));
     }
 
@@ -321,8 +222,7 @@ mod tests {
             method: "def".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(def), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(def)).unwrap();
         assert!(matches!(
             extract_expr(&func),
             JsExpr::Cmp {
@@ -336,8 +236,7 @@ mod tests {
             method: "ndef".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(ndef), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(ndef)).unwrap();
         assert!(matches!(
             extract_expr(&func),
             JsExpr::Cmp {
@@ -354,8 +253,7 @@ mod tests {
             method: "pow".into(),
             args: vec![JsExpr::Var("a".into()), JsExpr::Var("b".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::Call { .. }));
     }
 
@@ -369,8 +267,7 @@ mod tests {
                 JsExpr::Var("obj".into()),
             ],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::In { .. }));
     }
 
@@ -381,8 +278,7 @@ mod tests {
             method: "get".into(),
             args: vec![JsExpr::Literal(Constant::String("name".into()))],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::SystemCall { .. }));
     }
 
@@ -393,8 +289,7 @@ mod tests {
             method: "eval".into(),
             args: vec![JsExpr::Literal(Constant::String("code".into()))],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::SystemCall { .. }));
     }
 
@@ -405,8 +300,7 @@ mod tests {
             method: "to_string".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 assert!(matches!(callee.as_ref(), JsExpr::Var(n) if n == "String"));
@@ -426,8 +320,7 @@ mod tests {
                 field: "prop".into(),
             }],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::Delete { .. }));
     }
 
@@ -438,8 +331,7 @@ mod tests {
             method: "is_nullish".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
+        let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(
             extract_expr(&func),
             JsExpr::Cmp {
@@ -450,65 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_closure_inline() {
-        let mut closures = HashMap::new();
-        closures.insert(
-            "test_arrow_0".to_string(),
-            JsFunction {
-                name: "test_arrow_0".into(),
-                params: vec![("x".into(), Type::Value)],
-                param_defaults: vec![],
-                return_ty: Type::Value,
-                body: vec![JsStmt::Return(Some(JsExpr::Var("x".into())))],
-                is_generator: false,
-                visibility: Visibility::Private,
-                method_kind: MethodKind::Closure,
-                has_rest_param: false,
-                num_capture_params: 0,
-                capture_modes: vec![],
-            },
-        );
-
-        let expr = JsExpr::SystemCall {
-            system: "SugarCube.Engine".into(),
-            method: "closure".into(),
-            args: vec![JsExpr::Literal(Constant::String("test_arrow_0".into()))],
-        };
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &closures).unwrap();
-        match extract_expr(&func) {
-            JsExpr::ArrowFunction { params, body, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].0, "x");
-                assert_eq!(body.len(), 1);
-            }
-            other => panic!("expected ArrowFunction, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn closure_without_body_is_a_hard_error() {
-        let expr = JsExpr::SystemCall {
-            system: "SugarCube.Engine".into(),
-            method: "closure".into(),
-            args: vec![JsExpr::Literal(Constant::String("missing".into()))],
-        };
-        let err =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap_err();
-        assert!(
-            err.to_string().contains("no compiled closure body"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn wrong_arity_is_a_hard_error() {
         let expr = JsExpr::SystemCall {
             system: "SugarCube.Engine".into(),
             method: "typeof".into(),
             args: vec![],
         };
-        let err =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap_err();
+        let err = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap_err();
         assert!(
             err.to_string().contains("unexpected argument count"),
             "unexpected error: {err}"
@@ -522,8 +362,7 @@ mod tests {
             method: "delete".into(),
             args: vec![JsExpr::Var("x".into())],
         };
-        let err =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap_err();
+        let err = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap_err();
         assert!(
             err.to_string()
                 .contains("operand must be a property or index access"),

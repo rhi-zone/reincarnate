@@ -57,7 +57,6 @@ impl Backend for TypeScriptBackend {
             &input.output_dir,
             runtime_config,
             &input.assets,
-            input.persistence.as_ref(),
             input.favicon.as_deref(),
         )?;
 

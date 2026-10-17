@@ -15,7 +15,6 @@ import { HarloweState } from "./state";
 import { HarloweNavigation } from "./navigation";
 import { HarloweEngine } from "./engine";
 import { HarloweAudio } from "./audio";
-import type { PersistenceOpts } from "../platform";
 
 // HANDWRITTEN
 export class HarloweRuntime {
@@ -42,7 +41,7 @@ export class HarloweRuntime {
     passageMap: Record<string, PassageFn>,
     startPassage: string,
     tagMap?: Record<string, string[]>,
-    opts?: { root?: RenderRoot; persistence?: PersistenceOpts | undefined; sourceMap?: Record<string, string> | undefined },
+    opts?: { root?: RenderRoot; sourceMap?: Record<string, string> | undefined },
   ): void {
     if (opts?.root) {
       this.Navigation.doc = opts.root.doc;
@@ -69,12 +68,6 @@ export class HarloweRuntime {
     const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
     if (nav !== undefined && (nav.type === "reload" || nav.type === "back_forward")) {
       throw new Error("[harlowe] resuming the session after a reload or back/forward navigation is not implemented");
-    }
-
-    // Harlowe's session autosave and save slots are not implemented, so no persistence
-    // configuration has an effect: any is refused.
-    if (opts?.persistence !== undefined) {
-      throw new Error("[harlowe] persistence configuration is not implemented (autosave, resume, save slots and history strategy have no effect)");
     }
 
     this.Navigation.goto(startPassage);

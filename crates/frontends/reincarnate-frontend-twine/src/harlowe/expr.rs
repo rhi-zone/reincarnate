@@ -650,7 +650,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
                 let body = parse_prec(lexer, Prec::Or);
                 let span = Span::new(span_start, body.span.end);
                 return Expr {
-                    kind: ExprKind::ViaLambda(Box::new(body)),
+                    kind: ExprKind::ViaLambda,
                     span,
                 };
             }
@@ -743,7 +743,6 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
                                     kind: ExprKind::FoldLambda {
                                         item_var: var_name,
                                         acc_var,
-                                        body: Box::new(body),
                                     },
                                     span,
                                 };
@@ -753,18 +752,13 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
                 }
             }
             // Optional `where condition`
-            let filter = if matches!(lexer.peek_token().kind, TokenKind::Where) {
+            if matches!(lexer.peek_token().kind, TokenKind::Where) {
                 lexer.next_token(); // consume `where`
-                Some(Box::new(parse_prec(lexer, Prec::Or)))
-            } else {
-                None
-            };
+                parse_prec(lexer, Prec::Or);
+            }
             let span = Span::new(start, lexer.pos());
             Expr {
-                kind: ExprKind::Lambda {
-                    var: var_name,
-                    filter,
-                },
+                kind: ExprKind::Lambda { var: var_name },
                 span,
             }
         }
@@ -775,7 +769,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             let inner = parse_prec(lexer, Prec::Unary);
             let span = Span::new(start, inner.span.end);
             Expr {
-                kind: ExprKind::Spread(Box::new(inner)),
+                kind: ExprKind::Spread,
                 span,
             }
         }
@@ -791,7 +785,6 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             Expr {
                 kind: ExprKind::Lambda {
                     var: "it".to_string(),
-                    filter: Some(Box::new(filter)),
                 },
                 span,
             }
@@ -1292,7 +1285,7 @@ mod tests {
         // `via _x + 1` — ViaLambda wrapping the body expression
         let expr = parse("via _x + 1");
         assert!(
-            matches!(expr.kind, ExprKind::ViaLambda(_)),
+            matches!(expr.kind, ExprKind::ViaLambda),
             "expected ViaLambda, got {:?}",
             expr.kind
         );
@@ -1302,21 +1295,9 @@ mod tests {
     fn test_fold_lambda() {
         // `each _item making _acc via _item + _acc` — FoldLambda
         let expr = parse("each _item making _acc via _item + _acc");
-        if let ExprKind::FoldLambda {
-            item_var,
-            acc_var,
-            body,
-        } = &expr.kind
-        {
+        if let ExprKind::FoldLambda { item_var, acc_var } = &expr.kind {
             assert_eq!(item_var, "item");
             assert_eq!(acc_var, "acc");
-            assert!(matches!(
-                body.kind,
-                ExprKind::Binary {
-                    op: BinaryOp::Add,
-                    ..
-                }
-            ));
         } else {
             panic!("expected FoldLambda, got {:?}", expr.kind);
         }

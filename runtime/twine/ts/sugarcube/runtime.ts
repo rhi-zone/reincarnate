@@ -11,7 +11,6 @@
 
 import type { RenderRoot } from "../shared/render-root";
 import type { PassageFn } from "./navigation";
-import type { PersistenceOpts } from "../platform";
 import { SCState } from "./state";
 import { SCOutput } from "./output";
 import { SCAudio } from "./audio";
@@ -57,7 +56,7 @@ export class SugarCubeRuntime {
     passageMap: Record<string, PassageFn>,
     startPassage?: string,
     tagMap?: Record<string, string[]>,
-    opts?: { root?: RenderRoot; persistence?: PersistenceOpts | undefined },
+    opts?: { root?: RenderRoot },
   ): void {
     if (opts?.root) {
       this.Output.doc = opts.root.doc;
@@ -71,11 +70,6 @@ export class SugarCubeRuntime {
       for (const [name, tags] of Object.entries(tagMap)) {
         this.Navigation.passageTags.set(name, tags);
       }
-    }
-
-    const p = opts?.persistence;
-    if (p && (p.autosave === true || p.history !== undefined || p.resume !== undefined || p.slot_count !== undefined || p.debounce_ms !== undefined)) {
-      throw new Error("[runtime] autosave, history strategy, resume, save slots and debounce persistence options are not implemented");
     }
 
     // Run StoryInit if it exists

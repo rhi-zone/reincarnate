@@ -4,7 +4,7 @@ use super::checker::Diagnostic;
 use super::{DebugConfig, LoweringConfig};
 use crate::error::CoreError;
 use crate::ir::Module;
-use crate::project::{AssetCatalog, PersistenceConfig, RuntimeConfig};
+use crate::project::{AssetCatalog, RuntimeConfig};
 
 /// A resolved runtime package: source directory + parsed config.
 pub struct RuntimePackage {
@@ -30,8 +30,6 @@ pub struct BackendInput {
     pub runtime: Option<RuntimePackage>,
     /// Debug dump configuration.
     pub debug: DebugConfig,
-    /// Persistence configuration from project manifest.
-    pub persistence: Option<PersistenceConfig>,
     /// Favicon filename (relative to output dir), e.g. `"favicon.png"`.
     /// When `Some`, the scaffold emits `<link rel="icon" href="./<name>">` in `index.html`.
     pub favicon: Option<String>,

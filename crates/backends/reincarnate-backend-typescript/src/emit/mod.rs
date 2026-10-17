@@ -25,7 +25,7 @@ pub(crate) use class::ClassGroup;
 pub(crate) use sanitize::sanitize_ident;
 
 // Use items from sub-modules within this module.
-use class::{compile_closures, emit_class, emit_function, emit_functions, group_by_class};
+use class::{emit_class, emit_function, emit_functions, group_by_class};
 use imports::{
     check_calls_resolvable, collect_all_struct_names, collect_call_names_from_funcs,
     collect_class_references, collect_global_type_imports, collect_runtime_system_names,
@@ -260,13 +260,6 @@ pub fn emit_module_to_string(
                 None,
             )?;
         }
-        let closure_fids: Vec<FuncId> = free_funcs
-            .iter()
-            .copied()
-            .filter(|&fid| module.functions[fid].method_kind == MethodKind::Closure)
-            .collect();
-        let closure_bodies =
-            compile_closures(&closure_fids, module, lowering_config, engine, debug)?;
         let call_names = crate::lower::collect_call_names(module);
         for &fid in &free_funcs {
             if module.functions[fid].method_kind != MethodKind::Closure {
@@ -278,7 +271,6 @@ pub fn emit_module_to_string(
                     &no_mutable_globals,
                     lowering_config,
                     engine,
-                    &closure_bodies,
                     &no_sys_aliases,
                     &call_names,
                     runtime_config,
@@ -804,7 +796,7 @@ fn emit_class_file(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(class_funcs(), engine, &func_names_class)?;
+    let calls = collect_call_names_from_funcs(class_funcs(), &func_names_class)?;
     let func_prefix = "../".repeat(depth + 1);
     let func_prefix = func_prefix.trim_end_matches('/');
     // Game-defined scripts shadow runtime functions with the same name.
@@ -985,7 +977,7 @@ fn emit_runtime_functions_file(
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
     let rt_fn_iter = || runtime_fids.iter().map(|&fid| &module.functions[fid]);
-    let calls = collect_call_names_from_funcs(rt_fn_iter(), engine, &func_names_rt)?;
+    let calls = collect_call_names_from_funcs(rt_fn_iter(), &func_names_rt)?;
 
     // Functions in `_runtime.ts` that call other functions also in `_runtime.ts`
     // don't need imports — they're in the same file. Only functions calling
@@ -1002,8 +994,6 @@ fn emit_runtime_functions_file(
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
 
-    // No closures in runtime body functions.
-    let closure_bodies: HashMap<String, crate::js_ast::JsFunction> = HashMap::new();
     // Runtime body functions are pure — no stateful names, no game free funcs.
     let no_sys_aliases = BTreeMap::new();
     let no_call_names = crate::lower::CallNames::default();
@@ -1016,7 +1006,6 @@ fn emit_runtime_functions_file(
             &HashSet::new(),
             effective_lowering_ref,
             engine,
-            &closure_bodies,
             &no_sys_aliases,
             &no_call_names,
             runtime_config,
@@ -1062,7 +1051,7 @@ fn emit_free_functions_file(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(free_fn_iter(), engine, &func_names_free)?;
+    let calls = collect_call_names_from_funcs(free_fn_iter(), &func_names_free)?;
     // Game-defined free functions shadow runtime functions with the same name.
     // Only pass runtime calls (names not defined in this file) to the prefix emitter.
     let free_runtime_calls: BTreeSet<String> = calls
@@ -1187,19 +1176,12 @@ fn emit_free_functions_file(
 
     emit_imports(module, &mut out)?;
 
-    let closure_fids: Vec<FuncId> = free_funcs
-        .iter()
-        .copied()
-        .filter(|&fid| module.functions[fid].method_kind == MethodKind::Closure)
-        .collect();
     // Pre-build effective lowering config with intrinsic_calls populated from
     // the module so that Op::Call with intrinsic functions is lowered to
     // Expr::SystemCall by the linear emitter (same as emit_class_functions does).
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
     let call_names = crate::lower::collect_call_names(module);
-    let closure_bodies =
-        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     let no_sys_aliases = BTreeMap::new();
     for &fid in free_funcs {
         if module.functions[fid].method_kind != MethodKind::Closure {
@@ -1211,7 +1193,6 @@ fn emit_free_functions_file(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &closure_bodies,
                 &no_sys_aliases,
                 &call_names,
                 runtime_config,
@@ -1288,7 +1269,7 @@ pub fn emit_module_to_dir(
         .map(|(name, &fid)| (fid, name.clone()))
         .collect();
     let imported_names =
-        collect_call_names_from_funcs(module.functions.values(), engine, &func_names_global)?;
+        collect_call_names_from_funcs(module.functions.values(), &func_names_global)?;
     rename_shadowing_locals(module, &imported_names);
     check_declared_names(module)?;
 

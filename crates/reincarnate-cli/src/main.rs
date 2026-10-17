@@ -843,7 +843,6 @@ fn cmd_emit(
             lowering_config: lowering_config.clone(),
             runtime: resolve_runtime(&manifest.engine, &target.backend, runtime_variant)?,
             debug: debug.clone(),
-            persistence: manifest.persistence.clone(),
             favicon,
         };
         eprintln!("[emit] emitting to {}...", target.output_dir.display());

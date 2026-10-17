@@ -111,7 +111,7 @@ pub(super) fn emit_runtime_imports(
         .collect();
     let systems = collect_runtime_system_names(all_funcs(), engine);
     emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases)?;
-    let calls = collect_call_names_from_funcs(all_funcs(), engine, &func_names)?;
+    let calls = collect_call_names_from_funcs(all_funcs(), &func_names)?;
     emit_function_imports_with_prefix(&calls, out, ".", runtime_config, module);
     Ok(())
 }
@@ -240,11 +240,9 @@ pub(super) fn strip_unused_namespace_imports(out: &mut String) {
 // ---------------------------------------------------------------------------
 
 /// Collect all direct `Call` function names from a set of IR functions,
-/// plus any bare function names introduced by engine-specific rewrites
-/// or backend cast printing (e.g. `int(x)` from `Coerce + Int(32)`).
+/// plus any bare function names introduced by backend cast printing (e.g. `int(x)` from `Coerce + Int(32)`).
 pub(super) fn collect_call_names_from_funcs<'a>(
     funcs: impl Iterator<Item = &'a Function>,
-    engine: EngineKind,
     func_names: &HashMap<FuncId, String>,
 ) -> Result<BTreeSet<String>, CoreError> {
     let mut used = BTreeSet::new();
@@ -262,11 +260,6 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                         ))
                     })?;
                     used.insert(sanitize_ident(fname)?);
-                }
-                Op::SystemCall { system, method, .. } if engine == EngineKind::Twine => {
-                    for name in crate::rewrites::twine::rewrite_introduced_calls(system, method) {
-                        used.insert((*name).to_string());
-                    }
                 }
                 // Function/asset references used as values (via @@pushref@@) — these
                 // appear as bare Var nodes in the emitted JS and need the same import

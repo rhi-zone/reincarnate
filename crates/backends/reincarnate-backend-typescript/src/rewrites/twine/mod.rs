@@ -10,76 +10,54 @@
 mod engine;
 mod sugarcube;
 
-use std::collections::HashMap;
-
 use reincarnate_core::error::CoreError;
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 
-/// Returns the bare function names that a SystemCall rewrite will introduce,
-/// if any. Used by import generation to emit the correct imports before
-/// the rewrite pass runs.
-pub fn rewrite_introduced_calls(system: &str, method: &str) -> &'static [&'static str] {
-    if system == "Harlowe.Engine" {
-        engine::rewrite_introduced_calls(method)
-    } else {
-        &[]
-    }
-}
-
 /// Rewrite a function's body, resolving Twine SystemCalls that map
-/// to native JS constructs and inlining closure bodies as arrow functions.
-pub fn rewrite_twine_function(
-    mut func: JsFunction,
-    closure_bodies: &HashMap<String, JsFunction>,
-) -> Result<JsFunction, CoreError> {
-    rewrite_stmts(&mut func.body, closure_bodies)?;
+/// to native JS constructs.
+pub fn rewrite_twine_function(mut func: JsFunction) -> Result<JsFunction, CoreError> {
+    rewrite_stmts(&mut func.body)?;
     Ok(func)
 }
 
-fn rewrite_stmts(
-    stmts: &mut [JsStmt],
-    closures: &HashMap<String, JsFunction>,
-) -> Result<(), CoreError> {
+fn rewrite_stmts(stmts: &mut [JsStmt]) -> Result<(), CoreError> {
     for stmt in stmts.iter_mut() {
-        rewrite_stmt(stmt, closures)?;
+        rewrite_stmt(stmt)?;
     }
     Ok(())
 }
 
-fn rewrite_stmt(
-    stmt: &mut JsStmt,
-    closures: &HashMap<String, JsFunction>,
-) -> Result<(), CoreError> {
+fn rewrite_stmt(stmt: &mut JsStmt) -> Result<(), CoreError> {
     match stmt {
         JsStmt::VarDecl { init, .. } => {
             if let Some(expr) = init {
-                rewrite_expr(expr, closures)?;
+                rewrite_expr(expr)?;
             }
         }
         JsStmt::Assign { target, value } => {
-            rewrite_expr(target, closures)?;
-            rewrite_expr(value, closures)?;
+            rewrite_expr(target)?;
+            rewrite_expr(value)?;
         }
         JsStmt::CompoundAssign { target, value, .. } => {
-            rewrite_expr(target, closures)?;
-            rewrite_expr(value, closures)?;
+            rewrite_expr(target)?;
+            rewrite_expr(value)?;
         }
-        JsStmt::Expr(e) => rewrite_expr(e, closures)?,
-        JsStmt::Return(Some(e)) => rewrite_expr(e, closures)?,
+        JsStmt::Expr(e) => rewrite_expr(e)?,
+        JsStmt::Return(Some(e)) => rewrite_expr(e)?,
         JsStmt::Return(None) => {}
         JsStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            rewrite_expr(cond, closures)?;
-            rewrite_stmts(then_body, closures)?;
-            rewrite_stmts(else_body, closures)?;
+            rewrite_expr(cond)?;
+            rewrite_stmts(then_body)?;
+            rewrite_stmts(else_body)?;
         }
         JsStmt::While { cond, body } => {
-            rewrite_expr(cond, closures)?;
-            rewrite_stmts(body, closures)?;
+            rewrite_expr(cond)?;
+            rewrite_stmts(body)?;
         }
         JsStmt::For {
             init,
@@ -87,39 +65,36 @@ fn rewrite_stmt(
             update,
             body,
         } => {
-            rewrite_stmts(init, closures)?;
-            rewrite_expr(cond, closures)?;
-            rewrite_stmts(update, closures)?;
-            rewrite_stmts(body, closures)?;
+            rewrite_stmts(init)?;
+            rewrite_expr(cond)?;
+            rewrite_stmts(update)?;
+            rewrite_stmts(body)?;
         }
-        JsStmt::Loop { body } => rewrite_stmts(body, closures)?,
+        JsStmt::Loop { body } => rewrite_stmts(body)?,
         JsStmt::ForOf { iterable, body, .. } => {
-            rewrite_expr(iterable, closures)?;
-            rewrite_stmts(body, closures)?;
+            rewrite_expr(iterable)?;
+            rewrite_stmts(body)?;
         }
-        JsStmt::Throw(e) => rewrite_expr(e, closures)?,
+        JsStmt::Throw(e) => rewrite_expr(e)?,
         JsStmt::Switch {
             value,
             cases,
             default_body,
         } => {
-            rewrite_expr(value, closures)?;
+            rewrite_expr(value)?;
             for (_, stmts) in cases {
-                rewrite_stmts(stmts, closures)?;
+                rewrite_stmts(stmts)?;
             }
-            rewrite_stmts(default_body, closures)?;
+            rewrite_stmts(default_body)?;
         }
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
     }
     Ok(())
 }
 
-fn rewrite_expr(
-    expr: &mut JsExpr,
-    closures: &HashMap<String, JsFunction>,
-) -> Result<(), CoreError> {
+fn rewrite_expr(expr: &mut JsExpr) -> Result<(), CoreError> {
     // Recurse into children first.
-    rewrite_expr_children(expr, closures)?;
+    rewrite_expr_children(expr)?;
 
     // Then attempt to resolve SystemCall patterns.
     let replacement = match expr {
@@ -127,7 +102,7 @@ fn rewrite_expr(
             system,
             method,
             args,
-        } => try_rewrite_system_call(system, method, args, closures)?,
+        } => try_rewrite_system_call(system, method, args)?,
         _ => None,
     };
 
@@ -137,35 +112,32 @@ fn rewrite_expr(
     Ok(())
 }
 
-fn rewrite_expr_children(
-    expr: &mut JsExpr,
-    closures: &HashMap<String, JsFunction>,
-) -> Result<(), CoreError> {
+fn rewrite_expr_children(expr: &mut JsExpr) -> Result<(), CoreError> {
     match expr {
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
         | JsExpr::LooseNe { lhs, rhs } => {
-            rewrite_expr(lhs, closures)?;
-            rewrite_expr(rhs, closures)?;
+            rewrite_expr(lhs)?;
+            rewrite_expr(rhs)?;
         }
         JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
-            rewrite_expr(lhs, closures)?;
-            rewrite_expr(rhs, closures)?;
+            rewrite_expr(lhs)?;
+            rewrite_expr(rhs)?;
         }
-        JsExpr::Unary { expr: inner, .. } => rewrite_expr(inner, closures)?,
+        JsExpr::Unary { expr: inner, .. } => rewrite_expr(inner)?,
         JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => {
-            rewrite_expr(inner, closures)?
+            rewrite_expr(inner)?
         }
-        JsExpr::Field { object, .. } => rewrite_expr(object, closures)?,
+        JsExpr::Field { object, .. } => rewrite_expr(object)?,
         JsExpr::Index { collection, index } => {
-            rewrite_expr(collection, closures)?;
-            rewrite_expr(index, closures)?;
+            rewrite_expr(collection)?;
+            rewrite_expr(index)?;
         }
         JsExpr::Call { callee, args } => {
-            rewrite_expr(callee, closures)?;
+            rewrite_expr(callee)?;
             for arg in args {
-                rewrite_expr(arg, closures)?;
+                rewrite_expr(arg)?;
             }
         }
         JsExpr::Ternary {
@@ -173,70 +145,70 @@ fn rewrite_expr_children(
             then_val,
             else_val,
         } => {
-            rewrite_expr(cond, closures)?;
-            rewrite_expr(then_val, closures)?;
-            rewrite_expr(else_val, closures)?;
+            rewrite_expr(cond)?;
+            rewrite_expr(then_val)?;
+            rewrite_expr(else_val)?;
         }
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
             for item in items {
-                rewrite_expr(item, closures)?;
+                rewrite_expr(item)?;
             }
         }
         JsExpr::ObjectInit(fields) => {
             for (_, val) in fields {
-                rewrite_expr(val, closures)?;
+                rewrite_expr(val)?;
             }
         }
         JsExpr::New { callee, args } => {
-            rewrite_expr(callee, closures)?;
+            rewrite_expr(callee)?;
             for arg in args {
-                rewrite_expr(arg, closures)?;
+                rewrite_expr(arg)?;
             }
         }
-        JsExpr::TypeOf(inner) => rewrite_expr(inner, closures)?,
+        JsExpr::TypeOf(inner) => rewrite_expr(inner)?,
         JsExpr::In { key, object } => {
-            rewrite_expr(key, closures)?;
-            rewrite_expr(object, closures)?;
+            rewrite_expr(key)?;
+            rewrite_expr(object)?;
         }
         JsExpr::Delete { object, key } => {
-            rewrite_expr(object, closures)?;
-            rewrite_expr(key, closures)?;
+            rewrite_expr(object)?;
+            rewrite_expr(key)?;
         }
         JsExpr::Cast { expr: inner, .. } | JsExpr::TypeCheck { expr: inner, .. } => {
-            rewrite_expr(inner, closures)?;
+            rewrite_expr(inner)?;
         }
-        JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body, closures)?,
+        JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body)?,
         JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closures)?;
+                rewrite_expr(arg)?;
             }
         }
         JsExpr::SuperGet(_) => {}
-        JsExpr::SuperSet { value, .. } => rewrite_expr(value, closures)?,
+        JsExpr::SuperSet { value, .. } => rewrite_expr(value)?,
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closures)?;
+                rewrite_expr(arg)?;
             }
         }
-        JsExpr::GeneratorResume(inner) => rewrite_expr(inner, closures)?,
+        JsExpr::GeneratorResume(inner) => rewrite_expr(inner)?,
         JsExpr::Yield(inner) => {
             if let Some(e) = inner {
-                rewrite_expr(e, closures)?;
+                rewrite_expr(e)?;
             }
         }
-        JsExpr::NonNull(inner) => rewrite_expr(inner, closures)?,
+        JsExpr::NonNull(inner) => rewrite_expr(inner)?,
         JsExpr::NullCoalesceAssign { target, value } => {
-            rewrite_expr(target, closures)?;
-            rewrite_expr(value, closures)?;
+            rewrite_expr(target)?;
+            rewrite_expr(value)?;
         }
         JsExpr::Assign { lhs, rhs } => {
-            rewrite_expr(lhs, closures)?;
-            rewrite_expr(rhs, closures)?;
+            rewrite_expr(lhs)?;
+            rewrite_expr(rhs)?;
         }
         JsExpr::Activation => {}
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, closures)?;
+                rewrite_expr(arg)?;
             }
         }
         JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::Regex(_) | JsExpr::This => {}
@@ -249,13 +221,12 @@ fn try_rewrite_system_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
-    closures: &HashMap<String, JsFunction>,
 ) -> Result<Option<JsExpr>, CoreError> {
     if system == "Harlowe.Engine" {
-        return engine::try_rewrite(method, args, closures);
+        return engine::try_rewrite(method, args);
     }
     if system == "SugarCube.Engine" {
-        return sugarcube::try_rewrite(method, args, closures);
+        return sugarcube::try_rewrite(method, args);
     }
     Ok(None)
 }

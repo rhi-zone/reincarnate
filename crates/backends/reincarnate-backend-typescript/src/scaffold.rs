@@ -7,7 +7,7 @@ use std::path::Path;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{EntryPoint, FuncId, MethodKind, Module, Visibility};
-use reincarnate_core::project::{AssetCatalog, AssetKind, PersistenceConfig, RuntimeConfig};
+use reincarnate_core::project::{AssetCatalog, AssetKind, RuntimeConfig};
 
 use crate::emit::{build_class_names, class_ts_name, sanitize_ident};
 
@@ -17,7 +17,6 @@ pub fn emit_scaffold(
     output_dir: &Path,
     runtime_config: Option<&RuntimeConfig>,
     assets: &AssetCatalog,
-    persistence: Option<&PersistenceConfig>,
     favicon: Option<&str>,
 ) -> Result<(), CoreError> {
     let html = if is_twine(modules) {
@@ -29,7 +28,7 @@ pub fn emit_scaffold(
     fs::write(output_dir.join("tsconfig.json"), TSCONFIG)?;
     fs::write(
         output_dir.join("main.ts"),
-        generate_main(modules, runtime_config, persistence)?,
+        generate_main(modules, runtime_config)?,
     )?;
     fs::write(
         output_dir.join("package.json"),
@@ -257,31 +256,6 @@ fn build_passage_sources(modules: &[Module]) -> String {
     }
 }
 
-/// Build user script call statements (e.g. `__user_script_0();`).
-///
-/// Detects functions named `__user_script_*` in the module and emits
-/// direct calls so they run before the story starts. A user script that is
-/// not public cannot be called from the entry point, so it is an error rather
-/// than skipped.
-fn build_user_script_calls(modules: &[Module]) -> Result<String, CoreError> {
-    let mut calls = Vec::new();
-    for module in modules {
-        for func in module.functions.values() {
-            if !func.name.starts_with("__user_script_") {
-                continue;
-            }
-            if func.visibility != Visibility::Public {
-                return Err(CoreError::Project(format!(
-                    "user script `{}` of module `{}` is not public, so the entry point cannot call it",
-                    func.name, module.name
-                )));
-            }
-            calls.push(format!("{}(_rt);", sanitize_ident(&func.name)?));
-        }
-    }
-    Ok(calls.join("\n"))
-}
-
 /// Find the root class name from `EntryPoint::ConstructClass` metadata.
 ///
 /// Returns the sanitized short class name (e.g. "CoC"). It is an error if no
@@ -437,7 +411,6 @@ fn generate_package_json(runtime_config: Option<&RuntimeConfig>) -> Result<Strin
 fn generate_main(
     modules: &[Module],
     runtime_config: Option<&RuntimeConfig>,
-    persistence: Option<&PersistenceConfig>,
 ) -> Result<String, CoreError> {
     let mut out = String::new();
 
@@ -467,7 +440,6 @@ fn generate_main(
         let passage_map = build_passage_map(modules)?;
         let passage_tags = build_passage_tags(modules);
         let passage_sources = build_passage_sources(modules);
-        let user_scripts = build_user_script_calls(modules)?;
         let start_passage = if entry.contains("{startPassage}") {
             find_start_passage(modules)?
         } else {
@@ -478,21 +450,13 @@ fn generate_main(
         } else {
             String::new()
         };
-        let persistence_json = match persistence {
-            Some(p) => serde_json::to_string(p).map_err(|e| {
-                CoreError::Project(format!("cannot serialize persistence config: {e}"))
-            })?,
-            None => "undefined".to_string(),
-        };
         let expanded = entry
             .replace("{classes}", &class_list)
             .replace("{passages}", &passage_map)
             .replace("{passageTags}", &passage_tags)
             .replace("{passageSources}", &passage_sources)
-            .replace("{userScripts}", &user_scripts)
             .replace("{startPassage}", &start_passage)
-            .replace("{rootClass}", &root_class)
-            .replace("{persistence}", &persistence_json);
+            .replace("{rootClass}", &root_class);
         let _ = writeln!(out, "{}", expanded);
     } else if let Some(code) = metadata_entry_code(modules, runtime_config)? {
         out.push_str(&code);
@@ -705,7 +669,7 @@ mod tests {
         mb.add_function(fb.build()).unwrap();
         let module = mb.build();
 
-        assert!(generate_main(&[module], None, None).is_err());
+        assert!(generate_main(&[module], None).is_err());
     }
 
     #[test]
@@ -744,7 +708,7 @@ mod tests {
         mb.set_entry_point(EntryPoint::ConstructClass("MyApp".into()));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None).unwrap();
+        let main = generate_main(&[module], None).unwrap();
         assert!(
             main.contains("const app = new MyApp();"),
             "Should construct class:\n{main}"
@@ -776,7 +740,7 @@ mod tests {
         mb.set_entry_point(EntryPoint::CallFunction(fid));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None).unwrap();
+        let main = generate_main(&[module], None).unwrap();
         assert!(
             main.contains("start_game();"),
             "Should call function:\n{main}"
@@ -824,7 +788,7 @@ mod tests {
         mb.set_entry_point(EntryPoint::ConstructClass("App".into()));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None).unwrap();
+        let main = generate_main(&[module], None).unwrap();
         assert!(
             main.contains("const app = new App();"),
             "Should construct App:\n{main}"
@@ -858,37 +822,5 @@ mod tests {
 
         let html = generate_index_html(&[module], Some("favicon.png")).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"./favicon.png\">"));
-    }
-
-    #[test]
-    fn non_public_user_script_is_an_error() {
-        let mut mb = ModuleBuilder::new("story");
-        let mut fb = FunctionBuilder::new(
-            "__user_script_0",
-            FunctionSig::default(),
-            Visibility::Private,
-        );
-        fb.ret(None);
-        mb.add_function(fb.build()).unwrap();
-        let err = build_user_script_calls(&[mb.build()])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("__user_script_0"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn public_user_script_is_called() {
-        let mut mb = ModuleBuilder::new("story");
-        let mut fb = FunctionBuilder::new(
-            "__user_script_0",
-            FunctionSig::default(),
-            Visibility::Public,
-        );
-        fb.ret(None);
-        mb.add_function(fb.build()).unwrap();
-        assert_eq!(
-            build_user_script_calls(&[mb.build()]).unwrap(),
-            "__user_script_0(_rt);"
-        );
     }
 }

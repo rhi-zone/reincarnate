@@ -12,17 +12,11 @@
   },
   "scaffold": {
     "imports": [{ "names": ["createHarloweRuntime"], "path": "harlowe/runtime" }],
-    "entry": "const _rt = createHarloweRuntime();\n{userScripts}\n_rt.start({passages}, {startPassage}, {passageTags}, { persistence: {persistence}, sourceMap: {passageSources} });",
+    "entry": "const _rt = createHarloweRuntime();\n_rt.start({passages}, {startPassage}, {passageTags}, { sourceMap: {passageSources} });",
     "dependencies": {
     }
   },
   "class_preamble": null,
   "type_definitions": {},
-  "function_signatures": {},
-  "function_modules": [
-    {
-      "names": ["Collections", "StringOps"],
-      "path": "harlowe/engine"
-    }
-  ]
+  "function_signatures": {}
 }

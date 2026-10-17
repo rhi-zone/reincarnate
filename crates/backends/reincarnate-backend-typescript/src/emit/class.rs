@@ -93,11 +93,6 @@ pub(super) fn emit_functions(
     out: &mut String,
 ) -> Result<(), CoreError> {
     let all_ids: Vec<_> = module.functions.keys().collect();
-    let closure_fids: Vec<FuncId> = all_ids
-        .iter()
-        .copied()
-        .filter(|&fid| module.functions[fid].method_kind == MethodKind::Closure)
-        .collect();
     // Pre-build effective lowering config with GML intrinsic_calls populated from
     // the module so that Op::Call with intrinsic functions is lowered to
     // Expr::SystemCall by the linear emitter. This config is passed to all
@@ -105,8 +100,6 @@ pub(super) fn emit_functions(
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
     let call_names = crate::lower::collect_call_names(module);
-    let closure_bodies =
-        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     for id in all_ids {
         if module.functions[id].method_kind != MethodKind::Closure {
             let func_name = module.name_table.func_name(id).to_string();
@@ -117,7 +110,6 @@ pub(super) fn emit_functions(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &closure_bodies,
                 stateful_system_aliases,
                 &call_names,
                 runtime_config,
@@ -140,7 +132,6 @@ pub(super) fn emit_function(
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    closure_bodies: &HashMap<String, JsFunction>,
     stateful_system_aliases: &BTreeMap<String, String>,
     call_names: &crate::lower::CallNames,
     runtime_config: Option<&RuntimeConfig>,
@@ -179,9 +170,7 @@ pub(super) fn emit_function(
                 function: func_name.to_string(),
                 message,
             })?,
-        EngineKind::Twine => {
-            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
-        }
+        EngineKind::Twine => crate::rewrites::twine::rewrite_twine_function(js_func)?,
     };
     crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
@@ -375,12 +364,6 @@ pub(super) fn emit_class(
             mk != MethodKind::Closure
         })
         .collect();
-    let closure_fids: Vec<FuncId> = group
-        .methods
-        .iter()
-        .copied()
-        .filter(|&fid| module.functions[fid].method_kind == MethodKind::Closure)
-        .collect();
     sorted_methods.sort_by_key(|&fid| match module.functions[fid].method_kind {
         MethodKind::Constructor => 0,
         MethodKind::Instance => 1,
@@ -412,14 +395,6 @@ pub(super) fn emit_class(
     let effective_lowering_class_ref: &LoweringConfig = &effective_lowering_for_class;
     // Collect stateful runtime function names so that lower_call emits method-call syntax.
     let call_names = crate::lower::collect_call_names(module);
-    // Compile closure bodies for inlining as arrow functions.
-    let closure_bodies = compile_closures(
-        &closure_fids,
-        module,
-        effective_lowering_class_ref,
-        engine,
-        debug,
-    )?;
 
     for (i, &fid) in sorted_methods.iter().enumerate() {
         if i > 0 {
@@ -435,7 +410,6 @@ pub(super) fn emit_class(
             &const_instance_fields,
             mutable_global_names,
             late_bound,
-            &closure_bodies,
             &call_names,
             effective_lowering_class_ref,
             engine,
@@ -502,55 +476,6 @@ fn emit_abstract_member(
     Ok(())
 }
 
-/// Compile closure functions into JS AST form for inlining as arrow functions.
-///
-/// Closures are lowered through the same pipeline (structurize → linear → JS lower)
-/// but WITHOUT any engine rewrite pass — that happens when the closure is inlined
-/// into its parent method.
-pub(super) fn compile_closures(
-    closure_fids: &[FuncId],
-    module: &mut Module,
-    lowering_config: &LoweringConfig,
-    engine: EngineKind,
-    debug: &DebugConfig,
-) -> Result<HashMap<String, JsFunction>, CoreError> {
-    use reincarnate_core::ir::linear;
-
-    let effective_config = lowering_config_for_engine(lowering_config, engine, Some(module));
-    let mut result = HashMap::new();
-    for &fid in closure_fids {
-        let name = module.name_table.func_name(fid).to_string();
-        let short = name.rsplit("::").next().unwrap_or(&name).to_string();
-        let func = &mut module.functions[fid];
-        func.hoist_allocs();
-        let shape = structurize::structurize(func)?;
-        let ast = linear::lower_function_linear(
-            func,
-            &name,
-            &shape,
-            &effective_config,
-            debug,
-            Some(&module.types),
-        )?;
-
-        // Closures: self_param_name = None — the first param is the activation
-        // scope, NOT `this`. This prevents the lowering pass from substituting
-        // it with JsExpr::This.
-        let ctx = crate::lower::LowerCtx {
-            self_param_name: None,
-            stateful_names: crate::lower::collect_stateful_runtime_names(module),
-            rt_via_this: false,
-        };
-        let js_func = crate::lower::lower_function(&ast, &ctx)?;
-        if result.insert(short.clone(), js_func).is_some() {
-            return Err(CoreError::Project(format!(
-                "two closures share the short name `{short}` (`{name}`); closure bodies are inlined by short name"
-            )));
-        }
-    }
-    Ok(result)
-}
-
 /// Emit a single method inside a class body.
 fn emit_class_method(
     func: &mut Function,
@@ -564,7 +489,6 @@ fn emit_class_method(
     const_instance_fields: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     late_bound: &HashMap<String, String>,
-    closure_bodies: &HashMap<String, JsFunction>,
     call_names: &crate::lower::CallNames,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
@@ -648,9 +572,7 @@ fn emit_class_method(
                 },
             )?
         }
-        EngineKind::Twine => {
-            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
-        }
+        EngineKind::Twine => crate::rewrites::twine::rewrite_twine_function(js_func)?,
     };
     crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);

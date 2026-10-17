@@ -7,9 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::{
-    EntryPoint, Function, FunctionBuilder, FunctionSig, ModuleBuilder, Type, Visibility,
-};
+use reincarnate_core::ir::{EntryPoint, ModuleBuilder};
 use reincarnate_core::pipeline::{Frontend, FrontendInput, FrontendOutput};
 use reincarnate_core::project::{Asset, AssetCatalog, AssetKind, EngineOrigin};
 
@@ -65,6 +63,25 @@ fn hal_error(input: &FrontendInput, passage: &str, what: &str) -> CoreError {
         file: input.source.clone(),
         message: format!("passage '{passage}': {what}"),
     }
+}
+
+/// Story JavaScript runs before any passage and can redefine built-in macros,
+/// `setup`, `State` and anything else the translated passages were lowered
+/// against. Detecting that by name is bypassable (`window["Mac" + "ro"]`), so
+/// any non-blank user script is refused.
+fn refuse_user_scripts(story: &extract::Story, input: &FrontendInput) -> Result<(), CoreError> {
+    for (i, script) in story.user_scripts.iter().enumerate() {
+        if !script.trim().is_empty() {
+            return Err(CoreError::Parse {
+                file: input.source.clone(),
+                message: format!(
+                    "user script {i}: story JavaScript is not supported (it can redefine \
+                     the macros and globals the passages are translated against)"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Passages are registered by name, so a repeated name would silently shadow another
@@ -146,21 +163,7 @@ impl TwineFrontend {
         check_unique_passage_names(story, input)?;
         let start_passage_name = find_start_passage(story, input)?;
 
-        // Story JavaScript runs before any passage and can redefine built-in macros,
-        // `setup`, `State` and anything else the translated passages were lowered
-        // against. Detecting that by name is bypassable (`window["Mac" + "ro"]`), so
-        // any non-blank user script is refused.
-        for (i, script) in story.user_scripts.iter().enumerate() {
-            if !script.trim().is_empty() {
-                return Err(CoreError::Parse {
-                    file: input.source.clone(),
-                    message: format!(
-                        "user script {i}: story JavaScript is not supported (it can redefine \
-                         the macros and globals the passages are translated against)"
-                    ),
-                });
-            }
-        }
+        refuse_user_scripts(story, input)?;
 
         // Parse every translatable passage first: any parse error aborts translation.
         let mut parsed = Vec::new();
@@ -351,25 +354,24 @@ impl TwineFrontend {
         let mut assets = AssetCatalog::new();
         let mut parse_errors: Vec<String> = Vec::new();
 
-        // Collect HAL configuration from special passages (hal.tracks / hal.config).
-        let mut hal_tracks: Vec<(String, Vec<String>)> = Vec::new();
-        let mut hal_config: Vec<(String, String)> = Vec::new();
-
         // Find start passage name
         check_unique_passage_names(story, input)?;
         let start_passage_name = find_start_passage(story, input)?;
+        refuse_user_scripts(story, input)?;
 
         // Translate each passage → Function
         for passage in &story.passages {
-            // Parse HAL configuration passages — skip them from normal translation.
-            if hal_audio && passage.name == "hal.tracks" {
-                hal_tracks = parse_hal_tracks(&passage.source)
-                    .map_err(|e| hal_error(input, "hal.tracks", &e))?;
-                continue;
-            }
-            if hal_audio && passage.name == "hal.config" {
-                hal_config = parse_hal_config(&passage.source)
-                    .map_err(|e| hal_error(input, "hal.config", &e))?;
+            // The HAL configuration passages feed the audio runtime through an init call
+            // that nothing makes, so a non-blank one would be silently ignored.
+            if hal_audio && matches!(passage.name.as_str(), "hal.tracks" | "hal.config") {
+                if !passage.source.trim().is_empty() {
+                    return Err(hal_error(
+                        input,
+                        &passage.name,
+                        "HAL configuration passages are not supported (nothing registers their \
+                         tracks and settings with the audio runtime)",
+                    ));
+                }
                 continue;
             }
 
@@ -409,11 +411,6 @@ impl TwineFrontend {
             if passage.name == start_passage_name {
                 start_func_id = Some(func_id);
             }
-
-            // Add callback functions (link hooks, live intervals, etc.)
-            for cb_func in result.callbacks {
-                mb.add_function(cb_func)?;
-            }
         }
 
         if !parse_errors.is_empty() {
@@ -440,11 +437,6 @@ impl TwineFrontend {
         };
         for passage in emit_sources {
             mb.add_passage_source(passage.name.clone(), passage.source.clone());
-        }
-
-        // Generate HAL audio init function if any tracks or config were found.
-        if hal_audio && (!hal_tracks.is_empty() || !hal_config.is_empty()) {
-            mb.add_function(generate_hal_init_function(&hal_tracks, &hal_config))?;
         }
 
         // Add format CSS (Harlowe built-in stylesheet) as an asset
@@ -510,86 +502,4 @@ enum SourceStringsMode {
     Conservative,
     /// Never embed source strings.
     Never,
-}
-
-// ── HAL (Harlowe Audio Library) helpers ─────────────────────────────────────
-
-/// Parse a `hal.tracks` passage: `name: url[, url2...]` one per line.
-/// Any line that is not blank, a `#` comment, or a well-formed entry is an error.
-fn parse_hal_tracks(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut tracks = Vec::new();
-    for line in source.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((name, urls_raw)) = line.split_once(':') else {
-            return Err(format!("line without `name: url`: {line:?}"));
-        };
-        let name = name.trim().to_string();
-        let urls: Vec<String> = urls_raw.split(',').map(|u| u.trim().to_string()).collect();
-        if name.is_empty() || urls.iter().any(|u| u.is_empty()) {
-            return Err(format!("track with no name or an empty url: {line:?}"));
-        }
-        tracks.push((name, urls));
-    }
-    Ok(tracks)
-}
-
-/// Parse a `hal.config` passage: `key:value` one per line.
-/// Any line that is not blank, a `#` comment, or a well-formed entry is an error.
-fn parse_hal_config(source: &str) -> Result<Vec<(String, String)>, String> {
-    let mut config = Vec::new();
-    for line in source.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, val)) = line.split_once(':') else {
-            return Err(format!("line without `key:value`: {line:?}"));
-        };
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            return Err(format!("entry with an empty key: {line:?}"));
-        }
-        config.push((key, val.trim().to_string()));
-    }
-    Ok(config)
-}
-
-/// Generate a `__user_script_hal_init` IR function that calls
-/// `Harlowe.Audio.configure(key, val)` and `Harlowe.Audio.define_track(name, ...urls)`
-/// for each entry from the HAL configuration passages.
-///
-/// The backend scaffold calls this function as `__user_script_hal_init(_rt)` before
-/// `_rt.start(...)`, giving the audio subsystem a chance to register tracks.
-fn generate_hal_init_function(
-    tracks: &[(String, Vec<String>)],
-    config: &[(String, String)],
-) -> Function {
-    let sig = FunctionSig {
-        params: vec![],
-        return_ty: Type::Void,
-        defaults: vec![],
-        has_rest_param: false,
-    };
-    let mut fb = FunctionBuilder::new("__user_script_hal_init", sig, Visibility::Public);
-
-    for (key, val) in config {
-        let k = fb.const_string(key);
-        let v = fb.const_string(val);
-        fb.system_call("Harlowe.Audio", "configure", &[k, v], Type::Void);
-    }
-
-    for (name, urls) in tracks {
-        let n = fb.const_string(name);
-        let mut args = vec![n];
-        for url in urls {
-            args.push(fb.const_string(url));
-        }
-        fb.system_call("Harlowe.Audio", "define_track", &args, Type::Void);
-    }
-
-    fb.ret(None);
-    fb.build()
 }

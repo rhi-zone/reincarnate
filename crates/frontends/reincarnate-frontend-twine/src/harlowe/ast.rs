@@ -183,24 +183,17 @@ pub enum ExprKind {
     HookSelector(String),
     /// Lambda expression: `each _var` or `each _var where condition`.
     /// Used as the first argument to `(for:)`.
-    Lambda {
-        var: String,
-        filter: Option<Box<Expr>>,
-    },
+    Lambda { var: String },
     /// `via` transform lambda: `via expr` — transforms each element.
     /// Uses `it`/`its` inside `expr` to refer to the current element.
-    ViaLambda(Box<Expr>),
+    ViaLambda,
     /// Fold lambda: `each _item making _acc via expr`.
     /// Used as the first argument to `(folded:)`.
     /// The emitted callback takes `(item, acc)` and returns the new accumulator.
-    FoldLambda {
-        item_var: String,
-        acc_var: String,
-        body: Box<Expr>,
-    },
+    FoldLambda { item_var: String, acc_var: String },
     /// Spread expression: `...$arr` or `...(expr)`.
     /// Expands an iterable into the surrounding argument list.
-    Spread(Box<Expr>),
+    Spread,
     /// Unknown macro call: `($var: args)` — callee is a story/temp var holding a custom macro.
     /// Lowered to `CallIndirect { callee, args }` in the IR.
     DynCall { callee: Box<Expr>, args: Vec<Expr> },

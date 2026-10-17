@@ -12,9 +12,6 @@ export {
 } from "./history";
 
 // HANDWRITTEN
-export { type PersistenceOpts } from "./save";
-
-// HANDWRITTEN
 export {
   type AudioHandle,
   createAudio, pauseAudio, stopAudio,

@@ -22,7 +22,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type, ValueId, Visibility,
+    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
 };
 
 use super::ast::*;
@@ -65,7 +65,6 @@ pub struct TranslateCtx {
     /// Counter for generating unique setter callback names.
     setter_count: usize,
     /// Counter for generating unique arrow function names.
-    arrow_count: usize,
     /// Setter callback functions generated for link setters.
     pub setter_callbacks: Vec<Function>,
     /// The full passage source text (for slicing Expr byte ranges).
@@ -96,7 +95,6 @@ impl TranslateCtx {
             widgets: Vec::new(),
             func_name: name.to_string(),
             setter_count: 0,
-            arrow_count: 0,
             setter_callbacks: Vec::new(),
             source: source.to_string(),
             errors: Vec::new(),
@@ -537,7 +535,9 @@ impl TranslateCtx {
                     .collect();
                 self.fb.struct_init("Object", fields)
             }
-            js::Expression::ArrowFunctionExpression(arrow) => self.lower_oxc_arrow(arrow, pp),
+            js::Expression::ArrowFunctionExpression(_) => self.unhandled(
+                "arrow function: it would be a closure, which the backend has no lowering for",
+            ),
             js::Expression::ParenthesizedExpression(paren) => {
                 self.lower_oxc_expr(&paren.expression, pp)
             }
@@ -1094,88 +1094,6 @@ impl TranslateCtx {
         }
 
         result.unwrap_or_else(|| self.fb.const_string(""))
-    }
-
-    fn lower_oxc_arrow(
-        &mut self,
-        arrow: &js::ArrowFunctionExpression<'_>,
-        pp: &Preprocessed,
-    ) -> ValueId {
-        let arrow_name = format!("{}_arrow_{}", self.func_name, self.arrow_count);
-        self.arrow_count += 1;
-
-        // Regular parameters from the arrow signature.
-        let mut params: Vec<String> = Vec::new();
-        for p in &arrow.params.items {
-            if let js::BindingPattern::BindingIdentifier(ident) = &p.pattern {
-                params.push(ident.name.to_string());
-            } else {
-                self.unhandled("arrow function parameter that is not a plain identifier");
-                params.push(String::new());
-            }
-        }
-        if arrow.params.rest.is_some() {
-            self.unhandled("arrow function rest parameter");
-        }
-
-        if arrow.r#async {
-            self.unhandled("async arrow function");
-        }
-
-        // Temp variables are not shared with closures (any access inside one is an
-        // error), so nothing is captured.
-        let capture_vals: Vec<ValueId> = Vec::new();
-
-        // --- 2. Build the closure FunctionBuilder ---
-        let param_types: Vec<Type> = (0..params.len()).map(|_| self.fb.fresh_var()).collect();
-        let ret_ty = self.fb.fresh_var();
-        let sig = FunctionSig {
-            params: param_types,
-            return_ty: ret_ty,
-            defaults: vec![],
-            has_rest_param: false,
-        };
-        let mut arrow_fb = FunctionBuilder::new(&arrow_name, sig, Visibility::Private);
-
-        // Register regular parameter names.
-        let mut arrow_params = HashMap::new();
-        for (idx, name) in params.iter().enumerate() {
-            let v = arrow_fb.param(idx);
-            arrow_fb.name_value(v, name.clone());
-            arrow_params.insert(name.clone(), v);
-        }
-
-        // --- 3. Lower arrow body in the closure context ---
-        let saved_fb = std::mem::replace(&mut self.fb, arrow_fb);
-        let saved_params = std::mem::replace(&mut self.local_params, arrow_params);
-
-        if arrow.expression {
-            // Expression body: `() => expr`
-            if let Some(js::Statement::ExpressionStatement(es)) = arrow.body.statements.first() {
-                let result = self.lower_oxc_expr(&es.expression, pp);
-                self.fb.ret(Some(result));
-            } else {
-                self.unhandled("arrow function with an expression body that is not an expression");
-                self.fb.ret(None);
-            }
-        } else {
-            // Block body: `() => { ... }` — lower each statement.
-            for stmt in &arrow.body.statements {
-                self.lower_oxc_statement(stmt, pp);
-            }
-            self.fb.ret(None);
-        }
-
-        let built = std::mem::replace(&mut self.fb, saved_fb);
-        self.local_params = saved_params;
-
-        let mut func = built.build();
-        func.method_kind = MethodKind::Closure;
-        self.setter_callbacks.push(func);
-        let ty = self.fb.fresh_var();
-
-        // --- 4. Emit Op::MakeClosure in the outer builder ---
-        self.fb.make_closure(&arrow_name, &capture_vals, ty)
     }
 
     fn lower_oxc_statement(&mut self, stmt: &js::Statement<'_>, pp: &Preprocessed) {
@@ -2428,81 +2346,17 @@ mod tests {
     }
 
     #[test]
-    fn arrow_params_not_resolved() {
-        let source = "<<run [1,2].forEach((x) => x + 1)>>";
-        let ast = parser::parse(source);
-        assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
-
-        for cb in &result.setter_callbacks {
-            for block in cb.blocks.values() {
-                for &inst_id in &block.insts {
-                    let inst = &cb.insts[inst_id];
-                    if let reincarnate_core::ir::inst::Op::SystemCall { system, method, .. } =
-                        &inst.op
-                    {
-                        assert!(
-                            !(system == "SugarCube.Engine" && method == "resolve"),
-                            "arrow param 'x' should not produce a resolve() call"
-                        );
-                    }
-                }
-            }
-        }
-
-        let arrow_cbs: Vec<_> = result
-            .setter_callbacks
-            .iter()
-            .filter(|f| f.method_kind == MethodKind::Closure)
-            .collect();
-        assert!(
-            !arrow_cbs.is_empty(),
-            "expected arrow callback marked as Closure"
-        );
-
-        let has_make_closure = result.func.blocks.values().any(|block| {
-            block.insts.iter().any(|&inst_id| {
-                let inst = &result.func.insts[inst_id];
-                matches!(&inst.op, reincarnate_core::ir::inst::Op::MakeClosure { .. })
-            })
-        });
-        assert!(
-            has_make_closure,
-            "parent function should contain an Op::MakeClosure instruction"
-        );
-    }
-
-    #[test]
-    fn arrow_bare_param_not_resolved() {
-        let source = "<<run [1,2].forEach(x => x + 1)>>";
-        let ast = parser::parse(source);
-        assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
-
-        let arrow_cbs: Vec<_> = result
-            .setter_callbacks
-            .iter()
-            .filter(|f| f.method_kind == MethodKind::Closure)
-            .collect();
-        assert!(
-            !arrow_cbs.is_empty(),
-            "bare-param arrow should produce a Closure callback"
-        );
-
-        for cb in &arrow_cbs {
-            for block in cb.blocks.values() {
-                for &inst_id in &block.insts {
-                    let inst = &cb.insts[inst_id];
-                    if let reincarnate_core::ir::inst::Op::SystemCall { system, method, .. } =
-                        &inst.op
-                    {
-                        assert!(
-                            !(system == "SugarCube.Engine" && method == "resolve"),
-                            "bare-param arrow should not produce resolve() for param"
-                        );
-                    }
-                }
-            }
+    fn arrow_functions_are_refused() {
+        for source in [
+            "<<run [1,2].forEach((x) => x + 1)>>",
+            "<<run [1,2].forEach(x => x + 1)>>",
+        ] {
+            let ast = parser::parse(source);
+            assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
+            assert!(
+                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                "expected a hard error for {source}"
+            );
         }
     }
 
