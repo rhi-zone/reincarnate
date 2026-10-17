@@ -54,7 +54,6 @@
         "image_blend": "number",
         "solid": "unknown",
         "persistent": "unknown",
-        "sprite_name": "string",
         "sprite_width": "number",
         "sprite_height": "number",
         "bbox_left": "number",
@@ -125,17 +124,6 @@
     }
   },
   "function_signatures": {
-    "__try_hook__": {
-      "params": [
-        "number",
-        "number"
-      ],
-      "returns": "void"
-    },
-    "__try_unhook__": {
-      "params": [],
-      "returns": "void"
-    },
     "abs": {
       "params": [
         "number"
@@ -144,14 +132,6 @@
     },
     "angle_difference": {
       "params": [
-        "number",
-        "number"
-      ],
-      "returns": "number"
-    },
-    "approach": {
-      "params": [
-        "number",
         "number",
         "number"
       ],
@@ -1430,10 +1410,6 @@
     "other": {
       "params": [],
       "returns": "any"
-    },
-    "pass": {
-      "params": [],
-      "returns": "void"
     },
     "path_add": {
       "params": [],

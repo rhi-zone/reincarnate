@@ -1567,53 +1567,6 @@ fn add_extension_stubs(
 /// them via `try_call_named`.
 fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, CoreError> {
     let before = runtime_fids(module);
-    // _typeof: (Value) -> String
-    // GML typeof() — implemented by the runtime.
-    module.register_runtime(
-        "_typeof",
-        FunctionSig {
-            params: vec![Type::Value],
-            return_ty: Type::String,
-            ..Default::default()
-        },
-    )?;
-    // pass() -> Void  — GML no-op used as a placeholder call.
-    module.register_runtime(
-        "pass",
-        FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        },
-    )?;
-    // __try_hook__(begin: f64, end: f64) -> Void  — GML try/catch instrumentation no-op.
-    module.register_runtime(
-        "__try_hook__",
-        FunctionSig {
-            params: vec![Type::Float(64), Type::Float(64)],
-            return_ty: Type::Void,
-            ..Default::default()
-        },
-    )?;
-    // __try_unhook__() -> Void  — GML try/catch instrumentation no-op.
-    module.register_runtime(
-        "__try_unhook__",
-        FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        },
-    )?;
-    // approach(value: f64, target: f64, amount: f64) -> f64
-    // GML approach() — moves value toward target by at most amount.
-    module.register_runtime(
-        "approach",
-        FunctionSig {
-            params: vec![Type::Float(64), Type::Float(64), Type::Float(64)],
-            return_ty: Type::Float(64),
-            ..Default::default()
-        },
-    )?;
     // array_pop_arr(arr) -> Value  — emitted as arr.pop()
     module.register_runtime(
         "array_pop_arr",

@@ -98,10 +98,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_is_undefined(module)?;
     attach_body_is_array(module)?;
     attach_body_is_method(module)?;
-    attach_body_pass(module)?;
-    attach_body_try_hook(module)?;
-    attach_body_try_unhook(module)?;
-    attach_body_approach(module)?;
     attach_body_angle_difference(module)?;
     attach_body_rectangle_in_rectangle(module)?;
     attach_body_matrix_build(module)?;
@@ -1262,92 +1258,6 @@ fn attach_body_is_method(module: &mut Module) -> Result<(), CoreError> {
         b.ret(Some(result));
         Ok(())
     })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// pass() -> void   GML no-op statement
-// ---------------------------------------------------------------------------
-
-fn attach_body_pass(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("pass", &[], Type::Void, |b| {
-        b.ret(None);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// __try_hook__(begin: f64, end: f64) -> void   GML no-op
-// ---------------------------------------------------------------------------
-
-fn attach_body_try_hook(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "__try_hook__",
-        &[Type::Float(64), Type::Float(64)],
-        Type::Void,
-        |b| {
-            b.param(0);
-            b.param(1);
-            b.ret(None);
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// __try_unhook__() -> void   GML no-op
-// ---------------------------------------------------------------------------
-
-fn attach_body_try_unhook(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("__try_unhook__", &[], Type::Void, |b| {
-        b.ret(None);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// approach(value: f64, target: f64, amount: f64) -> f64
-//   if value < target: min(value + amount, target)
-//   else:              max(value - amount, target)
-// ---------------------------------------------------------------------------
-
-fn attach_body_approach(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "approach",
-        &[Type::Float(64), Type::Float(64), Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let value = b.param(0);
-            let target = b.param(1);
-            let amount = b.param(2);
-
-            let (merge_block, merge_params) = b.create_block_with_params(&[Type::Float(64)]);
-            let lt_block = b.create_block();
-            let ge_block = b.create_block();
-
-            let val_lt_target = b.cmp(CmpKind::Lt, value, target);
-            b.br_if(val_lt_target, lt_block, &[], ge_block, &[])?;
-
-            // value < target: min(value + amount, target)
-            b.switch_to_block(lt_block);
-            let added = b.add(value, amount)?;
-            let clamped_up = b.try_call_named("min_f64", &[added, target], Type::Float(64))?;
-            b.br(merge_block, &[clamped_up])?;
-
-            // value >= target: max(value - amount, target)
-            b.switch_to_block(ge_block);
-            let subbed = b.sub(value, amount)?;
-            let clamped_down = b.try_call_named("max_f64", &[subbed, target], Type::Float(64))?;
-            b.br(merge_block, &[clamped_down])?;
-
-            b.switch_to_block(merge_block);
-            b.ret(Some(merge_params[0]));
-            Ok(())
-        },
-    )?;
     Ok(())
 }
 
