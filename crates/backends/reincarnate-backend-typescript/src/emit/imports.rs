@@ -216,18 +216,6 @@ pub(super) fn strip_unused_namespace_imports(out: &mut String) {
         }
     }
 
-    // Also strip `import { Sprites } from "..."` when `Sprites.` never appears.
-    for (start, _) in out.match_indices("import { Sprites }").collect::<Vec<_>>() {
-        let line_end = out[start..]
-            .find('\n')
-            .map(|i| start + i + 1)
-            .unwrap_or(out.len());
-        let tail = &out[line_end..];
-        if !tail.contains("Sprites.") && !tail.contains("Sprites[") {
-            removals.push((start, line_end));
-        }
-    }
-
     // Remove in reverse order to preserve byte offsets.
     for &(start, end) in removals.iter().rev() {
         out.drain(start..end);

@@ -293,17 +293,17 @@ fn constants_all_types() {
         fb.set_registry(mb.runtime_registry().clone());
         // Each constant is passed to a call so it actually appears in output.
         let a = fb.const_null();
-        fb.call_named("use_val", &[a], Type::Void);
+        fb.try_call_named("use_val", &[a], Type::Void).unwrap();
         let b = fb.const_bool(true);
-        fb.call_named("use_val", &[b], Type::Void);
+        fb.try_call_named("use_val", &[b], Type::Void).unwrap();
         let c = fb.const_bool(false);
-        fb.call_named("use_val", &[c], Type::Void);
+        fb.try_call_named("use_val", &[c], Type::Void).unwrap();
         let d = fb.const_int(42, 64);
-        fb.call_named("use_val", &[d], Type::Void);
+        fb.try_call_named("use_val", &[d], Type::Void).unwrap();
         let e = fb.const_float(3.125);
-        fb.call_named("use_val", &[e], Type::Void);
+        fb.try_call_named("use_val", &[e], Type::Void).unwrap();
         let f = fb.const_string("hello \"world\"\nnewline");
-        fb.call_named("use_val", &[f], Type::Void);
+        fb.try_call_named("use_val", &[f], Type::Void).unwrap();
         fb.ret(None);
         mb.add_function(fb.build());
     });
@@ -342,12 +342,12 @@ fn array_and_struct_init() {
         let a = fb.const_int(1, 64);
         let b = fb.const_int(2, 64);
         let arr = fb.array_init(&[a, b], Type::Int(64));
-        fb.call_named("use_val", &[arr], Type::Void);
+        fb.try_call_named("use_val", &[arr], Type::Void).unwrap();
 
         let x = fb.const_float(10.0);
         let y = fb.const_float(20.0);
         let obj = fb.struct_init("Point", vec![("x".into(), x), ("y".into(), y)]);
-        fb.call_named("use_val", &[obj], Type::Void);
+        fb.try_call_named("use_val", &[obj], Type::Void).unwrap();
 
         fb.ret(None);
         mb.add_function(fb.build());

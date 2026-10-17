@@ -40,11 +40,6 @@ fn referenced_dirs(config: &RuntimeConfig) -> BTreeSet<String> {
             dirs.insert(top.to_string());
         }
     }
-    for imp in &config.scaffold.data_imports {
-        if let Some(top) = imp.path.split('/').next() {
-            dirs.insert(top.to_string());
-        }
-    }
     for imp in &config.function_modules {
         if let Some(top) = imp.path.split('/').next() {
             dirs.insert(top.to_string());

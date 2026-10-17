@@ -173,7 +173,6 @@ pub(super) fn emit_functions(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &module.sprite_names,
                 &object_ts_names,
                 &closure_bodies,
                 stateful_system_aliases,
@@ -201,7 +200,6 @@ pub(super) fn emit_function(
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     stateful_system_aliases: &BTreeMap<String, String>,
@@ -237,7 +235,6 @@ pub(super) fn emit_function(
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
-            sprite_names,
             object_names,
             closure_bodies,
             None,
@@ -633,7 +630,6 @@ pub(super) fn emit_class(
             &stateful_names,
             effective_lowering_class_ref,
             engine,
-            &module.sprite_names,
             &object_ts_names,
             &name_map,
             debug,
@@ -844,7 +840,6 @@ fn emit_class_method(
     stateful_names: &std::collections::BTreeSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    sprite_names: &[String],
     object_names: &[String],
     name_map: &HashMap<String, String>,
     debug: &DebugConfig,
@@ -914,7 +909,6 @@ fn emit_class_method(
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
-            sprite_names,
             object_names,
             closure_bodies,
             Some(&raw_name),

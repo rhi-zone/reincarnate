@@ -456,14 +456,6 @@ fn generate_main(
                 group.path,
             );
         }
-        for group in &cfg.scaffold.data_imports {
-            let _ = writeln!(
-                out,
-                "import {{ {} }} from \"./{}\";",
-                group.names.join(", "),
-                group.path,
-            );
-        }
     }
 
     // Collect imports for all modules.
@@ -522,20 +514,6 @@ fn generate_main(
             .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "{}".into()))
             .unwrap_or_else(|| "undefined".into());
         let storylet_conditions = build_storylet_conditions(modules);
-        let initial_room = if entry.contains("{initialRoom}") {
-            modules
-                .iter()
-                .find_map(|m| m.initial_room_name.as_deref())
-                .ok_or_else(|| {
-                    CoreError::Project(
-                        "scaffold entry template uses {initialRoom} but no module has an initial room"
-                            .into(),
-                    )
-                })?
-                .to_string()
-        } else {
-            String::new()
-        };
         let expanded = entry
             .replace("{classes}", &class_list)
             .replace("{roomCreationCode}", &room_creation_code)
@@ -546,8 +524,7 @@ fn generate_main(
             .replace("{startPassage}", &start_passage)
             .replace("{rootClass}", &root_class)
             .replace("{persistence}", &persistence_json)
-            .replace("{storylets}", &storylet_conditions)
-            .replace("{initialRoom}", &initial_room);
+            .replace("{storylets}", &storylet_conditions);
         let _ = writeln!(out, "{}", expanded);
     } else if let Some(code) = metadata_entry_code(modules, runtime_config)? {
         out.push_str(&code);

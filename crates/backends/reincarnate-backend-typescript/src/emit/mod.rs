@@ -294,7 +294,6 @@ pub fn emit_module_to_string(
                     &no_mutable_globals,
                     lowering_config,
                     engine,
-                    &module.sprite_names,
                     &object_ts_names,
                     &closure_bodies,
                     &no_sys_aliases,
@@ -904,14 +903,6 @@ fn emit_class_file(
         &mut out,
     );
 
-    // Always emit the Sprites import; strip_unused_namespace_imports removes
-    // it when no `Sprites.` reference appears in the output.
-    if !module.sprite_names.is_empty() {
-        let prefix = "../".repeat(depth + 1);
-        let prefix = prefix.trim_end_matches('/');
-        let _ = writeln!(out, "import {{ Sprites }} from \"{prefix}/data/sprites\";");
-    }
-
     let mut traits_buf = String::new();
     emit_class(
         group,
@@ -1142,7 +1133,6 @@ fn emit_runtime_functions_file(
             &HashSet::new(),
             effective_lowering_ref,
             engine,
-            &module.sprite_names,
             &object_ts_names,
             &closure_bodies,
             &no_sys_aliases,
@@ -1269,11 +1259,6 @@ fn emit_free_functions_file(
         out.push('\n');
     }
 
-    // Sprite enum import for free functions (same as per-class emit).
-    if !module.sprite_names.is_empty() {
-        let _ = writeln!(out, "import {{ Sprites }} from \"../data/sprites\";");
-    }
-
     // Scan free functions for external class references.
     let free_fid_names: HashMap<FuncId, String> = module
         .functions
@@ -1371,7 +1356,6 @@ fn emit_free_functions_file(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &module.sprite_names,
                 &object_ts_names,
                 &closure_bodies,
                 &no_sys_aliases,

@@ -126,7 +126,6 @@ fn stateful_dotted_system_method(callee: &JsExpr) -> Option<(&str, &str)> {
 /// `super.eventName()`.  Pass `None` for free functions.
 pub fn rewrite_gamemaker_function(
     mut func: JsFunction,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
@@ -134,7 +133,6 @@ pub fn rewrite_gamemaker_function(
 ) -> JsFunction {
     rewrite_stmts(
         &mut func.body,
-        sprite_names,
         object_names,
         closure_bodies,
         event_name,
@@ -145,21 +143,13 @@ pub fn rewrite_gamemaker_function(
 
 fn rewrite_stmts(
     stmts: &mut Vec<JsStmt>,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
 ) {
     for stmt in stmts.iter_mut() {
-        rewrite_stmt(
-            stmt,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        );
+        rewrite_stmt(stmt, object_names, closure_bodies, event_name, name_map);
     }
     // Remove no-op expression statements produced by GML internal function rewrites:
     //   @@Global@@() → global; (standalone call is a no-op)
@@ -202,7 +192,6 @@ fn is_gml_noop_stmt(stmt: &JsStmt) -> bool {
 
 fn rewrite_stmt(
     stmt: &mut JsStmt,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
@@ -211,34 +200,12 @@ fn rewrite_stmt(
     match stmt {
         JsStmt::VarDecl { init, .. } => {
             if let Some(expr) = init {
-                rewrite_expr(
-                    expr,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(expr, object_names, closure_bodies, event_name, name_map);
             }
         }
         JsStmt::Assign { target, value } => {
-            rewrite_expr(
-                target,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                value,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            try_resolve_sprite_assign(target, value, sprite_names);
+            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
             // GML auto-creates arrays on first indexed write; TypeScript requires
             // explicit initialization.  When the target is `this.field[i]`, wrap
             // the collection as `(this.field ??= [])` so the field is initialized
@@ -246,60 +213,25 @@ fn rewrite_stmt(
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::CompoundAssign { target, value, .. } => {
-            rewrite_expr(
-                target,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                value,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            try_resolve_sprite_assign(target, value, sprite_names);
+            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::Expr(e) => {
-            rewrite_expr(
-                e,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(e, object_names, closure_bodies, event_name, name_map);
         }
-        JsStmt::Return(Some(e)) => rewrite_expr(
-            e,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsStmt::Return(Some(e)) => {
+            rewrite_expr(e, object_names, closure_bodies, event_name, name_map)
+        }
         JsStmt::Return(None) => {}
         JsStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            rewrite_expr(
-                cond,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
             rewrite_stmts(
                 then_body,
-                sprite_names,
                 object_names,
                 closure_bodies,
                 event_name,
@@ -307,7 +239,6 @@ fn rewrite_stmt(
             );
             rewrite_stmts(
                 else_body,
-                sprite_names,
                 object_names,
                 closure_bodies,
                 event_name,
@@ -315,22 +246,8 @@ fn rewrite_stmt(
             );
         }
         JsStmt::While { cond, body } => {
-            rewrite_expr(
-                cond,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_stmts(
-                body,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
         }
         JsStmt::For {
             init,
@@ -338,101 +255,30 @@ fn rewrite_stmt(
             update,
             body,
         } => {
-            rewrite_stmts(
-                init,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                cond,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_stmts(
-                update,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_stmts(
-                body,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_stmts(init, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(update, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
         }
         JsStmt::Loop { body } => {
-            rewrite_stmts(
-                body,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
         }
         JsStmt::ForOf { iterable, body, .. } => {
-            rewrite_expr(
-                iterable,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_stmts(
-                body,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(iterable, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
         }
-        JsStmt::Throw(e) => rewrite_expr(
-            e,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsStmt::Throw(e) => rewrite_expr(e, object_names, closure_bodies, event_name, name_map),
         JsStmt::Switch {
             value,
             cases,
             default_body,
         } => {
-            rewrite_expr(
-                value,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
             for (_, stmts) in cases {
-                rewrite_stmts(
-                    stmts,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_stmts(stmts, object_names, closure_bodies, event_name, name_map);
             }
             rewrite_stmts(
                 default_body,
-                sprite_names,
                 object_names,
                 closure_bodies,
                 event_name,
@@ -440,35 +286,6 @@ fn rewrite_stmt(
             );
         }
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
-    }
-}
-
-/// If `target` is a `Field { field: "sprite_index", .. }` and `value` is a
-/// `Literal(Int(idx))` within range, replace the value with `Sprites.Name`.
-fn try_resolve_sprite_assign(target: &JsExpr, value: &mut JsExpr, sprite_names: &[String]) {
-    if sprite_names.is_empty() {
-        return;
-    }
-    let is_sprite_field = matches!(target, JsExpr::Field { field, .. } if field == "sprite_index");
-    if !is_sprite_field {
-        return;
-    }
-    if let JsExpr::Literal(Constant::Int(idx)) = value {
-        let idx = *idx as usize;
-        if let Some(name) = sprite_names.get(idx) {
-            let sprites = Box::new(JsExpr::Var("Sprites".into()));
-            *value = if crate::ast_printer::is_valid_js_ident(name) {
-                JsExpr::Field {
-                    object: sprites,
-                    field: name.clone(),
-                }
-            } else {
-                JsExpr::Index {
-                    collection: sprites,
-                    index: Box::new(JsExpr::Literal(Constant::String(name.clone()))),
-                }
-            };
-        }
     }
 }
 
@@ -544,7 +361,6 @@ fn rt_call(method: &str, args: Vec<JsExpr>, in_class: bool) -> JsExpr {
 
 fn rewrite_expr(
     expr: &mut JsExpr,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
@@ -569,21 +385,6 @@ fn rewrite_expr(
     if let JsExpr::Call { callee, args } = expr {
         if let JsExpr::Var(name) = callee.as_ref() {
             match name.as_str() {
-                // @@NewGMLArray@@(v0, v1, ...) → [v0, v1, ...]
-                "@@NewGMLArray@@" => {
-                    for arg in args.iter_mut() {
-                        rewrite_expr(
-                            arg,
-                            sprite_names,
-                            object_names,
-                            closure_bodies,
-                            event_name,
-                            name_map,
-                        );
-                    }
-                    *expr = JsExpr::ArrayInit(std::mem::take(args));
-                    return;
-                }
                 // @@NewGMLObject@@(ctor_ref, args...) → new <Ctor>(args...)
                 //
                 // The GML frontend resolves the GMS2.3+ constructor reference
@@ -613,7 +414,6 @@ fn rewrite_expr(
                                 for arg in new_args.iter_mut() {
                                     rewrite_expr(
                                         arg,
-                                        sprite_names,
                                         object_names,
                                         closure_bodies,
                                         event_name,
@@ -668,14 +468,7 @@ fn rewrite_expr(
                 // array_length(arr) → arr.length
                 "array_length" if args.len() == 1 => {
                     let mut arr = args.remove(0);
-                    rewrite_expr(
-                        &mut arr,
-                        sprite_names,
-                        object_names,
-                        closure_bodies,
-                        event_name,
-                        name_map,
-                    );
+                    rewrite_expr(&mut arr, object_names, closure_bodies, event_name, name_map);
                     *expr = JsExpr::Field {
                         object: Box::new(arr),
                         field: "length".into(),
@@ -685,14 +478,7 @@ fn rewrite_expr(
                 // array_push(arr, v0, v1, ...) → arr.push(v0, v1, ...)
                 "array_push" if !args.is_empty() => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(
-                            arg,
-                            sprite_names,
-                            object_names,
-                            closure_bodies,
-                            event_name,
-                            name_map,
-                        );
+                        rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
                     }
                     let mut args = std::mem::take(args);
                     let arr = args.remove(0);
@@ -708,14 +494,7 @@ fn rewrite_expr(
                 // show_debug_message(msg) → console.log(msg)
                 "show_debug_message" => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(
-                            arg,
-                            sprite_names,
-                            object_names,
-                            closure_bodies,
-                            event_name,
-                            name_map,
-                        );
+                        rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
                     }
                     *expr = JsExpr::Call {
                         callee: Box::new(JsExpr::Field {
@@ -747,14 +526,7 @@ fn rewrite_expr(
     }
 
     // Normal path: recurse into children first, then attempt SystemCall resolution.
-    rewrite_expr_children(
-        expr,
-        sprite_names,
-        object_names,
-        closure_bodies,
-        event_name,
-        name_map,
-    );
+    rewrite_expr_children(expr, object_names, closure_bodies, event_name, name_map);
 
     // Then, attempt to resolve SystemCall patterns (Flash/Twine) or GML plain-Call
     // patterns (Phase 2+: GML intrinsics are plain Op::Call with dotted names).
@@ -802,20 +574,12 @@ fn rewrite_expr(
         *expr = new_expr;
         // Re-recurse into the replacement's children so that SystemCalls
         // inside an inlined closure body (ArrowFunction) are also rewritten.
-        rewrite_expr_children(
-            expr,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        );
+        rewrite_expr_children(expr, object_names, closure_bodies, event_name, name_map);
     }
 }
 
 fn rewrite_expr_children(
     expr: &mut JsExpr,
-    sprite_names: &[String],
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
@@ -826,103 +590,36 @@ fn rewrite_expr_children(
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
         | JsExpr::LooseNe { lhs, rhs } => {
-            rewrite_expr(
-                lhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                rhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
-            rewrite_expr(
-                lhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                rhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
         }
-        JsExpr::Unary { expr: inner, .. } => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
-        JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::Unary { expr: inner, .. } => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
+        JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::Field { object, .. } => {
-            rewrite_expr(
-                object,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::Index { collection, index } => {
             rewrite_expr(
                 collection,
-                sprite_names,
                 object_names,
                 closure_bodies,
                 event_name,
                 name_map,
             );
-            rewrite_expr(
-                index,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(index, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::Call { callee, args } => {
-            rewrite_expr(
-                callee,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(callee, object_names, closure_bodies, event_name, name_map);
             for arg in args {
-                rewrite_expr(
-                    arg,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
             }
         }
         JsExpr::Ternary {
@@ -930,127 +627,40 @@ fn rewrite_expr_children(
             then_val,
             else_val,
         } => {
-            rewrite_expr(
-                cond,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                then_val,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                else_val,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(then_val, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(else_val, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
             for item in items {
-                rewrite_expr(
-                    item,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(item, object_names, closure_bodies, event_name, name_map);
             }
         }
         JsExpr::ObjectInit(fields) => {
             for (_, val) in fields {
-                rewrite_expr(
-                    val,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(val, object_names, closure_bodies, event_name, name_map);
             }
         }
         JsExpr::New { callee, args } => {
-            rewrite_expr(
-                callee,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(callee, object_names, closure_bodies, event_name, name_map);
             for arg in args {
-                rewrite_expr(
-                    arg,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
             }
         }
-        JsExpr::TypeOf(inner) => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::TypeOf(inner) => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::In { key, object } => {
-            rewrite_expr(
-                key,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                object,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(key, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::Delete { object, key } => {
-            rewrite_expr(
-                object,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                key,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(key, object_names, closure_bodies, event_name, name_map);
         }
-        JsExpr::Cast { expr: inner, .. } => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::Cast { expr: inner, .. } => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::TypeCheck {
             expr: inner,
             ty,
@@ -1060,133 +670,50 @@ fn rewrite_expr_children(
             if matches!(ty, reincarnate_core::ir::ty::Type::Instance(_)) {
                 *use_instanceof = true;
             }
-            rewrite_expr(
-                inner,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            )
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
         }
         // Arrow functions are closures: `event_inherited` inside a closure is
         // not meaningful (closures don't have a "current event"), so pass None.
-        JsExpr::ArrowFunction { body, .. } => rewrite_stmts(
-            body,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            None,
-            name_map,
-        ),
+        JsExpr::ArrowFunction { body, .. } => {
+            rewrite_stmts(body, object_names, closure_bodies, None, name_map)
+        }
         JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
-                rewrite_expr(
-                    arg,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
             }
         }
         JsExpr::SuperGet(_) => {}
-        JsExpr::SuperSet { value, .. } => rewrite_expr(
-            value,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::SuperSet { value, .. } => {
+            rewrite_expr(value, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
-                rewrite_expr(
-                    arg,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
             }
         }
-        JsExpr::GeneratorResume(inner) => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::GeneratorResume(inner) => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::Yield(inner) => {
             if let Some(e) = inner {
-                rewrite_expr(
-                    e,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(e, object_names, closure_bodies, event_name, name_map);
             }
         }
-        JsExpr::NonNull(inner) => rewrite_expr(
-            inner,
-            sprite_names,
-            object_names,
-            closure_bodies,
-            event_name,
-            name_map,
-        ),
+        JsExpr::NonNull(inner) => {
+            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+        }
         JsExpr::NullCoalesceAssign { target, value } => {
-            rewrite_expr(
-                target,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                value,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::Assign { lhs, rhs } => {
-            rewrite_expr(
-                lhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
-            rewrite_expr(
-                rhs,
-                sprite_names,
-                object_names,
-                closure_bodies,
-                event_name,
-                name_map,
-            );
+            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
         }
         JsExpr::Activation => {}
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
-                rewrite_expr(
-                    arg,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                );
+                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
             }
         }
         // Leaf nodes — nothing to recurse into.
