@@ -32,7 +32,7 @@ pub struct RuntimeConfig {
     pub function_signatures: BTreeMap<String, ExternalMethodSig>,
     /// Per-module export lists for import validation.
     /// Maps module path (e.g. `"flash/display"`) to the names it exports.
-    /// Used to warn when generated imports reference names a module doesn't export.
+    /// Used to reject generated imports that reference names a module does not export.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub module_exports: BTreeMap<String, Vec<String>>,
     /// Maps runtime-provided free functions to their module paths.
@@ -56,22 +56,20 @@ impl RuntimeConfig {
     pub fn validate(&self) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
 
-        if !self.function_signatures.is_empty() {
-            for group in &self.function_modules {
-                for name in &group.names {
-                    if !self.function_signatures.contains_key(name) {
-                        diagnostics.push(Diagnostic {
-                            file: "runtime.json".to_string(),
-                            line: 0,
-                            col: 0,
-                            code: DiagnosticCode::Rc(RcDiagnostic::MissingFunctionSignature),
-                            severity: Severity::Error,
-                            message: format!(
-                                "function `{name}` is in function_modules but has no \
-                                 function_signatures entry (type inference will be incomplete)"
-                            ),
-                        });
-                    }
+        for group in &self.function_modules {
+            for name in &group.names {
+                if !self.function_signatures.contains_key(name) {
+                    diagnostics.push(Diagnostic {
+                        file: "runtime.json".to_string(),
+                        line: 0,
+                        col: 0,
+                        code: DiagnosticCode::Rc(RcDiagnostic::MissingFunctionSignature),
+                        severity: Severity::Error,
+                        message: format!(
+                            "function `{name}` is in function_modules but has no \
+                             function_signatures entry (type inference will be incomplete)"
+                        ),
+                    });
                 }
             }
         }
