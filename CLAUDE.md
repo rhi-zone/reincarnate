@@ -102,7 +102,7 @@ Always pass `--include-ignored`. Edit all files first, then build once.
 
 ### `module.types: PrimaryMap<TypeId, TypeDecl>`
 
-The single authoritative type representation. `TypeDecl::Object` carries `name`, `namespace`, `visibility`, `parent`, `fields`, `methods`, `class_ref`, and `inferred`.
+The single authoritative type representation. `TypeDecl::Object` carries `name`, `namespace`, `visibility`, `parent`, `fields`, `methods` and `class_ref`.
 
 **Lifecycle:** Written by `ModuleBuilder::add_struct()` and `intern_type()`. Read by all passes and backend emitters.
 
