@@ -46,11 +46,20 @@ export class SCNavigation {
     throw new Error("SugarCube Engine.backward is not implemented by the runtime");
   }
 
-  /** Include (embed) another passage inline without navigation. */
+  /** `<<include>>` with a passage name. 2.36 also takes a link object and a wrapper
+   *  element argument (neither implemented) and wikifies `passage.processText()`,
+   *  which rewrites `nobr` and `Twine.image` passages; those are refused. */
   include(passage: string): void {
+    if (typeof passage !== "string") {
+      throw new Error("[navigation] <<include>> of a non-string (link object) is not supported");
+    }
     const fn = this.passages.get(passage);
     if (!fn) {
       throw new Error(`[navigation] passage not found for include: "${passage}"`);
+    }
+    const tags = this.getTags(passage);
+    if (tags.includes("nobr") || tags.includes("Twine.image")) {
+      throw new Error(`[navigation] <<include>> of a nobr or Twine.image passage is not supported: "${passage}"`);
     }
     fn(this.rt);
   }

@@ -15,13 +15,7 @@
   },
   "scaffold": {
     "imports": [{ "names": ["createSugarCubeRuntime"], "path": "sugarcube/runtime" }],
-    "entry": "const _rt = createSugarCubeRuntime();\n{userScripts}\n_rt.start({passages}, {startPassage}, {passageTags}, { persistence: {persistence} });",
-    "dependencies": {
-      "jquery": "3.6.0"
-    },
-    "dev_dependencies": {
-      "@types/jquery": "^3.5.0"
-    }
+    "entry": "const _rt = createSugarCubeRuntime();\n{userScripts}\n_rt.start({passages}, {startPassage}, {passageTags}, { persistence: {persistence} });"
   },
   "class_preamble": null,
   "type_definitions": {},
