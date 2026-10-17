@@ -1,41 +1,15 @@
 //! GameMaker-specific JsExpr → JsExpr rewrite pass.
 //!
 //! Resolves GameMaker SystemCall nodes into native JavaScript constructs.
-//! Much simpler than Flash — only 8 SystemCall patterns to handle.
 
 use std::collections::{BTreeMap, HashMap};
 
-use reincarnate_core::ir::inst::CastKind;
 use reincarnate_core::ir::value::Constant;
-use reincarnate_core::ir::{CmpKind, ExternalImport, Type, TypeId, ValueId};
-use reincarnate_core::project::ExternalMethodSig;
+use reincarnate_core::ir::{ExternalImport, Type, ValueId};
 
 use crate::emit::{ClassRegistry, RefSets};
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 use crate::rewrites::take_arg;
-
-/// Event method names that have explicit typed declarations on GMLObject.
-///
-/// GML separates event handlers and instance variables, but TypeScript classes
-/// share a single namespace. When a game uses a variable name matching one of
-/// these (e.g. `self.create = 10`), the typed method declaration shadows the
-/// `[key: string]: any` index signature, causing spurious type errors.
-fn is_event_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "create"
-            | "destroy"
-            | "draw"
-            | "step"
-            | "beginstep"
-            | "endstep"
-            | "drawgui"
-            | "mouseenter"
-            | "mouseleave"
-            | "roomstart"
-            | "roomend"
-    )
-}
 
 /// Strip coerce wrappers from an instance-field target expression.
 ///
@@ -46,7 +20,7 @@ fn is_event_method_name(name: &str) -> bool {
 /// the printed level but prevents `resolve_instance_target` from seeing the
 /// underlying literal.
 ///
-/// Strips `Int(32)` and `Unknown` coerce wrappers; both are printed as the
+/// Strips `Int(32)` and `Value` coerce wrappers; both are printed as the
 /// inner expression unchanged and both may hide a constant integer class index.
 fn strip_int_coerce(expr: JsExpr) -> JsExpr {
     use reincarnate_core::ir::{CastKind, Type};
@@ -121,80 +95,6 @@ fn instances_0(obj_name: String) -> JsExpr {
     }))
 }
 
-/// Returns the stateful runtime names that a direct `Op::Call` rewrite will
-/// introduce, if any.  Used by import generation to ensure these names are
-/// destructured from `this._rt` before the rewrite pass runs.
-///
-/// `@@Global@@` and `@@Other@@` now rewrite directly to `_rt.global` /
-/// `_rt.other` (or `this._rt.global` / `this._rt.other` in class context) —
-/// qualified member expressions, not bare identifiers.  No destructured names
-/// are introduced.
-pub fn rewrite_introduced_direct_calls(_func_name: &str) -> &'static [&'static str] {
-    &[]
-}
-
-/// Returns the bare function names that a SystemCall rewrite will introduce,
-/// if any.  Used by import generation to emit the correct imports before
-/// the rewrite pass runs.  Kept for Flash/Twine callers that have the
-/// (system, method) pair from Op::SystemCall.
-pub fn rewrite_introduced_calls(_system: &str, _method: &str) -> &'static [&'static str] {
-    // GameMaker.Instance/Global syscalls rewrite to rt-qualified member calls
-    // (`_rt.getInstanceField(...)`, `this._rt.setOtherField(...)`, etc.) — these
-    // are stateful `GameRuntime` closures (Law 5), reached through the runtime
-    // handle, not bare free-function identifiers. They introduce no free-function
-    // imports.
-    &[]
-}
-
-/// Returns the bare function names that a GML plain-call rewrite will introduce,
-/// given the full dotted call name (e.g. `"GameMaker.Instance.getField"`).
-///
-/// Used by import generation for `Op::Call` nodes that are GML syscalls registered
-/// as plain runtime functions (Phase 2+).  Arg 0 of these calls is always `_rt`.
-pub fn rewrite_introduced_calls_by_name(_name: &str) -> &'static [&'static str] {
-    // See `rewrite_introduced_calls`: these syscalls rewrite to rt-qualified
-    // member calls, not bare free-function identifiers, so they introduce no
-    // free-function imports.
-    &[]
-}
-
-/// Extract the full dotted call name from a nested `JsExpr::Field` callee.
-///
-/// `JsExpr::Call { callee: Field { object: Field { object: Var("GameMaker"), field: "Instance" },
-/// field: "getField" }, args }` → `"GameMaker.Instance.getField"`.
-///
-/// Returns `None` if the callee is not a pure dotted-field-on-Var chain.
-fn extract_dotted_callee_name(callee: &JsExpr) -> Option<String> {
-    fn collect(expr: &JsExpr, parts: &mut Vec<String>) -> bool {
-        match expr {
-            JsExpr::Var(name) => {
-                parts.push(name.clone());
-                true
-            }
-            JsExpr::Field { object, field } => {
-                if collect(object, parts) {
-                    parts.push(field.clone());
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-    let mut parts = Vec::new();
-    if collect(callee, &mut parts) && parts.len() >= 2 {
-        Some(parts.join("."))
-    } else {
-        None
-    }
-}
-
-/// Returns true if `callee` is a dotted-field path for the given full name.
-fn callee_is(callee: &JsExpr, name: &str) -> bool {
-    extract_dotted_callee_name(callee).as_deref() == Some(name)
-}
-
 /// Recognize the stateful-lowered GML runtime-call shape and split its dotted
 /// FuncId name into `(system, method)`.
 ///
@@ -231,7 +131,6 @@ pub fn rewrite_gamemaker_function(
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
 ) -> JsFunction {
     rewrite_stmts(
         &mut func.body,
@@ -240,7 +139,6 @@ pub fn rewrite_gamemaker_function(
         closure_bodies,
         event_name,
         name_map,
-        global_state_type_id,
     );
     func
 }
@@ -252,7 +150,6 @@ fn rewrite_stmts(
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
 ) {
     for stmt in stmts.iter_mut() {
         rewrite_stmt(
@@ -262,7 +159,6 @@ fn rewrite_stmts(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         );
     }
     // Remove no-op expression statements produced by GML internal function rewrites:
@@ -311,7 +207,6 @@ fn rewrite_stmt(
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
 ) {
     match stmt {
         JsStmt::VarDecl { init, .. } => {
@@ -323,7 +218,6 @@ fn rewrite_stmt(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -335,7 +229,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 value,
@@ -344,7 +237,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             try_resolve_sprite_assign(target, value, sprite_names);
             // GML auto-creates arrays on first indexed write; TypeScript requires
@@ -361,7 +253,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 value,
@@ -370,139 +261,11 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             try_resolve_sprite_assign(target, value, sprite_names);
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::Expr(e) => {
-            // Intercept global set with constant key → global.field = val
-            // After Phase 2: GML syscalls are plain JsExpr::Call with _rt as args[0].
-            if let JsExpr::Call { callee, args } = e {
-                if callee_is(callee, "GameMaker.Global.set")
-                    && args.len() == 3
-                    && matches!(&args[1], JsExpr::Literal(Constant::String(_)))
-                {
-                    let mut args = std::mem::take(args);
-                    let mut val = take_arg(&mut args, "GameMaker.Global.set");
-                    let name_expr = take_arg(&mut args, "GameMaker.Global.set");
-                    // _rt is args[0], already popped name and val — ignore _rt.
-                    let JsExpr::Literal(Constant::String(field_name)) = name_expr else {
-                        unreachable!()
-                    };
-                    rewrite_expr(
-                        &mut val,
-                        sprite_names,
-                        object_names,
-                        closure_bodies,
-                        event_name,
-                        name_map,
-                        global_state_type_id,
-                    );
-                    // Wrap `_rt.global` in a `GameGlobalState` cast so that
-                    // `_rt.global.fieldName = val` becomes
-                    // `(_rt.global as GameGlobalState).fieldName = val`,
-                    // resolving TS2339 for game-specific global variables.
-                    let global_expr = cast_global_for_field(global_state_type_id, event_name);
-                    *stmt = JsStmt::Assign {
-                        target: JsExpr::Field {
-                            object: Box::new(global_expr),
-                            field: field_name,
-                        },
-                        value: val,
-                    };
-                    return;
-                }
-            }
-            // Intercept setOn with named object at statement level → direct assignment.
-            // After Phase 2: args are [_rt, obj, field, ...], so len is +1 vs old.
-            if let JsExpr::Call { callee, args } = e {
-                if callee_is(callee, "GameMaker.Instance.setOn")
-                    && matches!(&args[1], JsExpr::Literal(Constant::String(_)))
-                    && matches!(&args[2], JsExpr::Literal(Constant::String(_)))
-                {
-                    match args.len() {
-                        // setOn(_rt, obj, field, value) → Obj.instances[0].field = value
-                        4 => {
-                            let mut args = std::mem::take(args);
-                            let val = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            let field = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            let obj_name_expr = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            // _rt is args[0], already popped obj, field, val — ignore _rt.
-                            let JsExpr::Literal(Constant::String(obj_name)) = obj_name_expr else {
-                                unreachable!()
-                            };
-                            let JsExpr::Literal(Constant::String(field_name)) = field else {
-                                unreachable!()
-                            };
-                            let ts_obj_name =
-                                name_map.get(obj_name.as_str()).cloned().unwrap_or(obj_name);
-                            let target = JsExpr::Field {
-                                object: Box::new(instances_0(ts_obj_name)),
-                                field: field_name,
-                            };
-                            let mut val = val;
-                            rewrite_expr(
-                                &mut val,
-                                sprite_names,
-                                object_names,
-                                closure_bodies,
-                                event_name,
-                                name_map,
-                                global_state_type_id,
-                            );
-                            *stmt = JsStmt::Assign { target, value: val };
-                            return;
-                        }
-                        // setOn(_rt, obj, field, index, value) → Obj.instances[0]!.field[index] = value
-                        5 => {
-                            let mut args = std::mem::take(args);
-                            let val = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            let mut index_expr = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            let field = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            let obj_name_expr = take_arg(&mut args, "GameMaker.Instance.setOn");
-                            // _rt is args[0], already popped obj, field, index, val — ignore _rt.
-                            let JsExpr::Literal(Constant::String(obj_name)) = obj_name_expr else {
-                                unreachable!()
-                            };
-                            let JsExpr::Literal(Constant::String(field_name)) = field else {
-                                unreachable!()
-                            };
-                            let ts_obj_name =
-                                name_map.get(obj_name.as_str()).cloned().unwrap_or(obj_name);
-                            rewrite_expr(
-                                &mut index_expr,
-                                sprite_names,
-                                object_names,
-                                closure_bodies,
-                                event_name,
-                                name_map,
-                                global_state_type_id,
-                            );
-                            let target = JsExpr::Index {
-                                collection: Box::new(JsExpr::Field {
-                                    object: Box::new(instances_0(ts_obj_name)),
-                                    field: field_name,
-                                }),
-                                index: Box::new(index_expr),
-                            };
-                            let mut val = val;
-                            rewrite_expr(
-                                &mut val,
-                                sprite_names,
-                                object_names,
-                                closure_bodies,
-                                event_name,
-                                name_map,
-                                global_state_type_id,
-                            );
-                            *stmt = JsStmt::Assign { target, value: val };
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
             rewrite_expr(
                 e,
                 sprite_names,
@@ -510,7 +273,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::Return(Some(e)) => rewrite_expr(
@@ -520,7 +282,6 @@ fn rewrite_stmt(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsStmt::Return(None) => {}
         JsStmt::If {
@@ -535,7 +296,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 then_body,
@@ -544,7 +304,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 else_body,
@@ -553,7 +312,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::While { cond, body } => {
@@ -564,7 +322,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 body,
@@ -573,7 +330,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::For {
@@ -589,7 +345,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 cond,
@@ -598,7 +353,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 update,
@@ -607,7 +361,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 body,
@@ -616,7 +369,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::Loop { body } => {
@@ -627,7 +379,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::ForOf { iterable, body, .. } => {
@@ -638,7 +389,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_stmts(
                 body,
@@ -647,7 +397,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::Throw(e) => rewrite_expr(
@@ -657,7 +406,6 @@ fn rewrite_stmt(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsStmt::Dispatch { blocks, .. } => {
             for (_, stmts) in blocks {
@@ -668,7 +416,6 @@ fn rewrite_stmt(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -684,7 +431,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             for (_, stmts) in cases {
                 rewrite_stmts(
@@ -694,7 +440,6 @@ fn rewrite_stmt(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
             rewrite_stmts(
@@ -704,7 +449,6 @@ fn rewrite_stmt(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
@@ -802,7 +546,7 @@ fn rt_field(field: &str, in_class: bool) -> JsExpr {
 /// These runtime methods are stateful closures on the runtime instance (Law 5),
 /// not free functions — emitting a bare `method(args)` identifier produces an
 /// unresolved name (TS2304). `in_class` is `event_name.is_some()`, matching the
-/// receiver-selection used by `rt_field` / `cast_global_for_field`.
+/// receiver-selection used by `rt_field`.
 fn rt_call(method: &str, args: Vec<JsExpr>, in_class: bool) -> JsExpr {
     JsExpr::Call {
         callee: Box::new(rt_field(method, in_class)),
@@ -817,7 +561,6 @@ fn rewrite_expr(
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
 ) {
     // Rename raw GML object names to their disambiguated TypeScript identifiers.
     if let JsExpr::Var(name) = expr {
@@ -848,14 +591,12 @@ fn rewrite_expr(
                             closure_bodies,
                             event_name,
                             name_map,
-                            global_state_type_id,
                         );
                     }
                     *expr = JsExpr::ArrayInit(std::mem::take(args));
                     return;
                 }
                 // @@NewGMLObject@@(ctor_ref, args...) → new <Ctor>(args...)
-                // @@NewGMLObject@@() → new GMLObject()
                 //
                 // The GML frontend resolves the GMS2.3+ constructor reference
                 // (see ops.rs's `@@NewGMLObject@@` handling) for named-constructor
@@ -863,13 +604,8 @@ fn rewrite_expr(
                 // `MakeClosure(ctor_name, [])` operand — lowered here (per
                 // lower.rs) to a `SugarCube.Engine.closure(ctor_name)` syscall
                 // with no capture args. When present, emit a direct `new
-                // <Ctor>(args...)` using the resolved name. Anonymous GMS2.3+
-                // struct literals (`___struct___...`) are not resolved by the
-                // frontend (they route the constructor reference through a
-                // `method()`-bound closure value, not a bare literal — see
-                // TODO.md item 8) and fall back to the pre-existing behavior:
-                // `new GMLObject()`, the correct base type for an unresolved
-                // GMS2.3+ struct/object literal.
+                // <Ctor>(args...)` using the resolved name. Any other site is
+                // a hard error (see below).
                 "@@NewGMLObject@@" => {
                     if let [JsExpr::SystemCall {
                         system,
@@ -894,7 +630,6 @@ fn rewrite_expr(
                                         closure_bodies,
                                         event_name,
                                         name_map,
-                                        global_state_type_id,
                                     );
                                 }
                                 *expr = JsExpr::New {
@@ -905,13 +640,16 @@ fn rewrite_expr(
                             }
                         }
                     }
-                    // Unresolved constructor reference (e.g. an anonymous
-                    // GMS2.3+ struct literal) — same honest fallback as before.
-                    *expr = JsExpr::New {
-                        callee: Box::new(JsExpr::Var("GMLObject".into())),
-                        args: vec![],
-                    };
-                    return;
+                    // An unresolved constructor reference is not lowered: the
+                    // frontend does not yet resolve anonymous GMS2.3+ struct
+                    // literals (TODO.md item 8), and substituting
+                    // `new GMLObject()` would drop the constructor and its
+                    // arguments.
+                    panic!(
+                        "@@NewGMLObject@@ with no resolved constructor reference \
+                         (anonymous GMS2.3+ struct literal): the frontend must \
+                         thread the constructor FuncId through (TODO.md item 8)"
+                    );
                 }
                 // @@Global@@() → _rt.global  (or this._rt.global in class context)
                 "@@Global@@" if args.is_empty() => {
@@ -949,7 +687,6 @@ fn rewrite_expr(
                         closure_bodies,
                         event_name,
                         name_map,
-                        global_state_type_id,
                     );
                     *expr = JsExpr::Field {
                         object: Box::new(arr),
@@ -958,9 +695,6 @@ fn rewrite_expr(
                     return;
                 }
                 // array_push(arr, v0, v1, ...) → arr.push(v0, v1, ...)
-                // When arr is an ArrayInit literal (e.g. from inlined @@NewGMLArray@@),
-                // fold the items in directly: array_push([], x) → [x].
-                // This avoids `[].push(x)` where TypeScript infers [] as never[].
                 "array_push" if !args.is_empty() => {
                     for arg in args.iter_mut() {
                         rewrite_expr(
@@ -970,23 +704,17 @@ fn rewrite_expr(
                             closure_bodies,
                             event_name,
                             name_map,
-                            global_state_type_id,
                         );
                     }
                     let mut args = std::mem::take(args);
                     let arr = args.remove(0);
-                    if let JsExpr::ArrayInit(mut existing) = arr {
-                        existing.extend(args);
-                        *expr = JsExpr::ArrayInit(existing);
-                    } else {
-                        *expr = JsExpr::Call {
-                            callee: Box::new(JsExpr::Field {
-                                object: Box::new(arr),
-                                field: "push".into(),
-                            }),
-                            args,
-                        };
-                    }
+                    *expr = JsExpr::Call {
+                        callee: Box::new(JsExpr::Field {
+                            object: Box::new(arr),
+                            field: "push".into(),
+                        }),
+                        args,
+                    };
                     return;
                 }
                 // show_debug_message(msg) → console.log(msg)
@@ -999,7 +727,6 @@ fn rewrite_expr(
                             closure_bodies,
                             event_name,
                             name_map,
-                            global_state_type_id,
                         );
                     }
                     *expr = JsExpr::Call {
@@ -1008,33 +735,6 @@ fn rewrite_expr(
                             field: "log".into(),
                         }),
                         args: std::mem::take(args),
-                    };
-                    return;
-                }
-                // is_struct(val) → (typeof (val) === "object" && (val) !== null)
-                "is_struct" if args.len() == 1 => {
-                    let mut val = args.remove(0);
-                    rewrite_expr(
-                        &mut val,
-                        sprite_names,
-                        object_names,
-                        closure_bodies,
-                        event_name,
-                        name_map,
-                        global_state_type_id,
-                    );
-                    let val_box = Box::new(val);
-                    *expr = JsExpr::LogicalAnd {
-                        lhs: Box::new(JsExpr::Cmp {
-                            kind: CmpKind::Eq,
-                            lhs: Box::new(JsExpr::TypeOf(val_box.clone())),
-                            rhs: Box::new(JsExpr::Literal(Constant::String("object".into()))),
-                        }),
-                        rhs: Box::new(JsExpr::Cmp {
-                            kind: CmpKind::Ne,
-                            lhs: val_box,
-                            rhs: Box::new(JsExpr::Literal(Constant::Null)),
-                        }),
                     };
                     return;
                 }
@@ -1066,7 +766,6 @@ fn rewrite_expr(
         closure_bodies,
         event_name,
         name_map,
-        global_state_type_id,
     );
 
     // Then, attempt to resolve SystemCall patterns (Flash/Twine) or GML plain-Call
@@ -1083,7 +782,6 @@ fn rewrite_expr(
             object_names,
             closure_bodies,
             name_map,
-            global_state_type_id,
             event_name,
         ),
         // Stateful-lowered GML runtime call:
@@ -1104,7 +802,6 @@ fn rewrite_expr(
                     object_names,
                     closure_bodies,
                     name_map,
-                    global_state_type_id,
                     event_name,
                 )
             }
@@ -1124,7 +821,6 @@ fn rewrite_expr(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         );
     }
 }
@@ -1136,7 +832,6 @@ fn rewrite_expr_children(
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
 ) {
     match expr {
         JsExpr::Binary { lhs, rhs, .. }
@@ -1150,7 +845,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 rhs,
@@ -1159,7 +853,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
@@ -1170,7 +863,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 rhs,
@@ -1179,7 +871,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Unary { expr: inner, .. } => rewrite_expr(
@@ -1189,7 +880,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => rewrite_expr(
             inner,
@@ -1198,32 +888,16 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
-        JsExpr::Field { object, field } => {
-            // GML separates event handlers and instance variables into different
-            // namespaces, but TypeScript doesn't. When a game uses a variable name
-            // that matches an event method (e.g. `self.create = 10`), the typed
-            // method declaration on GMLObject shadows the `[key: string]: any`
-            // index signature, causing type errors. Wrap such accesses with
-            // `(this as any).field` so the index signature applies.
-            if matches!(object.as_ref(), JsExpr::This) && is_event_method_name(field) {
-                *object = Box::new(JsExpr::Cast {
-                    expr: Box::new(JsExpr::This),
-                    ty: Type::Value,
-                    kind: CastKind::NullableCoerce,
-                });
-            } else {
-                rewrite_expr(
-                    object,
-                    sprite_names,
-                    object_names,
-                    closure_bodies,
-                    event_name,
-                    name_map,
-                    global_state_type_id,
-                );
-            }
+        JsExpr::Field { object, .. } => {
+            rewrite_expr(
+                object,
+                sprite_names,
+                object_names,
+                closure_bodies,
+                event_name,
+                name_map,
+            );
         }
         JsExpr::Index { collection, index } => {
             rewrite_expr(
@@ -1233,7 +907,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 index,
@@ -1242,7 +915,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Call { callee, args } => {
@@ -1253,7 +925,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             for arg in args {
                 rewrite_expr(
@@ -1263,7 +934,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1279,7 +949,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 then_val,
@@ -1288,7 +957,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 else_val,
@@ -1297,7 +965,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
@@ -1309,7 +976,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1322,7 +988,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1334,7 +999,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             for arg in args {
                 rewrite_expr(
@@ -1344,7 +1008,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1355,7 +1018,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::In { key, object } => {
             rewrite_expr(
@@ -1365,7 +1027,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 object,
@@ -1374,7 +1035,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Delete { object, key } => {
@@ -1385,7 +1045,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 key,
@@ -1394,7 +1053,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Cast { expr: inner, .. } => rewrite_expr(
@@ -1404,7 +1062,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::TypeCheck {
             expr: inner,
@@ -1422,7 +1079,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             )
         }
         // Arrow functions are closures: `event_inherited` inside a closure is
@@ -1434,7 +1090,6 @@ fn rewrite_expr_children(
             closure_bodies,
             None,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
@@ -1445,7 +1100,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1457,7 +1111,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
@@ -1468,7 +1121,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1479,7 +1131,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::Yield(inner) => {
             if let Some(e) = inner {
@@ -1490,7 +1141,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1501,7 +1151,6 @@ fn rewrite_expr_children(
             closure_bodies,
             event_name,
             name_map,
-            global_state_type_id,
         ),
         JsExpr::NullCoalesceAssign { target, value } => {
             rewrite_expr(
@@ -1511,7 +1160,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 value,
@@ -1520,7 +1168,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Assign { lhs, rhs } => {
@@ -1531,7 +1178,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
             rewrite_expr(
                 rhs,
@@ -1540,7 +1186,6 @@ fn rewrite_expr_children(
                 closure_bodies,
                 event_name,
                 name_map,
-                global_state_type_id,
             );
         }
         JsExpr::Activation => {}
@@ -1553,7 +1198,6 @@ fn rewrite_expr_children(
                     closure_bodies,
                     event_name,
                     name_map,
-                    global_state_type_id,
                 );
             }
         }
@@ -1562,28 +1206,7 @@ fn rewrite_expr_children(
     }
 }
 
-/// Build the expression used as the object in `global.fieldName` accesses.
-///
-/// Returns `_rt.global` (free-function context) or `this._rt.global` (class-method
-/// context).  When `global_state_type_id` is `Some`, wraps the expression in a
-/// `Coerce` cast to `GameGlobalState` so that constant-key accesses emit
-/// `(_rt.global as GameGlobalState).fieldName`, resolving TS2339 errors for
-/// game-specific global variables.
-fn cast_global_for_field(global_state_type_id: Option<TypeId>, event_name: Option<&str>) -> JsExpr {
-    let global_expr = rt_field("global", event_name.is_some());
-    if let Some(id) = global_state_type_id {
-        JsExpr::Cast {
-            expr: Box::new(global_expr),
-            ty: Type::Instance(id),
-            kind: CastKind::Coerce,
-        }
-    } else {
-        global_expr
-    }
-}
-
 /// Try to rewrite a GameMaker SystemCall into a native JS expression.
-#[allow(clippy::too_many_arguments)]
 fn try_rewrite_system_call(
     system: &str,
     method: &str,
@@ -1591,7 +1214,6 @@ fn try_rewrite_system_call(
     object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     name_map: &HashMap<String, String>,
-    global_state_type_id: Option<TypeId>,
     event_name: Option<&str>,
 ) -> Option<JsExpr> {
     match (system, method) {
@@ -1665,7 +1287,6 @@ fn try_rewrite_system_call(
                 return_ty: closure_func.return_ty.clone(),
                 defaults: Vec::new(),
                 has_rest_param: closure_func.has_rest_param,
-                param_lower_bounds: vec![],
             }));
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::ArrowFunction {
@@ -1720,14 +1341,8 @@ fn try_rewrite_system_call(
         ("GameMaker.Global", "get") if args.len() == 1 => {
             let name = take_arg(args, "GameMaker.Global.get");
             if let JsExpr::Literal(Constant::String(field_name)) = name {
-                // Wrap `_rt.global` in a `GameGlobalState` cast so that this
-                // becomes `(_rt.global as GameGlobalState).fieldName` (or
-                // `(this._rt.global as GameGlobalState).fieldName` in class
-                // context), resolving TS2339 errors for game-specific global
-                // variables.
-                let global_expr = cast_global_for_field(global_state_type_id, event_name);
                 Some(JsExpr::Field {
-                    object: Box::new(global_expr),
+                    object: Box::new(rt_field("global", event_name.is_some())),
                     field: field_name,
                 })
             } else {
@@ -1958,587 +1573,5 @@ pub(crate) fn collect_gamemaker_instance_refs(
         } else if obj_name != self_name && external_imports.contains_key(obj_name) {
             refs.ext_value_refs.insert(obj_name.to_string());
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Boolean argument coercion for GML → TypeScript
-// ---------------------------------------------------------------------------
-
-/// Wrap numeric arguments with `!!` at positions where the function signature
-/// expects `boolean`.  GML has no boolean type — 0/1 are used everywhere —
-/// but the TypeScript runtime declarations use `boolean` params, causing
-/// TS2345 coercion for GML's boolean/number interchangeability.
-///
-/// Direction 1 — number → boolean: inserts `!!arg` when a numeric expression is
-/// passed to a parameter typed `"boolean"` in the runtime signature.
-///
-/// Direction 2 — boolean → number: inserts `Number(arg)` when a boolean expression
-/// is passed to a parameter typed `"number"` or `"int"`.
-pub fn coerce_bool_args(func: &mut JsFunction, sigs: &BTreeMap<String, ExternalMethodSig>) {
-    if sigs.is_empty() {
-        return;
-    }
-    coerce_bool_stmts(&mut func.body, sigs);
-}
-
-fn coerce_bool_stmts(stmts: &mut [JsStmt], sigs: &BTreeMap<String, ExternalMethodSig>) {
-    for stmt in stmts.iter_mut() {
-        coerce_bool_stmt(stmt, sigs);
-    }
-}
-
-fn coerce_bool_stmt(stmt: &mut JsStmt, sigs: &BTreeMap<String, ExternalMethodSig>) {
-    match stmt {
-        JsStmt::VarDecl { init, .. } => {
-            if let Some(e) = init {
-                coerce_bool_expr(e, sigs);
-            }
-        }
-        JsStmt::Assign { target, value } | JsStmt::CompoundAssign { target, value, .. } => {
-            coerce_bool_expr(target, sigs);
-            coerce_bool_expr(value, sigs);
-        }
-        JsStmt::Expr(e) | JsStmt::Throw(e) => coerce_bool_expr(e, sigs),
-        JsStmt::Return(Some(e)) => coerce_bool_expr(e, sigs),
-        JsStmt::Return(None) | JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
-        JsStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            coerce_bool_expr(cond, sigs);
-            coerce_bool_stmts(then_body, sigs);
-            coerce_bool_stmts(else_body, sigs);
-        }
-        JsStmt::While { cond, body } => {
-            coerce_bool_expr(cond, sigs);
-            coerce_bool_stmts(body, sigs);
-        }
-        JsStmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            coerce_bool_stmts(init, sigs);
-            coerce_bool_expr(cond, sigs);
-            coerce_bool_stmts(update, sigs);
-            coerce_bool_stmts(body, sigs);
-        }
-        JsStmt::Loop { body } => coerce_bool_stmts(body, sigs),
-        JsStmt::ForOf { iterable, body, .. } => {
-            coerce_bool_expr(iterable, sigs);
-            coerce_bool_stmts(body, sigs);
-        }
-        JsStmt::Dispatch { blocks, .. } => {
-            for (_, stmts) in blocks {
-                coerce_bool_stmts(stmts, sigs);
-            }
-        }
-        JsStmt::Switch {
-            value,
-            cases,
-            default_body,
-        } => {
-            coerce_bool_expr(value, sigs);
-            for (_, stmts) in cases {
-                coerce_bool_stmts(stmts, sigs);
-            }
-            coerce_bool_stmts(default_body, sigs);
-        }
-    }
-}
-
-fn coerce_bool_expr(expr: &mut JsExpr, sigs: &BTreeMap<String, ExternalMethodSig>) {
-    // Recurse into children first.
-    match expr {
-        JsExpr::Call { callee, args } => {
-            coerce_bool_expr(callee, sigs);
-            // Resolve callee name: direct `name(...)` or `_rt.name(...)`.
-            let callee_name: Option<&str> = match callee.as_ref() {
-                JsExpr::Var(name) => Some(name.as_str()),
-                JsExpr::Field { field, .. } => Some(field.as_str()),
-                _ => None,
-            };
-            let sig = callee_name.and_then(|n| sigs.get(n));
-            if let Some(sig) = sig {
-                for (i, arg) in args.iter_mut().enumerate() {
-                    coerce_bool_expr(arg, sigs);
-                    if let Some(param_ty) = sig.params.get(i) {
-                        if param_ty == "boolean" && !is_already_boolean(arg) {
-                            coerce_to_bool(arg);
-                        } else if is_numeric_param(param_ty) && may_produce_boolean(arg) {
-                            coerce_to_number(arg);
-                        }
-                    }
-                }
-                return;
-            }
-            for arg in args.iter_mut() {
-                coerce_bool_expr(arg, sigs);
-            }
-        }
-        JsExpr::Binary { lhs, rhs, .. }
-        | JsExpr::Cmp { lhs, rhs, .. }
-        | JsExpr::LooseEq { lhs, rhs }
-        | JsExpr::LooseNe { lhs, rhs } => {
-            coerce_bool_expr(lhs, sigs);
-            coerce_bool_expr(rhs, sigs);
-        }
-        JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
-            coerce_bool_expr(lhs, sigs);
-            coerce_bool_expr(rhs, sigs);
-        }
-        JsExpr::Unary { expr: inner, .. }
-        | JsExpr::Not(inner)
-        | JsExpr::PostIncrement(inner)
-        | JsExpr::Spread(inner)
-        | JsExpr::NonNull(inner)
-        | JsExpr::TypeOf(inner)
-        | JsExpr::GeneratorResume(inner) => coerce_bool_expr(inner, sigs),
-        JsExpr::Field { object, .. } => coerce_bool_expr(object, sigs),
-        JsExpr::Index { collection, index } => {
-            coerce_bool_expr(collection, sigs);
-            coerce_bool_expr(index, sigs);
-        }
-        JsExpr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            coerce_bool_expr(cond, sigs);
-            coerce_bool_expr(then_val, sigs);
-            coerce_bool_expr(else_val, sigs);
-        }
-        JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
-            for item in items {
-                coerce_bool_expr(item, sigs);
-            }
-        }
-        JsExpr::ObjectInit(fields) => {
-            for (_, val) in fields {
-                coerce_bool_expr(val, sigs);
-            }
-        }
-        JsExpr::New { callee, args } => {
-            coerce_bool_expr(callee, sigs);
-            for arg in args.iter_mut() {
-                coerce_bool_expr(arg, sigs);
-            }
-        }
-        JsExpr::SuperMethodCall { args, .. } | JsExpr::GeneratorCreate { args, .. } => {
-            for arg in args.iter_mut() {
-                coerce_bool_expr(arg, sigs);
-            }
-        }
-        JsExpr::In { key, object } | JsExpr::Delete { object, key } => {
-            coerce_bool_expr(key, sigs);
-            coerce_bool_expr(object, sigs);
-        }
-        JsExpr::Cast { expr: inner, .. } | JsExpr::TypeCheck { expr: inner, .. } => {
-            coerce_bool_expr(inner, sigs);
-        }
-        JsExpr::ArrowFunction { body, .. } => coerce_bool_stmts(body, sigs),
-        JsExpr::SuperCall(args) => {
-            for arg in args {
-                coerce_bool_expr(arg, sigs);
-            }
-        }
-        JsExpr::SuperSet { value, .. } => coerce_bool_expr(value, sigs),
-        JsExpr::Yield(inner) => {
-            if let Some(e) = inner {
-                coerce_bool_expr(e, sigs);
-            }
-        }
-        JsExpr::SystemCall { args, .. } => {
-            for arg in args {
-                coerce_bool_expr(arg, sigs);
-            }
-        }
-        JsExpr::NullCoalesceAssign { target, value } => {
-            coerce_bool_expr(target, sigs);
-            coerce_bool_expr(value, sigs);
-        }
-        JsExpr::Assign { lhs, rhs } => {
-            coerce_bool_expr(lhs, sigs);
-            coerce_bool_expr(rhs, sigs);
-        }
-        JsExpr::Literal(_)
-        | JsExpr::Var(_)
-        | JsExpr::Regex(_)
-        | JsExpr::This
-        | JsExpr::Activation
-        | JsExpr::SuperGet(_) => {}
-    }
-}
-
-/// Coerces an expression to boolean in-place.
-/// Constant literals are replaced with their truthiness value directly.
-/// All other non-boolean expressions are wrapped with `!!`.
-fn coerce_to_bool(arg: &mut JsExpr) {
-    // Extract constant from nested Coerce casts (e.g. Cast(Int(16777215), Unknown, Coerce)).
-    if let Some(b) = try_const_truthiness(arg) {
-        *arg = JsExpr::Literal(Constant::Bool(b));
-        return;
-    }
-    let inner = std::mem::replace(arg, JsExpr::Literal(Constant::Null));
-    *arg = JsExpr::Not(Box::new(JsExpr::Not(Box::new(inner))));
-}
-
-/// Try to evaluate the truthiness of a constant expression, unwrapping Coerce casts.
-fn try_const_truthiness(expr: &JsExpr) -> Option<bool> {
-    match expr {
-        JsExpr::Literal(c) => Some(match c {
-            Constant::Bool(b) => *b,
-            Constant::Int(n) => *n != 0,
-            Constant::UInt(n) => *n != 0,
-            Constant::Float(f) => *f != 0.0,
-            Constant::String(s) => !s.is_empty(),
-            Constant::Null => false,
-        }),
-        JsExpr::Cast {
-            expr,
-            kind: CastKind::Coerce,
-            ..
-        } => try_const_truthiness(expr),
-        _ => None,
-    }
-}
-
-/// Returns true if the expression is already boolean-typed and doesn't need `!!`.
-/// Looks through `Cast(expr, Unknown, Coerce)` wrappers that are no-ops at runtime.
-fn is_already_boolean(expr: &JsExpr) -> bool {
-    match expr {
-        JsExpr::Literal(Constant::Bool(_))
-        | JsExpr::Not(_)
-        | JsExpr::Cmp { .. }
-        | JsExpr::TypeCheck { .. }
-        | JsExpr::LogicalOr { .. }
-        | JsExpr::LogicalAnd { .. } => true,
-        JsExpr::Cast {
-            expr: inner,
-            kind: CastKind::Coerce,
-            ..
-        } => is_already_boolean(inner),
-        _ => false,
-    }
-}
-
-/// Returns true if the expression may produce a boolean value, even if it also
-/// produces other types (e.g. `cond ? true : 0` → `boolean | number`).
-/// Used for boolean→number coercion at numeric param sites.
-fn may_produce_boolean(expr: &JsExpr) -> bool {
-    if is_already_boolean(expr) {
-        return true;
-    }
-    match expr {
-        JsExpr::Ternary {
-            then_val, else_val, ..
-        } => may_produce_boolean(then_val) || may_produce_boolean(else_val),
-        JsExpr::Cast {
-            expr: inner,
-            kind: CastKind::Coerce,
-            ..
-        } => may_produce_boolean(inner),
-        _ => false,
-    }
-}
-
-/// Returns true if the parameter type string indicates a numeric type.
-fn is_numeric_param(param_ty: &str) -> bool {
-    param_ty == "number" || param_ty == "int"
-}
-
-/// Coerces a boolean expression to number in-place.
-/// Wraps with `Number(expr)` — emitted as `JsExpr::Cast { ty: Float(64), kind: Coerce }`.
-/// Unwraps redundant `Cast(_, Unknown, Coerce)` wrappers first (no-ops at runtime).
-fn coerce_to_number(arg: &mut JsExpr) {
-    // `false` → `0`, `true` → `1` (constant fold).
-    if let JsExpr::Literal(Constant::Bool(b)) = arg {
-        *arg = JsExpr::Literal(Constant::Float(if *b { 1.0 } else { 0.0 }));
-        return;
-    }
-    // Unwrap `Cast(inner, Unknown, Coerce)` — replacing with `Number(inner)` directly.
-    let inner = match arg {
-        JsExpr::Cast {
-            kind: CastKind::Coerce,
-            ..
-        } => {
-            // Take the Cast node, then extract the inner expression.
-            let taken = std::mem::replace(arg, JsExpr::Literal(Constant::Null));
-            if let JsExpr::Cast { expr, .. } = taken {
-                *expr
-            } else {
-                unreachable!()
-            }
-        }
-        _ => std::mem::replace(arg, JsExpr::Literal(Constant::Null)),
-    };
-    *arg = JsExpr::Cast {
-        expr: Box::new(inner),
-        ty: Type::Float(64),
-        kind: CastKind::Coerce,
-    };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reincarnate_core::ir::{MethodKind, Visibility};
-
-    #[test]
-    fn coerce_to_bool_int_literal_becomes_bool_literal() {
-        let mut expr = JsExpr::Literal(Constant::Int(1));
-        coerce_to_bool(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Bool(true))),
-            "Int(1) should become Bool(true)"
-        );
-
-        let mut expr = JsExpr::Literal(Constant::Int(0));
-        coerce_to_bool(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Bool(false))),
-            "Int(0) should become Bool(false)"
-        );
-    }
-
-    #[test]
-    fn coerce_to_bool_float_literal_becomes_bool_literal() {
-        let mut expr = JsExpr::Literal(Constant::Float(2.0));
-        coerce_to_bool(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Bool(true))),
-            "Float(2.0) should become Bool(true)"
-        );
-
-        let mut expr = JsExpr::Literal(Constant::Float(0.0));
-        coerce_to_bool(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Bool(false))),
-            "Float(0.0) should become Bool(false)"
-        );
-    }
-
-    #[test]
-    fn coerce_to_bool_non_literal_gets_double_not() {
-        // Non-literal expressions should be wrapped with !!
-        let mut expr = JsExpr::Var("x".to_string());
-        coerce_to_bool(&mut expr);
-        assert!(
-            matches!(&expr, JsExpr::Not(inner) if matches!(inner.as_ref(), JsExpr::Not(_))),
-            "expected !!<expr>"
-        );
-    }
-
-    #[test]
-    fn coerce_to_number_bool_literal_becomes_float_literal() {
-        let mut expr = JsExpr::Literal(Constant::Bool(true));
-        coerce_to_number(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Float(f)) if f == 1.0),
-            "Bool(true) should become Float(1.0), got {expr:?}"
-        );
-
-        let mut expr = JsExpr::Literal(Constant::Bool(false));
-        coerce_to_number(&mut expr);
-        assert!(
-            matches!(expr, JsExpr::Literal(Constant::Float(f)) if f == 0.0),
-            "Bool(false) should become Float(0.0), got {expr:?}"
-        );
-    }
-
-    #[test]
-    fn coerce_to_number_cmp_gets_number_cast() {
-        let mut expr = JsExpr::Cmp {
-            kind: CmpKind::Ge,
-            lhs: Box::new(JsExpr::Var("x".to_string())),
-            rhs: Box::new(JsExpr::Literal(Constant::Int(3))),
-        };
-        coerce_to_number(&mut expr);
-        assert!(
-            matches!(
-                &expr,
-                JsExpr::Cast {
-                    ty: Type::Float(64),
-                    kind: CastKind::Coerce,
-                    ..
-                }
-            ),
-            "Cmp should be wrapped with Cast(Float(64), Coerce), got {expr:?}"
-        );
-    }
-
-    #[test]
-    fn coerce_to_number_unwraps_dynamic_coerce_wrapper() {
-        // Cast(Cmp → Unknown, Coerce) should become Cast(Cmp → Float(64), Coerce)
-        let cmp = JsExpr::Cmp {
-            kind: CmpKind::Eq,
-            lhs: Box::new(JsExpr::Var("a".to_string())),
-            rhs: Box::new(JsExpr::Literal(Constant::Int(0))),
-        };
-        let mut expr = JsExpr::Cast {
-            expr: Box::new(cmp),
-            ty: Type::Value,
-            kind: CastKind::Coerce,
-        };
-        coerce_to_number(&mut expr);
-        match &expr {
-            JsExpr::Cast {
-                expr: inner,
-                ty: Type::Float(64),
-                kind: CastKind::Coerce,
-            } => {
-                assert!(
-                    matches!(inner.as_ref(), JsExpr::Cmp { .. }),
-                    "inner should be Cmp, got {inner:?}"
-                );
-            }
-            _ => panic!("expected Cast(Cmp, Float(64), Coerce), got {expr:?}"),
-        }
-    }
-
-    #[test]
-    fn coerce_bool_args_coerces_bool_to_number_at_call_site() {
-        let mut sigs = BTreeMap::new();
-        sigs.insert(
-            "lerp".to_string(),
-            ExternalMethodSig {
-                params: vec![
-                    "number".to_string(),
-                    "number".to_string(),
-                    "number".to_string(),
-                ],
-                returns: "number".to_string(),
-            },
-        );
-        // lerp(x, y >= 3, 0.5) — 2nd arg is Cmp (boolean), should get Number() wrap
-        let mut func = JsFunction {
-            name: "test".to_string(),
-            params: vec![],
-            body: vec![JsStmt::Expr(JsExpr::Call {
-                callee: Box::new(JsExpr::Var("lerp".to_string())),
-                args: vec![
-                    JsExpr::Var("x".to_string()),
-                    JsExpr::Cmp {
-                        kind: CmpKind::Ge,
-                        lhs: Box::new(JsExpr::Var("y".to_string())),
-                        rhs: Box::new(JsExpr::Literal(Constant::Int(3))),
-                    },
-                    JsExpr::Literal(Constant::Float(0.5)),
-                ],
-            })],
-            param_defaults: vec![],
-            return_ty: Type::Value,
-            is_generator: false,
-            visibility: Visibility::Public,
-            method_kind: MethodKind::Free,
-            has_rest_param: false,
-            num_capture_params: 0,
-            capture_modes: vec![],
-            overloads: vec![],
-        };
-        coerce_bool_args(&mut func, &sigs);
-        // The 2nd arg should now be Cast(Cmp, Float(64), Coerce)
-        if let JsStmt::Expr(JsExpr::Call { args, .. }) = &func.body[0] {
-            assert!(
-                matches!(
-                    &args[1],
-                    JsExpr::Cast {
-                        ty: Type::Float(64),
-                        kind: CastKind::Coerce,
-                        ..
-                    }
-                ),
-                "2nd arg should be Number()-wrapped, got {:?}",
-                args[1]
-            );
-        } else {
-            panic!("expected Call statement");
-        }
-    }
-
-    #[test]
-    fn coerce_bool_args_ternary_with_boolean_branch_gets_number_wrap() {
-        let mut sigs = BTreeMap::new();
-        sigs.insert(
-            "lerp".to_string(),
-            ExternalMethodSig {
-                params: vec![
-                    "number".to_string(),
-                    "number".to_string(),
-                    "number".to_string(),
-                ],
-                returns: "number".to_string(),
-            },
-        );
-        // lerp(x, cond ? !y : 0, 0.5) — ternary with boolean branch
-        let mut func = JsFunction {
-            name: "test".to_string(),
-            params: vec![],
-            body: vec![JsStmt::Expr(JsExpr::Call {
-                callee: Box::new(JsExpr::Var("lerp".to_string())),
-                args: vec![
-                    JsExpr::Var("x".to_string()),
-                    JsExpr::Ternary {
-                        cond: Box::new(JsExpr::Var("cond".to_string())),
-                        then_val: Box::new(JsExpr::Not(Box::new(JsExpr::Var("y".to_string())))),
-                        else_val: Box::new(JsExpr::Literal(Constant::Int(0))),
-                    },
-                    JsExpr::Literal(Constant::Float(0.5)),
-                ],
-            })],
-            param_defaults: vec![],
-            return_ty: Type::Value,
-            is_generator: false,
-            visibility: Visibility::Public,
-            method_kind: MethodKind::Free,
-            has_rest_param: false,
-            num_capture_params: 0,
-            capture_modes: vec![],
-            overloads: vec![],
-        };
-        coerce_bool_args(&mut func, &sigs);
-        // The 2nd arg (ternary) should now be wrapped with Number()
-        if let JsStmt::Expr(JsExpr::Call { args, .. }) = &func.body[0] {
-            assert!(
-                matches!(
-                    &args[1],
-                    JsExpr::Cast {
-                        ty: Type::Float(64),
-                        kind: CastKind::Coerce,
-                        ..
-                    }
-                ),
-                "ternary with boolean branch should be Number()-wrapped, got {:?}",
-                args[1]
-            );
-        } else {
-            panic!("expected Call statement");
-        }
-    }
-
-    #[test]
-    fn rewrite_introduced_calls_never_introduces_bare_names() {
-        // GameMaker.Instance/Global syscalls now rewrite to rt-qualified member
-        // calls (`_rt.withInstances(...)`), so no bare free-function identifiers
-        // are introduced and nothing needs importing.
-        assert_eq!(
-            rewrite_introduced_calls("GameMaker.Instance", "withInstances"),
-            &[] as &[&str]
-        );
-        assert_eq!(
-            rewrite_introduced_calls("GameMaker.Instance", "getOn"),
-            &[] as &[&str]
-        );
-        assert_eq!(
-            rewrite_introduced_calls("GameMaker.Instance", "withEnd"),
-            &[] as &[&str]
-        );
-        assert_eq!(
-            rewrite_introduced_calls("Unknown.System", "whatever"),
-            &[] as &[&str]
-        );
     }
 }

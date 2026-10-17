@@ -114,8 +114,8 @@ pub(super) fn rewrite_late_bound_expr(
     short_to_qualified: &HashMap<String, String>,
 ) {
     // First, check if this expression itself needs rewriting.
-    // After resolve_js_function_types, named types are Instance(TypeId) —
-    // use MODULE_TYPES thread-local to resolve the name for late-bound checks.
+    // Named types are Instance(TypeId): use the MODULE_TYPES thread-local to
+    // resolve the name for late-bound checks.
     let needs_rewrite = match expr {
         JsExpr::TypeCheck {
             ty: Type::Instance(id),
@@ -420,22 +420,6 @@ fn rewrite_global_assignments_inner(
 }
 
 // ---------------------------------------------------------------------------
-// Stateful runtime call rewriting — DELETED in Phase 3.
-//
-// The IR now carries `_rt: GameRuntime` as param 0 on every stateful runtime
-// function and the call translator prepends `_rt_val` as arg 0 at each call
-// site.  `crate::lower::lower_call` consults `LowerCtx::stateful_names` and
-// emits the call as `arg0.fname(rest_args)` directly — no post-pass AST
-// rewriting required.
-//
-// NOTE: this function also previously rewrote bare `JsExpr::Var("global")` /
-// `JsExpr::Var("other")` references to `_rt.global` / `_rt.other`.  Phase 3
-// does not address those — they should be handled by the engine-specific
-// rewrite pass that introduces them (e.g. via @@Global@@ / @@Other@@ Op::Call
-// lowering).  If you observe regressions on bare `global` / `other` access,
-// re-introduce a dedicated pass instead of resurrecting this monolithic one.
-// ---------------------------------------------------------------------------
-
 // Helpers
 // ---------------------------------------------------------------------------
 

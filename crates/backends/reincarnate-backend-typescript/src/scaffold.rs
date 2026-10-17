@@ -29,7 +29,7 @@ pub fn emit_scaffold(
     fs::write(output_dir.join("tsconfig.json"), TSCONFIG)?;
     fs::write(
         output_dir.join("main.ts"),
-        generate_main(modules, runtime_config, persistence),
+        generate_main(modules, runtime_config, persistence)?,
     )?;
     fs::write(
         output_dir.join("package.json"),
@@ -291,39 +291,49 @@ fn build_user_script_calls(modules: &[Module]) -> String {
 
 /// Find the root class name from `EntryPoint::ConstructClass` metadata.
 ///
-/// Returns the sanitized short class name (e.g. "CoC") or an empty string
-/// if no module has a ConstructClass entry point.
-fn find_root_class(modules: &[Module]) -> String {
+/// Returns the sanitized short class name (e.g. "CoC"). It is an error if no
+/// module has a ConstructClass entry point.
+fn find_root_class(modules: &[Module]) -> Result<String, CoreError> {
     for module in modules {
         if let Some(EntryPoint::ConstructClass(fqn)) = &module.entry_point {
             return resolve_class_short_name(modules, fqn);
         }
     }
-    String::new()
+    Err(CoreError::Project(
+        "scaffold entry template uses {rootClass} but no module has a ConstructClass entry point"
+            .into(),
+    ))
 }
 
 /// Find the start passage display name from the entry point metadata.
 ///
 /// Looks up the `EntryPoint::CallFunction` FuncId in the module's
-/// `passage_names` to find the display name (e.g. "Start").
-fn find_start_passage(modules: &[Module]) -> String {
+/// `passage_names` to find the display name (e.g. "Start"). It is an error if
+/// the entry point is missing or is not a passage.
+fn find_start_passage(modules: &[Module]) -> Result<String, CoreError> {
     for module in modules {
         if let Some(EntryPoint::CallFunction(fid)) = &module.entry_point {
-            if let Some(func) = module.functions.get(*fid) {
-                // Reverse-lookup: find passage name whose func_name matches
-                for (display_name, func_name) in &module.passage_names {
-                    if *func_name == func.name {
-                        return format!(
-                            "\"{}\"",
-                            display_name.replace('\\', "\\\\").replace('"', "\\\"")
-                        );
-                    }
+            let func = module.functions.get(*fid).ok_or_else(|| {
+                CoreError::Project(format!(
+                    "entry point refers to {fid:?}, which is not a function of module `{}`",
+                    module.name
+                ))
+            })?;
+            // Reverse-lookup: find passage name whose func_name matches
+            for (display_name, func_name) in &module.passage_names {
+                if *func_name == func.name {
+                    return Ok(format!(
+                        "\"{}\"",
+                        display_name.replace('\\', "\\\\").replace('"', "\\\"")
+                    ));
                 }
             }
         }
     }
-    // Default to "Start" if no entry point found
-    "\"Start\"".to_string()
+    Err(CoreError::Project(
+        "scaffold entry template uses {startPassage} but no module's CallFunction entry point is a passage"
+            .into(),
+    ))
 }
 
 const TSCONFIG: &str = r#"{
@@ -434,7 +444,7 @@ fn generate_main(
     modules: &[Module],
     runtime_config: Option<&RuntimeConfig>,
     persistence: Option<&PersistenceConfig>,
-) -> String {
+) -> Result<String, CoreError> {
     let mut out = String::new();
 
     if let Some(cfg) = runtime_config {
@@ -456,11 +466,10 @@ fn generate_main(
         }
     }
 
-    // Collect imports for all modules (same logic as before).
-    let mut heuristic_entry: Option<String> = None;
+    // Collect imports for all modules.
     let mut class_names: Vec<String> = Vec::new();
     for module in modules {
-        emit_module_imports(module, &mut out, &mut heuristic_entry);
+        emit_module_imports(module, &mut out);
         // Collect all public class names for the {classes} placeholder.
         // Use the same collision-resolution logic as emit_class_file: when two
         // classes in the same namespace share the same sanitized name they both
@@ -499,17 +508,34 @@ fn generate_main(
         let passage_tags = build_passage_tags(modules);
         let passage_sources = build_passage_sources(modules);
         let user_scripts = build_user_script_calls(modules);
-        let start_passage = find_start_passage(modules);
-        let root_class = find_root_class(modules);
+        let start_passage = if entry.contains("{startPassage}") {
+            find_start_passage(modules)?
+        } else {
+            String::new()
+        };
+        let root_class = if entry.contains("{rootClass}") {
+            find_root_class(modules)?
+        } else {
+            String::new()
+        };
         let persistence_json = persistence
             .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "{}".into()))
             .unwrap_or_else(|| "undefined".into());
         let storylet_conditions = build_storylet_conditions(modules);
-        let initial_room = modules
-            .iter()
-            .find_map(|m| m.initial_room_name.as_deref())
-            .unwrap_or("Init")
-            .to_string();
+        let initial_room = if entry.contains("{initialRoom}") {
+            modules
+                .iter()
+                .find_map(|m| m.initial_room_name.as_deref())
+                .ok_or_else(|| {
+                    CoreError::Project(
+                        "scaffold entry template uses {initialRoom} but no module has an initial room"
+                            .into(),
+                    )
+                })?
+                .to_string()
+        } else {
+            String::new()
+        };
         let expanded = entry
             .replace("{classes}", &class_list)
             .replace("{roomCreationCode}", &room_creation_code)
@@ -523,27 +549,23 @@ fn generate_main(
             .replace("{storylets}", &storylet_conditions)
             .replace("{initialRoom}", &initial_room);
         let _ = writeln!(out, "{}", expanded);
-    } else if let Some(code) = metadata_entry_code(modules, runtime_config) {
-        // Prefer metadata-based entry point over heuristic.
+    } else if let Some(code) = metadata_entry_code(modules, runtime_config)? {
         out.push_str(&code);
-    } else if let Some(func_name) = heuristic_entry {
-        emit_game_loop(&mut out, &func_name, runtime_config);
     } else {
-        let _ = writeln!(
-            out,
-            "// No entry point detected. Module-level code will run on import."
-        );
+        return Err(CoreError::Project(
+            "no entry point: no module has entry point metadata and the runtime scaffold has no entry template"
+                .into(),
+        ));
     }
 
-    out
+    Ok(out)
 }
 
-/// Emit import statements for a single module, collecting heuristic entry
-/// point candidates along the way.
-fn emit_module_imports(module: &Module, out: &mut String, heuristic_entry: &mut Option<String>) {
+/// Emit import statements for a single module.
+fn emit_module_imports(module: &Module, out: &mut String) {
     // Runtime stubs (registered via Module::register_runtime) are IR-only entries
-    // used by the constraint collector — they are never emitted as TypeScript
-    // declarations and must not appear in import lists.
+    // — they are never emitted as TypeScript declarations and must not appear in
+    // import lists.
     let runtime_ids: std::collections::HashSet<FuncId> =
         module.runtime_registry.values().copied().collect();
     if module.classes.is_empty() {
@@ -573,14 +595,6 @@ fn emit_module_imports(module: &Module, out: &mut String, heuristic_entry: &mut 
             sanitized.join(", "),
             module.name,
         );
-        if heuristic_entry.is_none() {
-            for func in &public_funcs {
-                if is_entry_candidate(&func.name) {
-                    *heuristic_entry = Some(sanitize_ident(&func.name));
-                    break;
-                }
-            }
-        }
     } else {
         // Class-based module — import from barrel file.
         // Apply the same collision-resolution logic as the emitter: when two
@@ -620,9 +634,6 @@ fn emit_module_imports(module: &Module, out: &mut String, heuristic_entry: &mut 
                 && func.method_kind != MethodKind::Closure
             {
                 imports.push(sanitize_ident(&func.name));
-                if heuristic_entry.is_none() && is_entry_candidate(&func.name) {
-                    *heuristic_entry = Some(sanitize_ident(&func.name));
-                }
             }
         }
         if !imports.is_empty() {
@@ -633,47 +644,29 @@ fn emit_module_imports(module: &Module, out: &mut String, heuristic_entry: &mut 
                 module.name,
             );
         }
-        // Detect entry points in class methods (e.g., Main::init).
-        if heuristic_entry.is_none() {
-            for class in &module.classes {
-                for &fid in &class.methods {
-                    if let Some(func) = module.functions.get(fid) {
-                        if func.method_kind == MethodKind::Static
-                            && is_entry_candidate(
-                                func.name.rsplit("::").next().unwrap_or(&func.name),
-                            )
-                        {
-                            let class_name = sanitize_ident(&class.name);
-                            let method_name =
-                                sanitize_ident(func.name.rsplit("::").next().unwrap_or(&func.name));
-                            *heuristic_entry = Some(format!("{class_name}.{method_name}"));
-                            break;
-                        }
-                    }
-                }
-                if heuristic_entry.is_some() {
-                    break;
-                }
-            }
-        }
     }
 }
 
 /// Build entry-point code from module metadata (entry_point).
-/// Returns `None` if no module has metadata, falling back to heuristic.
+/// Returns `Ok(None)` if no module has entry point metadata.
 fn metadata_entry_code(
     modules: &[Module],
     runtime_config: Option<&RuntimeConfig>,
-) -> Option<String> {
+) -> Result<Option<String>, CoreError> {
     // Find the first module with entry point metadata.
-    let module = modules.iter().find(|m| m.entry_point.is_some())?;
+    let Some((module, entry_point)) = modules
+        .iter()
+        .find_map(|m| m.entry_point.as_ref().map(|e| (m, e)))
+    else {
+        return Ok(None);
+    };
 
     let mut code = String::new();
 
     // Emit entry point.
-    match module.entry_point.as_ref()? {
+    match entry_point {
         EntryPoint::ConstructClass(fqn) => {
-            let ident = resolve_class_short_name(modules, fqn);
+            let ident = resolve_class_short_name(modules, fqn)?;
             if let Some(func) =
                 runtime_config.and_then(|c| c.scaffold.construct_class_fn.as_deref())
             {
@@ -688,9 +681,8 @@ fn metadata_entry_code(
             }
         }
         EntryPoint::CallFunction(fid) => {
-            if let Some(name) = func_call_name(module, *fid) {
-                let _ = writeln!(code, "{name}();");
-            }
+            let name = func_call_name(module, *fid)?;
+            let _ = writeln!(code, "{name}();");
         }
     }
 
@@ -704,12 +696,13 @@ fn metadata_entry_code(
     let _ = writeln!(code);
     let _ = writeln!(code, "requestAnimationFrame(loop);");
 
-    Some(code)
+    Ok(Some(code))
 }
 
 /// Resolve a fully-qualified class name (e.g. `classes.CoC`) to the short
-/// class name from the module's ClassDef entries (e.g. `CoC`).
-fn resolve_class_short_name(modules: &[Module], fqn: &str) -> String {
+/// class name from the module's ClassDef entries (e.g. `CoC`). It is an error
+/// if no ClassDef has that qualified name.
+fn resolve_class_short_name(modules: &[Module], fqn: &str) -> Result<String, CoreError> {
     // Split FQN into segments: "classes.CoC" → ["classes", "CoC"]
     let segments: Vec<&str> = fqn.split('.').collect();
     let short = segments.last().copied().unwrap_or(fqn);
@@ -725,32 +718,25 @@ fn resolve_class_short_name(modules: &[Module], fqn: &str) -> String {
                     format!("{}.{}", class.namespace.join("."), class.name)
                 };
                 if fqn_from_class == fqn {
-                    return sanitize_ident(&class.name);
+                    return Ok(sanitize_ident(&class.name));
                 }
             }
         }
     }
-    // Fallback: just use the last segment.
-    sanitize_ident(short)
+    Err(CoreError::Project(format!(
+        "entry point class `{fqn}` is not a class of any module"
+    )))
 }
 
 /// Get the sanitized call expression for a function by FuncId.
-fn func_call_name(module: &Module, fid: FuncId) -> Option<String> {
-    let func = module.functions.get(fid)?;
-    Some(sanitize_ident(&func.name))
-}
-
-/// Emit the standard game loop calling `func_name` each frame.
-fn emit_game_loop(out: &mut String, func_name: &str, runtime_config: Option<&RuntimeConfig>) {
-    let _ = writeln!(out, "function loop() {{");
-    if let Some(tick) = runtime_config.and_then(|c| c.scaffold.tick.as_deref()) {
-        let _ = writeln!(out, "  {tick}");
-    }
-    let _ = writeln!(out, "  {func_name}();");
-    let _ = writeln!(out, "  requestAnimationFrame(loop);");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "requestAnimationFrame(loop);");
+fn func_call_name(module: &Module, fid: FuncId) -> Result<String, CoreError> {
+    let func = module.functions.get(fid).ok_or_else(|| {
+        CoreError::Project(format!(
+            "entry point refers to {fid:?}, which is not a function of module `{}`",
+            module.name
+        ))
+    })?;
+    Ok(sanitize_ident(&func.name))
 }
 
 /// Build a sparse array string from room_creation_code mappings across all modules.
@@ -780,21 +766,6 @@ fn build_room_creation_code_array(modules: &[Module]) -> String {
     entries.join(", ")
 }
 
-fn is_entry_candidate(name: &str) -> bool {
-    matches!(
-        name,
-        "main"
-            | "init"
-            | "start"
-            | "run"
-            | "update"
-            | "tick"
-            | "frame"
-            | "enterFrame"
-            | "onEnterFrame"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,100 +773,19 @@ mod tests {
     use reincarnate_core::ir::{FunctionSig, Type};
 
     #[test]
-    fn main_with_entry_point() {
-        let mut mb = ModuleBuilder::new("game");
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("update", sig.clone(), Visibility::Public);
-        fb.ret(None);
-        mb.add_function(fb.build());
-        let mut fb2 = FunctionBuilder::new("helper", sig, Visibility::Private);
-        fb2.ret(None);
-        mb.add_function(fb2.build());
-        let module = mb.build();
-
-        let main = generate_main(&[module], None, None);
-        assert!(main.contains("import { update } from \"./game\";"));
-        assert!(main.contains("update();"));
-        assert!(main.contains("requestAnimationFrame(loop);"));
-        // Private function not imported.
-        assert!(!main.contains("helper"));
-    }
-
-    #[test]
-    fn main_no_entry_point() {
+    fn main_without_entry_point_is_error() {
         let mut mb = ModuleBuilder::new("utils");
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("compute", sig, Visibility::Public);
+        let mut fb = FunctionBuilder::new("update", sig, Visibility::Public);
         fb.ret(None);
         mb.add_function(fb.build());
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None);
-        assert!(main.contains("import { compute } from \"./utils\";"));
-        assert!(main.contains("No entry point detected"));
-        assert!(!main.contains("requestAnimationFrame"));
-    }
-
-    #[test]
-    fn main_with_class_entry_point() {
-        use reincarnate_core::ir::ClassDef;
-
-        let mut mb = ModuleBuilder::new("game");
-        let app_type_id = mb.intern_type("App");
-
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("App::init", sig.clone(), Visibility::Public);
-        fb.set_class(Vec::new(), "App".into(), MethodKind::Static);
-        fb.ret(None);
-        let init_id = mb.add_function(fb.build());
-
-        let mut fb2 = FunctionBuilder::new("App::render", sig, Visibility::Public);
-        fb2.set_class(Vec::new(), "App".into(), MethodKind::Instance);
-        fb2.ret(None);
-        let render_id = mb.add_function(fb2.build());
-
-        mb.add_class(ClassDef {
-            name: "App".into(),
-            namespace: Vec::new(),
-            type_id: app_type_id,
-            methods: vec![init_id, render_id],
-            super_class: None,
-            visibility: Visibility::Public,
-            static_fields: vec![],
-            is_interface: false,
-            interfaces: vec![],
-            abstract_members: vec![],
-            is_dynamic: false,
-            zero_initialized: false,
-            needs_index_signature: false,
-        });
-
-        let module = mb.build();
-        let main = generate_main(&[module], None, None);
-        assert!(
-            main.contains("import { App } from \"./game\";"),
-            "Should import class from barrel:\n{main}"
-        );
-        assert!(
-            main.contains("App.init();"),
-            "Should call static entry point:\n{main}"
-        );
-        assert!(
-            main.contains("requestAnimationFrame(loop);"),
-            "Should have game loop:\n{main}"
-        );
+        assert!(generate_main(&[module], None, None).is_err());
     }
 
     #[test]
@@ -928,13 +818,12 @@ mod tests {
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
-            needs_index_signature: false,
         });
 
         mb.set_entry_point(EntryPoint::ConstructClass("MyApp".into()));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None);
+        let main = generate_main(&[module], None, None).unwrap();
         assert!(
             main.contains("const app = new MyApp();"),
             "Should construct class:\n{main}"
@@ -966,7 +855,7 @@ mod tests {
         mb.set_entry_point(EntryPoint::CallFunction(fid));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None);
+        let main = generate_main(&[module], None, None).unwrap();
         assert!(
             main.contains("start_game();"),
             "Should call function:\n{main}"
@@ -1008,13 +897,12 @@ mod tests {
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
-            needs_index_signature: false,
         });
 
         mb.set_entry_point(EntryPoint::ConstructClass("App".into()));
         let module = mb.build();
 
-        let main = generate_main(&[module], None, None);
+        let main = generate_main(&[module], None, None).unwrap();
         assert!(
             main.contains("const app = new App();"),
             "Should construct App:\n{main}"

@@ -45,12 +45,30 @@ impl Checker for TsChecker {
             }
         }
 
+        require_diagnostics_if_failed(output.status.success(), &diagnostics, &stdout, &stderr)?;
+
         let summary = build_summary(&input.output_dir.to_string_lossy(), &diagnostics);
         Ok(CheckerOutput {
             diagnostics,
             summary,
         })
     }
+}
+
+/// A failing checker run that yielded no parsed diagnostic is a checker
+/// failure (crash, missing package, configuration error), not a clean result.
+fn require_diagnostics_if_failed(
+    succeeded: bool,
+    diagnostics: &[Diagnostic],
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), CoreError> {
+    if succeeded || !diagnostics.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::Project(format!(
+        "tsgo failed without any parseable diagnostic:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    )))
 }
 
 /// Parse a TypeScript diagnostic line in non-pretty format:
@@ -162,6 +180,14 @@ mod tests {
         assert_eq!(d.file, "lib/util.ts");
         assert_eq!(d.severity, Severity::Warning);
         assert_eq!(d.code, DiagnosticCode::External("TS6133".into()));
+    }
+
+    #[test]
+    fn failed_run_without_diagnostics_is_an_error() {
+        assert!(require_diagnostics_if_failed(false, &[], "", "boom").is_err());
+        assert!(require_diagnostics_if_failed(true, &[], "", "").is_ok());
+        let d = parse_diagnostic("a.ts(1,1): error TS2304: x").unwrap();
+        assert!(require_diagnostics_if_failed(false, &[d], "", "").is_ok());
     }
 
     #[test]

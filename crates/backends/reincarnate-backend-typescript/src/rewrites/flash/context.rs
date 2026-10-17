@@ -50,9 +50,6 @@ pub struct FlashRewriteCtx {
     /// All known class short names (module classes + runtime type_definitions).
     /// Used to detect class coercions: `ClassName(obj)` → `asType(obj, ClassName)`.
     pub known_classes: HashSet<String>,
-    /// Static field names unique across the entire module → owning class short name.
-    /// Enables `instance.UNIQUE_STATIC_FIELD` → `OwnerClass.UNIQUE_STATIC_FIELD` rewrites.
-    pub unique_static_fields: HashMap<String, String>,
     /// Name of the activation-scope variable in the current context, if any.
     /// Set when rewriting a function with closures: scope-chain lookups that
     /// don't resolve to a class, instance field, or static fall back to

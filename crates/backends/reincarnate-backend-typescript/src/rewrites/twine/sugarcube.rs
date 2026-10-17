@@ -29,12 +29,27 @@ pub(super) fn rewrite_introduced_calls(method: &str) -> &'static [&'static str] 
     }
 }
 
+/// Panics if a method this module rewrites is called with an argument count
+/// the frontend never emits. The runtime has no function to pass such a call to.
+fn assert_arity(method: &str, n_args: usize) {
+    let ok = match method {
+        "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" => n_args == 1,
+        "in" | "pow" | "ushr" | "instanceof" | "loose_eq" | "loose_ne" => n_args == 2,
+        "new" | "closure" => n_args >= 1,
+        _ => true,
+    };
+    if !ok {
+        panic!("SugarCube.Engine.{method}: unexpected argument count {n_args}");
+    }
+}
+
 /// Try to rewrite a `SugarCube.Engine.*` SystemCall.
 pub(super) fn try_rewrite(
     method: &str,
     args: &mut Vec<JsExpr>,
     closures: &HashMap<String, JsFunction>,
 ) -> Option<JsExpr> {
+    assert_arity(method, args.len());
     match method {
         // closure(name[, cap0, cap1, ...]) → arrow function or IIFE
         //
@@ -47,70 +62,83 @@ pub(super) fn try_rewrite(
         //
         // The split between capture params and regular params is stored in
         // `JsFunction::num_capture_params`: the last N params are captures.
-        "closure" if !args.is_empty() => {
-            if let JsExpr::Literal(Constant::String(ref name)) = args[0] {
-                if let Some(closure_func) = closures.get(name.as_str()).cloned() {
-                    let n_cap = closure_func.num_capture_params;
-                    let rewritten = super::rewrite_twine_function(closure_func, closures);
-                    let n_total = rewritten.params.len();
-                    let n_reg = n_total.saturating_sub(n_cap);
-
-                    if n_cap == 0 || args.len() == 1 {
-                        // No captures (or caller didn't pass any): plain arrow.
-                        return Some(JsExpr::ArrowFunction {
-                            params: rewritten.params,
-                            return_ty: rewritten.return_ty,
-                            body: rewritten.body,
-                            has_rest_param: rewritten.has_rest_param,
-                            cast_as: None,
-                            infer_param_types: false,
-                        });
-                    }
-
-                    // Split params: first n_reg are regular, last n_cap are captures.
-                    let mut all_params = rewritten.params;
-                    // Cap params are `any`-typed: Harlowe/SugarCube variables are
-                    // dynamically typed and captured initial values may differ from
-                    // the inferred type used inside the closure body.
-                    let cap_params: Vec<(String, reincarnate_core::ir::Type)> = all_params
-                        .split_off(n_reg)
-                        .into_iter()
-                        .map(|(name, _)| (name, reincarnate_core::ir::Type::Value))
-                        .collect();
-                    let reg_params = all_params; // regular params
-
-                    // Inner arrow: takes regular params, body unchanged.
-                    let inner = JsExpr::ArrowFunction {
-                        params: reg_params,
-                        return_ty: rewritten.return_ty,
-                        body: rewritten.body,
-                        has_rest_param: rewritten.has_rest_param,
-                        cast_as: None,
-                        infer_param_types: false,
-                    };
-
-                    // Outer arrow: takes capture params, returns inner arrow.
-                    let outer = JsExpr::ArrowFunction {
-                        params: cap_params,
-                        return_ty: reincarnate_core::ir::Type::Value,
-                        body: vec![crate::js_ast::JsStmt::Return(Some(inner))],
-                        has_rest_param: false,
-                        cast_as: None,
-                        infer_param_types: false,
-                    };
-
-                    // IIFE: immediately invoke the outer arrow with capture values.
-                    let capture_args = args.drain(1..).collect();
-                    return Some(JsExpr::Call {
-                        callee: Box::new(outer),
-                        args: capture_args,
-                    });
-                }
+        "closure" => {
+            let name = match &args[0] {
+                JsExpr::Literal(Constant::String(name)) => name.clone(),
+                other => panic!(
+                    "SugarCube.Engine.closure: first argument must be a string literal naming \
+                     the closure function, got {other:?}"
+                ),
+            };
+            let closure_func = closures.get(name.as_str()).cloned().unwrap_or_else(|| {
+                panic!("SugarCube.Engine.closure: no compiled closure body named `{name}`")
+            });
+            let n_cap = closure_func.num_capture_params;
+            if args.len() - 1 != n_cap {
+                panic!(
+                    "SugarCube.Engine.closure `{name}`: {} capture argument(s) passed but the \
+                     closure declares {n_cap} capture parameter(s)",
+                    args.len() - 1
+                );
             }
-            None
+            if closure_func
+                .capture_modes
+                .contains(&reincarnate_core::ir::CaptureMode::ByRef)
+            {
+                panic!(
+                    "SugarCube.Engine.closure `{name}`: ByRef captures are not handled; the \
+                     IIFE below binds capture values at creation time"
+                );
+            }
+            let rewritten = super::rewrite_twine_function(closure_func, closures);
+            let n_total = rewritten.params.len();
+            let n_reg = n_total.saturating_sub(n_cap);
+
+            if n_cap == 0 {
+                return Some(JsExpr::ArrowFunction {
+                    params: rewritten.params,
+                    return_ty: rewritten.return_ty,
+                    body: rewritten.body,
+                    has_rest_param: rewritten.has_rest_param,
+                    cast_as: None,
+                    infer_param_types: false,
+                });
+            }
+
+            // Split params: first n_reg are regular, last n_cap are captures.
+            let mut all_params = rewritten.params;
+            let cap_params = all_params.split_off(n_reg);
+            let reg_params = all_params;
+
+            // Inner arrow: takes regular params, body unchanged.
+            let inner = JsExpr::ArrowFunction {
+                params: reg_params,
+                return_ty: rewritten.return_ty,
+                body: rewritten.body,
+                has_rest_param: rewritten.has_rest_param,
+                cast_as: None,
+                infer_param_types: false,
+            };
+
+            // Outer arrow: takes capture params, returns inner arrow.
+            let outer = JsExpr::ArrowFunction {
+                params: cap_params,
+                return_ty: reincarnate_core::ir::Type::Value,
+                body: vec![crate::js_ast::JsStmt::Return(Some(inner))],
+                has_rest_param: false,
+                cast_as: None,
+                infer_param_types: false,
+            };
+
+            // IIFE: immediately invoke the outer arrow with capture values.
+            let capture_args = args.drain(1..).collect();
+            Some(JsExpr::Call {
+                callee: Box::new(outer),
+                args: capture_args,
+            })
         }
         // new(callee, ...args) → new callee(...args)
-        "new" if !args.is_empty() => {
+        "new" => {
             let mut a = std::mem::take(args);
             let callee = a.remove(0);
             Some(JsExpr::New {
@@ -120,13 +148,13 @@ pub(super) fn try_rewrite(
         }
 
         // typeof(v) → typeof v
-        "typeof" if args.len() == 1 => {
+        "typeof" => {
             let v = take_arg(args, "SugarCube.Engine.typeof");
             Some(JsExpr::TypeOf(Box::new(v)))
         }
 
         // delete(expr) → delete expr
-        "delete" if args.len() == 1 => {
+        "delete" => {
             let v = take_arg(args, "SugarCube.Engine.delete");
             match v {
                 JsExpr::Field { object, field } => Some(JsExpr::Delete {
@@ -137,15 +165,15 @@ pub(super) fn try_rewrite(
                     object: collection,
                     key: index,
                 }),
-                other => Some(JsExpr::Delete {
-                    object: Box::new(other),
-                    key: Box::new(JsExpr::Literal(Constant::String("__delete__".into()))),
-                }),
+                other => panic!(
+                    "SugarCube.Engine.delete: operand must be a property or index access, \
+                     got {other:?}"
+                ),
             }
         }
 
         // in(key, obj) → key in obj
-        "in" if args.len() == 2 => {
+        "in" => {
             let obj = take_arg(args, "SugarCube.Engine.in");
             let key = take_arg(args, "SugarCube.Engine.in");
             Some(JsExpr::In {
@@ -155,7 +183,7 @@ pub(super) fn try_rewrite(
         }
 
         // pow(a, b) → Math.pow(a, b)
-        "pow" if args.len() == 2 => {
+        "pow" => {
             let b = take_arg(args, "SugarCube.Engine.pow");
             let a = take_arg(args, "SugarCube.Engine.pow");
             Some(JsExpr::Call {
@@ -168,7 +196,7 @@ pub(super) fn try_rewrite(
         }
 
         // def(v) → v != null (loose inequality)
-        "def" if args.len() == 1 => {
+        "def" => {
             let v = take_arg(args, "SugarCube.Engine.def");
             Some(JsExpr::Cmp {
                 kind: CmpKind::Ne,
@@ -178,7 +206,7 @@ pub(super) fn try_rewrite(
         }
 
         // ndef(v) → v == null (loose equality)
-        "ndef" if args.len() == 1 => {
+        "ndef" => {
             let v = take_arg(args, "SugarCube.Engine.ndef");
             Some(JsExpr::Cmp {
                 kind: CmpKind::Eq,
@@ -188,7 +216,7 @@ pub(super) fn try_rewrite(
         }
 
         // is_nullish(v) → v == null (loose equality, matches null and undefined)
-        "is_nullish" if args.len() == 1 => {
+        "is_nullish" => {
             let v = take_arg(args, "SugarCube.Engine.is_nullish");
             Some(JsExpr::Cmp {
                 kind: CmpKind::Eq,
@@ -198,7 +226,7 @@ pub(super) fn try_rewrite(
         }
 
         // to_string(v) → String(v)
-        "to_string" if args.len() == 1 => {
+        "to_string" => {
             let v = take_arg(args, "SugarCube.Engine.to_string");
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Var("String".into())),
@@ -226,7 +254,7 @@ pub(super) fn try_rewrite(
         }
 
         // ushr(a, b) → ushr(a, b)
-        "ushr" if args.len() == 2 => {
+        "ushr" => {
             let a = std::mem::take(args);
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Var("ushr".into())),
@@ -235,7 +263,7 @@ pub(super) fn try_rewrite(
         }
 
         // instanceof(v, t) → instanceof_(v, t)
-        "instanceof" if args.len() == 2 => {
+        "instanceof" => {
             let a = std::mem::take(args);
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Var("instanceof_".into())),
@@ -244,7 +272,7 @@ pub(super) fn try_rewrite(
         }
 
         // loose_eq(a, b) → a == b (JavaScript coercing equality)
-        "loose_eq" if args.len() == 2 => {
+        "loose_eq" => {
             let b = take_arg(args, "SugarCube.Engine.loose_eq");
             let a = take_arg(args, "SugarCube.Engine.loose_eq");
             Some(JsExpr::LooseEq {
@@ -254,7 +282,7 @@ pub(super) fn try_rewrite(
         }
 
         // loose_ne(a, b) → a != b (JavaScript coercing inequality)
-        "loose_ne" if args.len() == 2 => {
+        "loose_ne" => {
             let b = take_arg(args, "SugarCube.Engine.loose_ne");
             let a = take_arg(args, "SugarCube.Engine.loose_ne");
             Some(JsExpr::LooseNe {
@@ -290,7 +318,6 @@ mod tests {
             has_rest_param: false,
             num_capture_params: 0,
             capture_modes: vec![],
-            overloads: vec![],
         }
     }
 
@@ -473,7 +500,6 @@ mod tests {
                 has_rest_param: false,
                 num_capture_params: 0,
                 capture_modes: vec![],
-                overloads: vec![],
             },
         );
 
@@ -491,6 +517,39 @@ mod tests {
             }
             other => panic!("expected ArrowFunction, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "no compiled closure body")]
+    fn closure_without_body_is_a_hard_error() {
+        let expr = JsExpr::SystemCall {
+            system: "SugarCube.Engine".into(),
+            method: "closure".into(),
+            args: vec![JsExpr::Literal(Constant::String("missing".into()))],
+        };
+        super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected argument count")]
+    fn wrong_arity_is_a_hard_error() {
+        let expr = JsExpr::SystemCall {
+            system: "SugarCube.Engine".into(),
+            method: "typeof".into(),
+            args: vec![],
+        };
+        super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+    }
+
+    #[test]
+    #[should_panic(expected = "operand must be a property or index access")]
+    fn delete_of_non_member_is_a_hard_error() {
+        let expr = JsExpr::SystemCall {
+            system: "SugarCube.Engine".into(),
+            method: "delete".into(),
+            args: vec![JsExpr::Var("x".into())],
+        };
+        super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
     }
 
     fn sc_engine_call(method: &str, args: Vec<JsExpr>) -> JsExpr {

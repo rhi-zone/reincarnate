@@ -48,7 +48,6 @@ impl Backend for TypeScriptBackend {
                 &input.lowering_config,
                 runtime_config,
                 &input.debug,
-                &mut diagnostics,
             )?;
         }
 

@@ -46,11 +46,13 @@ pub(super) fn try_rewrite(
 
 /// `not(x)` → `!x`
 fn try_rewrite_not(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
-    if args.len() == 1 {
-        Some(JsExpr::Not(Box::new(take_arg(args, "Harlowe.Engine.not"))))
-    } else {
-        None
+    if args.len() != 1 {
+        panic!(
+            "Harlowe.Engine.not: expected exactly 1 argument, got {}",
+            args.len()
+        );
     }
+    Some(JsExpr::Not(Box::new(take_arg(args, "Harlowe.Engine.not"))))
 }
 
 /// Extract the first argument as a string literal, returning the string
@@ -102,22 +104,17 @@ fn try_rewrite_math(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
             let inner = math_call("max", vec![x, lo]);
             Some(math_call("min", vec![inner, hi]))
         }
-        // lerp → leave as SystemCall (can't inline without duplicating `a`)
-        "lerp" => {
-            // Re-insert the name as first arg and return None so the
-            // SystemCall is preserved as-is (HarloweEngine.lerp fallback).
+        // lerp → leave as SystemCall (can't inline without duplicating `a`).
+        // clamp with a wrong argument count is left to the runtime `math()`.
+        // Re-insert the name as first arg and return None so the
+        // SystemCall is preserved as-is.
+        "lerp" | "clamp" => {
             let mut restored = vec![JsExpr::Literal(Constant::String(name))];
             restored.extend(remaining);
             *args = restored;
             None
         }
-        // Unknown → restore args and return None
-        _ => {
-            let mut restored = vec![JsExpr::Literal(Constant::String(name))];
-            restored.extend(remaining);
-            *args = restored;
-            None
-        }
+        other => panic!("Harlowe.Engine.math: unhandled math function `{other}`"),
     }
 }
 
@@ -294,7 +291,6 @@ mod tests {
             has_rest_param: false,
             num_capture_params: 0,
             capture_modes: vec![],
-            overloads: vec![],
         }
     }
 
@@ -425,17 +421,10 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_unknown_math() {
+    #[should_panic(expected = "unhandled math function")]
+    fn unknown_math_is_a_hard_error() {
         let expr = engine_call("math", vec![str_lit("??"), var("x")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
-        // Unknown math function should NOT be rewritten
-        match extract_expr(&func) {
-            JsExpr::SystemCall { system, method, .. } => {
-                assert_eq!(system, "Harlowe.Engine");
-                assert_eq!(method, "math");
-            }
-            other => panic!("expected SystemCall passthrough, got {other:?}"),
-        }
+        super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
     }
 
     // --- Phase 2: color_op ---
@@ -662,7 +651,6 @@ mod tests {
             has_rest_param: false,
             num_capture_params: 0,
             capture_modes: vec![],
-            overloads: vec![],
         }
     }
 

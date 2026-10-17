@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use reincarnate_core::ir::{ClassDef, FuncId, MethodKind, Module, Op, Type};
+use reincarnate_core::ir::{ClassDef, MethodKind, Module};
 use reincarnate_core::project::ExternalTypeDef;
 
-use super::{qualified_class_name, ClassRegistry};
+use super::qualified_class_name;
 
 /// Pre-computed class hierarchy metadata used during emission.
 pub(super) struct ClassMeta {
@@ -19,9 +19,6 @@ pub(super) struct ClassMeta {
     pub(super) instance_field_sets: HashMap<String, HashSet<String>>,
     pub(super) static_method_owner_map: HashMap<String, HashMap<String, String>>,
     pub(super) static_field_owner_map: HashMap<String, HashMap<String, String>>,
-    /// Static field names that are unique across the entire module → owning class short name.
-    /// Used to rewrite `instance.FIELD` → `OwnerClass.FIELD` for static fields.
-    pub(super) unique_static_field_map: HashMap<String, String>,
     /// Instance/Free method names that are bindable (excludes getters, setters, statics, constructors).
     pub(super) bindable_method_sets: HashMap<String, HashSet<String>>,
 }
@@ -47,176 +44,7 @@ impl ClassMeta {
             instance_field_sets,
             static_method_owner_map,
             static_field_owner_map,
-            unique_static_field_map: build_unique_static_field_map(module),
             bindable_method_sets: build_bindable_method_sets(module, type_defs),
-        }
-    }
-}
-
-/// Collect all member names (fields + methods) for an external type,
-/// walking its `extends` chain through type_defs.
-pub(super) fn collect_external_members(
-    start: &str,
-    type_defs: &BTreeMap<String, ExternalTypeDef>,
-) -> HashSet<String> {
-    let mut members = HashSet::new();
-    let mut current = Some(start);
-    while let Some(name) = current {
-        if let Some(def) = type_defs.get(name) {
-            members.extend(def.fields.keys().cloned());
-            members.extend(def.methods.keys().cloned());
-            current = def.extends.as_deref();
-        } else {
-            break;
-        }
-    }
-    members
-}
-
-/// Check whether an external type (or any of its ancestors) is marked `open`,
-/// meaning instances may have arbitrary dynamic fields. Returns `true` if any
-/// type in the inheritance chain has `open: true`.
-pub(super) fn is_open_type(start: &str, type_defs: &BTreeMap<String, ExternalTypeDef>) -> bool {
-    let mut current = Some(start);
-    while let Some(name) = current {
-        if let Some(def) = type_defs.get(name) {
-            if def.open {
-                return true;
-            }
-            current = def.extends.as_deref();
-        } else {
-            break;
-        }
-    }
-    false
-}
-
-/// Validate member accesses in a function against known type definitions.
-///
-/// Checks `GetField` and `SetField` operations: if the object has a known
-/// `Instance` or `Struct` type, verifies that the field exists in the class
-/// hierarchy's instance fields, method names (getters/setters), or static fields.
-pub(super) fn validate_member_accesses(
-    fid: FuncId,
-    module: &Module,
-    function_class: Option<&str>,
-    class_meta: &ClassMeta,
-    registry: &ClassRegistry,
-    short_to_qualified: &HashMap<String, String>,
-    type_defs: &BTreeMap<String, ExternalTypeDef>,
-) {
-    let func = &module.functions[fid];
-    let func_name = module.name_table.func_name(fid);
-    for (_iid, inst) in func.insts.iter() {
-        let (object, field) = match &inst.op {
-            Op::GetField { object, field } => (*object, field.as_str()),
-            Op::SetField { object, field, .. } => (*object, field.as_str()),
-            _ => continue,
-        };
-        let bare = field.rsplit("::").next().unwrap_or(field);
-        // Skip fields that are themselves class names (constructor references).
-        if registry.lookup(field).is_some() || type_defs.contains_key(bare) {
-            continue;
-        }
-        let ty = &func.value_types[object];
-        // Resolve the type name from Instance(id).
-        let type_name_storage: String;
-        let type_name = match ty {
-            Type::Instance(id) => {
-                if let Some(named) = module.types.get(*id) {
-                    if let Some(name) = named.name() {
-                        type_name_storage = name.to_string();
-                        type_name_storage.as_str()
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            }
-            _ => continue,
-        };
-        let short = type_name.rsplit("::").next().unwrap_or(type_name);
-        // Try direct qualified-name lookup first (handles duplicate short names).
-        // Fall back to function's own class (disambiguates collisions like two
-        // classes with the same short name), then to short-name lookup.
-        let qualified = if class_meta.instance_field_sets.contains_key(type_name)
-            || class_meta.method_name_sets.contains_key(type_name)
-        {
-            type_name
-        } else if let Some(fc) = function_class {
-            let fc_short = fc.rsplit("::").next().unwrap_or(fc);
-            if fc_short == short {
-                fc
-            } else {
-                match short_to_qualified.get(short) {
-                    Some(qn) => qn.as_str(),
-                    None => {
-                        if type_defs.contains_key(short) && !is_open_type(short, type_defs) {
-                            let ext_members = collect_external_members(short, type_defs);
-                            if !ext_members.contains(bare) {
-                                eprintln!(
-                                    "warning: {short} has no member '{bare}' (in {})",
-                                    func_name
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        } else {
-            match short_to_qualified.get(short) {
-                Some(qn) => qn.as_str(),
-                None => {
-                    // Pure-external type — validate against type_defs.
-                    if type_defs.contains_key(short) && !is_open_type(short, type_defs) {
-                        let ext_members = collect_external_members(short, type_defs);
-                        if !ext_members.contains(bare) {
-                            eprintln!("warning: {short} has no member '{bare}' (in {})", func_name);
-                        }
-                    }
-                    continue;
-                }
-            }
-        };
-        let has_instance_field = class_meta
-            .instance_field_sets
-            .get(qualified)
-            .is_some_and(|f| f.contains(bare));
-        let has_method = class_meta.method_name_sets.get(qualified).is_some_and(|m| {
-            m.contains(bare)
-                || m.contains(&format!("get_{bare}"))
-                || m.contains(&format!("set_{bare}"))
-        });
-        let has_static_field = class_meta
-            .static_field_owner_map
-            .get(qualified)
-            .is_some_and(|m| m.contains_key(bare));
-        let has_static_method = class_meta
-            .static_method_owner_map
-            .get(qualified)
-            .is_some_and(|m| m.contains_key(bare));
-        if !has_instance_field && !has_method && !has_static_field && !has_static_method {
-            // Final fallback: check external type_defs (handles local interfaces
-            // that also have external type definitions with field metadata).
-            if type_defs.contains_key(short) {
-                if is_open_type(short, type_defs) {
-                    continue;
-                }
-                let ext_members = collect_external_members(short, type_defs);
-                if ext_members.contains(bare) {
-                    continue;
-                }
-            }
-            // Check if any ancestor in the class hierarchy is an open external type
-            // (e.g. GML objects extend GMLObject which has open: true).
-            if let Some(ancestors) = class_meta.ancestor_sets.get(qualified) {
-                if ancestors.iter().any(|a| is_open_type(a, type_defs)) {
-                    continue;
-                }
-            }
-            eprintln!("warning: {short} has no member '{bare}' (in {})", func_name);
         }
     }
 }
@@ -604,59 +432,6 @@ pub(super) fn build_static_field_owner_map(
         result.insert(qualified_class_name(class), owners);
     }
     result
-}
-
-/// Build a map from static field short name → owning class short name, restricted
-/// to names that are **unique** across the entire module (appear as a static field
-/// in exactly one class, own or inherited).  Used by the Flash rewriter to rewrite
-/// `someInstance.UNIQUE_STATIC_FIELD` → `OwnerClass.UNIQUE_STATIC_FIELD`.
-pub(super) fn build_unique_static_field_map(module: &Module) -> HashMap<String, String> {
-    // Count how many distinct owning classes each static field name maps to.
-    // A name is "unique" if all classes that expose it (own or inherited) agree
-    // on the same owner.
-    let class_by_short: HashMap<&str, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (c.name.as_str(), c))
-        .collect();
-    let class_by_qualified: HashMap<String, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (qualified_class_name(c), c))
-        .collect();
-
-    // field_name → set of owners seen across all classes
-    let mut owners_by_field: HashMap<String, HashSet<String>> = HashMap::new();
-    for class in &module.classes {
-        let mut current = class;
-        loop {
-            for f in &current.static_fields {
-                owners_by_field
-                    .entry(f.name.clone())
-                    .or_default()
-                    .insert(current.name.clone());
-            }
-            match current.super_class {
-                Some(ref sc) => match resolve_parent(sc, &class_by_qualified, &class_by_short) {
-                    Some(parent) => current = parent,
-                    None => break,
-                },
-                None => break,
-            }
-        }
-    }
-    // Keep only fields with a single owner.
-    owners_by_field
-        .into_iter()
-        .filter_map(|(name, owners)| {
-            if owners.len() == 1 {
-                let owner = owners.into_iter().next().unwrap();
-                Some((name, owner))
-            } else {
-                None
-            }
-        })
-        .collect()
 }
 
 /// Build a mapping from qualified class name → set of all instance field short

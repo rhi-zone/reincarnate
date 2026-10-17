@@ -16,8 +16,8 @@ use reincarnate_checker_typescript::TsChecker;
 use reincarnate_core::ir::{Module, Terminator};
 use reincarnate_core::pipeline::{
     link_modules, resolve_preset, Backend, BackendInput, CheckSummary, Checker, CheckerInput,
-    CheckerOutput, DebugConfig, Diagnostic, DiagnosticCode, Frontend, FrontendInput, PassConfig,
-    PipelineOutput, RcDiagnostic, RuntimePackage,
+    CheckerOutput, DebugConfig, Diagnostic, Frontend, FrontendInput, PassConfig, PipelineOutput,
+    RuntimePackage,
 };
 use reincarnate_core::project::{AssetMapping, EngineOrigin, ProjectManifest, TargetBackend};
 use reincarnate_core::transforms::build_pipeline;
@@ -62,7 +62,7 @@ enum Command {
         /// Path to the project manifest (legacy flag; prefer positional target).
         #[arg(long, conflicts_with = "target")]
         manifest: Option<PathBuf>,
-        /// Transform passes to skip (e.g. "type-inference", "constant-folding").
+        /// Transform passes to skip (e.g. "constant-folding"). An unknown name is an error.
         #[arg(long = "skip-pass")]
         skip_passes: Vec<String>,
     },
@@ -101,8 +101,7 @@ enum Command {
         #[arg(long = "dump-function")]
         dump_function: Option<String>,
         /// Run transforms up through the named pass, dump IR, then exit without
-        /// emitting code. Pass name is kebab-case (e.g. "type-inference",
-        /// "mem2reg"). Use "frontend" to dump raw IR before any transforms.
+        /// emitting code. Pass name is kebab-case (e.g. "mem2reg"). Use "frontend" to dump raw IR before any transforms.
         #[arg(long = "dump-ir-after")]
         dump_ir_after: Option<String>,
         /// Print per-pass wall-clock timing to stderr after each pass completes (default: on; use --timing=false to disable).
@@ -113,10 +112,6 @@ enum Command {
         /// producing a full emit.
         #[arg(long)]
         no_emit: bool,
-        /// Print a summary of inference failures by category.
-        /// Shows count of Unknown values by failure reason and top functions.
-        #[arg(long)]
-        dump_inference_failures: bool,
     },
     /// Emit and type-check the output.
     Check {
@@ -202,7 +197,7 @@ enum Command {
         /// Number of pipeline runs to perform (default: 5).
         #[arg(long, default_value = "5")]
         runs: usize,
-        /// Transform passes to skip (e.g. "type-inference", "constant-folding").
+        /// Transform passes to skip (e.g. "constant-folding"). An unknown name is an error.
         #[arg(long = "skip-pass")]
         skip_passes: Vec<String>,
         /// Pipeline preset: "literal" (1:1 translation) or "optimized" (default).
@@ -273,9 +268,6 @@ enum Command {
         /// Only show stubs whose name matches this filter (case-insensitive substring).
         #[arg(long)]
         filter: Option<String>,
-        /// Also show whether the stub has a non-empty specializations table.
-        #[arg(long)]
-        show_specializations: bool,
     },
 }
 
@@ -592,11 +584,27 @@ fn cmd_print_ir(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reject `--skip-pass` names that do not identify a skippable pass.
+///
+/// `PassConfig::set_skip` ignores unknown names silently; a removed or
+/// misspelled pass name (and the unskippable `validate-no-escaped-type-vars`
+/// gate) must not look like it took effect.
+fn check_skip_passes(skip_passes: &[String]) -> Result<()> {
+    let mut probe = PassConfig::default();
+    for name in skip_passes {
+        if !probe.set_skip(name) {
+            bail!("--skip-pass {name:?}: not a skippable pass");
+        }
+    }
+    Ok(())
+}
+
 fn cmd_extract(manifest_path: &Path, skip_passes: &[String]) -> Result<()> {
     let manifest = load_manifest(manifest_path)?;
     let Some(frontend) = find_frontend(&manifest.engine) else {
         bail!("no frontend available for engine {:?}", manifest.engine);
     };
+    check_skip_passes(skip_passes)?;
 
     let input = FrontendInput {
         source: manifest.source.clone(),
@@ -616,111 +624,6 @@ fn cmd_extract(manifest_path: &Path, skip_passes: &[String]) -> Result<()> {
         println!("{module}");
     }
     Ok(())
-}
-
-/// Returns `true` if the diagnostic is an inference failure (RC1xxx).
-fn is_inference_diagnostic(diag: &Diagnostic) -> bool {
-    matches!(
-        &diag.code,
-        DiagnosticCode::Rc(
-            RcDiagnostic::InferenceNoConstraints
-                | RcDiagnostic::InferenceConflict
-                | RcDiagnostic::InferenceUnresolvedDeferred
-                | RcDiagnostic::InferenceNoCallers
-                | RcDiagnostic::InferenceInheritedUnknown
-        )
-    )
-}
-
-/// Print a summary of inference failure diagnostics by category and top functions.
-fn print_inference_failure_summary(diags: &[Diagnostic]) {
-    let inference_diags: Vec<&Diagnostic> = diags
-        .iter()
-        .filter(|d| is_inference_diagnostic(d))
-        .collect();
-    if inference_diags.is_empty() {
-        println!("No inference failures.");
-        return;
-    }
-
-    // Count by category.
-    let mut by_category: HashMap<&str, usize> = HashMap::new();
-    for d in &inference_diags {
-        let label = match &d.code {
-            DiagnosticCode::Rc(RcDiagnostic::InferenceNoConstraints) => "RC1001 No constraints",
-            DiagnosticCode::Rc(RcDiagnostic::InferenceConflict) => "RC1002 Conflicting types",
-            DiagnosticCode::Rc(RcDiagnostic::InferenceUnresolvedDeferred) => {
-                "RC1003 Unresolved deferred"
-            }
-            DiagnosticCode::Rc(RcDiagnostic::InferenceNoCallers) => "RC1004 No callers",
-            DiagnosticCode::Rc(RcDiagnostic::InferenceInheritedUnknown) => {
-                "RC1005 Inherited Unknown"
-            }
-            _ => "Other",
-        };
-        *by_category.entry(label).or_insert(0) += 1;
-    }
-
-    println!("\n=== Inference Failure Summary ===");
-    println!("Total Unknown values: {}", inference_diags.len());
-    println!();
-
-    // Sort categories by code for stable output.
-    let mut categories: Vec<(&&str, &usize)> = by_category.iter().collect();
-    categories.sort_by_key(|(label, _)| **label);
-    println!("By category:");
-    for (label, count) in &categories {
-        println!("  {label}: {count}");
-    }
-
-    // Count RC1001 failures by Op type (parsed from message suffix).
-    let mut by_op: HashMap<&str, usize> = HashMap::new();
-    for d in &inference_diags {
-        if matches!(
-            &d.code,
-            DiagnosticCode::Rc(RcDiagnostic::InferenceNoConstraints)
-        ) {
-            let op_name = d
-                .message
-                .rsplit_once("produced by Op::")
-                .map(|(_, rest)| rest.trim_end_matches(')'))
-                .unwrap_or("(unknown)");
-            *by_op.entry(op_name).or_insert(0) += 1;
-        }
-    }
-    if !by_op.is_empty() {
-        let mut op_counts: Vec<(&str, usize)> = by_op.into_iter().collect();
-        op_counts.sort_by(|a, b| b.1.cmp(&a.1));
-        println!();
-        println!("No-constraint failures by Op type:");
-        for (op, count) in &op_counts {
-            println!("  {op:<20} {count:>6}");
-        }
-    }
-
-    // Count by function (file field holds function name).
-    let mut by_func: HashMap<&str, usize> = HashMap::new();
-    for d in &inference_diags {
-        *by_func.entry(d.file.as_str()).or_insert(0) += 1;
-    }
-    let mut func_counts: Vec<(&str, usize)> = by_func.into_iter().collect();
-    func_counts.sort_by(|a, b| b.1.cmp(&a.1));
-
-    println!();
-    println!("Top 20 functions by failure count:");
-    for (func, count) in func_counts.iter().take(20) {
-        println!("  {count:>5}  {func}");
-    }
-
-    if func_counts.len() > 20 {
-        let remaining: usize = func_counts.iter().skip(20).map(|(_, c)| c).sum();
-        println!(
-            "  ... and {} more functions ({} failures)",
-            func_counts.len() - 20,
-            remaining
-        );
-    }
-    println!();
 }
 
 /// Run emit and return the list of output directories produced, plus any
@@ -766,6 +669,7 @@ fn cmd_emit(
     let Some(frontend) = find_frontend(&manifest.engine) else {
         bail!("no frontend available for engine {:?}", manifest.engine);
     };
+    check_skip_passes(skip_passes)?;
 
     let input = FrontendInput {
         source: manifest.source.clone(),
@@ -821,6 +725,13 @@ fn cmd_emit(
         return Ok((Vec::new(), Vec::new()));
     }
 
+    if let Some(pass) = debug.dump_ir_after.as_deref() {
+        bail!(
+            "--dump-ir-after {pass:?} never ran: the pass is skipped or --fixpoint is set \
+             (fixpoint only honours \"frontend\"); refusing to emit"
+        );
+    }
+
     eprintln!("[emit] transforms done, linking...");
 
     link_modules(&modules).map_err(|errors| {
@@ -834,8 +745,7 @@ fn cmd_emit(
 
     if no_emit {
         eprintln!("[emit] --no-emit: skipping file output");
-        // Collect module-level diagnostics so --dump-inference-failures
-        // works with --no-emit (backend normally collects these).
+        // Collect module-level diagnostics (the backend normally collects these).
         for m in &modules {
             all_diagnostics.extend(m.diagnostics.iter().cloned());
         }
@@ -987,12 +897,8 @@ fn cmd_emit_all(skip_passes: &[String], preset: &str, debug: &DebugConfig) -> Re
         let manifest_path = PathBuf::from(&entry.manifest);
         match cmd_emit(&manifest_path, skip_passes, preset, false, false, debug) {
             Ok((_, pipeline_diags)) => {
-                let non_inference: Vec<_> = pipeline_diags
-                    .iter()
-                    .filter(|d| !is_inference_diagnostic(d))
-                    .collect();
-                if !non_inference.is_empty() {
-                    eprintln!("  {} pipeline warning(s)", non_inference.len());
+                if !pipeline_diags.is_empty() {
+                    eprintln!("  {} pipeline warning(s)", pipeline_diags.len());
                 }
                 try_update_last_emitted(&manifest_path);
             }
@@ -1137,12 +1043,7 @@ fn run_checks(
     }
 
     // Merge pipeline diagnostics into check output, respecting severity.
-    // Filter out inference failure diagnostics (RC1xxx) — they are too numerous
-    // for the check summary and have their own --dump-inference-failures flag.
-    let filtered_pipeline_diags: Vec<_> = pipeline_diagnostics
-        .iter()
-        .filter(|d| !is_inference_diagnostic(d))
-        .collect();
+    let filtered_pipeline_diags: Vec<_> = pipeline_diagnostics.iter().collect();
     if !filtered_pipeline_diags.is_empty() {
         if let Some(first) = all_outputs.first_mut() {
             for diag in filtered_pipeline_diags.iter() {
@@ -2033,11 +1934,7 @@ fn cmd_list_functions(manifest_path: &Path, filter: Option<&str>) -> Result<()> 
 // List-stubs command
 // ---------------------------------------------------------------------------
 
-fn cmd_list_stubs(
-    manifest_path: &Path,
-    filter: Option<&str>,
-    show_specializations: bool,
-) -> Result<()> {
+fn cmd_list_stubs(manifest_path: &Path, filter: Option<&str>) -> Result<()> {
     let manifest = load_manifest(manifest_path)?;
     let Some(frontend) = find_frontend(&manifest.engine) else {
         bail!("no frontend available for engine {:?}", manifest.engine);
@@ -2083,16 +1980,7 @@ fn cmd_list_stubs(
             let ret = format!("{:?}", func.sig.return_ty);
             let sig_str = format!("({params}) -> {ret}");
 
-            if show_specializations && !func.specializations.is_empty() {
-                println!(
-                    "{:<40} {:<40} [{} specializations]",
-                    func_name,
-                    sig_str,
-                    func.specializations.len()
-                );
-            } else {
-                println!("{:<40} {}", func_name, sig_str);
-            }
+            println!("{:<40} {}", func_name, sig_str);
 
             total += 1;
         }
@@ -2241,6 +2129,7 @@ fn cmd_stress(
         bail!("no frontend available for engine {:?}", manifest.engine);
     };
 
+    check_skip_passes(skip_passes)?;
     let skip_refs: Vec<&str> = skip_passes.iter().map(|s| s.as_str()).collect();
     let (pass_config, _lowering_config) = resolve_preset(preset, &skip_refs).ok_or_else(|| {
         anyhow::anyhow!("unknown preset: {preset:?} (valid: \"literal\", \"optimized\")")
@@ -2915,7 +2804,6 @@ fn main() -> Result<()> {
             dump_ir_after,
             timing,
             no_emit,
-            dump_inference_failures,
         } => {
             // Validate --dump-ir-after pass name early so the error is clear.
             if let Some(pass) = dump_ir_after.as_deref() {
@@ -2947,16 +2835,9 @@ fn main() -> Result<()> {
                 let path = resolve_target(target.as_deref(), manifest.as_deref())?;
                 let result = cmd_emit(&path, skip_passes, preset, *fixpoint, *no_emit, &debug);
                 if let Ok((_, pipeline_diags)) = &result {
-                    if *dump_inference_failures {
-                        print_inference_failure_summary(pipeline_diags);
-                    }
-                    let non_inference_diags: Vec<_> = pipeline_diags
-                        .iter()
-                        .filter(|d| !is_inference_diagnostic(d))
-                        .collect();
-                    if !non_inference_diags.is_empty() {
-                        eprintln!("{} pipeline warning(s)", non_inference_diags.len());
-                        for diag in &non_inference_diags {
+                    if !pipeline_diags.is_empty() {
+                        eprintln!("{} pipeline warning(s)", pipeline_diags.len());
+                        for diag in pipeline_diags {
                             eprintln!("  [{}] {}: {}", diag.code, diag.file, diag.message);
                         }
                     }
@@ -3040,10 +2921,9 @@ fn main() -> Result<()> {
             target,
             manifest,
             filter,
-            show_specializations,
         } => {
             let path = resolve_target(target.as_deref(), manifest.as_deref())?;
-            cmd_list_stubs(&path, filter.as_deref(), *show_specializations)
+            cmd_list_stubs(&path, filter.as_deref())
         }
     }
 }

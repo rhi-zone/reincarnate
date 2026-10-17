@@ -11,7 +11,7 @@ use super::scope::{
     is_scope_lookup, resolve_field, resolve_scope_call, resolve_scope_lookup, scope_lookup_args,
 };
 use super::stmt::rewrite_stmts;
-use super::super_hoist::subst_var_to_this_stmts;
+use super::closure_this::subst_var_to_this_stmts;
 
 pub(super) fn rewrite_exprs(exprs: Vec<JsExpr>, ctx: &FlashRewriteCtx) -> Vec<JsExpr> {
     exprs.into_iter().map(|e| rewrite_expr(e, ctx)).collect()
@@ -74,7 +74,11 @@ pub(super) fn rewrite_expr(expr: JsExpr, ctx: &FlashRewriteCtx) -> JsExpr {
                         .get(class_name.as_str())
                         .copied()
                         .map(Type::Instance)
-                        .unwrap_or(Type::Value);
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Flash class coercion `this(arg)` in `{class_name}`: no TypeId in class_type_ids for the class"
+                            )
+                        });
                     return JsExpr::Cast {
                         expr: Box::new(rest.into_iter().next().unwrap()),
                         ty,
@@ -107,118 +111,6 @@ pub(super) fn rewrite_expr(expr: JsExpr, ctx: &FlashRewriteCtx) -> JsExpr {
     {
         if let Some(result) = rewrite_system_call(system, method, args, ctx) {
             return result;
-        }
-    }
-
-    // AS3 XML/XMLList.length() is a method; TypeScript's Array.length is a property.
-    // Rewrite `expr.length()` (no args) → `expr.length` so TS2349 doesn't fire.
-    if let JsExpr::Call {
-        ref callee,
-        ref args,
-    } = expr
-    {
-        if args.is_empty() {
-            if let JsExpr::Field {
-                ref field,
-                ref object,
-            } = **callee
-            {
-                if field == "length" {
-                    let object = Box::new(rewrite_expr(*object.clone(), ctx));
-                    return JsExpr::Field {
-                        object,
-                        field: "length".to_string(),
-                    };
-                }
-            }
-        }
-    }
-
-    // AS3 `String.replace(pattern, repl)` auto-coerces `repl` to String.
-    // TypeScript's String.replace() requires `string` — wrap with String() to avoid TS2769.
-    if let JsExpr::Call {
-        ref callee,
-        ref args,
-    } = expr
-    {
-        if args.len() == 2 {
-            if let JsExpr::Field { ref field, .. } = **callee {
-                if field == "replace" {
-                    if let JsExpr::Call { callee, args } = expr {
-                        let callee_rewritten = Box::new(rewrite_expr(*callee, ctx));
-                        let mut args_iter = args.into_iter();
-                        let search = rewrite_expr(args_iter.next().unwrap(), ctx);
-                        let repl = rewrite_expr(args_iter.next().unwrap(), ctx);
-                        // Wrap replacement with String() unless already a string literal
-                        let repl = if matches!(&repl, JsExpr::Literal(Constant::String(_)))
-                            || matches!(&repl, JsExpr::Call { callee, .. } if matches!(**callee, JsExpr::Var(ref n) if n == "String"))
-                        {
-                            repl
-                        } else {
-                            JsExpr::Call {
-                                callee: Box::new(JsExpr::Var("String".to_string())),
-                                args: vec![repl],
-                            }
-                        };
-                        return JsExpr::Call {
-                            callee: callee_rewritten,
-                            args: vec![search, repl],
-                        };
-                    }
-                }
-            }
-        }
-    }
-
-    // `.apply(receiver, args_array)` — cast args_array as `any` to satisfy TS strict
-    // Function.apply() typing (TS2345: any[] not assignable to exact param tuples).
-    if let JsExpr::Call {
-        ref callee,
-        ref args,
-    } = expr
-    {
-        if args.len() == 2 {
-            if let JsExpr::Field { ref field, .. } = **callee {
-                if field == "apply" {
-                    if let JsExpr::Call { callee, args } = expr {
-                        let callee_rewritten = Box::new(rewrite_expr(*callee, ctx));
-                        let mut args_iter = args.into_iter();
-                        let receiver = rewrite_expr(args_iter.next().unwrap(), ctx);
-                        let args_array = rewrite_expr(args_iter.next().unwrap(), ctx);
-                        return JsExpr::Call {
-                            callee: callee_rewritten,
-                            args: vec![
-                                receiver,
-                                JsExpr::Cast {
-                                    expr: Box::new(args_array),
-                                    ty: Type::Value,
-                                    kind: CastKind::NullableCoerce,
-                                },
-                            ],
-                        };
-                    }
-                }
-            }
-        }
-    }
-
-    // `regex.exec(str)[i]` → `regex.exec(str)![i]` — RegExp.exec() returns
-    // RegExpExecArray | null in TypeScript; add non-null assertion when the result
-    // is immediately indexed (the source AS3 has no null check either).
-    if let JsExpr::Index { ref collection, .. } = expr {
-        if let JsExpr::Call { ref callee, .. } = **collection {
-            if let JsExpr::Field { ref field, .. } = **callee {
-                if field == "exec" {
-                    if let JsExpr::Index { collection, index } = expr {
-                        let collection = rewrite_expr(*collection, ctx);
-                        let index = rewrite_expr(*index, ctx);
-                        return JsExpr::Index {
-                            collection: Box::new(JsExpr::NonNull(Box::new(collection))),
-                            index: Box::new(index),
-                        };
-                    }
-                }
-            }
         }
     }
 
@@ -263,30 +155,6 @@ pub(super) fn rewrite_expr(expr: JsExpr, ctx: &FlashRewriteCtx) -> JsExpr {
                             field,
                         };
                     }
-                }
-            }
-            // Rewrite anyExpr.UNIQUE_STATIC_FIELD → OwnerClass.UNIQUE_STATIC_FIELD (TS2576).
-            //
-            // Skip when the object is already an appropriate class reference:
-            // - Var(owner) — already the right class
-            // - Var(name) where name is a known AS3 class or external type (e.g. another game
-            //   class that happens to have the same field name, or an external type like Sprite)
-            // - Var(name) starting with uppercase — JS globals like Math, Object, String, etc.
-            //
-            // DO apply when object is `This` — AS3 allows `this.STATIC_FIELD` in instance
-            // methods but TypeScript doesn't (TS2576); rewrite to OwnerClass.STATIC_FIELD.
-            if let Some(owner) = ctx.unique_static_fields.get(&field) {
-                let skip = match &*object {
-                    JsExpr::Var(n) if n == owner => true,
-                    JsExpr::Var(n) if ctx.known_classes.contains(n.as_str()) => true,
-                    JsExpr::Var(n) if n.starts_with(|c: char| c.is_uppercase()) => true,
-                    _ => false,
-                };
-                if !skip {
-                    return JsExpr::Field {
-                        object: Box::new(JsExpr::Var(owner.clone())),
-                        field,
-                    };
                 }
             }
             JsExpr::Field { object, field }
@@ -356,12 +224,6 @@ pub(super) fn rewrite_expr(expr: JsExpr, ctx: &FlashRewriteCtx) -> JsExpr {
             ty,
             use_instanceof,
         } => {
-            // Disambiguate Instance type names using class_type_ids so that
-            // `isType(x, GooArmor)` becomes `isType(x, Armors_GooArmor)` when two
-            // classes share the same short name.
-            // The ts_name is stored as an alias in class_type_ids — the TypeId
-            // carries the disambiguated name through to print time via MODULE_TYPES.
-            // Instance(TypeId) — name resolution happens at print time via MODULE_TYPES
             JsExpr::TypeCheck {
                 expr: Box::new(rewrite_expr(*inner, ctx)),
                 ty,
@@ -562,11 +424,9 @@ pub(super) fn rewrite_system_call(
                     infer_param_types: false,
                 });
             }
-            // Fallback: non-compiled closure → this.$closureN
-            return Some(JsExpr::Field {
-                object: Box::new(JsExpr::This),
-                field: short.to_string(),
-            });
+            panic!(
+                "Flash.Object.newFunction(\"{name}\"): no compiled closure body in closure_bodies for `{short}`"
+            );
         }
     }
 
@@ -584,35 +444,21 @@ pub(super) fn rewrite_system_call(
         if rest.is_empty() && matches!(&callee, JsExpr::Var(name) if name == "Object") {
             return Some(JsExpr::ObjectInit(Vec::new()));
         }
-        // Only inject this._shims for user-defined classes (those in the SWF module).
-        // Native JS and Flash runtime classes (Error, Array, Event, Font, etc.) don't
-        // accept _shims and will produce TS2554 if it is passed.
-        // Unknown callees (computed index, `new this()`) are treated as user classes —
-        // they always refer to SWF-defined symbols (e.g. embedded frame classes, singletons).
+        // Inject this._shims only for user-defined classes (those in the SWF module).
+        // Native JS and Flash runtime classes don't accept _shims.
         let is_user_class = match &callee {
             JsExpr::Var(name) => ctx.class_names.values().any(|s| s == name),
-            // Unknown callee: constructed from an array index or `this` reference.
-            // These always refer to user-defined classes — embedded frame symbols or
-            // the current class itself (singleton `getInstance()` pattern).
-            // In instance context: inject this._shims.
-            // In static context: inject null as any (placeholder — no this available).
-            JsExpr::Index { .. } | JsExpr::This => true,
-            _ => false,
+            JsExpr::This => true,
+            other => panic!(
+                "Flash.Object.construct: cannot tell whether callee {other:?} is a user class (needs _shims) or a runtime class"
+            ),
         };
-        // Inject this._shims as first arg so the new instance inherits the
-        // current game's shim set.
-        // In static context (no `this`), inject `null as any` as a shims placeholder.
-        // Static factory methods (e.g. ConsumableLib.mk, StatusAffects.mk) create
-        // data-class instances during cinit; those objects typically never call
-        // shim-dependent methods at runtime, so null is safe.
         let mut new_args = if !is_user_class {
             vec![]
         } else if ctx.is_static || ctx.is_cinit {
-            vec![JsExpr::Cast {
-                expr: Box::new(JsExpr::Literal(Constant::Null)),
-                ty: Type::Value,
-                kind: CastKind::NullableCoerce,
-            }]
+            panic!(
+                "Flash.Object.construct of user class {callee:?} in a static/cinit context: no `this._shims` is available to pass"
+            );
         } else {
             vec![JsExpr::Field {
                 object: Box::new(JsExpr::This),
@@ -620,21 +466,10 @@ pub(super) fn rewrite_system_call(
             }]
         };
         new_args.extend(rest);
-        let new_expr = JsExpr::New {
-            callee: Box::new(callee.clone()),
+        return Some(JsExpr::New {
+            callee: Box::new(callee),
             args: new_args,
-        };
-        // AS3 XML/XMLList have implicit string coercion (toString() on assignment).
-        // TypeScript's XML class has no such coercion; wrap with `as any` so the
-        // constructed value is assignable to string-typed fields (avoids TS2322).
-        if matches!(&callee, JsExpr::Var(n) if matches!(n.as_str(), "XML" | "XMLList")) {
-            return Some(JsExpr::Cast {
-                expr: Box::new(new_expr),
-                ty: Type::Value,
-                kind: CastKind::NullableCoerce,
-            });
-        }
-        return Some(new_expr);
+        });
     }
 
     // findPropStrict/findProperty → scope resolution
@@ -648,8 +483,9 @@ pub(super) fn rewrite_system_call(
                 }
             }
             super::context::ScopeResolution::ScopeLookup => {
-                // Standalone scope lookup — emit empty var (will be filtered at stmt level).
-                JsExpr::Var(String::new())
+                panic!(
+                    "Flash.Scope.{method}({args:?}): scope lookup used as a value but not resolved to an ancestor class"
+                );
             }
         });
     }

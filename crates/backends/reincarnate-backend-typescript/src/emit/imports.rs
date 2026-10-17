@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use reincarnate_core::entity::PrimaryMap;
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::func::FuncId;
 use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{CastKind, ExternalImport, Function, Module, Op, Type, TypeId};
@@ -88,7 +89,7 @@ pub(super) fn emit_runtime_imports(
     runtime_config: Option<&RuntimeConfig>,
     engine: EngineKind,
     stateful_system_aliases: &mut BTreeMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     let all_funcs = || module.functions.iter().map(|(_id, f)| f);
     let func_names: HashMap<FuncId, String> = module
         .functions
@@ -96,9 +97,10 @@ pub(super) fn emit_runtime_imports(
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
     let systems = collect_system_names_from_funcs(all_funcs(), None);
-    emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases);
-    let calls = collect_call_names_from_funcs(all_funcs(), engine, None, &func_names);
+    emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases)?;
+    let calls = collect_call_names_from_funcs(all_funcs(), engine, &func_names);
     emit_function_imports_with_prefix(&calls, out, ".", runtime_config, module);
+    Ok(())
 }
 
 /// Emit runtime imports for files inside a module directory.
@@ -112,7 +114,7 @@ pub(super) fn emit_runtime_imports_for(
     depth: usize,
     runtime_config: Option<&RuntimeConfig>,
     stateful_system_aliases: &mut BTreeMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     let prefix = "../".repeat(depth + 1);
     let prefix = prefix.trim_end_matches('/');
     emit_runtime_imports_with_prefix(
@@ -121,7 +123,7 @@ pub(super) fn emit_runtime_imports_for(
         prefix,
         runtime_config,
         stateful_system_aliases,
-    );
+    )
 }
 
 pub(super) fn emit_runtime_imports_with_prefix(
@@ -130,9 +132,9 @@ pub(super) fn emit_runtime_imports_with_prefix(
     prefix: &str,
     runtime_config: Option<&RuntimeConfig>,
     stateful_system_aliases: &mut BTreeMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     if systems.is_empty() {
-        return;
+        return Ok(());
     }
     let known: BTreeSet<&str> = SYSTEM_NAMES.iter().copied().collect();
     let mut generic: Vec<&str> = Vec::new();
@@ -156,13 +158,9 @@ pub(super) fn emit_runtime_imports_with_prefix(
                     .push(sanitize_ident(sys));
             }
         } else {
-            // Fallback: derive module path from system name.
-            let module = sys
-                .split('.')
-                .next_back()
-                .unwrap_or(sys)
-                .to_ascii_lowercase();
-            by_mod.entry(module).or_default().push(sanitize_ident(sys));
+            return Err(CoreError::Project(format!(
+                "system `{sys}` is not a generic runtime system and has no entry in the runtime config's `system_modules`"
+            )));
         }
     }
     if !generic.is_empty() {
@@ -184,6 +182,7 @@ pub(super) fn emit_runtime_imports_with_prefix(
     if !generic.is_empty() || !by_mod.is_empty() {
         out.push('\n');
     }
+    Ok(())
 }
 
 /// Remove `import * as NAME from "...";` lines where `NAME.` never appears
@@ -242,16 +241,9 @@ pub(super) fn strip_unused_namespace_imports(out: &mut String) {
 /// Collect all direct `Call` function names from a set of IR functions,
 /// plus any bare function names introduced by engine-specific rewrites
 /// or backend cast printing (e.g. `int(x)` from `Coerce + Int(32)`).
-///
-/// `intrinsic_calls`: optional map from intrinsic call names (e.g.
-/// `"GameMaker.Instance.getField"`) to their `(system, method)` pairs.
-/// When provided, intrinsic names are excluded from the free-function import
-/// set (they lower to `Expr::SystemCall`, not free-function calls), and any
-/// secondary names introduced by the engine rewrite pass are added instead.
 pub(super) fn collect_call_names_from_funcs<'a>(
     funcs: impl Iterator<Item = &'a Function>,
     engine: EngineKind,
-    intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
     func_names: &HashMap<FuncId, String>,
 ) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
@@ -261,49 +253,11 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 Op::Call {
                     func: callee_fid, ..
                 } => {
-                    // If this is a registered intrinsic (Flash/Twine), emit the names
-                    // that the rewrite pass will introduce rather than the intrinsic
-                    // name itself (which lowered to Expr::SystemCall before Phase 2).
-                    let lookup = intrinsic_calls.and_then(|m| m.get(callee_fid));
-                    if let Some((system, method)) = lookup {
-                        if engine == EngineKind::GameMaker {
-                            for introduced in
-                                crate::rewrites::gamemaker::rewrite_introduced_calls(system, method)
-                            {
-                                used.insert((*introduced).to_string());
-                            }
-                        }
-                        continue;
-                    }
                     // Sanitize the raw IR name (e.g. `@@SetStatic@@` → `__SetStatic__`)
                     // so it matches the sanitized names stored in runtime.json.
                     let fname = func_names.get(callee_fid).map(|s| s.as_str()).unwrap_or("");
                     if !fname.is_empty() {
-                        // GML plain-call syscalls (Phase 2+): dotted names like
-                        // "GameMaker.Instance.getField" are rewritten by the GML rewrite
-                        // pass — collect the introduced names instead of the dotted name.
-                        if engine == EngineKind::GameMaker && fname.starts_with("GameMaker.") {
-                            for introduced in
-                                crate::rewrites::gamemaker::rewrite_introduced_calls_by_name(fname)
-                            {
-                                used.insert((*introduced).to_string());
-                            }
-                            continue;
-                        }
                         used.insert(sanitize_ident(fname));
-                        if engine == EngineKind::GameMaker {
-                            for introduced in
-                                crate::rewrites::gamemaker::rewrite_introduced_direct_calls(fname)
-                            {
-                                used.insert((*introduced).to_string());
-                            }
-                        }
-                    }
-                }
-                Op::SystemCall { system, method, .. } if engine == EngineKind::GameMaker => {
-                    for name in crate::rewrites::gamemaker::rewrite_introduced_calls(system, method)
-                    {
-                        used.insert((*name).to_string());
                     }
                 }
                 Op::SystemCall { system, method, .. } if engine == EngineKind::Twine => {
@@ -317,13 +271,6 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 // `anon_N_...`) at print time; sanitize here too so runtime.json lookup works.
                 Op::GlobalRef(name) => {
                     used.insert(sanitize_ident(name));
-                    if engine == EngineKind::GameMaker {
-                        for introduced in
-                            crate::rewrites::gamemaker::rewrite_introduced_direct_calls(name)
-                        {
-                            used.insert((*introduced).to_string());
-                        }
-                    }
                 }
                 // A closure reference used as a value (e.g. a GMS2.3+
                 // constructor reference threaded through `@@NewGMLObject@@` —
@@ -525,7 +472,6 @@ pub(super) fn collect_class_references(
     static_method_owners: &HashMap<String, String>,
     static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
-    unique_static_field_map: &HashMap<String, String>,
     engine: EngineKind,
     self_ts_name: &str,
 ) -> RefSets {
@@ -631,7 +577,6 @@ pub(super) fn collect_class_references(
             static_method_owners,
             static_field_owners,
             global_names,
-            unique_static_field_map,
             &module.object_names,
             engine,
             None,
@@ -660,7 +605,6 @@ pub(super) fn collect_type_refs_from_function(
     static_method_owners: &HashMap<String, String>,
     static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
-    unique_static_field_map: &HashMap<String, String>,
     object_names: &[String],
     engine: EngineKind,
     intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
@@ -822,20 +766,6 @@ pub(super) fn collect_type_refs_from_function(
                             refs.ext_value_refs.insert(field.to_string());
                         } else {
                             warn_unmapped_reference(field);
-                        }
-                    }
-                }
-                // Flash: if this field access will be rewritten to OwnerClass.FIELD by the
-                // unique_static_fields rewrite, register OwnerClass as a value import.
-                // Field names may be qualified (e.g. "classes.Parser:Parser::haltOnErrors"),
-                // but the map is keyed by short name — strip the namespace prefix first.
-                if engine == EngineKind::Flash {
-                    let short_field = field.rsplit("::").next().unwrap_or(field.as_str());
-                    if let Some(owner) = unique_static_field_map.get(short_field) {
-                        if owner != self_name {
-                            if let Some(entry) = registry.lookup(owner) {
-                                refs.value_refs.insert(entry.short_name.clone());
-                            }
                         }
                     }
                 }
@@ -1570,14 +1500,12 @@ pub(super) fn emit_intra_imports(
     static_method_owners: &HashMap<String, String>,
     static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
-    unique_static_field_map: &HashMap<String, String>,
     mutable_global_names: &HashSet<String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
     short_to_qualified: &HashMap<String, String>,
     depth: usize,
     engine: EngineKind,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     self_ts_name: &str,
     out: &mut String,
 ) -> HashSet<String> {
@@ -1589,7 +1517,6 @@ pub(super) fn emit_intra_imports(
         static_method_owners,
         static_field_owners,
         global_names,
-        unique_static_field_map,
         engine,
         self_ts_name,
     );
@@ -1682,21 +1609,6 @@ pub(super) fn emit_intra_imports(
             "import {{ {} }} from \"{globals_path}\";",
             import_names.join(", ")
         );
-        // GameMaker constant-key global accesses use `(_rt.global as GameGlobalState).field`.
-        // Import the type so the cast is in scope. `has_globals` already gates this
-        // to exactly the files that reference global state — idempotent per file.
-        if game_global_state_type_id.is_some() {
-            let global_state_path = if depth == 0 {
-                "./_global_state".to_string()
-            } else {
-                let prefix = "../".repeat(depth);
-                format!("{}_global_state", prefix)
-            };
-            let _ = writeln!(
-                out,
-                "import type {{ GameGlobalState }} from \"{global_state_path}\";",
-            );
-        }
     }
     out.push('\n');
     late_bound

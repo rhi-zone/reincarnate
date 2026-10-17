@@ -227,7 +227,11 @@ pub(super) fn resolve_scope_call(
                     .get(name.as_str())
                     .copied()
                     .map(Type::Instance)
-                    .unwrap_or(Type::Value);
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Flash class coercion `{name}(arg)`: no TypeId in class_type_ids for known class `{name}`"
+                        )
+                    });
                 return JsExpr::Cast {
                     expr: Box::new(rest_args.into_iter().next().unwrap()),
                     ty,

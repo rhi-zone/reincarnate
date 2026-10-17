@@ -1,14 +1,13 @@
 //! Twine-specific JsExpr → JsExpr rewrite pass.
 //!
 //! Shared tree traversal dispatches to engine-specific sub-modules:
-//! - `harlowe` — Harlowe.H method call rewrites (passthrough — lowered in core)
+//! - `engine` — Harlowe.Engine dispatch-string resolution
 //! - `sugarcube` — SugarCube.Engine native JS construct rewrites
 //!
 //! All other SystemCalls pass through to runtime modules via the printer's
 //! `SystemCall` fallback + auto-import machinery.
 
 mod engine;
-mod harlowe;
 mod sugarcube;
 
 use std::collections::HashMap;
@@ -19,9 +18,7 @@ use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 /// if any. Used by import generation to emit the correct imports before
 /// the rewrite pass runs.
 pub fn rewrite_introduced_calls(system: &str, method: &str) -> &'static [&'static str] {
-    if system == "Harlowe.H" {
-        harlowe::rewrite_introduced_calls(method)
-    } else if system == "Harlowe.Engine" {
+    if system == "Harlowe.Engine" {
         engine::rewrite_introduced_calls(method)
     } else if system == "SugarCube.Engine" {
         sugarcube::rewrite_introduced_calls(method)
@@ -243,9 +240,6 @@ fn try_rewrite_system_call(
     args: &mut Vec<JsExpr>,
     closures: &HashMap<String, JsFunction>,
 ) -> Option<JsExpr> {
-    if system == "Harlowe.H" {
-        return harlowe::try_rewrite(method, args);
-    }
     if system == "Harlowe.Engine" {
         return engine::try_rewrite(method, args, closures);
     }

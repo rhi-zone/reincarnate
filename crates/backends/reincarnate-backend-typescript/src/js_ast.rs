@@ -186,14 +186,9 @@ pub enum JsExpr {
         has_rest_param: bool,
         /// Optional type assertion: `(arrow) as <cast_as>`.
         cast_as: Option<String>,
-        /// When true, omit `: any` annotations so TypeScript can infer
-        /// param types contextually from the call site.  Only applicable
-        /// when a param's IR type is `Unknown`; non-Unknown types are
-        /// always printed regardless of this flag.
-        ///
-        /// This is a TS-backend display optimization only.  Correctness
-        /// lives in the IR `FunctionSig` — this flag never changes what type
-        /// a value actually has, only whether the TS printer emits `: any`.
+        /// When true, omit the annotation of `Type::Value` params so TypeScript
+        /// can infer param types contextually from the call site.  Non-`Value`
+        /// types are always printed regardless of this flag.
         infer_param_types: bool,
     },
 
@@ -310,10 +305,4 @@ pub struct JsFunction {
     /// `num_capture_params` entries in `params`).  Empty when there are
     /// no captures.
     pub capture_modes: Vec<reincarnate_core::ir::CaptureMode>,
-    /// TypeScript overload signatures for polymorphic `_any` builtins.
-    ///
-    /// Each entry is `(param_types, return_type)` for one typed specialization.
-    /// Param names come from the implementation's `params` list.
-    /// Populated from `Function::specializations` during emission.
-    pub overloads: Vec<(Vec<Type>, Type)>,
 }

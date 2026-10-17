@@ -70,7 +70,6 @@ pub fn lower_function(ast: &AstFunction, ctx: &LowerCtx) -> JsFunction {
         has_rest_param: ast.has_rest_param,
         num_capture_params: ast.num_capture_params,
         capture_modes: ast.capture_modes.clone(),
-        overloads: vec![],
     }
 }
 
@@ -603,7 +602,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         }
         "string_repeat_str" => Some(method_call(0, "repeat", &[1], args, ctx)),
         "string_replace_first_str" => Some(method_call(0, "replace", &[1, 2], args, ctx)),
-        "string_trim_str" => Some(method_call(0, "trim", &[], args, ctx)),
 
         // --- Array operations ---
         "array_length_arr" => Some(JsExpr::Field {

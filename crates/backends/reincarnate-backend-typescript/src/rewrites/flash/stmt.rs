@@ -92,16 +92,7 @@ pub(super) fn rewrite_stmt(stmt: JsStmt, ctx: &FlashRewriteCtx) -> Option<JsStmt
             value: rewrite_expr(value, ctx),
         },
 
-        JsStmt::Expr(expr) => {
-            let rewritten = rewrite_expr(expr, ctx);
-            // Skip empty var references (standalone scope lookups that resolved to nothing).
-            if let JsExpr::Var(ref name) = rewritten {
-                if name.is_empty() {
-                    return None;
-                }
-            }
-            JsStmt::Expr(rewritten)
-        }
+        JsStmt::Expr(expr) => JsStmt::Expr(rewrite_expr(expr, ctx)),
 
         JsStmt::If {
             cond,

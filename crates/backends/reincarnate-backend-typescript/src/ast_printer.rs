@@ -23,12 +23,6 @@ thread_local! {
     /// `noImplicitReturns` in non-void functions (AS3 `returnvoid` in typed functions).
     static BARE_RETURN_UNDEFINED: Cell<bool> = const { Cell::new(false) };
 
-    /// When true, `null` literals in value positions are printed as `null!` to
-    /// satisfy `strictNullChecks`.  In AS3, null is valid for any reference type;
-    /// `null!` (type: `never`, assignable to everything) preserves runtime behavior.
-    /// Comparison operands use `print_expr_operand` which bypasses this.
-    pub(crate) static NULL_ASSERT: Cell<bool> = const { Cell::new(false) };
-
     /// Pointer to the current `module_types` map, set around each call to
     /// `print_function` / `print_class_method`.  All internal helpers use
     /// `print_type` (which reads this) instead of calling `ts_type` directly,
@@ -61,32 +55,34 @@ fn print_type(ty: &Type) -> String {
 fn print_type_id(id: TypeId) -> String {
     MODULE_TYPES.with(|cell| {
         let ptr = cell.get();
-        if ptr.is_null() {
-            "unknown".into()
-        } else {
-            let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-            ts_type_id(id, module_types)
-        }
+        assert!(
+            !ptr.is_null(),
+            "print_type_id: Instance({id:?}) printed with no module_types set"
+        );
+        let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
+        ts_type_id(id, module_types)
     })
 }
 
 /// Return the short (unqualified) TypeScript name for an `Instance(id)` type.
 ///
-/// Uses the `MODULE_TYPES` thread-local set during printing. Returns `"unknown"` if
-/// the thread-local is not set or the id is not found.
+/// Uses the `MODULE_TYPES` thread-local set during printing.
+///
+/// # Panics
+/// Panics if the thread-local is not set or the id does not resolve to a named type.
 pub fn instance_type_short_name(id: TypeId) -> String {
     MODULE_TYPES.with(|cell| {
         let ptr = cell.get();
-        if ptr.is_null() {
-            return "unknown".into();
-        }
+        assert!(
+            !ptr.is_null(),
+            "instance_type_short_name: Instance({id:?}) resolved with no module_types set"
+        );
         let module_types: &PrimaryMap<TypeId, TypeDecl> = unsafe { &*ptr };
-        if let Some(decl) = module_types.get(id) {
-            if let Some(name) = decl.name() {
-                return name.rsplit("::").next().unwrap_or(name).to_string();
-            }
-        }
-        "unknown".into()
+        let name = module_types
+            .get(id)
+            .and_then(|decl| decl.name())
+            .unwrap_or_else(|| panic!("instance_type_short_name: {id:?} is not a named type"));
+        name.rsplit("::").next().unwrap_or(name).to_string()
     })
 }
 
@@ -126,8 +122,7 @@ fn unwrap_coerce<'a>(expr: &'a JsExpr, target_ty: &Type) -> &'a JsExpr {
 
 /// Returns `true` if the last statement in a block is a terminal statement
 /// (return, throw, break, continue, or an if/else where both branches terminate).
-/// Used to decide whether to append a synthetic `return 0 as any;` to avoid
-/// TS2366 "Function lacks ending return statement".
+/// Used to decide whether a `switch` case needs a trailing `break;`.
 pub(crate) fn ends_with_terminal(stmts: &[JsStmt]) -> bool {
     match stmts.last() {
         Some(JsStmt::Return(_)) | Some(JsStmt::Throw(_)) => true,
@@ -159,8 +154,6 @@ pub(crate) fn ends_with_terminal(stmts: &[JsStmt]) -> bool {
         }
         // An infinite loop (`while (true)`) is terminal if its body contains no top-level
         // `break` — i.e. there is no way to fall through to the code below it.
-        // (TypeScript itself will report TS7027 for code after such a loop, which is why
-        // we must not append a synthetic `return 0 as any;` in that case.)
         Some(JsStmt::Loop { body }) => !loop_body_has_break(body),
         _ => false,
     }
@@ -193,22 +186,6 @@ fn loop_body_has_break(stmts: &[JsStmt]) -> bool {
         }
     }
     false
-}
-
-/// Returns the GML implicit return literal for a given return type, or `None`
-/// if no synthetic return is needed (void, any, or types where TypeScript
-/// doesn't require all paths to return).
-///
-/// GML implicitly returns 0 when a function exits without a `return` statement.
-/// The zero value is type-appropriate: `0` for numbers, `false` for booleans.
-/// Unknown (`unknown`) return types are excluded — TypeScript doesn't enforce
-/// complete returns for `unknown`, so no synthetic return is needed.
-fn implicit_gml_return(ty: &Type) -> Option<&'static str> {
-    match ty {
-        Type::Int(_) | Type::UInt(_) | Type::Float(_) => Some("0"),
-        Type::Bool => Some("false"),
-        _ => None,
-    }
 }
 
 /// Returns `true` if the statement list contains a bare `return;` (no value).
@@ -292,22 +269,6 @@ pub fn print_function(
     let star = if js.is_generator { "*" } else { "" };
     let sanitized_name = sanitize_ident(&js.name);
 
-    // Emit TypeScript overload signatures before the implementation.
-    for (param_types, ret_ty) in &js.overloads {
-        let overload_params: Vec<String> = js
-            .params
-            .iter()
-            .zip(param_types.iter())
-            .map(|((name, _), ty)| format!("{}: {}", sanitize_ident(name), print_type(ty)))
-            .collect();
-        let _ = writeln!(
-            out,
-            "{vis}function {sanitized_name}({}): {};",
-            overload_params.join(", "),
-            print_type(ret_ty),
-        );
-    }
-
     let params = print_params(&js.params, &js.param_defaults, js.has_rest_param, false);
     let (ret_ty, bare_undefined) = effective_return_type(js);
 
@@ -323,16 +284,6 @@ pub fn print_function(
     BARE_RETURN_UNDEFINED.set(bare_undefined);
     print_stmts(&js.body, out, "  ");
     BARE_RETURN_UNDEFINED.set(false);
-
-    // GML functions implicitly return 0 when no explicit return is reached.
-    // Emit a synthetic return to suppress TS2366 for concrete return types.
-    // Unknown return types don't need this — TypeScript doesn't require
-    // all paths to return for `unknown`-typed functions.
-    if let Some(implicit) = implicit_gml_return(&js.return_ty) {
-        if !ends_with_terminal(&js.body) {
-            let _ = writeln!(out, "  return {implicit};");
-        }
-    }
 
     let _ = writeln!(out, "}}\n");
     MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
@@ -424,18 +375,6 @@ pub fn print_class_method(
     print_stmts(&js.body, out, indent);
     BARE_RETURN_UNDEFINED.set(false);
 
-    // GML methods implicitly return 0 when no explicit return is reached.
-    // Emit a synthetic return to suppress TS2366 for concrete return types.
-    if let Some(implicit) = implicit_gml_return(&js.return_ty) {
-        if !matches!(
-            js.method_kind,
-            MethodKind::Constructor | MethodKind::Setter | MethodKind::Getter
-        ) && !ends_with_terminal(&js.body)
-        {
-            let _ = writeln!(out, "{indent}return {implicit};");
-        }
-    }
-
     let _ = writeln!(out, "  }}");
     MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
 }
@@ -460,38 +399,8 @@ fn print_params(
                 .and_then(|d| d.as_ref())
                 .map(|c| format!(" = {}", emit_constant(c)))
                 .unwrap_or_default();
-            // When infer_dynamic is set and the type is Unknown, omit the annotation so
+            // When infer_dynamic is set and the type is Value, omit the annotation so
             // TypeScript can contextually infer the type from the call site.
-            // When the default constant's TypeScript type is incompatible with the declared
-            // param type, widen the annotation to `unknown`.  This arises when type inference
-            // narrows a param (e.g. to `number` from callers) but the actual default is a
-            // different type (e.g. `false` for a bool default, or `0.0` for GML's missing-arg
-            // sentinel on a GMLObject-typed param).
-            let default_mismatches_type = defaults
-                .get(i)
-                .and_then(|d| d.as_ref())
-                .map(|c| {
-                    !matches!(
-                        (c, ty),
-                        // Bool default is compatible with Bool type
-                        (Constant::Bool(_), Type::Bool)
-                        // Numeric default is compatible with numeric types
-                        | (Constant::Float(_) | Constant::Int(_) | Constant::UInt(_),
-                           Type::Int(_) | Type::UInt(_) | Type::Float(_))
-                        // String default is compatible with String type
-                        | (Constant::String(_), Type::String)
-                        // Null is compatible with Option or Unknown
-                        | (Constant::Null, Type::Option(_) | Type::Value)
-                        // Any default is compatible with Unknown
-                        | (_, Type::Value)
-                    )
-                })
-                .unwrap_or(false);
-            let effective_ty = if default_mismatches_type {
-                &Type::Value
-            } else {
-                ty
-            };
             let is_rest = has_rest_param && i == params.len() - 1;
             if infer_dynamic && matches!(ty, Type::Value) {
                 format!("{prefix}{}{default_suffix}", sanitize_ident(name))
@@ -499,8 +408,8 @@ fn print_params(
                 // Rest parameters must be array types: `...args: T[]`.
                 // Wrap the effective type in `[]` unless it is already an array.
                 // TS/JS forbid a default value on a rest parameter — suppress it.
-                let rest_ty = match effective_ty {
-                    Type::Array(_) => print_type(effective_ty),
+                let rest_ty = match ty {
+                    Type::Array(_) => print_type(ty),
                     other => format!("{}[]", print_type(other)),
                 };
                 format!("{prefix}{}: {}", sanitize_ident(name), rest_ty)
@@ -508,7 +417,7 @@ fn print_params(
                 format!(
                     "{prefix}{}: {}{default_suffix}",
                     sanitize_ident(name),
-                    print_type(effective_ty)
+                    print_type(ty)
                 )
             }
         })
@@ -585,18 +494,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             let name_str = sanitize_ident(name);
             match (ty, init) {
                 (Some(ty), Some(init)) => {
-                    // Null literal init with non-nullable type: widen to `T | null`
-                    // so `strictNullChecks` accepts the assignment.
-                    // When NULL_ASSERT is active, null prints as `null!` (type `never`)
-                    // which is assignable to any type — no widening needed.
-                    let is_null_init = matches!(init, JsExpr::Literal(Constant::Null))
-                        && !matches!(ty, Type::Value | Type::Option(_))
-                        && !NULL_ASSERT.get();
-                    let type_str = if is_null_init {
-                        format!("{} | null", print_type(ty))
-                    } else {
-                        print_type(ty)
-                    };
+                    let type_str = print_type(ty);
                     // Cast to the same type: strip TS assertion forms and use type
                     // annotation. Keep function-call forms (asType, Number, int, etc.).
                     if let JsExpr::Cast {
@@ -639,14 +537,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                     );
                 }
                 (Some(ty), None) => {
-                    // Use definite-assignment assertion (`!`) on `let` declarations without
-                    // an initializer. GML variables are declared at function scope and may
-                    // be assigned only in some branches; TypeScript's control-flow analysis
-                    // is too strict for these patterns and flags TS2454 ("used before
-                    // assigned"). The `!` tells TypeScript to trust that the variable will
-                    // be assigned before any read on every live path.
-                    let bang = if *mutable { "!" } else { "" };
-                    let _ = writeln!(out, "{indent}{kw} {name_str}{bang}: {};", print_type(ty));
+                    let _ = writeln!(out, "{indent}{kw} {name_str}: {};", print_type(ty));
                 }
                 (None, Some(init)) => {
                     // Cast → determine if the cast form is a TS assertion (strippable
@@ -680,40 +571,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
                             );
                         }
                     } else {
-                        // Empty array `[]` or empty object `{}` with no explicit type
-                        // annotation would cause TypeScript to infer `any[]` (TS7034) or
-                        // `{}` with no index signature (TS7053 when string-indexed later).
-                        // Annotate conservatively so the types are explicit.
-                        let annotation = match init {
-                            // Annotate unannotated array literals as `unknown[]`.
-                            // Without an explicit type annotation TypeScript may infer a
-                            // narrow union (e.g. `(number | boolean)[]`) or `never[]`.
-                            // `unknown[]` is the correct honest annotation when the IR type
-                            // is missing — it surfaces real inference gaps rather than
-                            // suppressing them with `any[]` (Law 4 violation).
-                            // Flash/AS3 `any[]` is handled by the IR type path
-                            // (Array(Dynamic) → flash_ts_type → "any").
-                            JsExpr::ArrayInit(_) => Some("unknown[]"),
-                            // Any object literal without an explicit type annotation is
-                            // treated as a dynamic map. TypeScript would otherwise infer
-                            // a narrow structural type (`{}` or `{ k: T; ... }`) with no
-                            // index signature, causing TS7053 when the object is later
-                            // accessed with a dynamic or `any`-typed key.
-                            JsExpr::ObjectInit(_) | JsExpr::Activation => {
-                                Some("Record<string, any>")
-                            }
-                            _ => None,
-                        };
-                        if let Some(ann) = annotation {
-                            let _ = writeln!(
-                                out,
-                                "{indent}{kw} {name_str}: {ann} = {};",
-                                print_expr(init),
-                            );
-                        } else {
-                            let _ =
-                                writeln!(out, "{indent}{kw} {name_str} = {};", print_expr(init),);
-                        }
+                        let _ = writeln!(out, "{indent}{kw} {name_str} = {};", print_expr(init));
                     }
                 }
                 (None, None) => {
@@ -724,15 +582,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
 
         JsStmt::Assign { target, value } => {
             let tgt = print_expr(target);
-            // Any object literal assigned to an untyped variable causes TypeScript to
-            // infer a narrow structural type (`{}` or `{ k: T; ... }`), which has no
-            // index signature. Subsequent dynamic-key access then fails with TS7053.
-            // Cast to Record<string, any> to match the VarDecl treatment.
-            let val = if matches!(value, JsExpr::ObjectInit(_)) {
-                format!("{} as Record<string, any>", print_expr(value))
-            } else {
-                print_expr(value)
-            };
+            let val = print_expr(value);
             if tgt.starts_with('{') {
                 let _ = writeln!(out, "{indent}({tgt}) = {val};");
             } else {
@@ -752,8 +602,6 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
         }
 
         JsStmt::Expr(expr) => {
-            // For a standalone SystemCall statement the result is discarded —
-            // no `as any` cast is needed (see `print_expr` for inline uses).
             let s = if let JsExpr::SystemCall {
                 system,
                 method,
@@ -848,20 +696,13 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
         JsStmt::ForOf {
             binding,
             declare,
-            binding_ty,
             iterable,
             body,
+            ..
         } => {
             let inner = format!("{indent}  ");
             let decl = if *declare { "const " } else { "" };
-            // TypeScript doesn't allow type annotations on for-of bindings
-            // (TS2483), so when the binding is typed Unknown (AVM2 for-each-in)
-            // we cast the iterable to `any[]` instead.
-            let iterable_str = if matches!(binding_ty, Some(Type::Value)) {
-                format!("({} as any[])", print_expr(iterable))
-            } else {
-                print_expr(iterable)
-            };
+            let iterable_str = print_expr(iterable);
             let _ = writeln!(
                 out,
                 "{indent}for ({decl}{} of {iterable_str}) {{",
@@ -920,15 +761,7 @@ fn print_stmt(stmt: &JsStmt, out: &mut String, indent: &str) {
             cases,
             default_body,
         } => {
-            // Use `as any` only when the discriminant is a literal constant —
-            // constant folding can produce e.g. `switch (0.0) { case 1: ... }`
-            // where the case types don't match the discriminant type.
-            let cast = if matches!(value, JsExpr::Literal(_)) {
-                " as any"
-            } else {
-                ""
-            };
-            let _ = writeln!(out, "{indent}switch ({}{}) {{", print_expr(value), cast);
+            let _ = writeln!(out, "{indent}switch ({}) {{", print_expr(value));
             let case_indent = format!("{indent}  ");
             for (case_expr, case_stmts) in cases {
                 let _ = writeln!(out, "{indent}  case {}:", print_expr(case_expr));
@@ -1009,18 +842,7 @@ fn print_for_update(stmt: &JsStmt) -> Option<String> {
 
 fn print_expr(expr: &JsExpr) -> String {
     match expr {
-        JsExpr::Literal(c) => {
-            let s = emit_constant(c);
-            // In NULL_ASSERT mode, wrap `null` as `null!` so it's assignable to any
-            // non-null type under strictNullChecks.  Comparison operands go through
-            // `print_expr_operand` which calls `emit_constant` directly for literals,
-            // bypassing this branch.
-            if matches!(c, Constant::Null) && NULL_ASSERT.get() {
-                format!("{s}!")
-            } else {
-                s
-            }
-        }
+        JsExpr::Literal(c) => emit_constant(c),
 
         JsExpr::Var(name) => sanitize_ident(name),
 
@@ -1056,17 +878,11 @@ fn print_expr(expr: &JsExpr) -> String {
             } else {
                 cmp_str(*kind)
             };
-            // Suppress NULL_ASSERT for comparison operands — `x === null!` would
-            // give TS2367 "no overlap" since `null!` is type `never`.
-            let saved = NULL_ASSERT.get();
-            NULL_ASSERT.set(false);
-            let result = format!(
+            format!(
                 "{} {op_str} {}",
                 print_expr_operand(lhs),
                 print_expr_operand(rhs),
-            );
-            NULL_ASSERT.set(saved);
-            result
+            )
         }
 
         JsExpr::LooseEq { lhs, rhs } => {
@@ -1077,16 +893,7 @@ fn print_expr(expr: &JsExpr) -> String {
         }
 
         JsExpr::Field { object, field } => {
-            // Activation objects and empty object literals have no index signature;
-            // accessing dynamic properties on them causes TS2339. Cast to
-            // Record<string, any> so the access type-checks.
-            let is_bare_obj = matches!(object.as_ref(), JsExpr::Activation)
-                || matches!(object.as_ref(), JsExpr::ObjectInit(p) if p.is_empty());
-            let obj_str = if is_bare_obj {
-                "({} as Record<string, any>)".to_string()
-            } else {
-                print_expr_operand(object)
-            };
+            let obj_str = print_expr_operand(object);
             if is_valid_js_ident(field) {
                 format!("{obj_str}.{field}")
             } else {
@@ -1095,15 +902,7 @@ fn print_expr(expr: &JsExpr) -> String {
         }
 
         JsExpr::Index { collection, index } => {
-            // An inline object literal used as a map (e.g. `{ k: v }[key]`) has no index
-            // signature, causing TS7053 when the key is `any`-typed. Cast to Record so
-            // the lookup is well-typed.
-            let coll_str = if matches!(collection.as_ref(), JsExpr::ObjectInit(_)) {
-                format!("({} as Record<string, any>)", print_expr(collection))
-            } else {
-                print_expr_operand(collection)
-            };
-            format!("{coll_str}[{}]", print_expr(index))
+            format!("{}[{}]", print_expr_operand(collection), print_expr(index))
         }
 
         JsExpr::Call { callee, args } => {
@@ -1148,19 +947,9 @@ fn print_expr(expr: &JsExpr) -> String {
                     format!("asType({}, {})!", print_expr(inner), ts_name)
                 }
                 // Coerce + Instance → TS assertion (compiler-guaranteed).
-                // Special case: `null as Type` is TS2352 because the types don't overlap;
-                // use `null as unknown as Type` to go through a safe intermediate.
-                // Also: some type names (e.g. AS3 `Class`) map to `any` in TypeScript;
-                // use print_type() to get the canonical form so `as Class` doesn't emit
-                // a reference to the runtime value `Class` as a type annotation (TS2749).
                 (CastKind::Coerce, Type::Instance(id)) => {
                     let ts_name = print_type_id(*id);
-                    let inner_s = print_expr_operand(inner);
-                    if matches!(inner.as_ref(), JsExpr::Literal(Constant::Null)) {
-                        format!("null as unknown as {ts_name}")
-                    } else {
-                        format!("{inner_s} as {ts_name}")
-                    }
+                    format!("{} as {ts_name}", print_expr_operand(inner))
                 }
                 // Coerce + Float → Number(x).
                 (CastKind::Coerce, Type::Float(_)) => {
@@ -1186,22 +975,9 @@ fn print_expr(expr: &JsExpr) -> String {
                 (CastKind::Coerce, Type::Bool) => {
                     format!("Boolean({})", print_expr(unwrap_coerce(inner, ty)))
                 }
-                // Coerce + Unknown/other → passthrough (no-op).
+                // Coerce + other → passthrough (no-op).
                 (CastKind::Coerce, _) => print_expr(inner),
-                // NullableCoerce + Unknown → widen to `any`.
-                // Used when a void-typed value is tested as a boolean condition (TS1345):
-                // `Cast(void_val, Unknown, NullableCoerce)` emits `(expr as any)`.
-                (CastKind::NullableCoerce, Type::Value) => {
-                    format!("{} as any", print_expr_operand(inner))
-                }
-                // NullableCoerce + ClassRef → widen to `any`. GML object class names (OBJT)
-                // are integer indices at runtime; `as any` allows usage in numeric /
-                // arithmetic contexts while still passing the class constructor at
-                // runtime (e.g. for `instanceof` and `instance_create_*`).
-                (CastKind::NullableCoerce, Type::ClassRef(_)) => {
-                    format!("{} as any", print_expr_operand(inner))
-                }
-                // NullableCoerce + Primitive → TS type assertion.
+                // NullableCoerce + other → TS type assertion.
                 (CastKind::NullableCoerce, _) => {
                     format!("{} as {}", print_expr_operand(inner), print_type(ty))
                 }
@@ -1398,7 +1174,7 @@ fn needs_parens(expr: &JsExpr) -> bool {
             (CastKind::Coerce, Type::Int(32) | Type::UInt(32)) => true,
             (CastKind::Coerce, Type::Float(_) | Type::Int(64) | Type::String | Type::Bool) => false,
             (CastKind::Coerce, _) => false,        // passthrough
-            (CastKind::NullableCoerce, _) => true, // `x as T` / `x as any`
+            (CastKind::NullableCoerce, _) => true, // `x as T`
         },
         // Negative numeric literals need parens to allow member access:
         //   (-4).length  not  -4.length  (TS1351: identifier after numeric literal)
@@ -1448,7 +1224,7 @@ fn print_type_check(expr: &JsExpr, ty: &Type, use_instanceof: bool) -> String {
         Type::Instance(id) => {
             let ts_name = print_type_id(*id);
             if use_instanceof {
-                format!("({} as any) instanceof {}", print_expr(expr), ts_name)
+                format!("{operand} instanceof {ts_name}")
             } else {
                 format!("isType({}, {})", print_expr(expr), ts_name)
             }
@@ -1590,7 +1366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn type_check_instance_is_type_for_flash() {
+    fn type_check_instance_is_type() {
         let mut mb = ModuleBuilder::new("test");
         let monster_id = mb.intern_type("Monster");
         let module = mb.build();
@@ -1605,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn type_check_instance_instanceof_for_gml() {
+    fn type_check_instance_instanceof() {
         let mut mb = ModuleBuilder::new("test");
         let enemy_id = mb.intern_type("OEnemy");
         let module = mb.build();
@@ -1613,11 +1389,9 @@ mod tests {
         let expr = JsExpr::Var("v0".into());
         let result = print_type_check(&expr, &Type::Instance(enemy_id), true);
         MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
-        // Uses `(expr as any) instanceof T` to prevent TypeScript control-flow narrowing
-        // (`this instanceof Wall` in a Wall method would narrow else-branch to `never`).
         assert_eq!(
-            result, "(v0 as any) instanceof OEnemy",
-            "GML TypeCheck should use (as any) instanceof"
+            result, "v0 instanceof OEnemy",
+            "use_instanceof TypeCheck should use instanceof"
         );
     }
 
@@ -1642,7 +1416,7 @@ mod tests {
         let result = print_expr(&not_tc);
         MODULE_TYPES.with(|cell| cell.set(std::ptr::null()));
         assert_eq!(
-            result, "!((v0 as any) instanceof OEnemy)",
+            result, "!(v0 instanceof OEnemy)",
             "Not(TypeCheck) must add parens"
         );
     }

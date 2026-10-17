@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use reincarnate_core::ir::{Constant, FuncId, Module, NameInterner};
+use reincarnate_core::ir::{FuncId, Module, NameInterner};
 
 /// JS/TS reserved words that cannot be used as identifiers.
 ///
@@ -167,31 +167,5 @@ pub(super) fn rename_shadowing_locals(module: &mut Module, imported_names: &BTre
                 *name = format!("_{name}");
             }
         }
-    }
-}
-
-/// Resolve a sprite constant reference: if the field name is `sprite_index`
-/// and the constant value is a non-negative integer matching an index in
-/// `sprite_names`, return `Sprites.SpriteName` or `Sprites["name"]`.
-pub(super) fn resolve_sprite_constant(
-    name: &str,
-    val: &Constant,
-    sprite_names: &[String],
-) -> Option<String> {
-    if name != "sprite_index" || sprite_names.is_empty() {
-        return None;
-    }
-    if let Constant::Int(idx) = val {
-        let idx = *idx as usize;
-        sprite_names.get(idx).map(|n| {
-            if crate::ast_printer::is_valid_js_ident(n) {
-                format!("Sprites.{n}")
-            } else {
-                let quoted = serde_json::to_string(n).expect("string serialization cannot fail");
-                format!("Sprites[{quoted}]")
-            }
-        })
-    } else {
-        None
     }
 }

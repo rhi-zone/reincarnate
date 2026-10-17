@@ -24,6 +24,7 @@ pub(crate) fn as3_type_name(ty: &Type) -> String {
         Type::Array(_) => "Array".into(),
         Type::Map(_, _) => "Object".into(),
         Type::Instance(id) => instance_type_short_name(*id),
+        Type::InferVar(v) => panic!("as3_type_name: unresolved Type::InferVar({v:?})"),
         _ => "*".into(),
     }
 }
@@ -207,7 +208,7 @@ pub(crate) fn flash_forwarding_setters(
                     }
                     None
                 })
-                .unwrap_or_else(|| "unknown".to_string());
+                .expect("forwarding setter prop is derived from an own getter");
             (prop, ty)
         })
         .collect()

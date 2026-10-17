@@ -5,13 +5,12 @@
 //! native JavaScript constructs. All Flash-specific knowledge is confined here;
 //! `lower.rs` is purely engine-agnostic.
 
+mod closure_this;
 mod context;
-mod dead_activation;
 mod expr;
 mod method_bind;
 mod scope;
 mod stmt;
-mod super_hoist;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -21,8 +20,6 @@ use crate::emit::{ClassRegistry, RefSets};
 use crate::js_ast::{JsExpr, JsStmt};
 
 pub use context::FlashRewriteCtx;
-pub use dead_activation::eliminate_dead_activations;
-pub use super_hoist::hoist_super_call;
 
 use method_bind::bind_method_refs_stmts;
 use stmt::rewrite_stmts;
@@ -106,7 +103,6 @@ pub fn rewrite_flash_function(mut func: JsFunction, ctx: &FlashRewriteCtx) -> Js
                 bindable_methods: ctx.bindable_methods.clone(),
                 closure_bodies: ctx.closure_bodies.clone(),
                 known_classes: ctx.known_classes.clone(),
-                unique_static_fields: ctx.unique_static_fields.clone(),
                 class_type_ids: ctx.class_type_ids.clone(),
             };
             func.body = rewrite_stmts(func.body, &ctx2);
@@ -193,7 +189,9 @@ pub fn is_known_flash_namespace(ns: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use reincarnate_core::ir::{CastKind, Constant, Type};
+    use reincarnate_core::entity::EntityRef;
+    use reincarnate_core::ir::ty::TypeId;
+    use reincarnate_core::ir::{CastKind, Constant};
 
     use crate::js_ast::{JsExpr, JsStmt};
 
@@ -202,7 +200,6 @@ mod tests {
     use super::method_bind::bind_method_refs_expr;
     use super::scope::{resolve_field, resolve_scope_call};
     use super::stmt::rewrite_stmt;
-    use super::super_hoist::hoist_super_call;
 
     use std::collections::{HashMap, HashSet};
 
@@ -227,7 +224,6 @@ mod tests {
             bindable_methods: HashSet::new(),
             closure_bodies: HashMap::new(),
             known_classes: HashSet::new(),
-            unique_static_fields: HashMap::new(),
             activation_var: None,
             activation_slots: HashSet::new(),
             class_type_ids: HashMap::new(),
@@ -240,13 +236,6 @@ mod tests {
             method: "findPropStrict".into(),
             args: vec![JsExpr::Literal(Constant::String(name.into()))],
         }
-    }
-
-    fn body_stmt(name: &str) -> JsStmt {
-        JsStmt::Expr(JsExpr::Call {
-            callee: Box::new(JsExpr::Var(name.into())),
-            args: vec![],
-        })
     }
 
     // --- Scope resolution ---
@@ -490,6 +479,7 @@ mod tests {
     fn class_coercion_in_scope_call() {
         let mut ctx = empty_ctx();
         ctx.known_classes.insert("Sprite".into());
+        ctx.class_type_ids.insert("Sprite".into(), TypeId::new(0));
         // When scope arg has no class prefix, callee resolves to bare Var("Sprite")
         // which triggers the class coercion path.
         let rewritten = resolve_scope_call(
@@ -505,53 +495,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    // --- hoist_super_call ---
-
-    #[test]
-    fn hoist_super_call_no_deps() {
-        let mut body = vec![
-            body_stmt("a"),
-            body_stmt("b"),
-            JsStmt::Expr(JsExpr::SuperCall(vec![])),
-        ];
-        hoist_super_call(&mut body, None);
-        assert!(matches!(&body[0], JsStmt::Expr(JsExpr::SuperCall(_))));
-    }
-
-    #[test]
-    fn hoist_super_call_with_dep() {
-        let mut body = vec![
-            JsStmt::VarDecl {
-                name: "x".into(),
-                ty: Some(Type::Int(32)),
-                init: Some(JsExpr::Literal(Constant::Int(1))),
-                mutable: false,
-            },
-            body_stmt("other"),
-            JsStmt::Expr(JsExpr::SuperCall(vec![JsExpr::Var("x".into())])),
-        ];
-        hoist_super_call(&mut body, None);
-        assert!(matches!(&body[1], JsStmt::Expr(JsExpr::SuperCall(_))));
-    }
-
-    #[test]
-    fn hoist_super_call_rewrites_this_to_prototype() {
-        let mut body = vec![JsStmt::Expr(JsExpr::SuperCall(vec![JsExpr::Field {
-            object: Box::new(JsExpr::This),
-            field: "handler".into(),
-        }]))];
-        hoist_super_call(&mut body, Some("MyClass"));
-        if let JsStmt::Expr(JsExpr::SuperCall(args)) = &body[0] {
-            assert!(matches!(&args[0], JsExpr::Field { object, field }
-                if field == "handler"
-                && matches!(object.as_ref(), JsExpr::Field { object: inner, field: proto }
-                    if proto == "prototype"
-                    && matches!(inner.as_ref(), JsExpr::Var(n) if n == "MyClass"))));
-        } else {
-            panic!("expected SuperCall");
-        }
     }
 
     // --- Statement-level rewrites ---
@@ -819,60 +762,6 @@ mod tests {
         } else {
             panic!("expected SuperCall");
         }
-    }
-
-    #[test]
-    fn hoist_super_already_at_position_zero_is_noop() {
-        let mut body = vec![
-            JsStmt::Expr(JsExpr::SuperCall(vec![])),
-            body_stmt("a"),
-            body_stmt("b"),
-        ];
-        hoist_super_call(&mut body, None);
-        // Already at position 0 — should remain there.
-        assert!(matches!(&body[0], JsStmt::Expr(JsExpr::SuperCall(_))));
-        assert_eq!(body.len(), 3);
-    }
-
-    #[test]
-    fn hoist_super_no_super_present_is_noop() {
-        let mut body = vec![body_stmt("a"), body_stmt("b")];
-        let orig_len = body.len();
-        hoist_super_call(&mut body, None);
-        assert_eq!(body.len(), orig_len);
-    }
-
-    #[test]
-    fn hoist_super_multiple_deps_hoists_after_last() {
-        // super(x, y) depends on both x and y. y is declared after x.
-        // Should hoist to just after y's declaration.
-        let mut body = vec![
-            JsStmt::VarDecl {
-                name: "x".into(),
-                ty: Some(Type::Int(32)),
-                init: Some(JsExpr::Literal(Constant::Int(1))),
-                mutable: false,
-            },
-            body_stmt("unrelated"),
-            JsStmt::VarDecl {
-                name: "y".into(),
-                ty: Some(Type::Int(32)),
-                init: Some(JsExpr::Literal(Constant::Int(2))),
-                mutable: false,
-            },
-            body_stmt("also_unrelated"),
-            JsStmt::Expr(JsExpr::SuperCall(vec![
-                JsExpr::Var("x".into()),
-                JsExpr::Var("y".into()),
-            ])),
-        ];
-        hoist_super_call(&mut body, None);
-        // Should be at position 3 (after y's decl at position 2).
-        assert!(
-            matches!(&body[3], JsStmt::Expr(JsExpr::SuperCall(_))),
-            "super should be at index 3, got {:?}",
-            body[3]
-        );
     }
 
     #[test]

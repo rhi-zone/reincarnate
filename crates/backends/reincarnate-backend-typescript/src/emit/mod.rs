@@ -14,11 +14,11 @@ use std::path::Path;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, Visibility};
-use reincarnate_core::pipeline::{DebugConfig, Diagnostic, LoweringConfig};
-use reincarnate_core::project::{ExternalMethodSig, ExternalTypeDef, RuntimeConfig};
+use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
+use reincarnate_core::project::RuntimeConfig;
 
 use crate::runtime::SYSTEM_NAMES;
-use crate::types::{ts_type, ts_type_with_module};
+use crate::types::ts_type;
 
 // Re-export public items from sub-modules.
 pub(crate) use class::ClassGroup;
@@ -35,7 +35,7 @@ use imports::{
 };
 use rewrites::visibility_prefix;
 use sanitize::{rename_colliding_free_funcs, rename_shadowing_locals};
-use scaffold::{validate_member_accesses, ClassMeta};
+use scaffold::ClassMeta;
 
 /// Which engine's rewrite pass to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +71,6 @@ fn detect_engine(runtime_config: Option<&RuntimeConfig>) -> EngineKind {
 /// - Flash: sets `scope_lookup_systems = ["Flash.Scope"]` so that scope-lookup
 ///   SystemCalls are always-inlined for chain resolution in flash.rs.
 ///   Also sets `foreach_iterator_system = "Flash.Iterator"` (HasNext2 for-of pattern).
-/// - GML: sets `wrap_class_refs_as_any = true` so that `ClassRef`-typed GlobalRef
-///   values get `as any` at each use site (GML object names double as integer indices).
 /// - Twine: sets `output_node_system = ("Harlowe.H", "h")` so that Harlowe output-node
 ///   SystemCalls are lowered to `h.method()` MethodCalls before optimization.
 pub(crate) fn lowering_config_for_engine<'a>(
@@ -111,13 +109,9 @@ pub(crate) fn lowering_config_for_engine<'a>(
             || config.foreach_iterator_system.is_none()
             || !config.construct_string_coerce
             || !config.coerce_index_types);
-    let needs_gml = engine == EngineKind::GameMaker && !config.wrap_class_refs_as_any;
-    let needs_twine = engine == EngineKind::Twine
-        && (config.output_node_system.is_none()
-            || config.cast_narrowed_syscall_results_for.is_empty()
-            || !config.cast_unknown_indirect_callee);
+    let needs_twine = engine == EngineKind::Twine && config.output_node_system.is_none();
     let needs_func_names = module_func_names.is_some() || module_pure_fids.is_some();
-    if needs_flash || needs_gml || needs_twine || needs_func_names {
+    if needs_flash || needs_twine || needs_func_names {
         let mut c = config.clone();
         if let Some(fnames) = module_func_names {
             c.func_names = fnames;
@@ -131,40 +125,8 @@ pub(crate) fn lowering_config_for_engine<'a>(
             c.construct_string_coerce = true;
             c.coerce_index_types = true;
         }
-        if needs_gml {
-            c.wrap_class_refs_as_any = true;
-            // Inject `as <type>` casts for scalar and struct results from GameMaker
-            // instance field getters narrowed by type inference. HasField narrowing
-            // is now conservative (a field is only a discriminant if no non-leaf type
-            // defines it in its own fields), so struct/array casts are safe to inject.
-            let gml_instance_getters = vec![
-                ("GameMaker.Instance".to_string(), "getOn".to_string()),
-                ("GameMaker.Instance".to_string(), "getAll".to_string()),
-                ("GameMaker.Instance".to_string(), "getField".to_string()),
-                ("GameMaker.Instance".to_string(), "getOther".to_string()),
-            ];
-            c.cast_narrowed_syscall_results_for = gml_instance_getters.clone();
-            c.cast_struct_syscall_results_for = gml_instance_getters;
-        }
         if needs_twine {
             c.output_node_system = Some(("Harlowe.H".to_string(), "h".to_string()));
-            // Inject `as <type>` casts on State.get() results that have been
-            // narrowed by type inference.  The SugarCube runtime declares
-            // `State.get(name): unknown`; type inference can narrow the actual
-            // type, and the cast surfaces it in the emitted TypeScript.
-            c.cast_narrowed_syscall_results_for = vec![
-                ("SugarCube.State".to_string(), "get".to_string()),
-                ("SugarCube.Setup".to_string(), "get".to_string()),
-            ];
-            // Engine.resolve() is used for bare-identifier lookups in SugarCube
-            // expressions — both story variables and JS builtins (Date, Math, …).
-            // Only inject struct casts so that named TypeScript overloads for
-            // builtins (DateConstructor, etc.) are not shadowed by a wrong type.
-            c.cast_struct_syscall_results_for =
-                vec![("SugarCube.Engine".to_string(), "resolve".to_string())];
-            // Cast Unknown-typed indirect callees to a function type so that
-            // Engine.resolve("fn")(...) doesn't produce TS2571.
-            c.cast_unknown_indirect_callee = true;
         }
         std::borrow::Cow::Owned(c)
     } else {
@@ -176,16 +138,13 @@ pub(crate) fn lowering_config_for_engine<'a>(
 ///
 /// `emit_function` only receives `module_types: &PrimaryMap<TypeId, TypeDecl>` (not
 /// the full `Module`), so it cannot call `module.intern_type()`. Interning the
-/// runtime/context type names here — before any emit calls — ensures that
+/// runtime type name here — before any emit calls — ensures that
 /// `find_type_id(module_types, name)` finds them during emission and they can be
 /// stored as `Type::Instance(id)` rather than `Type::Struct(name)`.
 fn intern_runtime_types(module: &mut Module, runtime_config: Option<&RuntimeConfig>) {
     if let Some(rc) = runtime_config {
         if let Some(rt_type) = &rc.runtime_type {
             module.intern_type(&rt_type.name);
-        }
-        if let Some(ctx_type) = &rc.context_type {
-            module.intern_type(&ctx_type.name);
         }
     }
 }
@@ -200,22 +159,13 @@ pub fn emit_module(
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     if module.classes.is_empty() {
-        let out =
-            emit_module_to_string(module, lowering_config, runtime_config, debug, diagnostics)?;
+        let out = emit_module_to_string(module, lowering_config, runtime_config, debug)?;
         let path = output_dir.join(format!("{}.ts", module.name));
         fs::write(&path, &out).map_err(CoreError::Io)?;
     } else {
-        emit_module_to_dir(
-            module,
-            output_dir,
-            lowering_config,
-            runtime_config,
-            debug,
-            diagnostics,
-        )?;
+        emit_module_to_dir(module, output_dir, lowering_config, runtime_config, debug)?;
     }
     Ok(())
 }
@@ -226,7 +176,6 @@ pub fn emit_module_to_string(
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<String, CoreError> {
     intern_runtime_types(module, runtime_config);
     let mut out = String::new();
@@ -249,7 +198,7 @@ pub fn emit_module_to_string(
         runtime_config,
         engine,
         &mut stateful_system_aliases,
-    );
+    )?;
     // If any system modules are stateful, import the runtime type for `_rt` parameter.
     if !stateful_system_aliases.is_empty() {
         if let Some(rt_type) = runtime_config.and_then(|c| c.runtime_type.as_ref()) {
@@ -258,14 +207,6 @@ pub fn emit_module_to_string(
                 "import type {{ {} }} from \"./runtime/{}\";",
                 rt_type.name, rt_type.path,
             );
-            // Also import the context type (e.g. `HarloweContext`) for the `h` parameter.
-            if let Some(ctx_type) = runtime_config.and_then(|c| c.context_type.as_ref()) {
-                let _ = writeln!(
-                    out,
-                    "import type {{ {} }} from \"./runtime/{}\";",
-                    ctx_type.name, ctx_type.path,
-                );
-            }
             out.push('\n');
         }
     }
@@ -284,8 +225,6 @@ pub fn emit_module_to_string(
     emit_globals(module, &mut out);
 
     // Single-file mode — globals are in the same scope, no ESM setter rewrite needed.
-    // No GameGlobalState type in flat module mode (no classes, no _globals.ts).
-    let no_game_global_state: Option<reincarnate_core::ir::TypeId> = None;
     let no_mutable_globals = HashSet::new();
     if module.classes.is_empty() {
         emit_functions(
@@ -297,22 +236,15 @@ pub fn emit_module_to_string(
             engine,
             &stateful_system_aliases,
             runtime_config,
-            &class_meta.unique_static_field_map,
-            no_game_global_state,
             debug,
             &mut out,
-            diagnostics,
         )?;
     } else {
         // Single-file mode: no circular imports (all classes in one scope).
         let no_late_bound = HashSet::new();
         let no_short_to_qualified = HashMap::new();
-        let (class_groups, free_funcs) = group_by_class(module);
+        let (class_groups, free_funcs) = group_by_class(module)?;
         let no_sys_aliases = BTreeMap::new();
-        let empty_func_sigs = BTreeMap::new();
-        let func_sigs = runtime_config
-            .map(|c| &c.function_signatures)
-            .unwrap_or(&empty_func_sigs);
         for group in &class_groups {
             let mut traits_buf = String::new();
             emit_class(
@@ -326,12 +258,9 @@ pub fn emit_module_to_string(
                 &known_classes,
                 lowering_config,
                 engine,
-                func_sigs,
-                no_game_global_state,
                 debug,
                 &mut out,
                 &mut traits_buf,
-                diagnostics,
                 None,
             )?;
             // In string mode (tests), append traits inline.
@@ -343,7 +272,7 @@ pub fn emit_module_to_string(
             .filter(|&fid| module.functions[fid].method_kind == MethodKind::Closure)
             .collect();
         let closure_bodies =
-            compile_closures(&closure_fids, module, lowering_config, engine, debug);
+            compile_closures(&closure_fids, module, lowering_config, engine, debug)?;
         let stateful_names = crate::lower::collect_stateful_runtime_names(module);
         let object_ts_names = class::resolve_object_ts_names(&module.object_names, &class_names);
         let name_map: HashMap<String, String> = module
@@ -355,7 +284,6 @@ pub fn emit_module_to_string(
             .collect();
         for &fid in &free_funcs {
             if module.functions[fid].method_kind != MethodKind::Closure {
-                let overloads = class::collect_overloads(&module.functions, fid);
                 let func_name = module.name_table.func_name(fid).to_string();
                 emit_function(
                     &mut module.functions[fid],
@@ -372,13 +300,9 @@ pub fn emit_module_to_string(
                     &no_sys_aliases,
                     &stateful_names,
                     runtime_config,
-                    &class_meta.unique_static_field_map,
                     &name_map,
-                    overloads,
-                    no_game_global_state,
                     debug,
                     &mut out,
-                    diagnostics,
                 )?;
             }
         }
@@ -553,24 +477,14 @@ fn emit_structs(module: &Module, out: &mut String) {
             if fields.is_empty() {
                 continue;
             }
-            let needs_index_sig = module.string_indexed_structs.contains(name.as_str());
-            emit_struct_fields(name, *visibility, fields, needs_index_sig, out);
+            emit_struct_fields(name, *visibility, fields, out);
         }
     }
 }
 
-fn emit_struct_fields(
-    name: &str,
-    visibility: Visibility,
-    fields: &[FieldDef],
-    needs_index_signature: bool,
-    out: &mut String,
-) {
+fn emit_struct_fields(name: &str, visibility: Visibility, fields: &[FieldDef], out: &mut String) {
     let vis = visibility_prefix(visibility);
     let _ = writeln!(out, "{vis}interface {} {{", sanitize_ident(name));
-    if needs_index_signature {
-        let _ = writeln!(out, "  [key: string]: unknown;");
-    }
     for field in fields {
         let _ = writeln!(
             out,
@@ -731,26 +645,6 @@ fn emit_globals_file(
     let path = module_dir.join("_globals.ts");
     fs::write(&path, &out).map_err(CoreError::Io)?;
 
-    // Emit companion _global_state.ts with the GameGlobalState intersection type.
-    // This allows constant-key global accesses to be cast to a fully-typed shape.
-    let mut state_out = String::new();
-    if let Some(preamble) = runtime_config.and_then(|c| c.class_preamble.as_ref()) {
-        let _ = writeln!(
-            state_out,
-            "import {{ GMLObject }} from \"../runtime/{}\";",
-            preamble.path,
-        );
-        state_out.push('\n');
-    }
-    let _ = writeln!(state_out, "export type GameGlobalState = GMLObject & {{");
-    for global in &module.globals {
-        let ident = sanitize_ident(&global.name);
-        let _ = writeln!(state_out, "  {ident}: unknown;");
-    }
-    let _ = writeln!(state_out, "}};");
-    let state_path = module_dir.join("_global_state.ts");
-    fs::write(&state_path, &state_out).map_err(CoreError::Io)?;
-
     Ok(true)
 }
 
@@ -790,7 +684,6 @@ fn collect_transitive_imports(
             smo,
             sfo,
             global_names,
-            &class_meta.unique_static_field_map,
             engine,
             &ts_name,
         );
@@ -816,17 +709,13 @@ fn emit_class_file(
     short_to_qualified: &HashMap<String, String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
-    type_defs: &BTreeMap<String, ExternalTypeDef>,
-    func_sigs: &BTreeMap<String, ExternalMethodSig>,
     generated_runtime_names: &BTreeSet<String>,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     engine: EngineKind,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
     barrel_exports: &mut Vec<String>,
     seen_paths: &mut HashMap<String, usize>,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     let class_def = &group.class_def;
     let short_name = sanitize_ident(&class_def.name);
@@ -898,7 +787,7 @@ fn emit_class_file(
         depth,
         runtime_config,
         &mut _class_sys_aliases,
-    );
+    )?;
     // Flash class files need the FlashShims type for constructor parameter annotations.
     if engine == EngineKind::Flash && !group.class_def.is_interface {
         let pref = "../".repeat(depth + 1);
@@ -911,7 +800,7 @@ fn emit_class_file(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(class_funcs(), engine, None, &func_names_class);
+    let calls = collect_call_names_from_funcs(class_funcs(), engine, &func_names_class);
     let func_prefix = "../".repeat(depth + 1);
     let func_prefix = func_prefix.trim_end_matches('/');
     // Game-defined scripts shadow runtime functions with the same name.
@@ -1005,14 +894,12 @@ fn emit_class_file(
         static_method_owners,
         static_field_owners,
         global_names,
-        &class_meta.unique_static_field_map,
         mutable_global_names,
         module_exports,
         transitive_value_imports,
         short_to_qualified,
         depth,
         engine,
-        game_global_state_type_id,
         self_ts_name,
         &mut out,
     );
@@ -1023,19 +910,6 @@ fn emit_class_file(
         let prefix = "../".repeat(depth + 1);
         let prefix = prefix.trim_end_matches('/');
         let _ = writeln!(out, "import {{ Sprites }} from \"{prefix}/data/sprites\";");
-    }
-
-    // Validate member accesses before emitting (warnings only).
-    for &fid in &group.methods {
-        validate_member_accesses(
-            fid,
-            module,
-            Some(&qualified),
-            class_meta,
-            registry,
-            short_to_qualified,
-            type_defs,
-        );
     }
 
     let mut traits_buf = String::new();
@@ -1050,12 +924,9 @@ fn emit_class_file(
         known_classes,
         lowering_config,
         engine,
-        func_sigs,
-        game_global_state_type_id,
         debug,
         &mut out,
         &mut traits_buf,
-        diagnostics,
         ts_name_override.as_deref(),
     )?;
 
@@ -1211,12 +1082,10 @@ fn emit_runtime_functions_file(
     runtime_fids: &[FuncId],
     generated_runtime_names: &BTreeSet<String>,
     class_names: &HashMap<String, String>,
-    _class_meta: &ClassMeta,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     engine: EngineKind,
     debug: &DebugConfig,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool, CoreError> {
     if runtime_fids.is_empty() {
         return Ok(false);
@@ -1230,7 +1099,7 @@ fn emit_runtime_functions_file(
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
     let rt_fn_iter = || runtime_fids.iter().map(|&fid| &module.functions[fid]);
-    let calls = collect_call_names_from_funcs(rt_fn_iter(), engine, None, &func_names_rt);
+    let calls = collect_call_names_from_funcs(rt_fn_iter(), engine, &func_names_rt);
 
     // Functions in `_runtime.ts` that call other functions also in `_runtime.ts`
     // don't need imports — they're in the same file. Only functions calling
@@ -1261,11 +1130,9 @@ fn emit_runtime_functions_file(
     // Runtime body functions are pure — no stateful names, no game free funcs.
     let no_sys_aliases = BTreeMap::new();
     let no_stateful_names = std::collections::BTreeSet::new();
-    let no_unique_static = HashMap::new();
     let known_classes: HashSet<String> = class_names.values().cloned().collect();
     for &fid in runtime_fids {
         let func_name = module.name_table.func_name(fid).to_string();
-        let overloads = class::collect_overloads(&module.functions, fid);
         emit_function(
             &mut module.functions[fid],
             &func_name,
@@ -1281,13 +1148,9 @@ fn emit_runtime_functions_file(
             &no_sys_aliases,
             &no_stateful_names,
             runtime_config,
-            &no_unique_static,
             &name_map,
-            overloads,
-            None,
             debug,
             &mut out,
-            diagnostics,
         )?;
     }
 
@@ -1306,7 +1169,6 @@ fn emit_free_functions_file(
     free_funcs: &[FuncId],
     free_func_names: &HashSet<String>,
     class_names: &HashMap<String, String>,
-    class_meta: &ClassMeta,
     registry: &ClassRegistry,
     global_names: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
@@ -1316,9 +1178,7 @@ fn emit_free_functions_file(
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     engine: EngineKind,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool, CoreError> {
     if free_funcs.is_empty() {
         return Ok(false);
@@ -1344,13 +1204,13 @@ fn emit_free_functions_file(
         all_free_systems
     };
     let mut _free_sys_aliases = BTreeMap::new();
-    emit_runtime_imports_for(systems, &mut out, 0, runtime_config, &mut _free_sys_aliases);
+    emit_runtime_imports_for(systems, &mut out, 0, runtime_config, &mut _free_sys_aliases)?;
     let func_names_free: HashMap<FuncId, String> = module
         .functions
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(free_fn_iter(), engine, None, &func_names_free);
+    let calls = collect_call_names_from_funcs(free_fn_iter(), engine, &func_names_free);
     // Game-defined free functions shadow runtime functions with the same name.
     // Only pass runtime calls (names not defined in this file) to the prefix emitter.
     let free_runtime_calls: BTreeSet<String> = calls
@@ -1433,7 +1293,6 @@ fn emit_free_functions_file(
             &HashMap::new(),
             &HashMap::new(),
             global_names,
-            &HashMap::new(),
             &object_ts_names,
             engine,
             None,
@@ -1482,86 +1341,9 @@ fn emit_free_functions_file(
             "import {{ {} }} from \"./_globals\";",
             import_names.join(", ")
         );
-        // GameMaker constant-key global accesses use `(_rt.global as GameGlobalState).field`.
-        if game_global_state_type_id.is_some() {
-            let _ = writeln!(
-                out,
-                "import type {{ GameGlobalState }} from \"./_global_state\";",
-            );
-        }
     }
 
     emit_imports(module, &mut out);
-
-    // Collect the names of free constructor functions so we know which TypeDecls
-    // to emit as interfaces.
-    let constructor_names: HashSet<String> = free_funcs
-        .iter()
-        .filter(|&&fid| module.functions[fid].method_kind == MethodKind::Constructor)
-        .map(|&fid| module.name_table.func_name(fid).to_string())
-        .collect();
-
-    // Emit `export interface Name extends GMLObject { … }` for each inferred
-    // constructor type whose name matches a constructor function in this module.
-    if !constructor_names.is_empty() {
-        let mut interfaces_out = String::new();
-        for (_type_id, decl) in module.types.iter() {
-            let TypeDecl::Object {
-                name: Some(ref raw_name),
-                inferred: true,
-                ref parent,
-                ref fields,
-                ..
-            } = *decl
-            else {
-                continue;
-            };
-            // Short name after `::` — must match a constructor function name and
-            // must be a valid TypeScript identifier (no `@` or other non-identifier
-            // characters that appear in anonymous/internal GML constructor names).
-            let short = raw_name.rsplit("::").next().unwrap_or(raw_name.as_str());
-            if !constructor_names.contains(short) {
-                continue;
-            }
-            // Skip names that are not valid identifiers — they cannot be emitted as
-            // TypeScript interface names.
-            if !short
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            {
-                continue;
-            }
-            // Resolve the parent type name for `extends`, if set.
-            let extends_clause = if let Some(parent_id) = parent {
-                if let Some(parent_decl) = module.types.get(*parent_id) {
-                    if let Some(parent_name) = parent_decl.name() {
-                        let parent_short = parent_name.rsplit("::").next().unwrap_or(parent_name);
-                        format!(" extends {parent_short}")
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                interfaces_out,
-                "export interface {short}{extends_clause} {{"
-            );
-            for field in fields {
-                let field_ts_type = ts_type_with_module(&field.ty, &module.types);
-                let field_name = sanitize_ident(&field.name);
-                let _ = writeln!(interfaces_out, "  {field_name}: {field_ts_type};");
-            }
-            let _ = writeln!(interfaces_out, "}}");
-        }
-        if !interfaces_out.is_empty() {
-            out.push_str(&interfaces_out);
-            out.push('\n');
-        }
-    }
 
     let closure_fids: Vec<FuncId> = free_funcs
         .iter()
@@ -1575,11 +1357,10 @@ fn emit_free_functions_file(
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
     let stateful_names = crate::lower::collect_stateful_runtime_names(module);
     let closure_bodies =
-        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug);
+        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     let no_sys_aliases = BTreeMap::new();
     for &fid in free_funcs {
         if module.functions[fid].method_kind != MethodKind::Closure {
-            let overloads = class::collect_overloads(&module.functions, fid);
             let func_name = module.name_table.func_name(fid).to_string();
             emit_function(
                 &mut module.functions[fid],
@@ -1596,13 +1377,9 @@ fn emit_free_functions_file(
                 &no_sys_aliases,
                 &stateful_names,
                 runtime_config,
-                &class_meta.unique_static_field_map,
                 &name_map,
-                overloads,
-                game_global_state_type_id,
                 debug,
                 &mut out,
-                diagnostics,
             )?;
         }
     }
@@ -1629,13 +1406,12 @@ pub fn emit_module_to_dir(
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     intern_runtime_types(module, runtime_config);
     let module_dir = output_dir.join(&module.name);
     fs::create_dir_all(&module_dir).map_err(CoreError::Io)?;
 
-    let (class_groups, free_funcs) = group_by_class(module);
+    let (class_groups, free_funcs) = group_by_class(module)?;
     let class_names = build_class_names(module);
     let registry = ClassRegistry::from_module(module, &class_names);
     let empty_type_defs = BTreeMap::new();
@@ -1646,10 +1422,6 @@ pub fn emit_module_to_dir(
     let module_exports = runtime_config
         .map(|c| &c.module_exports)
         .unwrap_or(&empty_mod_exports);
-    let empty_func_sigs = BTreeMap::new();
-    let func_sigs = runtime_config
-        .map(|c| &c.function_signatures)
-        .unwrap_or(&empty_func_sigs);
     let class_meta = ClassMeta::build(module, type_defs);
     let global_names: HashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
     let mutable_global_names: HashSet<String> = module
@@ -1679,7 +1451,7 @@ pub fn emit_module_to_dir(
         .map(|(name, &fid)| (fid, name.clone()))
         .collect();
     let imported_names =
-        collect_call_names_from_funcs(module.functions.values(), engine, None, &func_names_global);
+        collect_call_names_from_funcs(module.functions.values(), engine, &func_names_global);
     rename_shadowing_locals(module, &imported_names);
 
     // Rebuild free_func_names after potential renames.
@@ -1708,16 +1480,7 @@ pub fn emit_module_to_dir(
     // Globals → _globals.ts
     if emit_globals_file(module, &module_dir, &registry, runtime_config)? {
         barrel_exports.push("_globals".to_string());
-        barrel_exports.push("_global_state".to_string());
     }
-
-    // Intern GameGlobalState type id for use in typed cast expressions.
-    let game_global_state_type_id: Option<reincarnate_core::ir::TypeId> =
-        if !module.globals.is_empty() && engine == EngineKind::GameMaker {
-            Some(module.intern_type("GameGlobalState"))
-        } else {
-            None
-        };
 
     // Pre-collect transitive value imports for cycle detection.
     let transitive_value_imports = collect_transitive_imports(
@@ -1747,17 +1510,13 @@ pub fn emit_module_to_dir(
             &short_to_qualified,
             module_exports,
             &transitive_value_imports,
-            type_defs,
-            func_sigs,
             &generated_runtime_names,
             lowering_config,
             runtime_config,
             engine,
-            game_global_state_type_id,
             debug,
             &mut barrel_exports,
             &mut seen_paths,
-            diagnostics,
         )?;
     }
 
@@ -1768,7 +1527,6 @@ pub fn emit_module_to_dir(
         &free_funcs,
         &free_func_names,
         &class_names,
-        &class_meta,
         &registry,
         &global_names,
         &mutable_global_names,
@@ -1778,9 +1536,7 @@ pub fn emit_module_to_dir(
         lowering_config,
         runtime_config,
         engine,
-        game_global_state_type_id,
         debug,
-        diagnostics,
     )? {
         barrel_exports.push("_init".to_string());
     }
@@ -1795,12 +1551,10 @@ pub fn emit_module_to_dir(
         &runtime_fids,
         &generated_runtime_names,
         &class_names,
-        &class_meta,
         lowering_config,
         runtime_config,
         engine,
         debug,
-        diagnostics,
     )?;
 
     // Barrel file: index.ts

@@ -10,7 +10,7 @@ use crate::js_ast::{JsExpr, JsStmt};
 pub(super) fn extract_object_key(expr: &JsExpr) -> String {
     match expr {
         JsExpr::Literal(Constant::String(s)) => s.clone(),
-        _ => format!("{:?}", expr),
+        other => panic!("Flash.Object.newObject: non-string-literal key {other:?}"),
     }
 }
 

@@ -9,16 +9,36 @@ use std::fs;
 
 use super::imports::relative_import_path;
 
+/// Runtime config declaring the Flash system modules, as `runtime/flash/ts/runtime.json`
+/// does.  Every non-generic system an emitted module uses must have a
+/// `system_modules` entry; emission fails otherwise.
+fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
+    serde_json::from_str(
+        r#"{
+            "system_modules": {
+                "Flash.Object": { "path": "flash/object" },
+                "Flash.Class": { "path": "flash/class" },
+                "Flash.Scope": { "path": "flash/scope" },
+                "Flash.Exception": { "path": "flash/exception" },
+                "Flash.Iterator": { "path": "flash/iterator" },
+                "Flash.Memory": { "path": "flash/memory" },
+                "Flash.XML": { "path": "flash/xml" },
+                "Flash.Utils": { "path": "flash/utils" }
+            },
+            "scaffold": {}
+        }"#,
+    )
+    .unwrap()
+}
+
 fn build_and_emit(build: impl FnOnce(&mut ModuleBuilder)) -> String {
     let mut mb = ModuleBuilder::new("test");
     build(&mut mb);
-    let mut diagnostics = Vec::new();
     emit_module_to_string(
         &mut mb.build(),
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap()
 }
@@ -368,13 +388,11 @@ fn mem2reg_plus_emit_eliminates_alloc_store_load() {
 
     // Run mem2reg IR pass, then emit.
     let mut result = Mem2Reg.apply(module, None).unwrap();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut result.module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -564,9 +582,9 @@ fn emit_for_loop() {
         out.contains("let v0: number = 0;"),
         "Should have init assign:\n{out}"
     );
-    // Update assigns header param v0 from inlined v0 + 1 (compound assignment).
+    // Update assigns header param v0 from inlined v0 + 1.
     assert!(
-        out.contains("v0 += 1;"),
+        out.contains("v0 = v0 + 1;"),
         "Should have update assign:\n{out}"
     );
 }
@@ -668,17 +686,14 @@ fn emit_class_with_methods() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -750,7 +765,6 @@ fn emit_class_and_free_functions() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     // Free function.
@@ -764,13 +778,11 @@ fn emit_class_and_free_functions() {
     mb.add_function(fb.build());
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -865,18 +877,15 @@ fn emit_nested_class_directory() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     emit_module_to_dir(
         &mut module,
         dir.path(),
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -905,9 +914,7 @@ fn emit_intra_module_imports() {
     let dir = tempfile::tempdir().unwrap();
     let mut mb = ModuleBuilder::new("frame1");
 
-    // Two classes: Monster (root) and Swamp (nested), where Swamp references Monster.
-    // Intern the qualified name so the field type lookup works correctly.
-    let monster_type_id = mb.intern_type("classes::Monster");
+    // Two classes: Monster (root) and Swamp (nested), where Swamp extends Monster.
     let type_id_monster = mb.add_struct(StructDef {
         name: "Monster".into(),
         namespace: vec!["classes".into()],
@@ -917,11 +924,7 @@ fn emit_intra_module_imports() {
     let type_id_swamp = mb.add_struct(StructDef {
         name: "Swamp".into(),
         namespace: vec!["classes".into(), "Scenes".into()],
-        fields: vec![FieldDef {
-            name: "boss".into(),
-            ty: Type::Instance(monster_type_id),
-            default: None,
-        }],
+        fields: vec![],
         visibility: Visibility::Public,
     });
 
@@ -961,7 +964,6 @@ fn emit_intra_module_imports() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
     mb.add_class(ClassDef {
         name: "Swamp".into(),
@@ -976,18 +978,15 @@ fn emit_intra_module_imports() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     emit_module_to_dir(
         &mut module,
         dir.path(),
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1025,7 +1024,6 @@ fn construct_super_emits_super_call() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let type_id_child = mb.add_struct(StructDef {
@@ -1043,9 +1041,6 @@ fn construct_super_emits_super_call() {
     let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
     fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
     let this = fb.param(0);
-    // Place a field init before constructSuper — mimics AVM2 constructor order
-    let val = fb.const_int(0, 64);
-    fb.set_field(this, "x", val);
     fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build());
@@ -1063,17 +1058,14 @@ fn construct_super_emits_super_call() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1084,13 +1076,6 @@ fn construct_super_emits_super_call() {
     assert!(
         !out.contains("constructSuper"),
         "Should not have raw constructSuper call:\n{out}"
-    );
-    // super() must come before any this.field access
-    let super_pos = out.find("super(_shims);").expect("super(_shims) not found");
-    let field_pos = out.find("this.x").expect("this.x not found");
-    assert!(
-        super_pos < field_pos,
-        "super(_shims) must precede this.x access:\n{out}"
     );
 }
 
@@ -1158,7 +1143,6 @@ fn find_prop_strict_get_field_construct_emits_new() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
     mb.add_class(ClassDef {
         name: "Widget".into(),
@@ -1173,17 +1157,14 @@ fn find_prop_strict_get_field_construct_emits_new() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1323,17 +1304,14 @@ fn find_prop_strict_resolves_to_this_for_own_class() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1396,7 +1374,6 @@ fn find_prop_strict_resolves_to_this_for_ancestor() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
     mb.add_class(ClassDef {
         name: "Child".into(),
@@ -1411,17 +1388,14 @@ fn find_prop_strict_resolves_to_this_for_ancestor() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1514,7 +1488,6 @@ fn find_prop_strict_non_ancestor_resolves_to_bare_name() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
     mb.add_class(ClassDef {
         name: "Villain".into(),
@@ -1529,17 +1502,14 @@ fn find_prop_strict_non_ancestor_resolves_to_bare_name() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1658,17 +1628,14 @@ fn find_property_resolves_to_this_for_ancestor() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -1894,7 +1861,6 @@ fn scope_lookup_call_resolves_to_this_for_inherited_method() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     // Child class with a method that calls isNaga via scope lookup.
@@ -1925,17 +1891,14 @@ fn scope_lookup_call_resolves_to_this_for_inherited_method() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -2029,7 +1992,7 @@ fn cast_binding_uses_type_annotation() {
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         // Use the cast result in a non-dead side-effecting call to keep both uses alive.
-        fb.system_call("console", "log", &[casted], Type::Void);
+        fb.system_call("renderer", "log", &[casted], Type::Void);
         fb.ret(Some(casted));
         mb.add_function(fb.build());
     });
@@ -2299,17 +2262,14 @@ fn cinit_scope_lookup_emits_this_dot_field() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
     assert!(
@@ -2357,17 +2317,14 @@ fn emit_interface_class() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 
@@ -2422,7 +2379,6 @@ fn emit_class_with_interfaces() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     // Implementing class.
@@ -2449,17 +2405,14 @@ fn emit_class_with_interfaces() {
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
-        needs_index_signature: false,
     });
 
     let mut module = mb.build();
-    let mut diagnostics = Vec::new();
     let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
-        None,
+        Some(&flash_runtime_config()),
         &DebugConfig::none(),
-        &mut diagnostics,
     )
     .unwrap();
 

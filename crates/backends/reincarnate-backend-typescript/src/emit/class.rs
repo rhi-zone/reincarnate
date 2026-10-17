@@ -11,8 +11,8 @@ use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{
     structurize, ClassDef, Constant, FieldDef, FuncId, Function, MethodKind, Module, Type, TypeId,
 };
-use reincarnate_core::pipeline::{DebugConfig, Diagnostic, LoweringConfig};
-use reincarnate_core::project::{ExternalMethodSig, RuntimeConfig};
+use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
+use reincarnate_core::project::RuntimeConfig;
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 use crate::types::{
@@ -20,7 +20,6 @@ use crate::types::{
 };
 
 use super::rewrites;
-use super::sanitize::resolve_sprite_constant;
 use super::scaffold::ClassMeta;
 use super::{lowering_config_for_engine, qualified_class_name, sanitize_ident, EngineKind};
 
@@ -75,7 +74,7 @@ pub(crate) struct ClassGroup {
 /// Classes are returned in topological order (superclass before subclass) so
 /// that barrel-file exports work correctly with bundlers like esbuild that
 /// flatten modules into a single scope.
-pub(super) fn group_by_class(module: &Module) -> (Vec<ClassGroup>, Vec<FuncId>) {
+pub(super) fn group_by_class(module: &Module) -> Result<(Vec<ClassGroup>, Vec<FuncId>), CoreError> {
     let mut claimed: HashSet<FuncId> = HashSet::new();
     let mut groups = Vec::new();
 
@@ -83,21 +82,24 @@ pub(super) fn group_by_class(module: &Module) -> (Vec<ClassGroup>, Vec<FuncId>) 
         let fields = module
             .types
             .get(class.type_id)
-            .map(|td| td.fields().to_vec())
-            .unwrap_or_default();
-        let methods: Vec<FuncId> = class
-            .methods
-            .iter()
-            .filter(|&&fid| {
-                if module.functions.get(fid).is_some() {
-                    claimed.insert(fid);
-                    true
-                } else {
-                    false
-                }
-            })
-            .copied()
-            .collect();
+            .ok_or_else(|| {
+                CoreError::Project(format!(
+                    "class `{}` refers to a type id that is not in the module's type arena",
+                    class.name
+                ))
+            })?
+            .fields()
+            .to_vec();
+        for &fid in &class.methods {
+            if module.functions.get(fid).is_none() {
+                return Err(CoreError::Project(format!(
+                    "class `{}` lists a method whose function id is not in the module",
+                    class.name
+                )));
+            }
+            claimed.insert(fid);
+        }
+        let methods: Vec<FuncId> = class.methods.clone();
         groups.push(ClassGroup {
             class_def: class.clone(),
             fields,
@@ -116,33 +118,7 @@ pub(super) fn group_by_class(module: &Module) -> (Vec<ClassGroup>, Vec<FuncId>) 
         .filter(|fid| !claimed.contains(fid) && !runtime_ids.contains(fid))
         .collect();
 
-    (groups, free)
-}
-
-/// Collect overload signatures from a function's `specializations` table.
-///
-/// Returns `(param_types, return_type)` pairs suitable for emitting TypeScript
-/// overload declarations.  Each entry's return type is taken from the
-/// specialized variant's IR signature.
-pub(super) fn collect_overloads(
-    functions: &reincarnate_core::entity::PrimaryMap<FuncId, Function>,
-    fid: FuncId,
-) -> Vec<(Vec<Type>, Type)> {
-    let func = &functions[fid];
-    if func.specializations.is_empty() {
-        return vec![];
-    }
-    let mut overloads: Vec<(Vec<Type>, Type)> = func
-        .specializations
-        .iter()
-        .map(|(arg_types, &target_fid)| {
-            let ret_ty = functions[target_fid].sig.return_ty.clone();
-            (arg_types.clone(), ret_ty)
-        })
-        .collect();
-    // Sort for deterministic output.
-    overloads.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
-    overloads
+    Ok((groups, free))
 }
 
 // ---------------------------------------------------------------------------
@@ -159,11 +135,8 @@ pub(super) fn emit_functions(
     engine: EngineKind,
     stateful_system_aliases: &BTreeMap<String, String>,
     runtime_config: Option<&RuntimeConfig>,
-    unique_static_fields: &HashMap<String, String>,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
     out: &mut String,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     let all_ids: Vec<_> = module.functions.keys().collect();
     let closure_fids: Vec<FuncId> = all_ids
@@ -179,7 +152,7 @@ pub(super) fn emit_functions(
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
     let stateful_names = crate::lower::collect_stateful_runtime_names(module);
     let closure_bodies =
-        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug);
+        compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
     let object_ts_names = resolve_object_ts_names(&module.object_names, class_names);
     let name_map: HashMap<String, String> = module
         .object_names
@@ -190,7 +163,6 @@ pub(super) fn emit_functions(
         .collect();
     for id in all_ids {
         if module.functions[id].method_kind != MethodKind::Closure {
-            let overloads = collect_overloads(&module.functions, id);
             let func_name = module.name_table.func_name(id).to_string();
             emit_function(
                 &mut module.functions[id],
@@ -207,13 +179,9 @@ pub(super) fn emit_functions(
                 stateful_system_aliases,
                 &stateful_names,
                 runtime_config,
-                unique_static_fields,
                 &name_map,
-                overloads,
-                game_global_state_type_id,
                 debug,
                 out,
-                diagnostics,
             )?;
         }
     }
@@ -239,13 +207,9 @@ pub(super) fn emit_function(
     stateful_system_aliases: &BTreeMap<String, String>,
     stateful_names: &std::collections::BTreeSet<String>,
     runtime_config: Option<&RuntimeConfig>,
-    unique_static_fields: &HashMap<String, String>,
     name_map: &HashMap<String, String>,
-    overloads: Vec<(Vec<Type>, Type)>,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
     out: &mut String,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     use reincarnate_core::ir::linear;
 
@@ -263,23 +227,13 @@ pub(super) fn emit_function(
         &effective_config,
         debug,
         Some(module_types),
-    );
+    )?;
     let ctx = crate::lower::LowerCtx {
         self_param_name: None,
         stateful_names: stateful_names.clone(),
         rt_via_this: false,
     };
-    let mut js_func = crate::lower::lower_function(&ast, &ctx);
-    // Resolve Type::Instance(TypeId) → Type::Struct(name) so that all
-    // downstream type-processing (ts_type, rename_type_with_map, etc.)
-    // only see the string-keyed Struct form.
-    crate::types::resolve_js_function_types(&mut js_func, module_types);
-    js_func.overloads = overloads;
-    // Structural passes that depend on Binary/Unary AST patterns.
-    // Run before engine-specific rewrites so patterns are still intact.
-    crate::ast_passes::rewrite_compound_assign(&mut js_func.body);
-    crate::ast_passes::rewrite_post_increment(&mut js_func.body);
-    crate::ast_passes::promote_while_to_for(&mut js_func.body);
+    let js_func = crate::lower::lower_function(&ast, &ctx);
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
@@ -288,7 +242,6 @@ pub(super) fn emit_function(
             closure_bodies,
             None,
             name_map,
-            game_global_state_type_id,
         ),
         EngineKind::Flash => {
             let class_type_ids = build_class_type_ids(module_types);
@@ -312,7 +265,6 @@ pub(super) fn emit_function(
                 bindable_methods: HashSet::new(),
                 closure_bodies: HashMap::new(),
                 known_classes: known_classes.clone(),
-                unique_static_fields: unique_static_fields.clone(),
                 activation_var: None,
                 activation_slots: std::collections::HashSet::new(),
             };
@@ -322,54 +274,30 @@ pub(super) fn emit_function(
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
         }
     };
-    // Coerce numeric arguments to boolean at call sites where the signature expects boolean.
-    if engine == EngineKind::GameMaker {
-        let empty_sigs = BTreeMap::new();
-        let func_sigs = runtime_config
-            .map(|c| &c.function_signatures)
-            .unwrap_or(&empty_sigs);
-        crate::rewrites::gamemaker::coerce_bool_args(&mut js_func, func_sigs);
-    }
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
-    crate::ast_passes::dedup_object_keys(&mut js_func, func_name, diagnostics);
-    crate::ast_passes::recover_switch_statements(&mut js_func.body, func_name, diagnostics);
-    crate::ast_passes::strip_redundant_casts(&mut js_func);
-    crate::ast_passes::coalesce_text_calls(&mut js_func.body);
-    crate::ast_passes::coalesce_array_strings(&mut js_func.body);
     crate::ast_passes::simplify_boolean_returns(&mut js_func.body);
     crate::ast_passes::hoist_else_after_terminal(&mut js_func.body);
-    // For void functions, rewrite `return <expr>;` into `<expr>; return;` (or
-    // `return;` for pure values) and strip the trailing bare `return;`.
-    if js_func.return_ty == Type::Void {
-        crate::ast_passes::strip_void_returns(&mut js_func);
-    }
     // Build preamble for Twine stateful system aliases (unrelated to GML _rt.foo pattern).
     let preamble = if !stateful_system_aliases.is_empty() {
         // Twine: alias stateful system modules from `_rt` properties.
         let rt_type_name = runtime_config
             .and_then(|c| c.runtime_type.as_ref())
             .map(|t| t.name.as_str())
-            .unwrap_or("SugarCubeRuntime");
+            .ok_or_else(|| {
+                CoreError::Project(format!(
+                    "`{func_name}` uses stateful system modules but the runtime config declares no `runtime_type`"
+                ))
+            })?;
         // Runtime types are pre-interned by intern_runtime_types() in emit_module_to_string/dir.
         let rt_ty = find_type_id(module_types, rt_type_name)
             .map(Type::Instance)
-            .unwrap_or(Type::Value);
+            .ok_or_else(|| {
+                CoreError::Project(format!(
+                    "runtime type `{rt_type_name}` is not interned in the module's type arena"
+                ))
+            })?;
         js_func.params.insert(0, ("_rt".into(), rt_ty));
         js_func.param_defaults.insert(0, None);
-        // If a context_type is configured, retype the first Unknown param after `_rt`
-        // (e.g. `h: any` → `h: HarloweContext`).
-        if let Some(ctx_type) = runtime_config.and_then(|c| c.context_type.as_ref()) {
-            let ctx_type_name = ctx_type.name.as_str();
-            let ctx_ty = find_type_id(module_types, ctx_type_name)
-                .map(Type::Instance)
-                .unwrap_or(Type::Value);
-            for (_, ty) in &mut js_func.params {
-                if *ty == Type::Value {
-                    *ty = ctx_ty.clone();
-                    break;
-                }
-            }
-        }
         let lines: Vec<String> = stateful_system_aliases
             .iter()
             .map(|(ident, prop)| format!("const {ident} = _rt.{prop};"))
@@ -379,9 +307,7 @@ pub(super) fn emit_function(
         None
     };
     ensure_trailing_unreachable(func, &mut js_func);
-    crate::ast_printer::NULL_ASSERT.set(engine == EngineKind::Flash);
     crate::ast_printer::print_function(&js_func, preamble.as_deref(), module_types, out);
-    crate::ast_printer::NULL_ASSERT.set(false);
     Ok(())
 }
 
@@ -402,12 +328,9 @@ pub(super) fn emit_class(
     known_classes: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    func_sigs: &BTreeMap<String, ExternalMethodSig>,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
     out: &mut String,
     traits_out: &mut String,
-    diagnostics: &mut Vec<Diagnostic>,
     override_class_name: Option<&str>,
 ) -> Result<(), CoreError> {
     let qualified = qualified_class_name(&group.class_def);
@@ -477,7 +400,7 @@ pub(super) fn emit_class(
     // Static fields from ClassDef (class-level Slot/Const + promoted instance Consts).
     for f in &group.class_def.static_fields {
         let ident = sanitize_ident(&f.name);
-        let mut ts = if engine == EngineKind::Flash {
+        let ts = if engine == EngineKind::Flash {
             flash_ts_type_with_names_and_module(&f.ty, class_names, &module.types)
         } else {
             ts_type_with_names_and_module(&f.ty, class_names, &module.types)
@@ -492,14 +415,7 @@ pub(super) fn emit_class(
         // causes TS2540 when game code does reassign them, so we omit it.
         let ro = "";
         if let Some(val) = &f.default {
-            if matches!(val, Constant::Null) && engine != EngineKind::Flash {
-                widen_type_for_null(&f.ty, &mut ts);
-            }
-            let val_str = if matches!(val, Constant::Null) && engine == EngineKind::Flash {
-                "null!".to_string()
-            } else {
-                crate::ast_printer::emit_constant(val)
-            };
+            let val_str = crate::ast_printer::emit_constant(val);
             let _ = writeln!(out, "  static {ov}{ro}{ident}: {ts} = {val_str};");
         } else {
             let _ = writeln!(out, "  static {ov}{ident}: {ts};");
@@ -509,7 +425,7 @@ pub(super) fn emit_class(
     // Instance fields from the class's TypeDecl.
     for field in &group.fields {
         let ident = sanitize_ident(&field.name);
-        let mut ts = if engine == EngineKind::Flash {
+        let ts = if engine == EngineKind::Flash {
             flash_ts_type_with_names_and_module(&field.ty, class_names, &module.types)
         } else {
             ts_type_with_names_and_module(&field.ty, class_names, &module.types)
@@ -520,38 +436,9 @@ pub(super) fn emit_class(
         } else {
             ""
         };
-        // GML: if an override field is declared as `"*"` (dynamic, number | boolean)
-        // in any external type definition (e.g. GMLObject's `visible`, `persistent`,
-        // `solid`), widen the type to `number | boolean`.  Without this, game code
-        // that initialises `persistent = true` would emit `override persistent: boolean`
-        // which then rejects numeric assignments like `this.persistent = 1.0` (TS2322).
-        if engine == EngineKind::GameMaker && ov == "override " {
-            let is_dynamic_external = module
-                .external_type_defs
-                .values()
-                .any(|ext| ext.fields.get(field.name.as_str()).map(|s| s.as_str()) == Some("*"));
-            if is_dynamic_external {
-                ts = "number | boolean".to_string();
-            }
-        }
         if let Some(val) = &field.default {
-            if matches!(val, Constant::Null) && engine != EngineKind::Flash {
-                // Non-Flash: widen type to T | null for strictNullChecks.
-                // Flash uses null! instead (see below), avoiding cascading errors.
-                widen_type_for_null(&field.ty, &mut ts);
-            }
-            if let Some(resolved) = resolve_sprite_constant(&field.name, val, &module.sprite_names)
-            {
-                let _ = writeln!(out, "  {ov}{ident}: {ts} = {resolved};");
-            } else {
-                // Flash: emit null! so the field type stays non-null (no cascading).
-                let val_str = if matches!(val, Constant::Null) && engine == EngineKind::Flash {
-                    "null!".to_string()
-                } else {
-                    crate::ast_printer::emit_constant(val)
-                };
-                let _ = writeln!(out, "  {ov}{ident}: {ts} = {val_str};");
-            }
+            let val_str = crate::ast_printer::emit_constant(val);
+            let _ = writeln!(out, "  {ov}{ident}: {ts} = {val_str};");
         } else if group.class_def.zero_initialized {
             // AS3 instance fields with no initializer are semantically zero-initialized,
             // but TypeScript's strictPropertyInitialization doesn't know that. Use `!`
@@ -573,42 +460,13 @@ pub(super) fn emit_class(
             let _ = writeln!(out, "  {ov}{ident}: {ts};");
         }
     }
-    // Inferred create-event fields (GML only) — emit as `declare` class property
-    // declarations so TypeScript knows the fields exist at runtime without managing
-    // their initialization (suppresses TS2564 entirely for these fields).
-    if engine == EngineKind::GameMaker {
-        let type_id = group.class_def.type_id;
-        // Fields already emitted by the group.fields loop above.
-        let declared_names: std::collections::HashSet<String> =
-            group.fields.iter().map(|f| f.name.clone()).collect();
-        // Fields declared on any ancestor in the module.types parent chain.
-        let ancestor_names = collect_ancestor_field_names(type_id, &module.types);
-        for field in module.types[type_id].fields() {
-            if declared_names.contains(&field.name) || ancestor_names.contains(&field.name) {
-                continue;
-            }
-            let ident = sanitize_ident(&field.name);
-            let ts = ts_type_with_names_and_module(&field.ty, class_names, &module.types);
-            let _ = writeln!(out, "  declare {ident}: {ts};");
-        }
-    }
-    // Index signatures for AS3 `dynamic` classes and Proxy subclasses — these allow
-    // arbitrary property access by string or number key.
-    // The Flash frontend sets needs_index_signature on ClassDef; the Proxy class itself
-    // is excluded because it declares the virtual methods, not the index interface.
-    let needs_index_sig = group.class_def.needs_index_signature && group.class_def.name != "Proxy";
-    if needs_index_sig {
-        let _ = writeln!(out, "  [key: string]: any;");
-        let _ = writeln!(out, "  [key: number]: any;");
-    }
     // Abstract member declarations for interface classes (getters, setters, methods
     // that have no body in the ABC and are not emitted as real methods).
     for m in &group.class_def.abstract_members {
-        emit_abstract_member(m, engine, &module.types, out);
+        emit_abstract_member(m, engine, &module.types, out)?;
     }
     let has_fields = !group.fields.is_empty()
         || !group.class_def.static_fields.is_empty()
-        || needs_index_sig
         || !group.class_def.abstract_members.is_empty();
     if has_fields && !group.methods.is_empty() {
         out.push('\n');
@@ -723,7 +581,7 @@ pub(super) fn emit_class(
         effective_lowering_class_ref,
         engine,
         debug,
-    );
+    )?;
     let object_ts_names = resolve_object_ts_names(&module.object_names, class_names);
     let name_map: HashMap<String, String> = module
         .object_names
@@ -772,18 +630,14 @@ pub(super) fn emit_class(
             bindable_methods,
             &closure_bodies,
             known_classes,
-            &class_meta.unique_static_field_map,
             &stateful_names,
             effective_lowering_class_ref,
             engine,
             &module.sprite_names,
             &object_ts_names,
-            func_sigs,
             &name_map,
-            game_global_state_type_id,
             debug,
             out,
-            diagnostics,
         )?;
     }
 
@@ -829,14 +683,6 @@ pub(super) fn emit_class(
     Ok(())
 }
 
-/// Appends `| null` to a type string when a field has a `null` default initializer,
-/// unless the type already accommodates null (Unknown → `any`, Option → `T | null`).
-fn widen_type_for_null(ty: &Type, ts: &mut String) {
-    if !matches!(ty, Type::Value | Type::Option(_)) {
-        ts.push_str(" | null");
-    }
-}
-
 fn emit_abstract_member(
     m: &reincarnate_core::ir::AbstractMember,
     engine: EngineKind,
@@ -845,7 +691,7 @@ fn emit_abstract_member(
         reincarnate_core::ir::module::TypeDecl,
     >,
     out: &mut String,
-) {
+) -> Result<(), CoreError> {
     use crate::types::ts_type_with_module;
     let ident = sanitize_ident(&m.name);
     let ret_ts = if engine == EngineKind::Flash {
@@ -879,7 +725,10 @@ fn emit_abstract_member(
                     ts_type_with_module(p, module_types)
                 }
             } else {
-                "any".to_string()
+                return Err(CoreError::Project(format!(
+                    "abstract setter `{}` declares no parameter type",
+                    m.name
+                )));
             };
             // TypeScript disallows return type annotation on set accessors (TS1095).
             let _ = writeln!(out, "  abstract set {ident}(v: {param_ts});");
@@ -918,6 +767,7 @@ fn emit_abstract_member(
         | MethodKind::StaticInit
         | MethodKind::Closure => {}
     }
+    Ok(())
 }
 
 /// Compile closure functions into JS AST form for inlining as arrow functions.
@@ -931,7 +781,7 @@ pub(super) fn compile_closures(
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     debug: &DebugConfig,
-) -> HashMap<String, JsFunction> {
+) -> Result<HashMap<String, JsFunction>, CoreError> {
     use reincarnate_core::ir::linear;
 
     let effective_config = lowering_config_for_engine(lowering_config, engine, Some(module));
@@ -949,7 +799,7 @@ pub(super) fn compile_closures(
             &effective_config,
             debug,
             Some(&module.types),
-        );
+        )?;
 
         // Closures: self_param_name = None — the first param is the activation
         // scope, NOT `this`. This prevents the lowering pass from substituting
@@ -959,11 +809,10 @@ pub(super) fn compile_closures(
             stateful_names: crate::lower::collect_stateful_runtime_names(module),
             rt_via_this: false,
         };
-        let mut js_func = crate::lower::lower_function(&ast, &ctx);
-        crate::types::resolve_js_function_types(&mut js_func, &module.types);
+        let js_func = crate::lower::lower_function(&ast, &ctx);
         result.insert(short, js_func);
     }
-    result
+    Ok(result)
 }
 
 /// Emit a single method inside a class body.
@@ -992,18 +841,14 @@ fn emit_class_method(
     bindable_methods: &HashSet<String>,
     closure_bodies: &HashMap<String, JsFunction>,
     known_classes: &HashSet<String>,
-    unique_static_fields: &HashMap<String, String>,
     stateful_names: &std::collections::BTreeSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     sprite_names: &[String],
     object_names: &[String],
-    func_sigs: &BTreeMap<String, ExternalMethodSig>,
     name_map: &HashMap<String, String>,
-    game_global_state_type_id: Option<reincarnate_core::ir::TypeId>,
     debug: &DebugConfig,
     out: &mut String,
-    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), CoreError> {
     #![allow(clippy::too_many_arguments)]
     use reincarnate_core::ir::linear;
@@ -1039,7 +884,7 @@ fn emit_class_method(
         &effective_config,
         debug,
         Some(module_types),
-    );
+    )?;
 
     // Determine self_param_name for `this` substitution.
     // GameMaker IR places `_rt` as param 0; the real self parameter follows.
@@ -1065,13 +910,7 @@ fn emit_class_method(
         // Class methods access the runtime via `this._rt`, not a JS parameter.
         rt_via_this: true,
     };
-    let mut js_func = crate::lower::lower_function(&ast, &ctx);
-    // Resolve nested Type::Instance(TypeId) inside compound types before downstream processing.
-    crate::types::resolve_js_function_types(&mut js_func, module_types);
-    // Structural passes that depend on Binary/Unary AST patterns.
-    crate::ast_passes::rewrite_compound_assign(&mut js_func.body);
-    crate::ast_passes::rewrite_post_increment(&mut js_func.body);
-    crate::ast_passes::promote_while_to_for(&mut js_func.body);
+    let js_func = crate::lower::lower_function(&ast, &ctx);
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
@@ -1080,7 +919,6 @@ fn emit_class_method(
             closure_bodies,
             Some(&raw_name),
             name_map,
-            game_global_state_type_id,
         ),
         EngineKind::Flash => {
             let is_constructor = matches!(func.method_kind, MethodKind::Constructor);
@@ -1112,28 +950,17 @@ fn emit_class_method(
                 },
                 closure_bodies: closure_bodies.clone(),
                 known_classes: known_classes.clone(),
-                unique_static_fields: unique_static_fields.clone(),
                 activation_var: None,
                 activation_slots: std::collections::HashSet::new(),
             };
-            let mut jf = crate::rewrites::flash::rewrite_flash_function(js_func, &rewrite_ctx);
-            crate::rewrites::flash::eliminate_dead_activations(&mut jf.body);
-            jf
+            crate::rewrites::flash::rewrite_flash_function(js_func, &rewrite_ctx)
         }
         EngineKind::Twine => {
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
         }
     };
-    // Coerce numeric arguments to boolean at call sites where the signature expects boolean.
-    if engine == EngineKind::GameMaker {
-        crate::rewrites::gamemaker::coerce_bool_args(&mut js_func, func_sigs);
-    }
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
     rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound, short_to_qualified);
-    // Hoist super() to top of constructor body (after rewrite produces SuperCall nodes).
-    if engine == EngineKind::Flash && func.method_kind == MethodKind::Constructor {
-        crate::rewrites::flash::hoist_super_call(&mut js_func.body, Some(class_short_name));
-    }
     // Filter cinit: remove assignments that duplicate static readonly field defaults,
     // and skip emitting entirely if the body is empty after filtering.
     if is_cinit {
@@ -1144,43 +971,8 @@ fn emit_class_method(
             return Ok(());
         }
     }
-    crate::ast_passes::dedup_object_keys(&mut js_func, func_name, diagnostics);
-    crate::ast_passes::recover_switch_statements(&mut js_func.body, func_name, diagnostics);
-    crate::ast_passes::strip_redundant_casts(&mut js_func);
-    crate::ast_passes::coalesce_text_calls(&mut js_func.body);
-    crate::ast_passes::coalesce_array_strings(&mut js_func.body);
     crate::ast_passes::simplify_boolean_returns(&mut js_func.body);
     crate::ast_passes::hoist_else_after_terminal(&mut js_func.body);
-    // GML event handlers (Instance/Constructor methods) don't return meaningful values:
-    // the GML runtime discards any value returned from an event callback (Behavioral
-    // Equivalence — the value is unobservable). The frontend declares their IR return
-    // type as Void, but the constraint solver can widen it back to Value when the body
-    // contains a `return <expr>;` early-exit idiom; restore Void here so the emitted TS
-    // signature is `(): void` (not `(): unknown`), avoiding TS2416 (override return
-    // mismatch) and TS2345 (`this` not assignable).
-    //
-    // This is GameMaker-specific: "an instance-method return is discarded" is source-
-    // engine knowledge (Law 2). In other engines (e.g. Flash/AS3) an instance method or
-    // getter genuinely returns its value, so coercing Value→Void there would drop an
-    // observable result. Gating on `engine` keeps the void/discard semantics confined to
-    // the engine whose runtime actually discards event returns.
-    //
-    // Must run BEFORE strip_void_returns so a `return <expr>;` in the body is rewritten
-    // to a faithful discard (`<expr>; return;`, preserving side effects) rather than left
-    // as `return 0.0;` inside a `void` method (TS2322).
-    if engine == EngineKind::GameMaker
-        && matches!(
-            func.method_kind,
-            MethodKind::Instance | MethodKind::Constructor
-        )
-        && js_func.return_ty == Type::Value
-    {
-        js_func.return_ty = Type::Void;
-    }
-    // For void methods, rewrite `return <expr>;` → `<expr>; return;` to satisfy TS2322.
-    if js_func.return_ty == Type::Void {
-        crate::ast_passes::strip_void_returns(&mut js_func);
-    }
     // GML constructors in derived classes (suppress_super = false) need an explicit
     // `super()` call before any `this` access.  TypeScript enforces this as TS17009.
     // The body already contains `super.create()` (from event_inherited), but that is
@@ -1243,9 +1035,6 @@ fn emit_class_method(
     } else {
         0
     };
-    // Flash/AS3: null is valid for any reference type. Under strictNullChecks,
-    // bare `null` causes TS2322/TS2345. Enable null! assertion for Flash output.
-    crate::ast_printer::NULL_ASSERT.set(engine == EngineKind::Flash);
     crate::ast_printer::print_class_method(
         &js_func,
         &raw_name,
@@ -1256,36 +1045,7 @@ fn emit_class_method(
         module_types,
         out,
     );
-    crate::ast_printer::NULL_ASSERT.set(false);
     Ok(())
-}
-
-/// Collect the set of field names declared on any ancestor of `type_id` in the
-/// `module.types` parent chain.  Used to avoid re-emitting inherited fields as
-/// `declare` properties on a subclass.
-fn collect_ancestor_field_names(
-    type_id: TypeId,
-    module_types: &reincarnate_core::entity::PrimaryMap<
-        TypeId,
-        reincarnate_core::ir::module::TypeDecl,
-    >,
-) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    let mut current = match &module_types[type_id] {
-        reincarnate_core::ir::module::TypeDecl::Object { parent, .. } => *parent,
-        _ => return names,
-    };
-    while let Some(id) = current {
-        let decl = &module_types[id];
-        for f in decl.fields() {
-            names.insert(f.name.clone());
-        }
-        current = match decl {
-            reincarnate_core::ir::module::TypeDecl::Object { parent, .. } => *parent,
-            _ => None,
-        };
-    }
-    names
 }
 
 /// Append `throw new Error("unreachable")` to a non-void function body if the
@@ -1298,11 +1058,7 @@ fn collect_ancestor_field_names(
 /// of after the switch.  This prevents TS7027 ("Unreachable code") when
 /// TypeScript can prove the switch is exhaustive from the discriminant type.
 fn ensure_trailing_unreachable(func: &Function, js_func: &mut JsFunction) {
-    // Key off the effective emitted return type (`js_func.return_ty`), not the raw
-    // IR signature: a GML event method's IR return is `Value` but is emitted as
-    // `void`, and `strip_void_returns` has already removed any trailing `return;`.
-    // Appending an unreachable throw to such a void method is wrong — control simply
-    // falls off the end, which is valid for `void`.
+    // A void function simply falls off its end; appending a throw there would be wrong.
     if matches!(js_func.return_ty, Type::Void) || matches!(func.sig.return_ty, Type::Void) {
         return;
     }
