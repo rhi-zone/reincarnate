@@ -328,10 +328,11 @@ pub fn resolve_multiname_structured(
 
 /// Resolve a multiname index to an IR `Type`. Index 0 is the `*` type.
 ///
-/// Only the AS3 primitive types and `Array` have an IR type of their own.
-/// `Object` and the program's own classes are left untyped (`InferVar`): the
-/// declaration is not evidence of the value's type, and a `TypeId` is
-/// unavailable without module access. Any other class is defined outside the
+/// Only the AS3 primitive types have an IR type of their own. `Object` and the
+/// program's own classes are left untyped (`InferVar`): the declaration is not
+/// evidence of the value's type, and a `TypeId` is unavailable without module
+/// access. `Array` is an error, because the IR array has a uniform element
+/// type and an AS3 Array does not. Any other class is defined outside the
 /// program, and a reference to it has no IR representation, so it is an error.
 pub fn resolve_type(
     pool: &ConstantPool,
@@ -352,7 +353,12 @@ pub fn resolve_type(
         "Boolean" => Type::Bool,
         "String" => Type::String,
         "void" => Type::Void,
-        "Array" => Type::Array(Box::new(Type::fresh_var())),
+        "Array" => {
+            return Err(
+                "type `Array` has no IR type: the IR array has a uniform element type, while an AS3 Array is sparse and carries dynamic properties"
+                    .to_string(),
+            );
+        }
         "Object" => Type::fresh_var(),
         _ if program_classes.contains(&name) => Type::fresh_var(),
         _ => {

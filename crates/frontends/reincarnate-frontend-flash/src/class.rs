@@ -40,8 +40,7 @@ pub fn translate_class(
     let class = &abc.classes[class_idx];
     let pool = &abc.constant_pool;
 
-    // Class names are qualified names.
-    let class_qname = resolve_multiname_structured(pool, &instance.name)?;
+    let class_qname = class_name(pool, &instance.name)?;
     let class_short_name = class_qname.name;
     let class_ns = class_qname.namespace;
 
@@ -79,7 +78,6 @@ pub fn translate_class(
     };
 
     let mut functions = Vec::new();
-    let mut inner_functions = Vec::new();
 
     // Constructor: Instance.init_method
     let ctor = translate_class_method(
@@ -89,7 +87,6 @@ pub fn translate_class(
         true,
         Some(&class_short_name),
         class_type_ids,
-        &mut inner_functions,
         program_classes,
     )?;
     if let Some(mut func) = ctor {
@@ -117,7 +114,6 @@ pub fn translate_class(
                 true,
                 Some(&class_short_name),
                 class_type_ids,
-                &mut inner_functions,
                 program_classes,
             )? {
                 func.namespace = class_ns.clone();
@@ -165,7 +161,6 @@ pub fn translate_class(
         true,
         None,
         class_type_ids,
-        &mut inner_functions,
         program_classes,
     )?;
     if let Some(mut func) = cinit {
@@ -198,7 +193,6 @@ pub fn translate_class(
                 true,
                 None,
                 class_type_ids,
-                &mut inner_functions,
                 program_classes,
             )?
             else {
@@ -210,15 +204,6 @@ pub fn translate_class(
             func.visibility = visibility;
             functions.push(func);
         }
-    }
-
-    // Annotate closure bodies and add them to the class.
-    for mut func in inner_functions {
-        func.namespace = class_ns.clone();
-        func.class = Some(class_short_name.clone());
-        func.method_kind = MethodKind::Closure;
-        func.visibility = Visibility::Private;
-        functions.push(func);
     }
 
     Ok(ClassInfo {
@@ -250,6 +235,12 @@ const CLAIM_OTHER: u8 = 4;
 fn check_trait_names(pool: &ConstantPool, traits: &[Trait], side: &str) -> Result<(), String> {
     let mut claimed: HashMap<String, u8> = HashMap::new();
     for trait_ in traits {
+        if !trait_.metadata.is_empty() {
+            return Err(format!(
+                "{side} trait `{}`: metadata tags (such as `[Embed]`) have no IR representation",
+                resolve_trait_bare_name(pool, trait_)?
+            ));
+        }
         let bit = match &trait_.kind {
             TraitKind::Getter { .. } => CLAIM_GETTER,
             TraitKind::Setter { .. } => CLAIM_SETTER,
@@ -449,7 +440,6 @@ fn translate_class_method(
     has_self: bool,
     class_name: Option<&str>,
     class_type_ids: &HashMap<String, TypeId>,
-    inner_functions: &mut Vec<Function>,
     program_classes: &HashSet<String>,
 ) -> Result<Option<Function>, String> {
     let idx = method_idx.0 as usize;
@@ -478,10 +468,8 @@ fn translate_class_method(
     if has_self {
         let self_ty = match class_name {
             Some(name) => {
-                // Look up the short class name (strip package prefix) in the pre-interned map.
-                let short = name.rsplit("::").next().unwrap_or(name);
-                let id = class_type_ids.get(short).copied().ok_or_else(|| {
-                    format!("{func_name}: class `{short}` has no interned TypeId for its `this` parameter")
+                let id = class_type_ids.get(name).copied().ok_or_else(|| {
+                    format!("{func_name}: class `{name}` has no interned TypeId for its `this` parameter")
                 })?;
                 Type::Instance(id)
             }
@@ -513,15 +501,6 @@ fn translate_class_method(
         );
     }
 
-    // AVM2 NEED_REST: the method receives extra arguments as an Array in the
-    // next register after the declared params.  Add an untyped-element Array param
-    // so translate_method_body initializes the register from the function arg.
-    let has_rest = method.flags.contains(MethodFlags::NEED_REST);
-    if has_rest {
-        param_types.push(Type::Array(Box::new(Type::fresh_var())));
-        param_names.push(None); // name comes from Op::Debug
-    }
-
     // Trim trailing None values to keep defaults vec minimal.
     while defaults.last() == Some(&None) {
         defaults.pop();
@@ -533,7 +512,7 @@ fn translate_class_method(
         params: param_types,
         return_ty: return_type,
         defaults,
-        has_rest_param: has_rest,
+        has_rest_param: false,
     };
 
     let func = translate_method_body(
@@ -543,7 +522,6 @@ fn translate_class_method(
         sig,
         &param_names,
         has_self,
-        inner_functions,
         program_classes,
     )?;
     Ok(Some(func))
@@ -553,7 +531,7 @@ fn translate_class_method(
 ///
 /// Fails on a constant-pool index that is out of range, on `undefined` (the IR
 /// has no undefined constant) and on namespace defaults (no IR constant).
-pub fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<Constant, String> {
+fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<Constant, String> {
     match dv {
         DefaultValue::True => Ok(Constant::Bool(true)),
         DefaultValue::False => Ok(Constant::Bool(false)),
@@ -606,18 +584,47 @@ fn dotted_name(namespace: &[String], name: &str) -> String {
     }
 }
 
-/// The names (as `resolve_class_ref` spells them) of the classes an ABC file defines.
-pub fn defined_classes(abc: &AbcFile) -> Result<HashSet<String>, String> {
-    let mut names = HashSet::new();
-    for instance in &abc.instances {
-        let qn = resolve_multiname_structured(&abc.constant_pool, &instance.name)?;
-        names.insert(if qn.namespace.is_empty() {
-            qn.name
-        } else {
-            format!("{}::{}", qn.namespace.join("."), qn.name)
-        });
+/// The qualified name of a defined class. Only a package namespace names a
+/// class; another namespace kind would be flattened into the bare name.
+fn class_name(
+    pool: &ConstantPool,
+    index: &Index<swf::avm2::types::Multiname>,
+) -> Result<crate::multiname::QualifiedName, String> {
+    let qn = resolve_multiname_structured(pool, index)?;
+    if qn.ns_kind != NsKind::Package {
+        return Err(format!(
+            "class `{}` is in a {:?} namespace; only a package namespace names a class, and the namespace kind would be flattened into the name",
+            qn.name, qn.ns_kind
+        ));
     }
-    Ok(names)
+    Ok(qn)
+}
+
+/// A class an ABC file defines.
+pub struct DefinedClass {
+    /// The name as `resolve_class_ref` spells it (`pkg.sub::Name`).
+    pub qualified: String,
+    /// The bare name, by which the IR interns types.
+    pub short: String,
+}
+
+/// The classes an ABC file defines, in definition order (duplicates included,
+/// for the caller to reject).
+pub fn defined_classes(abc: &AbcFile) -> Result<Vec<DefinedClass>, String> {
+    abc.instances
+        .iter()
+        .map(|instance| {
+            let qn = class_name(&abc.constant_pool, &instance.name)?;
+            Ok(DefinedClass {
+                qualified: if qn.namespace.is_empty() {
+                    qn.name.clone()
+                } else {
+                    format!("{}::{}", qn.namespace.join("."), qn.name)
+                },
+                short: qn.name,
+            })
+        })
+        .collect()
 }
 
 /// Translate all classes and scripts in an ABC file into an IR module.
@@ -637,7 +644,7 @@ pub fn translate_abc_to_module(
     // Types are interned by short name, so two classes sharing one would be merged.
     let mut class_type_ids: HashMap<String, TypeId> = HashMap::new();
     for instance in &abc.instances {
-        let short = resolve_multiname_structured(pool, &instance.name)?.name;
+        let short = class_name(pool, &instance.name)?.name;
         if class_type_ids.contains_key(&short) {
             return Err(format!(
                 "more than one class is named `{short}` (types are interned by short name)"

@@ -80,15 +80,7 @@ impl Frontend for FlashFrontend {
             }
         }
 
-        // Every class the SWF defines; a reference to any other class names
-        // one outside the program.
-        let mut program_classes = std::collections::HashSet::new();
-        for (module_name, abc) in &abcs {
-            program_classes.extend(
-                class::defined_classes(abc)
-                    .map_err(|e| translate_err(format!("{module_name}: {e}")))?,
-            );
-        }
+        let program_classes = program_classes(&abcs).map_err(translate_err)?;
 
         for (module_name, abc) in &abcs {
             let module = class::translate_abc_to_module(
@@ -101,11 +93,12 @@ impl Frontend for FlashFrontend {
             modules.push(module);
         }
 
-        if document_class.is_some() && modules.iter().all(|m| m.entry_point.is_none()) {
-            return Err(translate_err(format!(
-                "document class `{}` is not defined by any ABC tag",
-                document_class.as_deref().unwrap_or_default()
-            )));
+        if let Some(document_class) = &document_class {
+            if modules.iter().all(|m| m.entry_point.is_none()) {
+                return Err(translate_err(format!(
+                    "document class `{document_class}` is not defined by any ABC tag"
+                )));
+            }
         }
 
         Ok(FrontendOutput {
@@ -115,6 +108,33 @@ impl Frontend for FlashFrontend {
             frontend_passes: vec![],
         })
     }
+}
+
+/// Every class the SWF defines; a reference to any other class names one
+/// outside the program. Types are interned by bare name, so a second class
+/// with the same bare name, in any ABC tag, is an error.
+fn program_classes(
+    abcs: &[(String, swf::avm2::types::AbcFile)],
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut classes = std::collections::HashSet::new();
+    let mut first_definition: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for (module_name, abc) in abcs {
+        let defined = class::defined_classes(abc).map_err(|e| format!("{module_name}: {e}"))?;
+        for class in defined {
+            if let Some((first_module, first_qualified)) = first_definition.insert(
+                class.short.clone(),
+                (module_name.clone(), class.qualified.clone()),
+            ) {
+                return Err(format!(
+                    "more than one class is named `{}`: `{first_qualified}` in {first_module} and `{}` in {module_name}",
+                    class.short, class.qualified
+                ));
+            }
+            classes.insert(class.qualified);
+        }
+    }
+    Ok(classes)
 }
 
 /// The SWF header (stage size, frame rate) is not represented in the IR, so a
@@ -130,11 +150,8 @@ fn header_unrepresented(header: &swf::HeaderExt) -> Result<(), String> {
 /// The variant name of a tag, for error messages.
 fn tag_name(tag: &swf::Tag) -> String {
     let debug = format!("{tag:?}");
-    debug
-        .split(['(', ' ', '{'])
-        .next()
-        .unwrap_or_default()
-        .to_string()
+    let end = debug.find(['(', ' ', '{']).unwrap_or(debug.len());
+    debug[..end].to_string()
 }
 
 /// Classify every SWF tag and return the document class (`SymbolClass` id 0).
@@ -296,5 +313,69 @@ mod tests {
             swf::Tag::ShowFrame,
         ];
         assert!(check_tags(&tags).unwrap_err().contains("ActionScript 3"));
+    }
+
+    fn abc_defining(classes: &[(&str, &str)]) -> swf::avm2::types::AbcFile {
+        use swf::avm2::types::*;
+        let mut pool = ConstantPool {
+            ints: vec![],
+            uints: vec![],
+            doubles: vec![],
+            strings: vec![],
+            namespaces: vec![],
+            namespace_sets: vec![],
+            multinames: vec![],
+        };
+        let mut instances = vec![];
+        for (package, name) in classes {
+            pool.strings.push(package.as_bytes().to_vec());
+            let package_str = Index::new(pool.strings.len() as u32);
+            pool.strings.push(name.as_bytes().to_vec());
+            let name_str = Index::new(pool.strings.len() as u32);
+            pool.namespaces.push(Namespace::Package(package_str));
+            let namespace = Index::new(pool.namespaces.len() as u32);
+            pool.multinames.push(Multiname::QName {
+                namespace,
+                name: name_str,
+            });
+            instances.push(Instance {
+                name: Index::new(pool.multinames.len() as u32),
+                super_name: Index::new(0),
+                is_sealed: true,
+                is_final: false,
+                is_interface: false,
+                protected_namespace: None,
+                interfaces: vec![],
+                init_method: Index::new(0),
+                traits: vec![],
+            });
+        }
+        AbcFile {
+            major_version: 46,
+            minor_version: 16,
+            constant_pool: pool,
+            methods: vec![],
+            metadata: vec![],
+            instances,
+            classes: vec![],
+            scripts: vec![],
+            method_bodies: vec![],
+        }
+    }
+
+    #[test]
+    fn duplicate_class_names_across_abc_tags_are_errors() {
+        let abcs = vec![
+            ("a".to_string(), abc_defining(&[("p", "Foo")])),
+            ("b".to_string(), abc_defining(&[("q", "Bar"), ("q", "Foo")])),
+        ];
+        let err = program_classes(&abcs).unwrap_err();
+        assert!(err.contains("more than one class is named `Foo`"), "{err}");
+
+        let distinct = vec![
+            ("a".to_string(), abc_defining(&[("p", "Foo")])),
+            ("b".to_string(), abc_defining(&[("q", "Bar")])),
+        ];
+        assert_eq!(program_classes(&distinct).unwrap().len(), 2);
     }
 }
