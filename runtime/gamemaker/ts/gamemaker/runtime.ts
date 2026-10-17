@@ -1546,9 +1546,9 @@ export class GameRuntime {
     const nearY = Math.max(b.y1, Math.min(cy, b.y2));
     return Math.hypot(nearX - cx, nearY - cy) <= r;
   }
-  private _getCandidates(cls: typeof GMLObject | GMLObject | -1 | -3, notme: boolean): GMLObject[] {
+  private _getCandidates(cls: typeof GMLObject | GMLObject | -3, notme: boolean): GMLObject[] {
     let candidates: GMLObject[];
-    if (cls === -1 || cls === -3) { // all / other
+    if (cls === -3) { // all
       candidates = this.roomVariables;
     } else if (cls instanceof GMLObject) {
       // specific instance passed directly
@@ -1564,7 +1564,7 @@ export class GameRuntime {
       : candidates.filter((o) => !deact.has(o));
   }
 
-  collision_line(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+  collision_line(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean): any {
     if (prec) throw new Error("collision_line: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -1586,7 +1586,7 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_rectangle(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+  collision_rectangle(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean): any {
     if (prec) throw new Error("collision_rectangle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -1594,7 +1594,7 @@ export class GameRuntime {
     }
     return -4;
   }
-  place_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): boolean {
+  place_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -3): boolean {
     if (!this._self) throw new Error("place_meeting: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
     for (const inst of this._getCandidates(cls, true)) {
@@ -1603,7 +1603,7 @@ export class GameRuntime {
     }
     return false;
   }
-  instance_place(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): any {
+  instance_place(x: number, y: number, cls: typeof GMLObject | GMLObject | -3): any {
     if (!this._self) throw new Error("instance_place: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
     for (const inst of this._getCandidates(cls, true)) {
@@ -2040,7 +2040,7 @@ export class GameRuntime {
   steam_ugc_submit_item_update(_handle: number, _note: string): void { throw new Error("steam_ugc_submit_item_update: not yet implemented"); }
 
   // ---- More collision ----
-  collision_point(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+  collision_point(x: number, y: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean): any {
     if (prec) throw new Error("collision_point: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -2048,7 +2048,7 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_circle(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -1,
+  collision_circle(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -3,
     prec: boolean, notme: boolean): any {
     if (prec) throw new Error("collision_circle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
@@ -2057,7 +2057,7 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_ellipse(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+  collision_ellipse(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean): any {
     if (prec) throw new Error("collision_ellipse: precise (pixel mask) collision is not implemented");
     const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
     const rx = Math.abs(x2 - x1) / 2, ry = Math.abs(y2 - y1) / 2;
@@ -2070,7 +2070,7 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_line_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: number | boolean = 0): number {
+  collision_line_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean, list: number, ordered: number | boolean = 0): number {
     if (prec) throw new Error("collision_line_list: precise (pixel mask) collision is not implemented");
     if (ordered) throw new Error("collision_line_list: ordered results are not implemented");
     let count = 0;
@@ -2096,7 +2096,7 @@ export class GameRuntime {
     }
     return count;
   }
-  collision_rectangle_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+  collision_rectangle_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
     if (prec) throw new Error("collision_rectangle_list: precise (pixel mask) collision is not implemented");
     if (ordered) throw new Error("collision_rectangle_list: ordered results are not implemented");
     let count = 0;
@@ -2486,7 +2486,7 @@ export class GameRuntime {
     ctx.fillStyle = `rgb(${r},${g},${b})`;
     ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   }
-  position_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): boolean {
+  position_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -3): boolean {
     // Checks if the point (x, y) is inside any instance of cls
     for (const inst of this._getCandidates(cls, true)) {
       const bb = this._getBBox(inst);
@@ -2591,7 +2591,7 @@ export class GameRuntime {
   layer_sequence_destroy(_seq: number): void { throw new Error("layer_sequence_destroy: not yet implemented"); }
 
   // ---- More collision ----
-  collision_ellipse_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+  collision_ellipse_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
     if (prec) throw new Error("collision_ellipse_list: precise (pixel mask) collision is not implemented");
     if (ordered) throw new Error("collision_ellipse_list: ordered results are not implemented");
     const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
@@ -2668,7 +2668,7 @@ export class GameRuntime {
     if (sx1 >= dx1 && sx2 <= dx2 && sy1 >= dy1 && sy2 <= dy2) return 2;
     return 1;
   }
-  collision_circle_list(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+  collision_circle_list(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
     if (prec) throw new Error("collision_circle_list: precise (pixel mask) collision is not implemented");
     if (ordered) throw new Error("collision_circle_list: ordered results are not implemented");
     let count = 0;
@@ -3194,7 +3194,7 @@ export class GameRuntime {
     }
     return best;
   }
-  instance_position(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): any {
+  instance_position(x: number, y: number, cls: typeof GMLObject | GMLObject | -3): any {
     for (const inst of this._getCandidates(cls, false)) {
       const bb = this._getBBox(inst);
       if (this._bboxContainsPoint(bb, x, y)) return inst;
@@ -3276,7 +3276,7 @@ export class GameRuntime {
     const cy2 = Math.min(g.vcells - 1, Math.floor((y2 - g.top) / g.cellh));
     for (let cy = cy1; cy <= cy2; cy++) for (let cx = cx1; cx <= cx2; cx++) g.blocked[cy * g.hcells + cx] = 1;
   }
-  mp_grid_add_instances(id: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean): void {
+  mp_grid_add_instances(id: number, cls: typeof GMLObject | GMLObject | -3, prec: boolean): void {
     if (prec) throw new Error("mp_grid_add_instances: precise (pixel mask) collision is not implemented");
     const g = this._need(this._mpGrids, "mpGrids", id);
     for (const inst of this._getCandidates(cls, false)) {
@@ -3522,7 +3522,7 @@ export class GameRuntime {
 
   // ---- Instance position/collision with DS list ----
 
-  instance_place_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, list: number, notme: boolean): number {
+  instance_place_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -3, list: number, notme: boolean): number {
     if (!this._self) throw new Error("instance_place_list: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
     let count = 0;
@@ -3532,7 +3532,7 @@ export class GameRuntime {
     }
     return count;
   }
-  instance_position_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, list: number, notme: boolean): number {
+  instance_position_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -3, list: number, notme: boolean): number {
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
