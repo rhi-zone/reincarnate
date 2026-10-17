@@ -533,19 +533,9 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         }),
 
         // --- String operations ---
-        "string_length_str" => Some(JsExpr::Field {
-            object: Box::new(lower_expr(&args[0], ctx)),
-            field: "length".to_string(),
-        }),
-        "string_upper_str" => Some(method_call(0, "toUpperCase", &[], args, ctx)),
-        "string_lower_str" => Some(method_call(0, "toLowerCase", &[], args, ctx)),
-        "string_char_at_str" => Some(method_call(0, "charAt", &[1], args, ctx)),
-        "string_slice_str" => Some(method_call(0, "slice", &[1, 2], args, ctx)),
         "string_split_str" => Some(method_call(0, "split", &[1], args, ctx)),
         "string_join_arr" => Some(method_call(0, "join", &[1], args, ctx)),
-        "string_char_code_at_str" => Some(method_call(0, "charCodeAt", &[1], args, ctx)),
         "string_repeat_str" => Some(method_call(0, "repeat", &[1], args, ctx)),
-        "string_replace_first_str" => Some(method_call(0, "replace", &[1, 2], args, ctx)),
 
         // --- Array operations ---
         "array_length_arr" => Some(JsExpr::Field {
@@ -582,10 +572,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
         "array_get_index_arr" => Some(method_call(0, "indexOf", &[1], args, ctx)),
         // --- Other ---
-        "chr_f64" => Some(JsExpr::Call {
-            callee: Box::new(build_dotted_path("String.fromCharCode")),
-            args: vec![lower_expr(&args[0], ctx)],
-        }),
         "to_number_unknown" | "to_number_str" => Some(JsExpr::Call {
             callee: Box::new(JsExpr::Var("Number".to_string())),
             args: vec![lower_expr(&args[0], ctx)],
@@ -730,54 +716,6 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
                 JsExpr::Literal(reincarnate_core::ir::value::Constant::String(String::new())),
             ],
         }),
-
-        // string_format_rt(n, tot, dec) -> (s => s.length < tot ? s.padStart(tot) : s)(n.toFixed(dec))
-        // Mirrors runtime.ts: const s = n.toFixed(dec); return s.length < tot ? s.padStart(tot) : s;
-        "string_format_rt" => {
-            let n = lower_expr(&args[0], ctx);
-            let tot = lower_expr(&args[1], ctx);
-            let dec = lower_expr(&args[2], ctx);
-            let s_fixed = JsExpr::Call {
-                callee: Box::new(JsExpr::Field {
-                    object: Box::new(n),
-                    field: "toFixed".to_string(),
-                }),
-                args: vec![dec],
-            };
-            let s_len = JsExpr::Field {
-                object: Box::new(JsExpr::Var("s".to_string())),
-                field: "length".to_string(),
-            };
-            let s_lt_tot = JsExpr::Cmp {
-                kind: CmpKind::Lt,
-                lhs: Box::new(s_len),
-                rhs: Box::new(tot.clone()),
-            };
-            let s_padstart = JsExpr::Call {
-                callee: Box::new(JsExpr::Field {
-                    object: Box::new(JsExpr::Var("s".to_string())),
-                    field: "padStart".to_string(),
-                }),
-                args: vec![tot],
-            };
-            let ternary = JsExpr::Ternary {
-                cond: Box::new(s_lt_tot),
-                then_val: Box::new(s_padstart),
-                else_val: Box::new(JsExpr::Var("s".to_string())),
-            };
-            let arrow = JsExpr::ArrowFunction {
-                params: vec![("s".to_string(), Type::String)],
-                return_ty: Type::String,
-                body: vec![JsStmt::Return(Some(ternary))],
-                has_rest_param: false,
-                cast_as: None,
-                infer_param_types: false,
-            };
-            Some(JsExpr::Call {
-                callee: Box::new(arrow),
-                args: vec![s_fixed],
-            })
-        }
 
         // --- Comparison builtins ---
         "cmp_eq" => Some(JsExpr::Cmp {

@@ -1779,10 +1779,6 @@ export class GameRuntime {
     // Approximate — requires canvas font metrics for accuracy
     return 16;
   }
-  string_format(n: number, tot: number, dec: number): string {
-    const s = n.toFixed(dec);
-    return s.length < tot ? s.padStart(tot) : s;
-  }
   font_add(_name: string, _size: number, _bold: boolean, _italic: boolean, _first: number, _last: number): number { throw new Error("font_add: not yet implemented"); }
   font_get_name(font: number): string { throw new Error("gamemaker runtime: font_get_name requires the sprite/texture/font/room data that the frontend no longer emits"); }
   font_exists(font: number): boolean { throw new Error("gamemaker runtime: font_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
@@ -2861,9 +2857,6 @@ export class GameRuntime {
 
   // ---- More string ----
   string_width_ext(_str: string, _sep: number, _w: number): number { return _str.length * 8; }
-  string_replace(str: string, sub: string, rep: string): string {
-    return str.replace(sub, rep);
-  }
 
 
   // ---- Clipboard ----
@@ -3173,9 +3166,6 @@ export class GameRuntime {
   get_integer_async(_message: string, _default: number): number { return _default; }
   show_message(_str: string): void { console.log("GML show_message:", _str); }
 
-  // ---- char ----
-  chr(code: number): string { return String.fromCharCode(code); }
-
   // ---- More buffer ----
   buffer_peek(bufId: number, offset: number, type: number): any {
     const buf = this._buffer(bufId);
@@ -3312,13 +3302,6 @@ export class GameRuntime {
   sprite_prefetch(_spr: number): void { /* no-op */ }
   sprite_set_speed(spr: number, speed: number, _type: number): void {
     this._spriteSpeedOverrides.set(spr, speed);
-  }
-
-  // ---- ord / chr extras ----
-  ord(char: string): number {
-    const c = char.charCodeAt(0);
-    if (Number.isNaN(c)) throw new Error("ord: empty string");
-    return c;
   }
 
   // ---- Type checks ----

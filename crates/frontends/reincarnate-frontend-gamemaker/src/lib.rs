@@ -1569,16 +1569,6 @@ fn register_gml_backend_primitives(module: &mut Module) {
             ..Default::default()
         },
     );
-    // string_format_rt: (Float64, Float64, Float64) -> String
-    // Emitted as: (s => s.length < tot ? s.padStart(tot) : s)(n.toFixed(dec))
-    module.register_runtime(
-        "string_format_rt",
-        FunctionSig {
-            params: vec![Type::Float(64), Type::Float(64), Type::Float(64)],
-            return_ty: Type::String,
-            ..Default::default()
-        },
-    );
     // variable_struct_exists_rt: (Value, String) -> Bool
     // Emitted as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
     module.register_runtime(

@@ -169,18 +169,9 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
         "make_colour_hsv",
         module.lookup_runtime("make_color_hsv").unwrap(),
     );
-    attach_body_string_length(module)?;
-    attach_body_string_upper(module)?;
-    attach_body_string_lower(module)?;
-    attach_body_string_char_at(module)?;
-    attach_body_string_copy(module)?;
-    attach_body_string_delete(module)?;
-    attach_body_string_insert(module)?;
     attach_body_string_replace_all(module)?;
     attach_body_string_count(module)?;
-    attach_body_string_ord_at(module)?;
     attach_body_string_repeat(module)?;
-    attach_body_string_replace(module)?;
     attach_body_string_hash_to_newline(module)?;
     attach_body_array_length(module)?;
     attach_body_array_length_1d(module)?;
@@ -190,11 +181,8 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_tan(module)?;
     attach_body_arcsin(module)?;
     attach_body_arccos(module)?;
-    attach_body_ord(module)?;
     attach_body_string_digits(module)?;
     attach_body_string_letters(module)?;
-    attach_body_string_format(module)?;
-    attach_body_chr(module)?;
     attach_body_ln(module)?;
     attach_body_math_get_epsilon(module)?;
     attach_body_is_nan(module)?;
@@ -1054,163 +1042,6 @@ fn attach_body_make_color_rgb(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// string_length(s: String) -> Float(64)  =  s.length
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_length(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("string_length", &[Type::String], Type::Float(64), |b| {
-        let s = b.param(0);
-        let result = b.try_call_named("string_length_str", &[s], Type::Float(64))?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_upper(s: String) -> String  =  s.toUpperCase()
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_upper(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("string_upper", &[Type::String], Type::String, |b| {
-        let s = b.param(0);
-        let result = b.try_call_named("string_upper_str", &[s], Type::String)?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_lower(s: String) -> String  =  s.toLowerCase()
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_lower(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("string_lower", &[Type::String], Type::String, |b| {
-        let s = b.param(0);
-        let result = b.try_call_named("string_lower_str", &[s], Type::String)?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_char_at(s: String, index: Float(64)) -> String
-//   GML is 1-based: s.charAt(index - 1)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_char_at(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_char_at",
-        &[Type::String, Type::Float(64)],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            let index = b.param(1);
-
-            let one = b.const_float(1.0);
-            let idx_zero = b.sub(index, one);
-            let result = b.try_call_named("string_char_at_str", &[s, idx_zero], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_copy(s: String, index: Float(64), count: Float(64)) -> String
-//   GML is 1-based: s.slice(index-1, index-1+count)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_copy(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_copy",
-        &[Type::String, Type::Float(64), Type::Float(64)],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            let index = b.param(1);
-            let count = b.param(2);
-
-            let one = b.const_float(1.0);
-            let start = b.sub(index, one); // index - 1  (0-based start)
-            let end = b.add(start, count); // start + count  (0-based exclusive end)
-            let result = b.try_call_named("string_slice_str", &[s, start, end], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_delete(s: String, index: Float(64), count: Float(64)) -> String
-//   s.slice(0, index-1) + s.slice(index-1+count, length)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_delete(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_delete",
-        &[Type::String, Type::Float(64), Type::Float(64)],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            let index = b.param(1);
-            let count = b.param(2);
-
-            let zero = b.const_float(0.0);
-            let one = b.const_float(1.0);
-            let idx_minus1 = b.sub(index, one); // index - 1  (0-based)
-            let tail_start = b.add(idx_minus1, count); // index - 1 + count
-            let len = b.try_call_named("string_length_str", &[s], Type::Float(64))?;
-
-            let head =
-                b.try_call_named("string_slice_str", &[s, zero, idx_minus1], Type::String)?;
-            let tail = b.try_call_named("string_slice_str", &[s, tail_start, len], Type::String)?;
-            let result = b.try_call_named("concat_str", &[head, tail], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_insert(substr: String, s: String, index: Float(64)) -> String
-//   s.slice(0, index-1) + substr + s.slice(index-1)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_insert(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_insert",
-        &[Type::String, Type::String, Type::Float(64)],
-        Type::String,
-        |b| {
-            let substr = b.param(0);
-            let s = b.param(1);
-            let index = b.param(2);
-
-            let zero = b.const_float(0.0);
-            let one = b.const_float(1.0);
-            let idx_minus1 = b.sub(index, one); // index - 1  (0-based)
-            let len = b.try_call_named("string_length_str", &[s], Type::Float(64))?;
-
-            let head =
-                b.try_call_named("string_slice_str", &[s, zero, idx_minus1], Type::String)?;
-            let tail = b.try_call_named("string_slice_str", &[s, idx_minus1, len], Type::String)?;
-            // head + substr + tail  (two string concatenations)
-            let head_sub = b.try_call_named("concat_str", &[head, substr], Type::String)?;
-            let result = b.try_call_named("concat_str", &[head_sub, tail], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // string_replace_all(str: String, substr: String, newstr: String) -> String
 //   str.split(substr).join(newstr)
 // ---------------------------------------------------------------------------
@@ -1262,32 +1093,6 @@ fn attach_body_string_count(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// string_ord_at(str: String, index: Float(64)) -> Float(64)
-//   GML: char code at 1-based index
-//   JS equivalent: str.charCodeAt(index - 1)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_ord_at(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_ord_at",
-        &[Type::String, Type::Float(64)],
-        Type::Float(64),
-        |b| {
-            let s = b.param(0);
-            let idx = b.param(1);
-
-            let one = b.const_float(1.0);
-            let idx0 = b.sub(idx, one); // convert 1-based GML index to 0-based JS
-            let result =
-                b.try_call_named("string_char_code_at_str", &[s, idx0], Type::Float(64))?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // string_repeat(str: String, count: Float(64)) -> String
 //   JS: str.repeat(count)
 // ---------------------------------------------------------------------------
@@ -1301,30 +1106,6 @@ fn attach_body_string_repeat(module: &mut Module) -> Result<(), CoreError> {
             let s = b.param(0);
             let n = b.param(1);
             let result = b.try_call_named("string_repeat_str", &[s, n], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_replace(str: String, substr: String, newstr: String) -> String
-//   GML: replaces FIRST occurrence only
-//   JS: str.replace(substr, newstr)
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_replace(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_replace",
-        &[Type::String, Type::String, Type::String],
-        Type::String,
-        |b| {
-            let s = b.param(0);
-            let sub = b.param(1);
-            let new = b.param(2);
-            let result =
-                b.try_call_named("string_replace_first_str", &[s, sub, new], Type::String)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -1496,23 +1277,6 @@ fn attach_body_arccos(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// ord(s: String) -> Float(64)
-//   GML: returns the Unicode code point of the first character of s.
-//   JS: s.charCodeAt(0)
-// ---------------------------------------------------------------------------
-
-fn attach_body_ord(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("ord", &[Type::String], Type::Float(64), |b| {
-        let s = b.param(0);
-        let zero = b.const_float(0.0);
-        let result = b.try_call_named("string_char_code_at_str", &[s, zero], Type::Float(64))?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // string_digits(s: String) -> String
 //   GML: strips all non-digit characters from s.
 //   JS: s.replace(/\D/g, "") via string_digits_rt backend primitive.
@@ -1538,46 +1302,6 @@ fn attach_body_string_letters(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("string_letters", &[Type::String], Type::String, |b| {
         let s = b.param(0);
         let result = b.try_call_named("string_letters_rt", &[s], Type::String)?;
-        b.ret(Some(result));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// string_format(n: Float64, tot: Float64, dec: Float64) -> String
-//   GML: format n with dec decimal places, padded to tot total width.
-//   JS: (s => s.length < tot ? s.padStart(tot) : s)(n.toFixed(dec))
-//       via string_format_rt backend primitive.
-// ---------------------------------------------------------------------------
-
-fn attach_body_string_format(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "string_format",
-        &[Type::Float(64), Type::Float(64), Type::Float(64)],
-        Type::String,
-        |b| {
-            let n = b.param(0);
-            let tot = b.param(1);
-            let dec = b.param(2);
-            let result = b.try_call_named("string_format_rt", &[n, tot, dec], Type::String)?;
-            b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// chr(n: Float(64)) -> String
-//   GML: returns the character corresponding to Unicode code point n.
-//   JS: String.fromCharCode(n)
-// ---------------------------------------------------------------------------
-
-fn attach_body_chr(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("chr", &[Type::Float(64)], Type::String, |b| {
-        let n = b.param(0);
-        let result = b.try_call_named("chr_f64", &[n], Type::String)?;
         b.ret(Some(result));
         Ok(())
     })?;
