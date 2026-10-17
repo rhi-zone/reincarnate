@@ -12,17 +12,12 @@
 //! the other 9,999.
 
 use super::ast::*;
-use super::custom_macros::CustomMacroRegistry;
 use super::macros::{self, MacroKind};
 use crate::html_util;
 
 /// Parse a SugarCube passage source string into an AST.
-///
-/// When `registry` is `Some`, custom macro definitions extracted from
-/// `Macro.add()` calls are used to determine block/self-closing kind
-/// and `skipArgs` semantics.
-pub fn parse(source: &str, registry: Option<&CustomMacroRegistry>) -> PassageAst {
-    let mut parser = Parser::new(source, registry);
+pub fn parse(source: &str) -> PassageAst {
+    let mut parser = Parser::new(source);
     let body = parser.parse_body(&[]);
     PassageAst {
         body,
@@ -36,17 +31,15 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     errors: Vec<ParseError>,
-    custom_macros: Option<&'a CustomMacroRegistry>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, custom_macros: Option<&'a CustomMacroRegistry>) -> Self {
+    fn new(src: &'a str) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
             errors: Vec::new(),
-            custom_macros,
         }
     }
 
@@ -260,21 +253,9 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Determine macro kind: built-in table first, then custom registry.
-        let builtin_kind = macros::macro_kind(&name);
-        // Custom registry may override built-in entries (e.g. game redefines "button").
-        let custom_def = self.custom_macros.and_then(|r| r.get(name.as_str()));
-
-        // Effective kind: custom registry shadows built-ins.
-        let effective_kind = match custom_def {
-            Some(def) if def.is_block => Some(MacroKind::Block),
-            Some(_) => Some(MacroKind::SelfClosing),
-            None => builtin_kind,
-        };
-
-        match effective_kind {
+        match macros::macro_kind(&name) {
             Some(MacroKind::SelfClosing) => {
-                let args = self.parse_macro_args_with_custom(&name, custom_def);
+                let args = self.parse_macro_args(&name);
                 let end = self.skip_to_close_tag();
                 Some(Node {
                     kind: NodeKind::Macro(MacroNode {
@@ -285,7 +266,7 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 })
             }
-            Some(MacroKind::Block) => self.parse_block_macro(start, &name, custom_def),
+            Some(MacroKind::Block) => self.parse_block_macro(start, &name),
             Some(MacroKind::Raw) => self.parse_raw_macro(start, &name),
             None => {
                 // Unknown macro: could be a widget or user-defined macro.
@@ -302,8 +283,19 @@ impl<'a> Parser<'a> {
                         span: Span::new(start, end),
                     });
                 }
-                // Unknown macro: use lookahead to determine block vs self-closing
-                self.parse_unknown_macro(start, &name)
+                // Unknown macro: a self-closing call. Whether it is defined (a
+                // `<<widget>>`) is decided at translation; a closing tag it would need
+                // is reported as an orphaned closing tag.
+                let args = self.parse_macro_args(&name);
+                let end = self.skip_to_close_tag();
+                Some(Node {
+                    kind: NodeKind::Macro(MacroNode {
+                        name,
+                        args,
+                        clauses: Vec::new(),
+                    }),
+                    span: Span::new(start, end),
+                })
             }
         }
     }
@@ -483,33 +475,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Dispatch to `parse_macro_args` with custom-def awareness.
-    ///
-    /// When a custom def with `skipArgs: true` is provided, the entire arg
-    /// string is parsed as a single TwineScript expression (`MacroArgs::Expr`).
-    /// Otherwise falls through to the standard `parse_macro_args` dispatch.
-    fn parse_macro_args_with_custom(
-        &mut self,
-        name: &str,
-        custom_def: Option<&super::custom_macros::CustomMacroDef>,
-    ) -> MacroArgs {
-        if custom_def.is_some_and(|d| d.skip_args) {
-            self.skip_whitespace();
-            if self.remaining().starts_with(">>") {
-                return MacroArgs::None;
-            }
-            let args_src = self.capture_args_src();
-            let trimmed = args_src.trim();
-            if trimmed.is_empty() {
-                return MacroArgs::None;
-            }
-            let base = self.pos - args_src.len();
-            MacroArgs::Expr(make_trimmed_expr(args_src, base))
-        } else {
-            self.parse_macro_args(name)
-        }
-    }
-
     /// Capture the raw argument source text between current pos and `>>`.
     /// Advances pos past the args but NOT past `>>`.
     fn capture_args_src(&mut self) -> &'a str {
@@ -638,13 +603,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a block macro: <<name args>>...body...<</name>>
-    fn parse_block_macro(
-        &mut self,
-        start: usize,
-        name: &str,
-        custom_def: Option<&super::custom_macros::CustomMacroDef>,
-    ) -> Option<Node> {
-        let args = self.parse_macro_args_with_custom(name, custom_def);
+    fn parse_block_macro(&mut self, start: usize, name: &str) -> Option<Node> {
+        let args = self.parse_macro_args(name);
         self.skip_to_close_tag();
 
         let mut clauses = Vec::new();
@@ -762,58 +722,6 @@ impl<'a> Parser<'a> {
             }),
             span: Span::new(start, self.pos),
         })
-    }
-
-    /// Parse an unknown macro (widget/custom): use lookahead to determine
-    /// if it's block or self-closing.
-    fn parse_unknown_macro(&mut self, start: usize, name: &str) -> Option<Node> {
-        let args = self.parse_macro_args(name);
-        self.skip_to_close_tag();
-
-        // Lookahead: does `<</name>>` appear at any depth?
-        let close_pattern = format!("<</{name}>>");
-        if self.src[self.pos..].contains(&close_pattern) {
-            // Block macro
-            let body = self.parse_body(&[name]);
-            let mut clauses = vec![MacroClause {
-                kind: name.to_string(),
-                args,
-                body,
-            }];
-
-            // Consume closing tag
-            if self.remaining().starts_with("<</") {
-                if let Some(end) = self.src[self.pos..].find(">>") {
-                    self.pos += end + 2;
-                }
-            } else if !self.at_end() {
-                // Parse additional clauses (unlikely for custom macros)
-                self.error(
-                    Span::new(start, self.pos),
-                    format!("unclosed custom macro: <<{name}>>"),
-                );
-            }
-
-            let _ = &mut clauses; // keep borrow checker happy
-            Some(Node {
-                kind: NodeKind::Macro(MacroNode {
-                    name: name.to_string(),
-                    args: MacroArgs::None,
-                    clauses,
-                }),
-                span: Span::new(start, self.pos),
-            })
-        } else {
-            // Self-closing
-            Some(Node {
-                kind: NodeKind::Macro(MacroNode {
-                    name: name.to_string(),
-                    args,
-                    clauses: Vec::new(),
-                }),
-                span: Span::new(start, self.pos),
-            })
-        }
     }
 
     /// Parse `<<for>>` arguments into the appropriate variant.
@@ -1678,7 +1586,7 @@ mod tests {
     use super::*;
 
     fn parse_str(src: &str) -> PassageAst {
-        parse(src, None)
+        parse(src)
     }
 
     fn first_node(src: &str) -> Node {
@@ -2052,15 +1960,13 @@ mod tests {
     // ── Custom/unknown macros ───────────────────────────────────────
 
     #[test]
-    fn unknown_block_macro() {
-        let node = first_node("<<myWidget>>content<</myWidget>>");
-        if let NodeKind::Macro(m) = &node.kind {
-            assert_eq!(m.name, "myWidget");
-            assert_eq!(m.clauses.len(), 1);
-            assert!(!m.clauses[0].body.is_empty());
-        } else {
-            panic!("expected Macro");
-        }
+    fn unknown_block_macro_is_an_orphaned_close() {
+        let ast = parse("<<myWidget>>content<</myWidget>>");
+        assert!(
+            ast.errors.iter().any(|e| e.to_string().contains("orphaned closing tag")),
+            "{:?}",
+            ast.errors
+        );
     }
 
     #[test]

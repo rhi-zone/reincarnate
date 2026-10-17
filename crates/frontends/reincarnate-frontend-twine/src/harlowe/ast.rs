@@ -18,13 +18,6 @@ impl Span {
     pub fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }
-
-    pub fn empty(pos: usize) -> Self {
-        Self {
-            start: pos,
-            end: pos,
-        }
-    }
 }
 
 /// A parse error accumulated during passage parsing.
@@ -85,7 +78,7 @@ pub enum NodeKind {
         attrs: Vec<(String, String)>,
     },
     /// Inline markup: `**bold**`, `*italic*`, `''bold''`, `//italic//`, etc.
-    Markup { tag: String, body: Vec<Node> },
+    Markup { tag: String },
     /// Apply a changer from a variable to a hook: `$var[hook]` or `_var[hook]`.
     ChangerApply { name: String, hook: Vec<Node> },
     /// A line break (literal newline).
@@ -211,14 +204,6 @@ pub enum ExprKind {
     /// Unknown macro call: `($var: args)` — callee is a story/temp var holding a custom macro.
     /// Lowered to `CallIndirect { callee, args }` in the IR.
     DynCall { callee: Box<Expr>, args: Vec<Expr> },
-    /// Inline `(macro:)` definition with its hook body captured in expression position.
-    /// E.g. `(macro: dm-type _x)[body text]` when the whole expression appears as an arg
-    /// to another macro. The hook body is stored as raw source text and re-parsed during
-    /// lowering so that the main passage parser's `[hook]` handling is not bypassed.
-    MacroDef {
-        params: Vec<Expr>,
-        hook_source: String,
-    },
     /// `bind $var` / `2bind $var` — variable binding descriptor for interactive macros.
     /// Lowered to `Harlowe.State.bind_ref(name)` which returns a `{ get, set }` object.
     /// `two_way` = true for `2bind` (initializes input from current variable value).

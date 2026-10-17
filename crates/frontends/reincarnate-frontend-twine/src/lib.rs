@@ -127,14 +127,19 @@ impl TwineFrontend {
         // Find start passage name
         let start_passage_name = find_start_passage(story, input)?;
 
-        // Build custom macro registry from user scripts before parsing passages.
-        let custom_macro_registry = story.user_scripts.iter().fold(
-            sugarcube::CustomMacroRegistry::new(),
-            |mut reg, script| {
-                reg.extend(sugarcube::extract_custom_macros(script));
-                reg
-            },
-        );
+        // Custom macros (`Macro.add`) have no lowering: a passage calling one, or a
+        // script replacing a built-in macro, would be translated against the wrong
+        // definition. Any script that mentions `Macro` is refused.
+        for (i, script) in story.user_scripts.iter().enumerate() {
+            if script.contains("Macro") {
+                return Err(CoreError::Parse {
+                    file: input.source.clone(),
+                    message: format!(
+                        "user script {i} mentions `Macro`: custom SugarCube macros are not supported"
+                    ),
+                });
+            }
+        }
 
         // Parse every translatable passage first: any parse error aborts translation.
         let mut parsed = Vec::new();
@@ -146,7 +151,7 @@ impl TwineFrontend {
                 continue;
             }
             let ast =
-                sugarcube::parse_passage_with_registry(&passage.source, &custom_macro_registry);
+                sugarcube::parse_passage(&passage.source);
             for err in &ast.errors {
                 let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
                 parse_errors.push(format!(
@@ -204,7 +209,6 @@ impl TwineFrontend {
                 translate::translate_passage(
                 &passage.name,
                 ast,
-                Some(&custom_macro_registry),
                 &widget_names,
             )?;
             let func_id = mb.add_function(result.func);
@@ -229,8 +233,7 @@ impl TwineFrontend {
                     widget_name,
                     widget_body,
                     widget_source,
-                    Some(&custom_macro_registry),
-                    &widget_names,
+                        &widget_names,
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);

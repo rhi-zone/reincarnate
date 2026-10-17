@@ -336,24 +336,18 @@ fn maybe_distribute_comparison(left: &Expr, right: Expr) -> Expr {
         if matches!(left_op, BinaryOp::Is | BinaryOp::IsNot) {
             let always_boolean = matches!(
                 right.kind,
-                ExprKind::Bool(_)
-                    | ExprKind::Unary { op: UnaryOp::Not, .. }
-                    | ExprKind::Binary {
-                        op: BinaryOp::Is
-                            | BinaryOp::IsNot
-                            | BinaryOp::Lt
-                            | BinaryOp::Lte
-                            | BinaryOp::Gt
-                            | BinaryOp::Gte
-                            | BinaryOp::Contains
-                            | BinaryOp::IsIn
-                            | BinaryOp::IsNotIn
-                            | BinaryOp::IsA
-                            | BinaryOp::IsNotA
-                            | BinaryOp::And
-                            | BinaryOp::Or,
-                        ..
-                    }
+                ExprKind::Binary {
+                    op: BinaryOp::Is
+                        | BinaryOp::IsNot
+                        | BinaryOp::Lt
+                        | BinaryOp::Lte
+                        | BinaryOp::Gt
+                        | BinaryOp::Gte
+                        | BinaryOp::Contains
+                        | BinaryOp::IsIn
+                        | BinaryOp::IsNotIn,
+                    ..
+                }
             );
             if always_boolean {
                 return right;
@@ -925,34 +919,6 @@ fn try_parse_inline_macro(lexer: &mut ExprLexer, start: usize) -> Option<Expr> {
         if matches!(next.kind, TokenKind::Colon) {
             lexer.next_token(); // consume `:`
 
-            // `(macro: type _param, ...)[body]` — Harlowe's custom macro definition.
-            // The syntax is `type-name _param-name` pairs (no comma between type and name)
-            // with commas separating different parameters. Normal expression parsing fails
-            // because `parse_expr` consumes the type ident and stops before `_param`.
-            // Use a specialized byte scanner that reliably collects `_varname` tokens and
-            // then captures the `[body]` hook.
-            if name == "macro" {
-                let (param_names, hook_source) = lexer.extract_macro_definition();
-                let params: Vec<Expr> = param_names
-                    .into_iter()
-                    .map(|n| Expr {
-                        kind: ExprKind::TempVar(n),
-                        span: Span::empty(lexer.pos()),
-                    })
-                    .collect();
-                let span = Span::new(start, lexer.pos());
-                let kind = if let Some(hook_source) = hook_source {
-                    ExprKind::MacroDef {
-                        params,
-                        hook_source,
-                    }
-                } else {
-                    // No hook body — unusual, but produce a placeholder Call.
-                    ExprKind::Call { name, args: params }
-                };
-                return Some(Expr { kind, span });
-            }
-
             // Check for no-arg call: `(saved-games:)`
             let after_colon = lexer.peek_token();
             let args = if matches!(after_colon.kind, TokenKind::RParen) {
@@ -1393,62 +1359,6 @@ mod tests {
             assert_eq!(args.len(), 2);
         } else {
             panic!("expected Call, got {:?}", expr.kind);
-        }
-    }
-
-    #[test]
-    fn test_macro_def_captures_hook_body() {
-        // `(macro: dm-type _x)[body text]` — should produce MacroDef with hook_source.
-        // The `extract_macro_definition` scanner collects only `_varname` params (not
-        // type annotations), so params contains just TempVar("x").
-        let expr = parse("(macro: dm-type _x)[body text]");
-        if let ExprKind::MacroDef {
-            params,
-            hook_source,
-        } = &expr.kind
-        {
-            assert_eq!(
-                params.len(),
-                1,
-                "expected 1 param (the TempVar), got {params:?}"
-            );
-            assert!(matches!(&params[0].kind, ExprKind::TempVar(n) if n == "x"));
-            assert_eq!(hook_source, "body text");
-        } else {
-            panic!("expected MacroDef, got {:?}", expr.kind);
-        }
-    }
-
-    #[test]
-    fn test_macro_def_multi_param() {
-        // `(macro: dm-type _a, str-type _b)[body]` — two params
-        let expr = parse("(macro: dm-type _a, str-type _b)[body]");
-        if let ExprKind::MacroDef {
-            params,
-            hook_source,
-        } = &expr.kind
-        {
-            assert_eq!(params.len(), 2, "expected 2 params, got {params:?}");
-            assert!(matches!(&params[0].kind, ExprKind::TempVar(n) if n == "a"));
-            assert!(matches!(&params[1].kind, ExprKind::TempVar(n) if n == "b"));
-            assert_eq!(hook_source, "body");
-        } else {
-            panic!("expected MacroDef, got {:?}", expr.kind);
-        }
-    }
-
-    #[test]
-    fn test_macro_def_in_assign() {
-        // `$fn to (macro: dm-type _x)[body]` — RHS should be MacroDef
-        let expr = parse("$fn to (macro: dm-type _x)[body]");
-        if let ExprKind::Assign { value, .. } = &expr.kind {
-            assert!(
-                matches!(value.kind, ExprKind::MacroDef { .. }),
-                "expected MacroDef on RHS, got {:?}",
-                value.kind
-            );
-        } else {
-            panic!("expected Assign, got {:?}", expr.kind);
         }
     }
 }

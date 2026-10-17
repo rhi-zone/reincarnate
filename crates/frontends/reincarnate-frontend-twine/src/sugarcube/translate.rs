@@ -68,10 +68,6 @@ pub struct TranslateCtx {
     pub setter_callbacks: Vec<Function>,
     /// The full passage source text (for slicing Expr byte ranges).
     source: String,
-    /// Set of macro names that have been overridden by the game via `Macro.add()`.
-    /// When a built-in macro name appears here, it is lowered as an unknown macro
-    /// (i.e. `SugarCube.Widget.call`) rather than using built-in lowering logic.
-    overridden_macros: HashSet<String>,
     /// Constructs this translator does not implement, one message each. Any entry
     /// makes translation of the enclosing function fail.
     errors: Vec<String>,
@@ -79,14 +75,6 @@ pub struct TranslateCtx {
 
 impl TranslateCtx {
     pub fn new(name: &str, source: &str) -> Self {
-        Self::new_with_overrides(name, source, HashSet::new())
-    }
-
-    pub fn new_with_overrides(
-        name: &str,
-        source: &str,
-        overridden_macros: HashSet<String>,
-    ) -> Self {
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -110,7 +98,6 @@ impl TranslateCtx {
             arrow_count: 0,
             setter_callbacks: Vec::new(),
             source: source.to_string(),
-            overridden_macros,
             errors: Vec::new(),
         }
     }
@@ -465,10 +452,24 @@ impl TranslateCtx {
                         "`undefined` (the IR has no undefined constant; null is a different value)",
                     );
                 }
+                if matches!(name, "Wikifier" | "Macro") {
+                    return self.unhandled(format!(
+                        "`{name}` (it can run widgets and macros from JavaScript, which see \
+                         none of this function's temp variables)"
+                    ));
+                }
                 // Bare identifier — global function ref or runtime lookup
                 let n = self.fb.const_string(name);
                 let ty = self.fb.fresh_var();
                 self.fb.system_call("SugarCube.Engine", "resolve", &[n], ty)
+            }
+            js::Expression::StaticMemberExpression(mem)
+                if mem.property.name.as_str() == "temporary"
+                    && matches!(&mem.object, js::Expression::Identifier(id) if id.name.as_str() == "State") =>
+            {
+                self.unhandled(
+                    "`State.temporary` (temp variables are function-local here, not in State)",
+                )
             }
             js::Expression::StaticMemberExpression(mem) => {
                 if mem.optional {
@@ -480,6 +481,11 @@ impl TranslateCtx {
                 let obj = self.lower_oxc_expr(&mem.object, pp);
                 let ty = self.fb.fresh_var();
                 self.fb.get_field(obj, mem.property.name.as_str(), ty)
+            }
+            js::Expression::ComputedMemberExpression(mem)
+                if matches!(&mem.object, js::Expression::Identifier(id) if id.name.as_str() == "State") =>
+            {
+                self.unhandled("computed member access on `State` (it may reach `State.temporary`)")
             }
             js::Expression::ComputedMemberExpression(mem) => {
                 if mem.optional {
@@ -1487,39 +1493,26 @@ impl TranslateCtx {
     }
 
     pub fn lower_nodes(&mut self, nodes: &[Node]) {
-        for (i, node) in nodes.iter().enumerate() {
+        for node in nodes {
             if let NodeKind::Text(text) = &node.kind {
-                let line_start = i == 0 || matches!(nodes[i - 1].kind, NodeKind::LineBreak);
-                self.reject_wiki_markup(text, line_start);
+                self.reject_wiki_markup(text);
             }
             self.lower_node(node);
         }
     }
 
-    /// Text is emitted literally, but SugarCube wikifies it. Text containing wiki
-    /// markup is therefore not faithfully lowered.
-    fn reject_wiki_markup(&mut self, text: &str, line_start: bool) {
-        const INLINE: [&str; 9] = ["\'\'", "//", "@@", "~~", "__", "==", "^^", "{{{", "\"\"\""];
-        let scrubbed = text.replace("://", "");
-        let hit = INLINE
-            .iter()
-            .find(|m| scrubbed.contains(*m))
-            .map(|m| m.to_string())
-            .or_else(|| {
-                if text.starts_with("----") {
-                    Some("----".to_string())
-                } else if line_start {
-                    text.chars()
-                        .next()
-                        .filter(|c| matches!(c, '!' | '*' | '#' | '>' | ';' | ':' | '|'))
-                        .map(|c| c.to_string())
-                } else {
-                    None
-                }
-            });
-        if let Some(m) = hit {
+    /// Text is emitted literally, but SugarCube wikifies it. Text is lowered only when
+    /// it is provably plain: every character is one that cannot begin any wikifier
+    /// rule (a letter, a digit, whitespace, or one of `, . ( ) + %`). Anything else
+    /// may be markup (formatting, links, lists, entities, templates, URLs, ...).
+    fn reject_wiki_markup(&mut self, text: &str) {
+        let provably_plain = |c: char| {
+            c.is_alphanumeric() || c.is_whitespace() || matches!(c, ',' | '.' | '(' | ')' | '+' | '%')
+        };
+        if let Some(c) = text.chars().find(|&c| !provably_plain(c)) {
             self.unhandled(format!(
-                "wiki markup `{m}` in text `{}` (SugarCube wikifier markup is not lowered)",
+                "text `{}` contains `{c}`, which may begin SugarCube wikifier markup that is \
+                 not lowered",
                 text.trim()
             ));
         }
@@ -1626,16 +1619,6 @@ impl TranslateCtx {
     }
 
     pub fn lower_macro(&mut self, mac: &MacroNode) {
-        // Custom Macro.add() overrides shadow built-in lowering — EXCEPT for
-        // "widget", which is a compile-time definition macro. Games override
-        // "widget" to patch registration behavior (e.g. DoL adds DOL.Stack /
-        // vStack frame management), but the compile-time outcome is identical:
-        // the body must become a named widget_<name>() function. We can't
-        // support the runtime wikifyEval() path used by the overriding handler,
-        // so lower_widget always wins for <<widget>> regardless of override.
-        if self.overridden_macros.contains(mac.name.as_str()) && mac.name != "widget" {
-            return self.lower_unknown_macro(mac);
-        }
         match mac.name.as_str() {
             // Assignment macros
             "set" => self.lower_set(mac),
@@ -1867,12 +1850,8 @@ impl TranslateCtx {
             MacroArgs::ForCStyle { init, cond, update } => {
                 self.lower_for_cstyle(init, cond, update, &mac.clauses);
             }
-            MacroArgs::ForIn {
-                value_var,
-                key_var,
-                collection,
-            } => {
-                self.lower_for_in(value_var, key_var.as_deref(), collection, &mac.clauses);
+            MacroArgs::ForIn { .. } => {
+                self.unhandled("`<<for ... range ...>>` has no lowering");
             }
             other => {
                 self.unhandled(format!("`<<for>>` with arguments {other:?}"));
@@ -1915,61 +1894,6 @@ impl TranslateCtx {
         self.fb.switch_to_block(latch_block);
         if let Some(update_expr) = update {
             self.lower_expr(update_expr);
-        }
-        self.fb.br(header_block, &[]);
-
-        self.fb.switch_to_block(exit_block);
-    }
-
-    fn lower_for_in(
-        &mut self,
-        value_var: &str,
-        key_var: Option<&str>,
-        collection: &Expr,
-        clauses: &[MacroClause],
-    ) {
-        let Some(value_name) = value_var.strip_prefix('_') else {
-            self.unhandled(format!(
-                "`<<for {value_var} range ...>>` (loop variable is not a `_temp` variable)"
-            ));
-            return;
-        };
-        if key_var.is_some() {
-            self.unhandled(
-                "two-variable `<<for _k, _v range ...>>` (SugarCube's first variable is the key; \
-                 the parser and lowering treat it as the value)",
-            );
-            return;
-        }
-        let coll = self.lower_expr(collection);
-
-        let iter_ty = self.fb.fresh_var();
-        let iter = self
-            .fb
-            .system_call("SugarCube.Engine", "iterate", &[coll], iter_ty);
-
-        let header_block = self.fb.create_block();
-        let body_block = self.fb.create_block();
-        let exit_block = self.fb.create_block();
-
-        self.fb.br(header_block, &[]);
-
-        self.fb.switch_to_block(header_block);
-        let has_next =
-            self.fb
-                .system_call("SugarCube.Engine", "iterator_has_next", &[iter], Type::Bool);
-        self.fb.br_if(has_next, body_block, &[], exit_block, &[]);
-
-        self.fb.switch_to_block(body_block);
-        let val_ty = self.fb.fresh_var();
-        let next_val =
-            self.fb
-                .system_call("SugarCube.Engine", "iterator_next_value", &[iter], val_ty);
-        let val_alloc = self.temp_for_write(value_name);
-        self.fb.store(val_alloc, next_val);
-
-        for clause in clauses {
-            self.lower_nodes(&clause.body);
         }
         self.fb.br(header_block, &[]);
 
@@ -2312,14 +2236,10 @@ pub fn collect_widget_names(nodes: &[Node], out: &mut HashSet<String>) {
 pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
-    registry: Option<&super::custom_macros::CustomMacroRegistry>,
     widgets: &HashSet<String>,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    let overrides = registry
-        .map(|r| r.keys().cloned().collect())
-        .unwrap_or_default();
-    let mut ctx = TranslateCtx::new_with_overrides(&func_name, &ast.source, overrides);
+    let mut ctx = TranslateCtx::new(&func_name, &ast.source);
     ctx.known_widgets = widgets.clone();
 
     ctx.lower_nodes(&ast.body);
@@ -2342,14 +2262,10 @@ pub fn translate_widget(
     name: &str,
     body: &[Node],
     source: &str,
-    registry: Option<&super::custom_macros::CustomMacroRegistry>,
     widgets: &HashSet<String>,
 ) -> Result<(Function, Vec<Function>), CoreError> {
     let func_name = format!("widget_{name}");
-    let overrides = registry
-        .map(|r| r.keys().cloned().collect())
-        .unwrap_or_default();
-    let mut ctx = TranslateCtx::new_with_overrides(&func_name, source, overrides);
+    let mut ctx = TranslateCtx::new(&func_name, source);
     ctx.known_widgets = widgets.clone();
     ctx.in_widget = true;
 
@@ -2406,15 +2322,15 @@ mod tests {
 
     /// Helper: parse a passage and translate it, returning the Function.
     fn translate(source: &str) -> Function {
-        let ast = parser::parse(source, None);
+        let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
         result.func
     }
 
     #[test]
     fn plain_text_emits_output() {
-        let func = translate("Hello, world!");
+        let func = translate("Hello world");
         assert!(!func.blocks.values().next().unwrap().insts.is_empty());
     }
 
@@ -2468,7 +2384,7 @@ mod tests {
     #[test]
     fn widget_extraction() {
         let source = "<<widget \"myWidget\">>body<</widget>>";
-        let ast = parser::parse(source, None);
+        let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
         assert_eq!(ast.body.len(), 1, "expected 1 node, got: {:#?}", ast.body);
         if let NodeKind::Macro(m) = &ast.body[0].kind {
@@ -2482,7 +2398,7 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2490,9 +2406,9 @@ mod tests {
     #[test]
     fn arrow_params_not_resolved() {
         let source = "<<run [1,2].forEach((x) => x + 1)>>";
-        let ast = parser::parse(source, None);
+        let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
 
         for cb in &result.setter_callbacks {
             for block in cb.blocks.values() {
@@ -2535,9 +2451,9 @@ mod tests {
     #[test]
     fn arrow_bare_param_not_resolved() {
         let source = "<<run [1,2].forEach(x => x + 1)>>";
-        let ast = parser::parse(source, None);
+        let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
+        let result = translate_passage("test", &ast, &HashSet::new()).unwrap();
 
         let arrow_cbs: Vec<_> = result
             .setter_callbacks
@@ -2577,16 +2493,16 @@ mod tests {
     /// across functions, so there is nothing to read it from.
     #[test]
     fn temp_var_read_before_write_is_an_error() {
-        let ast = parser::parse("<<print _x>>", None);
+        let ast = parser::parse("<<print _x>>");
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let err = translate_passage("test", &ast, None, &HashSet::new()).err().unwrap();
+        let err = translate_passage("test", &ast, &HashSet::new()).err().unwrap();
         assert!(err.to_string().contains("before any assignment"), "{err}");
     }
 
     #[test]
     fn undefined_is_an_error() {
-        let ast = parser::parse("<<set $x to undefined>>", None);
-        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
+        let ast = parser::parse("<<set $x to undefined>>");
+        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
     }
 
     #[test]
@@ -2598,9 +2514,9 @@ mod tests {
             "<<script>>var x = 1;<</script>>",
             "<<for _i to 0; _i lt 3; _i to _i + 1>><<break>><</for>>",
         ] {
-            let ast = parser::parse(src, None);
+            let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, None, &HashSet::new()).is_err(),
+                translate_passage("test", &ast, &HashSet::new()).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2608,24 +2524,41 @@ mod tests {
 
     #[test]
     fn unknown_macro_is_an_error_unless_widget_is_defined() {
-        let ast = parser::parse("<<mystery>>", None);
-        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
+        let ast = parser::parse("<<mystery>>");
+        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, None, &widgets).is_ok());
+        assert!(translate_passage("test", &ast, &widgets).is_ok());
     }
 
     #[test]
     fn temp_write_then_widget_call_is_an_error() {
-        let ast = parser::parse("<<set _x to 1>><<mystery>>", None);
+        let ast = parser::parse("<<set _x to 1>><<mystery>>");
         let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage("test", &ast, None, &widgets).is_err());
+        assert!(translate_passage("test", &ast, &widgets).is_err());
     }
 
     #[test]
     fn deferred_body_with_macro_is_an_error() {
-        let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>", None);
-        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
-        let ast = parser::parse("<<link \"go\">>plain text<</link>>", None);
-        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_ok());
+        let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>");
+        assert!(translate_passage("test", &ast, &HashSet::new()).is_err());
+        let ast = parser::parse("<<link \"go\">>plain text<</link>>");
+        assert!(translate_passage("test", &ast, &HashSet::new()).is_ok());
+    }
+
+    #[test]
+    fn unprovable_text_and_state_temporary_are_errors() {
+        for src in [
+            "don't",
+            "a //b// c",
+            "<<run State.temporary.x = 1>>",
+            "<<run Wikifier.wikifyEval(\"x\")>>",
+            "<<for _i range [1, 2]>>x<</for>>",
+        ] {
+            let ast = parser::parse(src);
+            assert!(
+                translate_passage("test", &ast, &HashSet::new()).is_err(),
+                "expected a hard error for {src}"
+            );
+        }
     }
 }

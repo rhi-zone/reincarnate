@@ -58,9 +58,9 @@ pub fn translate_passage(
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
     // The h param is the Harlowe renderer — supplied by the TypeScript runtime,
-    // not by passage source.
+    // not by passage source. Its type is not known to this frontend: untyped.
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::fresh_var()],
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
@@ -78,7 +78,6 @@ pub fn translate_passage(
         passage_name: name.to_string(),
         source: source.to_string(),
         storylet_cond: None,
-        in_macro_body: false,
         errors: Vec::new(),
     };
 
@@ -114,9 +113,6 @@ struct TranslateCtx {
     source: String,
     /// Storylet condition function, if this passage contains `(storylet: when expr)`.
     storylet_cond: Option<Function>,
-    /// True when lowering inside a `(macro:)` body.
-    /// In this context, `(output: value)` emits `Op::Return(value)` rather than printing.
-    in_macro_body: bool,
     /// Constructs this translator does not implement, one message each. Any entry
     /// makes translation of the passage fail.
     errors: Vec<String>,
@@ -371,6 +367,7 @@ impl TranslateCtx {
     fn emit_node(&mut self, node: &Node) {
         match &node.kind {
             NodeKind::Text(text) => {
+                self.require_plain_text(text);
                 if !text.is_empty() {
                     let s = self.fb.const_string(text);
                     let ty = self.fb.fresh_var();
@@ -404,8 +401,8 @@ impl TranslateCtx {
             NodeKind::HtmlVoid { tag, attrs } => {
                 self.emit_void_element(tag, attrs);
             }
-            NodeKind::Markup { tag, body } => {
-                self.emit_markup(tag, body);
+            NodeKind::Markup { tag, .. } => {
+                self.refuse_markup(tag);
             }
             NodeKind::ChangerApply { name, hook } => {
                 self.emit_changer_apply(name, hook);
@@ -436,6 +433,7 @@ impl TranslateCtx {
     fn lower_node_as_value(&mut self, node: &Node) -> Option<ValueId> {
         match &node.kind {
             NodeKind::Text(text) => {
+                self.require_plain_text(text);
                 if text.is_empty() {
                     None
                 } else {
@@ -471,7 +469,7 @@ impl TranslateCtx {
             }
             NodeKind::HtmlClose(_) => None,
             NodeKind::HtmlVoid { tag, attrs } => Some(self.lower_void_element(tag, attrs)),
-            NodeKind::Markup { tag, body } => Some(self.lower_markup_as_value(tag, body)),
+            NodeKind::Markup { tag, .. } => Some(self.refuse_markup(tag)),
             NodeKind::ChangerApply { name, hook } => {
                 Some(self.lower_changer_apply_as_value(name, hook))
             }
@@ -580,25 +578,26 @@ impl TranslateCtx {
         }
     }
 
-    fn emit_markup(&mut self, tag: &str, body: &[Node]) {
-        self.lower_markup_as_value(tag, body);
+    /// Harlowe's inline markup (`**`, `//`, `~~`, `^^`, `*`, `''`) is recognised by an
+    /// approximation of Harlowe's lexer and is not lowered.
+    fn refuse_markup(&mut self, tag: &str) -> ValueId {
+        self.unhandled(format!(
+            "`<{tag}>` inline markup (the markup parser only approximates Harlowe's lexer)"
+        ))
     }
 
-    fn lower_markup_as_value(&mut self, tag: &str, body: &[Node]) -> ValueId {
-        let method = match tag {
-            "strong" | "em" | "del" | "sup" | "sub" => tag,
-            _ => "el",
-        };
-        let children: Vec<ValueId> = self.lower_children_as_values(body);
-        if method == "el" {
-            let tag_val = self.fb.const_string(tag);
-            let mut args = vec![tag_val];
-            args.extend(children);
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "el", &args, ty)
-        } else {
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", method, &children, ty)
+    /// Text is emitted literally, but Harlowe's lexer gives meaning to many characters
+    /// (markup, headings, rules, lists, tables, hook names, escapes, ...). Text is
+    /// lowered only when it is provably plain: every character is a letter, a digit,
+    /// whitespace, or one of `, + %`.
+    fn require_plain_text(&mut self, text: &str) {
+        let provably_plain =
+            |c: char| c.is_alphanumeric() || c.is_whitespace() || matches!(c, ',' | '+' | '%');
+        if let Some(c) = text.chars().find(|&c| !provably_plain(c)) {
+            self.unhandled(format!(
+                "text `{}` contains `{c}`, which may begin Harlowe markup that is not lowered",
+                text.trim()
+            ));
         }
     }
 
@@ -785,10 +784,7 @@ impl TranslateCtx {
                     .system_call("Harlowe.Engine", "forget_visits", &[], Type::Void);
             }
             "ignore" => {
-                // Accepts and discards its arguments; they are still evaluated.
-                for a in &mac.args {
-                    self.lower_expr(a);
-                }
+                self.unhandled_macro(mac, "has no lowering");
             }
 
             // Storylet system (Harlowe 3.3+)
@@ -856,23 +852,10 @@ impl TranslateCtx {
                     .system_call("Harlowe.H", "columnBreak", &[], Type::Void);
             }
 
-            // Custom macro definition — `(macro: type _p, ...)[body]`.
-            // Standalone (as a statement) is a no-op; only useful as a value (via assignment).
-            "macro" => {}
-
-            // Custom macro return — `(output: value)` inside a `(macro:)` body.
-            // Acts as `return value` from the macro function.
-            "output" | "outputdata" => {
-                if self.in_macro_body {
-                    if let Some(arg) = mac.args.first() {
-                        let val = self.lower_expr(arg);
-                        self.fb.ret(Some(val));
-                    } else {
-                        self.fb.ret(None);
-                    }
-                } else {
-                    self.emit_value_macro_standalone(mac);
-                }
+            // Custom macro definitions (`(macro:)`) and their `(output:)` returns have no
+            // lowering: the parameter type annotations are checked by Harlowe at call time.
+            "macro" | "output" | "outputdata" => {
+                self.unhandled_macro(mac, "custom macros have no lowering");
             }
 
             // Unknown — route via macro_kind() before falling to unknown
@@ -992,25 +975,10 @@ impl TranslateCtx {
             // Storylet system
             "openstorylets" | "storyletsof" => Some(self.lower_open_storylets(mac)),
 
-            // Custom macro definition: `(macro: type _p, ...)[body]` → closure value.
-            "macro" => mac
-                .hook
-                .as_deref()
-                .map(|body| self.lower_macro_definition(mac, body)),
-
-            // Custom macro return: `(output: value)` inside a macro body → return value.
-            "output" | "outputdata" => {
-                if self.in_macro_body {
-                    if let Some(arg) = mac.args.first() {
-                        let val = self.lower_expr(arg);
-                        self.fb.ret(Some(val));
-                    } else {
-                        self.fb.ret(None);
-                    }
-                    None
-                } else {
-                    Some(self.lower_value_macro_as_value(mac))
-                }
+            // Custom macro definitions (`(macro:)`) and their `(output:)` returns have no
+            // lowering: the parameter type annotations are checked by Harlowe at call time.
+            "macro" | "output" | "outputdata" => {
+                Some(self.unhandled_macro(mac, "custom macros have no lowering"))
             }
 
             // Unknown — route via macro_kind() before falling back
@@ -1066,7 +1034,7 @@ impl TranslateCtx {
             }
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_property_key(property);
+                let prop = self.lower_expr(property);
                 self.fb.system_call(
                     "Harlowe.Engine",
                     "set_property",
@@ -1406,6 +1374,13 @@ impl TranslateCtx {
         // --- 1. Capture outer temp vars by value ---
         let (outer_temps, capture_spec) = self.collect_outer_captures();
         let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
+        if !outer_temps.is_empty() {
+            self.unhandled(
+                "`(for:)` body lowered as a closure while temp variables are in scope: they would \
+                 be captured by value, so writes inside the body (and later writes outside) are \
+                 not seen on the other side",
+            );
+        }
 
         // --- 2. Build the closure FunctionBuilder ---
         let sig = FunctionSig {
@@ -2148,11 +2123,18 @@ impl TranslateCtx {
         // --- 1. Capture outer temp vars by value ---
         let (outer_temps, capture_spec) = self.collect_outer_captures();
         let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
+        if !outer_temps.is_empty() {
+            self.unhandled(
+                "hook body lowered as a closure while temp variables are in scope: they would be \
+                 captured by value, but Harlowe's hooks share the temp variable scope (later \
+                 writes, in either direction, are not seen)",
+            );
+        }
 
         // --- 2. Build the closure FunctionBuilder ---
-        // h param is the Harlowe renderer — type defined by TS runtime, opaque.
+        // h param is the Harlowe renderer — its type is not known to this frontend: untyped.
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![self.fb.fresh_var()],
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
@@ -2177,89 +2159,6 @@ impl TranslateCtx {
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
-
-        let mut func = cb_fb.build();
-        func.method_kind = MethodKind::Closure;
-        self.callbacks.push(func);
-
-        // --- 4. Emit Op::MakeClosure ---
-        let ty = self.fb.fresh_var();
-        self.fb.make_closure(name, &capture_vals, ty)
-    }
-
-    /// Lower `(macro: type _p0, type _p1, ...)[body]` to a TypeScript arrow function closure.
-    ///
-    /// Parameters are extracted from the args list as temp-var expressions (type keywords are
-    /// ignored — they alternate with param names). The body is lowered with `in_macro_body: true`
-    /// so that `(output: value)` emits `Op::Return(value)`.
-    fn lower_macro_definition(&mut self, mac: &MacroNode, body: &[Node]) -> ValueId {
-        // Extract parameter names: skip type-annotation idents, collect temp var names.
-        let params: Vec<String> = mac
-            .args
-            .iter()
-            .filter_map(|a| {
-                if let ExprKind::TempVar(name) = &a.kind {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let cb_name = self.make_callback_name("macro");
-        self.build_macro_closure(&cb_name, &params, body)
-    }
-
-    /// Build a closure for a `(macro:)` body: takes `params` as arguments.
-    /// Inside the body, `(output:)` emits `Op::Return(value)` via the `in_macro_body` flag.
-    fn build_macro_closure(&mut self, name: &str, params: &[String], body: &[Node]) -> ValueId {
-        // --- 1. Capture outer temp vars ---
-        let (outer_temps, capture_spec) = self.collect_outer_captures();
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
-
-        // --- 2. Build the FunctionBuilder: one param per declared macro parameter ---
-        let param_types: Vec<Type> = (0..params.len()).map(|_| self.fb.fresh_var()).collect();
-        let return_ty = self.fb.fresh_var();
-        let sig = FunctionSig {
-            params: param_types,
-            return_ty,
-            defaults: vec![],
-            has_rest_param: false,
-        };
-        let mut cb_fb = FunctionBuilder::new(name, sig, Visibility::Public);
-        cb_fb.set_method_kind(MethodKind::Closure);
-
-        // Register capture params.
-        let cap_ids = cb_fb.add_capture_params(capture_spec);
-
-        // --- 3. Lower body in the closure context ---
-        let saved_fb = std::mem::replace(&mut self.fb, cb_fb);
-        let saved_temps = std::mem::take(&mut self.temp_vars);
-        let saved_in_macro_body = self.in_macro_body;
-        self.in_macro_body = true;
-
-        // Pre-populate temp_vars from capture params.
-        self.init_captured_temps(&outer_temps, &cap_ids);
-
-        // Bind each declared parameter: param → Alloc slot (same pattern as loop vars).
-        // Mem2Reg will eliminate the alloc/store/load chain.
-        for (i, param_name) in params.iter().enumerate() {
-            let pv = self.fb.param(i);
-            self.fb.name_value(pv, format!("_{param_name}"));
-            let ty = self.fb.fresh_var();
-            let alloc = self.fb.alloc(ty);
-            self.fb.name_value(alloc, format!("_{param_name}"));
-            self.fb.store(alloc, pv);
-            self.temp_vars.insert(param_name.clone(), alloc);
-        }
-
-        self.emit_content(body);
-        // Implicit return void if no (output:) was reached.
-        self.fb.ret(None);
-
-        let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
-        self.temp_vars = saved_temps;
-        self.in_macro_body = saved_in_macro_body;
 
         let mut func = cb_fb.build();
         func.method_kind = MethodKind::Closure;
@@ -2390,7 +2289,10 @@ impl TranslateCtx {
                 }
             }
             ExprKind::ColorLiteral(color) => self.fb.const_string(color.as_str()),
-            ExprKind::TimeLiteral(secs) => self.fb.const_float(*secs),
+            ExprKind::TimeLiteral(secs) => self.unhandled(format!(
+                "time literal ({secs} seconds): the runtime multiplies time arguments by 1000, \
+                 so a value in seconds would be scaled twice"
+            )),
             ExprKind::Ordinal(ord) => self.lower_ordinal(ord),
             ExprKind::Binary { op, left, right } => self.lower_binary(op, left, right),
             ExprKind::Unary { op, operand } => self.lower_unary(op, operand),
@@ -2402,14 +2304,14 @@ impl TranslateCtx {
             ExprKind::Call { name, args } => self.lower_call(name, args),
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_property_key(property);
+                let prop = self.lower_expr(property);
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
             }
             ExprKind::Of { property, object } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_property_key(property);
+                let prop = self.lower_expr(property);
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
@@ -2445,26 +2347,6 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 self.fb.call_indirect(callee_val, &arg_vals, ty)
             }
-            // `(macro: type _param, ...)[body]` in expression position.
-            // Re-parse the hook body text (captured by the expression lexer) and build a closure.
-            ExprKind::MacroDef {
-                params,
-                hook_source,
-            } => {
-                let body_ast = super::parser::parse(hook_source);
-                let param_names: Vec<String> = params
-                    .iter()
-                    .filter_map(|p| {
-                        if let ExprKind::TempVar(name) = &p.kind {
-                            Some(name.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let cb_name = self.make_callback_name("macro");
-                self.build_macro_closure(&cb_name, &param_names, &body_ast.body)
-            }
             // `bind $var` / `2bind $var` — produce a { get, set } bind-ref object.
             // The runtime uses this to initialize the input and update the variable on change.
             ExprKind::Bind { two_way, target } => {
@@ -2492,46 +2374,15 @@ impl TranslateCtx {
         }
     }
 
-    /// The property of `'s` / `of`: a bare name is the property's name as a string.
-    fn lower_property_key(&mut self, property: &Expr) -> ValueId {
-        match &property.kind {
-            ExprKind::Ident(name) => self.fb.const_string(name.as_str()),
-            _ => self.lower_expr(property),
-        }
-    }
-
-    /// Right-hand side of `is a` / `is an`: a bare name is a datatype name.
-    fn lower_datatype(&mut self, ty: &Expr) -> ValueId {
-        match &ty.kind {
-            ExprKind::Ident(name) => self.fb.const_string(name.as_str()),
-            _ => self.lower_expr(ty),
-        }
-    }
-
     fn lower_ordinal(&mut self, ord: &Ordinal) -> ValueId {
         match ord {
-            // 1-based forward: runtime does `obj[prop - 1]`
-            Ordinal::Nth(n) => self.fb.const_float(f64::from(*n)),
-            // Reverse: runtime does `obj[obj.length + prop]` (prop is negative)
-            Ordinal::NthLast(n) => self.fb.const_float(-f64::from(*n)),
-            // last = -1
-            Ordinal::Last => self.fb.const_float(-1.0),
             Ordinal::Length => self.fb.const_string("length"),
-            Ordinal::Range { from, to } => {
-                let from_val = self.lower_range_end(from);
-                let to_val = self.lower_range_end(to);
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.Engine", "make_range", &[from_val, to_val], ty)
+            Ordinal::Nth(_) | Ordinal::NthLast(_) | Ordinal::Last | Ordinal::Range { .. } => {
+                self.unhandled(
+                    "ordinal (`1st`, `last`, `2ndlast`, ranges): an ordinal is not a number, and \
+                     the IR has no ordinal value",
+                )
             }
-        }
-    }
-
-    fn lower_range_end(&mut self, end: &RangeEnd) -> ValueId {
-        match end {
-            RangeEnd::Nth(n) => self.fb.const_float(f64::from(*n)),
-            RangeEnd::NthLast(n) => self.fb.const_float(-f64::from(*n)),
-            RangeEnd::Last => self.fb.const_float(-1.0),
         }
     }
 
@@ -2539,30 +2390,23 @@ impl TranslateCtx {
         match op {
             BinaryOp::And => return self.lower_logical_and(left, right),
             BinaryOp::Or => return self.lower_logical_or(left, right),
-            // `is odd` / `is even` — Harlowe datatype-check shorthand (no article):
-            // a datatype test, not an equality test against a string.
-            BinaryOp::Is | BinaryOp::IsNot if matches!(&right.kind, ExprKind::Ident(n) if n == "odd" || n == "even") =>
-            {
-                let lhs = self.lower_expr(left);
-                let rhs = self.lower_datatype(right);
-                let is_a = self
-                    .fb
-                    .system_call("Harlowe.Engine", "is_a", &[lhs, rhs], Type::Bool);
-                return if matches!(op, BinaryOp::Is) {
-                    is_a
-                } else {
-                    self.fb.not(is_a)
-                };
+            BinaryOp::Is | BinaryOp::IsNot => {
+                return self.unhandled(
+                    "`is` / `is not`: Harlowe compares structurally (arrays, datamaps, datasets), \
+                     which a plain equality comparison does not",
+                );
+            }
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                return self.unhandled(
+                    "`*` / `/` / `%`: Harlowe raises an error for non-number operands and for \
+                     results that are not finite numbers; plain arithmetic does neither",
+                );
             }
             _ => {}
         }
 
         let lhs = self.lower_expr(left);
-        let rhs = if matches!(op, BinaryOp::IsA | BinaryOp::IsNotA) {
-            self.lower_datatype(right)
-        } else {
-            self.lower_expr(right)
-        };
+        let rhs = self.lower_expr(right);
         let ty = self.fb.fresh_var();
 
         match op {
@@ -2573,11 +2417,6 @@ impl TranslateCtx {
             BinaryOp::Sub => self
                 .fb
                 .system_call("Harlowe.Engine", "minus", &[lhs, rhs], ty),
-            BinaryOp::Mul => self.fb.mul(lhs, rhs),
-            BinaryOp::Div => self.fb.div(lhs, rhs),
-            BinaryOp::Mod => self.fb.rem(lhs, rhs),
-            BinaryOp::Is => self.fb.cmp(CmpKind::Eq, lhs, rhs),
-            BinaryOp::IsNot => self.fb.cmp(CmpKind::Ne, lhs, rhs),
             BinaryOp::Lt => self.fb.cmp(CmpKind::Lt, lhs, rhs),
             BinaryOp::Lte => self.fb.cmp(CmpKind::Le, lhs, rhs),
             BinaryOp::Gt => self.fb.cmp(CmpKind::Gt, lhs, rhs),
@@ -2605,7 +2444,13 @@ impl TranslateCtx {
                     .system_call("Harlowe.Engine", "is_a", &[lhs, rhs], Type::Bool);
                 self.fb.not(is_a)
             }
-            BinaryOp::And | BinaryOp::Or => unreachable!(),
+            BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Is
+            | BinaryOp::IsNot
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod => unreachable!(),
         }
     }
 
@@ -2615,6 +2460,10 @@ impl TranslateCtx {
             UnaryOp::Not => self
                 .fb
                 .system_call("Harlowe.Engine", "not", &[val], Type::Bool),
+            UnaryOp::Neg if !matches!(operand.kind, ExprKind::Number(_)) => self.unhandled(
+                "unary `-` on a non-literal operand: Harlowe raises an error for a non-number \
+                 operand; plain subtraction yields NaN",
+            ),
             UnaryOp::Neg => {
                 let zero = self.fb.const_float(0.0);
                 self.fb.sub(zero, val)
@@ -2793,9 +2642,7 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "color_op", &call_args, ty)
             }
-            // `(macro:)` in expression position is `ExprKind::MacroDef`; a `Call` named
-            // `macro` is a `(macro:)` without a hook body.
-            "macro" => self.unhandled("(macro:) without a hook body"),
+            "macro" | "output" | "outputdata" => self.unhandled("custom macros have no lowering"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
                     name,
@@ -2830,7 +2677,7 @@ mod tests {
         assert_eq!(result.func.name, "passage_test");
         // Passage takes the h param, returns void
         assert_eq!(result.func.sig.params.len(), 1);
-        assert_eq!(result.func.sig.params[0], Type::Value);
+        assert!(matches!(result.func.sig.params[0], Type::InferVar(_)));
         assert_eq!(result.func.sig.return_ty, Type::Void);
     }
 
@@ -2858,7 +2705,7 @@ mod tests {
 
     #[test]
     fn test_if_creates_blocks() {
-        let ast = parser::parse("(if: $x is 1)[yes](else:)[no]");
+        let ast = parser::parse("(if: $x < 1)[yes](else:)[no]");
         let result = translate_passage("test_if", &ast, "").unwrap();
         // Should have multiple blocks for the if/else
         assert!(result.func.blocks.len() >= 3);
@@ -2886,7 +2733,7 @@ mod tests {
         assert_eq!(result.callbacks.len(), 1);
         // Callback takes the h param, returns void
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
-        assert_eq!(result.callbacks[0].sig.params[0], Type::Value);
+        assert!(matches!(result.callbacks[0].sig.params[0], Type::InferVar(_)));
         assert_eq!(result.callbacks[0].sig.return_ty, Type::Void);
     }
 
@@ -2921,9 +2768,9 @@ mod tests {
     #[test]
     fn test_complex_passage() {
         let src = r#"(set: $location to "the plaza")
-You're at the **plaza**
+You are at the plaza
 
-(if: $fearStat < 70)[Normal text.](else:)[(color: magenta+white)[Spooked text.]]"#;
+(if: $fearStat < 70)[Normal text](else:)[(color: magenta+white)[Spooked text]]"#;
         let ast = parser::parse(src);
         let result = translate_passage("complex", &ast, src).unwrap();
         assert!(!result.func.blocks.is_empty());
@@ -2931,18 +2778,18 @@ You're at the **plaza**
 
     #[test]
     fn test_live_creates_callback() {
-        let ast = parser::parse("(live: 2s)[(stop:)]");
+        let ast = parser::parse("(live: 5)[(stop:)]");
         let result = translate_passage("test_live", &ast, "").unwrap();
         assert_eq!(result.callbacks.len(), 1);
         // Callback takes the h param
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
-        assert_eq!(result.callbacks[0].sig.params[0], Type::Value);
+        assert!(matches!(result.callbacks[0].sig.params[0], Type::InferVar(_)));
     }
 
     #[test]
     fn test_live_emits_syscall_with_interval() {
         use reincarnate_core::ir::inst::Op;
-        let ast = parser::parse("(live: 2s)[hello]");
+        let ast = parser::parse("(live: 5)[hello]");
         let result = translate_passage("test_live_syscall", &ast, "").unwrap();
         let func = &result.func;
         let has_live = func.blocks.values().any(|block| {
@@ -2957,7 +2804,7 @@ You're at the **plaza**
     #[test]
     fn test_stop_emits_request_stop_in_callback() {
         use reincarnate_core::ir::inst::Op;
-        let ast = parser::parse("(live: 1s)[(stop:)]");
+        let ast = parser::parse("(live: 5)[(stop:)]");
         let result = translate_passage("test_stop_syscall", &ast, "").unwrap();
         // (stop:) must appear inside the callback, not the main function
         assert_eq!(result.callbacks.len(), 1);
@@ -3003,6 +2850,17 @@ You're at the **plaza**
             "(print: [hook literal])",
             "(set: $x to 1)(set: 5)",
             "(print: (str-reversed: \"ab\"))",
+            "(print: $x's name)",
+            "(print: 2nd of $a)",
+            "(print: $a is $b)",
+            "(print: $a is a number)",
+            "(print: 2s)",
+            "(print: $a * $b)",
+            "(print: $a / 0)",
+            "(print: -$a)",
+            "(ignore: $a)[x]",
+            "(set: $m to (macro: num-type _a)[(output: _a)])",
+            "(set: _t to 1)(link: \"x\")[(print: _t)]",
         ] {
             let ast = parser::parse(src);
             assert!(
@@ -3010,9 +2868,6 @@ You're at the **plaza**
                 "expected a hard error for {src}"
             );
         }
-        // A bare name as a property is the property's name, not a bareword.
-        let ast = parser::parse("(print: $x's name)");
-        assert!(translate_passage("t", &ast, "").is_ok());
     }
 
     #[test]
@@ -3119,7 +2974,7 @@ You're at the **plaza**
     #[test]
     fn test_no_content_array_in_ir() {
         use reincarnate_core::ir::inst::Op;
-        let ast = parser::parse("Hello **world**");
+        let ast = parser::parse("Hello world");
         let result = translate_passage("test_no_array", &ast, "").unwrap();
         let func = &result.func;
         // Should NOT have content_array, new_buffer, push, text_node
