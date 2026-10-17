@@ -22,7 +22,7 @@
   "function_signatures": {},
   "function_modules": [
     {
-      "names": ["clone", "iterate", "iterator_has_next", "iterator_next_value", "iterator_next_key", "ushr", "instanceof_"],
+      "names": ["clone", "ushr", "instanceof_"],
       "path": "sugarcube/engine"
     }
   ]

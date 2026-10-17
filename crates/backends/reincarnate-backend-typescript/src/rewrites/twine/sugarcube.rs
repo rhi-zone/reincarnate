@@ -4,7 +4,7 @@
 //! constructs: `new`, `typeof`, `delete`, `in`, `Math.pow`, `String()`,
 //! null-checks (`def`/`ndef`/`is_nullish`), closure inlining, and direct
 //! calls to standalone pure functions exported from `sugarcube/engine.ts`
-//! (`clone`, `iterate`, `iterator_*`, `ushr`, `instanceof_`).
+//! (`clone`, `ushr`, `instanceof_`).
 
 use std::collections::HashMap;
 
@@ -20,10 +20,6 @@ use crate::rewrites::take_arg;
 pub(super) fn rewrite_introduced_calls(method: &str) -> &'static [&'static str] {
     match method {
         "clone" => &["clone"],
-        "iterate" => &["iterate"],
-        "iterator_has_next" => &["iterator_has_next"],
-        "iterator_next_value" => &["iterator_next_value"],
-        "iterator_next_key" => &["iterator_next_key"],
         "ushr" => &["ushr"],
         "instanceof" => &["instanceof_"],
         _ => &[],
@@ -253,16 +249,6 @@ pub(super) fn try_rewrite(
             })
         }
 
-        // iterate / iterator_* → standalone pure functions from sugarcube/engine.ts
-        "iterate" | "iterator_has_next" | "iterator_next_value" | "iterator_next_key" => {
-            let name = method.to_string();
-            let a = std::mem::take(args);
-            Some(JsExpr::Call {
-                callee: Box::new(JsExpr::Var(name)),
-                args: a,
-            })
-        }
-
         // ushr(a, b) → ushr(a, b)
         "ushr" => {
             let a = std::mem::take(args);
@@ -301,9 +287,8 @@ pub(super) fn try_rewrite(
             })
         }
 
-        // Everything else (resolve, eval, arrow, error, done_*, break, continue,
-        // parseLink) passes through to the runtime via the SystemCall fallback in
-        // the printer.
+        // Everything else passes through to the runtime via the SystemCall
+        // fallback in the printer.
         _ => None,
     })
 }
@@ -620,38 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_iterate() {
-        let expr = sc_engine_call("iterate", vec![var("coll")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "iterate", 1);
-    }
-
-    #[test]
-    fn rewrite_iterator_has_next() {
-        let expr = sc_engine_call("iterator_has_next", vec![var("iter")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "iterator_has_next", 1);
-    }
-
-    #[test]
-    fn rewrite_iterator_next_value() {
-        let expr = sc_engine_call("iterator_next_value", vec![var("iter")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "iterator_next_value", 1);
-    }
-
-    #[test]
-    fn rewrite_iterator_next_key() {
-        let expr = sc_engine_call("iterator_next_key", vec![var("iter")]);
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        assert_direct_call(&func, "iterator_next_key", 1);
-    }
-
-    #[test]
     fn rewrite_ushr() {
         let expr = sc_engine_call("ushr", vec![var("a"), var("b")]);
         let func =
@@ -670,19 +623,6 @@ mod tests {
     #[test]
     fn introduced_calls_sugarcube() {
         assert_eq!(rewrite_introduced_calls("clone"), &["clone"]);
-        assert_eq!(rewrite_introduced_calls("iterate"), &["iterate"]);
-        assert_eq!(
-            rewrite_introduced_calls("iterator_has_next"),
-            &["iterator_has_next"]
-        );
-        assert_eq!(
-            rewrite_introduced_calls("iterator_next_value"),
-            &["iterator_next_value"]
-        );
-        assert_eq!(
-            rewrite_introduced_calls("iterator_next_key"),
-            &["iterator_next_key"]
-        );
         assert_eq!(rewrite_introduced_calls("ushr"), &["ushr"]);
         assert_eq!(rewrite_introduced_calls("instanceof"), &["instanceof_"]);
         assert!(rewrite_introduced_calls("eval").is_empty());

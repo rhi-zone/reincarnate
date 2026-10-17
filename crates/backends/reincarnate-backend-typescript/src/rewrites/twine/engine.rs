@@ -1,11 +1,10 @@
 //! Harlowe.Engine JsExpr → JsExpr rewrites.
 //!
-//! Eliminates megamorphic dispatch in `math()`, `color_op()`, and
+//! Eliminates megamorphic dispatch in `math()` and
 //! `collection_op()` by resolving the dispatch string at compile time:
 //!
 //! - `math("round", x)` → `Math.round(x)` (JS built-in)
 //! - `not(x)` → `!x` (JS operator)
-//! - `color_op("rgb", r, g, b)` → `Colors.rgb(r, g, b)` (namespace object)
 //! - `collection_op("sorted", ...)` → `Collections.sorted(...)` (namespace object)
 //! - `collection_op("find", pred_ref, ...)` → `Collections.find((x) => ..., ...)` (inlined closure)
 
@@ -22,7 +21,6 @@ pub(super) fn rewrite_introduced_calls(method: &str) -> &'static [&'static str] 
     match method {
         // math → Math.* (global), not → !x (operator), lerp → stays as SystemCall
         "math" | "not" | "lerp" => &[],
-        "color_op" => &["Colors"],
         "collection_op" => &["Collections"],
         "str_op" => &["StringOps"],
         _ => &[],
@@ -38,7 +36,6 @@ pub(super) fn try_rewrite(
     match method {
         "not" => try_rewrite_not(args).map(Some),
         "math" => try_rewrite_math(args),
-        "color_op" => Ok(try_rewrite_color_op(args)),
         "collection_op" => Ok(try_rewrite_collection_op(args, closures)),
         "str_op" => Ok(try_rewrite_str_op(args)),
         _ => Ok(None),
@@ -123,19 +120,6 @@ fn try_rewrite_math(args: &mut Vec<JsExpr>) -> Result<Option<JsExpr>, CoreError>
             "Harlowe.Engine.math: unhandled math function `{other}`"
         ))),
     }
-}
-
-/// `color_op("rgb", r, g, b)` → `Colors.rgb(r, g, b)`
-fn try_rewrite_color_op(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
-    let name = extract_dispatch_name(args)?;
-    let remaining = std::mem::take(args);
-    Some(JsExpr::Call {
-        callee: Box::new(JsExpr::Field {
-            object: Box::new(JsExpr::Var("Colors".into())),
-            field: name,
-        }),
-        args: remaining,
-    })
 }
 
 /// Map normalized Harlowe names to camelCase JS identifiers for `Collections`.
@@ -443,31 +427,6 @@ mod tests {
         );
     }
 
-    // --- Phase 2: color_op ---
-
-    #[test]
-    fn rewrite_color_op_rgb() {
-        let expr = engine_call(
-            "color_op",
-            vec![str_lit("rgb"), var("r"), var("g"), var("b")],
-        );
-        let func =
-            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
-        match extract_expr(&func) {
-            JsExpr::Call { callee, args } => {
-                match callee.as_ref() {
-                    JsExpr::Field { object, field } => {
-                        assert!(matches!(object.as_ref(), JsExpr::Var(n) if n == "Colors"));
-                        assert_eq!(field, "rgb");
-                    }
-                    other => panic!("expected Field, got {other:?}"),
-                }
-                assert_eq!(args.len(), 3);
-            }
-            other => panic!("expected Call, got {other:?}"),
-        }
-    }
-
     // --- Phase 3: collection_op ---
 
     #[test]
@@ -657,7 +616,6 @@ mod tests {
         assert!(rewrite_introduced_calls("math").is_empty());
         assert!(rewrite_introduced_calls("not").is_empty());
         assert!(rewrite_introduced_calls("lerp").is_empty());
-        assert_eq!(rewrite_introduced_calls("color_op"), &["Colors"]);
         assert_eq!(rewrite_introduced_calls("collection_op"), &["Collections"]);
         assert_eq!(rewrite_introduced_calls("str_op"), &["StringOps"]);
         assert!(rewrite_introduced_calls("plus").is_empty());

@@ -24,7 +24,3 @@ export {
 
 // HANDWRITTEN
 export { scheduleInterval, cancelInterval } from "./timing";
-
-/** Per-runtime platform instance. It carries no state or operations. */
-// HANDWRITTEN
-export class PlatformBundle {}
