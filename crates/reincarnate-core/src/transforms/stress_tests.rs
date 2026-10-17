@@ -18,11 +18,9 @@ use crate::transforms::{
 
 /// Arithmetic-compatible types for functions that use `fb.add` / `fb.sub` etc.
 ///
-/// Only includes types handled by `builtin_type_suffix` — Float and Int variants.
-/// `Bool`, `String`, and `Value` are not valid arithmetic operand types.
+/// Only the Float variants have core arithmetic builtins.
+/// `Int`, `Bool`, `String`, and `Value` are not valid arithmetic operand types.
 const ARITH_TYPES: &[Type] = &[
-    Type::Int(64),
-    Type::Int(32),
     Type::Float(64),
     Type::Float(32),
 ];
@@ -36,11 +34,10 @@ const TYPES: &[Type] = &[
     Type::String,
 ];
 
-/// Emit the constant `1` typed `ty`, so `fb.add(x_of_ty, one)` is a well-typed
+/// Emit the constant `1` typed `ty`, so `fb.add(x_of_ty, one).unwrap()` is a well-typed
 /// call to the `add_<ty>` builtin.
 fn const_one(fb: &mut FunctionBuilder, ty: &Type) -> crate::ir::ValueId {
     match ty {
-        Type::Int(bits) => fb.const_int(1, *bits),
         Type::Float(64) => fb.const_float(1.0),
         Type::Float(_) => {
             let one = fb.const_float(1.0);
@@ -65,7 +62,7 @@ fn build_linear_chain(n: usize, ty: Type) -> crate::ir::Function {
         fb.br(next_block, &[]);
         fb.switch_to_block(next_block);
         let one = const_one(&mut fb, &ty);
-        current = fb.add(current, one);
+        current = fb.add(current, one).unwrap();
     }
 
     fb.ret(Some(current));
@@ -91,7 +88,7 @@ fn build_diamond(ty: Type) -> crate::ir::Function {
 
     fb.switch_to_block(then_b);
     let one = const_one(&mut fb, &ty);
-    let sum = fb.add(val, one);
+    let sum = fb.add(val, one).unwrap();
     fb.br(merge, &[sum]);
 
     fb.switch_to_block(else_b);
@@ -126,7 +123,7 @@ fn build_loop(ty: Type) -> crate::ir::Function {
 
     fb.switch_to_block(body);
     let one = const_one(&mut fb, &one_ty);
-    let next = fb.add(header_params[0], one);
+    let next = fb.add(header_params[0], one).unwrap();
     fb.br(header, &[next]);
 
     fb.switch_to_block(exit);
@@ -351,11 +348,9 @@ fn stress_full_pipeline_varied_shapes() {
 
     let config = PassConfig::default();
     let shapes: Vec<crate::ir::Function> = vec![
-        build_linear_chain(1, Type::Int(64)),
-        build_linear_chain(10, Type::Int(32)),
-        build_diamond(Type::Int(64)),
+        build_linear_chain(1, Type::Float(64)),
+        build_linear_chain(10, Type::Float(32)),
         build_diamond(Type::Float(64)),
-        build_loop(Type::Int(64)),
         build_loop(Type::Float(64)),
         build_alloc_pattern(Type::Int(64)),
         build_cast_chain(Type::Bool),

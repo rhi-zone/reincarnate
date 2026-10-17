@@ -612,8 +612,8 @@ mod tests {
     #[test]
     fn print_simple_add() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mb = ModuleBuilder::new("test");
@@ -626,7 +626,7 @@ mod tests {
         fb.set_registry(registry);
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
         let func = fb.build();
 
@@ -651,9 +651,9 @@ mod tests {
         assert_eq!(
             output,
             "\
-pub fn add(v0: i64, v1: i64) -> i64 {
-  block0(v0: i64, v1: i64):
-    v2: i64 = add v0, v1
+pub fn add(v0: f64, v1: f64) -> f64 {
+  block0(v0: f64, v1: f64):
+    v2: f64 = add v0, v1
     return v2
 }"
         );
@@ -771,15 +771,15 @@ fn choose(v0: bool, v1: i64, v2: i64) -> i64 {
 
         // Add a simple function — set registry so arithmetic helpers work.
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
         mb.add_function(fb.build());
 
@@ -807,9 +807,9 @@ global mut counter: i64
 
 global PI: f64
 
-pub fn add(v0: i64, v1: i64) -> i64 {
-  block0(v0: i64, v1: i64):
-    v2: i64 = add v0, v1
+pub fn add(v0: f64, v1: f64) -> f64 {
+  block0(v0: f64, v1: f64):
+    v2: f64 = add v0, v1
     return v2
 }
 "#

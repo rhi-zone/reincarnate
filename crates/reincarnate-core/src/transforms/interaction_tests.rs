@@ -14,13 +14,13 @@ use crate::transforms::{CfgSimplify, ConstantFolding, DeadCodeElimination, Mem2R
 fn const_fold_then_dce() {
     let sig = FunctionSig {
         params: vec![],
-        return_ty: Type::Int(64),
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
-    let a = fb.const_int(1, 64);
-    let b = fb.const_int(2, 64);
-    let sum = fb.add(a, b);
+    let a = fb.const_float(1.0);
+    let b = fb.const_float(2.0);
+    let sum = fb.add(a, b).unwrap();
     fb.ret(Some(sum));
     let func = fb.build();
 
@@ -62,17 +62,17 @@ fn const_fold_then_dce() {
 fn mem2reg_then_dce() {
     let sig = FunctionSig {
         params: vec![],
-        return_ty: Type::Int(64),
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
-    let ptr = fb.alloc(Type::Int(64));
-    let val = fb.const_int(42, 64);
+    let ptr = fb.alloc(Type::Float(64));
+    let val = fb.const_float(42.0);
     fb.store(ptr, val);
-    let loaded = fb.load(ptr, Type::Int(64));
+    let loaded = fb.load(ptr, Type::Float(64));
     // Add a dead intermediate so DCE has something to remove.
-    let dead = fb.const_int(999, 64);
-    let _dead_add = fb.add(dead, dead);
+    let dead = fb.const_float(999.0);
+    let _dead_add = fb.add(dead, dead).unwrap();
     fb.ret(Some(loaded));
     let func = fb.build();
 
@@ -159,12 +159,12 @@ fn full_pipeline_well_formed() {
     };
     let mut fb = FunctionBuilder::new("test", sig, Visibility::Public);
     let cond = fb.param(0);
-    let ptr = fb.alloc(Type::Int(64));
+    let ptr = fb.alloc(Type::Float(64));
 
     // Constant arithmetic that can be folded.
-    let a = fb.const_int(10, 64);
-    let b = fb.const_int(20, 64);
-    let sum = fb.add(a, b);
+    let a = fb.const_float(10.0);
+    let b = fb.const_float(20.0);
+    let sum = fb.add(a, b).unwrap();
     fb.store(ptr, sum);
 
     let then_b = fb.create_block();
@@ -174,17 +174,17 @@ fn full_pipeline_well_formed() {
     fb.br_if(cond, then_b, &[], else_b, &[]);
 
     fb.switch_to_block(then_b);
-    let val_t = fb.const_int(1, 64);
+    let val_t = fb.const_float(1.0);
     fb.store(ptr, val_t);
     fb.br(merge, &[]);
 
     fb.switch_to_block(else_b);
-    let val_f = fb.const_int(0, 64);
+    let val_f = fb.const_float(0.0);
     fb.store(ptr, val_f);
     fb.br(merge, &[]);
 
     fb.switch_to_block(merge);
-    let loaded = fb.load(ptr, Type::Int(64));
+    let loaded = fb.load(ptr, Type::Float(64));
     fb.ret(Some(loaded));
     let func = fb.build();
 

@@ -814,14 +814,14 @@ mod tests {
         //   exit: return loaded
         let sig = FunctionSig {
             params: vec![Type::Bool],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("loop_phi", sig, Visibility::Private);
         let cond = fb.param(0);
 
-        let ptr = fb.alloc(Type::Int(64));
-        let zero = fb.const_int(0, 64);
+        let ptr = fb.alloc(Type::Float(64));
+        let zero = fb.const_float(0.0);
         fb.store(ptr, zero);
 
         let header = fb.create_block();
@@ -831,12 +831,12 @@ mod tests {
         fb.br(header, &[]);
 
         fb.switch_to_block(header);
-        let loaded = fb.load(ptr, Type::Int(64));
+        let loaded = fb.load(ptr, Type::Float(64));
         fb.br_if(cond, body, &[], exit, &[]);
 
         fb.switch_to_block(body);
-        let one = fb.const_int(1, 64);
-        let sum = fb.add(loaded, one);
+        let one = fb.const_float(1.0);
+        let sum = fb.add(loaded, one).unwrap();
         fb.store(ptr, sum);
         fb.br(header, &[]);
 
@@ -878,16 +878,16 @@ mod tests {
         // v_result directly depends on v_load (same alloc).
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
-        let ptr = fb.alloc(Type::Int(64));
-        let v_load = fb.load(ptr, Type::Int(64)); // load before store
-        let one = fb.const_int(1, 64);
-        let v_result = fb.add(v_load, one); // computed from load result
+        let ptr = fb.alloc(Type::Float(64));
+        let v_load = fb.load(ptr, Type::Float(64)); // load before store
+        let one = fb.const_float(1.0);
+        let v_result = fb.add(v_load, one).unwrap(); // computed from load result
         fb.store(ptr, v_result); // 1 store
-        let v_ret = fb.load(ptr, Type::Int(64)); // load after store
+        let v_ret = fb.load(ptr, Type::Float(64)); // load after store
         fb.ret(Some(v_ret));
 
         let func = apply_mem2reg(fb.build());
@@ -996,14 +996,14 @@ mod tests {
     #[test]
     fn unchanged_returns_false() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new("add", sig, Visibility::Private);
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");

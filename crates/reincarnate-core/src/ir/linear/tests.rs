@@ -21,14 +21,14 @@ fn core_pure_fids() -> std::collections::HashSet<crate::ir::func::FuncId> {
 #[test]
 fn linearize_simple_block() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let sum = fb.add(a, b);
+    let sum = fb.add(a, b).unwrap();
     fb.ret(Some(sum));
     let func = fb.build();
 
@@ -107,14 +107,14 @@ fn linearize_constant_def() {
 #[test]
 fn resolve_constant_classified() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
-    let c = fb.const_int(42, 64);
-    let sum = fb.add(a, c);
+    let c = fb.const_float(42.0);
+    let sum = fb.add(a, c).unwrap();
     fb.ret(Some(sum));
     let func = fb.build();
 
@@ -130,14 +130,14 @@ fn resolve_constant_classified() {
 #[test]
 fn resolve_dead_pure_eliminated() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
+        params: vec![Type::Float(64), Type::Float(64)],
         return_ty: Type::Void,
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let _dead = fb.add(a, b); // unused
+    let _dead = fb.add(a, b).unwrap(); // unused
     fb.ret(None);
     let func = fb.build();
 
@@ -154,15 +154,15 @@ fn resolve_dead_pure_eliminated() {
 #[test]
 fn resolve_cascading_dead_code() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
+        params: vec![Type::Float(64), Type::Float(64)],
         return_ty: Type::Void,
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let sum = fb.add(a, b);
-    let _neg = fb.neg(sum); // unused; sum only used by neg
+    let sum = fb.add(a, b).unwrap();
+    let _neg = fb.neg(sum).unwrap(); // unused; sum only used by neg
     fb.ret(None);
     let func = fb.build();
 
@@ -178,15 +178,15 @@ fn resolve_cascading_dead_code() {
 #[test]
 fn resolve_multi_use_not_lazy() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let sum = fb.add(a, b);
-    let doubled = fb.add(sum, sum); // sum used twice
+    let sum = fb.add(a, b).unwrap();
+    let doubled = fb.add(sum, sum).unwrap(); // sum used twice
     fb.ret(Some(doubled));
     let func = fb.build();
 
@@ -206,14 +206,14 @@ fn resolve_multi_use_not_lazy() {
 #[test]
 fn full_pipeline_simple_add() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("add", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let sum = fb.add(a, b);
+    let sum = fb.add(a, b).unwrap();
     fb.ret(Some(sum));
     let func = fb.build();
 
@@ -234,21 +234,21 @@ fn full_pipeline_simple_add() {
     assert_eq!(ast.body.len(), 1);
     assert!(matches!(
         &ast.body[0],
-        Stmt::Return(Some(Expr::Call { func, .. })) if func == "add_i64"
+        Stmt::Return(Some(Expr::Call { func, .. })) if func == "add_f64"
     ));
 }
 
 #[test]
 fn full_pipeline_constant_inlining() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
-    let c = fb.const_int(42, 64);
-    let sum = fb.add(a, c);
+    let c = fb.const_float(42.0);
+    let sum = fb.add(a, c).unwrap();
     fb.ret(Some(sum));
     let func = fb.build();
 
@@ -266,24 +266,24 @@ fn full_pipeline_constant_inlining() {
     // Constant and sum both inlined into return.
     assert_eq!(ast.body.len(), 1);
     match &ast.body[0] {
-        Stmt::Return(Some(Expr::Call { func, args })) if func == "add_i64" => {
-            assert!(matches!(&args[1], Expr::Literal(Constant::Int(42))));
+        Stmt::Return(Some(Expr::Call { func, args })) if func == "add_f64" => {
+            assert!(matches!(&args[1], Expr::Literal(Constant::Float(42.0))));
         }
-        other => panic!("Expected return with add_i64 call, got: {other:?}"),
+        other => panic!("Expected return with add_f64 call, got: {other:?}"),
     }
 }
 
 #[test]
 fn full_pipeline_dead_pure_eliminated() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
+        params: vec![Type::Float(64), Type::Float(64)],
         return_ty: Type::Void,
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     let a = fb.param(0);
     let b = fb.param(1);
-    let _dead = fb.add(a, b);
+    let _dead = fb.add(a, b).unwrap();
     fb.ret(None);
     let func = fb.build();
 
@@ -515,8 +515,8 @@ fn loop_init_assigns_emitted() {
 #[test]
 fn pipeline_deterministic() {
     let sig = FunctionSig {
-        params: vec![Type::Bool, Type::Int(64), Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Bool, Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
@@ -524,12 +524,12 @@ fn pipeline_deterministic() {
     let a = fb.param(1);
     let b = fb.param(2);
 
-    let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
-    let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
-    let (merge, merge_vals) = fb.create_block_with_params(&[Type::Int(64)]);
+    let (then_block, then_vals) = fb.create_block_with_params(&[Type::Float(64)]);
+    let (else_block, else_vals) = fb.create_block_with_params(&[Type::Float(64)]);
+    let (merge, merge_vals) = fb.create_block_with_params(&[Type::Float(64)]);
 
-    let sum = fb.add(a, b);
-    let diff = fb.sub(a, b);
+    let sum = fb.add(a, b).unwrap();
+    let diff = fb.sub(a, b).unwrap();
     fb.br_if(cond, then_block, &[sum], else_block, &[diff]);
 
     fb.switch_to_block(then_block);
@@ -644,8 +644,8 @@ fn shared_name_with_different_types_is_an_error() {
 #[test]
 fn duplicate_param_names_deduped() {
     let sig = FunctionSig {
-        params: vec![Type::Int(64), Type::Int(64)],
-        return_ty: Type::Int(64),
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
@@ -654,7 +654,7 @@ fn duplicate_param_names_deduped() {
     // Name both params the same.
     fb.name_value(a, "x".to_string());
     fb.name_value(b, "x".to_string());
-    let sum = fb.add(a, b);
+    let sum = fb.add(a, b).unwrap();
     fb.ret(Some(sum));
 
     let func = fb.build();
@@ -685,7 +685,7 @@ fn reassigned_self_param_renamed() {
     // Instance method with self param named "this".
     // Another value also named "this" — should be renamed to "_this".
     let sig = FunctionSig {
-        params: vec![Type::Value, Type::Int(64)],
+        params: vec![Type::Value, Type::Float(64)],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -697,7 +697,7 @@ fn reassigned_self_param_renamed() {
     fb.name_value(self_param, "this".to_string());
     fb.name_value(other, "this".to_string());
 
-    let result = fb.add(other, other);
+    let result = fb.add(other, other).unwrap();
     fb.ret(Some(result));
 
     let func = fb.build();

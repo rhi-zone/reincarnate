@@ -1922,22 +1922,22 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("for_loop", sig, Visibility::Public);
 
-        let (header, header_vals) = fb.create_block_with_params(&[Type::Int(64)]);
+        let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        let v_init = fb.const_int(0, 64);
+        let v_init = fb.const_float(0.0);
         fb.br(header, &[v_init]);
 
         fb.switch_to_block(header);
         let v_i = header_vals[0];
-        let v_n = fb.const_int(10, 64);
+        let v_n = fb.const_float(10.0);
         let v_cond = fb.cmp(CmpKind::Lt, v_i, v_n);
         fb.br_if(v_cond, body, &[], exit, &[]);
 
         fb.switch_to_block(body);
-        let v_one = fb.const_int(1, 64);
-        let v_next = fb.add(v_i, v_one);
+        let v_one = fb.const_float(1.0);
+        let v_next = fb.add(v_i, v_one).unwrap();
         fb.br(header, &[v_next]);
 
         fb.switch_to_block(exit);
@@ -2900,17 +2900,17 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("repeat_loop", sig, Visibility::Public);
 
-        let (header, header_vals) = fb.create_block_with_params(&[Type::Int(64)]);
+        let (header, header_vals) = fb.create_block_with_params(&[Type::Float(64)]);
         let exit = fb.create_block();
 
-        let count_init = fb.const_int(3, 64);
+        let count_init = fb.const_float(3.0);
         fb.br(header, &[count_init]);
 
         fb.switch_to_block(header);
         let count = header_vals[0];
-        let one = fb.const_int(1, 64);
-        let count_next = fb.sub(count, one);
-        let zero = fb.const_int(0, 64);
+        let one = fb.const_float(1.0);
+        let count_next = fb.sub(count, one).unwrap();
+        let zero = fb.const_float(0.0);
         let cond = fb.cmp(CmpKind::Gt, count_next, zero);
         fb.br_if(cond, header, &[count_next], exit, &[]);
 

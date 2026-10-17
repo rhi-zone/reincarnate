@@ -500,9 +500,9 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(1, 64);
-        let b = fb.const_int(2, 64);
-        let _sum = fb.add(a, b); // unused
+        let a = fb.const_float(1.0);
+        let b = fb.const_float(2.0);
+        let _sum = fb.add(a, b).unwrap(); // unused
         fb.ret(None);
 
         let (func, _module) = apply_dce(fb.build());
@@ -520,13 +520,13 @@ mod tests {
     fn used_arithmetic_kept() {
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Int(64),
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(1, 64);
-        let b = fb.const_int(2, 64);
-        let sum = fb.add(a, b);
+        let a = fb.const_float(1.0);
+        let b = fb.const_float(2.0);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         let (func, _module) = apply_dce(fb.build());
@@ -577,8 +577,8 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let a = fb.const_int(1, 64);
-        let _b = fb.add(a, a); // unused chain
+        let a = fb.const_float(1.0);
+        let _b = fb.add(a, a).unwrap(); // unused chain
         fb.ret(None);
 
         let (func, _module) = apply_dce(fb.build());
@@ -635,14 +635,14 @@ mod tests {
     #[test]
     fn identity_no_change() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64), Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");
@@ -750,9 +750,9 @@ mod tests {
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
-        let mut v = fb.const_int(1, 64);
+        let mut v = fb.const_float(1.0);
         for _ in 0..9 {
-            let next = fb.add(v, v);
+            let next = fb.add(v, v).unwrap();
             v = next;
         }
         // None of the chain feeds the return.
@@ -771,15 +771,15 @@ mod tests {
     #[test]
     fn shared_value_live_and_dead_uses() {
         let sig = FunctionSig {
-            params: vec![Type::Int(64)],
-            return_ty: Type::Int(64),
+            params: vec![Type::Float(64)],
+            return_ty: Type::Float(64),
             ..Default::default()
         };
         let mut fb = fb_with_registry("test", sig);
         let p = fb.param(0);
-        let c = fb.const_int(2, 64);
-        let live_use = fb.add(p, c); // feeds return
-        let _dead_use = fb.mul(p, c); // unused
+        let c = fb.const_float(2.0);
+        let live_use = fb.add(p, c).unwrap(); // feeds return
+        let _dead_use = fb.mul(p, c).unwrap(); // unused
         fb.ret(Some(live_use));
 
         let (func, module) = apply_dce(fb.build());
