@@ -19,6 +19,10 @@ only in the project devshell).
 - `inject-style-rules.sh` — UserPromptSubmit hook. Unconditionally (main session
   and subagents) emits `style-rules.md` as additionalContext.
 - `style-rules.md` — the style rules text injected by `inject-style-rules.sh`.
+- `inject-answering-procedure.sh` — UserPromptSubmit hook. Unconditionally (main
+  session and subagents) emits `answering-procedure.md` as additionalContext.
+- `answering-procedure.md` — the answering procedure text injected by
+  `inject-answering-procedure.sh`.
 - `post-history.sh` — UserPromptSubmit hook. Despite its name it records
   nothing: it injects a short constraint reminder, with different fixed text for
   the main session and for subagents. Self-contained, with an inlined copy of the
