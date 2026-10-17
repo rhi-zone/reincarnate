@@ -26,8 +26,7 @@ export interface HistoryStrategy {
 /** JSON.stringify that refuses values the JSON round trip would silently
  *  change or drop (Map, Set, functions, symbols, bigint, undefined,
  *  non-finite numbers, and objects that are not plain objects or arrays). */
-// HANDWRITTEN
-export function jsonStringifyStrict(value: unknown): string {
+function jsonStringifyStrict(value: unknown): string {
   return JSON.stringify(value, function (this: any, key: string, v: unknown) {
     const raw = this[key];
     if (raw === undefined || typeof raw === "function" || typeof raw === "symbol" || typeof raw === "bigint") {

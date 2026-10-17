@@ -6,16 +6,6 @@
 /** Browser timing — setTimeout/setInterval wrapper. */
 
 // HANDWRITTEN
-export function scheduleTimeout(fn: () => void, ms: number): number {
-  return window.setTimeout(fn, ms);
-}
-
-// HANDWRITTEN
-export function cancelTimeout(id: number): void {
-  window.clearTimeout(id);
-}
-
-// HANDWRITTEN
 export function scheduleInterval(fn: () => void, ms: number): number {
   return window.setInterval(fn, ms);
 }

@@ -21,11 +21,6 @@ export function createAudio(sources: string[]): AudioHandle {
 }
 
 // HANDWRITTEN
-export function playAudio(el: AudioHandle): Promise<void> {
-  return el.play();
-}
-
-// HANDWRITTEN
 export function pauseAudio(el: AudioHandle): void {
   el.pause();
 }
@@ -56,26 +51,3 @@ export function seekAudio(el: AudioHandle, time: number): void {
   el.currentTime = time;
 }
 
-// HANDWRITTEN
-export function getAudioDuration(el: AudioHandle): number {
-  return el.duration;
-}
-
-// HANDWRITTEN
-export function getAudioTime(el: AudioHandle): number {
-  return el.currentTime;
-}
-
-// HANDWRITTEN
-export function fadeAudio(
-  _el: AudioHandle,
-  _to: number,
-  _duration: number,
-): Promise<void> {
-  throw new Error("[platform] fadeAudio is not implemented (SugarCube fades are timeupdate-driven, duration in seconds)");
-}
-
-// HANDWRITTEN
-export function isAudioReady(el: AudioHandle): boolean {
-  return el.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA;
-}
