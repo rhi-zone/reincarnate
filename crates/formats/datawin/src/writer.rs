@@ -374,6 +374,13 @@ impl ChunkWriter {
         Ok(())
     }
 
+    /// The head of the GameMaker 2.3+ list chunks: `Align(4)`, then the version
+    /// word 1.
+    pub fn write_padded_version(&mut self) {
+        self.align(4);
+        self.write_u32(1);
+    }
+
     /// A list length as a `u32`.
     pub fn write_count(&mut self, len: usize, site: impl Into<Site>) -> Result<()> {
         let n = u32::try_from(len).map_err(|_| {

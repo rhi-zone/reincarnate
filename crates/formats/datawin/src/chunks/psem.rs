@@ -14,7 +14,7 @@ use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result, Site};
 use crate::layout::{
-    expect_version_1, expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list,
+    expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list, read_padded_version,
     require_2023_2,
 };
 use crate::string_table::StringRef;
@@ -35,8 +35,7 @@ impl Psem {
     fn read_header<'f>(cx: &ParseCx<'f>, chunk: ChunkSlice) -> Result<Cursor<'f>> {
         require_2023_2(cx.version(), "PSEM", REQUIRE_2023_2)?;
         let mut c = cx.cursor_at(chunk.start);
-        c.skip_zero_padding(4, "PSEM")?;
-        expect_version_1(&mut c, "PSEM", "UndertaleChunks.cs:2796")?;
+        read_padded_version(&mut c, "PSEM", "UndertaleChunks.cs:2796")?;
         Ok(c)
     }
 }
@@ -137,8 +136,7 @@ impl ChunkData for Psem {
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunkPSEM.SerializeChunk (UndertaleChunks.cs:2775-2785).
         require_2023_2(w.version(), "PSEM", REQUIRE_2023_2)?;
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_nullable_pointer_list(&self.emitters, |w, e| e.write(w))
     }
 

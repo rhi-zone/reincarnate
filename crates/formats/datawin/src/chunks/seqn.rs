@@ -34,7 +34,7 @@ use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result, Site};
 use crate::layout::{
-    expect_version_1, expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list,
+    expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list, read_padded_version,
     require_gms2,
 };
 use crate::string_table::StringRef;
@@ -72,8 +72,7 @@ impl Seqn {
                 c,
             ));
         }
-        c.skip_zero_padding(4, "SEQN")?;
-        expect_version_1(&mut c, "SEQN", "UndertaleChunks.cs:2508-2509")?;
+        read_padded_version(&mut c, "SEQN", "UndertaleChunks.cs:2508-2509")?;
         if probe {
             cx.scan_pointer_list(&mut c.clone())?;
         }
@@ -110,8 +109,7 @@ impl ChunkData for Seqn {
             return Ok(());
         }
         // UndertaleChunkSEQN.SerializeChunk (UndertaleChunks.cs:2480-2491).
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_nullable_pointer_list(&self.sequences, |w, s| s.serialize(w))
     }
 

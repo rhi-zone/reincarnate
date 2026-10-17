@@ -61,8 +61,7 @@ impl ChunkData for Feds {
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         require_gms2(w.version(), "FEDS", REQUIRE_GMS2)?;
         // UndertaleChunks.cs:2592-2602.
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_pointer_list(self.effects.len(), |w, i| match &self.effects[i] {
             None => Ok(false),
             Some(e) => {

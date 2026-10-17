@@ -10,7 +10,7 @@ use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result, Site};
-use crate::layout::{expect_padding, expect_version_1, require_gms2};
+use crate::layout::{expect_padding, read_padded_version, require_gms2};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -41,8 +41,7 @@ const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2543-2544, :2556-2557";
 /// Skip the zero padding to a 4-byte boundary and check the version word
 /// (`UndertaleChunks.cs:2559-2565`).
 fn read_header(c: &mut Cursor) -> Result<()> {
-    c.skip_zero_padding(4, "TAGS")?;
-    expect_version_1(c, "TAGS", "UndertaleChunks.cs:2564")
+    read_padded_version(c, "TAGS", "UndertaleChunks.cs:2564")
 }
 
 impl ChunkData for Tags {
@@ -84,8 +83,7 @@ impl ChunkData for Tags {
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         require_gms2(w.version(), "TAGS", REQUIRE_GMS2)?;
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_string_list(&self.tags, "TAGS")?;
         w.write_pointer_list(self.asset_tags.len(), |w, i| {
             let a = &self.asset_tags[i];

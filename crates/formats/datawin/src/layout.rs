@@ -162,6 +162,13 @@ pub(crate) fn expect_version_1(c: &mut Cursor, chunk: &'static str, cite: &str) 
     Ok(())
 }
 
+/// The head of the GameMaker 2.3+ list chunks: zero padding to a 4-byte boundary
+/// (absolute), then the version word 1 (`cite` names the check in UndertaleModTool).
+pub(crate) fn read_padded_version(c: &mut Cursor, chunk: &'static str, cite: &str) -> Result<()> {
+    c.skip_zero_padding(4, chunk)?;
+    expect_version_1(c, chunk, cite)
+}
+
 // ---------------------------------------------------------------------------
 // Pointer lists
 // ---------------------------------------------------------------------------

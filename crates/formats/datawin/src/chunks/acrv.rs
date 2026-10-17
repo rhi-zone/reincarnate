@@ -293,8 +293,7 @@ impl ChunkData for Acrv {
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunks.cs:2425-2435.
         require_gms2(w.version(), "ACRV", REQUIRE_GMS2)?;
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_nullable_pointer_list(&self.curves, |w, curve| curve.write(w, "ACRV", true))
     }
 

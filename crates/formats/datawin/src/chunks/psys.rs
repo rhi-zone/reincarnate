@@ -14,7 +14,7 @@ use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Result, Site};
 use crate::layout::{
-    expect_version_1, expect_zero_tail, gated, open_enum, read_nullable_ptr_list, require_2023_2,
+    expect_zero_tail, gated, open_enum, read_nullable_ptr_list, read_padded_version, require_2023_2,
 };
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
@@ -108,8 +108,7 @@ impl Psys {
     fn read_header<'f>(cx: &ParseCx<'f>, chunk: ChunkSlice) -> Result<Cursor<'f>> {
         require_2023_2(cx.version(), "PSYS", REQUIRE_2023_2)?;
         let mut c = cx.cursor_at(chunk.start);
-        c.skip_zero_padding(4, "PSYS")?;
-        expect_version_1(&mut c, "PSYS", "UndertaleChunks.cs:2848")?;
+        read_padded_version(&mut c, "PSYS", "UndertaleChunks.cs:2848")?;
         Ok(c)
     }
 }
@@ -129,8 +128,7 @@ impl ChunkData for Psys {
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunkPSYS.SerializeChunk (UndertaleChunks.cs:2827-2837).
         require_2023_2(w.version(), "PSYS", REQUIRE_2023_2)?;
-        w.align(4);
-        w.write_u32(1);
+        w.write_padded_version();
         w.write_nullable_pointer_list(&self.systems, |w, s| s.write(w))
     }
 
