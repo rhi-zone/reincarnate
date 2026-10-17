@@ -1,6 +1,6 @@
 use crate::bytecode::decode::{decode, Operand};
 use crate::bytecode::opcode::Opcode;
-use crate::cursor::Cursor;
+use crate::cursor::{chunk_relative, Cursor};
 use crate::error::{Error, Result};
 use crate::string_table::StringRef;
 use crate::version::BytecodeVersion;
@@ -126,7 +126,7 @@ impl Code {
             // read from the branch that skips it. Anything that does not match
             // this layout is a hard error.
             for &ptr in &ptrs {
-                let rel = ptr as usize - chunk_data_offset;
+                let rel = chunk_relative(ptr as usize, chunk_data_offset)?;
                 let mut ec = Cursor::new(chunk_data);
                 ec.seek(rel);
 
@@ -139,7 +139,14 @@ impl Code {
 
                 // bc_rel_addr is relative to the field that contains it.
                 // The field is at ptr + 12 (after name:4 + length:4 + locals:2 + args:2).
-                let bc_blob = (ptr as i64 + 12 + bc_rel_addr as i64) as usize;
+                let bc_blob = usize::try_from(ptr as i64 + 12 + bc_rel_addr as i64).map_err(|_| {
+                    Error::Parse {
+                        context: "CODE",
+                        message: format!(
+                            "entry at {ptr:#x}: bytecode address (relative {bc_rel_addr}) is negative"
+                        ),
+                    }
+                })?;
 
                 let length = if offset_in_blob == 0 {
                     blob_length
@@ -164,7 +171,7 @@ impl Code {
         } else {
             // BC < 15: bytecode immediately follows the entry header
             for &ptr in &ptrs {
-                let rel = ptr as usize - chunk_data_offset;
+                let rel = chunk_relative(ptr as usize, chunk_data_offset)?;
                 let mut ec = Cursor::new(chunk_data);
                 ec.seek(rel);
 

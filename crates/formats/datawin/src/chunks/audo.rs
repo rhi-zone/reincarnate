@@ -1,4 +1,4 @@
-use crate::cursor::Cursor;
+use crate::cursor::{chunk_relative, Cursor};
 use crate::error::Result;
 
 /// An audio entry in the AUDO chunk.
@@ -30,7 +30,7 @@ impl Audo {
         for ptr in pointers {
             // Each audio entry starts with a u32 length, followed by the audio bytes
             let entry_offset = ptr as usize;
-            let relative = entry_offset - chunk_data_offset;
+            let relative = chunk_relative(entry_offset, chunk_data_offset)?;
             let mut ec = Cursor::new(chunk_data);
             ec.seek(relative);
             let length = ec.read_u32()?;

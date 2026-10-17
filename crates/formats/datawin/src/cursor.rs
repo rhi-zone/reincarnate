@@ -7,6 +7,17 @@ pub struct Cursor<'a> {
     pos: usize,
 }
 
+/// Convert an absolute file offset to an offset relative to the start of the
+/// chunk data at `chunk_data_offset`. An offset before the chunk is a parse error.
+pub fn chunk_relative(abs: usize, chunk_data_offset: usize) -> Result<usize> {
+    abs.checked_sub(chunk_data_offset).ok_or(Error::Parse {
+        context: "chunk offset",
+        message: format!(
+            "absolute offset {abs:#x} lies before its chunk data at {chunk_data_offset:#x}"
+        ),
+    })
+}
+
 impl<'a> Cursor<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }

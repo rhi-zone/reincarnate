@@ -51,9 +51,11 @@ impl DataWin {
     pub fn parse(mut data: Vec<u8>) -> Result<Self> {
         // Detect PE-wrapped data.win and strip the PE prefix.
         if data.starts_with(b"MZ") {
-            if let Some(offset) = find_embedded_form(&data) {
-                data.drain(..offset);
-            }
+            let offset = find_embedded_form(&data).ok_or_else(|| Error::Parse {
+                context: "PE executable",
+                message: "no embedded GameMaker FORM blob found".into(),
+            })?;
+            data.drain(..offset);
         }
         let index = ChunkIndex::parse(&data)?;
         Ok(Self {
