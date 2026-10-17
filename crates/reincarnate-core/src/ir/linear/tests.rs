@@ -343,6 +343,66 @@ fn full_pipeline_if_else() {
     assert!(!ast.body.is_empty());
 }
 
+/// An `if` with empty branches whose condition is a call keeps the call: the
+/// condition's side effects are not dropped with the dead branches.
+#[test]
+fn empty_if_keeps_side_effecting_condition() {
+    let mut mb = ModuleBuilder::new("m");
+    let probe = mb.module_mut().register_runtime(
+        "probe",
+        FunctionSig {
+            params: vec![],
+            return_ty: Type::Bool,
+            ..Default::default()
+        },
+    );
+    let sig = FunctionSig {
+        params: vec![],
+        return_ty: Type::Void,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let cond = fb.call(probe, &[], Type::Bool);
+    let (then_block, _) = fb.create_block_with_params(&[]);
+    let (else_block, _) = fb.create_block_with_params(&[]);
+    let (merge, _) = fb.create_block_with_params(&[]);
+    fb.br_if(cond, then_block, &[], else_block, &[]);
+    fb.switch_to_block(then_block);
+    fb.br(merge, &[]);
+    fb.switch_to_block(else_block);
+    fb.br(merge, &[]);
+    fb.switch_to_block(merge);
+    fb.ret(None);
+
+    let mut func = fb.build();
+    let shape = structurize(&mut func).unwrap();
+    let mut config = LoweringConfig::with_core_module();
+    config.func_names.insert(probe, "probe".to_string());
+    let ast = lower_function_linear(
+        &func,
+        &func.name,
+        &shape,
+        &config,
+        &DebugConfig::none(),
+        None,
+    )
+    .unwrap();
+
+    let calls_probe = |s: &Stmt| match s {
+        Stmt::Expr(Expr::Call { func, .. }) => func == "probe",
+        Stmt::If {
+            cond: Expr::Call { func, .. },
+            ..
+        } => func == "probe",
+        _ => false,
+    };
+    assert!(
+        ast.body.iter().any(calls_probe),
+        "the condition's call was dropped: {:?}",
+        ast.body
+    );
+}
+
 // -----------------------------------------------------------------------
 // Regression tests for bug fixes
 // -----------------------------------------------------------------------
