@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_bytecode_variety",
   "description": "Diverse instruction mix: Double, Int32, Int16 (PushI), String, Variable, Cmp, Bf, Dup, Call, Ret",
-  "file_size": 322,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 356,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 66},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "CODE", "data_size": 92}
   ],
   "gen8": {
@@ -21,7 +22,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "variety_game"
+    "_filename": "hello",
+    "_config": "hello",
+    "_name": "variety_game",
+    "_display_name": "variety_game"
   },
   "strg": {
     "count": 3,
@@ -36,15 +40,15 @@
         "args_count": 0,
         "_bc_byte_count": 64,
         "_instructions": [
-          {"opcode": "Push",  "type1": "Double",   "_value_f64": 1.5},
-          {"opcode": "Push",  "type1": "Int32",    "_value_i32": 100},
-          {"opcode": "PushI", "type1": "Int16",    "_value_i16": -1},
-          {"opcode": "Push",  "type1": "String",   "_value_string_idx": 0},
-          {"opcode": "Push",  "type1": "Variable", "_instance": -1, "_variable_id": 0},
-          {"opcode": "Cmp",   "type1": "Double",   "_cmp": "Less"},
-          {"opcode": "Bf",    "_branch_bytes": 8},
-          {"opcode": "Dup",   "type1": "Variable", "_dup_val": 0},
-          {"opcode": "Call",  "_function_id": 7, "_argc": 0},
+          {"opcode": "Push", "type1": "Double", "_value_f64": 1.5},
+          {"opcode": "Push", "type1": "Int32", "_value_i32": 100},
+          {"opcode": "PushI", "type1": "Int16", "_value_i16": -1},
+          {"opcode": "Push", "type1": "String", "_value_string_idx": 0},
+          {"opcode": "Push", "type1": "Variable", "_instance": -1, "_variable_id": 0},
+          {"opcode": "Cmp", "type1": "Double", "_cmp": "Less"},
+          {"opcode": "Bf", "_branch_bytes": 8},
+          {"opcode": "Dup", "type1": "Variable", "_dup_val": 0},
+          {"opcode": "Call", "_function_id": 7, "_argc": 0},
           {"opcode": "Ret"}
         ]
       }

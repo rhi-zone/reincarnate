@@ -7,12 +7,13 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_more_opcodes",
-  "description": "Push.Float, Push.Int64, Push.Bool, PushLoc/Glb/Bltn (Variable), Pop.Variable, backward Bf branch",
-  "file_size": 315,
+  "description": "Push.Int64, PushLoc/Glb/Bltn (Variable), Pop.Variable, backward Bf branch",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 344,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 55},
-    {"magic": "CODE", "data_size": 96}
+    {"magic": "STRG", "data_size": 100},
+    {"magic": "CODE", "data_size": 80}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -21,7 +22,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "more_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "more_game",
+    "_display_name": "more_game"
   },
   "strg": {
     "count": 3,
@@ -34,16 +38,18 @@
         "_name": "gml_Script_more",
         "locals_count": 0,
         "args_count": 0,
-        "_bc_byte_count": 68,
+        "_bc_byte_count": 52,
         "_instructions": [
-          {"opcode": "Push",    "type1": "Float",    "_value_f32": 2.5},
-          {"opcode": "Push",    "type1": "Int64",    "_value_i64": 999},
-          {"opcode": "Push",    "type1": "Bool",     "_value_bool": true},
+          {"opcode": "Push", "type1": "Int64", "_value_i64": 999},
           {"opcode": "PushLoc", "type1": "Variable", "_instance": -1, "_variable_id": 0},
           {"opcode": "PushGlb", "type1": "Variable", "_instance": -5, "_variable_id": 0},
-          {"opcode": "PushBltn","type1": "Variable", "_instance": -6, "_variable_id": 0},
-          {"opcode": "Pop",     "type1": "Variable", "_instance": -1, "_variable_id": 1},
-          {"opcode": "Bf", "_branch_bytes": -60, "_note": "backward branch; type1=Int16, type2=Raw(7) carry upper offset bits"},
+          {"opcode": "PushBltn", "type1": "Variable", "_instance": -6, "_variable_id": 0},
+          {"opcode": "Pop", "type1": "Variable", "_instance": -1, "_variable_id": 1},
+          {
+            "opcode": "Bf",
+            "_branch_bytes": -44,
+            "_note": "backward branch; type1=Int16, type2=Raw(7) carry upper offset bits"
+          },
           {"opcode": "Ret"}
         ]
       }

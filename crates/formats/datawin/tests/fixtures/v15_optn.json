@@ -7,11 +7,12 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_optn",
-  "description": "OPTN: flags(u32) + 56 reserved bytes + constant_count(u32) + flat constant array. All numeric fields directly accessible in Kaitai.",
-  "file_size": 277,
+  "description": "OPTN (current layout): int.MinValue marker, shader extension version, u64 flags, numeric fields, flat constant array. All numeric fields directly accessible in Kaitai.",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 336,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 41},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "OPTN", "data_size": 72}
   ],
   "gen8": {
@@ -20,15 +21,23 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
     "count": 3,
     "_strings": ["", "my_const", "42"]
   },
   "optn": {
-    "flags": 0,
+    "flags": 2147483648,
     "constant_count": 1,
+    "_shader_extension_version": 2,
+    "_info": 6,
+    "_scale": -1,
+    "_load_alpha": 255,
     "constants": [
       {"_name": "my_const", "_value": "42"}
     ]

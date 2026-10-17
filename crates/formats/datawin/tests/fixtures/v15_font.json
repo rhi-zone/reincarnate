@@ -7,12 +7,13 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_font",
-  "description": "FONT: pointer-list → 40-byte header + nested glyph pointer list + 1 glyph (14 bytes: 7 × u16/i16)",
-  "file_size": 278,
+  "description": "FONT: pointer-list → 40-byte header + nested glyph pointer list + 1 glyph (14 bytes + kerning list), then the 512 padding bytes",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 848,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 44},
-    {"magic": "FONT", "data_size": 70}
+    {"magic": "STRG", "data_size": 100},
+    {"magic": "FONT", "data_size": 584}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -20,12 +21,19 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
     "count": 3,
     "_strings": ["", "fnt_main", "Arial"]
   },
+  "_kaitai_divergences": [
+    "game_maker_data.ksy glyph is 14 bytes (its last field is called `advance`); the file's glyph is seven 16-bit fields, the last being Offset, and a u16 kerning pair count with its pairs, 16 bytes here. The 512 bytes of padding after the font list (before 2024.14) are not described."
+  ],
   "font": {
     "count": 1,
     "entries": [
@@ -44,7 +52,16 @@
         "scale_y": 1.0,
         "glyph_count": 1,
         "glyphs": [
-          {"character": 65, "x": 10, "y": 0, "width": 8, "height": 12, "shift": 9, "offset": 0}
+          {
+            "character": 65,
+            "x": 10,
+            "y": 0,
+            "width": 8,
+            "height": 12,
+            "shift": 9,
+            "offset": 0,
+            "_kerning_count": 0
+          }
         ]
       }
     ]

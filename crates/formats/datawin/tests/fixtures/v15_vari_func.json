@@ -8,11 +8,12 @@
   ],
   "fixture": "v15_vari_func",
   "description": "BC=15 VARI (3-field header + 20-byte entries) and FUNC (count + functions + CodeLocals)",
-  "file_size": 371,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 400,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 87},
-    {"magic": "CODE", "data_size": 36},
+    {"magic": "STRG", "data_size": 100},
+    {"magic": "CODE", "data_size": 52},
     {"magic": "VARI", "data_size": 32},
     {"magic": "FUNC", "data_size": 36}
   ],
@@ -23,7 +24,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "vf_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "vf_game",
+    "_display_name": "vf_game"
   },
   "strg": {
     "count": 6,
@@ -32,12 +36,7 @@
   "code": {
     "count": 1,
     "entries": [
-      {
-        "_name": "gml_Script_vf",
-        "locals_count": 1,
-        "args_count": 0,
-        "_bc_byte_count": 8
-      }
+      {"_name": "gml_Script_vf", "locals_count": 1, "args_count": 0, "_bc_byte_count": 24}
     ]
   },
   "vari": {
@@ -52,21 +51,24 @@
         "instance_type": -1,
         "var_id": 0,
         "occurrences": 1,
-        "first_address": -1
+        "_head_code_entry": 0,
+        "_head_offset": 12
       }
     ]
   },
   "func": {
     "func_count": 1,
     "functions": [
-      {"_name": "my_func", "occurrences": 1, "first_address": -1}
+      {"_name": "my_func", "occurrences": 1, "_head_code_entry": 0, "_head_offset": 0}
     ],
     "code_locals_count": 1,
     "code_locals": [
       {
         "_entry_name": "gml_Script_vf",
         "var_count": 1,
-        "locals": [{"index": 0, "_name": "i"}]
+        "locals": [
+          {"index": 0, "_name": "i"}
+        ]
       }
     ]
   }

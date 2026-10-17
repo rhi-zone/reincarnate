@@ -8,12 +8,12 @@
   ],
   "fixture": "v14_minimal",
   "description": "BC=14: v14 CODE (simple 8-byte header), VARI (no header, 12-byte entries), FUNC (flat list, no count)",
-  "_note": "Bytecode uses v14 opcode 0x9D (Ret); not decodable by the v15 decoder.",
-  "file_size": 310,
+  "_format_version": {"bytecode": 14, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 368,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 74},
-    {"magic": "CODE", "data_size": 20},
+    {"magic": "STRG", "data_size": 100},
+    {"magic": "CODE", "data_size": 52},
     {"magic": "VARI", "data_size": 24},
     {"magic": "FUNC", "data_size": 12}
   ],
@@ -24,7 +24,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "v14_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "v14_game",
+    "_display_name": "v14_game"
   },
   "strg": {
     "count": 5,
@@ -34,26 +37,22 @@
     "count": 1,
     "_format": "v14: bytecode_offset = ptr + 8 (no extended header)",
     "entries": [
-      {
-        "_name": "gml_Script_init",
-        "_bc_byte_count": 4,
-        "_raw_bc_hex": "9d000000"
-      }
+      {"_name": "gml_Script_init", "_bc_byte_count": 36}
     ]
   },
   "vari": {
     "_format": "v14: no header, 12-byte entries",
     "count": 2,
     "entries": [
-      {"_name": "x", "occurrences": 2, "first_address": -1},
-      {"_name": "y", "occurrences": 1, "first_address": -1}
+      {"_name": "x", "occurrences": 2, "_head_code_entry": 0, "_head_offset": 8},
+      {"_name": "y", "occurrences": 1, "_head_code_entry": 0, "_head_offset": 24}
     ]
   },
   "func": {
     "_format": "v14: flat list (no count prefix), 12-byte entries",
     "count": 1,
     "functions": [
-      {"_name": "gml_Script_init", "occurrences": 1, "first_address": -1}
+      {"_name": "gml_Script_init", "occurrences": 1, "_head_code_entry": 0, "_head_offset": 0}
     ]
   }
 }

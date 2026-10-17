@@ -7,16 +7,16 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_simple_chunks",
-  "description": "GLOB (flat script ID array), LANG (flat language entries), SHDR/BGND (name pointer lists), SEQN (versioned pointer list)",
-  "file_size": 490,
+  "description": "GLOB (flat script ID list), LANG (languages with their entry strings), SHDR/BGND (pointer lists of full entries)",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 876,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 202},
+    {"magic": "STRG", "data_size": 484},
     {"magic": "GLOB", "data_size": 8},
-    {"magic": "LANG", "data_size": 16},
-    {"magic": "SHDR", "data_size": 40},
-    {"magic": "BGND", "data_size": 12},
-    {"magic": "SEQN", "data_size": 16}
+    {"magic": "LANG", "data_size": 52},
+    {"magic": "SHDR", "data_size": 112},
+    {"magic": "BGND", "data_size": 32}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -24,34 +24,90 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
-    "count": 12,
-    "_strings": ["", "bg_name", "shader_name", "sequence_name", "English", "en", "glsl_es_vs", "glsl_es_fs", "glsl_vs", "glsl_fs", "hlsl9_vs", "hlsl9_fs"]
+    "count": 21,
+    "_strings": [
+      "",
+      "bg_name",
+      "shader_name",
+      "English",
+      "en",
+      "greeting",
+      "farewell",
+      "Hello",
+      "Goodbye",
+      "glsl_es_vs",
+      "glsl_es_fs",
+      "glsl_vs",
+      "glsl_fs",
+      "hlsl9_vs",
+      "hlsl9_fs",
+      "in_Position",
+      "in_Colour",
+      "Japanese",
+      "ja",
+      "Konnichiwa",
+      "Sayonara"
+    ]
   },
   "glob": {
     "count": 1,
     "script_ids": [0]
   },
+  "_kaitai_divergences": [
+    "game_maker_data.ksy lang_body does not describe this LANG layout: it reads word 0 as `entry_count` (the file's Unknown1, here 1; the entry count is word 2, here 2), word 1 as the number of (name, region) pairs, and has no entry identifier list or per-language entry strings. The validator's `lang.entry_count` check therefore fails on this fixture."
+  ],
   "lang": {
-    "entry_count": 1,
-    "count": 1,
-    "entries": [
-      {"_name": "English", "_region": "en"}
+    "entry_count": 2,
+    "count": 2,
+    "_unknown1": 1,
+    "_entry_ids": ["greeting", "farewell"],
+    "_languages": [
+      {
+        "_name": "English",
+        "_region": "en",
+        "_entries": ["Hello", "Goodbye"]
+      },
+      {
+        "_name": "Japanese",
+        "_region": "ja",
+        "_entries": ["Konnichiwa", "Sayonara"]
+      }
     ]
   },
   "shdr": {
     "count": 1,
-    "_entries": [{"_name": "shader_name", "_kind": 2147483649, "_glsl_es_vertex": "glsl_es_vs", "_glsl_es_fragment": "glsl_es_fs", "_glsl_vertex": "glsl_vs", "_glsl_fragment": "glsl_fs", "_hlsl9_vertex": "hlsl9_vs", "_hlsl9_fragment": "hlsl9_fs"}]
+    "_entries": [
+      {
+        "_name": "shader_name",
+        "_kind": 2147483649,
+        "_glsl_es_vertex": "glsl_es_vs",
+        "_glsl_es_fragment": "glsl_es_fs",
+        "_glsl_vertex": "glsl_vs",
+        "_glsl_fragment": "glsl_fs",
+        "_hlsl9_vertex": "hlsl9_vs",
+        "_hlsl9_fragment": "hlsl9_fs",
+        "_vertex_attributes": ["in_Position", "in_Colour"],
+        "_version": 2
+      }
+    ]
   },
   "bgnd": {
     "count": 1,
-    "_entries": [{"_name": "bg_name"}]
-  },
-  "seqn": {
-    "version": 1,
-    "count": 1,
-    "_entries": [{"_name": "sequence_name"}]
+    "_entries": [
+      {
+        "_name": "bg_name",
+        "_transparent": false,
+        "_smooth": false,
+        "_preload": false,
+        "_texture": null
+      }
+    ]
   }
 }

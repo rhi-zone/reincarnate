@@ -7,14 +7,15 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_sprt_tpag_txtr",
-  "description": "TXTR (2 GMS1 entries, spacing 8 ≤ 12) + TPAG (1 entry, 11 × u16) + SPRT (1 sprite, tpag_indices stores absolute file offsets)",
-  "file_size": 342,
+  "description": "TXTR (2 embedded PNG pages) + TPAG (1 item, 11 fields) + SPRT (1 sprite, frame = TPAG item 0, 1 collision mask)",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 1064,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 32},
-    {"magic": "TXTR", "data_size": 28},
+    {"magic": "STRG", "data_size": 100},
+    {"magic": "TXTR", "data_size": 644},
     {"magic": "TPAG", "data_size": 30},
-    {"magic": "SPRT", "data_size": 72}
+    {"magic": "SPRT", "data_size": 110}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -22,29 +23,40 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
     "count": 2,
     "_strings": ["", "spr_player"]
   },
+  "_kaitai_divergences": [
+    "game_maker_data.ksy sprite_entry ends after the frame pointers; the file's sprite continues with the collision mask count and the masks, padded to 4 bytes (here one 32-byte mask)."
+  ],
   "txtr": {
     "count": 2,
-    "_is_gms2": false,
     "_entries": [
-      {"data_offset": 57005},
-      {"data_offset": 48879}
+      {"scaled": 0, "_image": "png", "_image_bytes": 340, "_width": 16, "_height": 16},
+      {"scaled": 0, "_image": "png", "_image_bytes": 140, "_width": 8, "_height": 8}
     ]
   },
   "tpag": {
     "count": 1,
     "entries": [
       {
-        "source_x": 0, "source_y": 0,
-        "source_width": 16, "source_height": 16,
-        "target_x": 0, "target_y": 0,
-        "target_width": 16, "target_height": 16,
-        "render_width": 16, "render_height": 16,
+        "source_x": 0,
+        "source_y": 0,
+        "source_width": 16,
+        "source_height": 16,
+        "target_x": 0,
+        "target_y": 0,
+        "target_width": 16,
+        "target_height": 16,
+        "render_width": 16,
+        "render_height": 16,
         "texture_page_id": 0
       }
     ]
@@ -54,9 +66,13 @@
     "entries": [
       {
         "_name": "spr_player",
-        "width": 16, "height": 16,
-        "origin_x": 8, "origin_y": 8,
-        "tpag_count": 1
+        "width": 16,
+        "height": 16,
+        "origin_x": 8,
+        "origin_y": 8,
+        "tpag_count": 1,
+        "_tpag_indices": [0],
+        "_mask_count": 1
       }
     ]
   }

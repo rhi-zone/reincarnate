@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_scpt",
   "description": "SCPT chunk: pointer list of (name_ref, code_id) pairs",
-  "file_size": 297,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 324,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 73},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "CODE", "data_size": 36},
     {"magic": "SCPT", "data_size": 16}
   ],
@@ -22,7 +23,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "scpt_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "scpt_game",
+    "_display_name": "scpt_game"
   },
   "strg": {
     "count": 4,
@@ -37,7 +41,7 @@
   "scpt": {
     "count": 1,
     "entries": [
-      {"_name": "Script_foo", "code_id": 0}
+      {"_name": "Script_foo", "code_id": 0, "_is_constructor": false}
     ]
   }
 }

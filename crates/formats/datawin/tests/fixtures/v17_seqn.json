@@ -6,41 +6,44 @@
     "shared_blob per-entry length: parent length is blob_length; a nested child's length is the target of the `b` preceding it — requires decoding bytecode, not expressible in Kaitai",
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
-  "fixture": "v15_break_signals",
-  "description": "GMS2.3+ Break signals: chknullish (0xFFF6), isstaticok (0xFFFA), pushref (0xFFF5, type1=Int32, extra=5)",
-  "file_size": 279,
+  "fixture": "v17_seqn",
+  "description": "GameMaker 2.3 SEQN: version word 1 before the pointer list, one sequence with no tracks, keyframes or moments",
+  "_format_version": {"bytecode": 17, "runtime": "2.3.0.0", "branch": "Pre2022", "chunk_alignment": 16},
+  "file_size": 452,
   "chunks": [
-    {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 67},
-    {"magic": "CODE", "data_size": 48}
+    {"magic": "GEN8", "data_size": 208},
+    {"magic": "STRG", "data_size": 152},
+    {"magic": "SEQN", "data_size": 60}
   ],
   "gen8": {
-    "bytecode_version": 15,
+    "bytecode_version": 17,
     "is_debug_disabled": false,
     "game_id": 1,
-    "major": 1,
+    "major": 2,
     "minor": 0,
     "room_count": 0,
-    "_name": "break_signals_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "seqn_game",
+    "_display_name": "seqn_game"
   },
   "strg": {
     "count": 3,
-    "_strings": ["", "break_signals_game", "gml_Script_signals"]
+    "_strings": ["", "seqn_game", "sequence_name"]
   },
-  "code": {
+  "seqn": {
+    "version": 1,
     "count": 1,
-    "entries": [
+    "_entries": [
       {
-        "_name": "gml_Script_signals",
-        "locals_count": 0,
-        "args_count": 0,
-        "_bc_byte_count": 20,
-        "_instructions": [
-          {"opcode": "Break", "type1": "Double", "_signal": "0xFFF6", "_extra": null},
-          {"opcode": "Break", "type1": "Double", "_signal": "0xFFFA", "_extra": null},
-          {"opcode": "Break", "type1": "Int32",  "_signal": "0xFFF5", "_extra": 5},
-          {"opcode": "Ret"}
-        ]
+        "_name": "sequence_name",
+        "_playback": 1,
+        "_playback_speed": 30.0,
+        "_playback_speed_type": 0,
+        "_length": 60.0,
+        "_origin_x": 0,
+        "_origin_y": 0,
+        "_volume": 1.0
       }
     ]
   }

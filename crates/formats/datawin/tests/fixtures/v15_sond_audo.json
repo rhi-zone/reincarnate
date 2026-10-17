@@ -7,13 +7,14 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_sond_audo",
-  "description": "SOND (9-field entry: name, flags, type, file, effects, volume, pitch, group_id, audio_id) + AUDO (stub 4-byte audio blob)",
-  "file_size": 298,
+  "description": "SOND (name, flags, type, file, effects, volume, pitch, audio group id, audio id) + AUDO (one 16-bit PCM WAV file)",
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.1539", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 388,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 66},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "SOND", "data_size": 44},
-    {"magic": "AUDO", "data_size": 16}
+    {"magic": "AUDO", "data_size": 72}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -21,7 +22,11 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
     "count": 4,
@@ -32,13 +37,13 @@
     "entries": [
       {
         "_name": "explosion",
-        "flags": 0,
+        "flags": 100,
         "_type_name": ".wav",
         "_file_name": "explosion.wav",
         "effects": 0,
         "volume": 1.0,
         "pitch": 1.0,
-        "group_id": -1,
+        "group_id": 0,
         "audio_id": 0
       }
     ]
@@ -46,7 +51,7 @@
   "audo": {
     "count": 1,
     "entries": [
-      {"length": 4}
+      {"length": 60}
     ]
   }
 }

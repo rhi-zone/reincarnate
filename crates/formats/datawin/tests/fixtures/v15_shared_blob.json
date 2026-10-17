@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_shared_blob",
   "description": "GMS2.3+ shared blob: child body nested inside the parent's blob; parent spans the whole blob, child length from the skipping branch",
-  "file_size": 316,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 332,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 84},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "CODE", "data_size": 68}
   ],
   "gen8": {
@@ -21,7 +22,10 @@
     "major": 1,
     "minor": 0,
     "room_count": 0,
-    "_name": "shared_game"
+    "_filename": "",
+    "_config": "",
+    "_name": "shared_game",
+    "_display_name": "shared_game"
   },
   "strg": {
     "count": 4,

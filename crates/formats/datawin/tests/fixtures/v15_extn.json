@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_extn",
   "description": "EXTN (BC15 entry layout): one extension, one include, one function with one argument",
-  "file_size": 408,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 472,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 164},
+    {"magic": "STRG", "data_size": 228},
     {"magic": "EXTN", "data_size": 80}
   ],
   "gen8": {
@@ -20,26 +21,49 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "extn_game",
+    "_display_name": "extn_game"
   },
   "strg": {
     "count": 11,
-    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native", "appID", "MTIzNDU=", "debug", "MA=="]
+    "_strings": [
+      "",
+      "extn_game",
+      "MyExt",
+      "1.0.0",
+      "my.dll",
+      "my_fn",
+      "my_native",
+      "appID",
+      "MTIzNDU=",
+      "debug",
+      "MA=="
+    ]
   },
   "extn": {
     "count": 1,
     "_entries": [
       {
         "_name": "MyExt",
+        "_version": null,
         "_includes": [
           {
             "_filename": "my.dll",
             "kind": 1,
             "_functions": [
-              {"_name": "my_fn", "_external_name": "my_native", "return_type": 2, "args": [1]}
+              {
+                "_name": "my_fn",
+                "_external_name": "my_native",
+                "return_type": 2,
+                "args": [1]
+              }
             ]
           }
-        ]
+        ],
+        "_options": []
       }
     ]
   }

@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_minimal",
   "description": "Minimal valid data.win: GEN8 + STRG (4 strings) + CODE (1 function, PushI Int16(42) + Ret)",
-  "file_size": 271,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 300,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 71},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "CODE", "data_size": 36}
   ],
   "gen8": {

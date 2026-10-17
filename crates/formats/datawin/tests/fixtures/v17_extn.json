@@ -7,38 +7,66 @@
     "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v17_extn",
-  "description": "EXTN (BC17 entry layout): one extension, one include, one function with one argument",
-  "file_size": 456,
+  "description": "EXTN (GameMaker 2023.4 entry layout): one extension with a version string, one include, one function with one argument, two options, one product id block",
+  "_format_version": {"bytecode": 17, "runtime": "2023.4.0.0", "branch": "Lts2022", "chunk_alignment": 16},
+  "file_size": 640,
   "chunks": [
-    {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 164},
-    {"magic": "EXTN", "data_size": 128}
+    {"magic": "GEN8", "data_size": 208},
+    {"magic": "EXTN", "data_size": 152},
+    {"magic": "FEAT", "data_size": 8},
+    {"magic": "STRG", "data_size": 232}
   ],
   "gen8": {
     "bytecode_version": 17,
     "is_debug_disabled": false,
     "game_id": 1,
-    "major": 1,
+    "major": 2,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "extn_game",
+    "_display_name": "extn_game"
   },
   "strg": {
     "count": 11,
-    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native", "appID", "MTIzNDU=", "debug", "MA=="]
+    "_strings": [
+      "",
+      "extn_game",
+      "MyExt",
+      "1.0.0",
+      "my.dll",
+      "my_fn",
+      "my_native",
+      "appID",
+      "MTIzNDU=",
+      "debug",
+      "MA=="
+    ]
   },
   "extn": {
     "count": 1,
     "_entries": [
       {
         "_name": "MyExt",
+        "_version": "1.0.0",
         "_includes": [
           {
             "_filename": "my.dll",
             "kind": 1,
             "_functions": [
-              {"_name": "my_fn", "_external_name": "my_native", "return_type": 2, "args": [1]}
+              {
+                "_name": "my_fn",
+                "_external_name": "my_native",
+                "return_type": 2,
+                "args": [1]
+              }
             ]
           }
+        ],
+        "_options": [
+          {"_name": "appID", "_value": "MTIzNDU=", "kind": 2},
+          {"_name": "debug", "_value": "MA==", "kind": 0}
         ]
       }
     ]

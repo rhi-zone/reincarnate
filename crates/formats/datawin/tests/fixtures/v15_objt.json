@@ -8,10 +8,11 @@
   ],
   "fixture": "v15_objt",
   "description": "OBJT: BC=15 entry (no GMS2 _managed field), 0 physics vertices, 0 events — minimal 84-byte entry",
-  "file_size": 288,
+  "_format_version": {"bytecode": 15, "runtime": "1.0.0.0", "branch": "Pre2022", "chunk_alignment": 1},
+  "file_size": 356,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
-    {"magic": "STRG", "data_size": 32},
+    {"magic": "STRG", "data_size": 100},
     {"magic": "OBJT", "data_size": 92}
   ],
   "gen8": {
@@ -20,7 +21,11 @@
     "game_id": 1,
     "major": 1,
     "minor": 0,
-    "room_count": 0
+    "room_count": 0,
+    "_filename": "",
+    "_config": "",
+    "_name": "",
+    "_display_name": ""
   },
   "strg": {
     "count": 2,
