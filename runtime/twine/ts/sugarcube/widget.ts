@@ -37,7 +37,7 @@ export class SCWidget {
       return;
     }
 
-    console.warn(`[widget] widget not found: "${name}"`);
+    throw new Error(`[widget] widget not found: "${name}"`);
   }
 
   /** Start a widget content block (<<widget>> body content). */

@@ -157,15 +157,11 @@ export class SCSettings {
   load(): void {
     const raw = loadLocal(STORAGE_KEY);
     if (raw) {
-      try {
-        const saved = JSON.parse(raw);
-        for (const [key, val] of Object.entries(saved)) {
-          if (this.definitions.has(key)) {
-            this.values[key] = val as boolean | number | string;
-          }
+      const saved = JSON.parse(raw);
+      for (const [key, val] of Object.entries(saved)) {
+        if (this.definitions.has(key)) {
+          this.values[key] = val as boolean | number | string;
         }
-      } catch {
-        // Corrupt data — ignore
       }
     }
   }

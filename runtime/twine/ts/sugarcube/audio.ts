@@ -31,6 +31,11 @@ export interface Playlist {
 }
 
 // HANDWRITTEN
+function requireNumber(what: string, value: unknown): number {
+  if (typeof value !== "number") throw new Error(`[audio] ${what} must be a number, got ${typeof value}`);
+  return value;
+}
+
 export class SCAudio {
   readonly audioCache: Map<string, AudioHandle> = new Map();
   readonly playlists: Map<string, Playlist> = new Map();
@@ -48,8 +53,7 @@ export class SCAudio {
   audio(name: string, action: string, ...args: any[]): void {
     const handle = this.audioCache.get(name);
     if (!handle) {
-      console.warn(`[audio] track not found: "${name}"`);
-      return;
+      throw new Error(`[audio] track not found: "${name}"`);
     }
 
     switch (action) {
@@ -78,13 +82,13 @@ export class SCAudio {
       }
       case "fadeTo":
       case "fadeto": {
-        const vol = typeof args[0] === "number" ? args[0] : 1;
+        const vol = requireNumber("volume", args[0]);
         const duration = typeof args[1] === "number" ? args[1] : 5000;
         fadeAudio(handle, vol, duration);
         break;
       }
       case "volume": {
-        const vol = typeof args[0] === "number" ? args[0] : 1;
+        const vol = requireNumber("volume", args[0]);
         setVolume(handle, vol);
         break;
       }
@@ -95,7 +99,7 @@ export class SCAudio {
         setMuted(handle, false);
         break;
       case "time": {
-        const time = typeof args[0] === "number" ? args[0] : 0;
+        const time = requireNumber("time", args[0]);
         seekAudio(handle, time);
         break;
       }
@@ -106,7 +110,7 @@ export class SCAudio {
         setLoop(handle, false);
         break;
       default:
-        console.warn(`[audio] unknown action: "${action}"`);
+        throw new Error(`[audio] unknown action: "${action}"`);
     }
   }
 
@@ -114,7 +118,7 @@ export class SCAudio {
   masteraudio(action: string, ...args: any[]): void {
     switch (action) {
       case "volume": {
-        this.masterVolume = typeof args[0] === "number" ? args[0] : 1;
+        this.masterVolume = requireNumber("masteraudio volume", args[0]);
         this.applyMasterVolume();
         break;
       }
@@ -132,7 +136,7 @@ export class SCAudio {
         }
         break;
       default:
-        console.warn(`[masteraudio] unknown action: "${action}"`);
+        throw new Error(`[masteraudio] unknown action: "${action}"`);
     }
   }
 
@@ -157,8 +161,7 @@ export class SCAudio {
   playlist(name: string, action: string): void {
     const pl = this.playlists.get(name);
     if (!pl) {
-      console.warn(`[playlist] not found: "${name}"`);
-      return;
+      throw new Error(`[playlist] not found: "${name}"`);
     }
 
     switch (action) {
@@ -178,7 +181,7 @@ export class SCAudio {
         pl.loop = false;
         break;
       default:
-        console.warn(`[playlist] unknown action: "${action}"`);
+        throw new Error(`[playlist] unknown action: "${action}"`);
     }
   }
 

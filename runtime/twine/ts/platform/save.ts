@@ -113,11 +113,7 @@ export class SaveManager {
   /** Continuous autosave — call after each passage transition. */
   commit(): void {
     if (!this.autosaveEnabled) return;
-    try {
-      this.backend.save(this.slotPrefix + "_autosave", this.state.serialize());
-    } catch {
-      // Silent fail — autosave is best-effort
-    }
+    this.backend.save(this.slotPrefix + "_autosave", this.state.serialize());
   }
 
   /** Check for an existing autosave and resume. Returns passage title or undefined. */
@@ -134,12 +130,8 @@ export class SaveManager {
 
   /** Save current state to a named slot. */
   saveSlot(name: string): boolean {
-    try {
-      this.backend.save(this.slotPrefix + name, this.state.serialize());
-      return true;
-    } catch {
-      return false;
-    }
+    this.backend.save(this.slotPrefix + name, this.state.serialize());
+    return true;
   }
 
   /** Load state from a named slot. Returns passage title or undefined. */

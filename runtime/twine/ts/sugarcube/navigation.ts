@@ -23,15 +23,11 @@ export class SCNavigation {
     this.rt = rt;
   }
 
-  /** Run a special passage by name, if it exists. Errors are logged. */
+  /** Run a special passage by name, if it exists. */
   private runSpecial(name: string): void {
     const fn = this.passages.get(name);
     if (fn) {
-      try {
-        fn(this.rt);
-      } catch (e) {
-        console.error(`[navigation] error in ${name}:`, e);
-      }
+      fn(this.rt);
     }
   }
 
@@ -53,12 +49,7 @@ export class SCNavigation {
     this.rt.Events.trigger(":passagestart", { passage: passageObj });
     this.runSpecial("PassageHeader");
 
-    try {
-      fn(this.rt);
-    } catch (e) {
-      console.error(`[navigation] error in passage "${target}":`, e);
-      this.rt.Output.text(`Error in passage "${target}": ${e}`);
-    }
+    fn(this.rt);
 
     this.runSpecial("PassageFooter");
     this.rt.Events.trigger(":passagerender", { passage: passageObj });
@@ -75,8 +66,7 @@ export class SCNavigation {
   goto(target: string): void {
     const fn = this.passages.get(target);
     if (!fn) {
-      console.error(`[navigation] passage not found: "${target}"`);
-      return;
+      throw new Error(`[navigation] passage not found: "${target}"`);
     }
     this.rt.State.pushMoment(target);
     this.renderPassage(target, fn);
@@ -91,13 +81,11 @@ export class SCNavigation {
     }
     const title = this.rt.State.popMoment();
     if (title === undefined) {
-      console.warn("[navigation] no history to go back to");
-      return;
+      throw new Error("[navigation] no history to go back to");
     }
     const fn = this.passages.get(title);
     if (!fn) {
-      console.error(`[navigation] passage not found on back: "${title}"`);
-      return;
+      throw new Error(`[navigation] passage not found on back: "${title}"`);
     }
     this.renderPassage(title, fn);
   }
@@ -111,15 +99,9 @@ export class SCNavigation {
   include(passage: string): void {
     const fn = this.passages.get(passage);
     if (!fn) {
-      console.error(`[navigation] passage not found for include: "${passage}"`);
-      return;
+      throw new Error(`[navigation] passage not found for include: "${passage}"`);
     }
-    try {
-      fn(this.rt);
-    } catch (e) {
-      console.error(`[navigation] error in included passage "${passage}":`, e);
-      this.rt.Output.text(`Error in passage "${passage}": ${e}`);
-    }
+    fn(this.rt);
   }
 
   /** Get the current passage name. */

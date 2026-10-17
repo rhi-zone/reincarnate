@@ -83,9 +83,6 @@ export class HarloweNavigation {
     const h = new HarloweContext(passage, this.rt, doc);
     try {
       fn(this.rt, h);
-    } catch (e) {
-      console.error(`[harlowe] error in passage "${target}":`, e);
-      passage.appendChild(doc.createTextNode(`Error in passage "${target}": ${e}`));
     } finally {
       h.closeAll();
     }
@@ -97,8 +94,7 @@ export class HarloweNavigation {
   goto(target: string): void {
     const fn = this.passages.get(target);
     if (!fn) {
-      console.error(`[harlowe] passage not found: "${target}"`);
-      return;
+      throw new Error(`[harlowe] passage not found: "${target}"`);
     }
     this.rt.State.pushMoment(target);
     this.renderPassage(target, fn);
@@ -109,16 +105,9 @@ export class HarloweNavigation {
   display(passage: string, h: HarloweContext): void {
     const fn = this.passages.get(passage);
     if (!fn) {
-      console.error(`[harlowe] passage not found for display: "${passage}"`);
-      h.text(`[passage not found: "${passage}"]`);
-      return;
+      throw new Error(`[harlowe] passage not found for display: "${passage}"`);
     }
-    try {
-      fn(this.rt, h);
-    } catch (e) {
-      console.error(`[harlowe] error in displayed passage "${passage}":`, e);
-      h.text(`Error in passage "${passage}": ${e}`);
-    }
+    fn(this.rt, h);
   }
 
   /** Get the current passage name. */

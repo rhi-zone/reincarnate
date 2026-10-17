@@ -97,10 +97,9 @@ export class HarloweRuntime {
       const resumed = Platform.tryResume();
       if (resumed) {
         const fn = this.Navigation.passages.get(resumed);
-        if (fn) {
-          this.Navigation.renderPassage(resumed, fn);
-          return;
-        }
+        if (!fn) throw new Error(`[harlowe] autosave refers to unknown passage: "${resumed}"`);
+        this.Navigation.renderPassage(resumed, fn);
+        return;
       }
     }
 

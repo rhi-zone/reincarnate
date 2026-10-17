@@ -90,8 +90,7 @@ export class HarloweAudio {
     if (!this.enabled) return;
     const audio = this.tracks.get(name);
     if (!audio) {
-      console.warn(`[harlowe-audio] unknown track: "${name}"`);
-      return;
+      throw new Error(`[harlowe-audio] unknown track: "${name}"`);
     }
     return this._runCommand(name, audio, command, args);
   }
@@ -117,14 +116,13 @@ export class HarloweAudio {
         break;
       case "volume": {
         const vol = Number(args[0]);
-        if (!isNaN(vol)) {
-          this.masterVolume = Math.min(1, Math.max(0, vol));
-          for (const [, audio] of this.tracks) audio.volume = this.masterVolume;
-        }
+        if (isNaN(vol)) throw new Error(`[harlowe-audio] masteraudio volume must be a number, got ${String(args[0])}`);
+        this.masterVolume = Math.min(1, Math.max(0, vol));
+        for (const [, audio] of this.tracks) audio.volume = this.masterVolume;
         break;
       }
       default:
-        console.warn(`[harlowe-audio] unknown masteraudio command: "${command}"`);
+        throw new Error(`[harlowe-audio] unknown masteraudio command: "${command}"`);
     }
   }
 
@@ -134,12 +132,12 @@ export class HarloweAudio {
     if (!this.enabled) return;
     const members = this.groups.get(name);
     if (!members) {
-      console.warn(`[harlowe-audio] unknown group: "${name}"`);
-      return;
+      throw new Error(`[harlowe-audio] unknown group: "${name}"`);
     }
     for (const trackName of members) {
       const audio = this.tracks.get(trackName);
-      if (audio) this._runCommand(trackName, audio, command, args);
+      if (!audio) throw new Error(`[harlowe-audio] unknown track: "${trackName}"`);
+      this._runCommand(trackName, audio, command, args);
     }
   }
 
@@ -149,12 +147,12 @@ export class HarloweAudio {
     if (!this.enabled) return;
     const trackNames = this.playlists.get(name);
     if (!trackNames) {
-      console.warn(`[harlowe-audio] unknown playlist: "${name}"`);
-      return;
+      throw new Error(`[harlowe-audio] unknown playlist: "${name}"`);
     }
     for (const trackName of trackNames) {
       const audio = this.tracks.get(trackName);
-      if (audio) this._runCommand(trackName, audio, command, args);
+      if (!audio) throw new Error(`[harlowe-audio] unknown track: "${trackName}"`);
+      this._runCommand(trackName, audio, command, args);
     }
   }
 
@@ -169,7 +167,7 @@ export class HarloweAudio {
     switch (command) {
       case "play":
         audio.loop = args[1] === true || args[1] === "true";
-        audio.play().catch(() => {});
+        void audio.play();
         break;
       case "playwhenpossible":
         this._playWhenPossible(audio);
@@ -190,7 +188,8 @@ export class HarloweAudio {
       }
       case "volume": {
         const vol = Number(args[0]);
-        if (!isNaN(vol)) audio.volume = Math.min(1, Math.max(0, vol));
+        if (isNaN(vol)) throw new Error(`[harlowe-audio] volume must be a number, got ${String(args[0])}`);
+        audio.volume = Math.min(1, Math.max(0, vol));
         break;
       }
       case "mute":
@@ -216,12 +215,11 @@ export class HarloweAudio {
       case "isplaying":
         return !audio.paused && !audio.ended;
       default:
-        console.warn(`[harlowe-audio] unknown track command: "${command}"`);
+        throw new Error(`[harlowe-audio] unknown track command: "${command}"`);
     }
   }
 
   private _playWhenPossible(audio: HTMLAudioElement): void {
-    const tryPlay = (): void => { audio.play().catch(() => {}); };
     audio.play().catch(() => {
       // Autoplay blocked — wait for first user gesture
       const handler = (): void => {
@@ -230,6 +228,5 @@ export class HarloweAudio {
       document.addEventListener("click", handler, { once: true });
       document.addEventListener("keydown", handler, { once: true });
     });
-    void tryPlay; // keep reference alive
   }
 }

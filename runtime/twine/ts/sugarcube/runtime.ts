@@ -109,11 +109,7 @@ export class SugarCubeRuntime {
     // Run StoryInit if it exists
     const storyInit = this.Navigation.passages.get("StoryInit");
     if (storyInit) {
-      try {
-        storyInit(this);
-      } catch (e) {
-        console.error("[navigation] error in StoryInit:", e);
-      }
+      storyInit(this);
     }
     const autosave = p?.autosave !== false;
     const resume = p?.resume ?? "auto";
@@ -123,11 +119,10 @@ export class SugarCubeRuntime {
       const resumed = this.Platform.tryResume();
       if (resumed) {
         const fn = this.Navigation.passages.get(resumed);
-        if (fn) {
-          this.Navigation.renderPassage(resumed, fn);
-          this.Events.trigger(":storyready");
-          return;
-        }
+        if (!fn) throw new Error(`[navigation] autosave refers to unknown passage: "${resumed}"`);
+        this.Navigation.renderPassage(resumed, fn);
+        this.Events.trigger(":storyready");
+        return;
       }
     }
 

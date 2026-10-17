@@ -282,8 +282,7 @@ export class HarloweEngine {
       case "clamp": return Math.min(Math.max(nums[0]!, nums[1]!), nums[2]!);
       case "lerp": return this.lerp(args[0], args[1], args[2]);
       default:
-        console.warn(`[harlowe] unknown math function: ${name}`);
-        return NaN;
+        throw new Error(`[harlowe] unknown math function: ${name}`);
     }
   }
 
@@ -296,8 +295,7 @@ export class HarloweEngine {
     const key = kebabMap[name] ?? name;
     const fn = (Collections as Record<string, ((...a: unknown[]) => unknown) | undefined>)[key];
     if (fn) return fn(...args);
-    console.warn(`[harlowe] unknown collection op: ${name}`);
-    return undefined;
+    throw new Error(`[harlowe] unknown collection op: ${name}`);
   }
 
   /** String operations dispatched by name. Delegates to `StringOps` namespace.
@@ -321,8 +319,7 @@ export class HarloweEngine {
     const key = (aliases[name] ?? name) as keyof typeof StringOps;
     const fn = StringOps[key] as ((...args: unknown[]) => unknown) | undefined;
     if (fn) return fn(...args);
-    console.warn(`[harlowe] unknown str_op: ${name}`);
-    return String(args[0] ?? "");
+    throw new Error(`[harlowe] unknown str_op: ${name}`);
   }
 
   /** Generic value macro dispatcher — covers all Harlowe value macros. */
@@ -425,8 +422,7 @@ export class HarloweEngine {
         return vals[(n - 1) % vals.length];
       }
       default:
-        console.warn(`[harlowe] unknown value macro: ${name}`);
-        return undefined;
+        throw new Error(`[harlowe] unknown value macro: ${name}`);
     }
   }
 
@@ -458,8 +454,7 @@ export class HarloweEngine {
       case "time": return Date.now() - this.rt.Navigation.passageStartTime;
       case "history": return this.rt.State.historyTitles();
       default:
-        console.warn(`[harlowe] unknown meta query: ${name}`);
-        return undefined;
+        throw new Error(`[harlowe] unknown meta query: ${name}`);
     }
   }
 
@@ -467,8 +462,7 @@ export class HarloweEngine {
   color_op(name: string, ...args: unknown[]): string {
     const fn = (Colors as Record<string, ((...a: unknown[]) => string) | undefined>)[name];
     if (fn) return fn(...args);
-    console.warn(`[harlowe] unknown color op: ${name}`);
-    return String(args[0] ?? "");
+    throw new Error(`[harlowe] unknown color op: ${name}`);
   }
 
   // --- DOM macros ---
@@ -535,7 +529,7 @@ export class HarloweEngine {
         }
         break;
       default:
-        console.warn(`[harlowe] unknown DOM macro: ${method}`);
+        throw new Error(`[harlowe] unknown DOM macro: ${method}`);
     }
   }
 
@@ -868,10 +862,10 @@ export class HarloweEngine {
     link.addEventListener("click", (e: Event) => {
       e.preventDefault();
       if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(() => {});
+        void document.documentElement.requestFullscreen();
         if (exitText) link.textContent = exitText;
       } else {
-        document.exitFullscreen().catch(() => {});
+        void document.exitFullscreen();
         link.textContent = String(enterText);
       }
     });
@@ -996,18 +990,16 @@ export class HarloweEngine {
 
   // --- Unknown macro fallback ---
 
-  /** Handle unknown macros gracefully. */
-  unknown_macro(name: string, ...args: unknown[]): unknown {
-    console.warn(`[harlowe] unknown macro: (${name}:)`, args);
-    return undefined;
+  /** An unknown macro is an error. */
+  unknown_macro(name: string, ..._args: unknown[]): unknown {
+    throw new Error(`[harlowe] unknown macro: (${name}:)`);
   }
 
   // --- Generic call fallback ---
 
-  /** Handle unknown function calls in expressions. */
-  call(name: string, ...args: unknown[]): unknown {
-    console.warn(`[harlowe] unknown function call: ${name}`, args);
-    return undefined;
+  /** An unknown function call is an error. */
+  call(name: string, ..._args: unknown[]): unknown {
+    throw new Error(`[harlowe] unknown function call: ${name}`);
   }
 }
 

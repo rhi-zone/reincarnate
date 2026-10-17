@@ -9,29 +9,17 @@ import type { SaveBackend } from "./save";
 
 // HANDWRITTEN
 export function loadLocal(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
+  return localStorage.getItem(key);
 }
 
 // HANDWRITTEN
 export function saveLocal(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // Storage full or unavailable — silent fail
-  }
+  localStorage.setItem(key, value);
 }
 
 // HANDWRITTEN
 export function removeLocal(key: string): void {
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    // Unavailable — silent fail
-  }
+  localStorage.removeItem(key);
 }
 
 /** Default SaveBackend backed by localStorage. */

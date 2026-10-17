@@ -48,11 +48,7 @@ export class SCEvents {
     if (list) {
       const snapshot = [...list];
       for (const entry of snapshot) {
-        try {
-          entry.fn(...args);
-        } catch (e) {
-          console.error(`[events] error in handler for "${event}":`, e);
-        }
+        entry.fn(...args);
         if (entry.once) {
           const idx = list.indexOf(entry);
           if (idx >= 0) list.splice(idx, 1);
@@ -62,15 +58,11 @@ export class SCEvents {
 
     const $ = (globalThis as any).jQuery;
     if ($) {
-      try {
-        const jqEvent = $.Event(event);
-        if (args.length > 0 && typeof args[0] === "object") {
-          Object.assign(jqEvent, args[0]);
-        }
-        $(document).trigger(jqEvent);
-      } catch (e) {
-        console.error(`[events] error in jQuery trigger for "${event}":`, e);
+      const jqEvent = $.Event(event);
+      if (args.length > 0 && typeof args[0] === "object") {
+        Object.assign(jqEvent, args[0]);
       }
+      $(document).trigger(jqEvent);
     }
   }
 }

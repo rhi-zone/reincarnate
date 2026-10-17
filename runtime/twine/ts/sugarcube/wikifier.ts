@@ -427,11 +427,7 @@ export class Wikifier {
     /** Evaluate a passage ID expression (may contain $var). */
     evalPassageId(expr: string): string {
       if (expr.includes("$") || expr.includes("_")) {
-        try {
-          return Wikifier.evalExpression(expr);
-        } catch {
-          return expr;
-        }
+        return Wikifier.evalExpression(expr);
       }
       return expr;
     },
@@ -444,11 +440,7 @@ export class Wikifier {
     /** Create a shadow setter callback from setter code. */
     createShadowSetterCallback(code: string): PassageFn {
       return (_rt) => {
-        try {
-          Wikifier.evalExpression(code);
-        } catch (e) {
-          console.error("[wikifier] setter error:", e);
-        }
+        Wikifier.evalExpression(code);
       };
     },
   };
@@ -466,11 +458,7 @@ export class Wikifier {
   /** Interpolate $var and _var references in a string. */
   static interpolateVars(text: string): string {
     return text.replace(/(?:\$|_)[\w.[\]]+/g, (match) => {
-      try {
-        return String(Wikifier.evalExpression(match));
-      } catch {
-        return match;
-      }
+      return String(Wikifier.evalExpression(match));
     });
   }
 
@@ -587,16 +575,7 @@ export class Wikifier {
         this._match = match;
         this.parserDeps.add(parserDef.name);
 
-        try {
-          parserDef.handler(this);
-        } catch (e) {
-          const pos = offsetToLineCol(this.source, match.index);
-          console.error(
-            `[wikifier] error in parser "${parserDef.name}" at ${pos.line}:${pos.col}:`,
-            e,
-          );
-          this.nextMatch = match.index + match[0].length;
-        }
+        parserDef.handler(this);
       } else {
         this.nextMatch = match.index + match[0].length;
       }
@@ -971,9 +950,7 @@ _addParser(registry, {
 
     if (!foundClose) {
       const loc = offsetToLineCol(src, start);
-      console.warn(`[wikifier] unclosed macro <<${macroName}>> at ${loc.line}:${loc.col}`);
-      w.output.appendChild(w.rt.Output.doc.createTextNode(w.matchText));
-      return;
+      throw new Error(`[wikifier] unclosed macro <<${macroName}>> at ${loc.line}:${loc.col}`);
     }
 
     // Raw argument string (between name and >>)
@@ -1017,12 +994,7 @@ _addParser(registry, {
         parser: w,
       };
 
-      try {
-        macroDef.handler.call(context);
-      } catch (e) {
-        const loc = offsetToLineCol(src, start);
-        console.error(`[wikifier] error in macro <<${macroName}>> at ${loc.line}:${loc.col}:`, e);
-      }
+      macroDef.handler.call(context);
 
       w.output.appendChild(macroOutput);
     } else {
@@ -1031,10 +1003,8 @@ _addParser(registry, {
         const parsedArgs = parseMacroArgs(rawArgs);
         w.rt.Widget.call(macroName, ...parsedArgs);
       } else {
-        // Unknown macro — output as text with warning
         const loc = offsetToLineCol(src, start);
-        console.warn(`[wikifier] unknown macro <<${macroName}>> at ${loc.line}:${loc.col}`);
-        w.output.appendChild(w.rt.Output.doc.createTextNode(`<<${macroName}${rawArgs ? " " + rawArgs : ""}>>`));
+        throw new Error(`[wikifier] unknown macro <<${macroName}>> at ${loc.line}:${loc.col}`);
       }
     }
   },
@@ -1078,10 +1048,9 @@ function collectMacroPayload(
     if (!match) {
       // No closing tag found — unclosed macro
       const loc = offsetToLineCol(src, bodyStart);
-      console.warn(
+      throw new Error(
         `[wikifier] unclosed block macro <<${macroName}>> opened at ${loc.line}:${loc.col}`,
       );
-      break;
     }
 
     // Check what we matched
@@ -1174,11 +1143,7 @@ function parseMacroArgs(raw: string): unknown[] {
       args.push(match[2].replace(/\\(.)/g, "$1"));
     } else if (match[3] !== undefined) {
       // Template string — evaluate
-      try {
-        args.push(Wikifier.evalExpression("`" + match[3] + "`"));
-      } catch {
-        args.push(match[3]);
-      }
+      args.push(Wikifier.evalExpression("`" + match[3] + "`"));
     } else if (token === "true") {
       args.push(true);
     } else if (token === "false") {
@@ -1191,18 +1156,10 @@ function parseMacroArgs(raw: string): unknown[] {
       args.push(Number(token));
     } else if (token.startsWith("$") || token.startsWith("_")) {
       // Variable reference — evaluate
-      try {
-        args.push(Wikifier.evalExpression(token));
-      } catch {
-        args.push(token);
-      }
+      args.push(Wikifier.evalExpression(token));
     } else {
-      // Bare token — try to evaluate as expression, fall back to string
-      try {
-        args.push(Wikifier.evalExpression(token));
-      } catch {
-        args.push(token);
-      }
+      // Bare token — evaluate as expression
+      args.push(Wikifier.evalExpression(token));
     }
   }
 
@@ -1225,13 +1182,8 @@ _addParser(registry, {
   match: "(?:\\$|_)\\w+(?:(?:\\.\\w+)|(?:\\[[^\\]]+\\]))*",
   handler(w: Wikifier) {
     const expr = w.matchText;
-    try {
-      const value = Wikifier.evalExpression(expr);
-      w.output.appendChild(w.rt.Output.doc.createTextNode(value == null ? "" : String(value)));
-    } catch {
-      // If evaluation fails, output the raw text
-      w.output.appendChild(w.rt.Output.doc.createTextNode(expr));
-    }
+    const value = Wikifier.evalExpression(expr);
+    w.output.appendChild(w.rt.Output.doc.createTextNode(value == null ? "" : String(value)));
   },
 });
 
@@ -1276,12 +1228,8 @@ _addParser(registry, {
       if (attrName.startsWith("@")) {
         // Dynamic attribute: evaluate expression
         attrName = attrName.slice(1);
-        try {
-          const evalValue = Wikifier.evalExpression(attrValue);
-          el.setAttribute(attrName, evalValue == null ? "" : String(evalValue));
-        } catch {
-          el.setAttribute(attrName, attrValue);
-        }
+        const evalValue = Wikifier.evalExpression(attrValue);
+        el.setAttribute(attrName, evalValue == null ? "" : String(evalValue));
       } else {
         el.setAttribute(attrName, attrValue);
       }

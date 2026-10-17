@@ -113,10 +113,6 @@ export class SCMacro {
       parser: { source: "", matchStart: 0 },
     };
 
-    try {
-      def.handler.call(context);
-    } catch (e) {
-      console.error(`[macro] error in <<${name}>>:`, e);
-    }
+    def.handler.call(context);
   }
 }

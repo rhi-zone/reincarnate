@@ -6,7 +6,7 @@
 /** SugarCube engine operations.
  *
  * Contains runtime helpers for JS constructs that can't be expressed as
- * direct rewrites (ushr, instanceof, clone, eval, etc.) plus iterator
+ * direct rewrites (ushr, instanceof, clone, etc.) plus iterator
  * protocol and control flow helpers.
  *
  * Methods like `new`, `typeof`, `delete`, `in`, `pow`, `def`, `ndef`,
@@ -14,7 +14,7 @@
  * the backend rewrite pass — they never reach this module at runtime.
  *
  * Pure functions (clone, iterate, ushr, etc.) are standalone exports.
- * Stateful operations (ensureGlobals, done_start/end, eval) are on SCEngine.
+ * Stateful operations (ensureGlobals, done_start/end) are on SCEngine.
  */
 
 import jQuery from "jquery";
@@ -22,6 +22,12 @@ import { installExtensions } from "./jquery-extensions";
 import { installSugarCubeExtensions } from "./extensions";
 import { Wikifier } from "./wikifier";
 import type { SugarCubeRuntime } from "./runtime";
+
+const RESOLVABLE_GLOBALS: ReadonlySet<string> = new Set([
+  "Math", "Number", "String", "Array", "Object", "JSON", "Date", "RegExp",
+  "isNaN", "isFinite", "parseInt", "parseFloat",
+  "visited", "lastVisited", "random", "either",
+]);
 
 // HANDWRITTEN
 export class SCEngine {
@@ -190,12 +196,8 @@ export class SCEngine {
         return btoa(State.serialize());
       },
       import(data: string) {
-        try {
-          const title = State.deserialize(atob(data));
-          if (title) Navigation.goto(title);
-        } catch (e) {
-          console.error("[Save] import failed:", e);
-        }
+        const title = State.deserialize(atob(data));
+        if (title) Navigation.goto(title);
       },
       serialize() { return g.Save.export(); },
       deserialize(data: string) { g.Save.import(data); },
@@ -249,13 +251,9 @@ export class SCEngine {
       processText(): string { return this.text; }
       render(): DocumentFragment {
         const fn = Navigation.getPassage(this.title);
-        if (!fn) return Output.doc.createDocumentFragment();
+        if (!fn) throw new Error(`Passage.render: passage not found: "${this.title}"`);
         Output.pushBuffer();
-        try {
-          fn(rt);
-        } catch (e) {
-          console.error(`[Passage.render] error in "${this.title}":`, e);
-        }
+        fn(rt);
         return Output.popBuffer();
       }
       static get(name: string): PassageShim { return new PassageShim(name); }
@@ -547,7 +545,7 @@ export class SCEngine {
     };
   }
 
-  /** Resolve a bare name (used for function lookups in expression context). */
+  /** Resolve a bare name to one of the globals the typed overloads declare. */
   resolve(name: "Math"): Math;
   resolve(name: "Number"): NumberConstructor;
   resolve(name: "String"): StringConstructor;
@@ -564,28 +562,16 @@ export class SCEngine {
   resolve(name: "lastVisited"): (...passages: string[]) => number;
   resolve(name: "random"): (min: number, max?: number) => number;
   resolve(name: "either"): <T>(...args: T[]) => T;
-  resolve(name: string): unknown;
+  resolve(name: string): never;
   resolve(name: string): unknown {
-    const g = (globalThis as typeof globalThis & Record<string, unknown>)[name];
-    if (g !== undefined) return g;
-    return this.rt.Navigation.getPassage(name);
-  }
-
-  /** Evaluate raw JavaScript code (<<script>> blocks). */
-  eval(code: string): void {
-    this.ensureGlobals();
-    let fn: Function;
-    try {
-      fn = new Function(code);
-    } catch (e) {
-      console.error("[evalCode] SyntaxError compiling user script (" + code.length + " chars):", e);
-      return;
+    if (!RESOLVABLE_GLOBALS.has(name)) {
+      throw new Error(`Engine.resolve: "${name}" is not a global the runtime declares`);
     }
-    try {
-      fn();
-    } catch (e) {
-      console.error("[evalCode] error executing user script:", e);
+    const value = (globalThis as typeof globalThis & Record<string, unknown>)[name];
+    if (value === undefined) {
+      throw new Error(`Engine.resolve: global "${name}" is declared but the runtime does not define it`);
     }
+    return value;
   }
 
   /** Throw an error message wrapped in an Error object. */
