@@ -29,6 +29,33 @@ export interface HistoryStrategy {
   forgetVisits(): void;
 }
 
+/** JSON.stringify that refuses values the JSON round trip would silently
+ *  change or drop (Map, Set, functions, symbols, bigint, undefined,
+ *  non-finite numbers, and objects that are not plain objects or arrays). */
+// HANDWRITTEN
+export function jsonStringifyStrict(value: unknown): string {
+  return JSON.stringify(value, function (this: any, key: string, v: unknown) {
+    const raw = this[key];
+    if (raw === undefined || typeof raw === "function" || typeof raw === "symbol" || typeof raw === "bigint") {
+      throw new Error(`[platform] value at "${key}" (${typeof raw}) cannot be represented in JSON without loss`);
+    }
+    if (typeof raw === "number" && !Number.isFinite(raw)) {
+      throw new Error(`[platform] number at "${key}" (${raw}) cannot be represented in JSON without loss`);
+    }
+    if (typeof raw === "object" && raw !== null) {
+      const proto = Object.getPrototypeOf(raw);
+      if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) {
+        throw new Error(`[platform] object at "${key}" (${proto?.constructor?.name ?? "unknown prototype"}) cannot be represented in JSON without loss`);
+      }
+    }
+    return v;
+  });
+}
+
+function cloneStrict<T>(value: T): T {
+  return JSON.parse(jsonStringifyStrict(value));
+}
+
 interface Moment {
   title: string;
   variables: Record<string, any>;
@@ -45,17 +72,17 @@ export function snapshotHistory(): HistoryStrategy {
       visited.add(title);
       history.push({
         title,
-        variables: JSON.parse(JSON.stringify(vars)),
+        variables: cloneStrict(vars),
       });
     },
 
     pop(): { title: string; vars: Record<string, any> } | undefined {
+      if (history.length <= 1) return undefined;
       history.pop();
-      const prev = history[history.length - 1];
-      if (!prev) return undefined;
+      const prev = history[history.length - 1]!;
       return {
         title: prev.title,
-        vars: JSON.parse(JSON.stringify(prev.variables)),
+        vars: cloneStrict(prev.variables),
       };
     },
 
@@ -83,6 +110,7 @@ export function snapshotHistory(): HistoryStrategy {
     },
 
     forgetUndos(n: number): void {
+      if (n < -1) throw new Error(`[platform] forgetUndos(${n}) is not defined (only -1 and non-negative counts)`);
       if (n < 0) {
         if (history.length > 1) {
           const current = history[history.length - 1]!;
@@ -124,8 +152,8 @@ export function diffHistory(): HistoryStrategy {
       visited.add(title);
       if (history.length === 0) {
         // First moment — full snapshot
-        currentVars = JSON.parse(JSON.stringify(vars));
-        history.push({ title, snapshot: JSON.parse(JSON.stringify(vars)) });
+        currentVars = cloneStrict(vars);
+        history.push({ title, snapshot: cloneStrict(vars) });
       } else {
         // Compute diff: what changed from currentVars to vars
         const changes = new Map<string, any>();
@@ -136,25 +164,25 @@ export function diffHistory(): HistoryStrategy {
           const oldVal = currentVars[key];
           const newVal = vars[key];
           if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
-            changes.set(key, oldVal !== undefined ? JSON.parse(JSON.stringify(oldVal)) : undefined);
+            changes.set(key, oldVal !== undefined ? cloneStrict(oldVal) : undefined);
           }
         }
         // Check for removed keys
         for (const key of Object.keys(currentVars)) {
           if (!(key in vars)) {
             removed.push(key);
-            changes.set(key, JSON.parse(JSON.stringify(currentVars[key])));
+            changes.set(key, cloneStrict(currentVars[key]));
           }
         }
 
-        currentVars = JSON.parse(JSON.stringify(vars));
+        currentVars = cloneStrict(vars);
         history.push({ title, diff: { title, changes, removed } });
       }
     },
 
     pop(): { title: string; vars: Record<string, any> } | undefined {
-      const popped = history.pop();
-      if (!popped || history.length === 0) return undefined;
+      if (history.length <= 1) return undefined;
+      const popped = history.pop()!;
 
       // Undo the diff to restore previous state
       if (popped.diff) {
@@ -163,28 +191,24 @@ export function diffHistory(): HistoryStrategy {
           if (oldVal === undefined) {
             delete currentVars[key];
           } else {
-            currentVars[key] = JSON.parse(JSON.stringify(oldVal));
+            currentVars[key] = cloneStrict(oldVal);
           }
         }
         // Re-add removed keys
         for (const key of popped.diff.removed) {
           const oldVal = popped.diff.changes.get(key);
           if (oldVal !== undefined) {
-            currentVars[key] = JSON.parse(JSON.stringify(oldVal));
+            currentVars[key] = cloneStrict(oldVal);
           }
         }
-      } else if (popped.snapshot) {
-        // Popping a snapshot — restore from the previous entry
-        const prev = history[history.length - 1];
-        if (prev?.snapshot) {
-          currentVars = JSON.parse(JSON.stringify(prev.snapshot));
-        }
+      } else {
+        throw new Error("[platform] diffHistory: a non-first moment has no diff");
       }
 
       const prev = history[history.length - 1]!;
       return {
         title: prev.title,
-        vars: JSON.parse(JSON.stringify(currentVars)),
+        vars: cloneStrict(currentVars),
       };
     },
 
@@ -212,31 +236,13 @@ export function diffHistory(): HistoryStrategy {
     },
 
     forgetUndos(n: number): void {
-      if (n < 0) {
-        if (history.length > 1) {
-          // Collapse to a single snapshot of current state
-          const current = history[history.length - 1]!;
-          history.length = 0;
-          history.push({ title: current.title, snapshot: JSON.parse(JSON.stringify(currentVars)) });
-        }
-      } else {
-        const keep = Math.max(1, history.length - n);
-        if (keep < history.length) {
-          // Ensure the kept base is a full snapshot
-          const base = history[keep - 1]!;
-          if (!base.snapshot) {
-            base.snapshot = JSON.parse(JSON.stringify(currentVars));
-            // Rebuild currentVars by replaying from this point
-            // Actually, we need to compute what vars were at position keep-1.
-            // For simplicity, collapse the remaining entries.
-          }
-          history.splice(0, history.length - keep);
-          // Ensure first entry has a snapshot
-          if (!history[0]!.snapshot) {
-            history[0]!.snapshot = JSON.parse(JSON.stringify(currentVars));
-            delete history[0]!.diff;
-          }
-        }
+      if (n < -1) throw new Error(`[platform] forgetUndos(${n}) is not defined (only -1 and non-negative counts)`);
+      if (n >= 0) throw new Error("[platform] diffHistory.forgetUndos(n >= 0) is not implemented");
+      if (history.length > 1) {
+        // Collapse to a single snapshot of current state
+        const current = history[history.length - 1]!;
+        history.length = 0;
+        history.push({ title: current.title, snapshot: cloneStrict(currentVars) });
       }
     },
 

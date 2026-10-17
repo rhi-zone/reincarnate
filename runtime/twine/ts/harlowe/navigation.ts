@@ -8,7 +8,6 @@
 import { HarloweContext, cancelTimers, departOldPassage } from "./context";
 import type { HarloweRuntime } from "./runtime";
 import type { DocumentFactory } from "../shared/render-root";
-import { commitSave } from "../platform";
 
 /** Passage function type — receives runtime and h context, returns void. */
 // HANDWRITTEN
@@ -63,19 +62,8 @@ export class HarloweNavigation {
     undoIcon.setAttribute("tabindex", "0");
     undoIcon.setAttribute("title", "Undo");
     undoIcon.textContent = "\u21A9";
-    undoIcon.addEventListener("click", () => {
-      const title = this.rt.State.popMoment();
-      if (title) {
-        const pfn = this.passages.get(title);
-        if (pfn) this.renderPassage(title, pfn);
-      }
-    });
-    const redoIcon = doc.createElement("tw-icon");
-    redoIcon.setAttribute("tabindex", "0");
-    redoIcon.setAttribute("title", "Redo");
-    redoIcon.textContent = "\u21AA";
+    undoIcon.addEventListener("click", () => this.undo());
     sidebar.appendChild(undoIcon);
-    sidebar.appendChild(redoIcon);
     passage.appendChild(sidebar);
 
     story.appendChild(passage);
@@ -98,7 +86,7 @@ export class HarloweNavigation {
     }
     this.rt.State.pushMoment(target);
     this.renderPassage(target, fn);
-    commitSave();
+    this.rt.Platform.commitSave();
   }
 
   /** Include (embed) another passage inline using the provided context. */
@@ -135,26 +123,12 @@ export class HarloweNavigation {
     return Array.from(this.passages.keys());
   }
 
-  /** Register commands for navigation. */
-  initCommands(
-    registerCommand: (id: string, binding: string, handler: () => void) => void,
-  ): void {
-    registerCommand("go-back", "", () => {
-      const title = this.rt.State.popMoment();
-      if (title) {
-        const fn = this.passages.get(title);
-        if (fn) this.renderPassage(title, fn);
-      }
-    });
-    registerCommand("restart", "", () => location.reload());
-  }
-
   undo(): void {
     const title = this.rt.State.popMoment();
-    if (title) {
-      const pfn = this.passages.get(title);
-      if (pfn) this.renderPassage(title, pfn);
-    }
+    if (title === undefined) return;
+    const pfn = this.passages.get(title);
+    if (!pfn) throw new Error(`[harlowe] passage not found for undo: "${title}"`);
+    this.renderPassage(title, pfn);
   }
 
   restart(): void {

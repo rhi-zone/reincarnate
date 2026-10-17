@@ -60,7 +60,8 @@ export class SettingsUIManager {
         label.appendChild(input);
       } else if (entry.type === "list") {
         const select = document.createElement("select");
-        for (const opt of entry.list || []) {
+        if (entry.list === undefined) throw new Error(`[platform] list setting "${entry.name}" has no list`);
+        for (const opt of entry.list) {
           const option = document.createElement("option");
           option.value = String(opt);
           option.textContent = String(opt);
@@ -72,9 +73,12 @@ export class SettingsUIManager {
       } else if (entry.type === "range") {
         const input = document.createElement("input");
         input.type = "range";
-        input.min = String(entry.min ?? 0);
-        input.max = String(entry.max ?? 100);
-        input.step = String(entry.step ?? 1);
+        if (entry.min === undefined || entry.max === undefined || entry.step === undefined) {
+          throw new Error(`[platform] range setting "${entry.name}" requires min, max and step`);
+        }
+        input.min = String(entry.min);
+        input.max = String(entry.max);
+        input.step = String(entry.step);
         input.value = String(entry.value);
         const valueLabel = document.createElement("span");
         valueLabel.textContent = String(entry.value);

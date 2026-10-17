@@ -18,12 +18,9 @@ import { OverlayManager } from "./_overlay";
 import { DialogManager } from "./dialog";
 import { InputManager } from "./input";
 import { LayoutManager } from "./layout";
-import { SaveUIManager } from "./save-ui";
 import { SettingsUIManager } from "./settings-ui";
 import { SaveManager, type SaveBackend, type SaveableState } from "./save";
-import { type SaveSlotInfo } from "./save-ui";
 import { type SettingUIEntry } from "./settings-ui";
-import { type SidebarConfig } from "./layout";
 import {
   createAudio, playAudio, pauseAudio, stopAudio,
   setVolume, setMuted, setLoop,
@@ -48,6 +45,9 @@ export {
 } from "./save";
 
 // HANDWRITTEN
+export { jsonStringifyStrict } from "./history";
+
+// HANDWRITTEN
 export {
   type AudioHandle,
   createAudio, playAudio, pauseAudio, stopAudio,
@@ -63,16 +63,12 @@ export {
 } from "./timing";
 
 // HANDWRITTEN
-export { type SaveSlotInfo } from "./save-ui";
-// HANDWRITTEN
 export { type SettingUIEntry } from "./settings-ui";
-// HANDWRITTEN
-export { type SidebarConfig } from "./layout";
 
 /** All stateful platform concerns bundled into a single instance.
  *
  * Create one PlatformBundle per runtime instance. Wires cross-concern
- * dependencies (dialog ↔ input, layout ↔ input, save-ui ↔ dialog) in its
+ * dependencies (dialog ↔ input, settings-ui ↔ dialog) in its
  * constructor. Call initSave() once engine state is available.
  */
 // HANDWRITTEN
@@ -81,7 +77,6 @@ export class PlatformBundle {
   private _dialog: DialogManager;
   private _input: InputManager;
   private _layout: LayoutManager;
-  private _saveUI: SaveUIManager;
   private _settingsUI: SettingsUIManager;
   private _save: SaveManager | null = null;
 
@@ -96,15 +91,6 @@ export class PlatformBundle {
   readonly closeDialog: () => void;
   readonly isDialogOpen: () => boolean;
 
-  // Flat delegates — save UI
-  readonly showSaveUI: (
-    slots: SaveSlotInfo[],
-    onSave: (i: number) => void,
-    onLoad: (i: number) => void,
-    onDelete: (i: number) => void,
-  ) => void;
-  readonly closeSaveUI: () => void;
-
   // Flat delegates — settings UI
   readonly showSettingsUI: (
     entries: SettingUIEntry[],
@@ -113,10 +99,8 @@ export class PlatformBundle {
   ) => void;
 
   // Flat delegates — layout
-  readonly renderSidebar: (config: SidebarConfig) => void;
   readonly stowSidebar: () => void;
   readonly unstowSidebar: () => void;
-  readonly toggleSidebar: () => void;
   readonly destroySidebar: () => void;
 
   // Audio re-exports (pure functions, stateless)
@@ -138,18 +122,13 @@ export class PlatformBundle {
     this._dialog = new DialogManager(this._overlay);
     this._input = new InputManager();
     this._layout = new LayoutManager();
-    this._saveUI = new SaveUIManager(
-      this._dialog.showDialog.bind(this._dialog),
-      this._dialog.closeDialog.bind(this._dialog),
-    );
     this._settingsUI = new SettingsUIManager(
       this._dialog.showDialog.bind(this._dialog),
       this._dialog.closeDialog.bind(this._dialog),
     );
 
-    // Wire cross-concern callbacks (dialog and layout register their commands)
+    // Wire cross-concern callbacks (dialog registers its commands)
     this._dialog.initCommands(this._input.registerCommand.bind(this._input));
-    this._layout.initCommands(this._input.registerCommand.bind(this._input));
 
     // Bind flat delegates
     this.registerCommand = this._input.registerCommand.bind(this._input);
@@ -161,15 +140,10 @@ export class PlatformBundle {
     this.closeDialog = this._dialog.closeDialog.bind(this._dialog);
     this.isDialogOpen = this._dialog.isDialogOpen.bind(this._dialog);
 
-    this.showSaveUI = this._saveUI.showSaveUI.bind(this._saveUI);
-    this.closeSaveUI = this._saveUI.closeSaveUI.bind(this._saveUI);
-
     this.showSettingsUI = this._settingsUI.showSettingsUI.bind(this._settingsUI);
 
-    this.renderSidebar = this._layout.renderSidebar.bind(this._layout);
     this.stowSidebar = this._layout.stowSidebar.bind(this._layout);
     this.unstowSidebar = this._layout.unstowSidebar.bind(this._layout);
-    this.toggleSidebar = this._layout.toggleSidebar.bind(this._layout);
     this.destroySidebar = this._layout.destroySidebar.bind(this._layout);
   }
 
@@ -177,29 +151,30 @@ export class PlatformBundle {
   initSave(
     state: SaveableState,
     backend: SaveBackend,
-    gotoFn: (passage: string) => void,
     prefix?: string,
     autosave?: boolean,
   ): void {
     this._save = new SaveManager(
       state,
       backend,
-      gotoFn,
-      this._input.registerCommand.bind(this._input),
-      this._saveUI.showSaveUI.bind(this._saveUI),
       prefix,
       autosave,
     );
   }
 
   // Save delegates (require initSave() to have been called first)
-  commitSave(): void { this._save!.commit(); }
-  tryResume(): string | undefined { return this._save!.tryResume(); }
-  clearAutosave(): void { this._save!.clearAutosave(); }
-  saveSlot(name: string): boolean { return this._save!.saveSlot(name); }
-  loadSlot(name: string): string | undefined { return this._save!.loadSlot(name); }
-  deleteSlot(name: string): void { this._save!.deleteSlot(name); }
-  hasSlot(name: string): boolean { return this._save!.hasSlot(name); }
-  slotCount(): number { return this._save!.slotCount(); }
-  totalSlots(): number { return this._save!.totalSlots(); }
+  private save(): SaveManager {
+    if (this._save === null) throw new Error("[platform] initSave() has not been called");
+    return this._save;
+  }
+
+  commitSave(): void { this.save().commit(); }
+  tryResume(): string | undefined { return this.save().tryResume(); }
+  clearAutosave(): void { this.save().clearAutosave(); }
+  saveSlot(name: string): boolean { return this.save().saveSlot(name); }
+  loadSlot(name: string): string | undefined { return this.save().loadSlot(name); }
+  deleteSlot(name: string): void { this.save().deleteSlot(name); }
+  hasSlot(name: string): boolean { return this.save().hasSlot(name); }
+  slotCount(): number { return this.save().slotCount(); }
+  totalSlots(): number { return this.save().totalSlots(); }
 }

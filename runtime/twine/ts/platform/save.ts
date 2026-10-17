@@ -6,11 +6,9 @@
 /** Platform save service — shared persistence logic for all engines.
  *
  * Engines provide a SaveableState implementation that serializes/deserializes
- * their own variable format. The save service handles slots, keybinds, and UI.
+ * their own variable format. The save service handles slots.
  * Deployers can swap the SaveBackend to change where saves are stored.
  */
-
-import { type SaveSlotInfo } from "./save-ui";
 
 /** Deployer-configurable persistence options (from reincarnate.json). */
 // HANDWRITTEN
@@ -47,13 +45,6 @@ export interface SaveableState {
 export class SaveManager {
   private state: SaveableState;
   private backend: SaveBackend;
-  private gotoFn: (passage: string) => void;
-  private _showSaveUI: (
-    slots: SaveSlotInfo[],
-    onSave: (i: number) => void,
-    onLoad: (i: number) => void,
-    onDelete: (i: number) => void,
-  ) => void;
   private slotPrefix = "reincarnate-save-";
   private autosaveEnabled = true;
   private static readonly SLOT_COUNT = 8;
@@ -61,53 +52,13 @@ export class SaveManager {
   constructor(
     state: SaveableState,
     backend: SaveBackend,
-    gotoFn: (passage: string) => void,
-    registerCommand: (id: string, binding: string, handler: () => void) => void,
-    showSaveUI: (
-      slots: SaveSlotInfo[],
-      onSave: (i: number) => void,
-      onLoad: (i: number) => void,
-      onDelete: (i: number) => void,
-    ) => void,
     prefix?: string,
     autosave?: boolean,
   ) {
     this.state = state;
     this.backend = backend;
-    this.gotoFn = gotoFn;
-    this._showSaveUI = showSaveUI;
     if (prefix !== undefined) this.slotPrefix = prefix;
     this.autosaveEnabled = autosave !== false;
-
-    registerCommand("quicksave", "$mod+s", () => this.saveSlot("auto"));
-    registerCommand("quickload", "", () => {
-      const title = this.loadSlot("auto");
-      if (title) this.gotoFn(title);
-    });
-    for (let i = 0; i < SaveManager.SLOT_COUNT; i++) {
-      const slot = i;
-      registerCommand(`save-to-slot-${slot + 1}`, "", () => this.saveSlot(String(slot)));
-      registerCommand(`load-from-slot-${slot + 1}`, "", () => {
-        const title = this.loadSlot(String(slot));
-        if (title) this.gotoFn(title);
-      });
-    }
-    registerCommand("open-saves", "", () => {
-      const slots: SaveSlotInfo[] = [];
-      for (let i = 0; i < SaveManager.SLOT_COUNT; i++) {
-        const has = this.hasSlot(String(i));
-        slots.push({ index: i, title: has ? `Save ${i + 1}` : null, date: null, isEmpty: !has });
-      }
-      this._showSaveUI(
-        slots,
-        (i) => this.saveSlot(String(i)),
-        (i) => { const t = this.loadSlot(String(i)); if (t) this.gotoFn(t); },
-        (i) => this.deleteSlot(String(i)),
-      );
-    });
-    registerCommand("export-save", "", () => {
-      navigator.clipboard.writeText(btoa(this.state.serialize()));
-    });
   }
 
   /** Continuous autosave — call after each passage transition. */
@@ -171,8 +122,10 @@ export class SaveManager {
 /** Fan-out writes to multiple backends. Reads from the first. */
 // HANDWRITTEN
 export function tee(...backends: SaveBackend[]): SaveBackend {
+  const first = backends[0];
+  if (first === undefined) throw new Error("[platform] tee() requires at least one backend");
   return {
-    load(key: string) { return backends[0]?.load(key) ?? null; },
+    load(key: string) { return first.load(key); },
     save(key: string, value: string) { for (const b of backends) b.save(key, value); },
     remove(key: string) { for (const b of backends) b.remove(key); },
   };
@@ -206,7 +159,7 @@ export function rolling(inner: SaveBackend, n: number, prefix: string): SaveBack
   const indexKey = prefix + "__rolling_index";
   function getIndex(): string[] {
     const raw = inner.load(indexKey);
-    return raw ? JSON.parse(raw) : [];
+    return raw === null ? [] : JSON.parse(raw);
   }
   function setIndex(keys: string[]) {
     inner.save(indexKey, JSON.stringify(keys));

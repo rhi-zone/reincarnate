@@ -14,14 +14,6 @@ export function createAudio(sources: string[]): AudioHandle {
   for (const src of sources) {
     const source = document.createElement("source");
     source.src = src;
-    // Infer type from extension
-    const ext = src.split(".").pop()?.toLowerCase();
-    if (ext === "mp3") source.type = "audio/mpeg";
-    else if (ext === "ogg") source.type = "audio/ogg";
-    else if (ext === "wav") source.type = "audio/wav";
-    else if (ext === "m4a" || ext === "aac") source.type = "audio/mp4";
-    else if (ext === "webm") source.type = "audio/webm";
-    else if (ext === "flac") source.type = "audio/flac";
     el.appendChild(source);
   }
   el.preload = "auto";
@@ -76,26 +68,11 @@ export function getAudioTime(el: AudioHandle): number {
 
 // HANDWRITTEN
 export function fadeAudio(
-  el: AudioHandle,
-  to: number,
-  duration: number,
+  _el: AudioHandle,
+  _to: number,
+  _duration: number,
 ): Promise<void> {
-  return new Promise((resolve) => {
-    const from = el.volume;
-    const steps = Math.max(1, Math.round(duration / 25));
-    const delta = (to - from) / steps;
-    let step = 0;
-    const id = setInterval(() => {
-      step++;
-      if (step >= steps) {
-        el.volume = Math.max(0, Math.min(1, to));
-        clearInterval(id);
-        resolve();
-      } else {
-        el.volume = Math.max(0, Math.min(1, from + delta * step));
-      }
-    }, 25);
-  });
+  throw new Error("[platform] fadeAudio is not implemented (SugarCube fades are timeupdate-driven, duration in seconds)");
 }
 
 // HANDWRITTEN

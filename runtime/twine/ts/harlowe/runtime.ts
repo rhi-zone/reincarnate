@@ -14,31 +14,27 @@ import type { PassageFn } from "./navigation";
 import { HarloweState } from "./state";
 import { HarloweNavigation } from "./navigation";
 import { HarloweEngine } from "./engine";
-import { HarloweAudio, type HarloweAudioOpts } from "./audio";
-import * as Platform from "../platform";
+import { HarloweAudio } from "./audio";
+import { PlatformBundle, diffHistory, snapshotHistory, localStorageBackend, debounced } from "../platform";
 import type { PersistenceOpts } from "../platform";
 
 // HANDWRITTEN
-export interface HarloweRuntimeOpts {
-  /** Audio subsystem options. Set `enabled: false` to disable HAL audio. */
-  audio?: HarloweAudioOpts;
-}
-
-// HANDWRITTEN
 export class HarloweRuntime {
+  readonly Platform: PlatformBundle;
   readonly State: HarloweState;
   readonly Navigation: HarloweNavigation;
   readonly Engine: HarloweEngine;
   readonly Audio: HarloweAudio;
 
-  constructor(persistence?: PersistenceOpts, opts?: HarloweRuntimeOpts) {
+  constructor(persistence?: PersistenceOpts) {
+    this.Platform = new PlatformBundle();
     const history = persistence?.history === "diff"
-      ? Platform.diffHistory()
-      : Platform.snapshotHistory();
-    this.State = new HarloweState(history);
+      ? diffHistory()
+      : snapshotHistory();
+    this.State = new HarloweState(this.Platform, history);
     this.Navigation = new HarloweNavigation(this);
     this.Engine = new HarloweEngine(this);
-    this.Audio = new HarloweAudio(opts?.audio);
+    this.Audio = new HarloweAudio();
   }
 
   /**
@@ -50,7 +46,7 @@ export class HarloweRuntime {
    */
   start(
     passageMap: Record<string, PassageFn>,
-    startPassage?: string,
+    startPassage: string,
     tagMap?: Record<string, string[]>,
     opts?: { root?: RenderRoot; persistence?: PersistenceOpts | undefined; sourceMap?: Record<string, string> | undefined },
   ): void {
@@ -76,25 +72,23 @@ export class HarloweRuntime {
     const p = opts?.persistence;
 
     // Wire persistence
-    let backend = Platform.localStorageBackend();
+    let backend = localStorageBackend();
     if (p?.debounce_ms) {
-      backend = Platform.debounced(backend, p.debounce_ms);
+      backend = debounced(backend, p.debounce_ms);
     }
-    Platform.initSave(
+    this.Platform.initSave(
       this.State,
       backend,
-      this.Navigation.goto.bind(this.Navigation),
-      Platform.registerCommand,
       "reincarnate-harlowe-save-",
       p?.autosave,
     );
-    this.Navigation.initCommands(Platform.registerCommand);
 
     // Try to resume from autosave (unless autosave is explicitly disabled or resume is "ignore")
     const autosave = p?.autosave !== false;
     const resume = p?.resume ?? "auto";
+    if (resume === "prompt") throw new Error('[harlowe] persistence.resume "prompt" is not implemented');
     if (autosave && resume !== "ignore") {
-      const resumed = Platform.tryResume();
+      const resumed = this.Platform.tryResume();
       if (resumed) {
         const fn = this.Navigation.passages.get(resumed);
         if (!fn) throw new Error(`[harlowe] autosave refers to unknown passage: "${resumed}"`);
@@ -103,10 +97,7 @@ export class HarloweRuntime {
       }
     }
 
-    const target = startPassage || Object.keys(passageMap)[0];
-    if (target) {
-      this.Navigation.goto(target);
-    }
+    this.Navigation.goto(startPassage);
   }
 }
 

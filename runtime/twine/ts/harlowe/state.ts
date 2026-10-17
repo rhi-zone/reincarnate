@@ -10,16 +10,17 @@
  * Harlowe also tracks `it` — the result of the most recent expression.
  */
 
-import { type SaveableState, type HistoryStrategy, snapshotHistory, saveSlot, loadSlot, hasSlot } from "../platform";
+import { type SaveableState, type HistoryStrategy, type PlatformBundle, snapshotHistory, jsonStringifyStrict } from "../platform";
 
 // HANDWRITTEN
 export class HarloweState implements SaveableState {
   storyVars: Record<string, unknown> = {};
   tempVars: Record<string, unknown> = {};
-  itValue: unknown = undefined;
   private history: HistoryStrategy;
+  private platform: PlatformBundle;
 
-  constructor(history?: HistoryStrategy) {
+  constructor(platform: PlatformBundle, history?: HistoryStrategy) {
+    this.platform = platform;
     this.history = history ?? snapshotHistory();
   }
 
@@ -34,12 +35,11 @@ export class HarloweState implements SaveableState {
   /** Set a story variable by name (without the $ prefix). */
   set(name: string, value: unknown): void {
     this.storyVars[name] = value;
-    this.itValue = value;
   }
 
-  /** Get the `it` keyword value (result of most recent expression). */
-  get_it(): unknown {
-    return this.itValue;
+  /** `it` is an identifier scoped to the expression being evaluated in Harlowe, not a store-wide value. */
+  get_it(): never {
+    throw new Error("[harlowe] the `it` identifier is not implemented");
   }
 
   /**
@@ -131,39 +131,39 @@ export class HarloweState implements SaveableState {
 
   /** Save current state to a named slot. Returns true on success. */
   saveSlot(name: string): boolean {
-    return saveSlot(name);
+    return this.platform.saveSlot(name);
   }
 
   /** Load state from a named slot. Returns passage title or undefined. */
   loadSlot(name: string): string | undefined {
-    return loadSlot(name);
+    return this.platform.loadSlot(name);
   }
 
   /** Check if a save slot exists. */
   hasSlot(name: string): boolean {
-    return hasSlot(name);
+    return this.platform.hasSlot(name);
   }
 
   // --- SaveableState implementation ---
 
   serialize(): string {
-    return JSON.stringify({
-      title: this.history.peek(),
-      variables: this.storyVars,
-    });
+    const title = this.history.peek();
+    if (title === undefined) throw new Error("[harlowe] cannot serialize state before the first passage");
+    return jsonStringifyStrict({ title, variables: this.storyVars });
   }
 
   deserialize(data: string): string | undefined {
     const parsed = JSON.parse(data);
+    if (typeof parsed.title !== "string" || typeof parsed.variables !== "object" || parsed.variables === null) {
+      throw new Error("[harlowe] malformed save data");
+    }
     for (const key of Object.keys(this.storyVars)) {
       delete this.storyVars[key];
     }
     Object.assign(this.storyVars, parsed.variables);
     // Reset history — a loaded save starts a fresh history from the restored passage
     this.history.forgetUndos(-1);
-    if (parsed.title) {
-      this.pushMoment(parsed.title);
-    }
+    this.pushMoment(parsed.title);
     return parsed.title;
   }
 }

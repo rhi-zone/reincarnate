@@ -16,22 +16,14 @@
  */
 
 // HANDWRITTEN
-export interface HarloweAudioOpts {
-  /** Disable all audio (no-op all methods). Defaults to true (enabled). */
-  enabled?: boolean;
-}
-
-// HANDWRITTEN
 export class HarloweAudio {
-  private enabled: boolean;
   private tracks = new Map<string, HTMLAudioElement>();
   private groups = new Map<string, Set<string>>();
   private playlists = new Map<string, string[]>();
   private masterVolume = 0.5;
   private masterMuted = false;
 
-  constructor(opts?: HarloweAudioOpts) {
-    this.enabled = opts?.enabled !== false;
+  constructor() {
     // Built-in HAL groups
     this.groups.set("playing", new Set());
     this.groups.set("looping", new Set());
@@ -41,7 +33,6 @@ export class HarloweAudio {
 
   /** Apply a key/value pair from `hal.config`. */
   configure(key: string, value: string): void {
-    if (!this.enabled) return;
     switch (key) {
       case "startingVol": {
         const vol = Number(value);
@@ -56,7 +47,6 @@ export class HarloweAudio {
 
   /** Register a track from `hal.tracks` or `(newtrack:)`. */
   define_track(name: string, ...urls: string[]): void {
-    if (!this.enabled) return;
     if (urls.length === 0) throw new Error(`[harlowe-audio] track "${name}" has no sources`);
     if (this.tracks.has(name)) return;
     const audio = new Audio();
@@ -78,20 +68,17 @@ export class HarloweAudio {
 
   /** Register a group from `(newgroup:)`. */
   define_group(name: string, ...trackNames: string[]): void {
-    if (!this.enabled) return;
     this.groups.set(name, new Set(trackNames));
   }
 
   /** Register a playlist from `(newplaylist:)`. */
   define_playlist(name: string, ...trackNames: string[]): void {
-    if (!this.enabled) return;
     this.playlists.set(name, [...trackNames]);
   }
 
   // --- Track control: (track: name, command, ...args) ---
 
   track(name: string, command: string, ...args: any[]): any {
-    if (!this.enabled) return;
     const audio = this.tracks.get(name);
     if (!audio) {
       throw new Error(`[harlowe-audio] unknown track: "${name}"`);
@@ -102,7 +89,6 @@ export class HarloweAudio {
   // --- Master audio: (masteraudio: command, ...args) ---
 
   master_audio(command: string, ...args: any[]): void {
-    if (!this.enabled) return;
     switch (command) {
       case "stopall":
         for (const [, audio] of this.tracks) {
@@ -133,7 +119,6 @@ export class HarloweAudio {
   // --- Group control: (group: name, command, ...args) ---
 
   group(name: string, command: string, ...args: any[]): void {
-    if (!this.enabled) return;
     const members = this.groups.get(name);
     if (!members) {
       throw new Error(`[harlowe-audio] unknown group: "${name}"`);
@@ -147,17 +132,8 @@ export class HarloweAudio {
 
   // --- Playlist control: (playlist: name, command, ...args) ---
 
-  playlist(name: string, command: string, ...args: any[]): void {
-    if (!this.enabled) return;
-    const trackNames = this.playlists.get(name);
-    if (!trackNames) {
-      throw new Error(`[harlowe-audio] unknown playlist: "${name}"`);
-    }
-    for (const trackName of trackNames) {
-      const audio = this.tracks.get(trackName);
-      if (!audio) throw new Error(`[harlowe-audio] unknown track: "${trackName}"`);
-      this._runCommand(trackName, audio, command, args);
-    }
+  playlist(name: string, _command: string, ..._args: any[]): void {
+    throw new Error(`[harlowe-audio] (playlist: "${name}") is not implemented (playlists play their tracks in sequence)`);
   }
 
   // --- Internal command dispatch ---
@@ -170,7 +146,6 @@ export class HarloweAudio {
   ): any {
     switch (command) {
       case "play":
-        audio.loop = args[1] === true || args[1] === "true";
         void audio.play();
         break;
       case "playwhenpossible":

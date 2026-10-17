@@ -93,18 +93,8 @@ export function iframe(opts?: { sandbox?: string }): RenderRootWrapper {
     frame.style.width = "100%";
     frame.style.height = "100%";
     root.container.appendChild(frame);
-    const contentDoc = frame.contentDocument!;
+    const contentDoc = frame.contentDocument;
+    if (contentDoc === null) throw new Error("iframe: contentDocument is not accessible");
     return { container: contentDoc.body, doc: contentDoc };
   };
-}
-
-/**
- * Identity wrapper — CSS scoping is a style-injection concern, not DOM
- * structure. This exists so composition reads naturally:
- *
- *   scopedCSS()(shadowDOM()(mount("#game")))
- */
-// HANDWRITTEN
-export function scopedCSS(): RenderRootWrapper {
-  return (root: RenderRoot) => root;
 }
