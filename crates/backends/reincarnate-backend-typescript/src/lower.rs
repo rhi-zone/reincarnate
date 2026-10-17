@@ -595,7 +595,6 @@ fn lower_builtin_opt(
         // --- String operations ---
         "string_split_str" => Some(method_call(op_name, 0, "split", &[1], args, ctx)?),
         "string_join_arr" => Some(method_call(op_name, 0, "join", &[1], args, ctx)?),
-        "string_repeat_str" => Some(method_call(op_name, 0, "repeat", &[1], args, ctx)?),
 
         // --- Array operations ---
         "array_length_arr" => Some(JsExpr::Field {
@@ -632,28 +631,6 @@ fn lower_builtin_opt(
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
         "array_get_index_arr" => Some(method_call(op_name, 0, "indexOf", &[1], args, ctx)?),
         // --- Other ---
-        "to_number_unknown" | "to_number_str" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Var("Number".to_string())),
-            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
-        }),
-        "to_string_unknown" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Var("String".to_string())),
-            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
-        }),
-        "to_i32_f64" => Some(JsExpr::Binary {
-            op: BinOp::BitOr,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(JsExpr::Literal(
-                reincarnate_core::ir::value::Constant::Float(0.0),
-            )),
-        }),
-        "to_u32_f64" => Some(JsExpr::Binary {
-            op: BinOp::Ushr,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(JsExpr::Literal(
-                reincarnate_core::ir::value::Constant::Float(0.0),
-            )),
-        }),
 
         // variable_struct_exists_rt: (Unknown, String) -> Bool
         // emit as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
