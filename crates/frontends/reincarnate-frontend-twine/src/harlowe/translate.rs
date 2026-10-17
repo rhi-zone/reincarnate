@@ -223,6 +223,13 @@ impl TranslateCtx {
         self.fb.const_null()
     }
 
+    /// Record an IR-builder refusal (e.g. a branch whose argument count does not
+    /// match its target block) as the translation's error.
+    fn record_core_error(&mut self, e: reincarnate_core::error::CoreError) {
+        self.errors
+            .push(format!("in passage '{}': {e}", self.passage_name));
+    }
+
     /// `unhandled` for a macro call, with the source text of the call.
     fn unhandled_macro(&mut self, mac: &MacroNode, what: &str) -> ValueId {
         let snippet = source_context(&self.source, mac.span.start, mac.span.end);
@@ -996,12 +1003,8 @@ impl TranslateCtx {
             }
             ExprKind::TempVar(name) => {
                 let n = self.fb.const_string(name.as_str());
-                self.fb.system_call(
-                    "Harlowe.State",
-                    "check_temp_set",
-                    &[n, value],
-                    Type::Void,
-                );
+                self.fb
+                    .system_call("Harlowe.State", "check_temp_set", &[n, value], Type::Void);
                 let alloc = self.get_or_create_temp(name);
                 self.fb.store(alloc, value);
             }
@@ -1043,14 +1046,18 @@ impl TranslateCtx {
         let then_block = self.fb.create_block();
         let else_block = self.fb.create_block();
 
-        self.fb.br_if(cond, then_block, &[], else_block, &[]);
+        if let Err(e) = self.fb.br_if(cond, then_block, &[], else_block, &[]) {
+            self.record_core_error(e);
+        }
 
         // Then body (hook)
         self.fb.switch_to_block(then_block);
         if let Some(ref hook) = mac.hook {
             self.emit_content(hook);
         }
-        self.fb.br(merge_block, &[]);
+        if let Err(e) = self.fb.br(merge_block, &[]) {
+            self.record_core_error(e);
+        }
 
         // Else chain
         self.fb.switch_to_block(else_block);
@@ -1062,7 +1069,9 @@ impl TranslateCtx {
     fn emit_if_clauses(&mut self, clauses: &[IfClause], index: usize, merge_block: BlockId) {
         if index >= clauses.len() {
             // No else — just jump to merge
-            self.fb.br(merge_block, &[]);
+            if let Err(e) = self.fb.br(merge_block, &[]) {
+                self.record_core_error(e);
+            }
             return;
         }
 
@@ -1070,7 +1079,9 @@ impl TranslateCtx {
 
         if clause.kind == "else" {
             self.emit_content(&clause.body);
-            self.fb.br(merge_block, &[]);
+            if let Err(e) = self.fb.br(merge_block, &[]) {
+                self.record_core_error(e);
+            }
             return;
         }
 
@@ -1084,11 +1095,15 @@ impl TranslateCtx {
         let then_block = self.fb.create_block();
         let next_else = self.fb.create_block();
 
-        self.fb.br_if(cond, then_block, &[], next_else, &[]);
+        if let Err(e) = self.fb.br_if(cond, then_block, &[], next_else, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(then_block);
         self.emit_content(&clause.body);
-        self.fb.br(merge_block, &[]);
+        if let Err(e) = self.fb.br(merge_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(next_else);
         self.emit_if_clauses(clauses, index + 1, merge_block);
@@ -1354,7 +1369,9 @@ impl TranslateCtx {
             let cond = self.lower_expr(filter_expr);
             let body_block = self.fb.create_block();
             let skip_block = self.fb.create_block();
-            self.fb.br_if(cond, body_block, &[], skip_block, &[]);
+            if let Err(e) = self.fb.br_if(cond, body_block, &[], skip_block, &[]) {
+                self.record_core_error(e);
+            }
             self.fb.switch_to_block(skip_block);
             self.fb.ret(None);
             self.fb.switch_to_block(body_block);
@@ -1481,7 +1498,10 @@ impl TranslateCtx {
     fn lower_changer_arg(&mut self, name: &str, arg: &Expr) -> ValueId {
         match &arg.kind {
             ExprKind::ColorLiteral(color)
-                if matches!(name, "color" | "colour" | "textcolour" | "textcolor" | "background") =>
+                if matches!(
+                    name,
+                    "color" | "colour" | "textcolour" | "textcolor" | "background"
+                ) =>
             {
                 self.fb.const_string(color.as_str())
             }
@@ -1848,9 +1868,9 @@ impl TranslateCtx {
                 "colour `{color}` outside the argument of (text-colour:) or (background:): the \
                  runtime represents colours as strings"
             )),
-            ExprKind::TimeLiteral(secs) => self.unhandled(format!(
-                "time literal ({secs} seconds): it has no lowering"
-            )),
+            ExprKind::TimeLiteral(secs) => {
+                self.unhandled(format!("time literal ({secs} seconds): it has no lowering"))
+            }
             ExprKind::Ordinal(ord) => self.lower_ordinal(ord),
             ExprKind::Binary { op, left, right } => self.lower_binary(op, left, right),
             ExprKind::Unary { op, operand } => self.lower_unary(op, operand),
@@ -2047,11 +2067,15 @@ impl TranslateCtx {
         let merge_params = self.fb.add_block_params(merge_block, &[ty]);
         let merge_param = merge_params[0];
 
-        self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]);
+        if let Err(e) = self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(rhs_block);
         let rhs = self.lower_expr(right);
-        self.fb.br(merge_block, &[rhs]);
+        if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(merge_block);
         merge_param
@@ -2066,11 +2090,15 @@ impl TranslateCtx {
         let merge_params = self.fb.add_block_params(merge_block, &[ty]);
         let merge_param = merge_params[0];
 
-        self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]);
+        if let Err(e) = self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(rhs_block);
         let rhs = self.lower_expr(right);
-        self.fb.br(merge_block, &[rhs]);
+        if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(merge_block);
         merge_param
@@ -2177,13 +2205,7 @@ impl TranslateCtx {
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
                     name,
-                    "color"
-                        | "colour"
-                        | "background"
-                        | "font"
-                        | "opacity"
-                        | "css"
-                        | "transition"
+                    "color" | "colour" | "background" | "font" | "opacity" | "css" | "transition"
                 ) {
                     return self.unhandled(format!(
                         "changer value `({name}:)` (the runtime does not recognise this normalised name)"

@@ -540,14 +540,16 @@ mod tests {
     fn side_effects_kept() {
         // Pre-register a non-builtin function (not a core builtin) so we have a FuncId.
         let mut mb = ModuleBuilder::new("test");
-        let side_effect_fid = mb.register_runtime(
-            "side_effect",
-            FunctionSig {
-                params: vec![],
-                return_ty: Type::Void,
-                ..Default::default()
-            },
-        );
+        let side_effect_fid = mb
+            .register_runtime(
+                "side_effect",
+                FunctionSig {
+                    params: vec![],
+                    return_ty: Type::Void,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let sig = FunctionSig {
             params: vec![],
@@ -600,7 +602,7 @@ mod tests {
         let else_block = fb.create_block();
 
         let cond = fb.const_bool(true);
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // then_block returns 1
         fb.switch_to_block(then_block);
@@ -818,13 +820,13 @@ mod tests {
             let then_b = fb.create_block();
             let else_b = fb.create_block();
             let (merge, merge_params) = fb.create_block_with_params(&[Type::Int(64)]);
-            fb.br_if(cond, then_b, &[], else_b, &[]);
+            fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
             fb.switch_to_block(then_b);
-            fb.br(merge, &[current_val]);
+            fb.br(merge, &[current_val]).unwrap();
 
             fb.switch_to_block(else_b);
-            fb.br(merge, &[current_val]);
+            fb.br(merge, &[current_val]).unwrap();
 
             fb.switch_to_block(merge);
             current_val = merge_params[0];

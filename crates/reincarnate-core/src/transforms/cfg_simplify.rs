@@ -874,11 +874,11 @@ mod tests {
         let block_c = fb.create_block();
 
         // entry → B
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
 
         // B → C (empty forwarder)
         fb.switch_to_block(block_b);
-        fb.br(block_c, &[]);
+        fb.br(block_c, &[]).unwrap();
 
         // C returns
         fb.switch_to_block(block_c);
@@ -915,11 +915,11 @@ mod tests {
 
         // entry: const 42, br B(42)
         let val = fb.const_int(42, 64);
-        fb.br(block_b, &[val]);
+        fb.br(block_b, &[val]).unwrap();
 
         // B(p0): br C(p0) — identity forwarding
         fb.switch_to_block(block_b);
-        fb.br(block_c, &[b_params[0]]);
+        fb.br(block_c, &[b_params[0]]).unwrap();
 
         // C(p0): return p0
         fb.switch_to_block(block_c);
@@ -954,11 +954,11 @@ mod tests {
         // entry: br B(10, 20)
         let v10 = fb.const_int(10, 64);
         let v20 = fb.const_int(20, 64);
-        fb.br(block_b, &[v10, v20]);
+        fb.br(block_b, &[v10, v20]).unwrap();
 
         // B(p0, p1): br C(p1, p0) — swapped
         fb.switch_to_block(block_b);
-        fb.br(block_c, &[b_params[1], b_params[0]]);
+        fb.br(block_c, &[b_params[1], b_params[0]]).unwrap();
 
         // C(p0, p1): return p0
         fb.switch_to_block(block_c);
@@ -989,7 +989,7 @@ mod tests {
         let block_b = fb.create_block();
 
         // entry: br B()
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
 
         // B: const 42, return 42
         fb.switch_to_block(block_b);
@@ -1031,7 +1031,7 @@ mod tests {
 
         // Entry just branches to B (making entry an "empty" forwarder).
         // But entry should never be forwarded through since it's the entry block.
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
 
         fb.switch_to_block(block_b);
         fb.ret(None);
@@ -1060,11 +1060,11 @@ mod tests {
         let loop_block = fb.create_block();
 
         // entry → loop_block
-        fb.br(loop_block, &[]);
+        fb.br(loop_block, &[]).unwrap();
 
         // loop_block → loop_block (infinite loop)
         fb.switch_to_block(loop_block);
-        fb.br(loop_block, &[]);
+        fb.br(loop_block, &[]).unwrap();
 
         let func = apply_cfg_simplify(fb.build());
 
@@ -1102,11 +1102,11 @@ mod tests {
         let cond = fb.const_bool(true);
 
         // entry branches to both A and B.
-        fb.br_if(cond, block_a, &[], block_b, &[]);
+        fb.br_if(cond, block_a, &[], block_b, &[]).unwrap();
 
         // A → B (empty forwarder)
         fb.switch_to_block(block_a);
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
 
         // B: return
         fb.switch_to_block(block_b);
@@ -1139,15 +1139,15 @@ mod tests {
         let block_d = fb.create_block();
 
         // entry → B
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
 
         // B → C (empty)
         fb.switch_to_block(block_b);
-        fb.br(block_c, &[]);
+        fb.br(block_c, &[]).unwrap();
 
         // C → D (empty)
         fb.switch_to_block(block_c);
-        fb.br(block_d, &[]);
+        fb.br(block_d, &[]).unwrap();
 
         // D returns
         fb.switch_to_block(block_d);
@@ -1185,15 +1185,15 @@ mod tests {
         // entry: const 42, br_if → then / else
         let val = fb.const_int(42, 64);
         let cond = fb.const_bool(true);
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // then → merge(val)
         fb.switch_to_block(then_block);
-        fb.br(merge, &[val]);
+        fb.br(merge, &[val]).unwrap();
 
         // else → merge(val)  — same value as then
         fb.switch_to_block(else_block);
-        fb.br(merge, &[val]);
+        fb.br(merge, &[val]).unwrap();
 
         // merge(p0): return p0
         fb.switch_to_block(merge);
@@ -1226,13 +1226,13 @@ mod tests {
         let val_a = fb.const_int(1, 64);
         let val_b = fb.const_int(2, 64);
         let cond = fb.const_bool(true);
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
-        fb.br(merge, &[val_a]);
+        fb.br(merge, &[val_a]).unwrap();
 
         fb.switch_to_block(else_block);
-        fb.br(merge, &[val_b]);
+        fb.br(merge, &[val_b]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));
@@ -1275,15 +1275,15 @@ mod tests {
         let diff_then = fb.const_int(20, 64);
         let diff_else = fb.const_int(21, 64);
         let cond = fb.const_bool(true);
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         // then → merge(shared_a, diff_then, shared_c)
         fb.switch_to_block(then_block);
-        fb.br(merge, &[shared_a, diff_then, shared_c]);
+        fb.br(merge, &[shared_a, diff_then, shared_c]).unwrap();
 
         // else → merge(shared_a, diff_else, shared_c)
         fb.switch_to_block(else_block);
-        fb.br(merge, &[shared_a, diff_else, shared_c]);
+        fb.br(merge, &[shared_a, diff_else, shared_c]).unwrap();
 
         // merge(p0, p1, p2): return p1
         fb.switch_to_block(merge);
@@ -1322,7 +1322,7 @@ mod tests {
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Int(64)]);
 
         // BrIf cond → merge(val), merge(val)
-        fb.br_if(cond, merge, &[val], merge, &[val]);
+        fb.br_if(cond, merge, &[val], merge, &[val]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));
@@ -1361,7 +1361,7 @@ mod tests {
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Int(64)]);
 
         // BrIf cond → merge(a), merge(b)
-        fb.br_if(cond, merge, &[a], merge, &[b]);
+        fb.br_if(cond, merge, &[a], merge, &[b]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));
@@ -1416,7 +1416,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
         let block_b = fb.create_block();
-        fb.br(block_b, &[]);
+        fb.br(block_b, &[]).unwrap();
         fb.switch_to_block(block_b);
         fb.ret(None);
         assert_idempotent(&CfgSimplify, fb.build());
@@ -1436,7 +1436,7 @@ mod tests {
         let block_a = fb.create_block();
         let block_b = fb.create_block();
 
-        fb.br_if(cond, block_a, &[], block_b, &[]);
+        fb.br_if(cond, block_a, &[], block_b, &[]).unwrap();
 
         fb.switch_to_block(block_a);
         fb.ret(None);
@@ -1469,11 +1469,11 @@ mod tests {
         let c = fb.create_block();
         let d = fb.create_block();
 
-        fb.br(b, &[]);
+        fb.br(b, &[]).unwrap();
         fb.switch_to_block(b);
-        fb.br(c, &[]);
+        fb.br(c, &[]).unwrap();
         fb.switch_to_block(c);
-        fb.br(d, &[]);
+        fb.br(d, &[]).unwrap();
         fb.switch_to_block(d);
         fb.ret(None);
 
@@ -1531,17 +1531,17 @@ mod tests {
         let else_b = fb.create_block();
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Bool]);
 
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         // then_b: Const(false), Br(merge, false_1)
         fb.switch_to_block(then_b);
         let false_1 = fb.const_bool(false);
-        fb.br(merge, &[false_1]);
+        fb.br(merge, &[false_1]).unwrap();
 
         // else_b: Const(false), Br(merge, false_2) — different ValueId, same constant
         fb.switch_to_block(else_b);
         let false_2 = fb.const_bool(false);
-        fb.br(merge, &[false_2]);
+        fb.br(merge, &[false_2]).unwrap();
 
         // merge(p0): return p0
         fb.switch_to_block(merge);
@@ -1603,13 +1603,13 @@ mod tests {
         let then_b = fb.create_block();
         let else_b = fb.create_block();
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Float(64)]);
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
         fb.switch_to_block(then_b);
         let pos = fb.const_float(0.0);
-        fb.br(merge, &[pos]);
+        fb.br(merge, &[pos]).unwrap();
         fb.switch_to_block(else_b);
         let neg = fb.const_float(-0.0);
-        fb.br(merge, &[neg]);
+        fb.br(merge, &[neg]).unwrap();
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));
 
@@ -1635,16 +1635,16 @@ mod tests {
         let b = fb.create_block();
         let x = fb.create_block();
         let (c, c_params) = fb.create_block_with_params(&[Type::Int(64)]);
-        fb.br_if(cond, a, &[], x, &[]);
+        fb.br_if(cond, a, &[], x, &[]).unwrap();
         // A: empty, no params → B
         fb.switch_to_block(a);
-        fb.br(b, &[]);
+        fb.br(b, &[]).unwrap();
         // B: empty, no params → C(k1)
         fb.switch_to_block(b);
-        fb.br(c, &[k1]);
+        fb.br(c, &[k1]).unwrap();
         // X → C(k2) (keeps C's param non-trivial)
         fb.switch_to_block(x);
-        fb.br(c, &[k2]);
+        fb.br(c, &[k2]).unwrap();
         fb.switch_to_block(c);
         fb.ret(Some(c_params[0]));
 
@@ -1713,15 +1713,15 @@ mod tests {
         // Define both constants in entry so then_b/else_b can be pure forwarders.
         let false_1 = fb.const_bool(false);
         let false_2 = fb.const_bool(false);
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         // then_b: single Br — forwardable
         fb.switch_to_block(then_b);
-        fb.br(merge, &[false_1]);
+        fb.br(merge, &[false_1]).unwrap();
 
         // else_b: single Br — forwardable
         fb.switch_to_block(else_b);
-        fb.br(merge, &[false_2]);
+        fb.br(merge, &[false_2]).unwrap();
 
         // merge(p0): return p0
         fb.switch_to_block(merge);
@@ -1779,10 +1779,10 @@ mod tests {
             blocks.push(fb.create_block());
         }
 
-        fb.br(blocks[0], &[]);
+        fb.br(blocks[0], &[]).unwrap();
         for i in 0..19 {
             fb.switch_to_block(blocks[i]);
-            fb.br(blocks[i + 1], &[]);
+            fb.br(blocks[i + 1], &[]).unwrap();
         }
         fb.switch_to_block(blocks[19]);
         fb.ret(None);
@@ -1811,13 +1811,13 @@ mod tests {
 
         let a = fb.const_int(42, 64);
         let b = fb.const_int(99, 64);
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         fb.switch_to_block(then_b);
-        fb.br(merge, &[a]);
+        fb.br(merge, &[a]).unwrap();
 
         fb.switch_to_block(else_b);
-        fb.br(merge, &[b]);
+        fb.br(merge, &[b]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));
@@ -1847,13 +1847,13 @@ mod tests {
 
         let a = fb.const_int(10, 64);
         let b = fb.const_int(20, 64);
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         fb.switch_to_block(then_b);
-        fb.br(merge, &[a]);
+        fb.br(merge, &[a]).unwrap();
 
         fb.switch_to_block(else_b);
-        fb.br(merge, &[b]);
+        fb.br(merge, &[b]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(Some(merge_params[0]));

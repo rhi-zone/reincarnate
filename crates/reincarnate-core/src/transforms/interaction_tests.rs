@@ -120,10 +120,10 @@ fn cfg_simplify_then_mem2reg() {
     // Create an empty forwarding block.
     let mid = fb.create_block();
     let exit = fb.create_block();
-    fb.br(mid, &[]);
+    fb.br(mid, &[]).unwrap();
 
     fb.switch_to_block(mid);
-    fb.br(exit, &[]);
+    fb.br(exit, &[]).unwrap();
 
     fb.switch_to_block(exit);
     let loaded = fb.load(ptr, Type::Int(64));
@@ -171,17 +171,17 @@ fn full_pipeline_well_formed() {
     let else_b = fb.create_block();
     let merge = fb.create_block();
 
-    fb.br_if(cond, then_b, &[], else_b, &[]);
+    fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
     fb.switch_to_block(then_b);
     let val_t = fb.const_float(1.0);
     fb.store(ptr, val_t);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
 
     fb.switch_to_block(else_b);
     let val_f = fb.const_float(0.0);
     fb.store(ptr, val_f);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
 
     fb.switch_to_block(merge);
     let loaded = fb.load(ptr, Type::Float(64));
@@ -193,7 +193,7 @@ fn full_pipeline_well_formed() {
     let module = mb.build();
 
     let config = PassConfig::default();
-    let pipeline = super::build_pipeline(&config);
+    let pipeline = super::build_pipeline(&config).unwrap();
     let result = pipeline.run(module).unwrap();
 
     let func = &result.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
@@ -213,7 +213,7 @@ fn full_pipeline_idempotent() {
     let then_b = fb.create_block();
     let else_b = fb.create_block();
 
-    fb.br_if(cond, then_b, &[], else_b, &[]);
+    fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
     fb.switch_to_block(then_b);
     let one = fb.const_int(1, 64);
@@ -232,14 +232,14 @@ fn full_pipeline_idempotent() {
     let config = PassConfig::default();
 
     // First run.
-    let pipeline1 = super::build_pipeline(&config);
+    let pipeline1 = super::build_pipeline(&config).unwrap();
     let result1 = pipeline1.run(module).unwrap();
     let func1 = &result1.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
     assert_well_formed(func1);
     let printed1 = format!("{func1}");
 
     // Second run on the already-optimized module.
-    let pipeline2 = super::build_pipeline(&config);
+    let pipeline2 = super::build_pipeline(&config).unwrap();
     let result2 = pipeline2.run(result1).unwrap();
     let func2 = &result2.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
     assert_well_formed(func2);

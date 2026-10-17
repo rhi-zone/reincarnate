@@ -125,7 +125,7 @@ impl Frontend for GameMakerFrontend {
         // Register GML syscall intrinsics as plain runtime functions.
         // Functions this frontend declares as lowered by the backend; see `refuse`.
         let mut backend_lowered: HashSet<FuncId> =
-            register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone())
+            register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone())?
                 .into_iter()
                 .collect();
 
@@ -162,7 +162,7 @@ impl Frontend for GameMakerFrontend {
                     return_ty: Type::Instance(gml_object_id),
                     ..Default::default()
                 },
-            ));
+            )?);
         }
 
         // Pre-register user function stubs so their FuncIds exist before translation.
@@ -288,7 +288,7 @@ impl Frontend for GameMakerFrontend {
                 .map(|name| (name.clone(), mb.intern_type(name)))
                 .collect();
             let gml_object_id = mb.intern_type("GMLObject");
-            ensure_gml_object_struct(&mut mb);
+            ensure_gml_object_struct(&mut mb)?;
             instance_types.insert("GMLObject".to_string(), gml_object_id);
 
             let obj_name_set: HashSet<&str> = obj_names.iter().map(String::as_str).collect();
@@ -407,7 +407,7 @@ impl Frontend for GameMakerFrontend {
         // lowered directly by the TypeScript backend's `lower_builtin_opt`.
         // They must be registered before `register_runtime_bodies` so that
         // IR body builders can call them via `try_call_named`.
-        backend_lowered.extend(register_gml_backend_primitives(&mut module));
+        backend_lowered.extend(register_gml_backend_primitives(&mut module)?);
 
         // Attach IR bodies to closed-form math runtime stubs.  The stubs were
         // registered above by the builtins_generated loop; these bodies replace
@@ -436,7 +436,7 @@ impl Frontend for GameMakerFrontend {
 /// is empty (name is registered by `intern_type` before fields are written).
 /// `ModuleBuilder::add_struct` already handles idempotency by checking `fields.is_empty()`,
 /// so calling it unconditionally is safe and ensures fields are always populated.
-fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
+fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
     mb.intern_type("GMLObject");
     mb.add_struct(StructDef {
         name: "GMLObject".to_string(),
@@ -674,7 +674,8 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) {
             },
         ],
         visibility: reincarnate_core::ir::func::Visibility::Public,
-    });
+    })?;
+    Ok(())
 }
 
 /// Translate scripts from SCPT chunk.
@@ -717,7 +718,7 @@ fn translate_scripts(
     // GMLObject is the runtime base class for all GML instances; it is not an
     // OBJT entry, so it must be interned explicitly.
     let gml_object_id = mb.intern_type("GMLObject");
-    ensure_gml_object_struct(mb);
+    ensure_gml_object_struct(mb)?;
     instance_types.insert("GMLObject".to_string(), gml_object_id);
 
     // Borrowed lookup set for extract_script_owner — owner strings extracted
@@ -898,7 +899,7 @@ fn translate_global_inits(
         .map(|name| (name.clone(), mb.intern_type(name)))
         .collect();
     let gml_object_id = mb.intern_type("GMLObject");
-    ensure_gml_object_struct(mb);
+    ensure_gml_object_struct(mb)?;
     instance_types.insert("GMLObject".to_string(), gml_object_id);
 
     let mut count = 0;
@@ -1447,7 +1448,7 @@ fn build_asset_ref_names(dw: &DataWin, source: &Path) -> Result<HashMap<u32, Str
 /// so the parameter is injected once per function, not once per spelling.
 fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(), CoreError> {
     for (name, sig, aliases) in builtins_generated::gml_builtins() {
-        let fid = mb.register_runtime(name.to_string(), sig);
+        let fid = mb.register_runtime(name.to_string(), sig)?;
         for alias in aliases {
             mb.module_mut().register_alias(*alias, fid)?;
         }
@@ -1564,7 +1565,7 @@ fn add_extension_stubs(
 /// to native constructs (e.g. regex method calls, index expressions).  They
 /// must exist in the runtime registry so that IR body builders can reference
 /// them via `try_call_named`.
-fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
+fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, CoreError> {
     let before = runtime_fids(module);
     // string_digits_rt: (String) -> String
     // Emitted as: str.replace(/\D/g, "")
@@ -1575,7 +1576,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::String,
             ..Default::default()
         },
-    );
+    )?;
     // string_letters_rt: (String) -> String
     // Emitted as: str.replace(/[^a-zA-Z]/g, "")
     module.register_runtime(
@@ -1585,7 +1586,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::String,
             ..Default::default()
         },
-    );
+    )?;
     // variable_struct_exists_rt: (Value, String) -> Bool
     // Emitted as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
     module.register_runtime(
@@ -1595,7 +1596,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Bool,
             ..Default::default()
         },
-    );
+    )?;
     // variable_struct_get_rt: (Value, String) -> Value
     // Emitted as: struct != null ? struct[name] : undefined
     module.register_runtime(
@@ -1605,7 +1606,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Value,
             ..Default::default()
         },
-    );
+    )?;
     // variable_struct_names_count_rt: (Value) -> Float64
     // Emitted as: struct != null ? Object.keys(struct).length : 0
     module.register_runtime(
@@ -1615,7 +1616,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Float(64),
             ..Default::default()
         },
-    );
+    )?;
     // variable_struct_get_names_rt: (Value) -> Array<String>
     // Emitted as: struct != null ? Object.keys(struct) : []
     module.register_runtime(
@@ -1625,7 +1626,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Array(Box::new(Type::String)),
             ..Default::default()
         },
-    );
+    )?;
     // variable_struct_set_rt: (Value, String, Value) -> Void
     // Emitted as: struct[name] = val
     module.register_runtime(
@@ -1635,7 +1636,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // _typeof: (Value) -> String
     // GML typeof() — implemented by the runtime.
     module.register_runtime(
@@ -1645,7 +1646,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::String,
             ..Default::default()
         },
-    );
+    )?;
     // pass() -> Void  — GML no-op used as a placeholder call.
     module.register_runtime(
         "pass",
@@ -1654,7 +1655,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // __try_hook__(begin: f64, end: f64) -> Void  — GML try/catch instrumentation no-op.
     module.register_runtime(
         "__try_hook__",
@@ -1663,7 +1664,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // __try_unhook__() -> Void  — GML try/catch instrumentation no-op.
     module.register_runtime(
         "__try_unhook__",
@@ -1672,7 +1673,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // approach(value: f64, target: f64, amount: f64) -> f64
     // GML approach() — moves value toward target by at most amount.
     module.register_runtime(
@@ -1682,7 +1683,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Float(64),
             ..Default::default()
         },
-    );
+    )?;
     // array_pop_arr(arr) -> Value  — emitted as arr.pop()
     module.register_runtime(
         "array_pop_arr",
@@ -1691,7 +1692,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Value,
             ..Default::default()
         },
-    );
+    )?;
     // array_delete_arr(arr, index, count) -> Void  — emitted as arr.splice(index, count)
     module.register_runtime(
         "array_delete_arr",
@@ -1704,7 +1705,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // array_insert_arr(arr, index, val) -> Void  — emitted as arr.splice(index, 0, val)
     module.register_runtime(
         "array_insert_arr",
@@ -1717,7 +1718,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // array_resize_arr(arr, newSize) -> Void  — emitted as arr.length = newSize
     module.register_runtime(
         "array_resize_arr",
@@ -1726,7 +1727,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
+    )?;
     // array_get_index_arr(arr, value) -> Float64  — emitted as arr.indexOf(value)
     module.register_runtime(
         "array_get_index_arr",
@@ -1735,7 +1736,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Float(64),
             ..Default::default()
         },
-    );
+    )?;
     // array_sort_arr(arr, ascending) -> Void  — emitted as arr.sort(comparator)
     module.register_runtime(
         "array_sort_arr",
@@ -1744,8 +1745,8 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
             return_ty: Type::Void,
             ..Default::default()
         },
-    );
-    newly_registered(module, &before)
+    )?;
+    Ok(newly_registered(module, &before))
 }
 
 /// Register all GML syscall intrinsics on the module as plain runtime functions.
@@ -1754,7 +1755,10 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
 /// lowering pass emits plain `Expr::Call` nodes.  The TS backend rewrite pass
 /// (`rewrites/gamemaker.rs`) then matches on the full dotted call name
 /// (e.g. `"GameMaker.Instance.getField"`) to produce native JS constructs.
-pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) -> Vec<FuncId> {
+pub(crate) fn register_gml_syscall_intrinsics(
+    module: &mut Module,
+    rt_ty: Type,
+) -> Result<Vec<FuncId>, CoreError> {
     let before = runtime_fids(module);
     // Getter sig: _rt as param 0 (explicit runtime handle).
     let getter = FunctionSig {
@@ -1769,25 +1773,25 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
     };
 
     // GameMaker.Instance field accessors.
-    module.register_runtime("GameMaker.Instance.getField", getter.clone());
-    module.register_runtime("GameMaker.Instance.setField", setter.clone());
+    module.register_runtime("GameMaker.Instance.getField", getter.clone())?;
+    module.register_runtime("GameMaker.Instance.setField", setter.clone())?;
 
     // GameMaker.Instance cross-object field accessors.
-    module.register_runtime("GameMaker.Instance.getOn", getter.clone());
-    module.register_runtime("GameMaker.Instance.setOn", setter.clone());
+    module.register_runtime("GameMaker.Instance.getOn", getter.clone())?;
+    module.register_runtime("GameMaker.Instance.setOn", setter.clone())?;
 
     // GameMaker.Instance other/all accessors.
-    module.register_runtime("GameMaker.Instance.getOther", getter.clone());
-    module.register_runtime("GameMaker.Instance.setOther", setter.clone());
-    module.register_runtime("GameMaker.Instance.getAll", getter.clone());
-    module.register_runtime("GameMaker.Instance.setAll", setter.clone());
+    module.register_runtime("GameMaker.Instance.getOther", getter.clone())?;
+    module.register_runtime("GameMaker.Instance.setOther", setter.clone())?;
+    module.register_runtime("GameMaker.Instance.getAll", getter.clone())?;
+    module.register_runtime("GameMaker.Instance.setAll", setter.clone())?;
 
     // GameMaker.Instance.withInstances — callback return type varies.
-    module.register_runtime("GameMaker.Instance.withInstances", getter.clone());
+    module.register_runtime("GameMaker.Instance.withInstances", getter.clone())?;
 
     // getInstances — returns snapshot of all active instances. Registered under the bare
     // name so the stateful-call rewrite emits `this._rt.getInstances()` directly.
-    module.register_runtime("getInstances", getter.clone());
+    module.register_runtime("getInstances", getter.clone())?;
     // getInstancesOf — returns snapshot of all active instances of a given class.
     // Takes 1 param (the class reference) and returns an array of instances.
     module.register_runtime(
@@ -1797,12 +1801,12 @@ pub(crate) fn register_gml_syscall_intrinsics(module: &mut Module, rt_ty: Type) 
             return_ty: Type::Value,
             ..Default::default()
         },
-    );
+    )?;
 
     // GameMaker.Global get/set.
-    module.register_runtime("GameMaker.Global.get", getter);
-    module.register_runtime("GameMaker.Global.set", setter);
-    newly_registered(module, &before)
+    module.register_runtime("GameMaker.Global.get", getter)?;
+    module.register_runtime("GameMaker.Global.set", setter)?;
+    Ok(newly_registered(module, &before))
 }
 
 fn runtime_fids(module: &Module) -> HashSet<FuncId> {

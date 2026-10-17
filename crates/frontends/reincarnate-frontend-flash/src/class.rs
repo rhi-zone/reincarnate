@@ -670,7 +670,9 @@ pub fn translate_abc_to_module(
         if document_class == Some(dotted_name(&info.namespace, &info.name).as_str()) {
             entry_class_found = true;
         }
-        let type_id = mb.add_struct(info.struct_def);
+        let type_id = mb
+            .add_struct(info.struct_def)
+            .map_err(|e| format!("class #{i}: {e}"))?;
 
         let mut method_ids = Vec::new();
         for func in info.functions {
@@ -693,7 +695,8 @@ pub fn translate_abc_to_module(
             // An AVM2 slot defaults to its type's default (NaN, null, undefined),
             // not to zero; every slot's initial value is explicit instead.
             zero_initialized: false,
-        });
+        })
+        .map_err(|e| format!("class #{i}: {e}"))?;
     }
 
     // A script initializer runs class setup and package-level variable

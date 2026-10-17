@@ -130,7 +130,8 @@ pub(crate) mod tests {
     #[test]
     fn bodyless_call_is_refused_by_name() {
         let mut mb = ModuleBuilder::new("t");
-        mb.register_runtime("round".to_string(), void_sig());
+        mb.register_runtime("round".to_string(), void_sig())
+            .unwrap();
         add_caller(&mut mb, "user", &["round"]);
         let err = refuse_unimplemented_runtime_calls(&mb.build(), &HashSet::new(), src())
             .unwrap_err()
@@ -141,7 +142,8 @@ pub(crate) mod tests {
     #[test]
     fn uncalled_bodyless_function_is_accepted() {
         let mut mb = ModuleBuilder::new("t");
-        mb.register_runtime("round".to_string(), void_sig());
+        mb.register_runtime("round".to_string(), void_sig())
+            .unwrap();
         add_caller(&mut mb, "user", &[]);
         refuse_unimplemented_runtime_calls(&mb.build(), &HashSet::new(), src()).unwrap();
     }
@@ -149,8 +151,10 @@ pub(crate) mod tests {
     #[test]
     fn every_unimplemented_callee_is_named() {
         let mut mb = ModuleBuilder::new("t");
-        mb.register_runtime("round".to_string(), void_sig());
-        mb.register_runtime("string_pos".to_string(), void_sig());
+        mb.register_runtime("round".to_string(), void_sig())
+            .unwrap();
+        mb.register_runtime("string_pos".to_string(), void_sig())
+            .unwrap();
         add_caller(&mut mb, "user", &["round", "string_pos"]);
         let err = refuse_unimplemented_runtime_calls(&mb.build(), &HashSet::new(), src())
             .unwrap_err()
@@ -166,13 +170,17 @@ pub(crate) mod tests {
             Type::Instance(id) => *id,
             _ => unreachable!(),
         });
-        mb.register_runtime("with_body".to_string(), void_sig());
+        mb.register_runtime("with_body".to_string(), void_sig())
+            .unwrap();
         let stateful = FunctionSig {
             params: vec![rt_ty],
             ..Default::default()
         };
-        mb.register_runtime("stateful".to_string(), stateful);
-        let declared = mb.register_runtime("declared".to_string(), void_sig());
+        mb.register_runtime("stateful".to_string(), stateful)
+            .unwrap();
+        let declared = mb
+            .register_runtime("declared".to_string(), void_sig())
+            .unwrap();
         mb.module_mut()
             .attach_runtime_body("with_body", &[], Type::Void, |b| {
                 b.ret(None);
@@ -194,8 +202,9 @@ pub(crate) mod tests {
     #[test]
     fn bodyless_call_inside_a_called_runtime_body_is_refused() {
         let mut mb = ModuleBuilder::new("t");
-        mb.register_runtime("gone".to_string(), void_sig());
-        mb.register_runtime("with_body".to_string(), void_sig());
+        mb.register_runtime("gone".to_string(), void_sig()).unwrap();
+        mb.register_runtime("with_body".to_string(), void_sig())
+            .unwrap();
         let registry = mb.runtime_registry().clone();
         mb.module_mut()
             .attach_runtime_body("with_body", &[], Type::Void, |b| {
@@ -220,10 +229,11 @@ pub(crate) mod tests {
         crate::register_gml_builtins(&mut mb, rt_type_id).unwrap();
         let mut declared: HashSet<FuncId> =
             crate::register_gml_syscall_intrinsics(mb.module_mut(), rt_ty)
+                .unwrap()
                 .into_iter()
                 .collect();
         let mut module = mb.build();
-        declared.extend(crate::register_gml_backend_primitives(&mut module));
+        declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
         crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();
         (module, declared)
     }

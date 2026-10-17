@@ -575,7 +575,7 @@ fn translate_control_flow_op(
                 let (target_off, target) = resolve_branch_target(inst, offset, block_map)?;
                 let depth = block_entry_depths.get(&target_off).copied().unwrap_or(0);
                 let args = get_branch_args(stack, depth);
-                fb.br(target, &args);
+                fb.br(target, &args).map_err(|e| e.to_string())?;
                 *terminated = true;
             }
         }
@@ -691,7 +691,8 @@ fn translate_conditional_branch(
                     stack,
                     block_entry_depths.get(&else_off).copied().unwrap_or(0),
                 );
-                fb.br_if(cond, then_blk, &then_args, else_blk, &else_args);
+                fb.br_if(cond, then_blk, &then_args, else_blk, &else_args)
+                    .map_err(|e| e.to_string())?;
             }
             (Some((off, blk)), None) => {
                 let ret_blk = fb.create_block();
@@ -701,7 +702,8 @@ fn translate_conditional_branch(
                     &get_branch_args(stack, block_entry_depths.get(&off).copied().unwrap_or(0)),
                     ret_blk,
                     &[],
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 fb.switch_to_block(ret_blk);
                 fb.ret(None);
             }
@@ -713,7 +715,8 @@ fn translate_conditional_branch(
                     &[],
                     blk,
                     &get_branch_args(stack, block_entry_depths.get(&off).copied().unwrap_or(0)),
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 fb.switch_to_block(ret_blk);
                 fb.ret(None);
             }
@@ -1266,7 +1269,7 @@ fn translate_env_op(
                 .copied()
                 .unwrap_or(0);
             let args = get_branch_args(stack, depth);
-            fb.br(fall_block, &args);
+            fb.br(fall_block, &args).map_err(|e| e.to_string())?;
             *terminated = true;
             Ok(())
         }

@@ -127,19 +127,6 @@ impl<'a> TypeInterner<'a> {
         self.type_names.get(name).copied()
     }
 
-    /// Look up the name of an already-interned TypeId.
-    ///
-    /// Reads from the `NameTable` type_names, which is the authoritative source.
-    ///
-    /// # Panics
-    /// Panics if the TypeId has no name.
-    pub fn name_of(&self, id: TypeId) -> &str {
-        self.name_table_type_names
-            .get(id)
-            .and_then(|n| n.as_deref())
-            .expect("TypeId has no name in NameTable")
-    }
-
     /// Check if a TypeId exists (is a valid interned id).
     pub fn contains_id(&self, id: TypeId) -> bool {
         self.types.get(id).is_some()
@@ -225,52 +212,11 @@ impl TypeDecl {
         }
     }
 
-    /// Set the namespace on an Object TypeDecl.
-    ///
-    /// # Panics
-    /// Panics if this TypeDecl is not an Object.
-    pub fn set_namespace(&mut self, ns: Vec<String>) {
-        match self {
-            TypeDecl::Object { namespace, .. } => *namespace = ns,
-            TypeDecl::Enum { .. } => panic!("TypeDecl::Enum has no namespace"),
-        }
-    }
-
-    /// Set the visibility on an Object TypeDecl.
-    ///
-    /// # Panics
-    /// Panics if this TypeDecl is not an Object.
-    pub fn set_visibility(&mut self, vis: Visibility) {
-        match self {
-            TypeDecl::Object { visibility, .. } => *visibility = vis,
-            TypeDecl::Enum { .. } => panic!("TypeDecl::Enum has no visibility"),
-        }
-    }
-
-    /// Return the name of this type declaration, panicking if unnamed.
-    ///
-    /// # Panics
-    /// Panics if this TypeDecl has no name.
-    pub fn name_expect(&self) -> &str {
-        self.name().expect("TypeDecl has no name")
-    }
-
     /// Return the fields of an Object TypeDecl, or an empty slice for enums.
     pub fn fields(&self) -> &[FieldDef] {
         match self {
             TypeDecl::Object { fields, .. } => fields,
             TypeDecl::Enum { .. } => &[],
-        }
-    }
-
-    /// Return a mutable reference to the fields of an Object TypeDecl.
-    ///
-    /// # Panics
-    /// Panics if this TypeDecl is not an Object.
-    pub fn fields_mut(&mut self) -> &mut Vec<FieldDef> {
-        match self {
-            TypeDecl::Object { fields, .. } => fields,
-            TypeDecl::Enum { .. } => panic!("TypeDecl::Enum has no fields"),
         }
     }
 }
@@ -574,14 +520,6 @@ impl Module {
         self.name_table.type_name(id)
     }
 
-    /// Look up the name of a type by its `TypeId`.
-    ///
-    /// # Panics
-    /// Panics if the `TypeId` is not in the type arena or the TypeDecl has no name.
-    pub fn type_name(&self, id: TypeId) -> &str {
-        self.name_table.type_name_expect(id)
-    }
-
     /// Find a `TypeId` by name without creating a new entry.
     pub fn find_type(&self, name: &str) -> Option<TypeId> {
         self.type_names.get(name).copied()
@@ -609,19 +547,18 @@ impl Module {
     ///
     /// Breakdown: 5 arith ops (f64) = 5, add_i32 = 1, concat_str = 1,
     /// neg_f64 = 1, not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 18.
-    /// Math single-arg f64 = 16, math binary f64 = 5 → 39, string ops = 2
-    /// (string_split_str, string_repeat_str), array ops = 3
-    /// (array_length_arr, array_contains_arr, string_join_arr) → 44,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 49.
+    /// Math single-arg f64 = 16, math binary f64 = 5 → 39, string ops = 1
+    /// (string_split_str), array ops = 3
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 43.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// select = 1 (select) → 50.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 56.
+    /// select = 1 (select) → 44.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 50.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 56;
+    pub const NUM_CORE_BUILTINS: u32 = 50;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -674,7 +611,7 @@ impl Module {
         };
         let f64t = Type::Float(64);
         let reg = |m: &mut Self, name: &str, sig: FunctionSig| -> FuncId {
-            let fid = m.register_runtime(name, sig);
+            let fid = m.push_runtime_stub(name, sig);
             m.core_builtin_fids.insert(fid);
             fid
         };
@@ -719,18 +656,18 @@ impl Module {
             "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "exp", "ln", "log2", "log10",
             "abs", "floor", "ceil", "trunc", "sign",
         ] {
-            let fid = self.register_runtime(format!("{op}_f64"), un(Type::Float(64)));
+            let fid = self.push_runtime_stub(format!("{op}_f64"), un(Type::Float(64)));
             self.core_builtin_fids.insert(fid);
         }
 
         // Math: two-argument (f64, f64) → f64.
         for op in &["atan2", "pow", "hypot", "min", "max"] {
-            let fid = self.register_runtime(format!("{op}_f64"), bin(Type::Float(64)));
+            let fid = self.push_runtime_stub(format!("{op}_f64"), bin(Type::Float(64)));
             self.core_builtin_fids.insert(fid);
         }
 
         // string_split: (String, String) -> Array(String)  [s, sep]
-        let fid = self.register_runtime(
+        let fid = self.push_runtime_stub(
             "string_split_str",
             FunctionSig {
                 params: vec![Type::String, Type::String],
@@ -739,18 +676,8 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // string_repeat: (String, Float(64)) -> String
-        let fid = self.register_runtime(
-            "string_repeat_str",
-            FunctionSig {
-                params: vec![Type::String, Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
         // array_length: (Array(Value)) -> Float(64)
-        let fid = self.register_runtime(
+        let fid = self.push_runtime_stub(
             "array_length_arr",
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::Value))],
@@ -760,7 +687,7 @@ impl Module {
         );
         self.core_builtin_fids.insert(fid);
         // array_contains: (Array(Value), Value) -> Bool
-        let fid = self.register_runtime(
+        let fid = self.push_runtime_stub(
             "array_contains_arr",
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::Value)), Type::Value],
@@ -770,61 +697,11 @@ impl Module {
         );
         self.core_builtin_fids.insert(fid);
         // string_join_arr: (Array(String), String) -> String  — emit as arr.join(sep)
-        let fid = self.register_runtime(
+        let fid = self.push_runtime_stub(
             "string_join_arr",
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::String)), Type::String],
                 return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // to_number_unknown: (Value) -> Float(64)  — emit as Number(x)
-        let fid = self.register_runtime(
-            "to_number_unknown",
-            FunctionSig {
-                params: vec![Type::Value],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // to_number_str: (String) -> Float(64)  — emit as Number(x)
-        let fid = self.register_runtime(
-            "to_number_str",
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // to_string_unknown: (Value) -> String  — emit as String(x)
-        let fid = self.register_runtime(
-            "to_string_unknown",
-            FunctionSig {
-                params: vec![Type::Value],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // to_i32_f64: (Float(64)) -> Float(64)  — emit as x | 0
-        let fid = self.register_runtime(
-            "to_i32_f64",
-            FunctionSig {
-                params: vec![Type::Float(64)],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // to_u32_f64: (Float(64)) -> Float(64)  — emit as x >>> 0
-        let fid = self.register_runtime(
-            "to_u32_f64",
-            FunctionSig {
-                params: vec![Type::Float(64)],
-                return_ty: Type::Float(64),
                 ..Default::default()
             },
         );
@@ -894,7 +771,32 @@ impl Module {
     /// The linear emitter dispatches on exact name membership (via
     /// `core_builtin_fids`) to emit the corresponding target-language operator
     /// rather than a function call.
-    pub fn register_runtime(&mut self, name: impl Into<String>, sig: FunctionSig) -> FuncId {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if
+    /// `name` is already in the runtime registry (as a function or an alias);
+    /// the existing registration is left untouched.
+    pub fn register_runtime(
+        &mut self,
+        name: impl Into<String>,
+        sig: FunctionSig,
+    ) -> Result<FuncId, crate::error::CoreError> {
+        let name = name.into();
+        if self.runtime_registry.contains_key(&name) {
+            return Err(crate::error::CoreError::Project(format!(
+                "register_runtime: '{name}' is already registered"
+            )));
+        }
+        Ok(self.push_runtime_stub(name, sig))
+    }
+
+    /// Push a runtime stub without checking the registry for a duplicate.
+    ///
+    /// Only for [`Module::register_core_builtins`], which registers distinct
+    /// literal names into an empty registry (the `core_builtin_count` test
+    /// asserts every one of them landed); every other caller goes through
+    /// [`Module::register_runtime`].
+    fn push_runtime_stub(&mut self, name: impl Into<String>, sig: FunctionSig) -> FuncId {
         let name = name.into();
         let entry_block = Block {
             params: Vec::new(),
@@ -997,11 +899,15 @@ impl Module {
         fid: FuncId,
     ) -> Result<(), crate::error::CoreError> {
         let alias = alias.into();
-        match self.runtime_registry.insert(alias.clone(), fid) {
-            Some(prev) if prev != fid => Err(crate::error::CoreError::Project(format!(
+        match self.runtime_registry.get(&alias) {
+            Some(&prev) if prev != fid => Err(crate::error::CoreError::Project(format!(
                 "register_alias: '{alias}' is already registered for a different function"
             ))),
-            _ => Ok(()),
+            Some(_) => Ok(()),
+            None => {
+                self.runtime_registry.insert(alias, fid);
+                Ok(())
+            }
         }
     }
 

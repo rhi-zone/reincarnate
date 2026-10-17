@@ -79,7 +79,10 @@ pub fn all_passes() -> Vec<PassDescriptor> {
 /// expanded by their `invalidates()` declarations, so re-runs (e.g. the
 /// second ConstantFolding after Mem2Reg) are inserted automatically without
 /// any hardcoded ordering logic.
-pub fn build_pipeline(config: &PassConfig) -> TransformPipeline {
+///
+/// # Errors
+/// Returns an error if the enabled passes' `requires()` form a cycle.
+pub fn build_pipeline(config: &PassConfig) -> Result<TransformPipeline, crate::error::CoreError> {
     let descriptors = all_passes();
     TransformPipeline::from_descriptors(&descriptors, config)
 }
@@ -99,7 +102,7 @@ mod pipeline_order_tests {
     #[test]
     fn skipped_pass_not_reinserted_by_invalidation() {
         let config = PassConfig::from_skip_list(&["constant-folding"]).unwrap();
-        let pipeline = build_pipeline(&config);
+        let pipeline = build_pipeline(&config).unwrap();
         assert!(
             !pipeline.pass_names().contains(&"constant-folding"),
             "skipped constant-folding was re-inserted: {:?}",
@@ -113,7 +116,7 @@ mod pipeline_order_tests {
     #[test]
     fn default_pipeline_pass_order() {
         let config = PassConfig::default();
-        let pipeline = build_pipeline(&config);
+        let pipeline = build_pipeline(&config).unwrap();
         let names = pipeline.pass_names();
 
         let pos_mem2reg = names
@@ -179,7 +182,19 @@ mod pipeline_order_tests {
             "inline must be before dead-code-elimination"
         );
 
-        // validate_ordering must not panic.
-        pipeline.validate_ordering();
+        pipeline.validate_ordering().unwrap();
+    }
+
+    /// The `literal` preset disables `dead-code-elimination`, which
+    /// `validate-no-escaped-type-vars` requires: running it is refused with an
+    /// error rather than a panic.
+    #[test]
+    fn literal_preset_pipeline_is_refused_not_panicked() {
+        let (config, _) = crate::pipeline::resolve_preset("literal", &[]).unwrap();
+        let pipeline = build_pipeline(&config).unwrap();
+        let err = pipeline.validate_ordering().unwrap_err().to_string();
+        assert!(err.contains("requires \"dead-code-elimination\""), "{err}");
+        let module = crate::ir::Module::new("m".to_string());
+        assert!(pipeline.run(module).is_err());
     }
 }

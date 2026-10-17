@@ -675,7 +675,7 @@ pub fn add(v0: f64, v1: f64) -> f64 {
         let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
         let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-        fb.br_if(cond, then_block, &[x], else_block, &[y]);
+        fb.br_if(cond, then_block, &[x], else_block, &[y]).unwrap();
 
         fb.switch_to_block(then_block);
         fb.ret(Some(then_vals[0]));
@@ -732,7 +732,8 @@ fn choose(v0: bool, v1: i64, v2: i64) -> i64 {
                 },
             ],
             visibility: Visibility::Public,
-        });
+        })
+        .unwrap();
 
         mb.add_enum(EnumDef {
             name: "Shape".into(),

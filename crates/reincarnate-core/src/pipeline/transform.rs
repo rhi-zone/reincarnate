@@ -51,7 +51,7 @@ pub trait Transform {
     }
 
     /// Pass names that must appear before this pass in the pipeline.
-    /// The pipeline validates this at startup and panics if violated.
+    /// The pipeline validates this before running and refuses if violated.
     fn requires(&self) -> &[&str] {
         &[]
     }
@@ -161,7 +161,7 @@ impl TransformPipeline {
     pub fn from_descriptors(
         descriptors: &[PassDescriptor],
         config: &super::config::PassConfig,
-    ) -> Self {
+    ) -> Result<Self, CoreError> {
         let enabled_descriptors: Vec<(usize, &PassDescriptor)> = descriptors
             .iter()
             .enumerate()
@@ -174,13 +174,13 @@ impl TransformPipeline {
         let enabled_descriptors: Vec<&PassDescriptor> =
             enabled_descriptors.into_iter().map(|(_, d)| d).collect();
 
-        let ordered = topo_sort(enabled);
+        let ordered = topo_sort(enabled)?;
         let expanded = expand_invalidations(ordered, &enabled_descriptors);
 
-        Self {
+        Ok(Self {
             transforms: expanded,
             fixpoint: config.fixpoint,
-        }
+        })
     }
 
     /// Returns the name of each pass in execution order.
@@ -193,15 +193,13 @@ impl TransformPipeline {
     /// Validate that all `requires()` and `invalidates()` declarations are
     /// satisfied by the current pipeline ordering.
     ///
-    /// Panics if:
+    /// Returns [`CoreError::Project`] if:
     /// - A pass declares a `requires` dependency on a pass that does not
     ///   appear earlier in the pipeline.
     /// - A pass declares that it `invalidates` another pass, but that pass
     ///   appears only before the invalidating pass with no later re-run.
-    ///
-    /// This is a developer-time check — violations are configuration errors
-    /// in pass declarations, not runtime conditions.
-    pub fn validate_ordering(&self) {
+    /// - A pass declares that it `invalidates` a `run_once` pass.
+    pub fn validate_ordering(&self) -> Result<(), CoreError> {
         // Build name → list of positions (a pass can appear multiple times,
         // e.g. ConstantFolding runs twice).
         let mut name_positions: std::collections::HashMap<&str, Vec<usize>> =
@@ -224,39 +222,43 @@ impl TransformPipeline {
                 let satisfied = name_positions
                     .get(req)
                     .is_some_and(|positions| positions.iter().any(|&p| p < i));
-                assert!(
-                    satisfied,
-                    "pass {:?} requires {:?} but it does not appear earlier in the pipeline",
-                    t.name(),
-                    req,
-                );
+                if !satisfied {
+                    return Err(CoreError::Project(format!(
+                        "pass {:?} requires {:?} but it does not appear earlier in the pipeline",
+                        t.name(),
+                        req,
+                    )));
+                }
             }
 
             // Check invalidates: if this pass invalidates another pass, that
             // pass must either (a) not be in the pipeline at all, or (b) have
             // at least one occurrence after position i.
             for &inv in t.invalidates() {
-                assert!(
-                    !run_once_names.contains(inv),
-                    "pass {:?} invalidates {:?} but {:?} is run_once — structural passes must not be invalidated",
-                    t.name(),
-                    inv,
-                    inv,
-                );
+                if run_once_names.contains(inv) {
+                    return Err(CoreError::Project(format!(
+                        "pass {:?} invalidates {:?} but {:?} is run_once — structural passes must not be invalidated",
+                        t.name(),
+                        inv,
+                        inv,
+                    )));
+                }
                 if let Some(positions) = name_positions.get(inv) {
                     // The invalidated pass is in the pipeline. It must have a
                     // re-run after this pass.
                     let has_later = positions.iter().any(|&p| p > i);
-                    assert!(
-                        has_later,
-                        "pass {:?} invalidates {:?} but {:?} has no later re-run in the pipeline",
-                        t.name(),
-                        inv,
-                        inv,
-                    );
+                    if !has_later {
+                        return Err(CoreError::Project(format!(
+                            "pass {:?} invalidates {:?} but {:?} has no later re-run in the pipeline",
+                            t.name(),
+                            inv,
+                            inv,
+                        )));
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Run all transforms in order on the given module.
@@ -282,7 +284,7 @@ impl TransformPipeline {
     ///   pipeline runs to completion without dumping and returns
     ///   `stopped_early = false`.
     ///
-    /// Panics (via [`Self::validate_ordering`]) when an enabled pass requires a
+    /// Returns the error from [`Self::validate_ordering`] when an enabled pass requires a
     /// pass that is not in the pipeline — e.g. skipping `dead-code-elimination`
     /// while the validators that require it stay enabled.
     pub fn run_with_debug(
@@ -290,7 +292,7 @@ impl TransformPipeline {
         mut module: Module,
         debug: &DebugConfig,
     ) -> Result<PipelineOutput, CoreError> {
-        self.validate_ordering();
+        self.validate_ordering()?;
 
         // Special case: dump raw IR before any transforms.
         if debug.dump_ir_after.as_deref() == Some("frontend") {
@@ -433,8 +435,11 @@ impl TransformPipeline {
 /// simply not in the pipeline and is ignored). This allows passing a subset
 /// of the full pipeline without errors.
 ///
-/// Panics if a dependency cycle is detected among the enabled passes.
-fn topo_sort(passes: Vec<(usize, Box<dyn Transform>)>) -> Vec<Box<dyn Transform>> {
+/// Returns [`CoreError::Project`] if a dependency cycle is detected among the
+/// enabled passes.
+fn topo_sort(
+    passes: Vec<(usize, Box<dyn Transform>)>,
+) -> Result<Vec<Box<dyn Transform>>, CoreError> {
     let enabled_names: std::collections::HashSet<String> =
         passes.iter().map(|(_, p)| p.name().to_string()).collect();
 
@@ -482,13 +487,13 @@ fn topo_sort(passes: Vec<(usize, Box<dyn Transform>)>) -> Vec<Box<dyn Transform>
         .filter_map(|opt| opt.as_ref().map(|(_, p)| p.name().to_string()))
         .collect();
     if !leftover.is_empty() {
-        panic!(
+        return Err(CoreError::Project(format!(
             "dependency cycle detected among passes: {}",
             leftover.join(", ")
-        );
+        )));
     }
 
-    result
+    Ok(result)
 }
 
 /// Expand invalidations: for each pass P that declares `invalidates(Q)`,
@@ -740,11 +745,10 @@ mod tests {
             requires: &["a"],
             invalidates: &[],
         }));
-        pipeline.validate_ordering(); // should not panic
+        pipeline.validate_ordering().unwrap();
     }
 
     #[test]
-    #[should_panic(expected = "requires \"a\" but it does not appear earlier")]
     fn validate_ordering_missing_requires() {
         let mut pipeline = TransformPipeline::new();
         pipeline.add(Box::new(DeclMock {
@@ -752,7 +756,11 @@ mod tests {
             requires: &["a"],
             invalidates: &[],
         }));
-        pipeline.validate_ordering();
+        let err = pipeline.validate_ordering().unwrap_err().to_string();
+        assert!(
+            err.contains("requires \"a\" but it does not appear earlier"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -773,11 +781,10 @@ mod tests {
             requires: &[],
             invalidates: &[],
         }));
-        pipeline.validate_ordering(); // should not panic — fold re-runs after mem2reg
+        pipeline.validate_ordering().unwrap(); // fold re-runs after mem2reg
     }
 
     #[test]
-    #[should_panic(expected = "invalidates \"fold\" but \"fold\" has no later re-run")]
     fn validate_ordering_invalidates_without_rerun() {
         let mut pipeline = TransformPipeline::new();
         pipeline.add(Box::new(DeclMock {
@@ -790,7 +797,11 @@ mod tests {
             requires: &[],
             invalidates: &["fold"],
         }));
-        pipeline.validate_ordering();
+        let err = pipeline.validate_ordering().unwrap_err().to_string();
+        assert!(
+            err.contains("invalidates \"fold\" but \"fold\" has no later re-run"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -802,6 +813,6 @@ mod tests {
             requires: &[],
             invalidates: &["fold"],
         }));
-        pipeline.validate_ordering(); // should not panic
+        pipeline.validate_ordering().unwrap();
     }
 }

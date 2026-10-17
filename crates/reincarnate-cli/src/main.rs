@@ -628,7 +628,7 @@ fn cmd_extract(manifest_path: &Path, skip_passes: &[String]) -> Result<()> {
 
     let skip_refs: Vec<&str> = skip_passes.iter().map(|s| s.as_str()).collect();
     let config = PassConfig::from_skip_list(&skip_refs)?;
-    let mut pipeline = build_pipeline(&config);
+    let mut pipeline = build_pipeline(&config)?;
     for extra in output.frontend_passes {
         pipeline.add_pure(extra);
     }
@@ -711,7 +711,7 @@ fn cmd_emit(
     if fixpoint {
         pass_config.fixpoint = true;
     }
-    let mut pipeline = build_pipeline(&pass_config);
+    let mut pipeline = build_pipeline(&pass_config)?;
     for extra in output.frontend_passes {
         pipeline.add_pure(extra);
     }
@@ -2238,7 +2238,7 @@ fn cmd_stress(
                 };
 
             // Build a fresh pipeline for this run.
-            let mut pipeline = reincarnate_core::transforms::build_pipeline(&pass_config);
+            let mut pipeline = reincarnate_core::transforms::build_pipeline(&pass_config)?;
             for extra in frontend_passes {
                 pipeline.add_pure(extra);
             }

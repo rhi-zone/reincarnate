@@ -233,7 +233,7 @@ pub fn translate_method_body(
                 let args =
                     prepare_branch_args(&mut fb, &stack, block, op_idx, &mut block_param_values)
                         .map_err(|e| format!("{func_name}: {e}"))?;
-                fb.br(block, &args);
+                fb.br(block, &args).map_err(|e| e.to_string())?;
             }
 
             current_block_start = op_idx;
@@ -1060,7 +1060,7 @@ fn translate_op(
                 branch_target(ops, offset_map, block_map, op_idx, *offset, loc)?;
             let args =
                 prepare_branch_args(fb, stack, target_block, target_idx, block_param_values)?;
-            fb.br(target_block, &args);
+            fb.br(target_block, &args).map_err(|e| e.to_string())?;
         }
         Op::IfTrue { .. } => {
             return Err(unrepresentable(
@@ -1149,7 +1149,8 @@ fn translate_op(
             )?;
             let default_args =
                 prepare_branch_args(fb, stack, default_block, default_idx, block_param_values)?;
-            fb.switch(value, cases, (default_block, default_args));
+            fb.switch(value, cases, (default_block, default_args))
+                .map_err(|e| e.to_string())?;
         }
 
         Op::ReturnValue => {

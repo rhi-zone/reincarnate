@@ -56,7 +56,7 @@ fn build_linear_chain(n: usize, ty: Type) -> crate::ir::Function {
 
     for _ in 0..n {
         let next_block = fb.create_block();
-        fb.br(next_block, &[]);
+        fb.br(next_block, &[]).unwrap();
         fb.switch_to_block(next_block);
         let one = const_one(&mut fb, &ty);
         current = fb.add(current, one).unwrap();
@@ -81,15 +81,15 @@ fn build_diamond(ty: Type) -> crate::ir::Function {
     let else_b = fb.create_block();
     let (merge, merge_params) = fb.create_block_with_params(std::slice::from_ref(&ty));
 
-    fb.br_if(cond, then_b, &[], else_b, &[]);
+    fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
     fb.switch_to_block(then_b);
     let one = const_one(&mut fb, &ty);
     let sum = fb.add(val, one).unwrap();
-    fb.br(merge, &[sum]);
+    fb.br(merge, &[sum]).unwrap();
 
     fb.switch_to_block(else_b);
-    fb.br(merge, &[val]);
+    fb.br(merge, &[val]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(merge_params[0]));
@@ -113,15 +113,15 @@ fn build_loop(ty: Type) -> crate::ir::Function {
     let body = fb.create_block();
     let exit = fb.create_block();
 
-    fb.br(header, &[init]);
+    fb.br(header, &[init]).unwrap();
 
     fb.switch_to_block(header);
-    fb.br_if(cond, body, &[], exit, &[]);
+    fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
     fb.switch_to_block(body);
     let one = const_one(&mut fb, &one_ty);
     let next = fb.add(header_params[0], one).unwrap();
-    fb.br(header, &[next]);
+    fb.br(header, &[next]).unwrap();
 
     fb.switch_to_block(exit);
     fb.ret(Some(header_params[0]));
@@ -172,7 +172,7 @@ fn build_bool_return() -> crate::ir::Function {
     let cond = fb.param(0);
     let then_b = fb.create_block();
     let else_b = fb.create_block();
-    fb.br_if(cond, then_b, &[], else_b, &[]);
+    fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
     fb.switch_to_block(then_b);
     let one = fb.const_int(1, 64);
@@ -203,14 +203,14 @@ fn build_diamond_chain(depth: usize) -> crate::ir::Function {
         let then_b = fb.create_block();
         let else_b = fb.create_block();
         let merge = fb.create_block();
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         fb.switch_to_block(then_b);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         // else block becomes the new "current" for next nesting.
         fb.switch_to_block(else_b);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         merge_blocks.push(merge);
         fb.switch_to_block(merge);
@@ -360,7 +360,7 @@ fn stress_full_pipeline_varied_shapes() {
         mb.add_function(func);
         let module = mb.build();
 
-        let pipeline = build_pipeline(&config);
+        let pipeline = build_pipeline(&config).unwrap();
         let result = pipeline.run(module).unwrap();
         let func = &result.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
         assert_well_formed(func);

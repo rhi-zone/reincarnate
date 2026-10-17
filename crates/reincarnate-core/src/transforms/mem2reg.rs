@@ -24,10 +24,10 @@ use super::util::{
 pub struct Mem2Reg;
 
 /// Promote alloc/store/load chains in a function.
-fn promote_function(func: &mut Function) -> bool {
+fn promote_function(func: &mut Function) -> Result<bool, CoreError> {
     let single_changed = promote_single_store(func);
-    let multi_changed = promote_multi_store(func);
-    single_changed || multi_changed
+    let multi_changed = promote_multi_store(func)?;
+    Ok(single_changed || multi_changed)
 }
 
 // -------------------------------------------------------------------------
@@ -117,13 +117,12 @@ fn promote_single_store(func: &mut Function) -> bool {
     // closure capture), the store does NOT dominate the load — promoting would
     // move the stored value (defined only inside the loop) to an outer scope
     // where it is not in scope, producing TS2304 "cannot find name" errors.
-    let mut inst_block: HashMap<InstId, BlockId> = HashMap::new();
-    // Also track instruction index within its block for same-block ordering checks.
-    let mut inst_pos: HashMap<InstId, usize> = HashMap::new();
+    // Each instruction's block and its index within that block (for
+    // same-block ordering checks), recorded together.
+    let mut inst_loc: HashMap<InstId, (BlockId, usize)> = HashMap::new();
     for (block_id, block) in func.blocks.iter() {
         for (pos, &inst_id) in block.insts.iter().enumerate() {
-            inst_block.insert(inst_id, block_id);
-            inst_pos.insert(inst_id, pos);
+            inst_loc.insert(inst_id, (block_id, pos));
         }
     }
     let cfg = build_cfg(func);
@@ -178,8 +177,8 @@ fn promote_single_store(func: &mut Function) -> bool {
                 Some(&id) => id,
                 None => return false,
             };
-            let store_block = match inst_block.get(&store_inst) {
-                Some(&b) => b,
+            let (store_block, store_pos) = match inst_loc.get(&store_inst) {
+                Some(&loc) => loc,
                 None => return false,
             };
             // Every load of this alloc must be in a block dominated by store_block.
@@ -189,22 +188,15 @@ fn promote_single_store(func: &mut Function) -> bool {
             for (inst_id, inst) in func.insts.iter() {
                 if let Op::Load(p) = &inst.op {
                     if p == ptr {
-                        let load_block = match inst_block.get(&inst_id) {
-                            Some(&b) => b,
+                        let (load_block, load_pos) = match inst_loc.get(&inst_id) {
+                            Some(&loc) => loc,
                             None => return false,
                         };
                         if !dominates(store_block, load_block, &idom) {
                             return false;
                         }
-                        if store_block == load_block {
-                            let store_pos = *inst_pos
-                                .get(&store_inst)
-                                .expect("store_inst not in inst_pos");
-                            let load_pos =
-                                *inst_pos.get(&inst_id).expect("load inst not in inst_pos");
-                            if store_pos > load_pos {
-                                return false;
-                            }
+                        if store_block == load_block && store_pos > load_pos {
+                            return false;
                         }
                     }
                 }
@@ -277,7 +269,7 @@ struct AllocInfo {
     loads: Vec<(InstId, BlockId)>,
 }
 
-fn promote_multi_store(func: &mut Function) -> bool {
+fn promote_multi_store(func: &mut Function) -> Result<bool, CoreError> {
     // Step 1: Find promotable multi-store allocs.
     // An alloc is promotable if its pointer only appears in Store(ptr) and Load(ptr) positions.
     let mut alloc_ptrs: HashMap<ValueId, (InstId, Type)> = HashMap::new();
@@ -290,7 +282,7 @@ fn promote_multi_store(func: &mut Function) -> bool {
     }
 
     if alloc_ptrs.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     // Check for escaping: any use of the alloc ptr that isn't Store{ptr} or Load(ptr).
@@ -373,7 +365,7 @@ fn promote_multi_store(func: &mut Function) -> bool {
     }
 
     if alloc_infos.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     // Sort by ptr ValueId index for deterministic processing order.
@@ -484,9 +476,12 @@ fn promote_multi_store(func: &mut Function) -> bool {
                     }
                     Op::Load(p) if *p == *ptr => {
                         if let Some(r) = func.insts[inst_id].result {
-                            let def = current_def.expect(
-                                "reaches_uninitialized_read ruled out a load with no reaching store",
-                            );
+                            let def = current_def.ok_or_else(|| {
+                                uninitialized_read_error(
+                                    &func.name,
+                                    "a load with no reaching store",
+                                )
+                            })?;
                             subst.insert(r, def);
                             dead_insts.insert(inst_id);
                         }
@@ -502,9 +497,9 @@ fn promote_multi_store(func: &mut Function) -> bool {
             let targets: Vec<BlockId> = super::util::branch_targets(&func.blocks[block].terminator);
             for succ in targets {
                 if phi_values.contains_key(&(succ, alloc_idx)) {
-                    let def = current_def.expect(
-                        "reaches_uninitialized_read ruled out a phi input with no reaching store",
-                    );
+                    let def = current_def.ok_or_else(|| {
+                        uninitialized_read_error(&func.name, "a phi input with no reaching store")
+                    })?;
                     append_branch_arg_for_target(&mut func.blocks[block].terminator, succ, def);
                 }
             }
@@ -515,12 +510,22 @@ fn promote_multi_store(func: &mut Function) -> bool {
     }
 
     if subst.is_empty() && dead_insts.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     resolve_transitive(&mut subst);
     apply_subst_and_remove(func, &subst, &dead_insts);
-    true
+    Ok(true)
+}
+
+/// `reaches_uninitialized_read` mirrors the rename walk and must have ruled
+/// out every alloc whose promotion needs a value with no reaching store; this
+/// reports the case where it did not instead of inventing a value.
+fn uninitialized_read_error(function: &str, what: &str) -> CoreError {
+    CoreError::Project(format!(
+        "mem2reg: in `{function}`, promotion reached {what} that \
+         reaches_uninitialized_read did not rule out"
+    ))
 }
 
 /// Whether promoting `ptr` would need a value on some path that has no
@@ -649,7 +654,7 @@ impl Transform for Mem2Reg {
             if dirty.is_some_and(|d| !d.contains(&func_id)) {
                 continue;
             }
-            if promote_function(&mut module.functions[func_id]) {
+            if promote_function(&mut module.functions[func_id])? {
                 changed_funcs.insert(func_id);
             }
         }
@@ -755,17 +760,17 @@ mod tests {
         let else_block = fb.create_block();
         let merge_block = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
         let ten = fb.const_int(10, 64);
         fb.store(ptr, ten);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(else_block);
         let twenty = fb.const_int(20, 64);
         fb.store(ptr, twenty);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(merge_block);
         let loaded = fb.load(ptr, Type::Int(64));
@@ -828,17 +833,17 @@ mod tests {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
         let loaded = fb.load(ptr, Type::Float(64));
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
         let one = fb.const_float(1.0);
         let sum = fb.add(loaded, one).unwrap();
         fb.store(ptr, sum);
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(Some(loaded));
@@ -911,14 +916,16 @@ mod tests {
             ..Default::default()
         };
         let mut mb_setup = ModuleBuilder::new("test");
-        mb_setup.register_runtime(
-            "consume",
-            FunctionSig {
-                params: vec![Type::Int(64)],
-                return_ty: Type::Void,
-                ..Default::default()
-            },
-        );
+        mb_setup
+            .register_runtime(
+                "consume",
+                FunctionSig {
+                    params: vec![Type::Int(64)],
+                    return_ty: Type::Void,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let mut fb = FunctionBuilder::new("escaped", sig, Visibility::Private);
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
@@ -1077,14 +1084,16 @@ mod tests {
             ..Default::default()
         };
         let mut mb_setup = ModuleBuilder::new("test");
-        mb_setup.register_runtime(
-            "escape",
-            FunctionSig {
-                params: vec![Type::Int(64)],
-                return_ty: Type::Void,
-                ..Default::default()
-            },
-        );
+        mb_setup
+            .register_runtime(
+                "escape",
+                FunctionSig {
+                    params: vec![Type::Int(64)],
+                    return_ty: Type::Void,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
         fb.set_registry(mb_setup.runtime_registry().clone());
         let ptr = fb.alloc(Type::Int(64));
@@ -1121,17 +1130,17 @@ mod tests {
         let else_b = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
 
         fb.switch_to_block(then_b);
         let ten = fb.const_int(10, 64);
         fb.store(ptr, ten);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(else_b);
         let twenty = fb.const_int(20, 64);
         fb.store(ptr, twenty);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         let loaded = fb.load(ptr, Type::Int(64));
@@ -1178,15 +1187,15 @@ mod tests {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
         let val = fb.const_int(42, 64);
         fb.store(ptr, val);
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         let loaded = fb.load(ptr, Type::Int(64));
@@ -1226,15 +1235,15 @@ mod tests {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
         let one = fb.const_int(1, 64);
         fb.store(ptr, one);
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         let loaded = fb.load(ptr, Type::Int(64));

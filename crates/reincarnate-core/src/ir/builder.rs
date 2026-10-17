@@ -119,14 +119,12 @@ impl FunctionBuilder {
         args: &[ValueId],
         ret_ty: Type,
     ) -> Result<ValueId, crate::error::CoreError> {
-        let func = self
-            .registry
-            .get(name)
-            .copied()
-            .ok_or_else(|| crate::error::CoreError::UnresolvedBuiltin {
+        let func = self.registry.get(name).copied().ok_or_else(|| {
+            crate::error::CoreError::UnresolvedBuiltin {
                 function: self.func.name.clone(),
                 name: name.to_string(),
-            })?;
+            }
+        })?;
         Ok(self.emit(
             Op::Call {
                 func,
@@ -420,7 +418,13 @@ impl FunctionBuilder {
         if ty != Type::Float(64) {
             return Err(self.unsupported_operand(op, &ty));
         }
-        Ok(self.emit(Op::Call { func, args: vec![a, b] }, ty))
+        Ok(self.emit(
+            Op::Call {
+                func,
+                args: vec![a, b],
+            },
+            ty,
+        ))
     }
 
     pub fn add(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
@@ -449,7 +453,13 @@ impl FunctionBuilder {
             return Err(self.unsupported_operand("neg", &ty));
         }
         let func = core_funcs().neg_f64;
-        Ok(self.emit(Op::Call { func, args: vec![a] }, ty))
+        Ok(self.emit(
+            Op::Call {
+                func,
+                args: vec![a],
+            },
+            ty,
+        ))
     }
 
     // ========================================================================
@@ -463,12 +473,7 @@ impl FunctionBuilder {
     /// `Int(64)` from AVM2 numbers), coerce both operands to `Int(32)` before
     /// the operation and coerce the `Int(32)` result back to the original type.
     /// This matches the ToInt32 semantics used by every major runtime.
-    fn bitwise_bin(
-        &mut self,
-        func: FuncId,
-        a: ValueId,
-        b: ValueId,
-    ) -> ValueId {
+    fn bitwise_bin(&mut self, func: FuncId, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.value_type(a);
         let needs_coerce = !matches!(ty, Type::Int(32));
         let (ai, bi) = if needs_coerce {
@@ -476,7 +481,13 @@ impl FunctionBuilder {
         } else {
             (a, b)
         };
-        let r = self.emit(Op::Call { func, args: vec![ai, bi] }, Type::Int(32));
+        let r = self.emit(
+            Op::Call {
+                func,
+                args: vec![ai, bi],
+            },
+            Type::Int(32),
+        );
         if needs_coerce {
             self.coerce(r, ty)
         } else {
@@ -495,7 +506,13 @@ impl FunctionBuilder {
         } else {
             a
         };
-        let r = self.emit(Op::Call { func, args: vec![ai] }, Type::Int(32));
+        let r = self.emit(
+            Op::Call {
+                func,
+                args: vec![ai],
+            },
+            Type::Int(32),
+        );
         if needs_coerce {
             self.coerce(r, ty)
         } else {
@@ -541,7 +558,13 @@ impl FunctionBuilder {
             CmpKind::Ge => core.cmp_ge,
             CmpKind::Gt => core.cmp_gt,
         };
-        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
+        self.emit(
+            Op::Call {
+                func,
+                args: vec![a, b],
+            },
+            Type::Bool,
+        )
     }
 
     /// Emit a conditional select: `cond ? on_true : on_false`.
@@ -556,48 +579,80 @@ impl FunctionBuilder {
         result_ty: Type,
     ) -> ValueId {
         let func = core_funcs().select;
-        self.emit(Op::Call { func, args: vec![cond, on_true, on_false] }, result_ty)
+        self.emit(
+            Op::Call {
+                func,
+                args: vec![cond, on_true, on_false],
+            },
+            result_ty,
+        )
     }
 
     pub fn not(&mut self, a: ValueId) -> ValueId {
         let func = core_funcs().not_bool;
-        self.emit(Op::Call { func, args: vec![a] }, Type::Bool)
+        self.emit(
+            Op::Call {
+                func,
+                args: vec![a],
+            },
+            Type::Bool,
+        )
     }
 
     pub fn bool_and(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let func = core_funcs().and_bool;
-        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
+        self.emit(
+            Op::Call {
+                func,
+                args: vec![a, b],
+            },
+            Type::Bool,
+        )
     }
 
     pub fn bool_or(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let func = core_funcs().or_bool;
-        self.emit(Op::Call { func, args: vec![a, b] }, Type::Bool)
+        self.emit(
+            Op::Call {
+                func,
+                args: vec![a, b],
+            },
+            Type::Bool,
+        )
     }
 
     // ========================================================================
     // Control flow
     // ========================================================================
 
-    pub fn br(&mut self, target: BlockId, args: &[ValueId]) {
-        // Invariant: args.len() must equal block param count. Mismatches indicate a bug
-        // in compute_block_stack_depths (uses linear scan with or_insert → first path wins;
-        // can produce wrong param counts when paths disagree). Tracked in TODO.md.
-        // Using eprintln rather than assert so translation can continue and produce
-        // partial output for debugging; the emitted IR will have missing param assignments.
-        if cfg!(debug_assertions) && args.len() != self.func.blocks[target].params.len() {
-            eprintln!(
-                "[reincarnate] WARN: {} — br to {:?} with {} args but block has {} params \
-                 (compute_block_stack_depths depth mismatch — see TODO.md)",
-                self.name,
-                target,
-                args.len(),
-                self.func.blocks[target].params.len()
-            );
+    /// Refuse a branch edge whose argument count differs from the target
+    /// block's parameter count.
+    fn check_edge(
+        &self,
+        edge: &str,
+        target: BlockId,
+        args: &[ValueId],
+    ) -> Result<(), crate::error::CoreError> {
+        let params = self.func.blocks[target].params.len();
+        if args.len() != params {
+            return Err(crate::error::CoreError::BranchArgCountMismatch {
+                function: self.name.clone(),
+                edge: edge.to_string(),
+                target: format!("{target:?}"),
+                args: args.len(),
+                params,
+            });
         }
+        Ok(())
+    }
+
+    pub fn br(&mut self, target: BlockId, args: &[ValueId]) -> Result<(), crate::error::CoreError> {
+        self.check_edge("br", target, args)?;
         self.func.blocks[self.current_block].terminator = Terminator::Br {
             target,
             args: args.to_vec(),
         };
+        Ok(())
     }
 
     pub fn br_if(
@@ -607,21 +662,9 @@ impl FunctionBuilder {
         then_args: &[ValueId],
         else_target: BlockId,
         else_args: &[ValueId],
-    ) {
-        if cfg!(debug_assertions) && then_args.len() != self.func.blocks[then_target].params.len() {
-            eprintln!(
-                "[reincarnate] WARN: {} — br_if then-branch to {:?} with {} args but block has {} params \
-                 (compute_block_stack_depths depth mismatch — see TODO.md)",
-                self.name, then_target, then_args.len(), self.func.blocks[then_target].params.len()
-            );
-        }
-        if cfg!(debug_assertions) && else_args.len() != self.func.blocks[else_target].params.len() {
-            eprintln!(
-                "[reincarnate] WARN: {} — br_if else-branch to {:?} with {} args but block has {} params \
-                 (compute_block_stack_depths depth mismatch — see TODO.md)",
-                self.name, else_target, else_args.len(), self.func.blocks[else_target].params.len()
-            );
-        }
+    ) -> Result<(), crate::error::CoreError> {
+        self.check_edge("br_if then-branch", then_target, then_args)?;
+        self.check_edge("br_if else-branch", else_target, else_args)?;
         self.func.blocks[self.current_block].terminator = Terminator::BrIf {
             cond,
             then_target,
@@ -629,6 +672,7 @@ impl FunctionBuilder {
             else_target,
             else_args: else_args.to_vec(),
         };
+        Ok(())
     }
 
     pub fn switch(
@@ -636,30 +680,17 @@ impl FunctionBuilder {
         value: ValueId,
         cases: Vec<(Constant, BlockId, Vec<ValueId>)>,
         default: (BlockId, Vec<ValueId>),
-    ) {
-        if cfg!(debug_assertions) {
-            for (_, target, args) in &cases {
-                if args.len() != self.func.blocks[*target].params.len() {
-                    eprintln!(
-                        "[reincarnate] WARN: {} — switch case to {:?} with {} args but block has {} params \
-                         (compute_block_stack_depths depth mismatch — see TODO.md)",
-                        self.name, target, args.len(), self.func.blocks[*target].params.len()
-                    );
-                }
-            }
-            if default.1.len() != self.func.blocks[default.0].params.len() {
-                eprintln!(
-                    "[reincarnate] WARN: {} — switch default to {:?} with {} args but block has {} params \
-                     (compute_block_stack_depths depth mismatch — see TODO.md)",
-                    self.name, default.0, default.1.len(), self.func.blocks[default.0].params.len()
-                );
-            }
+    ) -> Result<(), crate::error::CoreError> {
+        for (_, target, args) in &cases {
+            self.check_edge("switch case", *target, args)?;
         }
+        self.check_edge("switch default", default.0, &default.1)?;
         self.func.blocks[self.current_block].terminator = Terminator::Switch {
             value,
             cases,
             default,
         };
+        Ok(())
     }
 
     pub fn ret(&mut self, value: Option<ValueId>) {
@@ -907,7 +938,11 @@ impl ModuleBuilder {
     }
 
     /// Delegate to [`Module::register_runtime`] for pre-translation builtin registration.
-    pub fn register_runtime(&mut self, name: impl Into<String>, sig: FunctionSig) -> FuncId {
+    pub fn register_runtime(
+        &mut self,
+        name: impl Into<String>,
+        sig: FunctionSig,
+    ) -> Result<FuncId, crate::error::CoreError> {
         self.module.register_runtime(name, sig)
     }
 
@@ -991,22 +1026,33 @@ impl ModuleBuilder {
     /// `intern_type` call), its namespace, visibility, and fields are updated.
     /// Fields are only written if the existing TypeDecl has none (frontend-declared
     /// structs take precedence over any forward-interned empty stubs).
-    pub fn add_struct(&mut self, def: StructDef) -> TypeId {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if the
+    /// name is already declared as an enum.
+    pub fn add_struct(&mut self, def: StructDef) -> Result<TypeId, crate::error::CoreError> {
         let id = self.module.intern_type(&def.name);
-        if let Some(TypeDecl::Object {
-            namespace,
-            visibility,
-            fields,
-            ..
-        }) = self.module.types.get_mut(id)
-        {
-            *namespace = def.namespace;
-            *visibility = def.visibility;
-            if fields.is_empty() && !def.fields.is_empty() {
-                *fields = def.fields;
+        match self.module.types.get_mut(id) {
+            Some(TypeDecl::Object {
+                namespace,
+                visibility,
+                fields,
+                ..
+            }) => {
+                *namespace = def.namespace;
+                *visibility = def.visibility;
+                if fields.is_empty() && !def.fields.is_empty() {
+                    *fields = def.fields;
+                }
+            }
+            _ => {
+                return Err(crate::error::CoreError::Project(format!(
+                    "add_struct: '{}' is already declared as an enum, not a struct",
+                    def.name
+                )));
             }
         }
-        id
+        Ok(id)
     }
 
     /// Return the number of named Object types currently in the type arena.
@@ -1035,22 +1081,34 @@ impl ModuleBuilder {
         self.module.imports.push(import);
     }
 
-    pub fn add_class(&mut self, class: ClassDef) {
-        // Wire TypeDecl.parent from ClassDef.super_class so that inference
-        // (e.g. field lookup through `parent`) can walk the
-        // inheritance chain. `intern_type` creates a new empty TypeDecl when
-        // `super_name` is not already interned; Flash passes qualified
-        // `"ns::Name"` superclass names while instance types are interned by
-        // short name, so packaged Flash classes get a fake empty parent
-        // (TODO.md).
+    /// Register a class, wiring `TypeDecl.parent` from `ClassDef.super_class`
+    /// so inference can walk the inheritance chain.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) naming
+    /// the class and its superclass if the superclass has not been declared
+    /// (no type of that name is interned), or if the class's own type is not
+    /// an object type.
+    pub fn add_class(&mut self, class: ClassDef) -> Result<(), crate::error::CoreError> {
         if let Some(super_name) = &class.super_class {
-            let child_id = class.type_id;
-            let parent_id = self.module.intern_type(super_name);
-            if let Some(TypeDecl::Object { parent, .. }) = self.module.types.get_mut(child_id) {
-                *parent = Some(parent_id);
+            let Some(parent_id) = self.module.find_type(super_name) else {
+                return Err(crate::error::CoreError::Project(format!(
+                    "add_class: class '{}' extends '{}', which is not a declared type",
+                    class.name, super_name
+                )));
+            };
+            match self.module.types.get_mut(class.type_id) {
+                Some(TypeDecl::Object { parent, .. }) => *parent = Some(parent_id),
+                _ => {
+                    return Err(crate::error::CoreError::Project(format!(
+                        "add_class: class '{}' has no object type to attach its parent '{}' to",
+                        class.name, super_name
+                    )));
+                }
             }
         }
         self.module.classes.push(class);
+        Ok(())
     }
 
     /// Return a solvable [`Type::InferVar`] placeholder for use when the
@@ -1122,6 +1180,114 @@ impl ModuleBuilder {
 mod tests {
     use super::*;
 
+    fn void_fn(name: &str) -> FunctionBuilder {
+        FunctionBuilder::new(name, FunctionSig::default(), Visibility::Public)
+    }
+
+    #[test]
+    fn br_with_wrong_arg_count_is_refused() {
+        let mut fb = void_fn("f");
+        let (target, _) = fb.create_block_with_params(&[Type::Float(64)]);
+        let err = fb.br(target, &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("`f`") && err.contains("0 argument(s)") && err.contains("1 parameter(s)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn br_if_and_switch_with_wrong_arg_count_are_refused() {
+        let mut fb = void_fn("g");
+        let ok = fb.create_block();
+        let (bad, _) = fb.create_block_with_params(&[Type::Float(64)]);
+        let c = fb.const_bool(true);
+        assert!(fb.br_if(c, ok, &[], bad, &[]).is_err());
+        let v = fb.const_int(0, 32);
+        assert!(fb
+            .switch(v, vec![(Constant::Int(0), bad, vec![])], (ok, vec![]))
+            .is_err());
+        assert!(fb.switch(v, vec![], (bad, vec![])).is_err());
+        assert!(fb.br_if(c, ok, &[], ok, &[]).is_ok());
+    }
+
+    #[test]
+    fn duplicate_runtime_name_is_refused() {
+        let mut mb = ModuleBuilder::new("m");
+        let first = mb.register_runtime("dup", FunctionSig::default()).unwrap();
+        assert!(mb.register_runtime("dup", FunctionSig::default()).is_err());
+        assert_eq!(mb.module_mut().lookup_runtime("dup"), Some(first));
+        // A core builtin name is taken too.
+        assert!(mb
+            .register_runtime("add_f64", FunctionSig::default())
+            .is_err());
+    }
+
+    #[test]
+    fn conflicting_alias_is_not_inserted() {
+        let mut mb = ModuleBuilder::new("m");
+        let a = mb.register_runtime("a", FunctionSig::default()).unwrap();
+        let b = mb.register_runtime("b", FunctionSig::default()).unwrap();
+        assert!(mb.module_mut().register_alias("b", a).is_err());
+        assert_eq!(mb.module_mut().lookup_runtime("b"), Some(b));
+        mb.module_mut().register_alias("c", a).unwrap();
+        mb.module_mut().register_alias("c", a).unwrap();
+        assert_eq!(mb.module_mut().lookup_runtime("c"), Some(a));
+    }
+
+    #[test]
+    fn core_builtins_are_distinct_and_counted() {
+        let m = Module::new("m".to_string());
+        assert_eq!(m.functions.len(), Module::NUM_CORE_BUILTINS as usize);
+        assert_eq!(m.runtime_registry.len(), Module::NUM_CORE_BUILTINS as usize);
+        assert_eq!(
+            m.core_builtin_fids.len(),
+            Module::NUM_CORE_BUILTINS as usize
+        );
+    }
+
+    fn class(mb: &mut ModuleBuilder, name: &str, super_class: Option<&str>) -> ClassDef {
+        let type_id = mb.intern_type(name);
+        ClassDef {
+            name: name.to_string(),
+            namespace: Vec::new(),
+            type_id,
+            methods: Vec::new(),
+            super_class: super_class.map(str::to_string),
+            visibility: Visibility::Public,
+            static_fields: Vec::new(),
+            is_interface: false,
+            interfaces: Vec::new(),
+            abstract_members: Vec::new(),
+            is_dynamic: false,
+            zero_initialized: true,
+        }
+    }
+
+    #[test]
+    fn class_with_undeclared_superclass_is_refused() {
+        let mut mb = ModuleBuilder::new("m");
+        let child = class(&mut mb, "Child", Some("Missing"));
+        let err = mb.add_class(child).unwrap_err().to_string();
+        assert!(err.contains("Child") && err.contains("Missing"), "{err}");
+        assert!(!mb.has_struct("Missing"), "no fake parent type is interned");
+        mb.intern_type("Base");
+        let ok = class(&mut mb, "Kid", Some("Base"));
+        mb.add_class(ok).unwrap();
+    }
+
+    #[test]
+    fn struct_over_enum_is_refused() {
+        let mut mb = ModuleBuilder::new("m");
+        mb.module_mut().intern_enum("E", Vec::new());
+        let def = StructDef {
+            name: "E".to_string(),
+            namespace: Vec::new(),
+            fields: Vec::new(),
+            visibility: Visibility::Public,
+        };
+        assert!(mb.add_struct(def).is_err());
+    }
+
     #[test]
     fn build_simple_add_function() {
         // Build: fn add(a: Float(64), b: Float(64)) -> Float(64) { return a + b }
@@ -1186,7 +1352,7 @@ mod tests {
         let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
         let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-        fb.br_if(cond, then_block, &[x], else_block, &[y]);
+        fb.br_if(cond, then_block, &[x], else_block, &[y]).unwrap();
 
         fb.switch_to_block(then_block);
         fb.ret(Some(then_vals[0]));

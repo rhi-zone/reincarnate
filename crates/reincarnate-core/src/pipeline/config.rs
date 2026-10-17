@@ -330,8 +330,8 @@ impl LoweringConfig {
 ///
 ///   Known defect: `validate-no-escaped-type-vars` requires
 ///   `dead-code-elimination`, which
-///   this preset disables, so running a pipeline built from it panics at the
-///   `requires` assertion in `TransformPipeline::validate_ordering`
+///   this preset disables, so running a pipeline built from it returns the
+///   `requires` error from `TransformPipeline::validate_ordering`
 ///   (TODO.md).
 ///
 /// - **`optimized`** (default): All transform passes and AST-level

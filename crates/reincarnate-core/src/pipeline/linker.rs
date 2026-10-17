@@ -55,7 +55,8 @@ pub fn link_modules(modules: &[Module]) -> Result<SymbolTable, Vec<CoreError>> {
             )));
         }
     }
-    let table = build_symbol_table(modules);
+    let (table, export_errors) = build_symbol_table(modules);
+    errors.extend(export_errors);
     errors.extend(validate_imports(modules, &table));
     if errors.is_empty() {
         Ok(table)
@@ -64,75 +65,91 @@ pub fn link_modules(modules: &[Module]) -> Result<SymbolTable, Vec<CoreError>> {
     }
 }
 
+/// Add `symbol` to a module's export table, recording an error if the module
+/// already exports a symbol of that name (the later one would otherwise
+/// silently replace the earlier).
+fn export_symbol(
+    mod_exports: &mut HashMap<String, Symbol>,
+    symbol: Symbol,
+    errors: &mut Vec<CoreError>,
+) {
+    if let Some(prev) = mod_exports.get(&symbol.name) {
+        errors.push(CoreError::Project(format!(
+            "module `{}` exports `{}` more than once ({:?} and {:?})",
+            symbol.module, symbol.name, prev.kind, symbol.kind
+        )));
+        return;
+    }
+    mod_exports.insert(symbol.name.clone(), symbol);
+}
+
 /// Build the global symbol table from all module exports.
-fn build_symbol_table(modules: &[Module]) -> SymbolTable {
+fn build_symbol_table(modules: &[Module]) -> (SymbolTable, Vec<CoreError>) {
     let mut exports: HashMap<String, HashMap<String, Symbol>> = HashMap::new();
+    let mut errors = Vec::new();
 
     for module in modules {
         let mod_exports = exports.entry(module.name.clone()).or_default();
+        let symbol = |name: &str, kind| Symbol {
+            name: name.to_string(),
+            module: module.name.clone(),
+            kind,
+        };
 
         for (id, func) in module.functions.iter() {
             if func.visibility == Visibility::Public {
-                let fname = module.func_name(id).to_string();
-                mod_exports.insert(
-                    fname.clone(),
-                    Symbol {
-                        name: fname,
-                        module: module.name.clone(),
-                        kind: SymbolKind::Function,
-                    },
+                let fname = module.func_name(id);
+                export_symbol(
+                    mod_exports,
+                    symbol(fname, SymbolKind::Function),
+                    &mut errors,
                 );
             }
         }
 
-        for (_id, td) in module.types.iter() {
+        // Instance-side types only: the static side of a class is stored
+        // under `classref::NAME` with the same declared name, and is the same
+        // exported symbol as the class itself.
+        let mut type_ids: Vec<_> = module
+            .type_names
+            .iter()
+            .filter(|(key, _)| !key.starts_with("classref::"))
+            .map(|(_, &id)| id)
+            .collect();
+        type_ids.sort();
+        for id in type_ids {
             if let TypeDecl::Object {
                 name: Some(name),
-                visibility,
+                visibility: Visibility::Public,
                 ..
-            } = td
+            } = &module.types[id]
             {
-                if *visibility == Visibility::Public {
-                    mod_exports.insert(
-                        name.clone(),
-                        Symbol {
-                            name: name.clone(),
-                            module: module.name.clone(),
-                            kind: SymbolKind::Struct,
-                        },
-                    );
-                }
+                export_symbol(mod_exports, symbol(name, SymbolKind::Struct), &mut errors);
             }
         }
 
         for def in &module.enums {
             if def.visibility == Visibility::Public {
-                mod_exports.insert(
-                    def.name.clone(),
-                    Symbol {
-                        name: def.name.clone(),
-                        module: module.name.clone(),
-                        kind: SymbolKind::Enum,
-                    },
+                export_symbol(
+                    mod_exports,
+                    symbol(&def.name, SymbolKind::Enum),
+                    &mut errors,
                 );
             }
         }
 
         for global in &module.globals {
             if global.visibility == Visibility::Public {
-                mod_exports.insert(
-                    global.name.clone(),
-                    Symbol {
-                        name: global.name.clone(),
-                        module: module.name.clone(),
-                        kind: SymbolKind::Global,
-                    },
+                export_symbol(
+                    mod_exports,
+                    symbol(&global.name, SymbolKind::Global),
+                    &mut errors,
                 );
             }
         }
     }
 
-    SymbolTable { exports }
+    (SymbolTable { exports }, errors)
 }
 
 /// Validate that every import in every module resolves to a public symbol.
@@ -253,23 +270,25 @@ mod tests {
     #[test]
     fn link_struct_and_global_exports() {
         let mut mb_a = ModuleBuilder::new("mod_a");
-        let point_id = mb_a.add_struct(StructDef {
-            name: "Point".into(),
-            namespace: Vec::new(),
-            fields: vec![
-                FieldDef {
-                    name: "x".into(),
-                    ty: Type::Float(64),
-                    default: None,
-                },
-                FieldDef {
-                    name: "y".into(),
-                    ty: Type::Float(64),
-                    default: None,
-                },
-            ],
-            visibility: Visibility::Public,
-        });
+        let point_id = mb_a
+            .add_struct(StructDef {
+                name: "Point".into(),
+                namespace: Vec::new(),
+                fields: vec![
+                    FieldDef {
+                        name: "x".into(),
+                        ty: Type::Float(64),
+                        default: None,
+                    },
+                    FieldDef {
+                        name: "y".into(),
+                        ty: Type::Float(64),
+                        default: None,
+                    },
+                ],
+                visibility: Visibility::Public,
+            })
+            .unwrap();
         mb_a.add_global(Global {
             name: "ORIGIN".into(),
             ty: Type::Instance(point_id),
@@ -350,5 +369,36 @@ mod tests {
         assert!(names.contains("f2"));
         // The module also contains NUM_CORE_BUILTINS pre-registered builtin stubs.
         assert_eq!(names.len(), 2 + Module::NUM_CORE_BUILTINS as usize);
+    }
+
+    #[test]
+    fn duplicate_public_symbol_in_one_module_is_an_error() {
+        let mut mb = ModuleBuilder::new("mod_a");
+        for _ in 0..2 {
+            let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
+            fb.ret(None);
+            mb.add_function(fb.build());
+        }
+        let errors = link_modules(&[mb.build()]).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("`twice` more than once")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn class_and_its_static_side_export_once() {
+        let mut mb = ModuleBuilder::new("mod_a");
+        mb.add_struct(StructDef {
+            name: "Foo".to_string(),
+            namespace: Vec::new(),
+            fields: Vec::new(),
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+        mb.intern_type_classref("Foo");
+        assert!(link_modules(&[mb.build()]).is_ok());
     }
 }

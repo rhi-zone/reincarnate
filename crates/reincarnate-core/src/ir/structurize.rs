@@ -1755,9 +1755,9 @@ mod tests {
         let b1 = fb.create_block();
         let b2 = fb.create_block();
 
-        fb.br(b1, &[]);
+        fb.br(b1, &[]).unwrap();
         fb.switch_to_block(b1);
-        fb.br(b2, &[]);
+        fb.br(b2, &[]).unwrap();
         fb.switch_to_block(b2);
         fb.ret(None);
 
@@ -1792,13 +1792,13 @@ mod tests {
         let else_block = fb.create_block();
         let merge_block = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(else_block);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(merge_block);
         fb.ret(None);
@@ -1833,10 +1833,10 @@ mod tests {
         let then_block = fb.create_block();
         let merge_block = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], merge_block, &[]);
+        fb.br_if(cond, then_block, &[], merge_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
-        fb.br(merge_block, &[]);
+        fb.br(merge_block, &[]).unwrap();
 
         fb.switch_to_block(merge_block);
         fb.ret(None);
@@ -1885,13 +1885,13 @@ mod tests {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -1927,18 +1927,18 @@ mod tests {
         let exit = fb.create_block();
 
         let v_init = fb.const_float(0.0);
-        fb.br(header, &[v_init]);
+        fb.br(header, &[v_init]).unwrap();
 
         fb.switch_to_block(header);
         let v_i = header_vals[0];
         let v_n = fb.const_float(10.0);
         let v_cond = fb.cmp(CmpKind::Lt, v_i, v_n);
-        fb.br_if(v_cond, body, &[], exit, &[]);
+        fb.br_if(v_cond, body, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(body);
         let v_one = fb.const_float(1.0);
         let v_next = fb.add(v_i, v_one).unwrap();
-        fb.br(header, &[v_next]);
+        fb.br(header, &[v_next]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -1974,13 +1974,13 @@ mod tests {
         let body = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br(body, &[]);
+        fb.br(body, &[]).unwrap();
 
         fb.switch_to_block(body);
-        fb.br_if(cond, exit, &[], header, &[]);
+        fb.br_if(cond, exit, &[], header, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -2023,19 +2023,19 @@ mod tests {
         let merge = fb.create_block();
         let exit = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, if_then, &[], if_else, &[]);
+        fb.br_if(cond, if_then, &[], if_else, &[]).unwrap();
 
         fb.switch_to_block(if_then);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(if_else);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
-        fb.br_if(loop_cond, header, &[], exit, &[]);
+        fb.br_if(loop_cond, header, &[], exit, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -2071,13 +2071,13 @@ mod tests {
         let b = fb.create_block();
         let merge = fb.create_block();
 
-        fb.br_if(cond, a, &[], b, &[]);
+        fb.br_if(cond, a, &[], b, &[]).unwrap();
 
         fb.switch_to_block(a);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(b);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -2121,12 +2121,12 @@ mod tests {
         let else_mid = fb.create_block();
 
         // entry: br_if cond → merge(cond), else_mid()
-        fb.br_if(cond, merge, &[cond], else_mid, &[]);
+        fb.br_if(cond, merge, &[cond], else_mid, &[]).unwrap();
 
         // else_mid: v_cmp = a > b; br merge(v_cmp)
         fb.switch_to_block(else_mid);
         let v_cmp = fb.cmp(CmpKind::Gt, a, b);
-        fb.br(merge, &[v_cmp]);
+        fb.br(merge, &[v_cmp]).unwrap();
 
         // merge(v_phi): return v_phi
         fb.switch_to_block(merge);
@@ -2182,15 +2182,15 @@ mod tests {
         let else_mid = fb.create_block();
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-        fb.br_if(cond, then_mid, &[], else_mid, &[]);
+        fb.br_if(cond, then_mid, &[], else_mid, &[]).unwrap();
 
         fb.switch_to_block(then_mid);
         let v1 = fb.const_int(1, 64);
-        fb.br(merge, &[v1]);
+        fb.br(merge, &[v1]).unwrap();
 
         fb.switch_to_block(else_mid);
         let v2 = fb.const_int(2, 64);
-        fb.br(merge, &[v2]);
+        fb.br(merge, &[v2]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2252,12 +2252,12 @@ mod tests {
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
         // entry: br_if cond → then_mid(), merge(cond)
-        fb.br_if(cond, then_mid, &[], merge, &[cond]);
+        fb.br_if(cond, then_mid, &[], merge, &[cond]).unwrap();
 
         // then_mid: v_cmp = a < b; br merge(v_cmp)
         fb.switch_to_block(then_mid);
         let v_cmp = fb.cmp(CmpKind::Lt, a, b);
-        fb.br(merge, &[v_cmp]);
+        fb.br(merge, &[v_cmp]).unwrap();
 
         // merge(v_phi): return v_phi
         fb.switch_to_block(merge);
@@ -2310,10 +2310,10 @@ mod tests {
         let else_block = fb.create_block();
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
-        fb.br_if(cond, merge, &[cond], else_block, &[]);
+        fb.br_if(cond, merge, &[cond], else_block, &[]).unwrap();
 
         fb.switch_to_block(else_block);
-        fb.br(merge, &[other]);
+        fb.br(merge, &[other]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2373,12 +2373,12 @@ mod tests {
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
         // br_if v_lt → merge(v_ge), rhs_block()
-        fb.br_if(v_lt, merge, &[v_ge], rhs_block, &[]);
+        fb.br_if(v_lt, merge, &[v_ge], rhs_block, &[]).unwrap();
 
         fb.switch_to_block(rhs_block);
         let sixty = fb.const_int(60, 64);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
-        fb.br(merge, &[v_rhs]);
+        fb.br(merge, &[v_rhs]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2465,12 +2465,12 @@ mod tests {
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
         // br_if v_lt → rhs_block(), merge(v_ge)
-        fb.br_if(v_lt, rhs_block, &[], merge, &[v_ge]);
+        fb.br_if(v_lt, rhs_block, &[], merge, &[v_ge]).unwrap();
 
         fb.switch_to_block(rhs_block);
         let sixty = fb.const_int(60, 64);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
-        fb.br(merge, &[v_rhs]);
+        fb.br(merge, &[v_rhs]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2552,12 +2552,12 @@ mod tests {
         let rhs_block = fb.create_block();
         let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
-        fb.br_if(v_not, merge, &[v_bool], rhs_block, &[]);
+        fb.br_if(v_not, merge, &[v_bool], rhs_block, &[]).unwrap();
 
         fb.switch_to_block(rhs_block);
         let sixty = fb.const_int(60, 64);
         let v_rhs = fb.cmp(CmpKind::Ge, y, sixty);
-        fb.br(merge, &[v_rhs]);
+        fb.br(merge, &[v_rhs]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2619,22 +2619,22 @@ mod tests {
         let exit = fb.create_block();
 
         // entry → header
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         // header: br_if cond, body, exit
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], exit, &[]);
+        fb.br_if(cond, body, &[], exit, &[]).unwrap();
 
         // body: br_if inner_cond, exit_path, header
         fb.switch_to_block(body);
-        fb.br_if(inner_cond, exit_path, &[], header, &[]);
+        fb.br_if(inner_cond, exit_path, &[], header, &[]).unwrap();
 
         // exit_path: store something, then br exit
         fb.switch_to_block(exit_path);
         let ptr = fb.alloc(Type::Int(64));
         let val = fb.const_int(42, 64);
         fb.store(ptr, val);
-        fb.br(exit, &[]);
+        fb.br(exit, &[]).unwrap();
 
         // exit: return
         fb.switch_to_block(exit);
@@ -2712,19 +2712,20 @@ mod tests {
                 (Constant::Int(1), case1, vec![]),
             ],
             (default_blk, vec![]),
-        );
+        )
+        .unwrap();
 
         fb.switch_to_block(case0);
         let v1 = fb.const_int(10, 64);
-        fb.br(merge, &[v1]);
+        fb.br(merge, &[v1]).unwrap();
 
         fb.switch_to_block(case1);
         let v2 = fb.const_int(20, 64);
-        fb.br(merge, &[v2]);
+        fb.br(merge, &[v2]).unwrap();
 
         fb.switch_to_block(default_blk);
         let v3 = fb.const_int(30, 64);
-        fb.br(merge, &[v3]);
+        fb.br(merge, &[v3]).unwrap();
 
         fb.switch_to_block(merge);
         let v_phi = merge_vals[0];
@@ -2797,19 +2798,19 @@ mod tests {
         let exit_prep = fb.create_block();
         let post_loop = fb.create_block();
 
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         fb.switch_to_block(header);
-        fb.br_if(cond, body, &[], post_loop, &[]);
+        fb.br_if(cond, body, &[], post_loop, &[]).unwrap();
 
         fb.switch_to_block(body);
-        fb.br_if(inner, exit_prep, &[], header, &[]);
+        fb.br_if(inner, exit_prep, &[], header, &[]).unwrap();
 
         fb.switch_to_block(exit_prep);
         let ptr = fb.alloc(Type::Int(64));
         let val = fb.const_int(99, 64);
         fb.store(ptr, val);
-        fb.br(post_loop, &[]);
+        fb.br(post_loop, &[]).unwrap();
 
         fb.switch_to_block(post_loop);
         let result = fb.const_int(42, 64);
@@ -2904,7 +2905,7 @@ mod tests {
         let exit = fb.create_block();
 
         let count_init = fb.const_float(3.0);
-        fb.br(header, &[count_init]);
+        fb.br(header, &[count_init]).unwrap();
 
         fb.switch_to_block(header);
         let count = header_vals[0];
@@ -2912,7 +2913,7 @@ mod tests {
         let count_next = fb.sub(count, one).unwrap();
         let zero = fb.const_float(0.0);
         let cond = fb.cmp(CmpKind::Gt, count_next, zero);
-        fb.br_if(cond, header, &[count_next], exit, &[]);
+        fb.br_if(cond, header, &[count_next], exit, &[]).unwrap();
 
         fb.switch_to_block(exit);
         fb.ret(None);
@@ -2961,7 +2962,7 @@ mod tests {
         let then_block = fb.create_block();
         let else_block = fb.create_block();
 
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
         fb.ret(None);
@@ -3032,16 +3033,17 @@ mod tests {
                 (Constant::String("C".into()), other_block, vec![]),
             ],
             (default_blk, vec![]),
-        );
+        )
+        .unwrap();
 
         fb.switch_to_block(shared_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(other_block);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(default_blk);
-        fb.br(merge, &[]);
+        fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
         fb.ret(None);
@@ -3128,22 +3130,22 @@ mod tests {
         let exit = fb.create_block();
 
         // entry → header
-        fb.br(header, &[]);
+        fb.br(header, &[]).unwrap();
 
         // header: BrIf → A, B (both in loop body)
         fb.switch_to_block(header);
         let cond = fb.cmp(CmpKind::Eq, param, param);
-        fb.br_if(cond, block_a, &[], block_b, &[]);
+        fb.br_if(cond, block_a, &[], block_b, &[]).unwrap();
 
         // A: BrIf → B (in loop), exit (outside loop)
         fb.switch_to_block(block_a);
         let c2 = fb.cmp(CmpKind::Ne, param, param);
-        fb.br_if(c2, block_b, &[], exit, &[]);
+        fb.br_if(c2, block_b, &[], exit, &[]).unwrap();
 
         // B: BrIf → header (back-edge), exit
         fb.switch_to_block(block_b);
         let c3 = fb.cmp(CmpKind::Eq, param, param);
-        fb.br_if(c3, header, &[], exit, &[]);
+        fb.br_if(c3, header, &[], exit, &[]).unwrap();
 
         // exit: return param
         fb.switch_to_block(exit);

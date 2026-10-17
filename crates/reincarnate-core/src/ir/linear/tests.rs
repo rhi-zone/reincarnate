@@ -56,7 +56,7 @@ fn linearize_if_else() {
     let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
     let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-    fb.br_if(cond, then_block, &[x], else_block, &[y]);
+    fb.br_if(cond, then_block, &[x], else_block, &[y]).unwrap();
 
     fb.switch_to_block(then_block);
     fb.ret(Some(then_vals[0]));
@@ -320,7 +320,7 @@ fn full_pipeline_if_else() {
     let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
     let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-    fb.br_if(cond, then_block, &[x], else_block, &[y]);
+    fb.br_if(cond, then_block, &[x], else_block, &[y]).unwrap();
 
     fb.switch_to_block(then_block);
     fb.ret(Some(then_vals[0]));
@@ -348,14 +348,17 @@ fn full_pipeline_if_else() {
 #[test]
 fn empty_if_keeps_side_effecting_condition() {
     let mut mb = ModuleBuilder::new("m");
-    let probe = mb.module_mut().register_runtime(
-        "probe",
-        FunctionSig {
-            params: vec![],
-            return_ty: Type::Bool,
-            ..Default::default()
-        },
-    );
+    let probe = mb
+        .module_mut()
+        .register_runtime(
+            "probe",
+            FunctionSig {
+                params: vec![],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let sig = FunctionSig {
         params: vec![],
         return_ty: Type::Void,
@@ -366,11 +369,11 @@ fn empty_if_keeps_side_effecting_condition() {
     let (then_block, _) = fb.create_block_with_params(&[]);
     let (else_block, _) = fb.create_block_with_params(&[]);
     let (merge, _) = fb.create_block_with_params(&[]);
-    fb.br_if(cond, then_block, &[], else_block, &[]);
+    fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
     fb.switch_to_block(then_block);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
     fb.switch_to_block(else_block);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
     fb.switch_to_block(merge);
     fb.ret(None);
 
@@ -532,16 +535,16 @@ fn loop_init_assigns_emitted() {
     let exit = fb.create_block();
 
     let v_init = fb.const_int(0, 64);
-    fb.br(header, &[v_init]);
+    fb.br(header, &[v_init]).unwrap();
 
     fb.switch_to_block(header);
     let v_i = header_vals[0];
     let v_ten = fb.const_int(10, 64);
     let v_cond = fb.cmp(CmpKind::Lt, v_i, v_ten);
-    fb.br_if(v_cond, body_block, &[], exit, &[]);
+    fb.br_if(v_cond, body_block, &[], exit, &[]).unwrap();
 
     fb.switch_to_block(body_block);
-    fb.br(header, &[v_i]);
+    fb.br(header, &[v_i]).unwrap();
 
     fb.switch_to_block(exit);
     fb.ret(None);
@@ -590,13 +593,14 @@ fn pipeline_deterministic() {
 
     let sum = fb.add(a, b).unwrap();
     let diff = fb.sub(a, b).unwrap();
-    fb.br_if(cond, then_block, &[sum], else_block, &[diff]);
+    fb.br_if(cond, then_block, &[sum], else_block, &[diff])
+        .unwrap();
 
     fb.switch_to_block(then_block);
-    fb.br(merge, &[then_vals[0]]);
+    fb.br(merge, &[then_vals[0]]).unwrap();
 
     fb.switch_to_block(else_block);
-    fb.br(merge, &[else_vals[0]]);
+    fb.br(merge, &[else_vals[0]]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
@@ -960,10 +964,10 @@ fn logical_or_no_double_build() {
     let else_block = fb.create_block();
     let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
-    fb.br_if(cond, merge, &[cond], else_block, &[]);
+    fb.br_if(cond, merge, &[cond], else_block, &[]).unwrap();
 
     fb.switch_to_block(else_block);
-    fb.br(merge, &[other]);
+    fb.br(merge, &[other]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
@@ -1050,12 +1054,12 @@ fn flush_scoped_to_prevent_use_before_def() {
     let then_block = fb.create_block();
     let merge = fb.create_block();
 
-    fb.br_if(cond, then_block, &[], merge, &[]);
+    fb.br_if(cond, then_block, &[], merge, &[]).unwrap();
 
     fb.switch_to_block(then_block);
     let zero = fb.const_int(0, 64);
     fb.set_field(obj, "x", zero);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(v_field));
@@ -1099,7 +1103,8 @@ fn se_chain_through_cast() {
             return_ty: Type::Int(32),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let sig = FunctionSig {
         params: vec![],
         return_ty: Type::Int(32),
@@ -1161,16 +1166,16 @@ fn inverted_cmp_not_wrapped_in_not() {
     let else_block = fb.create_block();
     let merge = fb.create_block();
 
-    fb.br_if(v_cmp, then_block, &[], else_block, &[]);
+    fb.br_if(v_cmp, then_block, &[], else_block, &[]).unwrap();
 
     fb.switch_to_block(then_block);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
 
     fb.switch_to_block(else_block);
     let ptr = fb.alloc(Type::Int(64));
     let val = fb.const_int(1, 64);
     fb.store(ptr, val);
-    fb.br(merge, &[]);
+    fb.br(merge, &[]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(None);
@@ -1221,7 +1226,8 @@ fn logical_and_no_duplicate_decl() {
             return_ty: Type::Bool,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
     let cond = fb.param(0);
@@ -1229,11 +1235,11 @@ fn logical_and_no_duplicate_decl() {
     let then_mid = fb.create_block();
     let (merge, merge_vals) = fb.create_block_with_params(&[Type::Bool]);
 
-    fb.br_if(cond, then_mid, &[], merge, &[cond]);
+    fb.br_if(cond, then_mid, &[], merge, &[cond]).unwrap();
 
     fb.switch_to_block(then_mid);
     let v_rhs = fb.try_call_named("check", &[], Type::Bool).unwrap();
-    fb.br(merge, &[v_rhs]);
+    fb.br(merge, &[v_rhs]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
@@ -1288,8 +1294,8 @@ fn minmax_se_flush_correct() {
         return_ty: Type::Int(64),
         ..Default::default()
     };
-    mb.register_runtime("getA", geta_sig.clone());
-    mb.register_runtime("getB", geta_sig);
+    mb.register_runtime("getA", geta_sig.clone()).unwrap();
+    mb.register_runtime("getB", geta_sig).unwrap();
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
     let v_a = fb.try_call_named("getA", &[], Type::Int(64)).unwrap();
@@ -1300,13 +1306,14 @@ fn minmax_se_flush_correct() {
     let (else_block, else_vals) = fb.create_block_with_params(&[Type::Int(64)]);
     let (merge, merge_vals) = fb.create_block_with_params(&[Type::Int(64)]);
 
-    fb.br_if(v_cmp, then_block, &[v_a], else_block, &[v_b]);
+    fb.br_if(v_cmp, then_block, &[v_a], else_block, &[v_b])
+        .unwrap();
 
     fb.switch_to_block(then_block);
-    fb.br(merge, &[then_vals[0]]);
+    fb.br(merge, &[then_vals[0]]).unwrap();
 
     fb.switch_to_block(else_block);
-    fb.br(merge, &[else_vals[0]]);
+    fb.br(merge, &[else_vals[0]]).unwrap();
 
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
@@ -1355,15 +1362,15 @@ fn while_loop_condition_hoisted() {
     let body_block = fb.create_block();
     let exit = fb.create_block();
 
-    fb.br(header, &[]);
+    fb.br(header, &[]).unwrap();
 
     fb.switch_to_block(header);
     let ten = fb.const_int(10, 64);
     let v_cond = fb.cmp(CmpKind::Lt, n, ten);
-    fb.br_if(v_cond, body_block, &[], exit, &[]);
+    fb.br_if(v_cond, body_block, &[], exit, &[]).unwrap();
 
     fb.switch_to_block(body_block);
-    fb.br(header, &[]);
+    fb.br(header, &[]).unwrap();
 
     fb.switch_to_block(exit);
     fb.ret(None);
@@ -1424,7 +1431,7 @@ fn switch_se_inline_flushed_to_outer_scope() {
         return_ty: Type::Value,
         ..Default::default()
     };
-    mb.register_runtime("foo", unk_sig.clone());
+    mb.register_runtime("foo", unk_sig.clone()).unwrap();
     mb.register_runtime(
         "bar",
         FunctionSig {
@@ -1432,7 +1439,8 @@ fn switch_se_inline_flushed_to_outer_scope() {
             return_ty: Type::Value,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
     let v_key = fb.param(0);
@@ -1449,16 +1457,17 @@ fn switch_se_inline_flushed_to_outer_scope() {
         v_key,
         vec![(Constant::Int(0), case0, vec![])],
         (case1, vec![]),
-    );
+    )
+    .unwrap();
 
     // case0: contains inner if — this triggers flush_side_effecting_inlines
     // inside case0's scope when emitted, which (without the fix) materialises
     // foo_call into case0's block instead of the outer scope.
     fb.switch_to_block(case0);
-    fb.br_if(v_cond, then0, &[], merge0, &[]);
+    fb.br_if(v_cond, then0, &[], merge0, &[]).unwrap();
 
     fb.switch_to_block(then0);
-    fb.br(merge0, &[]);
+    fb.br(merge0, &[]).unwrap();
 
     fb.switch_to_block(merge0);
     fb.ret(None);
@@ -1671,23 +1680,24 @@ fn logical_or_in_branch_no_duplicate_decl() {
 
     // entry
     let v_outer = fb.cmp(CmpKind::Lt, p0, p1);
-    fb.br_if(v_outer, block_or_head, &[], merge, &[v_outer]);
+    fb.br_if(v_outer, block_or_head, &[], merge, &[v_outer])
+        .unwrap();
 
     // block_or_head: first part of logical OR
     fb.switch_to_block(block_or_head);
     let five = fb.const_int(5, 64);
     let v_a = fb.cmp(CmpKind::Lt, p0, five);
-    fb.br_if(v_a, merge, &[v_a], block_or_rhs, &[]);
+    fb.br_if(v_a, merge, &[v_a], block_or_rhs, &[]).unwrap();
 
     // block_or_rhs: second part of logical OR
     fb.switch_to_block(block_or_rhs);
     let five2 = fb.const_int(5, 64);
     let v_b = fb.cmp(CmpKind::Lt, p1, five2);
-    fb.br(merge, &[v_b]);
+    fb.br(merge, &[v_b]).unwrap();
 
     // merge: uses phi in a branch
     fb.switch_to_block(merge);
-    fb.br_if(phi, then_block, &[], else_block, &[]);
+    fb.br_if(phi, then_block, &[], else_block, &[]).unwrap();
 
     fb.switch_to_block(then_block);
     fb.ret(None);

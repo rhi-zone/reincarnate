@@ -281,6 +281,16 @@ fn fold_cast(c: &Constant, ty: &Type) -> Option<Constant> {
     }
 }
 
+/// Name of a core builtin. Every core builtin is a function of the module, so
+/// a missing id means the module is internally inconsistent.
+fn core_builtin_name(func_names: &HashMap<FuncId, String>, fid: FuncId) -> Result<&str, CoreError> {
+    func_names.get(&fid).map(String::as_str).ok_or_else(|| {
+        CoreError::Project(format!(
+            "constant-folding: core builtin {fid:?} has no name in the module's function table"
+        ))
+    })
+}
+
 /// Try to fold a single instruction given the current constant map.
 /// Returns the folded constant if successful.
 fn try_fold(
@@ -288,10 +298,10 @@ fn try_fold(
     consts: &HashMap<ValueId, Constant>,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
     core_builtins: &HashSet<FuncId>,
-) -> Option<Constant> {
+) -> Result<Option<Constant>, CoreError> {
     match op {
         // Cast
-        Op::Cast(a, ty, _) => fold_cast(consts.get(a)?, ty),
+        Op::Cast(a, ty, _) => Ok(consts.get(a).and_then(|c| fold_cast(c, ty))),
 
         // Core builtin arithmetic/logic calls. Only callees registered by
         // `register_core_builtins` are folded: any other function (a frontend
@@ -299,15 +309,30 @@ fn try_fold(
         // match a builtin's shape and has its own semantics and side effects.
         Op::Call { func: fid, args } => {
             if !core_builtins.contains(fid) {
-                return None;
+                return Ok(None);
             }
-            let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
+            let fname = core_builtin_name(func_names, *fid)?;
+            Ok(fold_core_call(fname, args, consts))
+        }
+
+        _ => Ok(None),
+    }
+}
+
+/// Fold a call to the core builtin named `fname`.
+fn fold_core_call(
+    fname: &str,
+    args: &[ValueId],
+    consts: &HashMap<ValueId, Constant>,
+) -> Option<Constant> {
+    {
+        {
             // Derive the base operation name (strip type suffix, e.g. "add_f64" → "add").
             let base = fname.rsplit_once('_').map(|(b, _)| b).unwrap_or(fname);
             let is_f64 = fname.ends_with("_f64");
 
             // Comparison builtins — match on full name (no type suffix).
-            match (fname, args.as_slice()) {
+            match (fname, args) {
                 ("cmp_eq", [a, b]) => return fold_cmp(CmpKind::Eq, consts.get(a)?, consts.get(b)?),
                 ("cmp_ne", [a, b]) => return fold_cmp(CmpKind::Ne, consts.get(a)?, consts.get(b)?),
                 ("cmp_lt", [a, b]) => return fold_cmp(CmpKind::Lt, consts.get(a)?, consts.get(b)?),
@@ -317,13 +342,23 @@ fn try_fold(
                 _ => {}
             }
 
-            match (base, args.as_slice()) {
+            match (base, args) {
                 // Binary arithmetic builtins
-                ("add", [a, b]) if is_f64 => fold_binary_arith("add", consts.get(a)?, consts.get(b)?),
-                ("sub", [a, b]) if is_f64 => fold_binary_arith("sub", consts.get(a)?, consts.get(b)?),
-                ("mul", [a, b]) if is_f64 => fold_binary_arith("mul", consts.get(a)?, consts.get(b)?),
-                ("div", [a, b]) if is_f64 => fold_binary_arith("div", consts.get(a)?, consts.get(b)?),
-                ("rem", [a, b]) if is_f64 => fold_binary_arith("rem", consts.get(a)?, consts.get(b)?),
+                ("add", [a, b]) if is_f64 => {
+                    fold_binary_arith("add", consts.get(a)?, consts.get(b)?)
+                }
+                ("sub", [a, b]) if is_f64 => {
+                    fold_binary_arith("sub", consts.get(a)?, consts.get(b)?)
+                }
+                ("mul", [a, b]) if is_f64 => {
+                    fold_binary_arith("mul", consts.get(a)?, consts.get(b)?)
+                }
+                ("div", [a, b]) if is_f64 => {
+                    fold_binary_arith("div", consts.get(a)?, consts.get(b)?)
+                }
+                ("rem", [a, b]) if is_f64 => {
+                    fold_binary_arith("rem", consts.get(a)?, consts.get(b)?)
+                }
 
                 // Unary negation
                 ("neg", [a]) if is_f64 => match consts.get(a)? {
@@ -407,8 +442,6 @@ fn try_fold(
                 _ => None,
             }
         }
-
-        _ => None,
     }
 }
 
@@ -421,7 +454,7 @@ fn fold_not_cmp(
     func: &mut Function,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
     core_builtins: &HashSet<FuncId>,
-) -> bool {
+) -> Result<bool, CoreError> {
     // Build name→FuncId map for the inverse cmp builtins.
     let mut name_to_fid: HashMap<&str, FuncId> = HashMap::new();
     for (fid, name) in func_names
@@ -444,7 +477,7 @@ fn fold_not_cmp(
             if !core_builtins.contains(fid) {
                 continue;
             }
-            let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
+            let fname = core_builtin_name(func_names, *fid)?;
             let inv = match fname {
                 "cmp_eq" => "cmp_ne",
                 "cmp_ne" => "cmp_eq",
@@ -466,24 +499,23 @@ fn fold_not_cmp(
         }
     }
 
-    let updates: Vec<(InstId, FuncId, ValueId, ValueId)> = func
-        .insts
-        .keys()
-        .filter_map(|inst_id| {
-            let inst = &func.insts[inst_id];
-            // Match not_bool(inner) — the canonical not-of-cmp pattern.
-            if let Op::Call { func: fid, args } = &inst.op {
-                let fname = func_names.get(fid).map(|s| s.as_str()).unwrap_or("");
-                if core_builtins.contains(fid) && fname == "not_bool" && args.len() == 1 {
-                    let inner = args[0];
-                    let &(inv_name, a, b) = cmp_defs.get(&inner)?;
-                    let inv_fid = *name_to_fid.get(inv_name)?;
-                    return Some((inst_id, inv_fid, a, b));
+    let mut updates: Vec<(InstId, FuncId, ValueId, ValueId)> = Vec::new();
+    for inst_id in func.insts.keys() {
+        let inst = &func.insts[inst_id];
+        // Match not_bool(inner) — the canonical not-of-cmp pattern.
+        if let Op::Call { func: fid, args } = &inst.op {
+            if !core_builtins.contains(fid) {
+                continue;
+            }
+            if core_builtin_name(func_names, *fid)? == "not_bool" && args.len() == 1 {
+                if let Some(&(inv_name, a, b)) = cmp_defs.get(&args[0]) {
+                    if let Some(&inv_fid) = name_to_fid.get(inv_name) {
+                        updates.push((inst_id, inv_fid, a, b));
+                    }
                 }
             }
-            None
-        })
-        .collect();
+        }
+    }
 
     let changed = !updates.is_empty();
     for (inst_id, inv_fid, a, b) in updates {
@@ -492,7 +524,7 @@ fn fold_not_cmp(
             args: vec![a, b],
         };
     }
-    changed
+    Ok(changed)
 }
 
 /// Run constant folding on a single function. Returns true if any changes were made.
@@ -500,7 +532,7 @@ fn fold_function(
     func: &mut Function,
     func_names: &HashMap<super::super::ir::func::FuncId, String>,
     core_builtins: &HashSet<FuncId>,
-) -> bool {
+) -> Result<bool, CoreError> {
     let mut any_changed = false;
 
     loop {
@@ -508,20 +540,18 @@ fn fold_function(
         let mut changed = false;
 
         // Collect updates: (InstId, result ValueId, folded Constant)
-        let updates: Vec<(InstId, ValueId, Constant)> = func
-            .insts
-            .keys()
-            .filter_map(|inst_id| {
-                let inst = &func.insts[inst_id];
-                let result = inst.result?;
-                // Skip instructions that are already constants.
-                if matches!(&inst.op, Op::Const(_)) {
-                    return None;
-                }
-                let folded = try_fold(&inst.op, &consts, func_names, core_builtins)?;
-                Some((inst_id, result, folded))
-            })
-            .collect();
+        let mut updates: Vec<(InstId, ValueId, Constant)> = Vec::new();
+        for inst_id in func.insts.keys() {
+            let inst = &func.insts[inst_id];
+            let Some(result) = inst.result else { continue };
+            // Skip instructions that are already constants.
+            if matches!(&inst.op, Op::Const(_)) {
+                continue;
+            }
+            if let Some(folded) = try_fold(&inst.op, &consts, func_names, core_builtins)? {
+                updates.push((inst_id, result, folded));
+            }
+        }
 
         for (inst_id, result, constant) in updates {
             let ty = constant.ty();
@@ -538,12 +568,12 @@ fn fold_function(
 
     // Peephole: Not(Cmp) → Cmp(inverse). Runs after constant folding
     // since it doesn't create new folding opportunities.
-    any_changed |= fold_not_cmp(func, func_names, core_builtins);
+    any_changed |= fold_not_cmp(func, func_names, core_builtins)?;
 
     // Fold BrIf with a constant condition → unconditional Br.
     any_changed |= fold_brif_constants(func);
 
-    any_changed
+    Ok(any_changed)
 }
 
 /// JavaScript-style truthiness for IR constants.
@@ -641,7 +671,7 @@ impl Transform for ConstantFolding {
                 &mut module.functions[func_id],
                 &func_names,
                 &module.core_builtin_fids,
-            ) {
+            )? {
                 changed_funcs.insert(func_id);
             }
         }
@@ -942,13 +972,13 @@ mod tests {
         let then_b = fb.create_block();
         let else_b = fb.create_block();
         let (merge, merge_params) = fb.create_block_with_params(&[Type::Float(64)]);
-        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.br_if(cond, then_b, &[], else_b, &[]).unwrap();
         fb.switch_to_block(then_b);
         let pos = fb.const_float(0.0);
-        fb.br(merge, &[pos]);
+        fb.br(merge, &[pos]).unwrap();
         fb.switch_to_block(else_b);
         let neg = fb.const_float(-0.0);
-        fb.br(merge, &[neg]);
+        fb.br(merge, &[neg]).unwrap();
         fb.switch_to_block(merge);
         let one = fb.const_float(1.0);
         let q = fb.div(one, merge_params[0]).unwrap();
@@ -1124,7 +1154,7 @@ mod tests {
         let cond = fb.param(0);
         let then_block = fb.create_block();
         let else_block = fb.create_block();
-        fb.br_if(cond, then_block, &[], else_block, &[]);
+        fb.br_if(cond, then_block, &[], else_block, &[]).unwrap();
 
         fb.switch_to_block(then_block);
         let a = fb.const_float(2.0);

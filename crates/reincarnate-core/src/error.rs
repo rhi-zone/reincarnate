@@ -44,6 +44,17 @@ pub enum CoreError {
         ty: String,
     },
 
+    #[error(
+        "in `{function}`: {edge} to {target} passes {args} argument(s) but the block has {params} parameter(s)"
+    )]
+    BranchArgCountMismatch {
+        function: String,
+        edge: String,
+        target: String,
+        args: usize,
+        params: usize,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

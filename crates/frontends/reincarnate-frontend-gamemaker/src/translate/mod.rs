@@ -779,7 +779,7 @@ fn run_translation_loop(
                 if !terminated {
                     let depth = block_entry_depths.get(&inst.offset).copied().unwrap_or(0);
                     let args = get_branch_args(&stack, depth);
-                    fb.br(block, &args);
+                    fb.br(block, &args).unwrap();
                 }
                 fb.switch_to_block(block);
                 stack.clear();
@@ -823,7 +823,7 @@ fn run_translation_loop(
                         .copied()
                         .unwrap_or(0);
                     let args = get_branch_args(&stack, depth);
-                    fb.br(body_entry_block, &args);
+                    fb.br(body_entry_block, &args).unwrap();
                     terminated = true;
                     continue;
                 }
@@ -878,21 +878,22 @@ fn run_translation_loop(
 
                     // Create loop_header block (no params → WhileLoop shape).
                     let loop_header = fb.create_block();
-                    fb.br(loop_header, &[]);
+                    fb.br(loop_header, &[]).unwrap();
 
                     // Emit loop_header: load counter, compare, conditional branch.
                     fb.switch_to_block(loop_header);
                     let i_h = fb.load(counter_slot, Type::Float(64));
                     let cond = fb.cmp(CmpKind::Lt, i_h, n_val);
                     let with_init_block = fb.create_block();
-                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[]);
+                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[])
+                        .unwrap();
 
                     // Emit with_init_block: load current instance and store into self_slot.
                     fb.switch_to_block(with_init_block);
                     let i_b = fb.load(counter_slot, Type::Float(64));
                     let self_i = fb.get_index(instances_val, i_b, gml_obj_ty);
                     fb.store(self_slot, self_i);
-                    fb.br(body_entry_block, &[]);
+                    fb.br(body_entry_block, &[]).unwrap();
 
                     // Make self_slot accessible to body translation.
                     locals.insert("__with_self__".to_string(), self_slot);
@@ -974,19 +975,20 @@ fn run_translation_loop(
                     }
 
                     let loop_header = fb.create_block();
-                    fb.br(loop_header, &[]);
+                    fb.br(loop_header, &[]).unwrap();
 
                     fb.switch_to_block(loop_header);
                     let i_h = fb.load(counter_slot, Type::Float(64));
                     let cond = fb.cmp(CmpKind::Lt, i_h, n_val);
                     let with_init_block = fb.create_block();
-                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[]);
+                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[])
+                        .unwrap();
 
                     fb.switch_to_block(with_init_block);
                     let i_b = fb.load(counter_slot, Type::Float(64));
                     let self_i = fb.get_index(instances_val, i_b, self_ty);
                     fb.store(self_slot, self_i);
-                    fb.br(body_entry_block, &[]);
+                    fb.br(body_entry_block, &[]).unwrap();
 
                     locals.insert("__with_self__".to_string(), self_slot);
                     with_classref_loop_stack.push(WithClassrefLoopMeta {
@@ -1122,7 +1124,7 @@ fn run_translation_loop(
                     })?;
                     let depth = block_entry_depths.get(&post_with_off).copied().unwrap_or(0);
                     let args = get_branch_args(&stack, depth);
-                    fb.br(fall_block, &args);
+                    fb.br(fall_block, &args).unwrap();
                 } else {
                     fb.ret(None);
                 }
@@ -1140,7 +1142,7 @@ fn run_translation_loop(
                 &stack,
                 block_entry_depths.get(&fall_off).copied().unwrap_or(0),
             );
-            fb.br(fall, &args);
+            fb.br(fall, &args).unwrap();
             terminated = true;
             continue;
         }
@@ -1153,7 +1155,7 @@ fn run_translation_loop(
                     let one = fb.const_float(1.0);
                     let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
                     fb.store(meta.counter_slot, i_next);
-                    fb.br(meta.loop_header, &[]);
+                    fb.br(meta.loop_header, &[]).unwrap();
                     terminated = true;
                     locals.remove("__with_self__");
                     if meta.has_other {
@@ -1170,7 +1172,7 @@ fn run_translation_loop(
                     let one = fb.const_float(1.0);
                     let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
                     fb.store(meta.counter_slot, i_next);
-                    fb.br(meta.loop_header, &[]);
+                    fb.br(meta.loop_header, &[]).unwrap();
                     terminated = true;
                     locals.remove("__with_self__");
                     if meta.has_other {

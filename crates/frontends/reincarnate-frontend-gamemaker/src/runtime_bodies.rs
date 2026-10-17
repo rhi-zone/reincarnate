@@ -103,7 +103,7 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
         defaults: vec![],
         has_rest_param: false,
     };
-    module.register_runtime("xorgen_next", xorgen_next_sig);
+    module.register_runtime("xorgen_next", xorgen_next_sig)?;
 
     attach_body_xorgen_next(module, xorgen_type_id)?;
     attach_body_random(module, xorgen_type_id, math_state_type_id)?;
@@ -1444,19 +1444,19 @@ fn attach_body_approach(module: &mut Module) -> Result<(), CoreError> {
             let ge_block = b.create_block();
 
             let val_lt_target = b.cmp(CmpKind::Lt, value, target);
-            b.br_if(val_lt_target, lt_block, &[], ge_block, &[]);
+            b.br_if(val_lt_target, lt_block, &[], ge_block, &[])?;
 
             // value < target: min(value + amount, target)
             b.switch_to_block(lt_block);
             let added = b.add(value, amount)?;
             let clamped_up = b.try_call_named("min_f64", &[added, target], Type::Float(64))?;
-            b.br(merge_block, &[clamped_up]);
+            b.br(merge_block, &[clamped_up])?;
 
             // value >= target: max(value - amount, target)
             b.switch_to_block(ge_block);
             let subbed = b.sub(value, amount)?;
             let clamped_down = b.try_call_named("max_f64", &[subbed, target], Type::Float(64))?;
-            b.br(merge_block, &[clamped_down]);
+            b.br(merge_block, &[clamped_down])?;
 
             b.switch_to_block(merge_block);
             b.ret(Some(merge_params[0]));
@@ -1542,7 +1542,7 @@ fn attach_body_rectangle_in_rectangle(module: &mut Module) -> Result<(), CoreErr
 
             let ret_zero_block = b.create_block();
             let check_inside_block = b.create_block();
-            b.br_if(no_overlap, ret_zero_block, &[], check_inside_block, &[]);
+            b.br_if(no_overlap, ret_zero_block, &[], check_inside_block, &[])?;
 
             b.switch_to_block(ret_zero_block);
             b.ret(Some(zero));
@@ -1559,7 +1559,7 @@ fn attach_body_rectangle_in_rectangle(module: &mut Module) -> Result<(), CoreErr
 
             let ret_two_block = b.create_block();
             let ret_one_block = b.create_block();
-            b.br_if(fully_inside, ret_two_block, &[], ret_one_block, &[]);
+            b.br_if(fully_inside, ret_two_block, &[], ret_one_block, &[])?;
 
             b.switch_to_block(ret_two_block);
             b.ret(Some(two));
@@ -1701,12 +1701,12 @@ fn attach_body_array_copy(module: &mut Module) -> Result<(), CoreError> {
             let body_block = b.create_block();
             let exit_block = b.create_block();
 
-            b.br(header_block, &[zero]);
+            b.br(header_block, &[zero])?;
 
             b.switch_to_block(header_block);
             let i = header_params[0];
             let done = b.cmp(CmpKind::Ge, i, count);
-            b.br_if(done, exit_block, &[], body_block, &[]);
+            b.br_if(done, exit_block, &[], body_block, &[])?;
 
             // body: dest[destIndex + i] = src[srcIndex + i]; i += 1 → header
             b.switch_to_block(body_block);
@@ -1715,7 +1715,7 @@ fn attach_body_array_copy(module: &mut Module) -> Result<(), CoreError> {
             let val = b.get_index(src, si, Type::Value);
             b.set_index(dest, di, val);
             let next_i = b.add(i, one)?;
-            b.br(header_block, &[next_i]);
+            b.br(header_block, &[next_i])?;
 
             b.switch_to_block(exit_block);
             b.ret(None);
@@ -1757,7 +1757,7 @@ fn attach_body_array_equals(module: &mut Module) -> Result<(), CoreError> {
             let ret_true_block = b.create_block();
 
             // lengths differ → false; else → loop header
-            b.br_if(lengths_differ, ret_false_block, &[], header_block, &[zero]);
+            b.br_if(lengths_differ, ret_false_block, &[], header_block, &[zero])?;
 
             b.switch_to_block(ret_false_block);
             let fv = b.const_bool(false);
@@ -1767,7 +1767,7 @@ fn attach_body_array_equals(module: &mut Module) -> Result<(), CoreError> {
             b.switch_to_block(header_block);
             let i = header_params[0];
             let loop_done = b.cmp(CmpKind::Ge, i, len_a);
-            b.br_if(loop_done, ret_true_block, &[], body_block, &[]);
+            b.br_if(loop_done, ret_true_block, &[], body_block, &[])?;
 
             // body: if a[i] != b[i] → false; else i += 1 → header
             b.switch_to_block(body_block);
@@ -1775,7 +1775,7 @@ fn attach_body_array_equals(module: &mut Module) -> Result<(), CoreError> {
             let bi = b.get_index(bv, i, Type::Value);
             let ne = b.cmp(CmpKind::Ne, ai, bi);
             let next_i = b.add(i, one)?;
-            b.br_if(ne, ret_false_block, &[], header_block, &[next_i]);
+            b.br_if(ne, ret_false_block, &[], header_block, &[next_i])?;
 
             b.switch_to_block(ret_true_block);
             let tv = b.const_bool(true);

@@ -58,12 +58,4 @@ impl NameTable {
     pub fn type_name(&self, id: TypeId) -> Option<&str> {
         self.type_names.get(id).and_then(|n| n.as_deref())
     }
-
-    /// Look up the name of a type by its ID, panicking if unnamed.
-    ///
-    /// # Panics
-    /// Panics if the `TypeId` is not in the table or the type has no name.
-    pub fn type_name_expect(&self, id: TypeId) -> &str {
-        self.type_name(id).expect("TypeId has no name in NameTable")
-    }
 }

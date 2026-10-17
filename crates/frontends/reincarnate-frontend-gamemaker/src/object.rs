@@ -97,12 +97,14 @@ pub fn translate_objects(
 
         let ns = vec!["objects".into()];
 
-        let type_id = mb.add_struct(StructDef {
-            name: obj_name.clone(),
-            namespace: ns.clone(),
-            fields,
-            visibility: Visibility::Public,
-        });
+        let type_id = mb
+            .add_struct(StructDef {
+                name: obj_name.clone(),
+                namespace: ns.clone(),
+                fields,
+                visibility: Visibility::Public,
+            })
+            .map_err(|e| format!("{obj_name}: {e}"))?;
 
         let mut method_ids = Vec::new();
 
@@ -220,7 +222,8 @@ pub fn translate_objects(
             abstract_members: Vec::new(),
             is_dynamic: false,
             zero_initialized: false,
-        });
+        })
+        .map_err(|e| format!("{obj_name}: {e}"))?;
     }
 
     Ok(translated)

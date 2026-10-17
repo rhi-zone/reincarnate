@@ -124,6 +124,12 @@ impl TranslateCtx {
         }
     }
 
+    /// Record an IR-builder refusal (e.g. a branch whose argument count does not
+    /// match its target block) as the translation's error.
+    fn record_core_error(&mut self, e: CoreError) {
+        self.core_error.get_or_insert(e);
+    }
+
     /// Call a registered builtin by name. A name missing from the registry is recorded as
     /// the translation's error; the returned value is a placeholder that is never emitted
     /// because `check` fails.
@@ -771,10 +777,14 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                 let merge_param = merge_params[0];
-                self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]);
+                if let Err(e) = self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(rhs_block);
                 let rhs = self.lower_oxc_expr(&log.right, pp);
-                self.fb.br(merge_block, &[rhs]);
+                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(merge_block);
                 merge_param
             }
@@ -785,10 +795,14 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                 let merge_param = merge_params[0];
-                self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]);
+                if let Err(e) = self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(rhs_block);
                 let rhs = self.lower_oxc_expr(&log.right, pp);
-                self.fb.br(merge_block, &[rhs]);
+                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(merge_block);
                 merge_param
             }
@@ -802,10 +816,14 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                 let merge_param = merge_params[0];
-                self.fb.br_if(is_null, rhs_block, &[], merge_block, &[lhs]);
+                if let Err(e) = self.fb.br_if(is_null, rhs_block, &[], merge_block, &[lhs]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(rhs_block);
                 let rhs = self.lower_oxc_expr(&log.right, pp);
-                self.fb.br(merge_block, &[rhs]);
+                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(merge_block);
                 merge_param
             }
@@ -824,13 +842,19 @@ impl TranslateCtx {
         let ty = self.fb.fresh_var();
         let merge_params = self.fb.add_block_params(merge_block, &[ty]);
         let merge_param = merge_params[0];
-        self.fb.br_if(cond_val, then_block, &[], else_block, &[]);
+        if let Err(e) = self.fb.br_if(cond_val, then_block, &[], else_block, &[]) {
+            self.record_core_error(e);
+        }
         self.fb.switch_to_block(then_block);
         let then_val = self.lower_oxc_expr(&cond.consequent, pp);
-        self.fb.br(merge_block, &[then_val]);
+        if let Err(e) = self.fb.br(merge_block, &[then_val]) {
+            self.record_core_error(e);
+        }
         self.fb.switch_to_block(else_block);
         let else_val = self.lower_oxc_expr(&cond.alternate, pp);
-        self.fb.br(merge_block, &[else_val]);
+        if let Err(e) = self.fb.br(merge_block, &[else_val]) {
+            self.record_core_error(e);
+        }
         self.fb.switch_to_block(merge_block);
         merge_param
     }
@@ -1171,15 +1195,21 @@ impl TranslateCtx {
                 let then_block = self.fb.create_block();
                 let else_block = self.fb.create_block();
                 let merge_block = self.fb.create_block();
-                self.fb.br_if(cond, then_block, &[], else_block, &[]);
+                if let Err(e) = self.fb.br_if(cond, then_block, &[], else_block, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(then_block);
                 self.lower_oxc_statement(&if_stmt.consequent, pp);
-                self.fb.br(merge_block, &[]);
+                if let Err(e) = self.fb.br(merge_block, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(else_block);
                 if let Some(alt) = &if_stmt.alternate {
                     self.lower_oxc_statement(alt, pp);
                 }
-                self.fb.br(merge_block, &[]);
+                if let Err(e) = self.fb.br(merge_block, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(merge_block);
             }
             js::Statement::ForStatement(for_stmt) => {
@@ -1199,22 +1229,30 @@ impl TranslateCtx {
                 let body = self.fb.create_block();
                 let latch = self.fb.create_block();
                 let exit = self.fb.create_block();
-                self.fb.br(header, &[]);
+                if let Err(e) = self.fb.br(header, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(header);
                 let cond = if let Some(test) = &for_stmt.test {
                     self.lower_oxc_expr(test, pp)
                 } else {
                     self.fb.const_bool(true)
                 };
-                self.fb.br_if(cond, body, &[], exit, &[]);
+                if let Err(e) = self.fb.br_if(cond, body, &[], exit, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(body);
                 self.lower_oxc_statement(&for_stmt.body, pp);
-                self.fb.br(latch, &[]);
+                if let Err(e) = self.fb.br(latch, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(latch);
                 if let Some(update) = &for_stmt.update {
                     self.lower_oxc_expr(update, pp);
                 }
-                self.fb.br(header, &[]);
+                if let Err(e) = self.fb.br(header, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(exit);
             }
             js::Statement::ForInStatement(_) | js::Statement::ForOfStatement(_) => {
@@ -1239,23 +1277,33 @@ impl TranslateCtx {
                 let header = self.fb.create_block();
                 let body_block = self.fb.create_block();
                 let exit = self.fb.create_block();
-                self.fb.br(header, &[]);
+                if let Err(e) = self.fb.br(header, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(header);
                 let cond = self.lower_oxc_expr(&while_stmt.test, pp);
-                self.fb.br_if(cond, body_block, &[], exit, &[]);
+                if let Err(e) = self.fb.br_if(cond, body_block, &[], exit, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(body_block);
                 self.lower_oxc_statement(&while_stmt.body, pp);
-                self.fb.br(header, &[]);
+                if let Err(e) = self.fb.br(header, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(exit);
             }
             js::Statement::DoWhileStatement(do_while) => {
                 let body_block = self.fb.create_block();
                 let exit = self.fb.create_block();
-                self.fb.br(body_block, &[]);
+                if let Err(e) = self.fb.br(body_block, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(body_block);
                 self.lower_oxc_statement(&do_while.body, pp);
                 let cond = self.lower_oxc_expr(&do_while.test, pp);
-                self.fb.br_if(cond, body_block, &[], exit, &[]);
+                if let Err(e) = self.fb.br_if(cond, body_block, &[], exit, &[]) {
+                    self.record_core_error(e);
+                }
                 self.fb.switch_to_block(exit);
             }
             js::Statement::EmptyStatement(_) => {}
@@ -1290,12 +1338,18 @@ impl TranslateCtx {
                     let ty = self.fb.fresh_var();
                     let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                     let merge_param = merge_params[0];
-                    self.fb
-                        .br_if(is_null, merge_block, &[null], call_block, &[]);
+                    if let Err(e) = self
+                        .fb
+                        .br_if(is_null, merge_block, &[null], call_block, &[])
+                    {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(call_block);
                     let ty = self.fb.fresh_var();
                     let result = self.fb.call_indirect(callee, &args, ty);
-                    self.fb.br(merge_block, &[result]);
+                    if let Err(e) = self.fb.br(merge_block, &[result]) {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(merge_block);
                     merge_param
                 } else {
@@ -1315,12 +1369,18 @@ impl TranslateCtx {
                     let ty = self.fb.fresh_var();
                     let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                     let merge_param = merge_params[0];
-                    self.fb
-                        .br_if(is_null, merge_block, &[null], access_block, &[]);
+                    if let Err(e) = self
+                        .fb
+                        .br_if(is_null, merge_block, &[null], access_block, &[])
+                    {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(access_block);
                     let field_ty = self.fb.fresh_var();
                     let result = self.fb.get_field(obj, mem.property.name.as_str(), field_ty);
-                    self.fb.br(merge_block, &[result]);
+                    if let Err(e) = self.fb.br(merge_block, &[result]) {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(merge_block);
                     merge_param
                 } else {
@@ -1341,12 +1401,18 @@ impl TranslateCtx {
                     let ty = self.fb.fresh_var();
                     let merge_params = self.fb.add_block_params(merge_block, &[ty]);
                     let merge_param = merge_params[0];
-                    self.fb
-                        .br_if(is_null, merge_block, &[null], access_block, &[]);
+                    if let Err(e) = self
+                        .fb
+                        .br_if(is_null, merge_block, &[null], access_block, &[])
+                    {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(access_block);
                     let ty = self.fb.fresh_var();
                     let result = self.fb.get_index(obj, idx, ty);
-                    self.fb.br(merge_block, &[result]);
+                    if let Err(e) = self.fb.br(merge_block, &[result]) {
+                        self.record_core_error(e);
+                    }
                     self.fb.switch_to_block(merge_block);
                     merge_param
                 } else {
@@ -1766,7 +1832,9 @@ impl TranslateCtx {
 
     fn lower_if_clauses(&mut self, clauses: &[MacroClause], index: usize, merge_block: BlockId) {
         if index >= clauses.len() {
-            self.fb.br(merge_block, &[]);
+            if let Err(e) = self.fb.br(merge_block, &[]) {
+                self.record_core_error(e);
+            }
             return;
         }
 
@@ -1774,7 +1842,9 @@ impl TranslateCtx {
 
         if clause.kind == "else" {
             self.lower_nodes(&clause.body);
-            self.fb.br(merge_block, &[]);
+            if let Err(e) = self.fb.br(merge_block, &[]) {
+                self.record_core_error(e);
+            }
             return;
         }
 
@@ -1786,11 +1856,15 @@ impl TranslateCtx {
         let then_block = self.fb.create_block();
         let else_block = self.fb.create_block();
 
-        self.fb.br_if(cond, then_block, &[], else_block, &[]);
+        if let Err(e) = self.fb.br_if(cond, then_block, &[], else_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(then_block);
         self.lower_nodes(&clause.body);
-        self.fb.br(merge_block, &[]);
+        if let Err(e) = self.fb.br(merge_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(else_block);
         self.lower_if_clauses(clauses, index + 1, merge_block);
@@ -1827,7 +1901,9 @@ impl TranslateCtx {
         let latch_block = self.fb.create_block();
         let exit_block = self.fb.create_block();
 
-        self.fb.br(header_block, &[]);
+        if let Err(e) = self.fb.br(header_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(header_block);
         let cond_val = if let Some(cond_expr) = cond {
@@ -1835,19 +1911,25 @@ impl TranslateCtx {
         } else {
             self.fb.const_bool(true)
         };
-        self.fb.br_if(cond_val, body_block, &[], exit_block, &[]);
+        if let Err(e) = self.fb.br_if(cond_val, body_block, &[], exit_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(body_block);
         for clause in clauses {
             self.lower_nodes(&clause.body);
         }
-        self.fb.br(latch_block, &[]);
+        if let Err(e) = self.fb.br(latch_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(latch_block);
         if let Some(update_expr) = update {
             self.lower_expr(update_expr);
         }
-        self.fb.br(header_block, &[]);
+        if let Err(e) = self.fb.br(header_block, &[]) {
+            self.record_core_error(e);
+        }
 
         self.fb.switch_to_block(exit_block);
     }

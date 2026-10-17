@@ -41,7 +41,7 @@ static GML_MODULE: std::sync::LazyLock<Module> = std::sync::LazyLock::new(|| {
     let mut m = Module::new("test_gml".to_string());
     let rt_type_id = m.intern_type("GameRuntime");
     let rt_ty = reincarnate_core::ir::ty::Type::Instance(rt_type_id);
-    crate::register_gml_syscall_intrinsics(&mut m, rt_ty);
+    crate::register_gml_syscall_intrinsics(&mut m, rt_ty).unwrap();
     m
 });
 
@@ -760,11 +760,13 @@ fn test_call_opcode_emits_ir_call() {
     let mut call_module = Module::new("test_call".to_string());
     let rt_type_id_call = call_module.intern_type("GameRuntime");
     let rt_ty_call = reincarnate_core::ir::ty::Type::Instance(rt_type_id_call);
-    crate::register_gml_syscall_intrinsics(&mut call_module, rt_ty_call);
-    call_module.register_runtime(
-        "show_debug_message".to_string(),
-        reincarnate_core::ir::ty::FunctionSig::default(),
-    );
+    crate::register_gml_syscall_intrinsics(&mut call_module, rt_ty_call).unwrap();
+    call_module
+        .register_runtime(
+            "show_debug_message".to_string(),
+            reincarnate_core::ir::ty::FunctionSig::default(),
+        )
+        .unwrap();
     let call_registry = call_module.runtime_registry.clone();
     let ctx = make_ctx(
         false,
