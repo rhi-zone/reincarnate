@@ -857,7 +857,9 @@ fn run_translation_loop(
 
                     // Emit pre-loop setup in the current block.
                     let instances_ty = fb.fresh_var();
-                    let instances_val = fb.call_named("getInstances", &[], instances_ty);
+                    let instances_val = fb
+                        .try_call_named("getInstances", &[], instances_ty)
+                        .map_err(|e| e.to_string())?;
                     let n_ty = fb.fresh_var();
                     let n_val = fb.get_field(instances_val, "length", n_ty);
                     let counter_slot = fb.alloc(Type::Float(64));
@@ -953,8 +955,9 @@ fn run_translation_loop(
 
                     // Emit pre-loop setup.
                     let instances_ty = fb.fresh_var();
-                    let instances_val =
-                        fb.call_named("getInstancesOf", &[target_obj], instances_ty);
+                    let instances_val = fb
+                        .try_call_named("getInstancesOf", &[target_obj], instances_ty)
+                        .map_err(|e| e.to_string())?;
                     let n_ty = fb.fresh_var();
                     let n_val = fb.get_field(instances_val, "length", n_ty);
                     let counter_slot = fb.alloc(Type::Float(64));
@@ -1110,11 +1113,12 @@ fn run_translation_loop(
                 // Emit: withInstances(target, closure).
                 let closure_ty = fb.fresh_var();
                 let closure_val = fb.make_closure(&inner_name, &capture_vals, closure_ty);
-                fb.call_named(
+                fb.try_call_named(
                     "GameMaker.Instance.withInstances",
                     &[rt_val, target_obj, closure_val],
                     Type::Void,
-                );
+                )
+                .map_err(|e| e.to_string())?;
 
                 // Branch unconditionally to the post-with block; running off the
                 // end of the code after the with-block ends the function.

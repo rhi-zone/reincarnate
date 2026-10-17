@@ -147,26 +147,7 @@ export class GMLRoom {
   }
 
   create(restart = false): void {
-    const rt = this.rt;
-    const idx = rt._roomInstances.indexOf(this);
-    const data = rt._roomDatas[idx];
-    if (!data) return;
-
-    const instances: GMLObject[] = [];
-    for (const obj of data.objs) {
-      const clazz = rt.classes[obj.obj];
-      if (!clazz) continue;
-      const proto = clazz.prototype;
-      if (!proto.persistent || rt._instanceNumber(clazz) === 0) {
-        instances.push(rt._instanceCreate(obj.pos.x, obj.pos.y, clazz, true));
-      }
-    }
-    for (const instance of instances) {
-      rt._self = instance; instance.create(); rt._self = null;
-    }
-    // Room creation code runs after all instance creation events (GML semantics).
-    const creationCode = rt.roomCreationCode[idx];
-    if (creationCode) creationCode(rt);
+    throw new Error("gamemaker runtime: create requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   destroy(restart = false): void {

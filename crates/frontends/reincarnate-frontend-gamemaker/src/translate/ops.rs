@@ -276,7 +276,9 @@ fn translate_arithmetic_op(
             let a = pop(stack, inst)?;
             // Use the explicit type suffix from the GML instruction type tag.
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("add", suffix), &[a, b], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("add", suffix), &[a, b], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -284,7 +286,9 @@ fn translate_arithmetic_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("sub", suffix), &[a, b], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("sub", suffix), &[a, b], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -292,7 +296,9 @@ fn translate_arithmetic_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("mul", suffix), &[a, b], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("mul", suffix), &[a, b], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -300,7 +306,9 @@ fn translate_arithmetic_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("div", suffix), &[a, b], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("div", suffix), &[a, b], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -308,21 +316,27 @@ fn translate_arithmetic_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("rem", suffix), &[a, b], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("rem", suffix), &[a, b], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Neg => {
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
-            let r = fb.call_named(&arith_callee("neg", suffix), &[a], ret_ty);
+            let r = fb
+                .try_call_named(&arith_callee("neg", suffix), &[a], ret_ty)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Not => {
             let a = pop(stack, inst)?;
             // GML `!` always operates on Bool.
-            let r = fb.call_named("not_bool", &[a], Type::Bool);
+            let r = fb
+                .try_call_named("not_bool", &[a], Type::Bool)
+                .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -384,19 +398,21 @@ fn emit_gml_bitwise_bin(
     a: ValueId,
     b: ValueId,
     ret_ty: Type,
-) -> ValueId {
+) -> Result<ValueId, String> {
     let needs_coerce = matches!(ret_ty, Type::Float(64));
     let (a_i, b_i) = if needs_coerce {
         (fb.coerce(a, Type::Int(32)), fb.coerce(b, Type::Int(32)))
     } else {
         (a, b)
     };
-    let r_i = fb.call_named(&format!("{op}_i32"), &[a_i, b_i], Type::Int(32));
-    if needs_coerce {
+    let r_i = fb
+        .try_call_named(&format!("{op}_i32"), &[a_i, b_i], Type::Int(32))
+        .map_err(|e| e.to_string())?;
+    Ok(if needs_coerce {
         fb.coerce(r_i, Type::Float(64))
     } else {
         r_i
-    }
+    })
 }
 
 // ============================================================
@@ -421,10 +437,11 @@ fn translate_bitwise_cmp_op(
             let a = pop(stack, inst)?;
             // GML uses one And opcode for both `&&` (Bool operands) and `&` (Int operands).
             let r = if inst.type1 == DataType::Bool {
-                fb.call_named("and_bool", &[a, b], Type::Bool)
+                fb.try_call_named("and_bool", &[a, b], Type::Bool)
+                    .map_err(|e| e.to_string())?
             } else {
                 let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-                emit_gml_bitwise_bin(fb, "bitand", a, b, ret_ty)
+                emit_gml_bitwise_bin(fb, "bitand", a, b, ret_ty)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -434,10 +451,11 @@ fn translate_bitwise_cmp_op(
             let a = pop(stack, inst)?;
             // GML uses one Or opcode for both `||` (Bool operands) and `|` (Int operands).
             let r = if inst.type1 == DataType::Bool {
-                fb.call_named("or_bool", &[a, b], Type::Bool)
+                fb.try_call_named("or_bool", &[a, b], Type::Bool)
+                    .map_err(|e| e.to_string())?
             } else {
                 let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-                emit_gml_bitwise_bin(fb, "bitor", a, b, ret_ty)
+                emit_gml_bitwise_bin(fb, "bitor", a, b, ret_ty)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -446,7 +464,7 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "bitxor", a, b, ret_ty);
+            let r = emit_gml_bitwise_bin(fb, "bitxor", a, b, ret_ty)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -454,7 +472,7 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "shl", a, b, ret_ty);
+            let r = emit_gml_bitwise_bin(fb, "shl", a, b, ret_ty)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -462,7 +480,7 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
-            let r = emit_gml_bitwise_bin(fb, "shr", a, b, ret_ty);
+            let r = emit_gml_bitwise_bin(fb, "shr", a, b, ret_ty)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -818,7 +836,9 @@ fn translate_call_op(
                 // so the PushI -9 skip fires for InstanceType::Stacktop too.
                 if func_name == "@@Global@@" && argc == 0 {
                     let ty = fb.fresh_var();
-                    let result = fb.call_named("@@Global@@", &[], ty);
+                    let result = fb
+                        .try_call_named("@@Global@@", &[], ty)
+                        .map_err(|e| e.to_string())?;
                     gml_sizes.insert(result, 4);
                     stack.push(result);
                     *global_scope_on_stack = true;
@@ -834,10 +854,13 @@ fn translate_call_op(
                     let result = if popped.len() == 1 {
                         popped[0]
                     } else {
-                        let mut acc =
-                            fb.call_named("max_f64", &[popped[0], popped[1]], Type::Float(64));
+                        let mut acc = fb
+                            .try_call_named("max_f64", &[popped[0], popped[1]], Type::Float(64))
+                            .map_err(|e| e.to_string())?;
                         for &next in &popped[2..] {
-                            acc = fb.call_named("max_f64", &[acc, next], Type::Float(64));
+                            acc = fb
+                                .try_call_named("max_f64", &[acc, next], Type::Float(64))
+                                .map_err(|e| e.to_string())?;
                         }
                         acc
                     };
@@ -855,10 +878,13 @@ fn translate_call_op(
                     let result = if popped.len() == 1 {
                         popped[0]
                     } else {
-                        let mut acc =
-                            fb.call_named("min_f64", &[popped[0], popped[1]], Type::Float(64));
+                        let mut acc = fb
+                            .try_call_named("min_f64", &[popped[0], popped[1]], Type::Float(64))
+                            .map_err(|e| e.to_string())?;
                         for &next in &popped[2..] {
-                            acc = fb.call_named("min_f64", &[acc, next], Type::Float(64));
+                            acc = fb
+                                .try_call_named("min_f64", &[acc, next], Type::Float(64))
+                                .map_err(|e| e.to_string())?;
                         }
                         acc
                     };
@@ -876,13 +902,17 @@ fn translate_call_op(
                     let result = if popped.len() == 1 {
                         popped[0]
                     } else {
-                        let mut sum =
-                            fb.call_named("add_f64", &[popped[0], popped[1]], Type::Float(64));
+                        let mut sum = fb
+                            .try_call_named("add_f64", &[popped[0], popped[1]], Type::Float(64))
+                            .map_err(|e| e.to_string())?;
                         for &next in &popped[2..] {
-                            sum = fb.call_named("add_f64", &[sum, next], Type::Float(64));
+                            sum = fb
+                                .try_call_named("add_f64", &[sum, next], Type::Float(64))
+                                .map_err(|e| e.to_string())?;
                         }
                         let count = fb.const_float(argc as f64);
-                        fb.call_named("div_f64", &[sum, count], Type::Float(64))
+                        fb.try_call_named("div_f64", &[sum, count], Type::Float(64))
+                            .map_err(|e| e.to_string())?
                     };
                     gml_sizes.insert(result, 4);
                     stack.push(result);
@@ -995,7 +1025,9 @@ fn translate_call_op(
                         args.push(ctor_ref);
                         args.extend_from_slice(ctor_args);
                         let ret_ty = fb.fresh_var();
-                        let result = fb.call_named("@@NewGMLObject@@", &args, ret_ty);
+                        let result = fb
+                            .try_call_named("@@NewGMLObject@@", &args, ret_ty)
+                            .map_err(|e| e.to_string())?;
                         gml_sizes.insert(result, 4);
                         stack.push(result);
                         return Ok(());
@@ -1056,7 +1088,9 @@ fn translate_call_op(
                     args.insert(0, rt_val);
                 }
                 let ret_ty = fb.fresh_var();
-                let result = fb.call_named(&func_name, &args, ret_ty);
+                let result = fb
+                    .try_call_named(&func_name, &args, ret_ty)
+                    .map_err(|e| e.to_string())?;
                 gml_sizes.insert(result, 4); // Call returns Variable (16 bytes)
                 stack.push(result);
             }

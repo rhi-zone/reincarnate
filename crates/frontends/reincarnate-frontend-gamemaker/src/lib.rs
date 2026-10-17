@@ -454,13 +454,13 @@ impl Frontend for GameMakerFrontend {
         // These are not GML-level builtins — they have no IR body and are
         // lowered directly by the TypeScript backend's `lower_builtin_opt`.
         // They must be registered before `register_runtime_bodies` so that
-        // IR body builders can call them via `call_named`.
+        // IR body builders can call them via `try_call_named`.
         register_gml_backend_primitives(&mut module);
 
         // Attach IR bodies to closed-form math runtime stubs.  The stubs were
         // registered above by the builtins_generated loop; these bodies replace
         // their empty entry blocks so the IR inliner can expand them later.
-        runtime_bodies::register_runtime_bodies(&mut module);
+        runtime_bodies::register_runtime_bodies(&mut module)?;
 
         Ok(FrontendOutput {
             modules: vec![module],
@@ -1752,7 +1752,7 @@ fn add_extension_stubs(
 /// These are functions that have no IR body — each backend lowers them directly
 /// to native constructs (e.g. regex method calls, index expressions).  They
 /// must exist in the runtime registry so that IR body builders can reference
-/// them via `call_named`.
+/// them via `try_call_named`.
 fn register_gml_backend_primitives(module: &mut Module) {
     // string_byte_at_rt: (String, Float64) -> Float64
     // Emitted as: str.charCodeAt(index) || 0
@@ -1845,7 +1845,7 @@ fn register_gml_backend_primitives(module: &mut Module) {
         },
     );
     // _typeof: (Value) -> String
-    // GML typeof() — its IR body delegates to the core builtin typeof_gml.
+    // GML typeof() — implemented by the runtime.
     module.register_runtime(
         "_typeof",
         FunctionSig {

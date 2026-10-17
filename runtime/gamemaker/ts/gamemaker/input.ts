@@ -76,26 +76,7 @@ export function createInputAPI(rt: GameRuntime) {
   }
 
   function activateMouse(ax: number, ay: number, override = false): void {
-    for (const obj of rt.roomVariables) {
-      if (obj.sprite_index === undefined) continue;
-      const sprite = rt.sprites[obj.sprite_index];
-      if (!sprite) continue;
-      const bx = obj.x;
-      const by = obj.y;
-      const lx = (ax - bx + sprite.origin.x) / obj.image_xscale;
-      const ly = (ay - by + sprite.origin.y) / obj.image_yscale;
-      if (lx >= 0 && ly >= 0 && lx < sprite.size.width && ly < sprite.size.height) {
-        if (override || !obj[ACTIVE]) {
-          obj[ACTIVE] = true;
-          obj.mouseenter();
-        }
-      } else {
-        if (override || obj[ACTIVE]) {
-          obj[ACTIVE] = false;
-          obj.mouseleave();
-        }
-      }
-    }
+    throw new Error("gamemaker runtime: activateMouse requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function codeToGmlKeyCode(code: string, key: string): number {

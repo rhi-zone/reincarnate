@@ -133,27 +133,32 @@ pub(super) fn translate_push_variable(
                 };
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val =
-                    fb.call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty);
+                let val = fb
+                    .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             } else {
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val = fb.call_named(
-                    "GameMaker.Instance.getField",
-                    &[rt_val, target, name_val],
-                    ty,
-                );
+                let val = fb
+                    .try_call_named(
+                        "GameMaker.Instance.getField",
+                        &[rt_val, target, name_val],
+                        ty,
+                    )
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         } else {
             let name_val = fb.const_string(&var_name);
             let ty = fb.fresh_var();
-            let val = fb.call_named(
-                "GameMaker.Instance.getField",
-                &[rt_val, target, name_val],
-                ty,
-            );
+            let val = fb
+                .try_call_named(
+                    "GameMaker.Instance.getField",
+                    &[rt_val, target, name_val],
+                    ty,
+                )
+                .map_err(|e| e.to_string())?;
             stack.push(val);
         }
         return Ok(());
@@ -185,7 +190,9 @@ pub(super) fn translate_push_variable(
             vec![rt_val, obj_id, name_val, dim1]
         };
         let ty = fb.fresh_var();
-        let val = fb.call_named("GameMaker.Instance.getOn", &args, ty);
+        let val = fb
+            .try_call_named("GameMaker.Instance.getOn", &args, ty)
+            .map_err(|e| e.to_string())?;
         stack.push(val);
         return Ok(());
     }
@@ -305,7 +312,9 @@ pub(super) fn translate_push_variable(
                     vec![rt_val, obj_id, name_val, dim1]
                 };
                 let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Instance.getOn", &args, ty);
+                let val = fb
+                    .try_call_named("GameMaker.Instance.getOn", &args, ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             } else {
                 // Unknown dim2: emit a runtime getOn with the dim2 value as the object.
@@ -316,7 +325,9 @@ pub(super) fn translate_push_variable(
                     vec![rt_val, dim2, name_val, dim1]
                 };
                 let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Instance.getOn", &args, ty);
+                let val = fb
+                    .try_call_named("GameMaker.Instance.getOn", &args, ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         } else {
@@ -337,7 +348,9 @@ pub(super) fn translate_push_variable(
                 vec![rt_val, obj_id, name_val, dim1]
             };
             let ty = fb.fresh_var();
-            let val = fb.call_named("GameMaker.Instance.getOn", &args, ty);
+            let val = fb
+                .try_call_named("GameMaker.Instance.getOn", &args, ty)
+                .map_err(|e| e.to_string())?;
             stack.push(val);
         }
         return Ok(());
@@ -449,7 +462,9 @@ pub(super) fn translate_push_variable(
                 // Script context without self: variable is a global.
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Global.get", &[rt_val, name_val], ty);
+                let val = fb
+                    .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         }
@@ -469,7 +484,9 @@ pub(super) fn translate_push_variable(
             }
             let name_val = fb.const_string(&var_name);
             let ty = fb.fresh_var();
-            let val = fb.call_named("GameMaker.Global.get", &[rt_val, name_val], ty);
+            let val = fb
+                .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
+                .map_err(|e| e.to_string())?;
             stack.push(val);
         }
         Some(InstanceType::Other) => {
@@ -489,14 +506,18 @@ pub(super) fn translate_push_variable(
             } else {
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Instance.getOther", &[rt_val, name_val], ty);
+                let val = fb
+                    .try_call_named("GameMaker.Instance.getOther", &[rt_val, name_val], ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         }
         Some(InstanceType::All) => {
             let name_val = fb.const_string(&var_name);
             let ty = fb.fresh_var();
-            let val = fb.call_named("GameMaker.Instance.getAll", &[rt_val, name_val], ty);
+            let val = fb
+                .try_call_named("GameMaker.Instance.getAll", &[rt_val, name_val], ty)
+                .map_err(|e| e.to_string())?;
             stack.push(val);
         }
         Some(InstanceType::Stacktop) => {
@@ -541,27 +562,32 @@ pub(super) fn translate_push_variable(
                     };
                     let name_val = fb.const_string(&var_name);
                     let ty = fb.fresh_var();
-                    let val =
-                        fb.call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty);
+                    let val = fb
+                        .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
+                        .map_err(|e| e.to_string())?;
                     stack.push(val);
                 } else {
                     let name_val = fb.const_string(&var_name);
                     let ty = fb.fresh_var();
-                    let val = fb.call_named(
-                        "GameMaker.Instance.getField",
-                        &[rt_val, target, name_val],
-                        ty,
-                    );
+                    let val = fb
+                        .try_call_named(
+                            "GameMaker.Instance.getField",
+                            &[rt_val, target, name_val],
+                            ty,
+                        )
+                        .map_err(|e| e.to_string())?;
                     stack.push(val);
                 }
             } else {
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val = fb.call_named(
-                    "GameMaker.Instance.getField",
-                    &[rt_val, target, name_val],
-                    ty,
-                );
+                let val = fb
+                    .try_call_named(
+                        "GameMaker.Instance.getField",
+                        &[rt_val, target, name_val],
+                        ty,
+                    )
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         }
@@ -596,7 +622,9 @@ pub(super) fn translate_push_variable(
             } else {
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val = fb.call_named("GameMaker.Global.get", &[rt_val, name_val], ty);
+                let val = fb
+                    .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             }
         }
@@ -610,8 +638,9 @@ pub(super) fn translate_push_variable(
                 };
                 let name_val = fb.const_string(&var_name);
                 let ty = fb.fresh_var();
-                let val =
-                    fb.call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty);
+                let val = fb
+                    .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
+                    .map_err(|e| e.to_string())?;
                 stack.push(val);
             } else {
                 // GMS2.3+ Static (-15) or other unknown negative instance type.
@@ -683,26 +712,29 @@ pub(super) fn translate_pop(
                         fb.const_int(obj_idx, 64)
                     };
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Instance.setOn",
                         &[rt_val, obj_id, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 } else {
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Instance.setField",
                         &[rt_val, target, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             } else {
                 let name_val = fb.const_string(&var_name);
-                fb.call_named(
+                fb.try_call_named(
                     "GameMaker.Instance.setField",
                     &[rt_val, target, name_val, value],
                     Type::Void,
-                );
+                )
+                .map_err(|e| e.to_string())?;
             }
             return Ok(());
         }
@@ -777,7 +809,8 @@ pub(super) fn translate_pop(
                         } else {
                             vec![rt_val, self_id, name_val, dim1, value]
                         };
-                        fb.call_named("GameMaker.Instance.setOn", &args, Type::Void);
+                        fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
+                            .map_err(|e| e.to_string())?;
                     }
                 } else if let Some(obj_idx) = dim2_scope.as_ref().and_then(const_as_i64) {
                     // Cross-object: dim2 is the OBJT index of the target object.
@@ -792,7 +825,8 @@ pub(super) fn translate_pop(
                     } else {
                         vec![rt_val, obj_id, name_val, dim1, value]
                     };
-                    fb.call_named("GameMaker.Instance.setOn", &args, Type::Void);
+                    fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
+                        .map_err(|e| e.to_string())?;
                 } else {
                     // Unknown dim2: emit a runtime setOn with the dim2 value as the object.
                     let name_val = fb.const_string(&var_name);
@@ -801,7 +835,8 @@ pub(super) fn translate_pop(
                     } else {
                         vec![rt_val, dim2, name_val, dim1, value]
                     };
-                    fb.call_named("GameMaker.Instance.setOn", &args, Type::Void);
+                    fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
+                        .map_err(|e| e.to_string())?;
                 }
             } else {
                 // Cross-object indexed write (ref_type != 0, or script context):
@@ -818,7 +853,8 @@ pub(super) fn translate_pop(
                 } else {
                     vec![rt_val, obj_id, name_val, dim1, value]
                 };
-                fb.call_named("GameMaker.Instance.setOn", &args, Type::Void);
+                fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
+                    .map_err(|e| e.to_string())?;
             }
             return Ok(());
         }
@@ -868,11 +904,12 @@ pub(super) fn translate_pop(
                     fb.set_field(self_val, &var_name, value);
                 } else {
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Global.set",
                         &[rt_val, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             Some(InstanceType::Arg) => {
@@ -885,11 +922,12 @@ pub(super) fn translate_pop(
                     fb.set_field(self_param, &var_name, value);
                 } else {
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Global.set",
                         &[rt_val, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             Some(InstanceType::Global) => {
@@ -898,11 +936,12 @@ pub(super) fn translate_pop(
                     return Err(argument_write_error(inst, &var_name));
                 }
                 let name_val = fb.const_string(&var_name);
-                fb.call_named(
+                fb.try_call_named(
                     "GameMaker.Global.set",
                     &[rt_val, name_val, value],
                     Type::Void,
-                );
+                )
+                .map_err(|e| e.to_string())?;
             }
             Some(InstanceType::Other) => {
                 if ctx.has_other {
@@ -916,20 +955,22 @@ pub(super) fn translate_pop(
                     fb.set_field(other_val, &var_name, value);
                 } else {
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Instance.setOther",
                         &[rt_val, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             Some(InstanceType::All) => {
                 let name_val = fb.const_string(&var_name);
-                fb.call_named(
+                fb.try_call_named(
                     "GameMaker.Instance.setAll",
                     &[rt_val, name_val, value],
                     Type::Void,
-                );
+                )
+                .map_err(|e| e.to_string())?;
             }
             Some(InstanceType::Stacktop) => {
                 let raw_target = pop(stack, inst)?;
@@ -951,26 +992,29 @@ pub(super) fn translate_pop(
                             fb.const_int(obj_idx, 64)
                         };
                         let name_val = fb.const_string(&var_name);
-                        fb.call_named(
+                        fb.try_call_named(
                             "GameMaker.Instance.setOn",
                             &[rt_val, obj_id, name_val, value],
                             Type::Void,
-                        );
+                        )
+                        .map_err(|e| e.to_string())?;
                     } else {
                         let name_val = fb.const_string(&var_name);
-                        fb.call_named(
+                        fb.try_call_named(
                             "GameMaker.Instance.setField",
                             &[rt_val, target, name_val, value],
                             Type::Void,
-                        );
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
                 } else {
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Instance.setField",
                         &[rt_val, target, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             _ => {
@@ -981,11 +1025,12 @@ pub(super) fn translate_pop(
                         fb.const_int(instance as i64, 64)
                     };
                     let name_val = fb.const_string(&var_name);
-                    fb.call_named(
+                    fb.try_call_named(
                         "GameMaker.Instance.setOn",
                         &[rt_val, obj_id, name_val, value],
                         Type::Void,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 } else {
                     // GMS2.3+ Static (-15) or other unknown negative instance.
                     if parse_argument_index(&var_name).is_some() {

@@ -47,17 +47,7 @@ export function createDrawAPI(rt: GameRuntime) {
   // ---- Helpers ----
 
   function getFontLookup(fontIdx: number): Map<number, FontGlyph> {
-    if (!draw.fontLookups[fontIdx]) {
-      const map = new Map<number, FontGlyph>();
-      const font = rt.fonts[fontIdx];
-      if (font) {
-        for (const c of font.chars) {
-          map.set(c.char, c);
-        }
-      }
-      draw.fontLookups[fontIdx] = map;
-    }
-    return draw.fontLookups[fontIdx]!;
+    throw new Error("gamemaker runtime: getFontLookup requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function wrapLines(lines: string[], lookup: Map<number, FontGlyph>, maxWidth: number): void {
@@ -136,40 +126,7 @@ export function createDrawAPI(rt: GameRuntime) {
     spriteIndex: number, imageIndex: number, x: number, y: number,
     opts?: { image_alpha?: number; image_xscale?: number; image_yscale?: number },
   ): void {
-    const ctx = rt._gfx.ctx;
-    const alpha = opts?.image_alpha ?? 1;
-    if (alpha !== draw.alpha) {
-      ctx.globalAlpha = draw.alpha = alpha;
-    }
-    const sprite = rt.sprites[spriteIndex];
-    if (!sprite) return;
-    const texIdx = sprite.textures[imageIndex] ?? sprite.textures[0];
-    if (texIdx === undefined) return;
-    const tex = rt.textures[texIdx];
-    if (!tex) return;
-    const sheet = rt.textureSheets[tex.sheetId];
-    if (!sheet) return;
-
-    const xscale = opts?.image_xscale;
-    const yscale = opts?.image_yscale;
-    if (xscale !== undefined || yscale !== undefined) {
-      const sx = xscale ?? 1;
-      const sy = yscale ?? 1;
-      ctx.save();
-      ctx.scale(sx, sy);
-      ctx.drawImage(
-        sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-        x / sx - sprite.origin.x, y / sy - sprite.origin.y,
-        tex.dest.w, tex.dest.h,
-      );
-      ctx.restore();
-    } else {
-      ctx.drawImage(
-        sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-        x - sprite.origin.x, y - sprite.origin.y,
-        tex.dest.w, tex.dest.h,
-      );
-    }
+    throw new Error("gamemaker runtime: drawSprite requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function draw_sprite(spriteIndex: number, imageIndex: number, x: number, y: number): void {
@@ -180,107 +137,23 @@ export function createDrawAPI(rt: GameRuntime) {
     spriteIndex: number, imageIndex: number, x: number, y: number,
     xscale: number, yscale: number, rot: number, _color: number, alpha: number,
   ): void {
-    const ctx = rt._gfx.ctx;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.scale(xscale, yscale);
-    if (rot !== 0) ctx.rotate(-rot * Math.PI / 180);
-    if (alpha !== draw.alpha) ctx.globalAlpha = draw.alpha = alpha;
-    const sprite = rt.sprites[spriteIndex];
-    if (sprite) {
-      const texIdx = sprite.textures[imageIndex] ?? sprite.textures[0];
-      if (texIdx !== undefined) {
-        const tex = rt.textures[texIdx];
-        if (tex) {
-          const sheet = rt.textureSheets[tex.sheetId];
-          if (sheet) {
-            ctx.drawImage(
-              sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-              -sprite.origin.x, -sprite.origin.y,
-              tex.dest.w, tex.dest.h,
-            );
-          }
-        }
-      }
-    }
-    ctx.restore();
+    throw new Error("gamemaker runtime: draw_sprite_ext requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function draw_self(): void {}
 
   function sprite_get_width(spriteIndex: number): number {
-    return rt.sprites[spriteIndex]?.size.width ?? 0;
+    throw new Error("gamemaker runtime: sprite_get_width requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function sprite_get_height(spriteIndex: number): number {
-    return rt.sprites[spriteIndex]?.size.height ?? 0;
+    throw new Error("gamemaker runtime: sprite_get_height requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   // ---- Text drawing ----
 
   function draw_text(x: number, y: number, text: string): void {
-    const ctx = rt._gfx.ctx;
-    const font = rt.fonts[draw.config.font];
-    if (!font) return;
-    const lookup = getFontLookup(draw.config.font);
-    const lines = String(text).split("#");
-    const mGlyph = lookup.get(77); // 'M'
-    const lineHeight = draw.config.ext.sep === -1
-      ? (mGlyph?.frame.height ?? 16)
-      : draw.config.ext.sep;
-    const height = lineHeight * lines.length;
-
-    if (draw.alpha !== 1) {
-      ctx.globalAlpha = draw.alpha = 1;
-    }
-
-    let y2 = y;
-    if (draw.config.valign === VAligns.fa_middle) y2 -= Math.ceil(height / 2);
-    else if (draw.config.valign === VAligns.fa_bottom) y2 -= height;
-
-    // Word-wrap if w > 0
-    if (draw.config.ext.w > 0) {
-      wrapLines(lines, lookup, draw.config.ext.w);
-    }
-
-    const texIdx = font.texture;
-    const tex = rt.textures[texIdx];
-    if (!tex) return;
-    let sheet: CanvasImageSource | undefined = rt.textureSheets[tex.sheetId];
-    if (!sheet) return;
-    let bx = tex.src.x;
-    let by = tex.src.y;
-
-    // Color tinting
-    if (draw.config.color !== 0xffffff) {
-      bx = 0;
-      by = 0;
-      const cached = getCachedColorFont(draw.config.font, draw.config.color, sheet, tex);
-      if (cached) sheet = cached;
-    }
-
-    for (const line of lines) {
-      let width = 0;
-      for (const ch of line) {
-        const g = lookup.get(ch.charCodeAt(0));
-        if (g) width += g.shift;
-      }
-      let x2 = x;
-      if (draw.config.halign === HAligns.fa_center) x2 -= Math.ceil(width / 2);
-      else if (draw.config.halign === HAligns.fa_right) x2 -= width;
-
-      for (const ch of line) {
-        const g = lookup.get(ch.charCodeAt(0));
-        if (g) {
-          ctx.drawImage(
-            sheet, bx + g.frame.x, by + g.frame.y, g.frame.width, g.frame.height,
-            x2 + g.offset, y2, g.frame.width, g.frame.height,
-          );
-          x2 += g.shift;
-        }
-      }
-      y2 += lineHeight;
-    }
+    throw new Error("gamemaker runtime: draw_text requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   function draw_text_ext(x: number, y: number, text: string, sep: number, w: number): void {
@@ -392,14 +265,7 @@ export function createDrawAPI(rt: GameRuntime) {
   }
 
   function string_height_ext(text: string, sep: number, w: number): number {
-    const font = rt.fonts[draw.config.font];
-    if (!font) return 0;
-    const lookup = getFontLookup(draw.config.font);
-    const mGlyph = lookup.get(77);
-    const h = sep === -1 ? (mGlyph?.frame.height ?? 16) : sep;
-    const lines = String(text).split("#");
-    if (w > 0) wrapLines(lines, lookup, w);
-    return lines.length * h;
+    throw new Error("gamemaker runtime: string_height_ext requires the sprite/texture/font/room data that the frontend no longer emits");
   }
 
   // ---- Rectangle drawing ----

@@ -22,54 +22,7 @@
         ],
         "path": "gamemaker/runtime"
       }
-    ],
-    "data_imports": [
-      {
-        "names": [
-          "rooms",
-          "Rooms"
-        ],
-        "path": "data/rooms"
-      },
-      {
-        "names": [
-          "sprites",
-          "Sprites"
-        ],
-        "path": "data/sprites"
-      },
-      {
-        "names": [
-          "textures"
-        ],
-        "path": "data/textures"
-      },
-      {
-        "names": [
-          "fonts"
-        ],
-        "path": "data/fonts"
-      },
-      {
-        "names": [
-          "Classes"
-        ],
-        "path": "data/objects"
-      },
-      {
-        "names": [
-          "sounds"
-        ],
-        "path": "data/sounds"
-      },
-      {
-        "names": [
-          "shaders"
-        ],
-        "path": "data/shaders"
-      }
-    ],
-    "entry": "createGameRuntime().start({ rooms, sprites, textures, fonts, sounds, shaders, classes: [{classes}], Classes, initialRoom: Rooms.{initialRoom}, roomCreationCode: [{roomCreationCode}] });"
+    ]
   },
   "class_preamble": {
     "names": [

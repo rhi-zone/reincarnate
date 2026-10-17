@@ -42,12 +42,6 @@ import {
 } from "../shared/platform/audio";
 import { MathState, XorGen } from "./math";
 import { ACTIVE, noop } from "./constants";
-import type { Sprite } from "../../data/sprites";
-import type { Texture } from "../../data/textures";
-import type { Font, FontGlyph } from "../../data/fonts";
-import type { Room } from "../../data/rooms";
-import type { Sound } from "../../data/sounds";
-import type { GmlShader } from "../../data/shaders";
 import { compileProgram, orthoMatrix, makeFullscreenQuad } from "./webgl";
 import type { ShaderProgram } from "./webgl";
 import { GMLObject, __baseproto } from "./object";
@@ -110,7 +104,6 @@ export class GameRuntime {
 
 
   // Shader state (WebGL2 post-process)
-  private _shaderSources: GmlShader[] = [];
   private _shaderCache = new Map<number, ShaderProgram>();
   private _activeShader: number | null = null;
   private _captureCanvas: HTMLCanvasElement | null = null;
@@ -167,14 +160,8 @@ export class GameRuntime {
   fps_real = 1;
 
   /** GML built-in global `room_width` — width in pixels of the current room. */
-  get room_width(): number { return this._roomDatas[this.room]?.size.width ?? 0; }
-  /** GML built-in global `room_height` — height in pixels of the current room. */
-  get room_height(): number { return this._roomDatas[this.room]?.size.height ?? 0; }
-
-  /**
-   * GML built-in global `current_time` — milliseconds since the game started.
-   * `_startTimeMs` is captured at construction; `current_time` is the delta.
-   */
+  get room_width(): number { throw new Error("gamemaker runtime: room_width requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  get room_height(): number { throw new Error("gamemaker runtime: room_height requires the sprite/texture/font/room data that the frontend no longer emits"); }
   private _startTimeMs = currentTimeMs();
   get current_time(): number { return Math.floor(currentTimeMs() - this._startTimeMs); }
 
@@ -208,13 +195,8 @@ export class GameRuntime {
   async_load = -1;
   roomVariables: GMLObject[] = [];
   classes: (typeof GMLObject)[] = [];
-  _roomDatas: Room[] = [];
   roomCreationCode: (((_rt: GameRuntime) => void) | undefined)[] = [];
-  sprites: Sprite[] = [];
-  textures: Texture[] = [];
   textureSheets: HTMLImageElement[] = [];
-  fonts: Font[] = [];
-  sounds: Sound[] = [];
   _classesEnum: Record<string, number> = {};
   _roomInstances: GMLRoom[] = [];
   _instancesByClass = new Map<Function, GMLObject[]>();
@@ -233,83 +215,6 @@ export class GameRuntime {
     this._instanceAPI = createInstanceAPI(this);
   }
 
-  // ---- Draw API helpers ----
-
-  private _getFontLookup(fontIdx: number): Map<number, FontGlyph> {
-    const draw = this._draw;
-    if (!draw.fontLookups[fontIdx]) {
-      const map = new Map<number, FontGlyph>();
-      const font = this.fonts[fontIdx];
-      if (font) {
-        for (const c of font.chars) {
-          map.set(c.char, c);
-        }
-      }
-      draw.fontLookups[fontIdx] = map;
-    }
-    return draw.fontLookups[fontIdx]!;
-  }
-
-  private _wrapLines(lines: string[], lookup: Map<number, FontGlyph>, maxWidth: number): void {
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      let j = 0;
-      let width = 0;
-      for (; j < line.length; j++) {
-        const g = lookup.get(line.charCodeAt(j));
-        if (g) width += g.shift;
-        if (width > maxWidth) {
-          let breakAt = j;
-          while (breakAt > 0 && line[breakAt] !== " ") breakAt--;
-          if (breakAt === 0) break;
-          lines[i] = line.slice(0, breakAt);
-          lines.splice(i + 1, 0, line.slice(breakAt + 1));
-          break;
-        }
-      }
-    }
-  }
-
-  private _getCachedColorFont(
-    fontIdx: number, color: number,
-    sheet: CanvasImageSource, tex: Texture,
-  ): ImageBitmap | null {
-    const draw = this._draw;
-    if (!draw.colorFontCache[fontIdx]) draw.colorFontCache[fontIdx] = new Map();
-    const cached = draw.colorFontCache[fontIdx]!.get(color);
-    if (cached) return cached;
-
-    const tc = this._gfx.tcanvas;
-    const tcx = this._gfx.tctx;
-    const w = "width" in sheet ? (sheet as { width: number }).width : tex.src.w;
-    const h = "height" in sheet ? (sheet as { height: number }).height : tex.src.h;
-    tc.width = w;
-    tc.height = h;
-    tcx.clearRect(0, 0, w, h);
-    tcx.drawImage(
-      sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-      0, 0, tex.dest.w, tex.dest.h,
-    );
-    const imageData = tcx.getImageData(0, 0, tex.src.w, tex.src.h);
-    const data = imageData.data;
-    const r = color & 0xff;
-    const g = (color >> 8) & 0xff;
-    const b = color >> 16;
-    for (let i = 0; i < data.length; i += 4) {
-      data[i] = data[i]! * r / 255;
-      data[i + 1] = data[i + 1]! * g / 255;
-      data[i + 2] = data[i + 2]! * b / 255;
-    }
-    tcx.clearRect(0, 0, w, h);
-    tcx.putImageData(imageData, 0, 0);
-    if ("transferToImageBitmap" in tc) {
-      const bm = (tc as OffscreenCanvas).transferToImageBitmap();
-      draw.colorFontCache[fontIdx]!.set(color, bm);
-      return bm;
-    }
-    return null;
-  }
-
   // ---- Draw config setters ----
 
   draw_set_color(color: number): void { this._draw.config.color = color; }
@@ -325,42 +230,7 @@ export class GameRuntime {
   drawSprite(
     spriteIndex: number, imageIndex: number, x: number, y: number,
     opts?: { image_alpha?: number; image_xscale?: number; image_yscale?: number },
-  ): void {
-    const ctx = this._gfx.ctx;
-    const alpha = opts?.image_alpha ?? 1;
-    if (alpha !== this._draw.alpha) {
-      ctx.globalAlpha = this._draw.alpha = alpha;
-    }
-    const sprite = this.sprites[spriteIndex];
-    if (!sprite) return;
-    const texIdx = sprite.textures[imageIndex] ?? sprite.textures[0];
-    if (texIdx === undefined) return;
-    const tex = this.textures[texIdx];
-    if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId];
-    if (!sheet) return;
-
-    const xscale = opts?.image_xscale;
-    const yscale = opts?.image_yscale;
-    if (xscale !== undefined || yscale !== undefined) {
-      const sx = xscale ?? 1;
-      const sy = yscale ?? 1;
-      ctx.save();
-      ctx.scale(sx, sy);
-      ctx.drawImage(
-        sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-        x / sx - sprite.origin.x, y / sy - sprite.origin.y,
-        tex.dest.w, tex.dest.h,
-      );
-      ctx.restore();
-    } else {
-      ctx.drawImage(
-        sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-        x - sprite.origin.x, y - sprite.origin.y,
-        tex.dest.w, tex.dest.h,
-      );
-    }
-  }
+  ): void { throw new Error("gamemaker runtime: drawSprite requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   draw_sprite(spriteIndex: number, imageIndex: number, x: number, y: number): void {
     this.drawSprite(spriteIndex, imageIndex, x, y);
@@ -369,32 +239,7 @@ export class GameRuntime {
   draw_sprite_ext(
     spriteIndex: number, imageIndex: number, x: number, y: number,
     xscale: number, yscale: number, rot: number, _color: number, alpha: number,
-  ): void {
-    const ctx = this._gfx.ctx;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.scale(xscale, yscale);
-    if (rot !== 0) ctx.rotate(-rot * Math.PI / 180);
-    if (alpha !== this._draw.alpha) ctx.globalAlpha = this._draw.alpha = alpha;
-    const sprite = this.sprites[spriteIndex];
-    if (sprite) {
-      const texIdx = sprite.textures[imageIndex] ?? sprite.textures[0];
-      if (texIdx !== undefined) {
-        const tex = this.textures[texIdx];
-        if (tex) {
-          const sheet = this.textureSheets[tex.sheetId];
-          if (sheet) {
-            ctx.drawImage(
-              sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h,
-              -sprite.origin.x, -sprite.origin.y,
-              tex.dest.w, tex.dest.h,
-            );
-          }
-        }
-      }
-    }
-    ctx.restore();
-  }
+  ): void { throw new Error("gamemaker runtime: draw_sprite_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   draw_self(): void {
     const self = this._self;
@@ -402,81 +247,13 @@ export class GameRuntime {
     this.drawSprite(self.sprite_index, Math.floor(self.image_index), self.x, self.y, self);
   }
 
-  sprite_get_width(spriteIndex: number): number {
-    return this.sprites[spriteIndex]?.size.width ?? 0;
-  }
+  sprite_get_width(spriteIndex: number): number { throw new Error("gamemaker runtime: sprite_get_width requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
-  sprite_get_height(spriteIndex: number): number {
-    return this.sprites[spriteIndex]?.size.height ?? 0;
-  }
+  sprite_get_height(spriteIndex: number): number { throw new Error("gamemaker runtime: sprite_get_height requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Text drawing ----
 
-  draw_text(x: number, y: number, text: string): void {
-    const ctx = this._gfx.ctx;
-    const draw = this._draw;
-    const font = this.fonts[draw.config.font];
-    if (!font) return;
-    const lookup = this._getFontLookup(draw.config.font);
-    const lines = String(text).split("#");
-    const mGlyph = lookup.get(77); // 'M'
-    const lineHeight = draw.config.ext.sep === -1
-      ? (mGlyph?.frame.height ?? 16)
-      : draw.config.ext.sep;
-    const height = lineHeight * lines.length;
-
-    if (draw.alpha !== 1) {
-      ctx.globalAlpha = draw.alpha = 1;
-    }
-
-    let y2 = y;
-    if (draw.config.valign === VAligns.fa_middle) y2 -= Math.ceil(height / 2);
-    else if (draw.config.valign === VAligns.fa_bottom) y2 -= height;
-
-    // Word-wrap if w > 0
-    if (draw.config.ext.w > 0) {
-      this._wrapLines(lines, lookup, draw.config.ext.w);
-    }
-
-    const texIdx = font.texture;
-    const tex = this.textures[texIdx];
-    if (!tex) return;
-    let sheet: CanvasImageSource | undefined = this.textureSheets[tex.sheetId];
-    if (!sheet) return;
-    let bx = tex.src.x;
-    let by = tex.src.y;
-
-    // Color tinting
-    if (draw.config.color !== 0xffffff) {
-      bx = 0;
-      by = 0;
-      const cached = this._getCachedColorFont(draw.config.font, draw.config.color, sheet, tex);
-      if (cached) sheet = cached;
-    }
-
-    for (const line of lines) {
-      let width = 0;
-      for (const ch of line) {
-        const g = lookup.get(ch.charCodeAt(0));
-        if (g) width += g.shift;
-      }
-      let x2 = x;
-      if (draw.config.halign === HAligns.fa_center) x2 -= Math.ceil(width / 2);
-      else if (draw.config.halign === HAligns.fa_right) x2 -= width;
-
-      for (const ch of line) {
-        const g = lookup.get(ch.charCodeAt(0));
-        if (g) {
-          ctx.drawImage(
-            sheet, bx + g.frame.x, by + g.frame.y, g.frame.width, g.frame.height,
-            x2 + g.offset, y2, g.frame.width, g.frame.height,
-          );
-          x2 += g.shift;
-        }
-      }
-      y2 += lineHeight;
-    }
-  }
+  draw_text(x: number, y: number, text: string): void { throw new Error("gamemaker runtime: draw_text requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   draw_text_ext(x: number, y: number, text: string, sep: number, w: number): void {
     const old = this._draw.config.ext;
@@ -602,16 +379,7 @@ export class GameRuntime {
     this._draw.config.ext = oldExt;
   }
 
-  string_height_ext(text: string, sep: number, w: number): number {
-    const font = this.fonts[this._draw.config.font];
-    if (!font) return 0;
-    const lookup = this._getFontLookup(this._draw.config.font);
-    const mGlyph = lookup.get(77);
-    const h = sep === -1 ? (mGlyph?.frame.height ?? 16) : sep;
-    const lines = String(text).split("#");
-    if (w > 0) this._wrapLines(lines, lookup, w);
-    return lines.length * h;
-  }
+  string_height_ext(text: string, sep: number, w: number): number { throw new Error("gamemaker runtime: string_height_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Rectangle drawing ----
 
@@ -738,28 +506,7 @@ export class GameRuntime {
     this._input.keysReleased.clear();
   }
 
-  activateMouse(ax: number, ay: number, override = false): void {
-    for (const obj of this.roomVariables) {
-      if (obj.sprite_index === undefined) continue;
-      const sprite = this.sprites[obj.sprite_index];
-      if (!sprite) continue;
-      const bx = obj.x;
-      const by = obj.y;
-      const lx = (ax - bx + sprite.origin.x) / obj.image_xscale;
-      const ly = (ay - by + sprite.origin.y) / obj.image_yscale;
-      if (lx >= 0 && ly >= 0 && lx < sprite.size.width && ly < sprite.size.height) {
-        if (override || !obj[ACTIVE]) {
-          obj[ACTIVE] = true;
-          obj.mouseenter();
-        }
-      } else {
-        if (override || obj[ACTIVE]) {
-          obj[ACTIVE] = false;
-          obj.mouseleave();
-        }
-      }
-    }
-  }
+  activateMouse(ax: number, ay: number, override = false): void { throw new Error("gamemaker runtime: activateMouse requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   setupInput(): void {
     const canvas = this._gfx.canvas;
@@ -1165,33 +912,20 @@ export class GameRuntime {
 
   // ---- Sprite API extensions ----
 
-  sprite_get_xoffset(spr: number): number { return this.sprites[spr]?.origin.x ?? 0; }
-  sprite_get_yoffset(spr: number): number { return this.sprites[spr]?.origin.y ?? 0; }
-  sprite_get_number(spr: number): number { return this.sprites[spr]?.textures.length ?? 1; }
+  sprite_get_xoffset(spr: number): number { throw new Error("gamemaker runtime: sprite_get_xoffset requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_yoffset(spr: number): number { throw new Error("gamemaker runtime: sprite_get_yoffset requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_number(spr: number): number { throw new Error("gamemaker runtime: sprite_get_number requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_get_speed(spr: number): number {
     return this._spriteSpeedOverrides.get(spr) ?? this.room_speed;
   }
-  sprite_set_offset(spr: number, xoff: number, yoff: number): void {
-    const s = this.sprites[spr];
-    if (s) { s.origin.x = xoff; s.origin.y = yoff; }
-  }
-  sprite_get_texture(spr: number, sub: number): number { return this.sprites[spr]?.textures[sub] ?? -1; }
-  sprite_add_from_surface(index: number, srf: number, x: number, y: number, w: number, h: number, _removeback: boolean, _smooth: boolean): void {
-    // Append a new animation frame (from surface region) to an existing sprite.
-    const canvas = this._surfaces.get(srf); if (!canvas) return;
-    const sprite = this.sprites[index]; if (!sprite) return;
-    const frame = new OffscreenCanvas(w, h);
-    frame.getContext("2d")!.drawImage(canvas, x, y, w, h, 0, 0, w, h);
-    // Push into the live arrays so existing draw code finds it by index.
-    const sheetId = this.textureSheets.push(frame as unknown as HTMLImageElement) - 1;
-    const texIdx = this.textures.push({ src: { x: 0, y: 0, w, h }, dest: { w, h }, sheetId }) - 1;
-    sprite.textures.push(texIdx);
-  }
-  sprite_get_bbox_left(spr: number): number { return this.sprites[spr]?.bbox?.left ?? 0; }
-  sprite_get_bbox_right(spr: number): number { return this.sprites[spr]?.bbox?.right ?? 0; }
-  sprite_get_bbox_top(spr: number): number { return this.sprites[spr]?.bbox?.top ?? 0; }
-  sprite_get_bbox_bottom(spr: number): number { return this.sprites[spr]?.bbox?.bottom ?? 0; }
-  sprite_exists(spr: number): boolean { return spr >= 0 && spr < this.sprites.length; }
+  sprite_set_offset(spr: number, xoff: number, yoff: number): void { throw new Error("gamemaker runtime: sprite_set_offset requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_texture(spr: number, sub: number): number { throw new Error("gamemaker runtime: sprite_get_texture requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_add_from_surface(index: number, srf: number, x: number, y: number, w: number, h: number, _removeback: boolean, _smooth: boolean): void { throw new Error("gamemaker runtime: sprite_add_from_surface requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_bbox_left(spr: number): number { throw new Error("gamemaker runtime: sprite_get_bbox_left requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_bbox_right(spr: number): number { throw new Error("gamemaker runtime: sprite_get_bbox_right requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_bbox_top(spr: number): number { throw new Error("gamemaker runtime: sprite_get_bbox_top requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_get_bbox_bottom(spr: number): number { throw new Error("gamemaker runtime: sprite_get_bbox_bottom requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_exists(spr: number): boolean { throw new Error("gamemaker runtime: sprite_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Alarm API ----
 
@@ -1214,18 +948,7 @@ export class GameRuntime {
     return Math.max(value - amount, target);
   }
 
-  asset_get_index(name: string): number {
-    // Search objects, sprites, sounds, rooms, fonts in that order.
-    if (name in this._classesEnum) return this._classesEnum[name]!;
-    if (name in this.Sprites) return (this.Sprites as Record<string, number>)[name]!;
-    const snd = this.sounds.findIndex((s) => s.name === name);
-    if (snd !== -1) return snd;
-    const room = this._roomDatas.findIndex((r) => r.name === name);
-    if (room !== -1) return room;
-    const font = this.fonts.findIndex((f) => f.name === name);
-    if (font !== -1) return font;
-    return -1;
-  }
+  asset_get_index(name: string): number { throw new Error("gamemaker runtime: asset_get_index requires the sprite/texture/font/room data that the frontend no longer emits"); }
   asset_get_tags(_asset: number, _type: number = -1): string[] { throw Error("asset_get_tags: not yet implemented"); }
   asset_has_tags(_asset: number, _tags: string | string[], _not?: boolean | number): boolean { throw Error("asset_has_tags: not yet implemented"); }
 
@@ -1504,16 +1227,7 @@ export class GameRuntime {
   }
 
   /** Compile or retrieve cached ShaderProgram for index sh. */
-  private _compileShader(sh: number): ShaderProgram | null {
-    const cached = this._shaderCache.get(sh);
-    if (cached) return cached;
-    const gl = this._gfx.gl; if (!gl) return null;
-    const src = this._shaderSources[sh];
-    if (!src || !src.vertex || !src.fragment) return null;
-    const prog = compileProgram(gl, src.vertex, src.fragment);
-    if (prog) this._shaderCache.set(sh, prog);
-    return prog;
-  }
+  private _compileShader(sh: number): ShaderProgram | null { throw new Error("gamemaker runtime: _compileShader requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- GPU state API — partial Canvas 2D support ----
 
@@ -1568,8 +1282,8 @@ export class GameRuntime {
   audio_sound_length(sound: number): number { return audioBufferDuration(this._audio, sound); }
   audio_sound_set_track_position(handle: number, pos: number): void { audioSetPosition(this._audio, handle, pos); }
   audio_sound_get_track_position(handle: number): number { return audioGetPosition(this._audio, handle); }
-  audio_exists(sound: number): boolean { return sound >= 0 && sound < this.sounds.length && this.sounds[sound]!.url !== ""; }
-  audio_get_name(sound: number): string { return this.sounds[sound]?.name ?? ""; }
+  audio_exists(sound: number): boolean { throw new Error("gamemaker runtime: audio_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  audio_get_name(sound: number): string { throw new Error("gamemaker runtime: audio_get_name requires the sprite/texture/font/room data that the frontend no longer emits"); }
   audio_group_is_loaded(_group: number): boolean { return true; /* all audio loaded at startup */ }
   audio_group_load(_group: number): void { /* no-op — all audio loaded at startup */ }
   audio_group_unload(_group: number): void { /* no-op */ }
@@ -1749,53 +1463,7 @@ export class GameRuntime {
       if (p.life <= 0) s.particles.splice(i, 1);
     }
   }
-  _partDraw(s: PartSystem): void {
-    const ctx = this._gfx.ctx;
-    for (const p of s.particles) {
-      const t = this._partTypes.get(p.typeId); if (!t) continue;
-      const frac = 1 - p.life / p.maxLife;
-      // Color interpolation
-      let col = p.colorOverride ?? t.colors[0] ?? 0xffffff;
-      if (!p.colorOverride && t.colors.length > 1) {
-        if (t.colors.length === 2) col = lerpColor(t.colors[0]!, t.colors[1]!, frac);
-        else { const seg = frac < 0.5 ? [t.colors[0]!, t.colors[1]!, frac * 2] : [t.colors[1]!, t.colors[2]!, (frac - 0.5) * 2]; col = lerpColor(seg[0] as number, seg[1] as number, seg[2] as number); }
-      }
-      // Alpha interpolation
-      let alpha = t.alphas[0] ?? 1;
-      if (t.alphas.length > 1) {
-        if (t.alphas.length === 2) alpha = t.alphas[0]! + (t.alphas[1]! - t.alphas[0]!) * frac;
-        else { alpha = frac < 0.5 ? t.alphas[0]! + (t.alphas[1]! - t.alphas[0]!) * (frac * 2) : t.alphas[1]! + (t.alphas[2]! - t.alphas[1]!) * ((frac - 0.5) * 2); }
-      }
-      const r = col & 0xff, g = (col >> 8) & 0xff, b = (col >> 16) & 0xff;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-      ctx.translate(p.x + s.pos[0], p.y + s.pos[1]);
-      if (p.angle !== 0) ctx.rotate(p.angle * Math.PI / 180);
-      ctx.scale(t.scale[0], t.scale[1]);
-      const [xs, ys] = t.sizeX && t.sizeY ? [t.sizeX[0], t.sizeY[0]] : [p.size, p.size];
-      if (t.sprite) {
-        // Draw as sprite
-        this.drawSprite(t.sprite.spr, t.sprite.random ? Math.floor(Math.random() * (this.sprites[t.sprite.spr]?.textures.length ?? 1)) : 0, 0, 0, { image_alpha: alpha, image_xscale: xs / 32, image_yscale: ys / 32 });
-      } else {
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
-        const h = xs / 2, v = ys / 2;
-        switch (t.shape) {
-          case 0: ctx.fillRect(-0.5, -0.5, 1, 1); break; // pixel
-          case 1: case 5: ctx.beginPath(); ctx.ellipse(0, 0, h, v, 0, 0, Math.PI * 2); ctx.fill(); break; // disk/circle
-          case 2: ctx.fillRect(-h, -v, xs, ys); break; // square
-          case 3: ctx.beginPath(); ctx.moveTo(-h, 0); ctx.lineTo(h, 0); ctx.strokeStyle = `rgb(${r},${g},${b})`; ctx.stroke(); break; // line
-          case 4: { // star — 5 points
-            ctx.beginPath();
-            for (let i = 0; i < 10; i++) { const a = i * Math.PI / 5 - Math.PI / 2; const r2 = i % 2 === 0 ? h : h / 2; ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2); }
-            ctx.closePath(); ctx.fill(); break;
-          }
-          case 6: ctx.beginPath(); ctx.ellipse(0, 0, h, v, 0, 0, Math.PI * 2); ctx.strokeStyle = `rgb(${r},${g},${b})`; ctx.stroke(); break; // ring
-          default: ctx.beginPath(); ctx.ellipse(0, 0, h, v, 0, 0, Math.PI * 2); ctx.fill(); break;
-        }
-      }
-      ctx.restore();
-    }
-  }
+  _partDraw(s: PartSystem): void { throw new Error("gamemaker runtime: _partDraw requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- DS (Data Structure) API — backed by JS Map / Array ----
 
@@ -1970,19 +1638,7 @@ export class GameRuntime {
   }
 
   // ---- Collision helpers (AABB) ----
-  private _getBBox(obj: GMLObject, ox?: number, oy?: number): { x1: number; y1: number; x2: number; y2: number } | null {
-    if (obj.sprite_index < 0) return null;
-    const spr = this.sprites[obj.sprite_index];
-    if (!spr || !spr.bbox) return null;
-    const xs = obj.image_xscale ?? 1, ys = obj.image_yscale ?? 1;
-    const bx = ox ?? obj.x, by = oy ?? obj.y;
-    return {
-      x1: bx + spr.bbox.left * xs,
-      y1: by + spr.bbox.top * ys,
-      x2: bx + spr.bbox.right * xs,
-      y2: by + spr.bbox.bottom * ys,
-    };
-  }
+  private _getBBox(obj: GMLObject, ox?: number, oy?: number): { x1: number; y1: number; x2: number; y2: number } | null { throw new Error("gamemaker runtime: _getBBox requires the sprite/texture/font/room data that the frontend no longer emits"); }
   private _bboxOverlap(a: { x1: number; y1: number; x2: number; y2: number }, b: { x1: number; y1: number; x2: number; y2: number }): boolean {
     return a.x1 <= b.x2 && a.x2 >= b.x1 && a.y1 <= b.y2 && a.y2 >= b.y1;
   }
@@ -2112,8 +1768,8 @@ export class GameRuntime {
     return s.length < tot ? s.padStart(tot) : s;
   }
   font_add(_name: string, _size: number, _bold: boolean, _italic: boolean, _first: number, _last: number): number { throw new Error("font_add: not yet implemented"); }
-  font_get_name(font: number): string { return this.fonts[font]?.name ?? ""; }
-  font_exists(font: number): boolean { return font >= 0 && font < this.fonts.length && this.fonts[font] != null; }
+  font_get_name(font: number): string { throw new Error("gamemaker runtime: font_get_name requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  font_exists(font: number): boolean { throw new Error("gamemaker runtime: font_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Camera API ----
   camera_get_view_x(cam: number): number { return this._cameras.get(cam)?.x ?? 0; }
@@ -2264,17 +1920,7 @@ export class GameRuntime {
       ctx.fillStyle = g; ctx.fill();
     }
   }
-  draw_sprite_part(spr: number, sub: number, left: number, top: number, w: number, h: number, x: number, y: number): void {
-    const sprite = this.sprites[spr];
-    if (!sprite) return;
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0];
-    if (texIdx === undefined) return;
-    const tex = this.textures[texIdx];
-    if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId];
-    if (!sheet) return;
-    this._gfx.ctx.drawImage(sheet, tex.src.x + left, tex.src.y + top, w, h, x, y, w, h);
-  }
+  draw_sprite_part(spr: number, sub: number, left: number, top: number, w: number, h: number, x: number, y: number): void { throw new Error("gamemaker runtime: draw_sprite_part requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_get_color(): number { return this._draw.config.color; }
   draw_get_halign(): number { return this._draw.config.halign; }
   draw_get_valign(): number { return this._draw.config.valign; }
@@ -2344,22 +1990,7 @@ export class GameRuntime {
     const method = (this._self as unknown as Record<string, unknown>)["user" + n];
     if (method && method !== noop) { const prev = this._self; (method as () => void).call(prev); this._self = prev; }
   }
-  sprite_create_from_surface(srf: number, x: number, y: number, w: number, h: number, _removeback: boolean, _smooth: boolean, xorig: number, yorig: number): number {
-    const canvas = this._surfaces.get(srf); if (!canvas) return -1;
-    const frame = new OffscreenCanvas(w, h);
-    frame.getContext("2d")!.drawImage(canvas, x, y, w, h, 0, 0, w, h);
-    const sheetId = this.textureSheets.push(frame as unknown as HTMLImageElement) - 1;
-    const texIdx = this.textures.push({ src: { x: 0, y: 0, w, h }, dest: { w, h }, sheetId }) - 1;
-    const newIdx = this.sprites.length;
-    this.sprites.push({
-      name: `__surface_sprite_${newIdx}`,
-      size: { width: w, height: h },
-      origin: { x: xorig, y: yorig },
-      bbox: { left: 0, right: w, top: 0, bottom: h },
-      textures: [texIdx],
-    });
-    return newIdx;
-  }
+  sprite_create_from_surface(srf: number, x: number, y: number, w: number, h: number, _removeback: boolean, _smooth: boolean, xorig: number, yorig: number): number { throw new Error("gamemaker runtime: sprite_create_from_surface requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- ds_exists ----
   ds_exists(id: number, type: number): boolean {
@@ -2663,66 +2294,9 @@ export class GameRuntime {
     }
   }
   draw_set_circle_precision(_n: number): void { /* canvas uses native arcs */ }
-  draw_sprite_part_ext(spr: number, sub: number, left: number, top: number, w: number, h: number, x: number, y: number, xscale: number, yscale: number, _col: number, alpha: number): void {
-    const ctx = this._gfx.ctx;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.scale(xscale, yscale);
-    if (alpha !== this._draw.alpha) ctx.globalAlpha = this._draw.alpha = alpha;
-    const sprite = this.sprites[spr];
-    if (sprite) {
-      const texIdx = sprite.textures[sub] ?? sprite.textures[0];
-      if (texIdx !== undefined) {
-        const tex = this.textures[texIdx];
-        if (tex) {
-          const sheet = this.textureSheets[tex.sheetId];
-          if (sheet) ctx.drawImage(sheet, tex.src.x + left, tex.src.y + top, w, h, 0, 0, w, h);
-        }
-      }
-    }
-    ctx.restore();
-  }
-  draw_sprite_pos(spr: number, sub: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number, alpha: number): void {
-    // GML corner order: top-left, top-right, bottom-right, bottom-left
-    const sprite = this.sprites[spr]; if (!sprite) return;
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0]; if (texIdx === undefined) return;
-    const tex = this.textures[texIdx]; if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId]; if (!sheet) return;
-    const ctx = this._gfx.ctx;
-    ctx.save();
-    if (alpha !== this._draw.alpha) ctx.globalAlpha = alpha;
-    // Use a canvas transform to map from sprite rect to four corners (top-left→top-right→bottom-right→bottom-left).
-    // We approximate by computing the affine transform that maps the sprite rectangle's corners to x1/x2/x3/x4.
-    const sw = tex.dest.w, sh = tex.dest.h;
-    // Top-left corner anchor: translate to (x1, y1), scale by (x2-x1)/sw, (y4-y1)/sh.
-    const dw = Math.hypot(x2 - x1, y2 - y1);
-    const dh = Math.hypot(x4 - x1, y4 - y1);
-    const angleX = Math.atan2(y2 - y1, x2 - x1);
-    ctx.translate(x1, y1);
-    ctx.rotate(angleX);
-    ctx.scale(dw / sw, dh / sh);
-    ctx.drawImage(sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h, 0, 0, sw, sh);
-    ctx.restore();
-  }
-  draw_sprite_tiled(spr: number, sub: number, x: number, y: number): void {
-    const sprite = this.sprites[spr];
-    if (!sprite) return;
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0];
-    if (texIdx === undefined) return;
-    const tex = this.textures[texIdx];
-    if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId];
-    if (!sheet) return;
-    const ctx = this._gfx.ctx;
-    const sw = tex.dest.w, sh = tex.dest.h;
-    const cw = ctx.canvas.width, ch = ctx.canvas.height;
-    const ox = ((x % sw) + sw) % sw, oy = ((y % sh) + sh) % sh;
-    for (let ty = -oy; ty < ch; ty += sh) {
-      for (let tx = -ox; tx < cw; tx += sw) {
-        ctx.drawImage(sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h, tx, ty, sw, sh);
-      }
-    }
-  }
+  draw_sprite_part_ext(spr: number, sub: number, left: number, top: number, w: number, h: number, x: number, y: number, xscale: number, yscale: number, _col: number, alpha: number): void { throw new Error("gamemaker runtime: draw_sprite_part_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  draw_sprite_pos(spr: number, sub: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number, alpha: number): void { throw new Error("gamemaker runtime: draw_sprite_pos requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  draw_sprite_tiled(spr: number, sub: number, x: number, y: number): void { throw new Error("gamemaker runtime: draw_sprite_tiled requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_surface_stretched_ext(surf: number, x: number, y: number, w: number, h: number, _col: number, alpha: number): void {
     const canvas = this._surfaces.get(surf);
     if (!canvas) return;
@@ -2920,27 +2494,7 @@ export class GameRuntime {
   display_reset(_antialias: number, _vsync: boolean): void { /* no-op */ }
 
   // ---- Font extras ----
-  font_add_sprite_ext(spr: number, str: string, _prop: boolean, sep: number): number {
-    // Each character in str maps to one sub-image of the sprite
-    const sprite = this.sprites[spr]; if (!sprite) return -1;
-    const chars: any[] = [];
-    for (let i = 0; i < str.length; i++) {
-      const texIdx = sprite.textures[i];
-      if (texIdx === undefined) break;
-      const tex = this.textures[texIdx]; if (!tex) continue;
-      chars.push({
-        char: str.charCodeAt(i),
-        frame: { x: tex.src.x, y: tex.src.y, width: tex.src.w, height: tex.src.h },
-        shift: tex.dest.w + sep,
-        offset: 0,
-      });
-    }
-    const fontIdx = this.fonts.length;
-    // Use the first texture's sheet as the font texture (they should all share a sheet)
-    const firstTex = sprite.textures[0] !== undefined ? this.textures[sprite.textures[0]] : undefined;
-    this.fonts.push({ name: `__sprite_font_${spr}`, size: 0, texture: sprite.textures[0] ?? 0, chars });
-    return fontIdx;
-  }
+  font_add_sprite_ext(spr: number, str: string, _prop: boolean, sep: number): number { throw new Error("gamemaker runtime: font_add_sprite_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- String extras ----
   string_byte_length(str: string): number { return new TextEncoder().encode(str).length; }
@@ -3280,17 +2834,7 @@ export class GameRuntime {
   draw_healthbar(_x1: number, _y1: number, _x2: number, _y2: number, _amount: number, _backcol: number, _mincol: number, _maxcol: number, _direction: number, _showback: boolean, _showborder: boolean): void {
     throw new Error("draw_healthbar: not yet implemented");
   }
-  draw_sprite_stretched(spr: number, sub: number, x: number, y: number, w: number, h: number): void {
-    const sprite = this.sprites[spr];
-    if (!sprite) return;
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0];
-    if (texIdx === undefined) return;
-    const tex = this.textures[texIdx];
-    if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId];
-    if (!sheet) return;
-    this._gfx.ctx.drawImage(sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h, x, y, w, h);
-  }
+  draw_sprite_stretched(spr: number, sub: number, x: number, y: number, w: number, h: number): void { throw new Error("gamemaker runtime: draw_sprite_stretched requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_line_width(x1: number, y1: number, x2: number, y2: number, w: number): void {
     const ctx = this._gfx.ctx;
     ctx.strokeStyle = gmlColorToCss(this._draw.config.color);
@@ -3347,7 +2891,7 @@ export class GameRuntime {
   room_get_name(room: number): string { return `room_${room}`; }
 
   // ---- Font extras ----
-  font_get_size(font: number): number { return this.fonts[font]?.size ?? 0; }
+  font_get_size(font: number): number { throw new Error("gamemaker runtime: font_get_size requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- JSON legacy names ----
   json_encode(val: any): string { return JSON.stringify(val) ?? "undefined"; }
@@ -3408,23 +2952,8 @@ export class GameRuntime {
   method_get_self(func: any): any { return func?._self ?? null; }
 
   // ---- Sprite extras ----
-  sprite_duplicate(spr: number): number {
-    const src = this.sprites[spr]; if (!src) return -1;
-    // Shallow-copy the sprite entry and append to the sprites array.
-    const copy = { ...src, origin: { ...src.origin }, bbox: src.bbox ? { ...src.bbox } : src.bbox, textures: [...src.textures] };
-    const newIdx = this.sprites.length;
-    this.sprites.push(copy);
-    return newIdx;
-  }
-  sprite_collision_mask(spr: number, sepmasks: boolean, bboxmode: number, bbleft: number, bbtop: number, bbright: number, bbbottom: number, _kind: number, _tol: number): void {
-    const s = this.sprites[spr]; if (!s || !s.bbox) return;
-    if (bboxmode === 1) { /* full image — use sprite size */
-      s.bbox = { left: 0, top: 0, right: s.size.width, bottom: s.size.height };
-    } else if (bboxmode === 2) { /* manual */
-      s.bbox = { left: bbleft, top: bbtop, right: bbright, bottom: bbbottom };
-    }
-    /* bboxmode===0: automatic — unchanged */
-  }
+  sprite_duplicate(spr: number): number { throw new Error("gamemaker runtime: sprite_duplicate requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  sprite_collision_mask(spr: number, sepmasks: boolean, bboxmode: number, bbleft: number, bbtop: number, bbright: number, bbbottom: number, _kind: number, _tol: number): void { throw new Error("gamemaker runtime: sprite_collision_mask requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Path ----
   path_end(): void { throw new Error("path_end: not yet implemented"); }
@@ -3446,14 +2975,8 @@ export class GameRuntime {
   }
   texture_set_stage(_stage: number, _tex: number): void { /* no-op: 2D canvas has no texture stages */ }
   texture_is_ready(_tex: number | string): boolean { return true; }
-  texture_get_texel_height(tex: number): number {
-    const t = this.textures[tex]; if (!t) return 1;
-    const sheet = this.textureSheets[t.sheetId]; return sheet ? 1 / sheet.naturalHeight : 1;
-  }
-  texture_get_texel_width(tex: number): number {
-    const t = this.textures[tex]; if (!t) return 1;
-    const sheet = this.textureSheets[t.sheetId]; return sheet ? 1 / sheet.naturalWidth : 1;
-  }
+  texture_get_texel_height(tex: number): number { throw new Error("gamemaker runtime: texture_get_texel_height requires the sprite/texture/font/room data that the frontend no longer emits"); }
+  texture_get_texel_width(tex: number): number { throw new Error("gamemaker runtime: texture_get_texel_width requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Vertex format API ----
   vertex_format_begin(): void { this._vfmtBuilding = []; }
@@ -3762,33 +3285,11 @@ export class GameRuntime {
   steam_utils_is_steam_running_on_steam_deck(): boolean { throw new Error("steam_utils_is_steam_running_on_steam_deck: not yet implemented"); }
 
   // ---- More sprite/font ----
-  sprite_save(spr: number, sub: number, fname: string): void {
-    // Draw the sprite frame to a temporary canvas and trigger a download.
-    const sprite = this.sprites[spr]; if (!sprite) return;
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0]; if (texIdx === undefined) return;
-    const tex = this.textures[texIdx]; if (!tex) return;
-    const sheet = this.textureSheets[tex.sheetId]; if (!sheet) return;
-    try {
-      const tmp = document.createElement("canvas");
-      tmp.width = tex.src.w; tmp.height = tex.src.h;
-      tmp.getContext("2d")!.drawImage(sheet, tex.src.x, tex.src.y, tex.src.w, tex.src.h, 0, 0, tex.src.w, tex.src.h);
-      const outName = fname.replace(/\\/g, "/").split("/").pop() ?? fname;
-      downloadDataUrl(tmp.toDataURL("image/png"), outName);
-    } catch { /* ignore */ }
-  }
+  sprite_save(spr: number, sub: number, fname: string): void { throw new Error("gamemaker runtime: sprite_save requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_add(_path: string, _frames: number, _removebg: boolean, _smooth: boolean, _xorig: number, _yorig: number): number {
     throw new Error("sprite_add: not yet implemented");
   }
-  sprite_get_uvs(spr: number, sub: number): number[] {
-    const sprite = this.sprites[spr]; if (!sprite) return [0, 0, 1, 1, 0, 0, 1, 1];
-    const texIdx = sprite.textures[sub] ?? sprite.textures[0]; if (texIdx === undefined) return [0, 0, 1, 1, 0, 0, 1, 1];
-    const tex = this.textures[texIdx]; if (!tex) return [0, 0, 1, 1, 0, 0, 1, 1];
-    const sheet = this.textureSheets[tex.sheetId]; if (!sheet) return [0, 0, 1, 1, 0, 0, 1, 1];
-    const tw = sheet.naturalWidth, th = sheet.naturalHeight;
-    const u0 = tex.src.x / tw, v0 = tex.src.y / th;
-    const u1 = (tex.src.x + tex.src.w) / tw, v1 = (tex.src.y + tex.src.h) / th;
-    return [u0, v0, u1, v1, 0, 0, tex.dest.w, tex.dest.h];
-  }
+  sprite_get_uvs(spr: number, sub: number): number[] { throw new Error("gamemaker runtime: sprite_get_uvs requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_prefetch(_spr: number): void { /* no-op */ }
   sprite_set_speed(spr: number, speed: number, _type: number): void {
     this._spriteSpeedOverrides.set(spr, speed);
@@ -3872,11 +3373,7 @@ export class GameRuntime {
   }
 
   // ---- Room extras ----
-  room_instance_clear(room: number): void {
-    // Clears all pre-defined instances from a room's data (not the currently running room).
-    const data = this._roomDatas[room]; if (!data) return;
-    data.objs = [];
-  }
+  room_instance_clear(room: number): void { throw new Error("gamemaker runtime: room_instance_clear requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- GPU extras ----
   gpu_set_blendmode_ext_sepalpha(src: number, dest: number, _srcA: number, _destA: number): void {
@@ -4225,27 +3722,7 @@ export class GameRuntime {
 
   // ---- Room navigation ----
 
-  room_goto(id: number, restart = false): void {
-    const oldRoom = this._currentRoom;
-    if (oldRoom !== null) {
-      for (const instance of this.roomVariables) {
-        instance.roomend();
-      }
-      oldRoom.destroy(restart);
-    }
-    const newRoom = this._roomInstances[id]!;
-    this._currentRoom = newRoom;
-    this.room = id;
-    this.room_speed = this._roomDatas[id]?.speed ?? 60;
-    const roomSize = this._roomDatas[id]?.size;
-    this._gfx.canvas.width = roomSize?.width ?? 800;
-    this._gfx.canvas.height = roomSize?.height ?? 600;
-    newRoom.create(restart);
-    for (const instance of this.roomVariables) {
-      instance.roomstart();
-    }
-    this.activateMouse(this.mouse_x(), this.mouse_y(), true);
-  }
+  room_goto(id: number, restart = false): void { throw new Error("gamemaker runtime: room_goto requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   room_goto_next(): void { this.room_goto(this.room + 1); }
   room_goto_previous(): void { this.room_goto(this.room - 1); }
@@ -4290,71 +3767,7 @@ export class GameRuntime {
 
   // ---- Game startup ----
 
-  async start(config: GameConfig): Promise<void> {
-    // Init persistence before anything else — preloads OPFS into sync cache (falls back to localStorage).
-    await initPersistence(this._persistence);
-
-    this._roomDatas = config.rooms;
-    this.sprites = config.sprites;
-    this.textures = config.textures;
-    this.fonts = config.fonts;
-    this.sounds = config.sounds ?? [];
-    this._shaderSources = config.shaders ?? [];
-    this.classes = config.classes;
-    this._classesEnum = config.Classes;
-    this.roomCreationCode = config.roomCreationCode ?? [];
-
-    // Wire up static `instances` getter on each class so ObjName.instances works
-    for (const cls of config.classes) {
-      Object.defineProperty(cls, 'instances', {
-        get: () => this._getInstances(cls),
-        configurable: true,
-      });
-    }
-
-    // Populate Sprites enum from sprite data
-    for (let i = 0; i < config.sprites.length; i++) {
-      this.Sprites[config.sprites[i]!.name] = i;
-    }
-    // Set up collision stubs (need class count)
-    for (let i = 0; i < config.classes.length; i++) {
-      (GMLObject.prototype as unknown as Record<string, unknown>)["collision" + i] = noop;
-    }
-
-    // Create room instances
-    for (let i = 0; i < config.rooms.length; i++) {
-      this._roomInstances.push(new GMLRoom(this));
-    }
-
-    // Init canvas and input
-    if (this._root) {
-      const canvas = this._root.doc.createElement("canvas") as HTMLCanvasElement;
-      canvas.id = "reincarnate-canvas";
-      this._root.container.appendChild(canvas);
-      initCanvas(this._gfx, "reincarnate-canvas", this._root.doc);
-    } else {
-      initCanvas(this._gfx, "reincarnate-canvas");
-    }
-    this._gfx.canvas.tabIndex = 0;
-    this._gfx.canvas.focus();
-    this.setupInput();
-
-    // Load texture sheets and audio in parallel
-    const sheetCount = Math.max(0, ...config.textures.map((t) => t.sheetId)) + 1;
-    const sheetPromises: Promise<HTMLImageElement>[] = [];
-    for (let i = 0; i < sheetCount; i++) {
-      sheetPromises.push(loadImage(`assets/textures/texture_${i}.png`));
-    }
-    const [sheets] = await Promise.all([
-      Promise.all(sheetPromises),
-      Promise.all((config.sounds ?? []).map(s => loadAudio(this._audio, s.name, s.url ?? ""))),
-    ]);
-    this.textureSheets.push(...sheets);
-
-    // Start
-    this.room_goto(config.initialRoom);
-    this._runFrame();
-  }
+  async start(): Promise<void> { throw new Error("gamemaker runtime: start requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Script execute (indirect dispatch) ----
   script_execute(script_id: number, ...args: any[]): any {
@@ -4672,9 +4085,7 @@ export class GameRuntime {
   tile_add(_bg: number, _left: number, _top: number, _w: number, _h: number, _x: number, _y: number, _depth: number): number { throw new Error("tile_add: not yet implemented"); }
 
   // ---- Room navigation extras ----
-  room_next(room: number): number {
-    return room + 1 < this._roomDatas.length ? room + 1 : -1;
-  }
+  room_next(room: number): number { throw new Error("gamemaker runtime: room_next requires the sprite/texture/font/room data that the frontend no longer emits"); }
   room_previous(room: number): number {
     return room > 0 ? room - 1 : -1;
   }
@@ -5069,20 +4480,6 @@ export class GameRuntime {
 }
 
 // ---- Game config ----
-
-// HANDWRITTEN
-export interface GameConfig {
-  rooms: Room[];
-  sprites: Sprite[];
-  textures: Texture[];
-  fonts: Font[];
-  sounds?: Sound[];
-  shaders?: GmlShader[];
-  classes: (typeof GMLObject)[];
-  Classes: Record<string, number>;
-  initialRoom: number;
-  roomCreationCode?: (((_rt: GameRuntime) => void) | undefined)[];
-}
 
 // ---- Factory function ----
 
