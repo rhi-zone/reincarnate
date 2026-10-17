@@ -552,9 +552,6 @@ fn generate_rust(functions: &[GmlFunction]) -> String {
         // has_rest_param
         writeln!(out, "            has_rest_param: {},", func.variadic).unwrap();
 
-        // param_lower_bounds — always empty for parsed builtins; callers set them programmatically
-        writeln!(out, "            param_lower_bounds: vec![],").unwrap();
-
         // aliases slice
         if func.aliases.is_empty() {
             writeln!(out, "        }}, &[]),").unwrap();
