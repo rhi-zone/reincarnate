@@ -163,14 +163,16 @@ fn forward_empty_blocks(func: &mut Function) -> bool {
         let params = &func.blocks[block_id].params;
 
         if params.is_empty() {
-            // No params — fixed args forwarding.
-            // For chained no-param forwarding, use the resolved target but keep
-            // the immediate block's args (they're constants, and intermediates
-            // don't add params).
+            // No params — fixed args forwarding. The args are this block's
+            // args to its *direct* target: an intermediate forwarder further
+            // down the chain may pass its own args to a parameterized block,
+            // so redirecting to the chain's final target with these args
+            // would give that block the wrong arity. Transitive resolution
+            // happens through the fixpoint.
             forward_info.insert(
                 block_id,
                 ForwardInfo {
-                    target: final_target,
+                    target: *direct_target,
                     param_remap: None,
                     fixed_args: br_args.clone(),
                 },
@@ -482,6 +484,11 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
 
     // Collect removals: (block, param indices to remove in reverse order).
     let mut removals: Vec<(BlockId, Vec<usize>)> = Vec::new();
+    // Trivial params whose incoming values are distinct ValueIds holding the
+    // same constant: (block, param value, param type, constant). None of the
+    // incoming values dominates the block, so a fresh `Const` is materialized
+    // in the block itself.
+    let mut materialize: Vec<(BlockId, ValueId, Type, Constant)> = Vec::new();
 
     // Precompute: target → [block_ids that branch to it]
     let mut incoming_edges: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
@@ -524,6 +531,7 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
             let mut uniform_value: Option<ValueId> = None;
             let mut uniform_const: Option<&Constant> = None;
             let mut is_trivial = true;
+            let mut distinct_ids = false;
 
             for args in &incoming {
                 if i >= args.len() {
@@ -539,8 +547,9 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
                     Some(v) if v == val => {}
                     Some(_) => {
                         // Different ValueIds — still trivial if both are the same constant.
+                        distinct_ids = true;
                         match (uniform_const, const_map.get(&val)) {
-                            (Some(uc), Some(vc)) if uc == vc => {}
+                            (Some(uc), Some(vc)) if constants_identical(uc, vc) => {}
                             _ => {
                                 is_trivial = false;
                                 break;
@@ -550,7 +559,12 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
                 }
             }
 
-            if is_trivial {
+            if is_trivial && distinct_ids {
+                if let Some(c) = uniform_const {
+                    materialize.push((block_id, param.value, param.ty.clone(), c.clone()));
+                    trivial_indices.push(i);
+                }
+            } else if is_trivial {
                 if let Some(v) = uniform_value {
                     // Propagate name from param to the single incoming value.
                     if let Some(name) = func.value_names.get(&param.value).cloned() {
@@ -566,6 +580,20 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
             trivial_indices.reverse();
             removals.push((block_id, trivial_indices));
         }
+    }
+
+    for (block_id, param_value, ty, constant) in materialize {
+        let new_value = func.value_types.push(ty);
+        let inst = func.insts.push(Inst {
+            op: Op::Const(constant),
+            result: Some(new_value),
+            span: None,
+        });
+        func.blocks[block_id].insts.insert(0, inst);
+        if let Some(name) = func.value_names.get(&param_value).cloned() {
+            func.value_names.entry(new_value).or_insert(name);
+        }
+        subst.insert(param_value, new_value);
     }
 
     if subst.is_empty() {
@@ -630,6 +658,15 @@ fn eliminate_trivial_params(func: &mut Function) -> bool {
     true
 }
 
+/// Whether two constants are the same value. Floats compare by bit pattern:
+/// `0.0` and `-0.0` are distinguishable (e.g. through `1 / x`).
+fn constants_identical(a: &Constant, b: &Constant) -> bool {
+    match (a, b) {
+        (Constant::Float(x), Constant::Float(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
 /// Phase 4: Cleanup unreachable blocks.
 fn cleanup_unreachable(func: &mut Function) -> bool {
     let reachable = find_reachable_blocks(func);
@@ -664,7 +701,15 @@ fn cleanup_unreachable(func: &mut Function) -> bool {
 fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> bool {
     let mut changed = false;
 
+    // Unreachable blocks are skipped: earlier phases only keep branch args
+    // consistent in reachable blocks (trivial-param elimination drops args
+    // from reachable predecessors only), and unreachable blocks are cleared by
+    // the next phase.
+    let reachable = find_reachable_blocks(func);
     for block_id in func.blocks.keys().collect::<Vec<_>>() {
+        if !reachable.contains(&block_id) {
+            continue;
+        }
         let (cond, target, then_args, else_args) = match &func.blocks[block_id].terminator {
             Terminator::BrIf {
                 cond,
@@ -678,26 +723,30 @@ fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> bool {
             _ => continue,
         };
 
+        // Both edges target the same block, so both must pass exactly one arg
+        // per target param; anything else is malformed IR.
+        let param_count = func.blocks[target].params.len();
+        assert!(
+            then_args.len() == param_count && else_args.len() == param_count,
+            "BrIf in {block_id:?} passes {} / {} args to {target:?}, which has {param_count} params",
+            then_args.len(),
+            else_args.len(),
+        );
+
         // Build unified args, inserting Select where they differ.
         let mut unified_args = Vec::with_capacity(then_args.len());
         for (t_arg, e_arg) in then_args.iter().zip(else_args.iter()) {
             if t_arg == e_arg {
                 unified_args.push(*t_arg);
             } else {
-                // Determine the result type from the target block's param.
-                let param_ty = if unified_args.len() < func.blocks[target].params.len() {
-                    func.blocks[target].params[unified_args.len()].ty.clone()
-                } else {
-                    Type::Value
-                };
+                // The result has the target block param's type.
+                let param_idx = unified_args.len();
+                let param = &func.blocks[target].params[param_idx];
+                let (param_ty, param_val) = (param.ty.clone(), param.value);
                 let result_val = func.value_types.push(param_ty);
                 // Transfer the block param's name to the Select result.
-                let param_idx = unified_args.len();
-                if param_idx < func.blocks[target].params.len() {
-                    let param_val = func.blocks[target].params[param_idx].value;
-                    if let Some(name) = func.value_names.get(&param_val).cloned() {
-                        func.value_names.insert(result_val, name);
-                    }
+                if let Some(name) = func.value_names.get(&param_val).cloned() {
+                    func.value_names.insert(result_val, name);
                 }
                 let select_inst = func.insts.push(Inst {
                     op: Op::Call {
@@ -1507,11 +1556,21 @@ mod tests {
             "same-constant trivial param should be eliminated from merge"
         );
 
-        // merge's Return should use false_1 (the representative constant).
+        // merge's Return must use a `false` constant defined in merge itself:
+        // neither false_1 (then_b) nor false_2 (else_b) dominates merge.
         let ret_val = match &func.blocks[merge].terminator {
             Terminator::Return(Some(v)) => *v,
             other => panic!("expected Return(Some(false)) in merge, got {:?}", other),
         };
+        assert_ne!(ret_val, false_1, "false_1 does not dominate merge");
+        assert_ne!(ret_val, false_2, "false_2 does not dominate merge");
+        assert!(
+            func.blocks[merge]
+                .insts
+                .iter()
+                .any(|&i| func.insts[i].result == Some(ret_val)),
+            "the materialized constant must be defined in merge"
+        );
         let ret_const = func
             .insts
             .iter()
@@ -1528,6 +1587,101 @@ mod tests {
             Some(Constant::Bool(false)),
             "merge's return value should be the eliminated constant (false)"
         );
+    }
+
+    /// `0.0` and `-0.0` are different constants: a param receiving both is
+    /// not trivial.
+    #[test]
+    fn signed_zero_params_not_trivial() {
+        let sig = FunctionSig {
+            params: vec![Type::Bool],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let cond = fb.param(0);
+        let then_b = fb.create_block();
+        let else_b = fb.create_block();
+        let (merge, merge_params) = fb.create_block_with_params(&[Type::Float(64)]);
+        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.switch_to_block(then_b);
+        let pos = fb.const_float(0.0);
+        fb.br(merge, &[pos]);
+        fb.switch_to_block(else_b);
+        let neg = fb.const_float(-0.0);
+        fb.br(merge, &[neg]);
+        fb.switch_to_block(merge);
+        fb.ret(Some(merge_params[0]));
+
+        let func = apply_cfg_simplify(fb.build());
+        assert_eq!(func.blocks[merge].params.len(), 1);
+    }
+
+    /// A no-param forwarder whose direct target is itself a forwarder that
+    /// passes args must be redirected to its direct target, not to the
+    /// chain's final (parameterized) target with its own (empty) args.
+    #[test]
+    fn no_param_forwarder_chain_keeps_arity() {
+        let sig = FunctionSig {
+            params: vec![Type::Bool],
+            return_ty: Type::Int(64),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
+        let cond = fb.param(0);
+        let k1 = fb.const_int(1, 64);
+        let k2 = fb.const_int(2, 64);
+        let a = fb.create_block();
+        let b = fb.create_block();
+        let x = fb.create_block();
+        let (c, c_params) = fb.create_block_with_params(&[Type::Int(64)]);
+        fb.br_if(cond, a, &[], x, &[]);
+        // A: empty, no params → B
+        fb.switch_to_block(a);
+        fb.br(b, &[]);
+        // B: empty, no params → C(k1)
+        fb.switch_to_block(b);
+        fb.br(c, &[k1]);
+        // X → C(k2) (keeps C's param non-trivial)
+        fb.switch_to_block(x);
+        fb.br(c, &[k2]);
+        fb.switch_to_block(c);
+        fb.ret(Some(c_params[0]));
+
+        let func = apply_cfg_simplify(fb.build());
+        let reachable = find_reachable_blocks(&func);
+        for &bid in &reachable {
+            let term = &func.blocks[bid].terminator;
+            for target in branch_targets(term) {
+                for args in collect_all_branch_args(term, target) {
+                    assert_eq!(
+                        args.len(),
+                        func.blocks[target].params.len(),
+                        "{bid:?} -> {target:?} passes the wrong number of args"
+                    );
+                }
+            }
+        }
+        // Every value a reachable block uses must still be defined (the old
+        // arity mismatch dropped C's param binding and left `return v_param`
+        // dangling).
+        let defined: HashSet<ValueId> = reachable
+            .iter()
+            .flat_map(|&bid| {
+                let block = &func.blocks[bid];
+                block
+                    .params
+                    .iter()
+                    .map(|p| p.value)
+                    .chain(block.insts.iter().filter_map(|&i| func.insts[i].result))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for &bid in &reachable {
+            if let Terminator::Return(Some(v)) = &func.blocks[bid].terminator {
+                assert!(defined.contains(v), "{bid:?} returns undefined {v:?}");
+            }
+        }
     }
 
     /// Same-constant via single-instruction forwarders: when then_b and else_b are
