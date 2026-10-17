@@ -82,6 +82,20 @@ pub enum Target {
     /// An object a chunk registered with [`ChunkWriter::define_object`]:
     /// slot `index` of the chunk `chunk`.
     Object { chunk: [u8; 4], index: u32 },
+    /// A byte position inside a byte run a chunk registered with
+    /// [`ChunkWriter::define_blob`]: blob `index` of the chunk `chunk`, `offset`
+    /// bytes in (which must lie inside the blob), plus `addend`.
+    ///
+    /// The addend is added to the resolved address without being checked against the
+    /// blob. It is for pointers that are defined relative to the position they name,
+    /// such as FUNC's reference chain head from runtime 2.3 on, which points at the
+    /// operand of the instruction, 4 bytes past it.
+    Blob {
+        chunk: [u8; 4],
+        index: u32,
+        offset: u32,
+        addend: u32,
+    },
 }
 
 /// A pointer awaiting resolution.
@@ -115,6 +129,16 @@ pub struct ChunkWriter {
     w: Writer,
     relocs: Vec<Reloc>,
     defs: Vec<(u32, u32)>,
+    blobs: Vec<(u32, BlobDef)>,
+}
+
+/// A byte run registered with [`ChunkWriter::define_blob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobDef {
+    /// Absolute file offset of the first byte.
+    pub address: u32,
+    /// Length in bytes.
+    pub len: u32,
 }
 
 /// The finished product of a [`ChunkWriter`].
@@ -124,6 +148,8 @@ pub struct ChunkOutput {
     pub relocs: Vec<Reloc>,
     /// (object index, absolute address) for every object the chunk defined.
     pub defs: Vec<(u32, u32)>,
+    /// (blob index, blob) for every blob the chunk defined.
+    pub blobs: Vec<(u32, BlobDef)>,
 }
 
 impl ChunkWriter {
@@ -136,6 +162,7 @@ impl ChunkWriter {
             w: Writer::new(),
             relocs: Vec::new(),
             defs: Vec::new(),
+            blobs: Vec::new(),
         }
     }
 
@@ -224,6 +251,17 @@ impl ChunkWriter {
         }
     }
 
+    /// A pointer to byte `offset` of blob `index` of another chunk, plus `addend`
+    /// (see [`Target::Blob`]).
+    pub fn write_blob_ref(&mut self, chunk: [u8; 4], index: u32, offset: u32, addend: u32) {
+        self.reloc(Target::Blob {
+            chunk,
+            index,
+            offset,
+            addend,
+        });
+    }
+
     fn reloc(&mut self, target: Target) {
         self.relocs.push(Reloc {
             at: self.w.position(),
@@ -279,6 +317,21 @@ impl ChunkWriter {
         Ok(())
     }
 
+    /// Register the `len` bytes that start at the next byte as blob `index` of this
+    /// chunk, so other chunks can point into them with
+    /// [`ChunkWriter::write_blob_ref`]. Blob indices are a namespace of their own,
+    /// separate from object slots (a CODE entry's bytes and its header are different
+    /// things with the same index). The caller writes the `len` bytes next.
+    pub fn define_blob(&mut self, index: u32, len: usize) -> Result<()> {
+        let address = self.abs_pos()?;
+        let len = u32::try_from(len).map_err(|_| Error::Parse {
+            context: "ChunkWriter",
+            message: format!("blob {index} length {len} does not fit in u32"),
+        })?;
+        self.blobs.push((index, BlobDef { address, len }));
+        Ok(())
+    }
+
     /// Zero-pad until the absolute position is a multiple of `n`
     /// (`UndertaleWriter.Align`, `UndertaleIO.cs:970-976`).
     pub fn align(&mut self, n: usize) {
@@ -327,6 +380,7 @@ impl ChunkWriter {
             bytes: self.w.into_bytes(),
             relocs: self.relocs,
             defs: self.defs,
+            blobs: self.blobs,
         }
     }
 }
@@ -346,6 +400,7 @@ pub struct FormWriter {
     open_chunk: Option<(usize, usize)>,
     pending: Vec<(usize, Target)>,
     defs: HashMap<([u8; 4], u32), u32>,
+    blobs: HashMap<([u8; 4], u32), BlobDef>,
 }
 
 impl FormWriter {
@@ -362,6 +417,7 @@ impl FormWriter {
             open_chunk: None,
             pending: Vec::new(),
             defs: HashMap::new(),
+            blobs: HashMap::new(),
         }
     }
 
@@ -401,6 +457,9 @@ impl FormWriter {
         for (index, abs) in out.defs {
             self.defs.insert((out.magic, index), abs);
         }
+        for (index, blob) in out.blobs {
+            self.blobs.insert((out.magic, index), blob);
+        }
         self.open_chunk = Some((size_at, content_start));
         Ok(())
     }
@@ -430,6 +489,33 @@ impl FormWriter {
                     .defs
                     .get(&(chunk, index))
                     .ok_or_else(|| unresolved(&target))?,
+                Target::Blob {
+                    chunk,
+                    index,
+                    offset,
+                    addend,
+                } => {
+                    let blob = self
+                        .blobs
+                        .get(&(chunk, index))
+                        .ok_or_else(|| unresolved(&target))?;
+                    if offset >= blob.len {
+                        return Err(Error::Parse {
+                            context: "FormWriter",
+                            message: format!(
+                                "pointer target {target:?}: offset {offset} is outside the {}-byte blob",
+                                blob.len
+                            ),
+                        });
+                    }
+                    blob.address
+                        .checked_add(offset)
+                        .and_then(|a| a.checked_add(addend))
+                        .ok_or_else(|| Error::Parse {
+                            context: "FormWriter",
+                            message: format!("pointer target {target:?} overflows u32"),
+                        })?
+                }
             };
             self.buf.patch_u32(at, addr)?;
         }

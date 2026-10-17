@@ -73,8 +73,10 @@
 //! [`crate::bytecode::encode`] handle instructions separately. UMT additionally derives
 //! the next-occurrence offsets inside variable and function operands from its
 //! reference chains when writing (`SerializeReferenceChain`, UndertaleCode.cs:400-465,
-//! invoked by VARI and FUNC); here those words are part of the opaque bytes and VARI and
-//! FUNC store the chain heads as they are in the file (see [`crate::chunks::vari`]).
+//! invoked by VARI and FUNC); here those words are part of the opaque bytes, and VARI and
+//! FUNC store the chain heads as [`CodeRef`]s into the entries' bytes, which the serializer
+//! resolves to file offsets (see [`crate::chunks::vari`]). For that, [`Code::serialize`]
+//! registers every root entry's bytes as a blob of the writer, indexed by entry.
 //!
 //! # Version probes
 //!
@@ -159,7 +161,154 @@ pub enum CodeBody {
     Child,
 }
 
+/// A position in the instruction bytes of a CODE entry: the address space that VARI and
+/// FUNC reference chain heads point into.
+///
+/// UMT stores a head as a reference to an `UndertaleInstruction` object and writes it as
+/// that instruction's absolute file offset (`GetAddressForUndertaleObject`,
+/// UndertaleVariable.cs:51-52, UndertaleFunction.cs:52-55). The instruction objects of a
+/// *root* entry are read from, and written to, the entry's blob, and a child entry
+/// parses no instructions of its own (UndertaleCode.cs:1670-1678). So the address is
+/// always inside a root entry's blob, and:
+///
+/// - `entry` is the index into [`Code::entries`] of the **root** entry that owns the
+///   blob. A GMS2.3+ child entry shares its parent's blob (see the module documentation)
+///   and has no bytes of its own; a head is never named by a child's index, even when the
+///   instruction lies in code that the child executes.
+/// - `offset` is the number of bytes from the first byte of that blob (the first byte of
+///   [`CodeBody::Root`]) to the first byte of the instruction word. It is **not** relative
+///   to a child's [`CodeHeader::offset`], and not to the entry header or the chunk.
+///
+/// UMT only accepts a head that is the start of an instruction it parsed
+/// (`GetUndertaleObjectAtAddress<UndertaleInstruction>(addr) ?? throw`,
+/// UndertaleCode.cs:376-381), and this crate's parser refuses any other address. The
+/// serializer resolves the position to the file offset where the entry's bytes end up, so
+/// a value built from typed parts needs no file offsets, and editing CODE moves the heads
+/// with it. It checks that the offset lies inside the blob, but not that it starts an
+/// instruction: it does not decode the entry's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CodeRef {
+    /// Index of the root entry in [`Code::entries`].
+    pub entry: u32,
+    /// Byte offset of the instruction inside the entry's blob.
+    pub offset: u32,
+}
+
+/// The CODE entries' bytes as laid out in one file: maps absolute file offsets of
+/// instructions to [`CodeRef`]s and back. Built once per [`ParseCx`]
+/// (see [`ParseCx::code_ref`]).
+pub(crate) struct CodeSpace {
+    /// Per entry: the blob (absolute address, length) of a root entry with a nonzero
+    /// length. `None` for child entries and empty roots, which have no bytes to point at.
+    blobs: Vec<Option<(u32, u32)>>,
+    /// The roots of `blobs` as (address, entry), by address.
+    by_address: Vec<(u32, u32)>,
+    /// The absolute address of every instruction of every root, ascending.
+    starts: Vec<u32>,
+}
+
+impl CodeSpace {
+    /// Build the space of the file `cx` describes. A file whose CODE chunk is a YYC one
+    /// has no instructions: every lookup then fails. A file without a CODE chunk has no
+    /// space to resolve into at all.
+    pub(crate) fn build(cx: &ParseCx) -> Result<Self> {
+        let chunk = cx
+            .chunk(b"CODE")
+            .ok_or(Error::ChunkNotFound { magic: *b"CODE" })?;
+        let layout = layout(cx.version())?;
+        if chunk.is_empty() {
+            return Ok(Self::empty());
+        }
+        let bc14 = matches!(layout, Layout::Inline);
+        let ptrs = read_pointers(cx, chunk)?;
+        let roots = root_blobs(cx, &ptrs, bc14)?;
+        let to_u32 = |v: usize| {
+            u32::try_from(v)
+                .map_err(|_| parse_err(format!("file offset {v:#x} does not fit in u32")))
+        };
+        let mut blobs = Vec::with_capacity(roots.len());
+        let mut by_address = Vec::new();
+        for (entry, root) in roots.iter().enumerate() {
+            blobs.push(match *root {
+                Some((addr, len)) => {
+                    let addr = to_u32(addr)?;
+                    by_address.push((addr, entry as u32));
+                    Some((addr, len))
+                }
+                None => None,
+            });
+        }
+        by_address.sort_unstable();
+        let mut starts = Vec::new();
+        let mut prev_end = 0usize;
+        for &(addr, entry) in &by_address {
+            let (_, len) = blobs[entry as usize].expect("listed in by_address");
+            let addr = addr as usize;
+            if addr < prev_end {
+                return Err(parse_err(format!(
+                    "entry {entry}: blob at {addr:#x} overlaps the previous blob, which ends at {prev_end:#x}"
+                )));
+            }
+            prev_end = addr + len as usize;
+            instruction_starts(cx, addr, len, bc14, &mut starts)?;
+        }
+        Ok(Self {
+            blobs,
+            by_address,
+            starts,
+        })
+    }
+
+    fn empty() -> Self {
+        Self {
+            blobs: Vec::new(),
+            by_address: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    /// The position of the instruction at absolute file offset `addr`.
+    pub(crate) fn locate(&self, addr: u32) -> Result<CodeRef> {
+        if self.starts.binary_search(&addr).is_err() {
+            return Err(parse_err(format!(
+                "{addr:#x} is not the start of an instruction of any CODE entry \
+                 (UndertaleModTool fails with \"Failed to find instruction\", UndertaleCode.cs:380)"
+            )));
+        }
+        let i = self.by_address.partition_point(|&(a, _)| a <= addr);
+        let (blob, entry) = self.by_address[i - 1];
+        Ok(CodeRef {
+            entry,
+            offset: addr - blob,
+        })
+    }
+
+    /// The absolute file offset of `r` in this file.
+    pub(crate) fn address(&self, r: CodeRef) -> Result<u32> {
+        match self.blobs.get(r.entry as usize) {
+            Some(&Some((addr, len))) if r.offset < len => Ok(addr + r.offset),
+            Some(&Some((_, len))) => Err(parse_err(format!(
+                "offset {} is outside the {len}-byte blob of entry {}",
+                r.offset, r.entry
+            ))),
+            _ => Err(parse_err(format!(
+                "entry {} is not a root entry with bytecode",
+                r.entry
+            ))),
+        }
+    }
+}
+
 impl Code {
+    /// The instruction bytes from `r` to the end of its blob, if `r` is inside the blob
+    /// of a root entry.
+    pub fn at(&self, r: CodeRef) -> Option<&[u8]> {
+        match &self.entries().get(r.entry as usize)?.body {
+            CodeBody::Root(bytes) => bytes.get(r.offset as usize..).filter(|s| !s.is_empty()),
+            CodeBody::Child => None,
+        }
+    }
+
     /// The entries; empty for a YYC chunk.
     pub fn entries(&self) -> &[CodeEntry] {
         self.entries.as_deref().unwrap_or(&[])
@@ -379,6 +528,7 @@ impl ChunkData for Code {
                     w.begin_object(slots, i)?;
                     w.write_string(e.name);
                     w.write_u32(len_u32(bytes.len(), i)?);
+                    w.define_blob(i as u32, bytes.len())?;
                     w.write_bytes(bytes);
                 }
             }
@@ -396,6 +546,7 @@ impl ChunkData for Code {
                         CodeBody::Root(bytes) => {
                             let at = w.abs_pos()?;
                             let len = len_u32(bytes.len(), i)?;
+                            w.define_blob(i as u32, bytes.len())?;
                             w.write_bytes(bytes);
                             current = Some((at, len));
                         }
@@ -461,25 +612,7 @@ impl ChunkData for Code {
             }
             ptrs.push(p as usize);
         }
-        let mut roots: Vec<(usize, u32)> = Vec::new();
-        if bc14 {
-            // UndertaleCode.UnserializeChildObjectCount, UndertaleCode.cs:1711-1735.
-            for &p in &ptrs {
-                let mut hc = cx.cursor_at(p + 4);
-                roots.push((p + 8, hc.read_u32()?));
-            }
-        } else {
-            // UndertaleCode.cs:1736-1767: a zero-length entry, or one whose blob address was
-            // already seen, contributes no instructions.
-            let mut seen = HashSet::new();
-            for &p in &ptrs {
-                let h = read_raw_header(cx, p)?;
-                if h.length == 0 || !seen.insert(h.blob) {
-                    continue;
-                }
-                roots.push((h.blob, h.length));
-            }
-        }
+        let roots: Vec<(usize, u32)> = root_blobs(cx, &ptrs, bc14)?.into_iter().flatten().collect();
         for &(addr, len) in &roots {
             scan_instructions(cx, addr, len, bc14, Pass::Count)?;
         }
@@ -488,6 +621,55 @@ impl ChunkData for Code {
         }
         Ok(())
     }
+}
+
+/// Per entry, the blob (absolute address, length) whose instructions the entry owns: `Some`
+/// for a root entry with a nonzero length, `None` for a child and for an empty entry, which
+/// contribute no instructions. Bytecode 14 stores each entry's bytes inline, after its
+/// name and length (UndertaleCode.cs:1711-1735); later versions follow the blob address of
+/// the entry header, and an entry whose blob address was already seen is a child
+/// (UndertaleCode.cs:1736-1767).
+fn root_blobs(cx: &ParseCx, ptrs: &[usize], bc14: bool) -> Result<Vec<Option<(usize, u32)>>> {
+    let mut roots = Vec::with_capacity(ptrs.len());
+    let mut seen = HashSet::new();
+    for &p in ptrs {
+        let (addr, length) = if bc14 {
+            let mut hc = cx.cursor_at(p + 4);
+            (p + 8, hc.read_u32()?)
+        } else {
+            let h = read_raw_header(cx, p)?;
+            (h.blob, h.length)
+        };
+        roots.push(if length == 0 || !(bc14 || seen.insert(addr)) {
+            None
+        } else {
+            Some((addr, length))
+        });
+    }
+    Ok(roots)
+}
+
+/// Append the address of every instruction of the blob `[addr, addr + length)`, read as
+/// UMT's real pass reads them (UndertaleCode.cs:649-822).
+fn instruction_starts(
+    cx: &ParseCx,
+    addr: usize,
+    length: u32,
+    bc14: bool,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    let end = addr
+        .checked_add(length as usize)
+        .ok_or_else(|| parse_err("bytecode range overflows".into()))?;
+    let mut at = addr;
+    while at < end {
+        out.push(
+            u32::try_from(at)
+                .map_err(|_| parse_err(format!("file offset {at:#x} does not fit in u32")))?,
+        );
+        at = read_instruction(cx.file(), at, bc14, Pass::Real)?.end;
+    }
+    Ok(())
 }
 
 fn len_u32(len: usize, entry: usize) -> Result<u32> {

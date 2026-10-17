@@ -34,15 +34,19 @@
 //!
 //! This crate keeps the bytecode of CODE entries as opaque bytes (the chain words are
 //! part of those bytes), so it cannot derive the chains. [`Reference`] therefore holds the
-//! stored count and the stored head, and the head is an absolute file offset. That has a
-//! consequence stated plainly: a [`Vari`] value is valid for the CODE chunk it was parsed
-//! with; it is not rebuilt if CODE changes, and a value built by hand needs the absolute
-//! address of the instruction. A symbolic head (code entry and byte offset, resolved by
-//! the writer) needs a relocation target for "offset inside a CODE entry's blob" in
-//! [`crate::writer`] and [`crate::roundtrip`]; none exists, and shared files are not
-//! changed by this chunk.
+//! stored count and the head, and the head is symbolic: a [`CodeRef`], the root CODE entry
+//! and the byte offset of the instruction in its bytes. Parsing maps the stored absolute
+//! file offset to that, and refuses an address that is not the start of an instruction of a
+//! root entry (UMT fails there too, UndertaleCode.cs:376-381: the head has to be an
+//! `UndertaleInstruction` object it parsed). Serializing emits a relocation
+//! ([`crate::writer::Target::Blob`]) that [`crate::writer::FormWriter::finish`] resolves
+//! to the file offset where [`crate::chunks::code::Code`] put the entry's bytes, so a
+//! value needs no file offsets and moves with CODE when CODE is edited. What stays the
+//! caller's: the chain words inside the bytes and `occurrences` must agree with the
+//! heads, as UMT's recomputation would make them; nothing here recomputes them.
 
 use crate::chunk::{ChunkData, ChunkSlice};
+use crate::chunks::code::CodeRef;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
@@ -116,9 +120,10 @@ pub struct VariableScope {
 pub struct Reference {
     /// `Occurrences`: the length of the chain, at least 1.
     pub occurrences: u32,
-    /// `FirstAddress`: absolute file offset of the first instruction of the chain
-    /// (the instruction word, not its operand; UndertaleVariable.cs:51-52, 66-70).
-    pub first_address: u32,
+    /// `FirstAddress`: the first instruction of the chain (the instruction word, not its
+    /// operand; UndertaleVariable.cs:51-52, 66-70), as a position in a root CODE entry's
+    /// bytes. See [`CodeRef`] for what the offset is relative to.
+    pub head: CodeRef,
 }
 
 impl Vari {
@@ -230,7 +235,7 @@ impl ChunkData for Vari {
                         )));
                     }
                     w.write_u32(r.occurrences);
-                    w.write_u32(r.first_address);
+                    w.write_blob_ref(*b"CODE", r.head.entry, r.head.offset, 0);
                 }
                 None => {
                     w.write_u32(0);
@@ -262,16 +267,13 @@ fn parse_variable(cx: &ParseCx, c: &mut Cursor, has_scope: bool) -> Result<Varia
     let occurrences = c.read_u32()?;
     let first = c.read_u32()?;
     let references = if occurrences > 0 {
-        if first == 0 || first == u32::MAX {
-            return Err(parse_err(format!(
-                "variable at {at:#x}: {occurrences} occurrences but first address {first:#x} is not an instruction \
-                 (UMT fails with \"Failed to find instruction\", UndertaleCode.cs:380)"
-            )));
-        }
-        Some(Reference {
-            occurrences,
-            first_address: first,
-        })
+        let head = cx.code_ref(first).map_err(|e| match e {
+            Error::Parse { message, .. } => parse_err(format!(
+                "variable at {at:#x}: {occurrences} occurrences, first address {first:#x}: {message}"
+            )),
+            other => other,
+        })?;
+        Some(Reference { occurrences, head })
     } else if first == u32::MAX {
         None
     } else {

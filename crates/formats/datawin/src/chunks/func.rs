@@ -24,16 +24,17 @@
 //!
 //! # Reference chains
 //!
-//! `occurrences` and `first_address` are a reference chain head exactly as for variables;
-//! see [`crate::chunks::vari`] for what UMT recomputes
+//! `occurrences` and the head are a reference chain head exactly as for variables; see
+//! [`crate::chunks::vari`] for what UMT recomputes
 //! (`SerializeReferenceChain`, UndertaleChunks.cs:1890, UndertaleCode.cs:400-465) and
-//! why the stored values are kept here.
+//! how the head is kept symbolic ([`CodeRef`]).
 //!
 //! One layout difference: from 2.3 on, the word on disk points at the operand word of
 //! the instruction, 4 bytes past the instruction (`IsVersionAtLeast(2, 3)`,
-//! UndertaleFunction.cs:52-55, 68-71). [`FunctionReference::first_address`] is always the
-//! address of the instruction, as UMT's `FirstAddress` object is; this crate adds or
-//! removes the 4 according to the version.
+//! UndertaleFunction.cs:52-55, 68-71). [`FunctionReference::head`] is always the
+//! instruction, as UMT's `FirstAddress` object is; the serializer adds the 4 to the
+//! resolved address (the addend of [`crate::writer::Target::Blob`]) and the parser
+//! removes it, according to the version.
 //!
 //! # Version probe
 //!
@@ -41,7 +42,7 @@
 //! locals list is absent.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::code::code_count;
+use crate::chunks::code::{code_count, CodeRef};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
@@ -83,8 +84,10 @@ pub struct FunctionEntry {
 pub struct FunctionReference {
     /// `Occurrences`: the length of the chain, at least 1.
     pub occurrences: u32,
-    /// `FirstAddress`: absolute file offset of the first instruction of the chain.
-    pub first_address: u32,
+    /// `FirstAddress`: the first instruction of the chain (the instruction, not its
+    /// operand, whatever the version stores), as a position in a root CODE entry's bytes.
+    /// See [`CodeRef`] for what the offset is relative to.
+    pub head: CodeRef,
 }
 
 /// The local variables of one code entry (`UndertaleCodeLocals`,
@@ -259,17 +262,8 @@ impl ChunkData for Func {
                     }
                     w.write_u32(r.occurrences);
                     // UndertaleFunction.cs:52-55.
-                    if points_at_operand(version) {
-                        let word = r.first_address.checked_add(4).ok_or_else(|| {
-                            parse_err(format!(
-                                "function {i}: first address {:#x} + 4 overflows",
-                                r.first_address
-                            ))
-                        })?;
-                        w.write_u32(word);
-                    } else {
-                        w.write_u32(r.first_address);
-                    }
+                    let addend = if points_at_operand(version) { 4 } else { 0 };
+                    w.write_blob_ref(*b"CODE", r.head.entry, r.head.offset, addend);
                 }
                 None => {
                     w.write_u32(0);
@@ -308,19 +302,22 @@ fn parse_function(cx: &ParseCx, c: &mut Cursor) -> Result<FunctionEntry> {
         } else {
             Some(word)
         };
-        match first_address {
-            Some(a) if a != 0 && a != u32::MAX => Some(FunctionReference {
-                occurrences,
-                first_address: a,
-            }),
-            _ => {
-                return Err(parse_err(format!(
+        let head = first_address
+            .ok_or_else(|| {
+                parse_err(format!(
                     "function at {at:#x}: {occurrences} occurrences but first address word {word:#x} \
-                     is not an instruction (UMT fails with \"Failed to find instruction\", \
-                     UndertaleCode.cs:380)"
-                )));
-            }
-        }
+                     is too small to point at an operand (UndertaleFunction.cs:68-69)"
+                ))
+            })
+            .and_then(|a| {
+                cx.code_ref(a).map_err(|e| match e {
+                    Error::Parse { message, .. } => parse_err(format!(
+                        "function at {at:#x}: {occurrences} occurrences, first address word {word:#x}: {message}"
+                    )),
+                    other => other,
+                })
+            })?;
+        Some(FunctionReference { occurrences, head })
     } else if word == u32::MAX {
         None
     } else {

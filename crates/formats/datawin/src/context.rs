@@ -6,11 +6,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::chunk::ChunkSlice;
+use crate::chunks::code::{CodeRef, CodeSpace};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::reader::ChunkIndex;
 use crate::string_table::StringRef;
 use crate::version::FormatVersion;
+
+/// Object pointer -> slot index of a pointer list.
+type PointerMap = Rc<HashMap<u32, u32>>;
 
 /// Everything a chunk parser can see.
 pub struct ParseCx<'a> {
@@ -20,7 +24,9 @@ pub struct ParseCx<'a> {
     /// STRG entry pointer (absolute offset of the length prefix) -> string index.
     strings: RefCell<Option<Rc<HashMap<u32, u32>>>>,
     /// Per list chunk: object pointer -> slot index in the chunk's pointer list.
-    lists: RefCell<HashMap<[u8; 4], Rc<HashMap<u32, u32>>>>,
+    lists: RefCell<HashMap<[u8; 4], PointerMap>>,
+    /// The CODE entries' instruction addresses, built on first use.
+    code: RefCell<Option<Rc<CodeSpace>>>,
 }
 
 impl<'a> ParseCx<'a> {
@@ -31,6 +37,7 @@ impl<'a> ParseCx<'a> {
             version: Cell::new(version),
             strings: RefCell::new(None),
             lists: RefCell::new(HashMap::new()),
+            code: RefCell::new(None),
         }
     }
 
@@ -178,6 +185,42 @@ impl<'a> ParseCx<'a> {
         }
         c.skip(4 * index as usize)?;
         c.read_u32()
+    }
+
+    /// Resolve an absolute file offset to the instruction of a CODE entry that starts
+    /// there. An address that does not start an instruction of a root entry is an error.
+    pub fn code_ref(&self, addr: u32) -> Result<CodeRef> {
+        self.code_space()?.locate(addr)
+    }
+
+    /// Inverse of [`ParseCx::code_ref`]: the file offset of `r` as this file stores it.
+    pub fn code_address(&self, r: CodeRef) -> Result<u32> {
+        self.code_space()?.address(r)
+    }
+
+    /// The file offset of byte `offset` of blob `index` of the chunk `magic` (the
+    /// inverse of what [`crate::writer::ChunkWriter::define_blob`] registers). Only CODE
+    /// has blobs.
+    pub fn blob_address(&self, magic: &[u8; 4], index: u32, offset: u32) -> Result<u32> {
+        if magic != b"CODE" {
+            return Err(Error::Parse {
+                context: "blob reference",
+                message: format!("chunk {} has no blobs", String::from_utf8_lossy(magic)),
+            });
+        }
+        self.code_address(CodeRef {
+            entry: index,
+            offset,
+        })
+    }
+
+    fn code_space(&self) -> Result<Rc<CodeSpace>> {
+        if let Some(s) = self.code.borrow().as_ref() {
+            return Ok(s.clone());
+        }
+        let s = Rc::new(CodeSpace::build(self)?);
+        *self.code.borrow_mut() = Some(s.clone());
+        Ok(s)
     }
 
     fn pointer_map(&self, slice: ChunkSlice) -> Result<HashMap<u32, u32>> {

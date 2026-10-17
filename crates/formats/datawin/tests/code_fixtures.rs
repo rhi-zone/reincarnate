@@ -20,7 +20,7 @@
 //! Where a probe reads absolute alignment, the chunks are laid out by hand.
 
 use datawin::chunk::{ChunkData, ChunkSlice};
-use datawin::chunks::code::{Code, CodeBody, CodeEntry, CodeHeader};
+use datawin::chunks::code::{Code, CodeBody, CodeEntry, CodeHeader, CodeRef};
 use datawin::chunks::func::{
     CodeLocals, Func, FuncBody, FunctionEntry, FunctionReference, LocalVar,
 };
@@ -759,6 +759,398 @@ fn code_probe_on_yyc_chunk_and_unknown_opcode() {
 }
 
 // ---------------------------------------------------------------------------------
+// CODE the reference chains of VARI and FUNC point into
+// ---------------------------------------------------------------------------------
+//
+// VARI and FUNC heads are `CodeRef`s (root entry index, byte offset in its bytes) that the
+// writer resolves to file offsets, so the tests below always lay out a CODE chunk first.
+// The instructions are real (UndertaleInstruction.GetInstructionType, UndertaleCode.cs:82-113):
+//
+//   push.v   0xC005FFFF + operand   8 bytes   (type1 Variable = 5, instance self = -1)
+//   call.i   0xD9020001 + operand   8 bytes   (type1 Int32 = 2, one argument)
+//   popz.v   0x9E050000             4 bytes
+//
+// and the operand words of the chains are the ones `SerializeReferenceChain` writes
+// (UndertaleCode.cs:439-444): the distance between the two instructions' operand
+// addresses, i.e. between the instructions, in the low 27 bits, and 0 for the last
+// occurrence. The chains are:
+//
+//   variable A (push.v): entry0 @0 -> entry1 @8        (occurrences 2)
+//   variable B (push.v): entry1 @16                    (occurrences 1)
+//   function X (call):   entry0 @8                     (occurrences 1)
+//   function Y (call):   entry1 @0                     (occurrences 1)
+
+const HEAD_A: CodeRef = CodeRef {
+    entry: 0,
+    offset: 0,
+};
+const HEAD_B: CodeRef = CodeRef {
+    entry: 1,
+    offset: 16,
+};
+const HEAD_X: CodeRef = CodeRef {
+    entry: 0,
+    offset: 8,
+};
+const HEAD_Y: CodeRef = CodeRef {
+    entry: 1,
+    offset: 0,
+};
+
+const PUSH_V: u32 = 0xC005_FFFF;
+const CALL_1: u32 = 0xD902_0001;
+const CALL_2: u32 = 0xD902_0002;
+const POPZ_V: u32 = 0x9E05_0000;
+
+/// Bytecode 15-17 CODE with two root entries, content at 136.
+///
+/// ```text
+/// 136 count 2   140 ptrs: 192 212
+/// 148 blob0 (20): push.v A, call X, popz.v        168 blob1 (24): call Y, push.v A, push.v B
+/// 192 entry0   212 entry1   232 end
+/// ```
+/// Relative addresses are the blob address minus the address of that field (entry + 12):
+/// 148 - 204 = -56, 168 - 224 = -56 (UndertaleCode.cs:1622-1623). Variable A's first operand
+/// is the distance from entry0 @0 to entry1 @8: 20 + 8 = 28.
+fn refs_code() -> (Code, Vec<u8>) {
+    let value = Code {
+        entries: Some(vec![
+            CodeEntry {
+                name: A,
+                header: header(0, 0, false, 0),
+                body: root(&words(&[PUSH_V, 28, CALL_1, 0, POPZ_V])),
+            },
+            CodeEntry {
+                name: BB,
+                header: header(0, 0, false, 0),
+                body: root(&words(&[CALL_2, 0, PUSH_V, 0, PUSH_V, 0])),
+            },
+        ]),
+    };
+    let golden = words(&[
+        2,
+        192,
+        212, //
+        PUSH_V,
+        28,
+        CALL_1,
+        0,
+        POPZ_V, //
+        CALL_2,
+        0,
+        PUSH_V,
+        0,
+        PUSH_V,
+        0, //
+        P_A,
+        20,
+        0,
+        neg(-56),
+        0, //
+        P_BB,
+        24,
+        0,
+        neg(-56),
+        0,
+    ]);
+    assert_eq!(golden.len(), 232 - C as usize);
+    (value, golden)
+}
+
+/// The same CODE after entry0 grew by one `popz.v` at its end, which moves blob1 and
+/// everything after it by 4 and changes variable A's first operand to 24 + 8 = 32.
+///
+/// ```text
+/// 148 blob0 (24)   172 blob1 (24)   196 entry0   216 entry1   236 end
+/// ```
+/// 148 - 208 = -60, 172 - 228 = -56.
+fn refs_code_grown() -> (Code, Vec<u8>) {
+    let value = Code {
+        entries: Some(vec![
+            CodeEntry {
+                name: A,
+                header: header(0, 0, false, 0),
+                body: root(&words(&[PUSH_V, 32, CALL_1, 0, POPZ_V, POPZ_V])),
+            },
+            CodeEntry {
+                name: BB,
+                header: header(0, 0, false, 0),
+                body: root(&words(&[CALL_2, 0, PUSH_V, 0, PUSH_V, 0])),
+            },
+        ]),
+    };
+    let golden = words(&[
+        2,
+        196,
+        216, //
+        PUSH_V,
+        32,
+        CALL_1,
+        0,
+        POPZ_V,
+        POPZ_V, //
+        CALL_2,
+        0,
+        PUSH_V,
+        0,
+        PUSH_V,
+        0, //
+        P_A,
+        24,
+        0,
+        neg(-60),
+        0, //
+        P_BB,
+        24,
+        0,
+        neg(-56),
+        0,
+    ]);
+    assert_eq!(golden.len(), 236 - C as usize);
+    (value, golden)
+}
+
+/// Bytecode 14: the entries' bytes are inline after `name, length`, and the opcodes are the
+/// old ones (`ConvertOldKindToNewKind`, UndertaleCode.cs:119-153: call is 0xDA).
+///
+/// ```text
+/// 136 count 2   140 ptrs: 148 172
+/// 148 entry0: name, 16, push.v A @156, call X @164       172 entry1: name, 8, push.v A @180
+/// 188 end
+/// ```
+/// Variable A: entry0 @0 -> entry1 @0, 24 apart.
+fn refs_code_14() -> (Code, Vec<u8>) {
+    let call_old = 0xDA02_0001;
+    let value = Code {
+        entries: Some(vec![
+            CodeEntry {
+                name: A,
+                header: None,
+                body: root(&words(&[PUSH_V, 24, call_old, 0])),
+            },
+            CodeEntry {
+                name: BB,
+                header: None,
+                body: root(&words(&[PUSH_V, 0])),
+            },
+        ]),
+    };
+    let golden = words(&[
+        2, 148, 172, //
+        P_A, 16, PUSH_V, 24, call_old, 0, //
+        P_BB, 8, PUSH_V, 0,
+    ]);
+    assert_eq!(golden.len(), 188 - C as usize);
+    (value, golden)
+}
+
+/// Bytecode 17 with a child: entry1 shares entry0's blob and starts executing at offset 8,
+/// the `call.i`.
+///
+/// ```text
+/// 136 count 2   140 ptrs: 168 188   148 blob (20)   168 entry0   188 entry1 (child)   208 end
+/// ```
+/// 148 - 180 = -32, 148 - 200 = -52 (UndertaleCode.cs:1568-1573, 1622-1623).
+fn refs_code_child() -> (Code, Vec<u8>) {
+    let value = Code {
+        entries: Some(vec![
+            CodeEntry {
+                name: A,
+                header: header(0, 0, false, 0),
+                body: root(&words(&[PUSH_V, 0, CALL_1, 0, POPZ_V])),
+            },
+            CodeEntry {
+                name: BB,
+                header: header(0, 0, false, 8),
+                body: CodeBody::Child,
+            },
+        ]),
+    };
+    let golden = words(&[
+        2,
+        168,
+        188, //
+        PUSH_V,
+        0,
+        CALL_1,
+        0,
+        POPZ_V, //
+        P_A,
+        20,
+        0,
+        neg(-32),
+        0, //
+        P_BB,
+        20,
+        0,
+        neg(-52),
+        8,
+    ]);
+    assert_eq!(golden.len(), 208 - C as usize);
+    (value, golden)
+}
+
+/// Serialize `code`, then `value`, after STRG with `FormWriter`: the contents of both and
+/// the file offset `value` starts at.
+fn serialize_after_code<T: ChunkData>(
+    v: FormatVersion,
+    code: &Code,
+    value: &T,
+) -> datawin::Result<(Vec<u8>, Vec<u8>, usize)> {
+    let mut w = FormWriter::new(v, 1);
+    w.push(&strg()).unwrap();
+    w.push(code)?;
+    w.push(value)?;
+    let file = w.finish()?;
+    let index = ChunkIndex::parse(&file).unwrap();
+    let c = slice_of(&index, b"CODE");
+    let s = slice_of(&index, &T::MAGIC);
+    Ok((
+        file[c.start..c.end].to_vec(),
+        file[s.start..s.end].to_vec(),
+        s.start,
+    ))
+}
+
+/// Both directions for a chunk whose pointers go into CODE: with `code` before it,
+/// `value` serializes to `golden` (and `code` to `code_golden`), and the file made of the
+/// two goldens parses to `value`. `at` is the file offset the golden's chunk starts at.
+fn check_after_code<T: ChunkData + std::fmt::Debug + PartialEq>(
+    v: FormatVersion,
+    (code, code_golden): &(Code, Vec<u8>),
+    value: &T,
+    golden: &[u8],
+    at: usize,
+) {
+    let (code_bytes, bytes, start) = serialize_after_code(v, code, value).unwrap();
+    assert_eq!(
+        &code_bytes, code_golden,
+        "serialized CODE differs from its golden"
+    );
+    assert_eq!(
+        start, at,
+        "the chunk under test is not where the golden assumes"
+    );
+    assert_eq!(bytes, golden, "serialized bytes differ from the golden");
+    let parsed: T = parse(
+        v,
+        &[(b"CODE", code_golden.clone()), (&T::MAGIC, golden.to_vec())],
+    )
+    .unwrap();
+    assert_eq!(&parsed, value, "parsed golden differs from the value");
+}
+
+/// Parse `T` out of a file with CODE (`code_golden`) before it and `golden` as itself.
+fn parse_after_code<T: ChunkData>(
+    v: FormatVersion,
+    code_golden: &[u8],
+    golden: Vec<u8>,
+) -> datawin::Result<T> {
+    parse(v, &[(b"CODE", code_golden.to_vec()), (&T::MAGIC, golden)])
+}
+
+fn error_text<T>(r: datawin::Result<T>) -> String {
+    match r {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The address space the references resolve into, queried through the parse context.
+#[test]
+fn code_ref_and_code_address_are_inverse() {
+    let (_, code_golden) = refs_code();
+    let file = raw_file(&[(b"CODE", code_golden)]);
+    let index = ChunkIndex::parse(&file).unwrap();
+    let cx = ParseCx::new(&file, &index, v15());
+
+    // Instruction starts: blob0 at 148 = push.v (148), call (156), popz (164); blob1 at 168
+    // = call (168), push.v (176), push.v (184).
+    let starts = [
+        (148, 0, 0),
+        (156, 0, 8),
+        (164, 0, 16),
+        (168, 1, 0),
+        (176, 1, 8),
+        (184, 1, 16),
+    ];
+    for (addr, entry, offset) in starts {
+        let r = CodeRef { entry, offset };
+        assert_eq!(cx.code_ref(addr).unwrap(), r, "address {addr}");
+        assert_eq!(cx.code_address(r).unwrap(), addr, "{r:?}");
+    }
+    // Inside an instruction, past the last one, in the entry headers, before the blobs, 0.
+    for addr in [
+        0, 100, 140, 149, 152, 160, 167, 169, 192, 212, 231, 232, 100_000,
+    ] {
+        let text = error_text(cx.code_ref(addr));
+        assert!(
+            text.contains("not the start of an instruction"),
+            "{addr}: {text}"
+        );
+    }
+    // The inverse refuses offsets outside the blob and entries without bytes.
+    for r in [
+        CodeRef {
+            entry: 0,
+            offset: 20,
+        },
+        CodeRef {
+            entry: 1,
+            offset: 24,
+        },
+        CodeRef {
+            entry: 2,
+            offset: 0,
+        },
+    ] {
+        assert!(cx.code_address(r).is_err(), "{r:?}");
+    }
+}
+
+/// A child entry has no instructions of its own: an address inside its parent's blob, even
+/// in the code the child executes, belongs to the root, and the child's index names nothing.
+#[test]
+fn code_refs_in_child_code_belong_to_the_root() {
+    let (code, code_golden) = refs_code_child();
+    let file = raw_file(&[(b"CODE", code_golden)]);
+    let index = ChunkIndex::parse(&file).unwrap();
+    let cx = ParseCx::new(&file, &index, v17_2_3());
+    // 156 is the `call.i` at the child's offset 8.
+    assert_eq!(cx.code_ref(156).unwrap(), HEAD_X);
+    assert_eq!(cx.code_address(HEAD_X).unwrap(), 156);
+    assert!(cx
+        .code_address(CodeRef {
+            entry: 1,
+            offset: 0
+        })
+        .is_err());
+    // `Code::at` gives the bytes from the instruction to the end of the blob.
+    assert_eq!(code.at(HEAD_X).unwrap(), words(&[CALL_1, 0, POPZ_V]));
+    assert_eq!(
+        code.at(CodeRef {
+            entry: 1,
+            offset: 0
+        }),
+        None
+    );
+    assert_eq!(
+        code.at(CodeRef {
+            entry: 0,
+            offset: 20
+        }),
+        None
+    );
+    assert_eq!(
+        code.at(CodeRef {
+            entry: 7,
+            offset: 0
+        }),
+        None
+    );
+}
+
+// ---------------------------------------------------------------------------------
 // VARI
 // ---------------------------------------------------------------------------------
 
@@ -778,8 +1170,8 @@ fn vari_v15() -> (Vari, Vec<u8>) {
                         var_id: 5,
                     }),
                     references: Some(Reference {
-                        occurrences: 3,
-                        first_address: 0x3000,
+                        occurrences: 2,
+                        head: HEAD_A,
                     }),
                 },
                 VariableEntry {
@@ -790,11 +1182,24 @@ fn vari_v15() -> (Vari, Vec<u8>) {
                     }),
                     references: None,
                 },
+                VariableEntry {
+                    name: CCC,
+                    scope: Some(VariableScope {
+                        instance_type: -1,
+                        var_id: 6,
+                    }),
+                    references: Some(Reference {
+                        occurrences: 1,
+                        head: HEAD_B,
+                    }),
+                },
             ],
         }),
     };
     // UndertaleChunks.cs:1766-1771 header; UndertaleVariable.cs:42-55 entries: name,
     // instance type (int), var id, occurrences, first address (-1 without occurrences).
+    // The heads are the instructions' file offsets with `refs_code()` before this chunk:
+    // A = blob0 + 0 = 148, B = blob1 + 16 = 168 + 16 = 184.
     let golden = words(&[
         10,
         20,
@@ -802,26 +1207,37 @@ fn vari_v15() -> (Vari, Vec<u8>) {
         P_A,
         neg(-1),
         5,
-        3,
-        0x3000,
+        2,
+        148,
         P_BB,
         neg(-7),
         0,
         0,
         0xFFFF_FFFF,
+        P_CCC,
+        neg(-1),
+        6,
+        1,
+        184,
     ]);
+    assert_eq!(golden.len(), 72);
     (value, golden)
 }
+
+/// The VARI chunk starts at 240 after `refs_code()` (CODE ends at 232, plus the 8-byte
+/// chunk header).
+const VARI_AT: usize = 240;
 
 #[test]
 fn vari_bytecode_15_16_17() {
     let (value, golden) = vari_v15();
     for v in [v15(), v16(), v17_2_3(), v17_2024_8()] {
-        check(v, &value, &golden);
+        check_after_code(v, &refs_code(), &value, &golden, VARI_AT);
     }
 }
 
-/// Bytecode 14: no header and 12-byte entries (UndertaleChunks.cs:1788-1797, 1812-1818).
+/// Bytecode 14: no header and 12-byte entries (UndertaleChunks.cs:1788-1797, 1812-1818),
+/// over inline CODE. The VARI chunk starts at 196.
 #[test]
 fn vari_bytecode_14() {
     let value = Vari {
@@ -832,8 +1248,8 @@ fn vari_bytecode_14() {
                     name: A,
                     scope: None,
                     references: Some(Reference {
-                        occurrences: 3,
-                        first_address: 0x3000,
+                        occurrences: 2,
+                        head: HEAD_A,
                     }),
                 },
                 VariableEntry {
@@ -844,8 +1260,23 @@ fn vari_bytecode_14() {
             ],
         }),
     };
-    let golden = words(&[P_A, 3, 0x3000, P_BB, 0, 0xFFFF_FFFF]);
-    check(v14(), &value, &golden);
+    // A = entry0's bytes at 156.
+    let golden = words(&[P_A, 2, 156, P_BB, 0, 0xFFFF_FFFF]);
+    check_after_code(v14(), &refs_code_14(), &value, &golden, 196);
+}
+
+/// The point of symbolic heads: the same VARI value, over a CODE whose first entry grew,
+/// serializes with the addresses of where the instructions are now. Variable A is at the
+/// start of the first blob and stays at 148; variable B is in the second entry, which moved
+/// from 168 to 172: 172 + 16 = 188.
+#[test]
+fn vari_heads_follow_code_when_an_entry_grows() {
+    let (value, golden) = vari_v15();
+    let mut grown_golden = golden.clone();
+    grown_golden[68..72].copy_from_slice(&188u32.to_le_bytes());
+    // The chunk moves with CODE's end (236 + 8).
+    check_after_code(v15(), &refs_code_grown(), &value, &grown_golden, 244);
+    assert_ne!(grown_golden, golden);
 }
 
 #[test]
@@ -874,8 +1305,9 @@ fn vari_yyc_and_empty_are_distinct() {
 fn vari_parse_ignores_chunk_padding() {
     let (value, mut golden) = vari_v15();
     golden.extend_from_slice(&[0; 12]);
+    let (_, code_golden) = refs_code();
     assert_eq!(
-        parse::<Vari>(v17_2_3(), &[(b"VARI", golden)]).unwrap(),
+        parse_after_code::<Vari>(v17_2_3(), &code_golden, golden).unwrap(),
         value
     );
 }
@@ -883,68 +1315,163 @@ fn vari_parse_ignores_chunk_padding() {
 #[test]
 fn vari_parse_errors() {
     let (_, golden) = vari_v15();
+    let (_, code_golden) = refs_code();
+    let p = |bytes: Vec<u8>| parse_after_code::<Vari>(v15(), &code_golden, bytes);
+    let set = |at: usize, v: u32| {
+        let mut b = golden.clone();
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    // Entry A: name 12, type 16, id 20, occurrences 24, first address 28. Entry B: 32.. with
+    // occurrences at 44 and first address at 48.
     // A non-zero byte in the tail.
     let mut tail = golden.clone();
     tail.extend_from_slice(&[0, 9, 0, 0]);
-    assert!(parse::<Vari>(v15(), &[(b"VARI", tail)]).is_err());
+    assert!(p(tail).is_err());
     // No occurrences but an address (UndertaleVariable.cs:74-75).
-    let mut bad = golden.clone();
-    bad[48..52].copy_from_slice(&5u32.to_le_bytes());
-    assert!(parse::<Vari>(v15(), &[(b"VARI", bad)]).is_err());
+    assert!(p(set(48, 5)).is_err());
     // Occurrences but no address.
-    let mut bad = golden.clone();
-    bad[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    assert!(parse::<Vari>(v15(), &[(b"VARI", bad)]).is_err());
+    let text = error_text(p(set(28, 0xFFFF_FFFF)));
+    assert!(text.contains("not the start of an instruction"), "{text}");
+    // Heads that are not the start of an instruction of a root entry: null, inside an
+    // instruction (the operand), the entry header area, the chunk's own area, in STRG.
+    for bad in [0, 152, 160, 192, 232, 240, 100] {
+        let text = error_text(p(set(28, bad)));
+        assert!(
+            text.contains("not the start of an instruction"),
+            "{bad}: {text}"
+        );
+    }
     // An instance type that does not fit UMT's `short` enum.
-    let mut bad = golden.clone();
-    bad[16..20].copy_from_slice(&0x1_0000u32.to_le_bytes());
-    assert!(parse::<Vari>(v15(), &[(b"VARI", bad)]).is_err());
+    assert!(p(set(16, 0x1_0000)).is_err());
     // Bytecode outside 14..=17.
-    let err = parse::<Vari>(version(13, (1, 0, 0, 0)), &[(b"VARI", golden)]).unwrap_err();
+    let err = parse_after_code::<Vari>(version(13, (1, 0, 0, 0)), &code_golden, golden.clone())
+        .unwrap_err();
     assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
+    // No CODE chunk to resolve the heads in.
+    let err = parse::<Vari>(v15(), &[(b"VARI", golden)]).unwrap_err();
+    assert!(
+        matches!(err, Error::ChunkNotFound { magic } if &magic == b"CODE"),
+        "{err}"
+    );
 }
 
 #[test]
 fn vari_serialize_refusals() {
     let (value, _) = vari_v15();
-    // Header and scope in a bytecode 14 file.
-    assert!(serialize(v14(), &value).is_err());
+    let refs = refs_code();
+    // Header and scope in a bytecode 14 file (over bytecode 14 CODE).
+    assert!(serialize_after_code(v14(), &refs_code_14().0, &value).is_err());
     // No header in a bytecode 15 file.
     let mut headerless = value.clone();
     headerless.body.as_mut().unwrap().counts = None;
-    assert!(serialize(v15(), &headerless).is_err());
+    assert!(serialize_after_code(v15(), &refs.0, &headerless).is_err());
     // No scope in a bytecode 15 file.
     let mut scopeless = value.clone();
     scopeless.body.as_mut().unwrap().variables[0].scope = None;
-    assert!(serialize(v15(), &scopeless).is_err());
+    assert!(serialize_after_code(v15(), &refs.0, &scopeless).is_err());
     // A chain of length 0.
     let mut zero = value.clone();
     zero.body.as_mut().unwrap().variables[0].references = Some(Reference {
         occurrences: 0,
-        first_address: 1,
+        head: HEAD_A,
     });
-    assert!(serialize(v15(), &zero).is_err());
-    let err = serialize(version(18, (1, 0, 0, 0)), &value).unwrap_err();
+    let text = error_text(serialize_after_code(v15(), &refs.0, &zero));
+    assert!(text.contains("at least one occurrence"), "{text}");
+    let err = serialize_after_code(version(18, (1, 0, 0, 0)), &refs.0, &value).unwrap_err();
     assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
+}
+
+/// Heads the writer cannot resolve are refused by `FormWriter::finish`, not written as
+/// garbage.
+#[test]
+fn vari_heads_that_resolve_to_nothing_are_refused() {
+    let (value, _) = vari_v15();
+    let with_head = |head: CodeRef| {
+        let mut v = value.clone();
+        for i in [0, 2] {
+            v.body.as_mut().unwrap().variables[i].references = Some(Reference {
+                occurrences: 1,
+                head,
+            });
+        }
+        v
+    };
+    let refs = refs_code().0;
+    // Past the end of the entry's bytes (entry0 has 20) and exactly at the end.
+    for offset in [20, 21, 1000] {
+        let head = CodeRef { entry: 0, offset };
+        let text = error_text(serialize_after_code(v15(), &refs, &with_head(head)));
+        assert!(
+            text.contains("outside the 20-byte blob"),
+            "{offset}: {text}"
+        );
+    }
+    // An entry that does not exist.
+    let text = error_text(serialize_after_code(
+        v15(),
+        &refs,
+        &with_head(CodeRef {
+            entry: 2,
+            offset: 0,
+        }),
+    ));
+    assert!(text.contains("never defined"), "{text}");
+    // A child entry has no bytes of its own: its index names nothing, the root's does.
+    let (child_code, _) = refs_code_child();
+    let text = error_text(serialize_after_code(
+        v17_2_3(),
+        &child_code,
+        &with_head(CodeRef {
+            entry: 1,
+            offset: 0,
+        }),
+    ));
+    assert!(text.contains("never defined"), "{text}");
+    serialize_after_code(v17_2_3(), &child_code, &with_head(HEAD_X)).unwrap();
+    // An empty root has no byte to point at.
+    let (empty_root, _) = code_v15();
+    let text = error_text(serialize_after_code(
+        v15(),
+        &empty_root,
+        &with_head(CodeRef {
+            entry: 1,
+            offset: 0,
+        }),
+    ));
+    assert!(text.contains("outside the 0-byte blob"), "{text}");
+    // No CODE chunk at all.
+    let mut w = FormWriter::new(v15(), 1);
+    w.push(&strg()).unwrap();
+    w.push(&value).unwrap();
+    let text = error_text(w.finish());
+    assert!(text.contains("never defined"), "{text}");
 }
 
 // ---------------------------------------------------------------------------------
 // FUNC
 // ---------------------------------------------------------------------------------
 
-fn func_value(first_address: u32, with_locals: bool) -> Func {
+fn func_value(with_locals: bool) -> Func {
     Func {
         body: Some(FuncBody {
             functions: vec![
                 FunctionEntry {
                     name: A,
                     references: Some(FunctionReference {
-                        occurrences: 2,
-                        first_address,
+                        occurrences: 1,
+                        head: HEAD_X,
                     }),
                 },
                 FunctionEntry {
                     name: BB,
+                    references: Some(FunctionReference {
+                        occurrences: 1,
+                        head: HEAD_Y,
+                    }),
+                },
+                FunctionEntry {
+                    name: CCC,
                     references: None,
                 },
             ],
@@ -963,72 +1490,131 @@ fn func_value(first_address: u32, with_locals: bool) -> Func {
     }
 }
 
+/// The FUNC chunk starts at 240 after `refs_code()`, like VARI.
+const FUNC_AT: usize = 240;
+
+/// The golden FUNC chunk over `refs_code()`: `x` and `y` are the address words of
+/// functions X and Y. Code locals (when present) follow the three functions:
+/// count 1, then `u32 locals count, u32 name, (u32 index, u32 name)[]`
+/// (UndertaleFunction.cs:104-232).
+fn func_golden(x: u32, y: u32, with_locals: bool) -> Vec<u8> {
+    let mut w = vec![3, P_A, 1, x, P_BB, 1, y, P_CCC, 0, 0xFFFF_FFFF];
+    if with_locals {
+        w.extend([1, 1, P_CCC, 0, P_DDDD]);
+    }
+    words(&w)
+}
+
 /// Before 2.3 the address word is the instruction's own address; code locals follow
-/// (UndertaleChunks.cs:1900-1901, UndertaleFunction.cs:45-59, 138-146).
+/// (UndertaleChunks.cs:1900-1901, UndertaleFunction.cs:45-59, 138-146). X is blob0 + 8 = 156,
+/// Y is blob1 + 0 = 168.
 #[test]
 fn func_bytecode_15_16_before_2_3() {
-    let golden = words(&[
-        2,
-        P_A,
-        2,
-        0x2000,
-        P_BB,
-        0,
-        0xFFFF_FFFF,
-        1,
-        // code locals: count of locals, name, then (index, name) pairs
-        1,
-        P_CCC,
-        0,
-        P_DDDD,
-    ]);
+    let golden = func_golden(156, 168, true);
     for v in [v15(), v16()] {
-        check(v, &func_value(0x2000, true), &golden);
+        check_after_code(v, &refs_code(), &func_value(true), &golden, FUNC_AT);
     }
 }
 
 /// From 2.3 the word points at the operand, 4 bytes past the instruction
-/// (UndertaleFunction.cs:52-55, 68-71).
+/// (UndertaleFunction.cs:52-55, 68-71): 160 and 172. The head is still the instruction.
 #[test]
 fn func_from_2_3_address_points_at_the_operand() {
-    let golden = words(&[
-        2,
-        P_A,
-        2,
-        0x2004,
-        P_BB,
-        0,
-        0xFFFF_FFFF,
-        1,
-        1,
-        P_CCC,
-        0,
-        P_DDDD,
-    ]);
-    check(v17_2_3(), &func_value(0x2000, true), &golden);
+    let golden = func_golden(160, 172, true);
+    check_after_code(v17_2_3(), &refs_code(), &func_value(true), &golden, FUNC_AT);
     // 2.2.2 is still before the change: the runtime comparison is `IsVersionAtLeast(2, 3)`.
     let v = version(17, (2, 2, 2, 302));
-    let bytes = serialize(v, &func_value(0x2000, true)).unwrap();
-    assert_eq!(&bytes[12..16], &0x2000u32.to_le_bytes());
+    check_after_code(
+        v,
+        &refs_code(),
+        &func_value(true),
+        &func_golden(156, 168, true),
+        FUNC_AT,
+    );
+}
+
+/// The head of a function in code a child executes is the root's instruction; the +4 of
+/// 2.3 is applied after resolving. CODE is `refs_code_child()`, FUNC starts at 216.
+#[test]
+fn func_head_in_child_code_names_the_root() {
+    let value = Func {
+        body: Some(FuncBody {
+            functions: vec![FunctionEntry {
+                name: A,
+                references: Some(FunctionReference {
+                    occurrences: 1,
+                    head: HEAD_X,
+                }),
+            }],
+            code_locals: vec![],
+        }),
+    };
+    // X = blob + 8 = 156, +4 = 160.
+    let golden = words(&[1, P_A, 1, 160, 0]);
+    check_after_code(v17_2_3(), &refs_code_child(), &value, &golden, 216);
 }
 
 /// 2024.8 removed the code locals list (UndertaleChunks.cs:1900-1901).
 #[test]
 fn func_2024_8_has_no_code_locals() {
-    let golden = words(&[2, P_A, 2, 0x2004, P_BB, 0, 0xFFFF_FFFF]);
-    check(v17_2024_8(), &func_value(0x2000, false), &golden);
+    let golden = func_golden(160, 172, false);
+    check_after_code(
+        v17_2024_8(),
+        &refs_code(),
+        &func_value(false),
+        &golden,
+        FUNC_AT,
+    );
     // A value that has code locals cannot be written there.
-    assert!(serialize(v17_2024_8(), &func_value(0x2000, true)).is_err());
+    assert!(serialize_after_code(v17_2024_8(), &refs_code().0, &func_value(true)).is_err());
+}
+
+/// The same FUNC value over the grown CODE: Y moved from 168 to 172 (word 176 from 2.3 on),
+/// X did not move; the chunk itself starts 4 later, at 244.
+#[test]
+fn func_heads_follow_code_when_an_entry_grows() {
+    let grown = refs_code_grown();
+    check_after_code(
+        v15(),
+        &grown,
+        &func_value(true),
+        &func_golden(156, 172, true),
+        244,
+    );
+    check_after_code(
+        v17_2_3(),
+        &grown,
+        &func_value(true),
+        &func_golden(160, 176, true),
+        244,
+    );
 }
 
 /// Bytecode 14: a flat list without a count, no code locals (UndertaleChunks.cs:1892-1896,
-/// 1919-1927).
+/// 1919-1927), over inline CODE: X is entry0's bytes (156) + 8 = 164 (no operand shift).
 #[test]
 fn func_bytecode_14_flat_list() {
-    let value = func_value(0x2000, false);
-    let golden = words(&[P_A, 2, 0x2000, P_BB, 0, 0xFFFF_FFFF]);
-    check(v14(), &value, &golden);
-    assert!(serialize(v14(), &func_value(0x2000, true)).is_err());
+    let value = Func {
+        body: Some(FuncBody {
+            functions: vec![
+                FunctionEntry {
+                    name: A,
+                    references: Some(FunctionReference {
+                        occurrences: 1,
+                        head: HEAD_X,
+                    }),
+                },
+                FunctionEntry {
+                    name: BB,
+                    references: None,
+                },
+            ],
+            code_locals: vec![],
+        }),
+    };
+    let golden = words(&[P_A, 1, 164, P_BB, 0, 0xFFFF_FFFF]);
+    check_after_code(v14(), &refs_code_14(), &value, &golden, 196);
+    assert!(serialize_after_code(v14(), &refs_code_14().0, &func_value(true)).is_err());
     // An empty chunk is an empty list, not YYC.
     let empty: Func = parse(v14(), &[(b"FUNC", vec![])]).unwrap();
     assert_eq!(
@@ -1063,43 +1649,120 @@ fn func_yyc_and_empty_are_distinct() {
 
 #[test]
 fn func_parse_errors() {
-    let golden = words(&[2, P_A, 2, 0x2000, P_BB, 0, 0xFFFF_FFFF, 0]);
+    let golden = func_golden(156, 168, true);
+    let (_, code_golden) = refs_code();
+    let p = |v: FormatVersion, bytes: Vec<u8>| parse_after_code::<Func>(v, &code_golden, bytes);
+    let set = |at: usize, v: u32| {
+        let mut b = golden.clone();
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    // Function X: name 4, occurrences 8, address word 12. Y: 16, 20, 24. Z: 28, 32, 36.
     // Tail padding is ignored, a non-zero tail is not.
     let mut padded = golden.clone();
     padded.extend_from_slice(&[0; 8]);
-    assert!(parse::<Func>(v15(), &[(b"FUNC", padded)]).is_ok());
+    assert!(p(v15(), padded).is_ok());
     let mut dirty = golden.clone();
     dirty.extend_from_slice(&[0, 0, 1, 0]);
-    assert!(parse::<Func>(v15(), &[(b"FUNC", dirty)]).is_err());
+    assert!(p(v15(), dirty).is_err());
     // No occurrences but an address (UndertaleFunction.cs:74-78).
-    let mut bad = golden.clone();
-    bad[24..28].copy_from_slice(&5u32.to_le_bytes());
-    assert!(parse::<Func>(v15(), &[(b"FUNC", bad)]).is_err());
+    assert!(p(v15(), set(36, 5)).is_err());
     // Occurrences with a null address word (and one that underflows after the 2.3 -4).
-    let mut bad = golden.clone();
-    bad[12..16].copy_from_slice(&0u32.to_le_bytes());
-    assert!(parse::<Func>(v15(), &[(b"FUNC", bad.clone())]).is_err());
-    assert!(parse::<Func>(v17_2_3(), &[(b"FUNC", bad)]).is_err());
+    assert!(p(v15(), set(12, 0)).is_err());
+    assert!(p(v17_2_3(), set(12, 0)).is_err());
+    let text = error_text(p(v17_2_3(), set(12, 3)));
+    assert!(text.contains("too small"), "{text}");
+    // Occurrences with no address (-1).
+    assert!(p(v15(), set(12, 0xFFFF_FFFF)).is_err());
+    // Words that are not the start of an instruction. Before 2.3 the word is the instruction
+    // (156 is, 160 is the operand); from 2.3 it is the operand (160 is, 156 is not).
+    assert!(p(v15(), set(12, 156)).is_ok());
+    let text = error_text(p(v15(), set(12, 160)));
+    assert!(text.contains("not the start of an instruction"), "{text}");
+    assert!(p(v17_2_3(), set(12, 160)).is_ok());
+    let text = error_text(p(v17_2_3(), set(12, 156)));
+    assert!(text.contains("not the start of an instruction"), "{text}");
     // A function count larger than the chunk.
-    let mut big = golden.clone();
-    big[0..4].copy_from_slice(&1000u32.to_le_bytes());
-    assert!(parse::<Func>(v15(), &[(b"FUNC", big)]).is_err());
-    let err = parse::<Func>(version(18, (1, 0, 0, 0)), &[(b"FUNC", golden)]).unwrap_err();
+    assert!(p(v15(), set(0, 1000)).is_err());
+    let err = p(version(18, (1, 0, 0, 0)), golden.clone()).unwrap_err();
     assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
+    // No CODE chunk to resolve the heads in.
+    let err = parse::<Func>(v15(), &[(b"FUNC", golden)]).unwrap_err();
+    assert!(
+        matches!(err, Error::ChunkNotFound { magic } if &magic == b"CODE"),
+        "{err}"
+    );
 }
 
 #[test]
 fn func_serialize_refusals() {
-    let mut zero = func_value(0x2000, true);
+    let refs = refs_code().0;
+    let mut zero = func_value(true);
     zero.body.as_mut().unwrap().functions[0].references = Some(FunctionReference {
         occurrences: 0,
-        first_address: 1,
+        head: HEAD_X,
     });
-    assert!(serialize(v15(), &zero).is_err());
-    let mut overflow = func_value(u32::MAX - 2, true);
-    assert!(serialize(v17_2_3(), &overflow).is_err());
-    overflow.body.as_mut().unwrap().functions[0].references = None;
-    assert!(serialize(v17_2_3(), &overflow).is_ok());
+    let text = error_text(serialize_after_code(v15(), &refs, &zero));
+    assert!(text.contains("at least one occurrence"), "{text}");
+    // The addend of 2.3 does not make an out-of-range head acceptable, nor is it checked
+    // as an offset: the last byte of the blob is the limit for the head itself.
+    let mut last = func_value(true);
+    last.body.as_mut().unwrap().functions[1].references = Some(FunctionReference {
+        occurrences: 1,
+        head: CodeRef {
+            entry: 1,
+            offset: 23,
+        },
+    });
+    assert!(serialize_after_code(v17_2_3(), &refs, &last).is_ok());
+    last.body.as_mut().unwrap().functions[1].references = Some(FunctionReference {
+        occurrences: 1,
+        head: CodeRef {
+            entry: 1,
+            offset: 24,
+        },
+    });
+    let text = error_text(serialize_after_code(v17_2_3(), &refs, &last));
+    assert!(text.contains("outside the 24-byte blob"), "{text}");
+}
+
+/// A complete file from typed values only: STRG, CODE, VARI and FUNC pushed to a
+/// `FormWriter`, no file offset anywhere in the typed values. The golden is the four
+/// goldens above behind a FORM envelope laid out by `assemble_form`.
+///
+/// ```text
+/// 136 CODE content (96)   232 VARI header   240 VARI content (72)
+/// 312 FUNC header   320 FUNC content (60)   380 end
+/// ```
+#[test]
+fn complete_file_from_typed_values() {
+    let (code, code_golden) = refs_code();
+    let (vari, vari_golden) = vari_v15();
+    let func = func_value(true);
+    let func_bytes = func_golden(160, 172, true);
+    let v = v17_2_3();
+
+    let mut w = FormWriter::new(v, 1);
+    w.push(&strg()).unwrap();
+    w.push(&code).unwrap();
+    w.push(&vari).unwrap();
+    w.push(&func).unwrap();
+    let file = w.finish().unwrap();
+
+    let expected = raw_file(&[
+        (b"CODE", code_golden.clone()),
+        (b"VARI", vari_golden.clone()),
+        (b"FUNC", func_bytes.clone()),
+    ]);
+    assert_eq!(file, expected);
+    assert_eq!(file.len(), 380);
+
+    // And back: every chunk of the file parses to the typed value.
+    let index = ChunkIndex::parse(&file).unwrap();
+    let cx = ParseCx::new(&file, &index, v);
+    assert_eq!(Code::parse(&cx, slice_of(&index, b"CODE")).unwrap(), code);
+    assert_eq!(Vari::parse(&cx, slice_of(&index, b"VARI")).unwrap(), vari);
+    assert_eq!(Func::parse(&cx, slice_of(&index, b"FUNC")).unwrap(), func);
 }
 
 // ---------------------------------------------------------------------------------

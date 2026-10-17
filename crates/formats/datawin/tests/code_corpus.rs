@@ -178,3 +178,72 @@ fn bytecode_decode_encode_round_trip_bounty() {
 fn bytecode_decode_encode_round_trip_undertale() {
     on_corpus("undertale", decode_encode_round_trip);
 }
+
+/// UMT's `ParseReferenceChain` (UndertaleCode.cs:366-398): from the head, `occurrences`
+/// times, require an instruction at the address and advance by the low 27 bits of its
+/// operand word (:389). The head is symbolic here, so this checks that every `CodeRef`
+/// is in a root entry's bytes, resolves back to an address the file could store, and that
+/// every hop of every chain lands on an instruction start.
+fn reference_chains(dw: &DataWin) -> Result<String, String> {
+    let cx = dw.cx().map_err(|e| e.to_string())?;
+    let code = dw.code().map_err(|e| e.to_string())?;
+    let file = dw.data();
+    let version = dw.version().map_err(|e| e.to_string())?;
+    let mut heads = Vec::new();
+    for v in dw.vari().map_err(|e| e.to_string())?.variables() {
+        if let Some(r) = v.references {
+            heads.push(("variable", r.occurrences, r.head));
+        }
+    }
+    for f in dw.func().map_err(|e| e.to_string())?.functions() {
+        if let Some(r) = f.references {
+            heads.push(("function", r.occurrences, r.head));
+        }
+    }
+    let entries = code.entries();
+    let mut hops = 0usize;
+    let mut in_parents = 0usize;
+    for (what, occurrences, head) in &heads {
+        let Some(CodeBody::Root(_)) = entries.get(head.entry as usize).map(|e| &e.body) else {
+            return Err(format!("{what} head {head:?} is not in a root entry"));
+        };
+        if matches!(
+            entries.get(head.entry as usize + 1).map(|e| &e.body),
+            Some(CodeBody::Child)
+        ) {
+            in_parents += 1;
+        }
+        if code.at(*head).is_none() {
+            return Err(format!("{what} head {head:?} is outside its entry's bytes"));
+        }
+        let mut addr = cx.code_address(*head).map_err(|e| e.to_string())?;
+        for hop in 0..*occurrences {
+            let at = cx
+                .code_ref(addr)
+                .map_err(|e| format!("{what} {head:?} hop {hop}: {e}"))?;
+            let word_at = addr as usize + 4;
+            let word = file
+                .get(word_at..word_at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .ok_or_else(|| {
+                    format!("{what} {head:?} hop {hop} ({at:?}): operand outside the file")
+                })?;
+            addr += word & 0x07FF_FFFF;
+            hops += 1;
+        }
+    }
+    Ok(format!(
+        "{} chains, {hops} hops, {in_parents} heads in roots that have children, runtime {}.{}.{}.{}",
+        heads.len(),
+        version.runtime.major,
+        version.runtime.minor,
+        version.runtime.release,
+        version.runtime.build
+    ))
+}
+
+#[test]
+#[ignore = "requires local game files; run with --include-ignored"]
+fn reference_chains_resolve_on_corpora() {
+    common::each_corpus("reference chains", |_, dw| reference_chains(dw));
+}

@@ -47,6 +47,18 @@ pub fn check_chunk_roundtrip<T: ChunkData + 'static>(
         let addr = match r.target {
             Target::String(s) => cx.string_address(s)?,
             Target::Object { chunk, index } => cx.object_address(&chunk, index)?,
+            Target::Blob {
+                chunk,
+                index,
+                offset,
+                addend,
+            } => cx
+                .blob_address(&chunk, index, offset)?
+                .checked_add(addend)
+                .ok_or_else(|| Error::Parse {
+                    context: "round trip",
+                    message: format!("{:?} overflows u32", r.target),
+                })?,
         };
         bytes
             .get_mut(r.at..r.at + 4)

@@ -128,7 +128,9 @@ fn serialize_at<T: ChunkData>(value: &T, v: FormatVersion, cx: &ParseCx, base: u
     for r in &out.relocs {
         let addr = match r.target {
             Target::String(s) => cx.string_address(s).unwrap(),
-            Target::Object { .. } => panic!("unexpected cross-chunk object reference"),
+            Target::Object { .. } | Target::Blob { .. } => {
+                panic!("unexpected cross-chunk reference")
+            }
         };
         b[r.at..r.at + 4].copy_from_slice(&addr.to_le_bytes());
     }
