@@ -14,34 +14,6 @@ import { xmlList } from "./xml";
 import { scheduleInterval, cancelScheduledInterval } from "./platform";
 
 // ---------------------------------------------------------------------------
-// AS3 method closure auto-binding
-// ---------------------------------------------------------------------------
-
-const _bindCache = new WeakMap<Function, WeakMap<object, Function>>();
-
-/** Cache-backed method bind — identity-stable so removeEventListener works.
- *  `(...args: any[]) => ReturnType<T>` return type is intentional: AS3 silently ignores
- *  surplus arguments; using `Parameters<T>` instead causes one TS2322 in Flash CC. */
-// HANDWRITTEN
-export function cachedBind<T extends (...args: any[]) => any>(
-  thisArg: unknown,
-  fn: T,
-): (...args: any[]) => ReturnType<T> {
-    let fnCache = _bindCache.get(fn);
-    if (!fnCache) {
-        fnCache = new WeakMap();
-        _bindCache.set(fn, fnCache);
-    }
-    const thisObj = thisArg as object;
-    let bound = fnCache.get(thisObj) as T | undefined;
-    if (!bound) {
-        bound = fn.bind(thisArg) as T;
-        fnCache.set(thisObj, bound);
-    }
-    return bound;
-}
-
-// ---------------------------------------------------------------------------
 // AS3 global casting functions: int() and uint()
 // ---------------------------------------------------------------------------
 
