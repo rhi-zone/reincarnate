@@ -2150,3 +2150,26 @@ fn call_left_after_rewrites_is_refused() {
     )
     .is_ok());
 }
+
+/// `ushr` of two `Int(32)` parameters emits the native `>>>` and a `UInt(32)` result.
+#[test]
+fn ushr_emits_native_unsigned_shift() {
+    let out = build_and_emit(|mb| {
+        let sig = FunctionSig {
+            params: vec![Type::Int(32), Type::Int(32)],
+            return_ty: Type::UInt(32),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("shift", sig, Visibility::Public);
+        fb.set_registry(mb.runtime_registry().clone());
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let r = fb.ushr(a, b);
+        fb.ret(Some(r));
+        mb.add_function(fb.build()).unwrap();
+    });
+    assert!(
+        out.contains("return v0 >>> v1;"),
+        "expected a native `>>>`:\n{out}"
+    );
+}

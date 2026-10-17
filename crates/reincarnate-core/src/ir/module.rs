@@ -701,7 +701,7 @@ impl Module {
         let and_bool = reg(self, "and_bool", bin(Type::Bool));
         let or_bool = reg(self, "or_bool", bin(Type::Bool));
 
-        // Bitwise: bitand, bitor, bitxor, shl, shr, lshr — i32 only.
+        // Bitwise: bitand, bitor, bitxor, shl, shr, lshr — i32 operands only.
         // Float(64) operands are a GML-specific behaviour (bitwise on Reals via
         // implicit ToInt32 coercion).  The GML frontend coerces Float(64) → Int(32)
         // before emitting these ops and coerces the Int(32) result back to Float(64).
@@ -710,7 +710,18 @@ impl Module {
         let bitxor = reg(self, "bitxor_i32", bin(Type::Int(32)));
         let shl = reg(self, "shl_i32", bin(Type::Int(32)));
         let shr = reg(self, "shr_i32", bin(Type::Int(32)));
-        reg(self, "lshr_i32", bin(Type::Int(32)));
+        // Logical (zero-filling) right shift of the 32-bit pattern: the count is
+        // the low 5 bits of the right operand and the result is the unsigned
+        // 32-bit value, so its type is `UInt(32)` (`-1 lshr 0` is 4294967295).
+        let lshr = reg(
+            self,
+            "lshr_i32",
+            FunctionSig {
+                params: vec![Type::Int(32), Type::Int(32)],
+                return_ty: Type::UInt(32),
+                ..Default::default()
+            },
+        );
 
         // Bitwise NOT — i32 only (same rationale as above).
         let bitnot = reg(self, "bitnot_i32", un(Type::Int(32)));
@@ -811,6 +822,7 @@ impl Module {
             bitxor,
             shl,
             shr,
+            lshr,
             bitnot,
             select,
             cmp_eq,
@@ -1017,6 +1029,7 @@ pub(super) struct CoreFuncs {
     pub bitxor: FuncId,
     pub shl: FuncId,
     pub shr: FuncId,
+    pub lshr: FuncId,
     pub bitnot: FuncId,
     pub select: FuncId,
     pub cmp_eq: FuncId,

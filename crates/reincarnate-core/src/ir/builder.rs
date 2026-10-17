@@ -544,6 +544,33 @@ impl FunctionBuilder {
         self.bitwise_bin(core_funcs().shr, a, b)
     }
 
+    /// Emit a logical (zero-filling) right shift: `a >>> b`.
+    ///
+    /// Both operands are taken as 32-bit patterns (coerced to `Int(32)` when
+    /// they are not already, which is ToInt32/ToUint32 — the same bits), the
+    /// count is the low 5 bits of `b`, and the result is the unsigned 32-bit
+    /// value, so it has type `UInt(32)`. The result is not coerced back to the
+    /// operand type: unlike `shl`/`shr`, the result of a logical shift is
+    /// outside the range of `Int(32)`.
+    pub fn ushr(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let as_i32 = |fb: &mut Self, v: ValueId| {
+            if matches!(fb.value_type(v), Type::Int(32)) {
+                v
+            } else {
+                fb.coerce(v, Type::Int(32))
+            }
+        };
+        let ai = as_i32(self, a);
+        let bi = as_i32(self, b);
+        self.emit(
+            Op::Call {
+                func: core_funcs().lshr,
+                args: vec![ai, bi],
+            },
+            Type::UInt(32),
+        )
+    }
+
     // ========================================================================
     // Comparison & logic
     // ========================================================================

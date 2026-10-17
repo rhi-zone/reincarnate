@@ -172,6 +172,13 @@ fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Cons
             Some(Constant::UInt(x.wrapping_shr(*y as u32)))
         }
 
+        // `lshr_i32`: both operands are int32 bit patterns, the count is the
+        // low 5 bits of the right operand, the result is the unsigned 32-bit
+        // value (`-1 >>> 0` is 4294967295, `1 >>> 32` is 1).
+        ("lshr", Constant::Int(x), Constant::Int(y)) => {
+            Some(Constant::UInt(u64::from((*x as i32 as u32) >> (*y as u32 & 31))))
+        }
+
         _ => None,
     }
 }
@@ -396,6 +403,7 @@ fn fold_core_call(
                 ("bitxor", [a, b]) => fold_binary_bitwise("xor", consts.get(a)?, consts.get(b)?),
                 ("shl", [a, b]) => fold_binary_bitwise("shl", consts.get(a)?, consts.get(b)?),
                 ("shr", [a, b]) => fold_binary_bitwise("shr", consts.get(a)?, consts.get(b)?),
+                ("lshr", [a, b]) => fold_binary_bitwise("lshr", consts.get(a)?, consts.get(b)?),
 
                 // Unary bitwise not
                 ("bitnot", [a]) => {
@@ -959,6 +967,42 @@ mod tests {
         assert!(matches!(
             find_inst_for(&func, b).op,
             Op::Const(Constant::Int(1))
+        ));
+    }
+
+    /// `lshr_i32` folds as an unsigned 32-bit shift: operands are int32 bit
+    /// patterns, the count is masked to 5 bits and the result is unsigned
+    /// (`-1 >>> 0` is 4294967295, `1 >>> 32` is 1, `-8 >>> 28` is 15).
+    #[test]
+    fn lshr_i32_folds_with_unsigned_32_bit_semantics() {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::UInt(32),
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let m1 = fb.const_int(-1, 32);
+        let m8 = fb.const_int(-8, 32);
+        let one = fb.const_int(1, 32);
+        let c0 = fb.const_int(0, 32);
+        let c28 = fb.const_int(28, 32);
+        let c32 = fb.const_int(32, 32);
+        let a = fb.ushr(m1, c0);
+        let b = fb.ushr(one, c32);
+        let c = fb.ushr(m8, c28);
+        fb.ret(Some(a));
+        let (func, _) = apply_fold(fb.build());
+        assert!(matches!(
+            find_inst_for(&func, a).op,
+            Op::Const(Constant::UInt(4294967295))
+        ));
+        assert!(matches!(
+            find_inst_for(&func, b).op,
+            Op::Const(Constant::UInt(1))
+        ));
+        assert!(matches!(
+            find_inst_for(&func, c).op,
+            Op::Const(Constant::UInt(15))
         ));
     }
 
