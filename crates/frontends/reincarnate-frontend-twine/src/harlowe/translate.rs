@@ -103,55 +103,9 @@ struct TranslateCtx {
 /// against `runtime/twine/ts/harlowe/engine.ts`. The runtime keys hyphenated macros by
 /// their hyphenated spelling, which the frontend's normalised names never match.
 const RUNTIME_VALUE_MACROS: &[&str] = &[
-    "str",
-    "string",
-    "num",
-    "number",
-    "random",
-    "either",
-    "a",
-    "array",
-    "dm",
-    "datamap",
-    "ds",
-    "dataset",
-    "round",
-    "floor",
-    "ceil",
-    "abs",
-    "min",
-    "max",
-    "sqrt",
-    "sin",
-    "cos",
-    "tan",
-    "log",
-    "log10",
-    "log2",
-    "pow",
-    "sign",
-    "trunc",
-    "exp",
-    "trimmed",
-    "words",
-    "replaced",
-    "sorted",
-    "reversed",
-    "shuffled",
-    "range",
-    "folded",
-    "interlaced",
-    "repeated",
-    "joined",
-    "subarray",
-    "substring",
-    "lowercase",
-    "uppercase",
-    "unique",
-    "find",
-    "passage",
-    "monthday",
-    "cond",
+    "str", "string", "num", "number", "random", "either", "a", "array", "dm", "datamap", "ds",
+    "dataset", "round", "floor", "ceil", "abs", "min", "max", "sqrt", "sin", "cos", "tan", "log",
+    "log10", "log2", "pow", "sign", "trunc", "exp", "passage",
 ];
 
 /// Extract a short snippet of source text around a span for diagnostic messages.
@@ -1743,8 +1697,8 @@ impl TranslateCtx {
             | "replaced" | "sorted" | "reversed" | "shuffled" | "range" | "folded"
             | "interlaced" | "repeated" | "joined" | "subarray" | "substring" | "lowercase"
             | "uppercase" | "unique" => self.unhandled(format!(
-                "function call `({name}:)`: the runtime's `Collections` and `StringOps` have no \
-                 function signatures, so they cannot be called from translated code"
+                "function call `({name}:)`: the runtime has no implementation of it \
+                 (it is also refused as a standalone macro)"
             )),
             "passage" => {
                 let ty = self.fb.fresh_var();

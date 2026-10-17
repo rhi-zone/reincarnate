@@ -29,22 +29,6 @@ export class HarloweAudio {
     this.groups.set("looping", new Set());
   }
 
-  // --- Configuration (called from __user_script_hal_init) ---
-
-  /** Apply a key/value pair from `hal.config`. */
-  configure(key: string, value: string): void {
-    switch (key) {
-      case "startingVol": {
-        const vol = Number(value);
-        if (isNaN(vol)) throw new Error(`[harlowe-audio] startingVol must be a number, got ${String(value)}`);
-        this.masterVolume = Math.min(1, Math.max(0, vol));
-        break;
-      }
-      default:
-        throw new Error(`[harlowe-audio] hal.config key "${key}" is not implemented`);
-    }
-  }
-
   /** Register a track from `hal.tracks` or `(newtrack:)`. */
   define_track(name: string, ...urls: string[]): void {
     if (urls.length === 0) throw new Error(`[harlowe-audio] track "${name}" has no sources`);

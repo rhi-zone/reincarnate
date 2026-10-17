@@ -10,7 +10,7 @@
  * throws; the frontend refuses the macros that would reach it.
  */
 
-import { type Changer, HarloweContext } from "./context";
+import type { Changer } from "./context";
 import type { HarloweRuntime } from "./runtime";
 
 /** Passage info object returned by `(passage:)`. */
@@ -49,18 +49,6 @@ export class HarloweEngine {
       throw new Error(`[harlowe] no source recorded for passage "${name}"`);
     }
     return src;
-  }
-
-  // --- DOM helpers ---
-
-  /** Get the document factory. */
-  private doc() { return this.rt.Navigation.doc; }
-
-  /** Get the tw-story container. */
-  private story(): Element {
-    const s = this.rt.Navigation.container;
-    if (!s) throw new Error("[harlowe] no tw-story container");
-    return s as Element;
   }
 
   // --- Changers ---
@@ -120,19 +108,6 @@ export class HarloweEngine {
   /** `is in` operator: checks if a value is in a collection. */
   is_in(value: unknown, collection: unknown): boolean {
     return contains(collection, value);
-  }
-
-  // --- Iteration ---
-
-  /** `(for: each _item, ...array)[hook]` — iterate over items, calling `cb(h, item)` for each.
-   *  The context `h` is passed through so the callback can emit content. */
-  for_each(iterable: unknown, cb: (h: HarloweContext, item: unknown) => void, h: HarloweContext): void {
-    if (!Array.isArray(iterable)) {
-      throw new Error(`[harlowe] (for:) cannot iterate over ${describe(iterable)}`);
-    }
-    for (const item of iterable) {
-      cb(h, item);
-    }
   }
 
   // --- Value macros ---
@@ -272,25 +247,6 @@ export class HarloweEngine {
     }
   }
 
-  /** Collection operations dispatched by `Collections` key. */
-  collection_op(name: string, ...args: unknown[]): unknown {
-    if (!Object.prototype.hasOwnProperty.call(Collections, name)) {
-      throw new Error(`[harlowe] unknown collection op: ${name}`);
-    }
-    const fn = (Collections as unknown as Record<string, (...a: unknown[]) => unknown>)[name]!;
-    return fn(...args);
-  }
-
-  /** String operations dispatched by name. Delegates to the `StringOps` namespace. */
-  str_op(name: string, ...args: unknown[]): unknown {
-    const key = name === "replaced" ? "strReplaced" : name;
-    if (!Object.prototype.hasOwnProperty.call(StringOps, key)) {
-      throw new Error(`[harlowe] unknown str_op: ${name}`);
-    }
-    const fn = (StringOps as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!;
-    return fn(...args);
-  }
-
   /** Generic value macro dispatcher, keyed by the frontend's normalised macro names. */
   value_macro(name: string, ...args: unknown[]): unknown {
     switch (name) {
@@ -308,36 +264,12 @@ export class HarloweEngine {
       case "tan": case "log": case "log10": case "log2": case "pow":
       case "sign": case "trunc": case "exp":
         return this.math(name, ...args);
-      // String ops — delegate to str_op()
-      case "trimmed": case "words": case "replaced":
-        return this.str_op(name, ...args);
-      // Collection ops — delegate to collection_op()
-      case "sorted": case "reversed": case "shuffled": case "range": case "folded":
-      case "interlaced": case "repeated": case "joined": case "subarray": case "substring":
-      case "lowercase": case "uppercase": case "unique": case "find":
-        return this.collection_op(name, ...args);
       // Passage queries
       case "passage":
         if (args.length > 1 || (args.length === 1 && typeof args[0] !== "string")) {
           throw new Error("[harlowe] (passage:) takes an optional passage name");
         }
         return this.current_passage(args[0] as string | undefined);
-      case "monthday":
-        if (args.length > 0) throw new Error("[harlowe] (monthday:) takes no values");
-        return new Date().getDate();
-      case "cond": {
-        // `(cond: bool1, val1, bool2, val2, ..., finalVal)` — Harlowe requires pairs plus one final value.
-        if (args.length < 3 || args.length % 2 === 0) {
-          throw new Error("[harlowe] (cond:) must be given one or more pairs of booleans and values, as well as one final value.");
-        }
-        for (let i = 0; i + 1 < args.length; i += 2) {
-          if (typeof args[i] !== "boolean") {
-            throw new Error(`[harlowe] (cond:) conditions must be booleans, got ${describe(args[i])}`);
-          }
-          if (args[i]) return args[i + 1];
-        }
-        return args[args.length - 1];
-      }
       default:
         throw new Error(`[harlowe] unknown value macro: ${name}`);
     }
@@ -356,85 +288,6 @@ export class HarloweEngine {
     return this.passageInfo(title, tags);
   }
 
-  // --- DOM macros ---
-
-  /** `(replace:)`, `(append:)`, `(prepend:)` — `?hook` target and an attached hook. */
-  dom_macro(method: string, ...args: unknown[]): void {
-    if (args.length !== 2 || typeof args[1] !== "function") {
-      throw new Error(`[harlowe] (${method}:) requires a target and a hook`);
-    }
-    const selector = requireString(method, args[0]);
-    const callback = args[1] as (h: HarloweContext) => void;
-
-    const container = this.story();
-    const doc = this.doc();
-
-    switch (method) {
-      case "replace": {
-        container.querySelectorAll(selector).forEach(el => {
-          el.innerHTML = "";
-          const h = new HarloweContext(el, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-        });
-        break;
-      }
-      case "append": {
-        container.querySelectorAll(selector).forEach(el => {
-          const h = new HarloweContext(el, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-        });
-        break;
-      }
-      case "prepend": {
-        container.querySelectorAll(selector).forEach(el => {
-          const frag = doc.createDocumentFragment();
-          const h = new HarloweContext(frag, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-          el.insertBefore(frag, el.firstChild);
-        });
-        break;
-      }
-      default:
-        throw new Error(`[harlowe] unknown DOM macro: ${method}`);
-    }
-  }
-
-  // --- Click macros ---
-
-  /** `(click-replace:)`, `(click-append:)`, `(click-prepend:)`, by normalised name. */
-  click_macro(method: string, ...args: unknown[]): void {
-    if (method !== "clickreplace" && method !== "clickappend" && method !== "clickprepend") {
-      throw new Error(`[harlowe] unknown click macro: ${method}`);
-    }
-    if (args.length !== 2 || typeof args[1] !== "function") {
-      throw new Error(`[harlowe] (${method}:) requires a target and a hook`);
-    }
-    const selector = requireString(method, args[0]);
-    const callback = args[1] as (h: HarloweContext) => void;
-
-    const container = this.story();
-    const doc = this.doc();
-
-    container.querySelectorAll(selector).forEach(el => {
-      (el as HTMLElement).style.cursor = "pointer";
-      el.addEventListener("click", () => {
-        if (method === "clickreplace") {
-          el.innerHTML = "";
-          const h = new HarloweContext(el, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-        } else if (method === "clickappend") {
-          const h = new HarloweContext(el, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-        } else {
-          const frag = doc.createDocumentFragment();
-          const h = new HarloweContext(frag, this.rt, doc);
-          try { callback(h); } finally { h.closeAll(); }
-          el.insertBefore(frag, el.firstChild);
-        }
-      }, { once: true });
-    });
-  }
-
   // --- Navigation macros ---
 
   /** `(open-url:)` — open a URL in a new window. */
@@ -447,12 +300,6 @@ export class HarloweEngine {
 
 function describe(v: unknown): string {
   return typeof v === "object" && v !== null ? v.constructor.name : JSON.stringify(v) ?? String(v);
-}
-
-function requireFn(macro: string, fn: unknown): void {
-  if (typeof fn !== "function") {
-    throw new Error(`[harlowe] (${macro}:) requires a lambda, got ${describe(fn)}`);
-  }
 }
 
 function requireString(macro: string, v: unknown): string {
@@ -544,192 +391,3 @@ function set_property(obj: unknown, prop: unknown, value: unknown): void {
     throw new Error(`[harlowe] cannot set property ${describe(prop)} of ${describe(obj)}`);
   }
 }
-
-// --- Collection operations (pure) ---
-
-// Harlowe sorts numbers and strings with a natural-sort comparator; only an all-number
-// argument list is implemented.
-function sorted(...items: unknown[]): number[] {
-  if (!items.every((x) => typeof x === "number")) {
-    throw new Error("[harlowe] (sorted:) is only implemented for numbers (Harlowe sorts strings with a natural-sort order)");
-  }
-  return [...(items as number[])].sort((a, b) => a - b);
-}
-function reversed<T>(...items: T[]): T[] {
-  return [...items].reverse();
-}
-function shuffled<T>(...items: T[]): T[] {
-  const arr = [...items];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j]!, arr[i]!];
-  }
-  return arr;
-}
-// Harlowe swaps reversed bounds; only `start <= end` is implemented.
-function range(start: unknown, end: unknown): number[] {
-  if (!Number.isInteger(start) || !Number.isInteger(end)) {
-    throw new Error("[harlowe] (range:) requires two whole numbers");
-  }
-  if ((start as number) > (end as number)) {
-    throw new Error(`[harlowe] (range:) start ${start} is greater than end ${end}`);
-  }
-  const result: number[] = [];
-  for (let i = start as number; i <= (end as number); i++) result.push(i);
-  return result;
-}
-// Harlowe: (find: where condition, ...items) — returns ALL matching items as an array.
-function find<T>(fn: (item: T) => boolean, ...items: T[]): T[] {
-  requireFn("find", fn);
-  return items.filter((item) => fn(item));
-}
-// Harlowe: (joined: sep, string1, string2, ...) — every value is a string.
-function joined(sep: unknown, ...items: unknown[]): string {
-  requireString("joined", sep);
-  for (const item of items) requireString("joined", item);
-  return items.join(sep as string);
-}
-// Harlowe also accepts negative positions and reversed bounds; only `1 <= start <= end` is implemented.
-function requireSpan(macro: string, start: unknown, end: unknown): [number, number] {
-  if (!Number.isInteger(start) || !Number.isInteger(end) || (start as number) < 1 || (end as number) < (start as number)) {
-    throw new Error(`[harlowe] (${macro}:) is only implemented for positions 1 <= start <= end, got ${describe(start)} and ${describe(end)}`);
-  }
-  return [start as number, end as number];
-}
-function subarray(arr: unknown, start: unknown, end: unknown): unknown[] {
-  if (!Array.isArray(arr)) throw new Error(`[harlowe] (subarray:) requires an array, got ${describe(arr)}`);
-  const [from, to] = requireSpan("subarray", start, end);
-  return arr.slice(from - 1, to);
-}
-function substring(str: unknown, start: unknown, end: unknown): string {
-  const s = requireString("substring", str);
-  const [from, to] = requireSpan("substring", start, end);
-  return Array.from(s).slice(from - 1, to).join("");
-}
-function lowercase(s: unknown): string { return requireString("lowercase", s).toLowerCase(); }
-function uppercase(s: unknown): string { return requireString("uppercase", s).toUpperCase(); }
-function somePass<T>(fn: (item: T) => boolean, ...items: T[]): boolean {
-  requireFn("some-pass", fn);
-  return items.some((item) => fn(item));
-}
-function allPass<T>(fn: (item: T) => boolean, ...items: T[]): boolean {
-  requireFn("all-pass", fn);
-  return items.every((item) => fn(item));
-}
-function nonePass<T>(fn: (item: T) => boolean, ...items: T[]): boolean {
-  requireFn("none-pass", fn);
-  return !items.some((item) => fn(item));
-}
-// Harlowe: (interlaced: array1, array2, ...) — each argument IS an array.
-// Returns elements interleaved, stopping at the shortest array.
-function interlaced(...arrays: unknown[]): unknown[] {
-  if (arrays.length === 0) throw new Error("[harlowe] (interlaced:) requires at least one array");
-  for (const a of arrays) {
-    if (!Array.isArray(a)) throw new Error(`[harlowe] (interlaced:) requires arrays, got ${describe(a)}`);
-  }
-  const lists = arrays as unknown[][];
-  const minLen = Math.min(...lists.map((a) => a.length));
-  const result: unknown[] = [];
-  for (let i = 0; i < minLen; i++) {
-    for (const arr of lists) {
-      result.push(arr[i]);
-    }
-  }
-  return result;
-}
-function repeated(n: unknown, ...values: unknown[]): unknown[] {
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
-    throw new Error(`[harlowe] (repeated:) requires a non-negative whole number, got ${describe(n)}`);
-  }
-  const result: unknown[] = [];
-  for (let i = 0; i < n; i++) result.push(...values);
-  return result;
-}
-// Harlowe: (folded: via lambda, ...items) — the first item is the starting accumulator.
-function folded<T>(fn: (item: T, acc: T) => T, ...items: T[]): T {
-  requireFn("folded", fn);
-  if (items.length === 0) throw new Error("[harlowe] (folded:) requires at least one value");
-  return items.slice(1).reduce((acc: T, item: T) => fn(item, acc), items[0]!);
-}
-
-function unique(...items: unknown[]): unknown[] {
-  for (const item of items) requirePrimitive("(unique:)", item);
-  return [...new Set(items)];
-}
-
-// HANDWRITTEN
-export const Collections = {
-  sorted, reversed, shuffled, range,
-  find, joined, subarray, substring, lowercase, uppercase,
-  somePass, allPass, nonePass,
-  interlaced, repeated, folded, unique,
-} as const;
-
-// --- String operations (pure) ---
-
-function strReversed(s: unknown): string { return [...requireString("str-reversed", s)].reverse().join(""); }
-function trimmed(s: unknown): string;
-function trimmed(pattern: unknown, s: unknown): string;
-function trimmed(sOrPattern: unknown, s?: unknown): string {
-  if (s !== undefined) throw new Error("[harlowe] (trimmed:) with a pattern is not implemented");
-  return requireString("trimmed", sOrPattern).trim();
-}
-// Harlowe's "real whitespace" class, which differs from JavaScript's `\s`.
-const REAL_WHITESPACE = /[ \n\r\f\t\v\u00a0\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
-function words(s: unknown): string[] {
-  return requireString("words", s).split(REAL_WHITESPACE).filter(Boolean);
-}
-function strRepeated(n: unknown, s: unknown): string {
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
-    throw new Error(`[harlowe] (str-repeated:) requires a non-negative integer count, got ${describe(n)}`);
-  }
-  const str = requireString("str-repeated", s);
-  if (str === "") throw new Error("[harlowe] (str-repeated:) cannot repeat an empty string");
-  return str.repeat(n);
-}
-function strReplaced(searchFor: string, replacement: string, str: string): string;
-function strReplaced(count: number, searchFor: string, replacement: string, str: string): string;
-function strReplaced(...args: unknown[]): string {
-  // (str-replaced: searchFor, replacement, str)
-  // (str-replaced: count, searchFor, replacement, str) — count limits replacements
-  let count: number | undefined;
-  let searchFor: unknown;
-  let replacement: unknown;
-  let str: unknown;
-  if (args.length === 4) {
-    [count, searchFor, replacement, str] = args;
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) {
-      throw new Error(`[harlowe] (str-replaced:) requires a non-negative integer count, got ${describe(count)}`);
-    }
-  } else if (args.length === 3) {
-    [searchFor, replacement, str] = args;
-  } else {
-    throw new Error(`[harlowe] (str-replaced:) got ${args.length} argument(s)`);
-  }
-  const s = requireString("str-replaced", str);
-  if (typeof searchFor !== "string" || typeof replacement !== "string") {
-    throw new Error("[harlowe] (str-replaced:) requires string search and replacement values");
-  }
-  if (searchFor === "") {
-    throw new Error("[harlowe] (str-replaced:) with an empty search string is not implemented");
-  }
-  if (count !== undefined) {
-    let result = s;
-    let replaced = 0;
-    let idx = 0;
-    while (replaced < count) {
-      const found = result.indexOf(searchFor, idx);
-      if (found === -1) break;
-      result = result.slice(0, found) + replacement + result.slice(found + searchFor.length);
-      idx = found + replacement.length;
-      replaced++;
-    }
-    return result;
-  }
-  return s.split(searchFor).join(replacement);
-}
-
-// HANDWRITTEN
-export const StringOps = {
-  strReversed, trimmed, words, strRepeated, strReplaced,
-} as const;

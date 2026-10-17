@@ -19,7 +19,7 @@
  */
 
 import type { HarloweRuntime } from "./runtime";
-import { scheduleInterval, cancelInterval } from "../platform";
+import { cancelInterval } from "../platform";
 import type { DocumentFactory } from "../shared/render-root";
 
 // Re-export Changer type so engine.ts and other modules can import from here.
@@ -418,63 +418,6 @@ export class HarloweContext {
     this.current().appendChild(el);
     this.prevBr = false;
     return el;
-  }
-
-  /** Link with callback (replaces itself with callback output). */
-  linkCb(text: string, cb: (h: HarloweContext) => void): Node {
-    const el = this.doc.createElement("tw-link") as HTMLElement;
-    el.setAttribute("tabindex", "0");
-    el.textContent = text;
-    const doc = this.doc;
-    const rt = this.rt;
-    const handler = () => {
-      const frag = doc.createDocumentFragment();
-      const subH = new HarloweContext(frag, rt, doc);
-      try {
-        cb(subH);
-      } finally {
-        subH.closeAll();
-      }
-      el.replaceWith(frag);
-    };
-    el.addEventListener("click", handler);
-    el.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") handler();
-    });
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
-  }
-
-  /** Timed content — runs callback every `interval` milliseconds, replacing content each time. */
-  live(interval: number, cb: (h: HarloweContext) => void): Node {
-    if (typeof interval !== "number" || !(interval > 0)) {
-      throw new Error(`[harlowe] (live:) requires a positive number of milliseconds, got ${String(interval)}`);
-    }
-    const expr = this.doc.createElement("tw-expression") as HTMLElement;
-    expr.setAttribute("type", "macro");
-    expr.setAttribute("name", "live");
-    const hook = this.doc.createElement("tw-hook");
-    expr.appendChild(hook);
-    this.current().appendChild(expr);
-    this.prevBr = false;
-    const doc = this.doc;
-    const rt = this.rt;
-    const timers = rt.Navigation.activeTimers;
-    const id = scheduleInterval(() => {
-      hook.innerHTML = "";
-      const subH = new HarloweContext(hook, rt, doc);
-      try {
-        cb(subH);
-      } finally {
-        subH.closeAll();
-      }
-      if (subH.stopLive) {
-        cancelInterval(id);
-      }
-    }, interval);
-    timers.push(id);
-    return expr;
   }
 
   /** Print a value as text. Harlowe prints datamaps as tables and other values (changers,

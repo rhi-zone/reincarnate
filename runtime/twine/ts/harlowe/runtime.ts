@@ -31,46 +31,18 @@ export class HarloweRuntime {
   }
 
   /**
-   * Register all passage functions and start the story.
-   *
-   * Follows the same init pattern as Harlowe:
-   * 1. Register all passages
-   * 2. Navigate to the start passage
+   * Harlowe saves the session to sessionStorage after every turn and resumes from it on any
+   * later load in the same tab. A plain navigation to the page cannot be told apart from a
+   * first load, so a runtime that started would silently begin a fresh session where Harlowe
+   * would resume; it does not start.
    */
   start(
-    passageMap: Record<string, PassageFn>,
-    startPassage: string,
-    tagMap?: Record<string, string[]>,
-    opts?: { root?: RenderRoot; sourceMap?: Record<string, string> | undefined },
-  ): void {
-    if (opts?.root) {
-      this.Navigation.doc = opts.root.doc;
-      this.Navigation.container = opts.root.container;
-    }
-
-    for (const [name, fn] of Object.entries(passageMap)) {
-      this.Navigation.passages.set(name, fn);
-    }
-    if (tagMap) {
-      for (const [name, tags] of Object.entries(tagMap)) {
-        this.Navigation.passageTags.set(name, tags);
-      }
-    }
-    if (opts?.sourceMap) {
-      for (const [name, src] of Object.entries(opts.sourceMap)) {
-        this.Engine.passageSources.set(name, src);
-      }
-    }
-
-    // Harlowe saves the session to sessionStorage after every turn and resumes from it on any
-    // later load in the same tab; the runtime keeps no session, so a reload or a back/forward
-    // return (the detectable such loads) is refused rather than silently starting over.
-    const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    if (nav !== undefined && (nav.type === "reload" || nav.type === "back_forward")) {
-      throw new Error("[harlowe] resuming the session after a reload or back/forward navigation is not implemented");
-    }
-
-    this.Navigation.goto(startPassage);
+    _passageMap: Record<string, PassageFn>,
+    _startPassage: string,
+    _tagMap?: Record<string, string[]>,
+    _opts?: { root?: RenderRoot; sourceMap?: Record<string, string> | undefined },
+  ): never {
+    throw new Error("[harlowe] starting is not supported: Harlowe resumes its session from sessionStorage on later loads in the same tab, which this runtime does not implement");
   }
 }
 

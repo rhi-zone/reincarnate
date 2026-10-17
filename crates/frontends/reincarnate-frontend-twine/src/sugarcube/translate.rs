@@ -60,13 +60,8 @@ pub struct TranslateCtx {
     suppress_line_breaks: bool,
     /// Extracted widget definitions (name, body nodes, source) accumulated during translation.
     pub widgets: Vec<(String, Vec<Node>, String)>,
-    /// The passage/widget function name (used to generate unique setter names).
+    /// The passage/widget function name (for diagnostic messages).
     func_name: String,
-    /// Counter for generating unique setter callback names.
-    setter_count: usize,
-    /// Counter for generating unique arrow function names.
-    /// Setter callback functions generated for link setters.
-    pub setter_callbacks: Vec<Function>,
     /// The full passage source text (for slicing Expr byte ranges).
     source: String,
     /// Constructs this translator does not implement, one message each. Any entry
@@ -94,8 +89,6 @@ impl TranslateCtx {
             suppress_line_breaks: false,
             widgets: Vec::new(),
             func_name: name.to_string(),
-            setter_count: 0,
-            setter_callbacks: Vec::new(),
             source: source.to_string(),
             errors: Vec::new(),
             core_error: None,
@@ -1489,34 +1482,15 @@ impl TranslateCtx {
             LinkTarget::Expr(e) => self.lower_expr(e),
         };
 
-        let mut args = vec![text_val, target_val];
-
-        // Build setter callback if setters are present
+        // 2.36 builds the setter with `createShadowSetterCallback`, which captures the temporary
+        // variables when the link is created and runs the setter on click; a setter lowered
+        // inline would read the temporaries at click time instead.
         if !link.setters.is_empty() {
-            let setter_name = format!("{}_setter_{}", self.func_name, self.setter_count);
-            self.setter_count += 1;
-
-            let sig = FunctionSig {
-                params: vec![],
-                return_ty: Type::Void,
-                defaults: vec![],
-                has_rest_param: false,
-            };
-            let setter_fb = FunctionBuilder::new(&setter_name, sig, Visibility::Public);
-
-            let saved_fb = std::mem::replace(&mut self.fb, setter_fb);
-
-            for setter_expr in &link.setters {
-                self.lower_expr(setter_expr);
-            }
-            self.fb.ret(None);
-            let built_fb = std::mem::replace(&mut self.fb, saved_fb);
-            self.setter_callbacks.push(built_fb.build());
-
-            let ty = self.fb.fresh_var();
-            let setter_ref = self.fb.global_ref(&setter_name, ty);
-            args.push(setter_ref);
+            self.unhandled("link setter (2.36 runs it against temporary variables captured when the link is created)");
+            return;
         }
+
+        let args = vec![text_val, target_val];
 
         self.fb
             .system_call("SugarCube.Output", "link", &args, Type::Void);
@@ -2120,8 +2094,6 @@ pub struct TranslateResult {
     pub func: Function,
     /// Widget definitions extracted from the passage (name, body, source).
     pub widgets: Vec<(String, Vec<Node>, String)>,
-    /// Setter callback functions generated for link setters.
-    pub setter_callbacks: Vec<Function>,
 }
 
 /// Returns `true` if `expr` is exactly the bare identifier `setup` — not a
@@ -2188,21 +2160,19 @@ pub fn translate_passage(
     ctx.check()?;
 
     let widgets = std::mem::take(&mut ctx.widgets);
-    let setter_callbacks = std::mem::take(&mut ctx.setter_callbacks);
     Ok(TranslateResult {
         func: ctx.fb.build(),
         widgets,
-        setter_callbacks,
     })
 }
 
-/// Translate a widget body into an IR Function plus any auxiliary functions.
+/// Translate a widget body into an IR Function.
 pub fn translate_widget(
     name: &str,
     body: &[Node],
     source: &str,
     widgets: &HashSet<String>,
-) -> Result<(Function, Vec<Function>), CoreError> {
+) -> Result<Function, CoreError> {
     let func_name = format!("widget_{name}");
     let mut ctx = TranslateCtx::new(&func_name, source);
     ctx.known_widgets = widgets.clone();
@@ -2210,8 +2180,7 @@ pub fn translate_widget(
     ctx.fb.ret(None);
     ctx.check()?;
 
-    let callbacks = std::mem::take(&mut ctx.setter_callbacks);
-    Ok((ctx.fb.build(), callbacks))
+    Ok(ctx.fb.build())
 }
 
 /// Convert a passage name to a function name.
@@ -2281,8 +2250,8 @@ mod tests {
         for (src, refusal) in [
             ("<<set $y to clone $x>>", "`clone`"),
             ("<<set $y to clone($x)>>", "`clone`"),
-            ("[[Go|Next][$y to $x >>> 1]]", "`>>>`"),
-            ("[[Go|Next][$y >>>= 1]]", "`>>>=`"),
+            ("<<set $y to ($x >>> 1)>>", "`>>>`"),
+            ("<<set ($y >>>= 1)>>", "`>>>=`"),
             ("<<set $y to $x instanceof Array>>", "`instanceof`"),
         ] {
             let ast = parser::parse(src);
@@ -2294,6 +2263,15 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn link_setters_are_refused() {
+        let ast = parser::parse("[[Go|Next][$y to 1]]");
+        let err = translate_passage("test", &ast, &HashSet::new())
+            .err()
+            .expect("expected a hard error for a link setter");
+        assert!(err.to_string().contains("link setter"), "got: {err}");
     }
 
     #[test]

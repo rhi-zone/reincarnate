@@ -260,14 +260,9 @@ impl TwineFrontend {
                 start_func_id = Some(func_id);
             }
 
-            // Add setter callback functions
-            for setter_func in result.setter_callbacks {
-                mb.add_function(setter_func)?;
-            }
-
             // Translate extracted widgets as separate functions
             for (widget_name, widget_body, widget_source) in &result.widgets {
-                let (widget_func, widget_callbacks) = translate::translate_widget(
+                let widget_func = translate::translate_widget(
                     widget_name,
                     widget_body,
                     widget_source,
@@ -276,9 +271,6 @@ impl TwineFrontend {
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
                 mb.add_function(widget_func)?;
-                for cb in widget_callbacks {
-                    mb.add_function(cb)?;
-                }
             }
         }
 
