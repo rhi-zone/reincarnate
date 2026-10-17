@@ -9,22 +9,12 @@ use std::fs;
 
 use super::imports::relative_import_path;
 
-/// Runtime config declaring the Flash system modules, as `runtime/flash/ts/runtime.json`
-/// does.  Every non-generic system an emitted module uses must have a
-/// `system_modules` entry; emission fails otherwise.
+/// Runtime config declaring no system modules, as `runtime/flash/ts/runtime.json`
+/// does: the Flash frontend emits no system call that survives the rewrite.
 fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
     serde_json::from_str(
         r#"{
-            "system_modules": {
-                "Flash.Object": { "path": "flash/object" },
-                "Flash.Class": { "path": "flash/class" },
-                "Flash.Scope": { "path": "flash/scope" },
-                "Flash.Exception": { "path": "flash/exception" },
-                "Flash.Iterator": { "path": "flash/iterator" },
-                "Flash.Memory": { "path": "flash/memory" },
-                "Flash.XML": { "path": "flash/xml" },
-                "Flash.Utils": { "path": "flash/utils" }
-            },
+            "system_modules": {},
             "scaffold": {}
         }"#,
     )

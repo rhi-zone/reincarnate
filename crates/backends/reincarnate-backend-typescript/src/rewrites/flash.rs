@@ -10,6 +10,10 @@ use reincarnate_core::ir::Constant;
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
 
+/// The system calls this pass resolves completely; they need no runtime
+/// module, so no import is emitted for them.
+pub const RESOLVED_SYSTEMS: [&str; 2] = ["Flash.Class", "Flash.Object"];
+
 /// Rewrite a lowered JS function, resolving the Flash system calls.
 ///
 /// `class_has_superclass` is whether the emitted class has an `extends`

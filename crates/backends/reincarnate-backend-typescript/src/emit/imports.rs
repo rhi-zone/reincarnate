@@ -82,6 +82,19 @@ pub(super) fn collect_system_names_from_funcs<'a>(
     used
 }
 
+/// The systems whose runtime modules the funcs need imported: every system
+/// they call, except those the engine's rewrite resolves completely.
+pub(super) fn collect_runtime_system_names<'a>(
+    funcs: impl Iterator<Item = &'a Function>,
+    engine: EngineKind,
+) -> BTreeSet<String> {
+    let mut systems = collect_system_names_from_funcs(funcs, None);
+    if engine == EngineKind::Flash {
+        systems.retain(|s| !crate::rewrites::flash::RESOLVED_SYSTEMS.contains(&s.as_str()));
+    }
+    systems
+}
+
 /// Emit runtime imports for flat modules (files directly in `output_dir`).
 pub(super) fn emit_runtime_imports(
     module: &Module,
@@ -96,7 +109,7 @@ pub(super) fn emit_runtime_imports(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let systems = collect_system_names_from_funcs(all_funcs(), None);
+    let systems = collect_runtime_system_names(all_funcs(), engine);
     emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases)?;
     let calls = collect_call_names_from_funcs(all_funcs(), engine, &func_names);
     emit_function_imports_with_prefix(&calls, out, ".", runtime_config, module);

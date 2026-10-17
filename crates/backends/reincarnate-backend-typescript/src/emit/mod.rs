@@ -27,7 +27,7 @@ pub(crate) use sanitize::sanitize_ident;
 use class::{compile_closures, emit_class, emit_function, emit_functions, group_by_class};
 use imports::{
     collect_all_struct_names, collect_call_names_from_funcs, collect_class_references,
-    collect_global_type_imports, collect_system_names_from_funcs, collect_type_refs_from_function,
+    collect_global_type_imports, collect_runtime_system_names, collect_type_refs_from_function,
     compute_transitive_value_imports, emit_external_imports, emit_free_function_imports,
     emit_function_imports_with_prefix, emit_imports, emit_intra_imports, emit_runtime_imports,
     emit_runtime_imports_for, relative_import_path, strip_unused_namespace_imports,
@@ -714,8 +714,7 @@ fn emit_class_file(
 
     let mut out = String::new();
     let class_funcs = || group.methods.iter().map(|&fid| &module.functions[fid]);
-    let all_systems = collect_system_names_from_funcs(class_funcs(), None);
-    let systems = all_systems;
+    let systems = collect_runtime_system_names(class_funcs(), engine);
     let mut _class_sys_aliases = BTreeMap::new();
     emit_runtime_imports_for(
         systems,
@@ -969,8 +968,7 @@ fn emit_free_functions_file(
     }
     let mut out = String::new();
     let free_fn_iter = || free_funcs.iter().map(|&fid| &module.functions[fid]);
-    let all_free_systems = collect_system_names_from_funcs(free_fn_iter(), None);
-    let systems = all_free_systems;
+    let systems = collect_runtime_system_names(free_fn_iter(), engine);
     let mut _free_sys_aliases = BTreeMap::new();
     emit_runtime_imports_for(systems, &mut out, 0, runtime_config, &mut _free_sys_aliases)?;
     let func_names_free: HashMap<FuncId, String> = module
