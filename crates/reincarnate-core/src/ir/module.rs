@@ -273,7 +273,6 @@ impl TypeDecl {
             TypeDecl::Enum { .. } => panic!("TypeDecl::Enum has no fields"),
         }
     }
-
 }
 
 /// An enum variant.
@@ -445,15 +444,6 @@ pub struct Module {
     /// Populated by frontends so the scaffold can wire up per-room init functions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub room_creation_code: BTreeMap<usize, String>,
-    /// PascalCase name of the initial/first room (e.g. "Preload", "Init").
-    /// Populated by frontends so the scaffold can emit `initialRoom: Rooms.<name>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_room_name: Option<String>,
-    /// Sprite names indexed by sprite ID. Contains PascalCase names matching
-    /// the `Sprites` enum keys in data output. Used to resolve `sprite_index`
-    /// field defaults to named constants instead of raw integers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sprite_names: Vec<String>,
     /// Object names indexed by object ID. Contains PascalCase names matching
     /// the emitted class names. Used by backend rewrites to resolve integer
     /// object indices to class-based `ObjName.instances[0]` accesses.
@@ -631,17 +621,15 @@ impl Module {
     /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 11, array ops = 3
     /// (array_length_arr, array_contains_arr, string_join_arr) → 71,
     /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 76.
-    /// predicate ops = 2 (is_struct_unknown, is_numeric_unknown) → 78.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// typeof_gml = 1 (typeof_gml) → 79.
-    /// select = 1 (select) → 80.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 86.
+    /// select = 1 (select) → 77.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 83.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 86;
+    pub const NUM_CORE_BUILTINS: u32 = 83;
 
     pub fn new(name: String) -> Self {
         let mut module = Self {
@@ -661,8 +649,6 @@ impl Module {
             runtime_registry: HashMap::new(),
             core_builtin_fids: HashSet::new(),
             room_creation_code: BTreeMap::new(),
-            initial_room_name: None,
-            sprite_names: Vec::new(),
             object_names: Vec::new(),
             passage_names: BTreeMap::new(),
             passage_tags: BTreeMap::new(),
@@ -941,41 +927,6 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // is_struct_unknown: (Value) -> Bool  — emit as typeof x === "object" && x !== null && !Array.isArray(x)
-        // NOTE: is_array_unknown was removed. Array membership is expressed as
-        // Op::TypeCheck(x, Type::Array(...)), which each backend lowers to its native
-        // array-check operator. Named builtins for concepts the IR already expresses
-        // structurally violate Law 2 (engine specificity at boundaries).
-        let fid = self.register_runtime(
-            "is_struct_unknown",
-            FunctionSig {
-                params: vec![Type::Value],
-                return_ty: Type::Bool,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // is_numeric_unknown: (Value) -> Bool  — emit as typeof x === "number"
-        let fid = self.register_runtime(
-            "is_numeric_unknown",
-            FunctionSig {
-                params: vec![Type::Value],
-                return_ty: Type::Bool,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // typeof_gml: (Value) -> String  — emit as GML type-name ternary chain
-        // Backend primitive: the TS backend lowers this to inline JS in lower.rs.
-        let fid = self.register_runtime(
-            "typeof_gml",
-            FunctionSig {
-                params: vec![Type::Value],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
         // select: (Bool, Value, Value) -> Value  — emit as cond ? on_true : on_false
         let fid = self.register_runtime(
             "select",
@@ -1064,16 +1015,25 @@ impl Module {
     /// [`register_runtime`]: Module::register_runtime
     /// [`FunctionBuilder`]: super::builder::FunctionBuilder
     ///
-    /// # Panics
-    /// Panics if `name` is not in the runtime registry — this is a programming
-    /// error (the stub must be registered before its body is attached).
-    pub fn attach_runtime_body<F>(&mut self, name: &str, params: &[Type], return_ty: Type, build: F)
+    /// # Errors
+    /// Returns [`CoreError::Project`] if `name` is not in the runtime registry
+    /// (the stub must be registered before its body is attached), or whatever
+    /// error `build` returns.
+    pub fn attach_runtime_body<F>(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        return_ty: Type,
+        build: F,
+    ) -> Result<(), crate::error::CoreError>
     where
-        F: FnOnce(&mut super::builder::FunctionBuilder),
+        F: FnOnce(&mut super::builder::FunctionBuilder) -> Result<(), crate::error::CoreError>,
     {
-        let fid = self
-            .lookup_runtime(name)
-            .unwrap_or_else(|| panic!("attach_runtime_body: '{name}' not in runtime registry"));
+        let fid = self.lookup_runtime(name).ok_or_else(|| {
+            crate::error::CoreError::Project(format!(
+                "attach_runtime_body: '{name}' not in runtime registry"
+            ))
+        })?;
         let sig = FunctionSig {
             params: params.to_vec(),
             return_ty,
@@ -1082,7 +1042,7 @@ impl Module {
         };
         let mut b = super::builder::FunctionBuilder::new(name, sig, Visibility::Public);
         b.set_registry(self.runtime_registry.clone());
-        build(&mut b);
+        build(&mut b)?;
         let built = b.build();
         let stub = &mut self.functions[fid];
         stub.blocks = built.blocks;
@@ -1090,6 +1050,7 @@ impl Module {
         stub.value_types = built.value_types;
         stub.entry = built.entry;
         stub.inline_hint = InlineHint::Always;
+        Ok(())
     }
 
     /// Register an alias name for an already-registered runtime function.

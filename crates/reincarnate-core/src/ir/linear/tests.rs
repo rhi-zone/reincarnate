@@ -1047,7 +1047,7 @@ fn se_chain_through_cast() {
     };
     let mut fb = FunctionBuilder::new("g", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
-    let v_call = fb.call_named("f", &[], Type::Int(32));
+    let v_call = fb.try_call_named("f", &[], Type::Int(32)).unwrap();
     fb.name_value(v_call, "result".to_string());
     let v_cast = fb.cast(v_call, Type::Int(32));
     fb.name_value(v_cast, "result".to_string());
@@ -1172,7 +1172,7 @@ fn logical_and_no_duplicate_decl() {
     fb.br_if(cond, then_mid, &[], merge, &[cond]);
 
     fb.switch_to_block(then_mid);
-    let v_rhs = fb.call_named("check", &[], Type::Bool);
+    let v_rhs = fb.try_call_named("check", &[], Type::Bool).unwrap();
     fb.br(merge, &[v_rhs]);
 
     fb.switch_to_block(merge);
@@ -1232,8 +1232,8 @@ fn minmax_se_flush_correct() {
     mb.register_runtime("getB", geta_sig);
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
-    let v_a = fb.call_named("getA", &[], Type::Int(64));
-    let v_b = fb.call_named("getB", &[], Type::Int(64));
+    let v_a = fb.try_call_named("getA", &[], Type::Int(64)).unwrap();
+    let v_b = fb.try_call_named("getB", &[], Type::Int(64)).unwrap();
     let v_cmp = fb.cmp(CmpKind::Ge, v_a, v_b);
 
     let (then_block, then_vals) = fb.create_block_with_params(&[Type::Int(64)]);
@@ -1383,7 +1383,7 @@ fn switch_se_inline_flushed_to_outer_scope() {
     let case1 = fb.create_block();
 
     // Entry: side-effecting call followed by switch.
-    let v_call = fb.call_named("foo", &[], Type::Value);
+    let v_call = fb.try_call_named("foo", &[], Type::Value).unwrap();
     fb.name_value(v_call, "foo_call".to_string());
     fb.switch(
         v_key,
@@ -1406,7 +1406,7 @@ fn switch_se_inline_flushed_to_outer_scope() {
     // case1 (default): uses v_call.  Without the outer flush, "foo_call" is
     // undeclared here because it was materialised inside case0's scope.
     fb.switch_to_block(case1);
-    let v_result = fb.call_named("bar", &[v_call], Type::Value);
+    let v_result = fb.try_call_named("bar", &[v_call], Type::Value).unwrap();
     fb.name_value(v_result, "bar_result".to_string());
     fb.ret(Some(v_result));
 

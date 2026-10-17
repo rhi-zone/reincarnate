@@ -927,7 +927,7 @@ mod tests {
         let two = fb.const_int(2, 64);
         fb.store(ptr, two);
         // Pass the alloc ptr to a call — this escapes it.
-        let _call_result = fb.call_named("consume", &[ptr], Type::Void);
+        let _call_result = fb.try_call_named("consume", &[ptr], Type::Void).unwrap();
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
 
@@ -1090,7 +1090,7 @@ mod tests {
         let ptr = fb.alloc(Type::Int(64));
         let one = fb.const_int(1, 64);
         fb.store(ptr, one);
-        let _call = fb.call_named("escape", &[ptr], Type::Void);
+        let _call = fb.try_call_named("escape", &[ptr], Type::Void).unwrap();
         let loaded = fb.load(ptr, Type::Int(64));
         fb.ret(Some(loaded));
 

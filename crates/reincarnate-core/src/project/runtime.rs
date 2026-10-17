@@ -130,10 +130,6 @@ pub struct ScaffoldConfig {
     /// Supports `{classes}` placeholder for an array of all emitted class names.
     #[serde(default)]
     pub entry: Option<String>,
-    /// Additional data file imports for the entry point.
-    /// These are emitted after runtime imports (e.g. data/rooms, data/sprites).
-    #[serde(default)]
-    pub data_imports: Vec<ImportGroup>,
     /// npm dependencies to include in the generated package.json.
     /// e.g. `{ "jquery": "^3.7.0" }`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
