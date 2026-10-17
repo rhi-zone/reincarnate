@@ -22,7 +22,7 @@
   "function_signatures": {},
   "function_modules": [
     {
-      "names": ["Colors", "Collections", "StringOps"],
+      "names": ["Collections", "StringOps"],
       "path": "harlowe/engine"
     }
   ]

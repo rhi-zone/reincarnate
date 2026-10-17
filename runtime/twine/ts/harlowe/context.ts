@@ -61,47 +61,61 @@ function blendColors(a: [number, number, number], b: [number, number, number]): 
   ];
 }
 
+/** Text for a printed value: strings, numbers and booleans, and arrays and datasets of them,
+ *  as Harlowe prints them. */
+function printable(v: unknown): string {
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+  if (Array.isArray(v)) return v.map(printable).join(",");
+  if (v instanceof Set) return Array.from(v).map(printable).join(",");
+  const what = v === null ? "null" : typeof v === "object" ? (v as object).constructor.name : typeof v;
+  throw new Error(`[harlowe] printing a value of type ${what} is not implemented`);
+}
+
+/** Hex colour strings (`#fff`, `#ffffff`), as Harlowe's `isHexString` accepts them. */
+const HEX_COLOUR = /^#(?:[\da-fA-F]{3}|[\da-fA-F]{6})$/;
+/** CSS `rgb()`/`hsl()` strings, as Harlowe's `isCSS3Function` accepts them. */
+const CSS3_COLOUR_FUNCTION = /^(?:rgb|hsl)a?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?%?\s*,\s*\d+(?:\.\d+)?%?(?:,\s*\d+(?:\.\d+)?\s*)?\)$/;
+
+/** Resolve a colour: a Harlowe colour name (or `+` composition of names), `transparent`, a hex
+ *  string or a CSS3 colour function. Harlowe also accepts any other CSS colour name, and turns an
+ *  unrecognised string into silver; neither is implemented, so any other string throws. */
 function resolveColor(value: string): string {
   const s = value.trim().toLowerCase();
   if (s === "transparent") return "transparent";
-  if (!s.includes("+")) {
-    const rgb = HARLOWE_COLORS[s];
-    if (rgb) return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
-    return value;
-  }
+  if (HEX_COLOUR.test(value) || CSS3_COLOUR_FUNCTION.test(value)) return value;
   const parts = s.split("+");
-  const first = HARLOWE_COLORS[parts[0]!.trim()];
-  if (!first) return value;
-  let acc: [number, number, number] = first;
-  for (let i = 1; i < parts.length; i++) {
-    const rgb = HARLOWE_COLORS[parts[i]!.trim()];
-    if (!rgb) return value;
-    acc = blendColors(acc, rgb);
+  let acc: [number, number, number] | undefined;
+  for (const part of parts) {
+    const rgb = Object.prototype.hasOwnProperty.call(HARLOWE_COLORS, part.trim()) ? HARLOWE_COLORS[part.trim()] : undefined;
+    if (!rgb) throw new Error(`[harlowe] colour "${value}" is not implemented`);
+    acc = acc ? blendColors(acc, rgb) : rgb;
   }
-  return `rgb(${acc[0]}, ${acc[1]}, ${acc[2]})`;
+  return `rgb(${acc![0]}, ${acc![1]}, ${acc![2]})`;
 }
 
 // --- Transition animation support ---
 
+/** The transition names Harlowe's CSS defines and this runtime implements. `instant` (no animation)
+ *  and `zoom` (animates from the mouse position) are not implemented. */
+const TRANSITION_NAMES = new Set([
+  "dissolve", "fade", "rumble", "shudder", "pulse", "flicker", "slideleft", "slideright",
+  "slideup", "slidedown", "fadeleft", "faderight", "fadeup", "fadedown", "blur",
+]);
+
 /** Normalize a transition name to match Harlowe's CSS selectors (strip hyphens/underscores, lowercase). */
 function normalizeT8n(name: string): string {
-  return name.toLowerCase().replace(/[-_]/g, "");
-}
-
-/** Ensure a duration value has a CSS time unit (defaults to seconds). */
-function normalizeDuration(d: string): string {
-  if (/^[\d.]+$/.test(d)) return d + "s";
-  return d;
+  const n = name.toLowerCase().replace(/[-_]/g, "");
+  if (!TRANSITION_NAMES.has(n)) {
+    throw new Error(`[harlowe] transition "${name}" is not implemented`);
+  }
+  return n;
 }
 
 /** Create a <tw-transition-container> wrapping the given element's children. */
-function wrapInTransitionContainer(parent: HTMLElement, name: string, duration?: string, doc: DocumentFactory = document): void {
+function wrapInTransitionContainer(parent: HTMLElement, name: string, doc: DocumentFactory = document): void {
   const container = doc.createElement("tw-transition-container") as HTMLElement;
   container.setAttribute("data-t8n", normalizeT8n(name));
   container.classList.add("transition-in");
-  if (duration) {
-    container.style.animationDuration = normalizeDuration(duration);
-  }
   while (parent.firstChild) {
     container.appendChild(parent.firstChild);
   }
@@ -116,89 +130,84 @@ function wrapInTransitionContainer(parent: HTMLElement, name: string, duration?:
 
 // --- Alignment resolution ---
 
+/** Alignment arrows as Harlowe's `(align:)` accepts them. Harlowe also gives the aligned element
+ *  `max-width`, `margin-left` and `display: inline-block` styles, which are not implemented. */
 function resolveAlign(value: string): string {
-  const s = value.trim();
-  if (s === "=><=" || s === "=><=") return "center";
-  if (s === "<=>") return "justify";
-  if (s.endsWith("<=") && !s.startsWith("<=")) return "center";
-  if (/^=+>$/.test(s)) return "right";
-  if (/^<=+$/.test(s)) return "left";
-  throw new Error(`[harlowe] (align:) unknown alignment "${s}"`);
+  if (!/^(==+>|<=+|=+><=+|<==+>)$/.test(value)) {
+    throw new Error(`[harlowe] (align:) requires an alignment arrow ("==>", "<==", "==><=" etc.), not "${value}"`);
+  }
+  const centre = value.indexOf("><");
+  if (centre !== -1) {
+    // Harlowe offsets a centred block by `round(centre / (length - 2) * 50)` percent; only the
+    // symmetric arrow (25) is a plain centring.
+    if (Math.round(centre / (value.length - 2) * 50) !== 25) {
+      throw new Error(`[harlowe] (align:) "${value}" is an off-centre alignment, which is not implemented`);
+    }
+    return "center";
+  }
+  if (value.startsWith("<") && value.endsWith(">")) return "justify";
+  if (value.includes(">")) return "right";
+  return "left";
 }
 
 // --- Changer application ---
+
+function requireArg<T>(changer: Changer, type: "string" | "number"): T {
+  const v = changer.args[0];
+  if (changer.args.length !== 1 || typeof v !== type) {
+    throw new Error(`[harlowe] changer "${changer.name}" requires one ${type}`);
+  }
+  return v as T;
+}
 
 function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = document): void {
   switch (changer.name) {
     case "color":
     case "colour":
-    case "text-colour":
-    case "text-color":
-      el.style.color = resolveColor(String(changer.args[0]));
+      el.style.color = resolveColor(requireArg<string>(changer, "string"));
       break;
     case "background":
-      el.style.backgroundColor = resolveColor(String(changer.args[0]));
+      el.style.backgroundColor = resolveColor(requireArg<string>(changer, "string"));
       break;
     case "text-style": {
-      const style = String(changer.args[0]);
+      // Only the styles whose CSS is identical to Harlowe's are implemented.
+      const style = requireArg<string>(changer, "string");
       switch (style) {
         case "bold": el.style.fontWeight = "bold"; break;
         case "italic": el.style.fontStyle = "italic"; break;
         case "underline": el.style.textDecoration = "underline"; break;
         case "strike": el.style.textDecoration = "line-through"; break;
-        case "superscript": el.style.verticalAlign = "super"; el.style.fontSize = "0.8em"; break;
-        case "subscript": el.style.verticalAlign = "sub"; el.style.fontSize = "0.8em"; break;
-        case "blink": el.style.animation = "blink 1s step-end infinite"; break;
-        case "shudder": el.style.animation = "shudder 0.1s infinite"; break;
         case "mark": el.style.backgroundColor = "hsla(60, 100%, 50%, 0.6)"; break;
         case "condense": el.style.letterSpacing = "-0.08em"; break;
         case "expand": el.style.letterSpacing = "0.1em"; break;
-        case "outline": el.style.webkitTextStroke = "1px"; el.style.color = "transparent"; break;
-        case "shadow": el.style.textShadow = "0.08em 0.08em 0.08em black"; break;
-        case "emboss": el.style.textShadow = "0.04em 0.04em 0em rgba(0,0,0,0.5)"; break;
-        case "blur": el.style.filter = "blur(2px)"; el.style.transition = "filter 0.3s"; break;
-        case "smear": el.style.filter = "blur(1px)"; el.style.textShadow = "0em 0em 0.3em currentColor"; break;
         case "mirror": el.style.transform = "scaleX(-1)"; el.style.display = "inline-block"; break;
         case "upside-down": el.style.transform = "scaleY(-1)"; el.style.display = "inline-block"; break;
-        case "fade-in-out": el.style.animation = "fade-in-out 2s ease-in-out infinite"; break;
-        case "rumble": el.style.animation = "rumble 0.1s infinite"; break;
         default: throw new Error(`[harlowe] (text-style:) "${style}" is not implemented`);
       }
       break;
     }
     case "font":
-      el.style.fontFamily = String(changer.args[0]);
+      el.style.fontFamily = requireArg<string>(changer, "string");
       break;
-    case "text-size":
-      el.style.fontSize = String(changer.args[0]);
+    case "align":
+      el.style.textAlign = resolveAlign(requireArg<string>(changer, "string"));
       break;
-    case "align": {
-      const a = resolveAlign(String(changer.args[0]));
-      el.style.textAlign = a;
-      if (a === "center" || a === "right") el.style.display = "block";
+    case "opacity": {
+      const opacity = requireArg<number>(changer, "number");
+      if (opacity < 0 || opacity > 1) {
+        throw new Error(`[harlowe] (opacity:) requires a number from 0 to 1, got ${opacity}`);
+      }
+      el.style.opacity = String(opacity);
       break;
     }
-    case "opacity":
-      el.style.opacity = String(changer.args[0]);
-      break;
-    case "text-rotate-z":
-      el.style.transform = `rotate(${changer.args[0]}deg)`;
-      el.style.display = "inline-block";
-      break;
     case "css":
-      el.setAttribute("style", (el.getAttribute("style") || "") + ";" + String(changer.args[0]));
-      break;
-    case "collapse":
-      el.classList.add("tw-collapse");
-      break;
-    case "nobr":
-      el.classList.add("tw-nobr");
-      break;
-    case "hidden":
-      el.style.display = "none";
+      el.setAttribute("style", (el.getAttribute("style") || "") + ";" + requireArg<string>(changer, "string"));
       break;
     case "hover-style": {
-      const hoverChanger = changer.args[0] as Changer;
+      const hoverChanger = changer.args[0];
+      if (!isChangerValue(hoverChanger)) {
+        throw new Error("[harlowe] (hover-style:) requires a single changer");
+      }
       const saved = new Map<string, string>();
       el.addEventListener("mouseenter", () => {
         const probe = doc.createElement("span");
@@ -217,49 +226,31 @@ function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = 
       });
       break;
     }
-    // Border for Harlowe (b4r) third-party library
-    case "b4r": {
-      // (b4r: style) or (b4r: top, right, bottom, left)
-      const styles = changer.args.map(String);
-      if (styles.length === 1) {
-        el.style.borderStyle = styles[0]!;
-      } else if (styles.length >= 2) {
-        el.style.borderStyle = styles.join(" ");
-      }
-      if (!el.style.borderWidth) el.style.borderWidth = "2px";
-      break;
-    }
-    case "b4r-colour":
-    case "b4r-color":
-      el.style.borderColor = resolveColor(String(changer.args[0]));
-      break;
     default:
       throw new Error(`[harlowe] changer "${changer.name}" is not implemented`);
   }
 }
 
-interface TransitionInfo { arrive?: string; depart?: string; duration?: string; delay?: string; skip?: boolean }
+function isChangerValue(v: unknown): v is Changer {
+  return v != null && typeof v === "object" && !Array.isArray(v) && typeof (v as Changer).name === "string" && Array.isArray((v as Changer).args);
+}
+
+interface TransitionInfo { arrive?: string; depart?: string }
 
 function applyChangers(el: HTMLElement, changers: Changer | Changer[], populate?: () => void, doc: DocumentFactory = document): TransitionInfo {
   const t: TransitionInfo = {};
   const list = Array.isArray(changers) ? changers : [changers];
   for (const c of list) {
-    if (c.name === "transition" || c.name === "transition-arrive") {
-      t.arrive = String(c.args[0]);
+    if (c.name === "transition") {
+      t.arrive = requireArg<string>(c, "string");
     } else if (c.name === "transition-depart") {
-      t.depart = String(c.args[0]);
-    } else if (c.name === "transition-time") {
-      t.duration = String(c.args[0]);
-    } else if (c.name === "transition-delay") {
-      t.delay = String(c.args[0]);
-    } else if (c.name === "transition-skip") {
-      t.skip = true;
+      t.depart = requireArg<string>(c, "string");
     } else {
       applyChanger(el, c, doc);
     }
   }
   if (populate) populate();
-  if (t.arrive && !t.skip) wrapInTransitionContainer(el, t.arrive, t.duration, doc);
+  if (t.arrive) wrapInTransitionContainer(el, t.arrive, doc);
   return t;
 }
 
@@ -276,7 +267,7 @@ export function cancelTimers(timers: number[]): void {
 
 /** Animate out old passages with the given depart transition, or remove immediately. */
 // HANDWRITTEN
-export function departOldPassage(story: Element, depart?: { name: string; duration?: string }, doc: DocumentFactory = document): void {
+export function departOldPassage(story: Element, depart?: { name: string }, doc: DocumentFactory = document): void {
   if (!depart) {
     while (story.firstChild) story.removeChild(story.firstChild);
     return;
@@ -286,23 +277,10 @@ export function departOldPassage(story: Element, depart?: { name: string; durati
     const container = doc.createElement("tw-transition-container") as HTMLElement;
     container.setAttribute("data-t8n", normalizeT8n(depart.name));
     container.classList.add("transition-out");
-    if (depart.duration) container.style.animationDuration = normalizeDuration(depart.duration);
     story.insertBefore(container, passage);
     container.appendChild(passage);
     container.addEventListener("animationend", () => container.remove(), { once: true });
   }
-}
-
-/** Clear the tw-story container and cancel active timers. */
-// HANDWRITTEN
-export function clear(container?: Element | ShadowRoot | null, timers?: number[]): void {
-  const target = container ?? document.querySelector("tw-story");
-  if (target) {
-    while (target.firstChild) {
-      target.removeChild(target.firstChild);
-    }
-  }
-  if (timers) cancelTimers(timers);
 }
 
 // --- HarloweContext ---
@@ -317,7 +295,7 @@ export class HarloweContext {
   doc: DocumentFactory;
 
   /** Depart transition set by (transition-depart:) changers during this render. */
-  departTransition?: { name: string; duration?: string };
+  departTransition?: { name: string };
 
   /** When true, signals the enclosing (live:) interval to stop. */
   stopLive = false;
@@ -340,9 +318,10 @@ export class HarloweContext {
 
   /** Pop the current container from the stack. */
   private pop(): void {
-    if (this.containerStack.length > 1) {
-      this.containerStack.pop();
+    if (this.containerStack.length <= 1) {
+      throw new Error("[harlowe] cannot close the root container");
     }
+    this.containerStack.pop();
   }
 
   /** Close all open containers (safety net for early exit). */
@@ -350,12 +329,6 @@ export class HarloweContext {
     while (this.containerStack.length > 1) {
       this.containerStack.pop();
     }
-  }
-
-  /** Replace the container stack entirely (used by columns layout to set up nested columns). */
-  setContainerStack(stack: (Element | DocumentFragment)[]): void {
-    this.containerStack.length = 0;
-    for (const el of stack) this.containerStack.push(el);
   }
 
   // --- Child processing ---
@@ -371,6 +344,8 @@ export class HarloweContext {
         this.pop();
       } else if (child instanceof Node) {
         parent.appendChild(child);
+      } else {
+        throw new Error(`[harlowe] cannot use ${typeof child} as hook content`);
       }
     }
   }
@@ -415,6 +390,9 @@ export class HarloweContext {
 
   /** Generic void element (no children). */
   voidEl(tag: string, ...attrs: string[]): Node {
+    if (attrs.length % 2 !== 0) {
+      throw new Error(`[harlowe] <${tag}> attributes must be name/value pairs, got ${attrs.length} value(s)`);
+    }
     const el = this.doc.createElement(tag);
     for (let i = 0; i + 1 < attrs.length; i += 2) {
       el.setAttribute(attrs[i]!, attrs[i + 1]!);
@@ -493,8 +471,11 @@ export class HarloweContext {
     return el;
   }
 
-  /** Timed content — runs callback at interval, replacing content each time. */
+  /** Timed content — runs callback every `interval` milliseconds, replacing content each time. */
   live(interval: number, cb: (h: HarloweContext) => void): Node {
+    if (typeof interval !== "number" || !(interval > 0)) {
+      throw new Error(`[harlowe] (live:) requires a positive number of milliseconds, got ${String(interval)}`);
+    }
     const expr = this.doc.createElement("tw-expression") as HTMLElement;
     expr.setAttribute("type", "macro");
     expr.setAttribute("name", "live");
@@ -502,7 +483,6 @@ export class HarloweContext {
     expr.appendChild(hook);
     this.current().appendChild(expr);
     this.prevBr = false;
-    const ms = interval * 1000;
     const doc = this.doc;
     const rt = this.rt;
     const timers = rt.Navigation.activeTimers;
@@ -517,30 +497,18 @@ export class HarloweContext {
       if (subH.stopLive) {
         cancelInterval(id);
       }
-    }, ms);
+    }, interval);
     timers.push(id);
     return expr;
   }
 
-  /** Print a value as text, or as a tw-colour swatch for color changers. */
+  /** Print a value as text. Harlowe prints datamaps as tables and other values (changers,
+   *  colours) in ways that are not implemented, so anything but strings, numbers, booleans and
+   *  arrays/datasets of them throws. */
   printVal(v: unknown): Node {
-    if (v != null && typeof v === "object" && "name" in v && "args" in v) {
-      const changer = v as Changer;
-      if (changer.name === "color" || changer.name === "colour" || changer.name === "text-colour" || changer.name === "text-color") {
-        const el = this.doc.createElement("tw-colour") as HTMLElement;
-        el.style.backgroundColor = resolveColor(String(changer.args[0]));
-        el.style.display = "inline-block";
-        el.style.width = "1em";
-        el.style.height = "1em";
-        el.style.border = "1px solid #000";
-        el.style.verticalAlign = "middle";
-        this.current().appendChild(el);
-        this.prevBr = false;
-        return el;
-      }
-    }
-    const node = this.doc.createTextNode(String(v));
+    const node = this.doc.createTextNode(printable(v));
     this.current().appendChild(node);
+    this.prevBr = false;
     return node;
   }
 
@@ -561,7 +529,7 @@ export class HarloweContext {
   styled(changer: Changer | Changer[], ...children: Child[]): Node {
     const hook = this.doc.createElement("tw-hook") as HTMLElement;
     const t = applyChangers(hook, changer, () => this.appendChildren(hook, children), this.doc);
-    if (t.depart) this.departTransition = { name: t.depart, ...(t.duration !== undefined ? { duration: t.duration } : {}) };
+    if (t.depart) this.departTransition = { name: t.depart };
     this.current().appendChild(hook);
     this.prevBr = false;
     return hook;
@@ -611,77 +579,8 @@ export class HarloweContext {
   transitionDepart(v: string, ...children: Child[]): Node {
     return this.styled({ name: "transition-depart", args: [v] }, ...children);
   }
-  transitionTime(v: number, ...children: Child[]): Node {
-    return this.styled({ name: "transition-time", args: [v] }, ...children);
-  }
-  transitionDelay(v: number | string, ...children: Child[]): Node {
-    return this.styled({ name: "transition-delay", args: [v] }, ...children);
-  }
-  transitionSkip(...children: Child[]): Node {
-    return this.styled({ name: "transition-skip", args: [] }, ...children);
-  }
-  hidden(...children: Child[]): Node {
-    return this.styled({ name: "hidden", args: [true] }, ...children);
-  }
-  textSize(v: number, ...children: Child[]): Node {
-    return this.styled({ name: "text-size", args: [v] }, ...children);
-  }
-  textRotateZ(v: number, ...children: Child[]): Node {
-    return this.styled({ name: "text-rotate-z", args: [v] }, ...children);
-  }
-  collapse(...children: Child[]): Node {
-    const el = this.doc.createElement("tw-collapsed") as HTMLElement;
-    this.appendChildren(el, children);
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
-  }
-  nobr(...children: Child[]): Node {
-    return this.styled({ name: "nobr", args: [true] }, ...children);
-  }
-  verbatim(...children: Child[]): Node {
-    const el = this.doc.createElement("tw-verbatim") as HTMLElement;
-    this.appendChildren(el, children);
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
-  }
   hoverStyle(v: Changer, ...children: Child[]): Node {
     return this.styled({ name: "hover-style", args: [v] }, ...children);
-  }
-
-  // --- Column layout ---
-
-  /** Signal a `(column:)` break — pops up to the tw-columns parent, starts a new tw-column. */
-  columnBreak(): void {
-    for (let i = this.containerStack.length - 1; i >= 0; i--) {
-      const el = this.containerStack[i];
-      if (el instanceof HTMLElement && el.tagName.toLowerCase() === "tw-columns") {
-        while (this.containerStack.length > i + 1) this.containerStack.pop();
-        const col = this.doc.createElement("tw-column") as HTMLElement;
-        col.style.flex = "1";
-        el.appendChild(col);
-        this.push(col);
-        return;
-      }
-    }
-  }
-
-  // --- State ---
-
-  /** Get a story variable. */
-  get(name: string): unknown {
-    return this.rt.State.get(name);
-  }
-
-  /** Set a story variable. */
-  set(name: string, value: unknown): void {
-    this.rt.State.set(name, value);
-  }
-
-  /** Get the `it` keyword value. */
-  get_it(): unknown {
-    return this.rt.State.get_it();
   }
 
   // --- Control flow ---
@@ -689,12 +588,5 @@ export class HarloweContext {
   /** Signal the enclosing (live:) interval to stop after this tick. */
   requestStop(): void {
     this.stopLive = true;
-  }
-
-  // --- Navigation ---
-
-  /** Navigate to a passage. */
-  goto(target: string): void {
-    this.rt.Navigation.goto(target);
   }
 }

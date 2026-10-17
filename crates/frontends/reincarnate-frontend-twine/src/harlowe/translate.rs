@@ -151,19 +151,13 @@ const RUNTIME_VALUE_MACROS: &[&str] = &[
     "log2",
     "pow",
     "sign",
-    "clamp",
-    "lerp",
     "trunc",
     "exp",
-    "upperfirst",
-    "lowerfirst",
     "trimmed",
     "words",
     "replaced",
-    "plural",
     "sorted",
     "reversed",
-    "rotated",
     "shuffled",
     "range",
     "folded",
@@ -174,50 +168,23 @@ const RUNTIME_VALUE_MACROS: &[&str] = &[
     "substring",
     "lowercase",
     "uppercase",
-    "count",
     "unique",
     "find",
-    "altered",
-    "datanames",
-    "datavalues",
-    "dataentries",
-    "permutations",
-    "pass",
     "passage",
-    "passages",
     "visited",
-    "visits",
-    "turns",
     "history",
-    "source",
-    "metadata",
-    "weekday",
     "monthday",
-    "monthname",
-    "yearday",
-    "split",
-    "splitted",
     "cond",
-    "nth",
 ];
 
 /// Names `Harlowe.Engine.str_op` resolves (runtime `StringOps` keys / aliases).
-const RUNTIME_STR_OPS: &[&str] = &[
-    "upperfirst",
-    "lowerfirst",
-    "trimmed",
-    "words",
-    "replaced",
-    "plural",
-];
+const RUNTIME_STR_OPS: &[&str] = &["trimmed", "words", "replaced"];
 
 /// Names `Harlowe.Engine.collection_op` resolves (runtime `Collections` keys).
 const RUNTIME_COLLECTION_OPS: &[&str] = &[
     "sorted",
     "reversed",
-    "rotated",
     "shuffled",
-    "count",
     "range",
     "find",
     "joined",
@@ -225,20 +192,11 @@ const RUNTIME_COLLECTION_OPS: &[&str] = &[
     "substring",
     "lowercase",
     "uppercase",
-    "datanames",
-    "datavalues",
-    "dataentries",
-    "altered",
     "interlaced",
     "repeated",
     "folded",
-    "pass",
-    "permutations",
     "unique",
 ];
-
-/// Names `Harlowe.Engine.color_op` resolves (runtime `Colors` keys).
-const RUNTIME_COLOR_OPS: &[&str] = &["rgb", "rgba", "hsl", "hsla"];
 
 /// Extract a short snippet of source text around a span for diagnostic messages.
 /// Shows up to 60 chars of context, trimming leading/trailing whitespace.
@@ -279,6 +237,43 @@ impl TranslateCtx {
     fn unhandled_macro(&mut self, mac: &MacroNode, what: &str) -> ValueId {
         let snippet = source_context(&self.source, mac.span.start, mac.span.end);
         self.unhandled(format!("({}:) {what}\n  {snippet}", mac.name))
+    }
+
+    /// Harlowe matches hook names case-, dash- and underscore-insensitively, and `?page`,
+    /// `?passage`, `?sidebar`, `?link` and `?this` select built-in structures rather than named
+    /// hooks. The runtime matches the `name` attribute literally, so a name that is not already
+    /// in canonical form, or that is a built-in name, is refused. Returns whether it is usable.
+    fn check_hook_name(&mut self, name: &str) -> bool {
+        let canonical = macros::normalize_macro_name(name) == name;
+        let built_in = matches!(
+            macros::normalize_macro_name(name).as_str(),
+            "page" | "passage" | "sidebar" | "link" | "this"
+        );
+        if canonical && !built_in {
+            return true;
+        }
+        self.unhandled(format!(
+            "hook name `{name}`: Harlowe matches hook names case-, dash- and \
+             underscore-insensitively and gives `page`, `passage`, `sidebar`, `link` and `this` \
+             built-in meanings, which the runtime's literal attribute match does not"
+        ));
+        false
+    }
+
+    /// `(replace:)`-family macros take a hook reference. A string target (which Harlowe reads as
+    /// a search for that text) has no lowering; only a `?name` hook reference does.
+    fn check_hook_target(&mut self, mac: &MacroNode) -> bool {
+        if matches!(
+            mac.args.first().map(|a| &a.kind),
+            Some(ExprKind::HookSelector(_))
+        ) {
+            return true;
+        }
+        self.unhandled_macro(
+            mac,
+            "with a first argument that is not a `?name` hook reference",
+        );
+        false
     }
 
     // ── Content emission (side-effect only) ─────────────────────────
@@ -512,7 +507,7 @@ impl TranslateCtx {
                     for node in body {
                         self.emit_node(node);
                     }
-                } else {
+                } else if self.check_hook_name(name) {
                     let name_val = self.fb.const_string(name);
                     let children = self.lower_children_as_values(body);
                     let mut args = vec![name_val];
@@ -579,13 +574,15 @@ impl TranslateCtx {
                         self.emit_node(node);
                     }
                     None
-                } else {
+                } else if self.check_hook_name(name) {
                     let name_val = self.fb.const_string(name);
                     let children = self.lower_children_as_values(body);
                     let mut args = vec![name_val];
                     args.extend(children);
                     let ty = self.fb.fresh_var();
                     Some(self.fb.system_call("Harlowe.H", "namedHook", &args, ty))
+                } else {
+                    None
                 }
             }
         }
@@ -811,20 +808,15 @@ impl TranslateCtx {
             "linkgoto" => {
                 self.emit_link_goto(mac);
             }
-            "linkrerun" | "linkrepeat" => self.lower_link_rerun(mac),
-            "linkreveal" => self.lower_link_reveal(mac),
-            "linkrevealgoto" => self.lower_link_reveal_goto(mac),
-            "linkundo" => self.lower_link_undo(mac),
+            "linkrerun" => self.lower_link_rerun(mac),
 
             // URL navigation
-            "gotourl" | "openurl" => self.lower_goto_url(mac),
+            "openurl" => self.lower_open_url(mac),
 
             // Changers (side effect when hook present, otherwise create changer value)
             "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font" | "align"
-            | "transition" | "t8n" | "transitiontime" | "t8ntime" | "transitionarrive"
-            | "transitiondepart" | "transitiondelay" | "t8ndelay" | "t8nskip" | "textrotatez"
-            | "textrotate" | "hoverstyle" | "css" | "background" | "opacity" | "textsize"
-            | "collapse" | "nobr" | "verbatim" | "hidden" => {
+            | "transition" | "t8n" | "transitionarrive" | "transitiondepart" | "hoverstyle"
+            | "css" | "background" | "opacity" => {
                 self.emit_changer(mac);
             }
 
@@ -839,7 +831,7 @@ impl TranslateCtx {
 
             // Value macros — print result
             "str" | "string" | "num" | "number" | "random" | "either" | "a" | "array" | "dm"
-            | "datamap" | "ds" | "dataset" | "upperfirst" | "lowerfirst" => {
+            | "datamap" | "ds" | "dataset" => {
                 self.emit_value_macro_standalone(mac);
             }
 
@@ -847,24 +839,13 @@ impl TranslateCtx {
             "savegame" => self.lower_save_game(mac),
             "loadgame" => self.lower_load_game(mac),
 
-            // Alert/prompt/confirm (side effects)
-            "alert" => {
-                self.lower_simple_command(mac, "Harlowe.Engine", "alert");
-            }
-            "prompt" => {
-                self.lower_simple_command(mac, "Harlowe.Engine", "prompt");
-            }
-            "confirm" => {
-                self.lower_simple_command(mac, "Harlowe.Engine", "confirm");
-            }
-
             // DOM manipulation (side effects)
-            "replace" | "append" | "prepend" | "show" | "hide" | "rerun" => {
+            "replace" | "append" | "prepend" => {
                 self.lower_dom_macro(mac);
             }
 
             // Click (side effects)
-            "click" | "clickreplace" | "clickappend" | "clickprepend" | "clickrerun" => {
+            "clickreplace" | "clickappend" | "clickprepend" => {
                 self.lower_click_macro(mac);
             }
 
@@ -907,44 +888,16 @@ impl TranslateCtx {
                     .system_call("Harlowe.Navigation", "restart", &[], Type::Void);
             }
 
-            // scroll — scroll to an element or the top
-            "scroll" => self.lower_simple_command(mac, "Harlowe.Engine", "scroll_macro"),
-
-            // animate — apply a CSS animation to a named hook
-            "animate" => self.lower_simple_command(mac, "Harlowe.Engine", "animate_macro"),
-
             // link-fullscreen — link that toggles fullscreen
             "linkfullscreen" => self.lower_simple_command(mac, "Harlowe.Engine", "link_fullscreen"),
 
             // after — show hook after a delay
             "after" => self.lower_after_macro(mac),
 
-            // Interactive input macros
-            "dropdown" | "checkbox" | "inputbox" => self.lower_input_macro(mac),
-
-            // Cycling/sequence links — interactive links that rotate through choices
-            "cyclinglink" | "seqlink" => self.lower_cycling_link(mac),
-
             // `(else-if:)` / `(else:)` outside an if-chain depend on the state of the
             // previous hook, which is not modelled.
             "elseif" | "else" => {
                 self.unhandled_macro(mac, "outside an if-chain");
-            }
-
-            // Columns layout
-            "columns" => self.lower_columns_macro(mac),
-
-            // Dialog
-            "dialog" => self.lower_dialog_macro(mac),
-
-            // Enchant
-            "enchant" | "enchantin" => self.lower_enchant_macro(mac),
-
-            // Meter
-            "meter" => self.lower_meter_macro(mac),
-            "column" => {
-                self.fb
-                    .system_call("Harlowe.H", "columnBreak", &[], Type::Void);
             }
 
             // Custom macro definitions (`(macro:)`) and their `(output:)` returns have no
@@ -1027,32 +980,18 @@ impl TranslateCtx {
 
             "link" | "linkreplace" => Some(self.lower_link_macro_as_value(mac)),
             "linkgoto" => Some(self.lower_link_goto_as_value(mac)),
-            "linkreveal" => {
-                self.lower_link_reveal(mac);
-                None
-            }
-            "linkrevealgoto" => {
-                self.lower_link_reveal_goto(mac);
-                None
-            }
-            "linkundo" => {
-                self.lower_link_undo(mac);
-                None
-            }
-            "linkrerun" | "linkrepeat" => {
+            "linkrerun" => {
                 self.lower_link_rerun(mac);
                 None
             }
-            "gotourl" | "openurl" => {
-                self.lower_goto_url(mac);
+            "openurl" => {
+                self.lower_open_url(mac);
                 None
             }
 
             "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font" | "align"
-            | "transition" | "t8n" | "transitiontime" | "t8ntime" | "transitionarrive"
-            | "transitiondepart" | "transitiondelay" | "t8ndelay" | "t8nskip" | "textrotatez"
-            | "textrotate" | "hoverstyle" | "css" | "background" | "opacity" | "textsize"
-            | "collapse" | "nobr" | "verbatim" | "hidden" => self.lower_changer_as_value(mac),
+            | "transition" | "t8n" | "transitionarrive" | "transitiondepart" | "hoverstyle"
+            | "css" | "background" | "opacity" => self.lower_changer_as_value(mac),
 
             "live" => Some(self.lower_live_as_value(mac)),
 
@@ -1063,12 +1002,7 @@ impl TranslateCtx {
             }
 
             "str" | "string" | "num" | "number" | "random" | "either" | "a" | "array" | "dm"
-            | "datamap" | "ds" | "dataset" | "upperfirst" | "lowerfirst" => {
-                Some(self.lower_value_macro_as_value(mac))
-            }
-
-            // Storylet system
-            "openstorylets" | "storyletsof" => Some(self.lower_open_storylets(mac)),
+            | "datamap" | "ds" | "dataset" => Some(self.lower_value_macro_as_value(mac)),
 
             // Custom macro definitions (`(macro:)`) and their `(output:)` returns have no
             // lowering: the parameter type annotations are checked by Harlowe at call time.
@@ -1238,7 +1172,15 @@ impl TranslateCtx {
 
         // Remaining args are the iterable values (each optionally wrapped in Spread).
         // A single `...array` arg → use the array directly as the iterable.
-        // Multiple values → wrap in an array via Harlowe.Engine.array.
+        // Otherwise the values themselves are the items → wrap in an array via Harlowe.Engine.array.
+        let spread_count = mac.args[1..]
+            .iter()
+            .filter(|a| matches!(a.kind, ExprKind::Spread(_)))
+            .count();
+        if spread_count > 0 && mac.args.len() != 2 {
+            self.unhandled_macro(mac, "with a `...` spread alongside other values");
+            return;
+        }
         let item_args: Vec<ValueId> = mac.args[1..]
             .iter()
             .map(|a| match &a.kind {
@@ -1247,7 +1189,7 @@ impl TranslateCtx {
             })
             .collect();
 
-        let iterable = if item_args.len() == 1 {
+        let iterable = if spread_count == 1 {
             item_args[0]
         } else if item_args.is_empty() {
             // No items — nothing to iterate
@@ -1723,15 +1665,6 @@ impl TranslateCtx {
             "css" => "css",
             "transition" | "t8n" | "transitionarrive" => "transition",
             "transitiondepart" => "transitionDepart",
-            "transitiontime" | "t8ntime" => "transitionTime",
-            "transitiondelay" | "t8ndelay" => "transitionDelay",
-            "transitionskip" | "t8nskip" => "transitionSkip",
-            "hidden" => "hidden",
-            "textsize" => "textSize",
-            "textrotatez" | "textrotate" => "textRotateZ",
-            "collapse" => "collapse",
-            "nobr" => "nobr",
-            "verbatim" => "verbatim",
             "hoverstyle" => "hoverStyle",
             _ => {
                 return Some(self.unhandled_macro(
@@ -1741,19 +1674,18 @@ impl TranslateCtx {
             }
         };
 
+        // Every remaining runtime builder takes exactly one value before its children; any
+        // further argument would be read as hook content. (`(text-style:)` takes several
+        // styles in Harlowe, which the runtime does not.)
+        if mac.args.len() != 1 {
+            return Some(self.unhandled_macro(mac, "must be given exactly one argument"));
+        }
+
         if let Some(ref hook) = mac.hook {
             // Changer with hook → h.color("red", child1, child2)
-            let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
+            let mut call_args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
             let children: Vec<ValueId> = self.lower_children_as_values(hook);
-
-            let call_args = match builder_name {
-                "hidden" | "collapse" | "nobr" | "verbatim" => children,
-                _ => {
-                    let mut a = args;
-                    a.extend(children);
-                    a
-                }
-            };
+            call_args.extend(children);
             let ty = self.fb.fresh_var();
 
             Some(
@@ -1762,17 +1694,7 @@ impl TranslateCtx {
             )
         } else if !matches!(
             mac.name.as_str(),
-            "color"
-                | "colour"
-                | "background"
-                | "font"
-                | "align"
-                | "opacity"
-                | "css"
-                | "transition"
-                | "collapse"
-                | "nobr"
-                | "hidden"
+            "color" | "colour" | "background" | "font" | "align" | "opacity" | "css" | "transition"
         ) {
             // The runtime applies a changer value by its own (hyphenated) name; only the
             // names above are spelled identically after Harlowe name normalisation.
@@ -1888,6 +1810,9 @@ impl TranslateCtx {
     // ── DOM macros ─────────────────────────────────────────────────
 
     fn lower_dom_macro(&mut self, mac: &MacroNode) {
+        if !self.check_hook_target(mac) {
+            return;
+        }
         let method = self.fb.const_string(&mac.name);
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
         let mut call_args = vec![method];
@@ -1897,6 +1822,9 @@ impl TranslateCtx {
             let cb_name = self.make_callback_name("dom");
             let cb_ref = self.build_callback(&cb_name, hook);
             call_args.push(cb_ref);
+        } else {
+            self.unhandled_macro(mac, "without a hook");
+            return;
         }
 
         self.fb
@@ -1906,6 +1834,9 @@ impl TranslateCtx {
     // ── Click macros ───────────────────────────────────────────────
 
     fn lower_click_macro(&mut self, mac: &MacroNode) {
+        if !self.check_hook_target(mac) {
+            return;
+        }
         let method = self.fb.const_string(&mac.name);
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
         let mut call_args = vec![method];
@@ -1915,63 +1846,13 @@ impl TranslateCtx {
             let cb_name = self.make_callback_name("click");
             let cb_ref = self.build_callback(&cb_name, hook);
             call_args.push(cb_ref);
+        } else {
+            self.unhandled_macro(mac, "without a hook");
+            return;
         }
 
         self.fb
             .system_call("Harlowe.Engine", "click_macro", &call_args, Type::Void);
-    }
-
-    // ── Columns ────────────────────────────────────────────────
-
-    fn lower_columns_macro(&mut self, mac: &MacroNode) {
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        if let Some(ref hook) = mac.hook {
-            let cb_name = self.make_callback_name("columns");
-            let cb_ref = self.build_callback(&cb_name, hook);
-            let mut call_args = args;
-            call_args.push(cb_ref);
-            self.fb
-                .system_call("Harlowe.Engine", "columns_macro", &call_args, Type::Void);
-        } else {
-            self.unhandled_macro(mac, "without a hook");
-        }
-    }
-
-    // ── Meter ──────────────────────────────────────────────────
-
-    fn lower_meter_macro(&mut self, mac: &MacroNode) {
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        self.fb
-            .system_call("Harlowe.Engine", "meter_macro", &args, Type::Void);
-    }
-
-    // ── Enchant ────────────────────────────────────────────────
-
-    fn lower_enchant_macro(&mut self, mac: &MacroNode) {
-        let method = if mac.name == "enchantin" {
-            "enchant_in"
-        } else {
-            "enchant"
-        };
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        self.fb
-            .system_call("Harlowe.Engine", method, &args, Type::Void);
-    }
-
-    // ── Dialog ─────────────────────────────────────────────────
-
-    fn lower_dialog_macro(&mut self, mac: &MacroNode) {
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        if let Some(ref hook) = mac.hook {
-            let cb_name = self.make_callback_name("dialog");
-            let cb_ref = self.build_callback(&cb_name, hook);
-            let mut call_args = args;
-            call_args.push(cb_ref);
-            self.fb
-                .system_call("Harlowe.Engine", "dialog_macro", &call_args, Type::Void);
-        } else {
-            self.unhandled_macro(mac, "without a hook");
-        }
     }
 
     // ── link-rerun ─────────────────────────────────────────────────
@@ -1993,94 +1874,20 @@ impl TranslateCtx {
         }
     }
 
-    // ── link-reveal / link-reveal-goto / link-undo / goto-url ──────
+    // ── open-url ───────────────────────────────────────────────────
 
-    /// `(link-reveal: text)[hook]` — link that replaces itself with hook content on click.
-    fn lower_link_reveal(&mut self, mac: &MacroNode) {
-        if let Some(arg) = mac.args.first() {
-            let text = self.lower_expr(arg);
-            if let Some(ref hook) = mac.hook {
-                let cb_name = self.make_callback_name("link_reveal");
-                let cb_ref = self.build_callback(&cb_name, hook);
-                self.fb
-                    .system_call("Harlowe.Engine", "link_reveal", &[text, cb_ref], Type::Void);
-            } else {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "printVal", &[text], ty);
-            }
-        } else {
-            self.unhandled_macro(mac, "without an argument");
-        }
-    }
-
-    /// `(link-reveal-goto: text, passage)[hook]` — link that reveals hook content then navigates.
-    fn lower_link_reveal_goto(&mut self, mac: &MacroNode) {
-        let text = match mac.args.first() {
-            Some(a) => self.lower_expr(a),
-            None => self.unhandled_macro(mac, "without a link text"),
-        };
-        let passage = match mac.args.get(1) {
-            Some(a) => self.lower_expr(a),
-            None => self.unhandled_macro(mac, "without a passage name"),
-        };
-        if let Some(ref hook) = mac.hook {
-            let cb_name = self.make_callback_name("link_reveal_goto");
-            let cb_ref = self.build_callback(&cb_name, hook);
-            self.fb.system_call(
-                "Harlowe.Engine",
-                "link_reveal_goto",
-                &[text, passage, cb_ref],
-                Type::Void,
-            );
-        } else {
-            self.fb.system_call(
-                "Harlowe.Engine",
-                "link_reveal_goto",
-                &[text, passage],
-                Type::Void,
-            );
-        }
-    }
-
-    /// `(link-undo: text)` — link that undoes the last turn.
-    fn lower_link_undo(&mut self, mac: &MacroNode) {
-        let text = match mac.args.first() {
-            Some(a) => self.lower_expr(a),
-            None => self.unhandled_macro(mac, "without a link text"),
-        };
-        self.fb
-            .system_call("Harlowe.Engine", "link_undo", &[text], Type::Void);
-    }
-
-    /// `(goto-url: url)` — open a URL in a new browser tab.
-    fn lower_goto_url(&mut self, mac: &MacroNode) {
+    /// `(open-url: url)` — open a URL in a new browser window.
+    fn lower_open_url(&mut self, mac: &MacroNode) {
         if let Some(arg) = mac.args.first() {
             let url = self.lower_expr(arg);
             self.fb
-                .system_call("Harlowe.Engine", "goto_url", &[url], Type::Void);
+                .system_call("Harlowe.Engine", "open_url", &[url], Type::Void);
         } else {
             self.unhandled_macro(mac, "without an argument");
         }
     }
 
     // ── Storylet system ────────────────────────────────────────────
-
-    /// `(open-storylets:)` / `(open-storylets: where lambda)` —
-    /// returns an array of passage info objects for available storylets.
-    /// Optional `where` lambda filters the results.
-    fn lower_open_storylets(&mut self, mac: &MacroNode) -> ValueId {
-        if let Some(arg) = mac.args.first() {
-            // Filter predicate provided (e.g. `where its tags contains "tag"`)
-            let filter = self.lower_expr(arg);
-            let ty = self.fb.fresh_var();
-            self.fb
-                .system_call("Harlowe.Engine", "open_storylets", &[filter], ty)
-        } else {
-            let ty = self.fb.fresh_var();
-            self.fb
-                .system_call("Harlowe.Engine", "open_storylets", &[], ty)
-        }
-    }
 
     /// `(storylet: when expr)` — marks this passage as a storylet.
     ///
@@ -2141,31 +1948,6 @@ impl TranslateCtx {
         } else {
             self.unhandled_macro(mac, "without a hook");
         }
-    }
-
-    // ── Input macros ───────────────────────────────────────────────
-
-    fn lower_input_macro(&mut self, mac: &MacroNode) {
-        let method = self.fb.const_string(&mac.name);
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        let mut call_args = vec![method];
-        call_args.extend(args);
-        self.fb
-            .system_call("Harlowe.Engine", "input_macro", &call_args, Type::Void);
-    }
-
-    /// `(cycling-link: [bind $var,] opt1, opt2, ...)` /
-    /// `(seq-link: [bind $var,] opt1, opt2, ...)` —
-    /// creates a link that cycles (or sequences) through a list of options,
-    /// optionally binding the current choice to a story variable.
-    fn lower_cycling_link(&mut self, mac: &MacroNode) {
-        let is_cycling = mac.name == "cyclinglink";
-        let cycling_val = self.fb.const_bool(is_cycling);
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        let mut call_args = vec![cycling_val];
-        call_args.extend(args);
-        self.fb
-            .system_call("Harlowe.Engine", "cycling_link", &call_args, Type::Void);
     }
 
     // ── HAL (Harlowe Audio Library) macros ─────────────────────────
@@ -2323,11 +2105,6 @@ impl TranslateCtx {
                         self.fb
                             .system_call("Harlowe.State", "current_visits", &[], ty)
                     }
-                    "time" => {
-                        let ty = self.fb.fresh_var();
-                        self.fb
-                            .system_call("Harlowe.State", "elapsed_time", &[], ty)
-                    }
                     "turns" => {
                         let ty = self.fb.fresh_var();
                         self.fb.system_call("Harlowe.State", "turns", &[], ty)
@@ -2347,8 +2124,7 @@ impl TranslateCtx {
             }
             ExprKind::ColorLiteral(color) => self.fb.const_string(color.as_str()),
             ExprKind::TimeLiteral(secs) => self.unhandled(format!(
-                "time literal ({secs} seconds): the runtime multiplies time arguments by 1000, \
-                 so a value in seconds would be scaled twice"
+                "time literal ({secs} seconds): it has no lowering"
             )),
             ExprKind::Ordinal(ord) => self.lower_ordinal(ord),
             ExprKind::Binary { op, left, right } => self.lower_binary(op, left, right),
@@ -2376,12 +2152,19 @@ impl TranslateCtx {
             ExprKind::Paren(inner) => self.lower_expr(inner),
             // Named hook selector `?name` → CSS selector string for querySelectorAll
             ExprKind::HookSelector(name) => {
-                let sel = format!("tw-hook[name='{name}']");
-                self.fb.const_string(sel.as_str())
+                if self.check_hook_name(name) {
+                    let sel = format!("tw-hook[name='{name}']");
+                    self.fb.const_string(sel.as_str())
+                } else {
+                    self.fb.const_null()
+                }
             }
-            // Spread: strip the wrapper and lower the inner expression.
-            // (for:) handles Spread explicitly before calling lower_expr.)
-            ExprKind::Spread(inner) => self.lower_expr(inner),
+            // `(for:)` handles its own spread argument without calling `lower_expr` on the
+            // wrapper. Anywhere else a spread must expand into separate arguments, which a
+            // value cannot do.
+            ExprKind::Spread(_) => {
+                self.unhandled("`...` spread outside a single `(for:)` argument")
+            }
             // Lambda in a context other than a collection op's first argument
             // (which `lower_predicate_collection_op` handles): `(item) => filter_expr`.
             ExprKind::Lambda { var, filter } => {
@@ -2448,6 +2231,12 @@ impl TranslateCtx {
         match op {
             BinaryOp::And => return self.lower_logical_and(left, right),
             BinaryOp::Or => return self.lower_logical_or(left, right),
+            BinaryOp::IsA | BinaryOp::IsNotA => {
+                return self.unhandled(
+                    "`is a` / `is not a`: Harlowe's right-hand side is a datatype value, which the \
+                     IR has no representation for",
+                );
+            }
             BinaryOp::Is | BinaryOp::IsNot => {
                 return self.unhandled(
                     "`is` / `is not`: Harlowe compares structurally (arrays, datamaps, datasets), \
@@ -2493,17 +2282,10 @@ impl TranslateCtx {
                     .system_call("Harlowe.Engine", "is_in", &[lhs, rhs], Type::Bool);
                 self.fb.not(is_in)
             }
-            BinaryOp::IsA => self
-                .fb
-                .system_call("Harlowe.Engine", "is_a", &[lhs, rhs], Type::Bool),
-            BinaryOp::IsNotA => {
-                let is_a = self
-                    .fb
-                    .system_call("Harlowe.Engine", "is_a", &[lhs, rhs], Type::Bool);
-                self.fb.not(is_a)
-            }
             BinaryOp::And
             | BinaryOp::Or
+            | BinaryOp::IsA
+            | BinaryOp::IsNotA
             | BinaryOp::Is
             | BinaryOp::IsNot
             | BinaryOp::Mul
@@ -2524,7 +2306,10 @@ impl TranslateCtx {
             ),
             UnaryOp::Neg => {
                 let zero = self.fb.const_float(0.0);
-                self.fb.sub(zero, val)
+                match self.fb.sub(zero, val) {
+                    Ok(v) => v,
+                    Err(e) => self.unhandled(e),
+                }
             }
         }
     }
@@ -2582,7 +2367,7 @@ impl TranslateCtx {
 
         // Collection ops whose first argument is a lambda.
         match name {
-            "find" | "somepass" | "allpass" | "nonepass" | "count" | "altered" | "sortedby" => {
+            "find" | "somepass" | "allpass" | "nonepass" | "sortedby" => {
                 if !RUNTIME_COLLECTION_OPS.contains(&name) {
                     return self.unhandled(format!(
                         "function call `({name}:)` (no matching `Collections` entry in the runtime)"
@@ -2619,7 +2404,7 @@ impl TranslateCtx {
                 .fb
                 .system_call("Harlowe.Engine", "dataset", &lowered_args, ty),
             "round" | "floor" | "ceil" | "abs" | "min" | "max" | "sqrt" | "sin" | "cos" | "tan"
-            | "log" | "log10" | "log2" | "exp" | "pow" | "sign" | "clamp" | "lerp" | "trunc" => {
+            | "log" | "log10" | "log2" | "exp" | "pow" | "sign" | "trunc" => {
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
@@ -2627,10 +2412,9 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "math", &call_args, ty)
             }
-            "upperfirst" | "lowerfirst" | "strreversed" | "stringreversed" | "trimmed"
-            | "words" | "strnth" | "stringnth" | "strrepeated" | "stringrepeated" | "strfind"
-            | "stringfind" | "strreplaced" | "stringreplaced" | "replaced" | "digitformat"
-            | "plural" => {
+            "strreversed" | "stringreversed" | "trimmed" | "words" | "strrepeated"
+            | "stringrepeated" | "strfind" | "stringfind" | "strreplaced" | "stringreplaced"
+            | "replaced" => {
                 if !RUNTIME_STR_OPS.contains(&name) {
                     return self.unhandled(format!(
                         "function call `({name}:)` (no matching `StringOps` entry in the runtime)"
@@ -2643,63 +2427,33 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "str_op", &call_args, ty)
             }
-            "sorted" | "reversed" | "rotated" | "shuffled" | "range" | "folded" | "interlaced"
-            | "repeated" | "joined" | "subarray" | "substring" | "lowercase" | "uppercase"
-            | "datanames" | "datavalues" | "dataentries" | "unique" | "rotatedto"
-            | "permutations" | "pass" | "split" | "splitted" | "dmnames" | "dmvalues"
-            | "dmentries" | "dmaltered" | "datamapaltered" => {
-                // Normalize aliases to the canonical names that Collections exports.
-                let canonical = match name {
-                    "dmnames" => "datanames",
-                    "dmvalues" => "datavalues",
-                    "dmentries" => "dataentries",
-                    other => other,
-                };
-                if !RUNTIME_COLLECTION_OPS.contains(&canonical) {
+            "sorted" | "reversed" | "shuffled" | "range" | "folded" | "interlaced" | "repeated"
+            | "joined" | "subarray" | "substring" | "lowercase" | "uppercase" | "unique" => {
+                if !RUNTIME_COLLECTION_OPS.contains(&name) {
                     return self.unhandled(format!(
                         "function call `({name}:)` (no matching `Collections` entry in the runtime)"
                     ));
                 }
-                let n = self.fb.const_string(canonical);
+                let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "collection_op", &call_args, ty)
             }
-            "openstorylets" | "storyletsof" => {
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.Engine", "open_storylets", &lowered_args, ty)
-            }
-            "savedgames" => {
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.Engine", "saved_games", &lowered_args, ty)
-            }
             "passage" => {
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "current_passage", &lowered_args, ty)
             }
-            "visits" | "turns" | "time" | "history" => {
+            "history" if lowered_args.is_empty() => {
                 let n = self.fb.const_string(name);
                 let ty = self.fb.fresh_var();
                 self.fb.system_call("Harlowe.Engine", "meta", &[n], ty)
             }
-            "rgb" | "rgba" | "hsl" | "hsla" | "lch" | "lcha" | "complement" | "mix" => {
-                if !RUNTIME_COLOR_OPS.contains(&name) {
-                    return self.unhandled(format!(
-                        "function call `({name}:)` (no matching `Colors` entry in the runtime)"
-                    ));
-                }
-                let n = self.fb.const_string(name);
-                let mut call_args = vec![n];
-                call_args.extend(lowered_args);
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.Engine", "color_op", &call_args, ty)
-            }
+            "history" => self.unhandled(
+                "function call `(history:)` with a lambda (the runtime ignores arguments)",
+            ),
             "macro" | "output" | "outputdata" => self.unhandled("custom macros have no lowering"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
@@ -2712,9 +2466,6 @@ impl TranslateCtx {
                         | "opacity"
                         | "css"
                         | "transition"
-                        | "collapse"
-                        | "nobr"
-                        | "hidden"
                 ) {
                     return self.unhandled(format!(
                         "changer value `({name}:)` (the runtime does not recognise this normalised name)"
@@ -2962,6 +2713,53 @@ You are at the plaza
         }
     }
 
+    /// Macros whose runtime behaviour is not Harlowe's are refused at translate time, in
+    /// statement position, value position and as expression calls, under every alias spelling.
+    #[test]
+    fn test_unfaithful_macros_are_refused() {
+        for src in [
+            "(box: \"=X=\")[x]",
+            "(float-box: \"=X=\", \"=Y=\")[x]",
+            "(floatbox: \"=X=\", \"=Y=\")[x]",
+            "(char-style: (text-colour: red))[x]",
+            "(line-style: (text-colour: red))[x]",
+            "(page-style: (text-colour: red))",
+            "(text-indent: 5)[x]",
+            "(verbatim:)[x]",
+            "(v6m:)[x]",
+            "(text-rotate: 5)[x]",
+            "(text-rotate-x: 5)[x]",
+            "(text-rotate-y: 5)[x]",
+            "(text-rotate-z: 5)[x]",
+            "(meter: bind $x, 10)",
+            "(scroll: ?a)",
+            "(animate: ?a, \"zoom\")",
+            "(rerun: ?a)",
+            "(checkbox: bind $x, \"y\")",
+            "(input-box: bind $x)",
+            "(inputbox: bind $x)",
+            "(set: $x to (nth: 1, 2, 3))",
+            "(print: (digit-format: \"#,###\", 1))",
+            "(print: (digitformat: \"#,###\", 1))",
+            "(print: (plural: 1, \"a\"))",
+            "(print: (metadata:))",
+            "(print: (current-date:))",
+            "(print: (currentdate:))",
+            "(print: (current-time:))",
+            "(print: (weekday:))",
+            "(print: (monthname:))",
+            "(print: (yearday:))",
+            "(current-time:)",
+            "(set: $x to (print: (sorted: ...$a)))",
+        ] {
+            let ast = parser::parse(src);
+            assert!(
+                translate_passage("t", &ast, src).is_err(),
+                "expected a hard error for {src}"
+            );
+        }
+    }
+
     #[test]
     fn test_it_in_set_reads_target_variable() {
         use reincarnate_core::ir::inst::Op;
@@ -2987,10 +2785,10 @@ You are at the plaza
     #[test]
     fn test_lambda_in_find_builds_callback() {
         use reincarnate_core::ir::inst::Op;
-        // (find: each _x where _x > 5, ...$arr) should produce:
+        // (find: each _x where _x > 5, 3, 7, 9) should produce:
         // - a lambda callback with an untyped item param
         // - a collection_op("find", ...) syscall in the main func
-        let ast = parser::parse("(set: $found to (find: each _x where _x > 5, ...$arr))");
+        let ast = parser::parse("(set: $found to (find: each _x where _x > 5, 3, 7, 9))");
         let result = translate_passage("test_lambda_find", &ast, "").unwrap();
         // Exactly one callback: the lambda predicate
         assert_eq!(

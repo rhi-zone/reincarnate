@@ -460,7 +460,10 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(b')') {
                 self.pos += 1;
             } else {
-                self.error(Span::new(saved, self.pos), format!("unclosed macro '({name}:'"));
+                self.error(
+                    Span::new(saved, self.pos),
+                    format!("unclosed macro '({name}:'"),
+                );
             }
 
             // Parse hook — else-if/else always expect a hook
