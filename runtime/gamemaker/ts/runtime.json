@@ -1044,6 +1044,12 @@
       ],
       "returns": "number"
     },
+    "game_end": {
+      "params": [
+        "number"
+      ],
+      "returns": "void"
+    },
     "gamepad_get_description": {
       "params": [
         "number"
@@ -1999,7 +2005,8 @@
         "withInstances",
         "getInstances",
         "getInstancesOf",
-        "math_get_epsilon"
+        "math_get_epsilon",
+        "game_end"
       ],
       "path": "gamemaker/runtime",
       "stateful": true

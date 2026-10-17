@@ -17,6 +17,8 @@ import { deviceConnected, deviceDescription, deviceCount } from "../shared/platf
 import { DrawState } from "./draw";
 import { Colors, HAligns, VAligns } from "./color";
 import { StorageState } from "./storage";
+import { AsyncState, ASYNC_EVENT_HANDLERS } from "./async";
+import type { GameHost } from "./host";
 import { SINGLE_PRECISION_BUILTINS } from "./constants";
 import { GMLObject, __baseproto } from "./object";
 
@@ -30,7 +32,11 @@ export { Colors, HAligns, VAligns };
 
 // HANDWRITTEN
 export class GameRuntime {
+  /** Services the embedder supplied to this instance. */
+  readonly host: GameHost;
+
   // Sub-state containers
+  _async = new AsyncState();
   _draw = new DrawState();
   _storage = new StorageState();
   _persistence = new PersistenceState();
@@ -77,8 +83,8 @@ export class GameRuntime {
 
   /**
    * GML built-in global `async_load` — holds a DS Map handle during asynchronous
-   * events and an invalid handle (-1) at all other times. No asynchronous event
-   * is ever dispatched, so it is always -1.
+   * events and an invalid handle (-1) at all other times
+   * (manual: Builtin Global Variables / async_load).
    */
   async_load = -1;
   roomVariables: GMLObject[] = [];
@@ -91,7 +97,8 @@ export class GameRuntime {
   // (with(global), instance_destroy(global), etc.).
   global: GMLObject = Object.assign(new GMLObject(), { _rt: this });
 
-  constructor() {
+  constructor(host: GameHost = {}) {
+    this.host = host;
     // The manual states no initial value for the builtin globals `score`, `lives` and
     // `health`, so reading one is an error.
     for (const name of ["score", "lives", "health"]) {
@@ -124,7 +131,7 @@ export class GameRuntime {
   ini_open(path: string): void {
     if (this._storage.iniPath !== "") throw new Error(`ini_open: "${this._storage.iniPath}" is still open and closing it implicitly is not implemented`);
     this._storage.iniPath = path;
-    const _iniBytes = fetchPersistence(this._persistence, "__gml_fs_" + this._storage.gameName + "_" + path);
+    const _iniBytes = this._readFile(path);
     this.ini_open_from_string(_iniBytes ? new TextDecoder().decode(_iniBytes) : null);
   }
 
@@ -197,10 +204,88 @@ export class GameRuntime {
       }
       result += "\n";
     }
-    storePersistence(this._persistence, "__gml_fs_" + this._storage.gameName + "_" + this._storage.iniPath, new TextEncoder().encode(result));
+    this._writeFile(this._storage.iniPath, new TextEncoder().encode(result));
     this._storage.iniPath = "";
     this._storage.iniContents = {};
     return result;
+  }
+
+  // ---- Asynchronous events and game end ----
+
+  /**
+   * Raise the asynchronous event `eventType` (one of the numeric event ids of the manual's
+   * "Async Event Constants" table) with the DS map `map` as its `async_load`: the runtime
+   * side of the extension API call `CreateAsyncEventWithDSMap(map, event)`. The event waits
+   * in this instance's queue until `processAsyncEvents`; the queue owns `map` from here on
+   * and destroys it after the event ran.
+   */
+  createAsyncEventWithDSMap(map: number, eventType: number): void {
+    if (!ASYNC_EVENT_HANDLERS.has(eventType)) {
+      throw new Error(`createAsyncEventWithDSMap: ${eventType} is not an asynchronous event type with an event handler`);
+    }
+    this._map(map);
+    this._async.pending.push({ map, eventType });
+  }
+
+  /**
+   * Dispatch the queued asynchronous events, oldest first. Events raised while this runs wait
+   * for the next call.
+   *
+   * UNVERIFIED (TODO.md, "Asynchronous events"): the manual does not say where in the step
+   * the queue is processed or whether events raised during processing run in the same pass.
+   * The step loop that calls this does not exist yet.
+   */
+  processAsyncEvents(): void {
+    const count = this._async.pending.length;
+    for (let i = 0; i < count; i++) {
+      const event = this._async.pending.shift()!;
+      this._performAsyncEvent(event.eventType, event.map);
+    }
+  }
+
+  /**
+   * Run the asynchronous event `eventType` now, for every instance. Manual (Async Events):
+   * the events "are fired for all instances that have them", and `async_load` points to
+   * the DS map only during the event, the map being "created at the start of the event, then
+   * deleted again at the end". `async_load` is restored to its previous value afterwards,
+   * which is -1 unless this runs inside another asynchronous event (UNVERIFIED for nesting).
+   */
+  private _performAsyncEvent(eventType: number, map: number): void {
+    const handler = ASYNC_EVENT_HANDLERS.get(eventType);
+    if (handler === undefined) throw new Error(`asynchronous event type ${eventType} has no event handler`);
+    const previous = this.async_load;
+    this.async_load = map;
+    try {
+      for (const instance of this.getInstances()) {
+        (instance as unknown as Record<string, () => void>)[handler]!();
+      }
+    } finally {
+      this._dsMaps.delete(map);
+      this.async_load = previous;
+    }
+  }
+
+  /**
+   * GML `game_end(return_code)`. Manual: "This will not happen instantaneously, but rather at
+   * the end of the current step", where the Game End event is triggered. This records the
+   * request; `processGameEnd` is what runs at the end of the step. A second call keeps the
+   * first call's return code (UNVERIFIED: the manual is silent on repeated calls).
+   */
+  game_end(returnCode: number = 0): void {
+    if (this._async.gameEndCode === null) this._async.gameEndCode = returnCode;
+  }
+
+  /**
+   * To be called at the end of each step by the step loop (which does not exist yet). If
+   * `game_end` was called, runs the Game End event of every instance once and returns the
+   * return code the embedder should end the application with; otherwise returns null.
+   */
+  processGameEnd(): number | null {
+    const code = this._async.gameEndCode;
+    if (code === null || this._async.gameEndPerformed) return null;
+    this._async.gameEndPerformed = true;
+    for (const instance of this.getInstances()) instance.gameend();
+    return code;
   }
 
   // ---- Global variable API ----
@@ -560,7 +645,18 @@ export class GameRuntime {
   }
 
   // ---- File API (persistence-backed text file simulation) ----
+  // The manual's "The File System" page: there are two file areas, the file bundle (read-only)
+  // and the save area (read/write; here the persistence layer). A read checks the save area
+  // first and then the bundle; a write only ever goes to the save area.
   private _fileKey(path: string): string { return `gml_file:${path}`; }
+  /** The bytes of `path` as a read sees it (save area, then bundle), or null if neither has it. */
+  private _readFile(path: string): Uint8Array | null {
+    return fetchPersistence(this._persistence, this._fileKey(path)) ?? this.host.bundle?.read(path) ?? null;
+  }
+  /** Write `data` to `path` in the save area. */
+  private _writeFile(path: string, data: Uint8Array): void {
+    storePersistence(this._persistence, this._fileKey(path), data);
+  }
   file_text_write_string(file: number, str: string): void {
     this._textFile("file_text_write_string", file, 'w').content += str;
   }
@@ -570,12 +666,12 @@ export class GameRuntime {
   file_text_close(file: number): void {
     const f = this._need(this._textFiles, "textFiles", file);
     if (f.mode === 'w') {
-      storePersistence(this._persistence, this._fileKey(f.path), new TextEncoder().encode(f.content));
+      this._writeFile(f.path, new TextEncoder().encode(f.content));
     }
     this._textFiles.delete(file);
   }
   file_exists(path: string): boolean {
-    return fetchPersistence(this._persistence, this._fileKey(path)) !== null;
+    return this._readFile(path) !== null;
   }
 
   // ---- DS extras ----
@@ -608,7 +704,7 @@ export class GameRuntime {
   }
   // ---- File extras ----
   file_text_open_read(path: string): number {
-    const _fileBytes = fetchPersistence(this._persistence, this._fileKey(path));
+    const _fileBytes = this._readFile(path);
     if (!_fileBytes) return -1;
     const id = this._nextTextFileId++;
     this._textFiles.set(id, { path, content: new TextDecoder().decode(_fileBytes), pos: 0, mode: 'r' });
@@ -618,6 +714,7 @@ export class GameRuntime {
     const f = this._need(this._textFiles, "textFiles", file); return f.pos >= f.content.length;
   }
   file_delete(path: string): boolean {
+    // Only the save area is writable: a file that exists only in the bundle cannot be deleted.
     const key = this._fileKey(path);
     const existed = fetchPersistence(this._persistence, key) !== null;
     removePersistence(this._persistence, key);
@@ -641,7 +738,7 @@ export class GameRuntime {
     return btoa(binary);
   }
   buffer_load(filename: string): number {
-    const data = fetchPersistence(this._persistence, this._fileKey(filename));
+    const data = this._readFile(filename);
     if (!data) return -1;
     const id = this._nextBufferId++;
     this._buffers.set(id, { data: data.slice(), pos: 0, kind: 1, align: 1 });
@@ -649,7 +746,7 @@ export class GameRuntime {
   }
   buffer_save(buf: number, filename: string): void {
     const b = this._buffer(buf);
-    storePersistence(this._persistence, this._fileKey(filename), b.data.slice());
+    this._writeFile(filename, b.data.slice());
   }
   // ---- String extras ----
   string_byte_length(str: string): number { return new TextEncoder().encode(str).length; }
@@ -668,7 +765,7 @@ export class GameRuntime {
     return id;
   }
   file_text_open_append(path: string): number {
-    const _existingBytes = fetchPersistence(this._persistence, this._fileKey(path));
+    const _existingBytes = this._readFile(path);
     const existing = _existingBytes ? new TextDecoder().decode(_existingBytes) : "";
     const id = this._nextTextFileId++;
     this._textFiles.set(id, { path, content: existing, pos: existing.length, mode: 'w' });
@@ -977,11 +1074,11 @@ export class GameRuntime {
   buffer_save_ext(buf: number, fname: string, offset: number, size: number): void {
     const b = this._buffer(buf);
     const slice = size > 0 ? b.data.slice(offset, offset + size) : b.data.slice(offset);
-    storePersistence(this._persistence, this._fileKey(fname), slice);
+    this._writeFile(fname, slice);
   }
   buffer_load_ext(buf: number, fname: string, offset: number): void {
     const b = this._buffer(buf);
-    const src = fetchPersistence(this._persistence, this._fileKey(fname));
+    const src = this._readFile(fname);
     if (!src) throw new Error(`buffer_load_ext: no saved file "${fname}"`);
     if (offset + src.length > b.data.length) this._bufferGrow(b, offset + src.length);
     b.data.set(src, offset);
@@ -1038,6 +1135,6 @@ export class GameRuntime {
 // ---- Factory function ----
 
 // HANDWRITTEN
-export function createGameRuntime(): GameRuntime {
-  return new GameRuntime();
+export function createGameRuntime(host: GameHost = {}): GameRuntime {
+  return new GameRuntime(host);
 }

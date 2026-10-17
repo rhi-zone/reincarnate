@@ -123,6 +123,7 @@ static STATEFUL_RUNTIME_NAMES: &[&str] = &[
     "file_text_readln",
     "file_text_write_string",
     "file_text_writeln",
+    "game_end",
     "gamepad_get_description",
     "gamepad_get_device_count",
     "gamepad_is_connected",

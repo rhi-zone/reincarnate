@@ -11,6 +11,7 @@
 
 import type { GameRuntime } from "./runtime";
 import { noop } from "./constants";
+import { ASYNC_EVENT_HANDLERS } from "./async";
 
 const __baseproto = Object.getPrototypeOf(class {});
 
@@ -127,6 +128,7 @@ export class GMLObject {
   mouseleave(): void {}
   roomstart(): void {}
   roomend(): void {}
+  gameend(): void {}
 
   // Event stubs — overridden by subclasses
   beginstep(): void {}
@@ -170,6 +172,10 @@ for (let i = 0; i < 8; i++) {
 // User event stubs
 for (let i = 0; i < 16; i++) {
   proto["user" + i] = noop;
+}
+// Asynchronous event stubs
+for (const handler of ASYNC_EVENT_HANDLERS.values()) {
+  proto[handler] = noop;
 }
 // Draw variant stubs
 for (const ev of ["drawbegin", "drawend", "drawguibegin", "drawguiend", "drawpre", "drawpost", "drawresize"]) {

@@ -9,6 +9,5 @@
 export class StorageState {
   iniPath = "";
   iniContents: Record<string, Record<string, string>> = {};
-  gameName = "";
 }
 
