@@ -39,30 +39,6 @@ fn build_class_type_ids(module_types: &PrimaryMap<TypeId, TypeDecl>) -> HashMap<
         .collect()
 }
 
-/// Map raw GML object names (indexed by OBJT index) to their disambiguated
-/// TypeScript class identifiers.  When two objects share the same sanitized
-/// name (e.g. two `TOTCLeaderboard` entries in the OBJT chunk), both indexes
-/// resolve to the first object's ts_name rather than the raw name that no
-/// longer matches any exported identifier.
-///
-/// For non-GML modules `object_names` is empty and an empty vec is returned.
-pub(super) fn resolve_object_ts_names(
-    object_names: &[String],
-    class_names: &HashMap<String, String>,
-) -> Vec<String> {
-    object_names
-        .iter()
-        .map(|name| {
-            // GML frontend always places objects in the "objects" namespace.
-            let qualified = format!("objects::{name}");
-            class_names
-                .get(&qualified)
-                .cloned()
-                .unwrap_or_else(|| name.clone())
-        })
-        .collect()
-}
-
 pub(crate) struct ClassGroup {
     pub(crate) class_def: ClassDef,
     pub(crate) fields: Vec<FieldDef>,
@@ -153,14 +129,6 @@ pub(super) fn emit_functions(
     let stateful_names = crate::lower::collect_stateful_runtime_names(module);
     let closure_bodies =
         compile_closures(&closure_fids, module, effective_lowering_ref, engine, debug)?;
-    let object_ts_names = resolve_object_ts_names(&module.object_names, class_names);
-    let name_map: HashMap<String, String> = module
-        .object_names
-        .iter()
-        .zip(object_ts_names.iter())
-        .filter(|(raw, ts)| raw != ts)
-        .map(|(raw, ts)| (raw.clone(), ts.clone()))
-        .collect();
     for id in all_ids {
         if module.functions[id].method_kind != MethodKind::Closure {
             let func_name = module.name_table.func_name(id).to_string();
@@ -173,12 +141,10 @@ pub(super) fn emit_functions(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &object_ts_names,
                 &closure_bodies,
                 stateful_system_aliases,
                 &stateful_names,
                 runtime_config,
-                &name_map,
                 debug,
                 out,
             )?;
@@ -200,12 +166,10 @@ pub(super) fn emit_function(
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     stateful_system_aliases: &BTreeMap<String, String>,
     stateful_names: &std::collections::BTreeSet<String>,
     runtime_config: Option<&RuntimeConfig>,
-    name_map: &HashMap<String, String>,
     debug: &DebugConfig,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -235,11 +199,9 @@ pub(super) fn emit_function(
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
-            object_names,
             closure_bodies,
             None,
-            name_map,
-        ),
+        )?,
         EngineKind::Flash => {
             let class_type_ids = build_class_type_ids(module_types);
             let rewrite_ctx = crate::rewrites::flash::FlashRewriteCtx {
@@ -579,14 +541,6 @@ pub(super) fn emit_class(
         engine,
         debug,
     )?;
-    let object_ts_names = resolve_object_ts_names(&module.object_names, class_names);
-    let name_map: HashMap<String, String> = module
-        .object_names
-        .iter()
-        .zip(object_ts_names.iter())
-        .filter(|(raw, ts)| raw != ts)
-        .map(|(raw, ts)| (raw.clone(), ts.clone()))
-        .collect();
 
     // Detect getter overrides without matching setter overrides (TS2540 fix).
     // Flash-specific: relies on `get_`/`set_` naming convention.
@@ -630,8 +584,6 @@ pub(super) fn emit_class(
             &stateful_names,
             effective_lowering_class_ref,
             engine,
-            &object_ts_names,
-            &name_map,
             debug,
             out,
         )?;
@@ -840,8 +792,6 @@ fn emit_class_method(
     stateful_names: &std::collections::BTreeSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
-    object_names: &[String],
-    name_map: &HashMap<String, String>,
     debug: &DebugConfig,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -909,11 +859,9 @@ fn emit_class_method(
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
-            object_names,
             closure_bodies,
             Some(&raw_name),
-            name_map,
-        ),
+        )?,
         EngineKind::Flash => {
             let is_constructor = matches!(func.method_kind, MethodKind::Constructor);
             let is_static_method = matches!(func.method_kind, MethodKind::Static);

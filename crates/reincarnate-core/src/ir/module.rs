@@ -440,15 +440,6 @@ pub struct Module {
     /// Not serialised — rebuilt by `register_core_builtins` on every run.
     #[serde(skip)]
     pub core_builtin_fids: HashSet<FuncId>,
-    /// Room creation code: maps room index → function name.
-    /// Populated by frontends so the scaffold can wire up per-room init functions.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub room_creation_code: BTreeMap<usize, String>,
-    /// Object names indexed by object ID. Contains PascalCase names matching
-    /// the emitted class names. Used by backend rewrites to resolve integer
-    /// object indices to class-based `ObjName.instances[0]` accesses.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub object_names: Vec<String>,
     /// Passage names: original display name → sanitized function name.
     /// Populated by the Twine frontend so the scaffold can build a passage
     /// registry mapping names to callable functions.
@@ -648,8 +639,6 @@ impl Module {
             external_function_sigs: BTreeMap::new(),
             runtime_registry: HashMap::new(),
             core_builtin_fids: HashSet::new(),
-            room_creation_code: BTreeMap::new(),
-            object_names: Vec::new(),
             passage_names: BTreeMap::new(),
             passage_tags: BTreeMap::new(),
             passage_sources: BTreeMap::new(),

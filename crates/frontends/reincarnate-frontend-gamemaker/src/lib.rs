@@ -5,7 +5,7 @@ mod runtime_bodies;
 mod stateful_funs;
 mod translate;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -292,33 +292,6 @@ impl Frontend for GameMakerFrontend {
             eprintln!("[gamemaker] translated {glob_count} global init scripts");
         }
 
-        // Translate room creation code.
-        let (room_count, room_creation_code) = translate_room_creation(
-            &dw,
-            code,
-            &function_names,
-            &asset_ref_names,
-            &variables,
-            &func_ref_map,
-            &vari_ref_map,
-            &code_locals_map,
-            &string_table,
-            &mut mb,
-            &obj_names,
-            &script_names,
-            &gms23_constructor_names,
-            bc_version,
-            &combined_registry,
-            &user_func_registry,
-            &user_func_names,
-            &rt_ty,
-            &input.source,
-        )?;
-        if room_count > 0 {
-            eprintln!("[gamemaker] translated {room_count} room creation scripts");
-        }
-        mb.set_room_creation_code(room_creation_code);
-
         // Translate unreplaced function stubs.
         //
         // Some functions in the FUNC chunk have no corresponding SCPT entry
@@ -445,9 +418,6 @@ impl Frontend for GameMakerFrontend {
             eprintln!("[gamemaker] extracted {} assets", assets.assets.len());
         }
 
-        // Populate object names for backend rewrite resolution (int → class name).
-        mb.set_object_names(obj_names.to_vec());
-
         let mut module = mb.build();
 
         // Register backend-primitive stubs that IR bodies delegate to.
@@ -475,7 +445,7 @@ impl Frontend for GameMakerFrontend {
 ///
 /// Called after every `mb.intern_type("GMLObject")` site.  The guard prevents
 /// duplicate entries when the same `mb` is reused across multiple translation
-/// functions (`translate_scripts`, `translate_global_inits`, `translate_room_creation`).
+/// functions (`translate_scripts`, `translate_global_inits`).
 ///
 /// Note: `mb.has_struct("GMLObject")` would return `true` even when the TypeDecl
 /// is empty (name is registered by `intern_type` before fields are written).
@@ -1014,129 +984,6 @@ fn translate_global_inits(
         count += 1;
     }
     Ok(count)
-}
-
-/// Translate room creation code from ROOM chunk.
-///
-/// Returns `(count, room_creation_code)` where `room_creation_code` maps
-/// room index → function name for rooms that have creation code.
-#[allow(clippy::too_many_arguments)]
-fn translate_room_creation(
-    dw: &DataWin,
-    code: &datawin::chunks::code::Code,
-    function_names: &HashMap<u32, String>,
-    asset_ref_names: &HashMap<u32, String>,
-    variables: &[(String, i32)],
-    func_ref_map: &HashMap<usize, usize>,
-    vari_ref_map: &HashMap<usize, usize>,
-    code_locals_map: &HashMap<String, &datawin::chunks::func::CodeLocals>,
-    string_table: &[String],
-    mb: &mut ModuleBuilder,
-    obj_names: &[String],
-    script_names: &HashSet<String>,
-    gms23_constructor_names: &HashSet<String>,
-    bc_version: datawin::BytecodeVersion,
-    registry: &HashMap<String, FuncId>,
-    user_func_registry: &HashMap<String, FuncId>,
-    user_func_names: &HashSet<String>,
-    rt_ty: &Type,
-    source: &Path,
-) -> Result<(usize, BTreeMap<usize, String>), CoreError> {
-    // A game without a ROOM chunk has no rooms, hence no room creation code
-    // (the same rule `assets.rs` applies).
-    if !dw.has_chunk(b"ROOM") {
-        return Ok((0, BTreeMap::new()));
-    }
-    let room = dw
-        .room()
-        .map_err(|e| parse_failure(source, format!("ROOM: {e}")))?;
-
-    // Pre-intern ClassRef TypeIds for all object names.
-    let classref_types = intern_classref_types(mb, obj_names, source)?;
-
-    // Pre-intern Instance TypeIds for all object names so translators can type
-    // self/with-body parameters as Type::Instance(TypeId).
-    let mut instance_types: HashMap<String, TypeId> = obj_names
-        .iter()
-        .map(|name| (name.clone(), mb.intern_type(name)))
-        .collect();
-    let gml_object_id = mb.intern_type("GMLObject");
-    ensure_gml_object_struct(mb);
-    instance_types.insert("GMLObject".to_string(), gml_object_id);
-
-    let mut count = 0;
-    let mut creation_code_map = BTreeMap::new();
-    for (room_idx, room_entry) in room.rooms.iter().enumerate() {
-        if room_entry.creation_code_id < 0 {
-            continue;
-        }
-        let code_idx = room_entry.creation_code_id as usize;
-        let room_name = resolve_name(dw, room_entry.name, source, "room name")?;
-        let code_entry = code.entries.get(code_idx).ok_or_else(|| {
-            translate_err(
-                source,
-                format!(
-                    "room {room_name}: creation code references CODE entry {code_idx}, but CODE has {} entries",
-                    code.entries.len()
-                ),
-            )
-        })?;
-        let bytecode = code.entry_bytecode(code_idx, dw.data()).ok_or_else(|| {
-            translate_err(
-                source,
-                format!("room {room_name}: CODE entry {code_idx} lies outside the file"),
-            )
-        })?;
-        let code_name = resolve_name(dw, code_entry.name, source, "CODE entry name")?;
-        let func_name = format!("room{room_name}Create");
-        let locals = code_locals_map.get(&code_name).copied();
-        let local_names = resolve_local_names(locals, dw.data())
-            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
-
-        let ctx = TranslateCtx {
-            function_names,
-            asset_ref_names,
-            variables,
-            func_ref_map,
-            vari_ref_map,
-            bytecode_offset: code_entry.bytecode_offset,
-            local_names: &local_names,
-            string_table,
-            has_self: false,
-            has_other: false,
-            arg_count: code_entry.args_count & 0x7FFF,
-            obj_names,
-            class_name: None,
-            self_object_index: None,
-            ancestor_indices: HashSet::new(),
-            script_names,
-            gms23_constructor_names,
-            is_event_handler: false,
-            is_with_body: false,
-            bytecode_version: bc_version,
-            classref_types: &classref_types,
-            instance_types: &instance_types,
-            gml_object_type_id: gml_object_id,
-            registry,
-            user_func_names,
-            rt_ty: rt_ty.clone(),
-            stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
-        };
-
-        let (func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
-            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
-        mb.add_function(func);
-        for extra in extra_funcs {
-            if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra);
-            } else {
-                mb.add_function(extra);
-            }
-        }
-        creation_code_map.insert(room_idx, func_name);
-        count += 1;
-    }
-    Ok((count, creation_code_map))
 }
 
 fn parse_failure(source: &Path, message: String) -> CoreError {

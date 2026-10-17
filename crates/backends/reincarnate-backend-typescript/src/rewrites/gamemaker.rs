@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::value::Constant;
 use reincarnate_core::ir::{ExternalImport, Type, ValueId};
 
@@ -43,44 +44,36 @@ fn strip_int_coerce(expr: JsExpr) -> JsExpr {
     }
 }
 
-/// After stripping an `int()` coerce, resolve a constant integer class index
-/// to the class constructor (`JsExpr::Var(obj_name)`). GMLObject instance
-/// references and already-resolved names pass through unchanged.
-fn resolve_instance_target(expr: JsExpr, object_names: &[String]) -> JsExpr {
-    if let JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(idx)) = expr {
-        if idx >= 0 {
-            if let Some(obj_name) = object_names.get(idx as usize) {
-                return JsExpr::Var(obj_name.clone());
-            }
+/// Refuse a constant non-negative integer object index. Resolving it to a class
+/// needs a GML object name table, which the IR does not carry. Negative
+/// constants and non-constant targets pass through unchanged.
+fn resolve_instance_target(expr: JsExpr) -> Result<JsExpr, CoreError> {
+    if let JsExpr::Literal(Constant::Int(idx)) = &expr {
+        if *idx >= 0 {
+            return Err(unresolved_object_index(*idx));
         }
     }
-    expr
+    Ok(expr)
+}
+
+fn unresolved_object_index(idx: i64) -> CoreError {
+    CoreError::Project(format!(
+        "GameMaker instance access with constant object index {idx}: \
+         the IR carries no object name table to resolve it to a class"
+    ))
 }
 
 /// Try to build `ObjName.instances[0]!` for a constant object reference.
 ///
-/// Returns `Some(instances_0_expr)` when `expr` is:
-/// - A string literal naming an object class, OR
-/// - A constant integer class index resolvable via `object_names`.
+/// Returns `Some(instances_0_expr)` when `expr` is a string literal naming an
+/// object class.
 ///
-/// Returns `None` for dynamic references (variables, non-integer constants,
-/// out-of-range indices) — these must fall back to `getInstanceField`.
-fn get_instances_0(
-    expr: &JsExpr,
-    object_names: &[String],
-    name_map: &HashMap<String, String>,
-) -> Option<JsExpr> {
+/// Returns `None` for dynamic references (variables, non-string constants);
+/// the caller then refuses constant integer indices and otherwise falls back
+/// to `getInstanceField`.
+fn get_instances_0(expr: &JsExpr) -> Option<JsExpr> {
     match expr {
-        JsExpr::Literal(Constant::String(s)) => {
-            let ts_name = name_map
-                .get(s.as_str())
-                .cloned()
-                .unwrap_or_else(|| s.clone());
-            Some(instances_0(ts_name))
-        }
-        JsExpr::Literal(Constant::Int(idx)) if *idx >= 0 => object_names
-            .get(*idx as usize)
-            .map(|name| instances_0(name.clone())),
+        JsExpr::Literal(Constant::String(s)) => Some(instances_0(s.clone())),
         _ => None,
     }
 }
@@ -126,35 +119,30 @@ fn stateful_dotted_system_method(callee: &JsExpr) -> Option<(&str, &str)> {
 /// `super.eventName()`.  Pass `None` for free functions.
 pub fn rewrite_gamemaker_function(
     mut func: JsFunction,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-    name_map: &HashMap<String, String>,
-) -> JsFunction {
+) -> Result<JsFunction, CoreError> {
     rewrite_stmts(
         &mut func.body,
-        object_names,
         closure_bodies,
         event_name,
-        name_map,
-    );
-    func
+    )?;
+    Ok(func)
 }
 
 fn rewrite_stmts(
     stmts: &mut Vec<JsStmt>,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-    name_map: &HashMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     for stmt in stmts.iter_mut() {
-        rewrite_stmt(stmt, object_names, closure_bodies, event_name, name_map);
+        rewrite_stmt(stmt, closure_bodies, event_name)?;
     }
     // Remove no-op expression statements produced by GML internal function rewrites:
     //   @@Global@@() → global; (standalone call is a no-op)
     //   @@Other@@()  → other;  (standalone call is a no-op)
     stmts.retain(|s| !is_gml_noop_stmt(s));
+    Ok(())
 }
 
 /// Returns true for expression-statement no-ops introduced by rewriting GML
@@ -192,20 +180,18 @@ fn is_gml_noop_stmt(stmt: &JsStmt) -> bool {
 
 fn rewrite_stmt(
     stmt: &mut JsStmt,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-    name_map: &HashMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     match stmt {
         JsStmt::VarDecl { init, .. } => {
             if let Some(expr) = init {
-                rewrite_expr(expr, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(expr, closure_bodies, event_name)?;
             }
         }
         JsStmt::Assign { target, value } => {
-            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(target, closure_bodies, event_name)?;
+            rewrite_expr(value, closure_bodies, event_name)?;
             // GML auto-creates arrays on first indexed write; TypeScript requires
             // explicit initialization.  When the target is `this.field[i]`, wrap
             // the collection as `(this.field ??= [])` so the field is initialized
@@ -213,15 +199,15 @@ fn rewrite_stmt(
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::CompoundAssign { target, value, .. } => {
-            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(target, closure_bodies, event_name)?;
+            rewrite_expr(value, closure_bodies, event_name)?;
             try_null_coalesce_self_array_collection(target);
         }
         JsStmt::Expr(e) => {
-            rewrite_expr(e, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(e, closure_bodies, event_name)?;
         }
         JsStmt::Return(Some(e)) => {
-            rewrite_expr(e, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(e, closure_bodies, event_name)?
         }
         JsStmt::Return(None) => {}
         JsStmt::If {
@@ -229,25 +215,21 @@ fn rewrite_stmt(
             then_body,
             else_body,
         } => {
-            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(cond, closure_bodies, event_name)?;
             rewrite_stmts(
                 then_body,
-                object_names,
                 closure_bodies,
                 event_name,
-                name_map,
-            );
+            )?;
             rewrite_stmts(
                 else_body,
-                object_names,
                 closure_bodies,
                 event_name,
-                name_map,
-            );
+            )?;
         }
         JsStmt::While { cond, body } => {
-            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
-            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(cond, closure_bodies, event_name)?;
+            rewrite_stmts(body, closure_bodies, event_name)?;
         }
         JsStmt::For {
             init,
@@ -255,38 +237,37 @@ fn rewrite_stmt(
             update,
             body,
         } => {
-            rewrite_stmts(init, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
-            rewrite_stmts(update, object_names, closure_bodies, event_name, name_map);
-            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(init, closure_bodies, event_name)?;
+            rewrite_expr(cond, closure_bodies, event_name)?;
+            rewrite_stmts(update, closure_bodies, event_name)?;
+            rewrite_stmts(body, closure_bodies, event_name)?;
         }
         JsStmt::Loop { body } => {
-            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
+            rewrite_stmts(body, closure_bodies, event_name)?;
         }
         JsStmt::ForOf { iterable, body, .. } => {
-            rewrite_expr(iterable, object_names, closure_bodies, event_name, name_map);
-            rewrite_stmts(body, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(iterable, closure_bodies, event_name)?;
+            rewrite_stmts(body, closure_bodies, event_name)?;
         }
-        JsStmt::Throw(e) => rewrite_expr(e, object_names, closure_bodies, event_name, name_map),
+        JsStmt::Throw(e) => rewrite_expr(e, closure_bodies, event_name)?,
         JsStmt::Switch {
             value,
             cases,
             default_body,
         } => {
-            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(value, closure_bodies, event_name)?;
             for (_, stmts) in cases {
-                rewrite_stmts(stmts, object_names, closure_bodies, event_name, name_map);
+                rewrite_stmts(stmts, closure_bodies, event_name)?;
             }
             rewrite_stmts(
                 default_body,
-                object_names,
                 closure_bodies,
                 event_name,
-                name_map,
-            );
+            )?;
         }
         JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
     }
+    Ok(())
 }
 
 /// If `target` is `this.field[i]`, wrap `collection` as `(this.field ??= [])`.
@@ -361,21 +342,9 @@ fn rt_call(method: &str, args: Vec<JsExpr>, in_class: bool) -> JsExpr {
 
 fn rewrite_expr(
     expr: &mut JsExpr,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-    name_map: &HashMap<String, String>,
-) {
-    // Rename raw GML object names to their disambiguated TypeScript identifiers.
-    if let JsExpr::Var(name) = expr {
-        if let Some(ts_name) = name_map.get(name.as_str()) {
-            if ts_name != name {
-                *name = ts_name.clone();
-                return;
-            }
-        }
-    }
-
+) -> Result<(), CoreError> {
     // Early-exit: rewrite GML internal built-in calls before child recursion.
     // These replace the whole expression so we handle arg recursion manually.
     //
@@ -406,25 +375,20 @@ fn rewrite_expr(
                             if let Some(JsExpr::Literal(Constant::String(ctor_name))) =
                                 closure_args.first()
                             {
-                                let class_name = name_map
-                                    .get(ctor_name.as_str())
-                                    .cloned()
-                                    .unwrap_or_else(|| ctor_name.clone());
+                                let class_name = ctor_name.clone();
                                 let mut new_args = ctor_args.to_vec();
                                 for arg in new_args.iter_mut() {
                                     rewrite_expr(
                                         arg,
-                                        object_names,
                                         closure_bodies,
                                         event_name,
-                                        name_map,
-                                    );
+                                    )?;
                                 }
                                 *expr = JsExpr::New {
                                     callee: Box::new(JsExpr::Var(class_name)),
                                     args: new_args,
                                 };
-                                return;
+                                return Ok(());
                             }
                         }
                     }
@@ -442,12 +406,12 @@ fn rewrite_expr(
                 // @@Global@@() → _rt.global  (or this._rt.global in class context)
                 "@@Global@@" if args.is_empty() => {
                     *expr = rt_field("global", event_name.is_some());
-                    return;
+                    return Ok(());
                 }
                 // @@Other@@() → _rt.other  (or this._rt.other in class context)
                 "@@Other@@" if args.is_empty() => {
                     *expr = rt_field("other", event_name.is_some());
-                    return;
+                    return Ok(());
                 }
                 // event_inherited() → super.eventName(args...)
                 // Collision events have an `other` param that must be forwarded.
@@ -462,23 +426,23 @@ fn rewrite_expr(
                             method: method.to_string(),
                             args: super_args,
                         };
-                        return;
+                        return Ok(());
                     }
                 }
                 // array_length(arr) → arr.length
                 "array_length" if args.len() == 1 => {
                     let mut arr = args.remove(0);
-                    rewrite_expr(&mut arr, object_names, closure_bodies, event_name, name_map);
+                    rewrite_expr(&mut arr, closure_bodies, event_name)?;
                     *expr = JsExpr::Field {
                         object: Box::new(arr),
                         field: "length".into(),
                     };
-                    return;
+                    return Ok(());
                 }
                 // array_push(arr, v0, v1, ...) → arr.push(v0, v1, ...)
                 "array_push" if !args.is_empty() => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                        rewrite_expr(arg, closure_bodies, event_name)?;
                     }
                     let mut args = std::mem::take(args);
                     let arr = args.remove(0);
@@ -489,12 +453,12 @@ fn rewrite_expr(
                         }),
                         args,
                     };
-                    return;
+                    return Ok(());
                 }
                 // show_debug_message(msg) → console.log(msg)
                 "show_debug_message" => {
                     for arg in args.iter_mut() {
-                        rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                        rewrite_expr(arg, closure_bodies, event_name)?;
                     }
                     *expr = JsExpr::Call {
                         callee: Box::new(JsExpr::Field {
@@ -503,7 +467,7 @@ fn rewrite_expr(
                         }),
                         args: std::mem::take(args),
                     };
-                    return;
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -515,18 +479,18 @@ fn rewrite_expr(
         match name.as_str() {
             "@@Global@@" => {
                 *expr = rt_field("global", event_name.is_some());
-                return;
+                return Ok(());
             }
             "@@Other@@" => {
                 *expr = rt_field("other", event_name.is_some());
-                return;
+                return Ok(());
             }
             _ => {}
         }
     }
 
     // Normal path: recurse into children first, then attempt SystemCall resolution.
-    rewrite_expr_children(expr, object_names, closure_bodies, event_name, name_map);
+    rewrite_expr_children(expr, closure_bodies, event_name)?;
 
     // Then, attempt to resolve SystemCall patterns (Flash/Twine) or GML plain-Call
     // patterns (Phase 2+: GML intrinsics are plain Op::Call with dotted names).
@@ -535,15 +499,13 @@ fn rewrite_expr(
             system,
             method,
             args,
-        } => try_rewrite_system_call(
+        } => rewrite_system_call(
             system,
             method,
             args,
-            object_names,
             closure_bodies,
-            name_map,
             event_name,
-        ),
+        )?,
         // Stateful-lowered GML runtime call:
         //   Call { callee: Field { object: _rt, field: "GameMaker.Instance.getField" }, args }
         // Split the dotted FuncId name and dispatch to the same native rewrite as
@@ -555,15 +517,13 @@ fn rewrite_expr(
         JsExpr::Call { callee, args } => match stateful_dotted_system_method(callee) {
             Some((system, method)) => {
                 let (system, method) = (system.to_string(), method.to_string());
-                try_rewrite_system_call(
+                rewrite_system_call(
                     &system,
                     &method,
                     args,
-                    object_names,
                     closure_bodies,
-                    name_map,
                     event_name,
-                )
+                )?
             }
             None => None,
         },
@@ -574,52 +534,49 @@ fn rewrite_expr(
         *expr = new_expr;
         // Re-recurse into the replacement's children so that SystemCalls
         // inside an inlined closure body (ArrowFunction) are also rewritten.
-        rewrite_expr_children(expr, object_names, closure_bodies, event_name, name_map);
+        rewrite_expr_children(expr, closure_bodies, event_name)?;
     }
+    Ok(())
 }
 
 fn rewrite_expr_children(
     expr: &mut JsExpr,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-    name_map: &HashMap<String, String>,
-) {
+) -> Result<(), CoreError> {
     match expr {
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LooseEq { lhs, rhs }
         | JsExpr::LooseNe { lhs, rhs } => {
-            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(lhs, closure_bodies, event_name)?;
+            rewrite_expr(rhs, closure_bodies, event_name)?;
         }
         JsExpr::LogicalOr { lhs, rhs } | JsExpr::LogicalAnd { lhs, rhs } => {
-            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(lhs, closure_bodies, event_name)?;
+            rewrite_expr(rhs, closure_bodies, event_name)?;
         }
         JsExpr::Unary { expr: inner, .. } => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::Not(inner) | JsExpr::PostIncrement(inner) | JsExpr::Spread(inner) => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::Field { object, .. } => {
-            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(object, closure_bodies, event_name)?;
         }
         JsExpr::Index { collection, index } => {
             rewrite_expr(
                 collection,
-                object_names,
                 closure_bodies,
                 event_name,
-                name_map,
-            );
-            rewrite_expr(index, object_names, closure_bodies, event_name, name_map);
+            )?;
+            rewrite_expr(index, closure_bodies, event_name)?;
         }
         JsExpr::Call { callee, args } => {
-            rewrite_expr(callee, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(callee, closure_bodies, event_name)?;
             for arg in args {
-                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(arg, closure_bodies, event_name)?;
             }
         }
         JsExpr::Ternary {
@@ -627,39 +584,39 @@ fn rewrite_expr_children(
             then_val,
             else_val,
         } => {
-            rewrite_expr(cond, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(then_val, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(else_val, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(cond, closure_bodies, event_name)?;
+            rewrite_expr(then_val, closure_bodies, event_name)?;
+            rewrite_expr(else_val, closure_bodies, event_name)?;
         }
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => {
             for item in items {
-                rewrite_expr(item, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(item, closure_bodies, event_name)?;
             }
         }
         JsExpr::ObjectInit(fields) => {
             for (_, val) in fields {
-                rewrite_expr(val, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(val, closure_bodies, event_name)?;
             }
         }
         JsExpr::New { callee, args } => {
-            rewrite_expr(callee, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(callee, closure_bodies, event_name)?;
             for arg in args {
-                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(arg, closure_bodies, event_name)?;
             }
         }
         JsExpr::TypeOf(inner) => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::In { key, object } => {
-            rewrite_expr(key, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(key, closure_bodies, event_name)?;
+            rewrite_expr(object, closure_bodies, event_name)?;
         }
         JsExpr::Delete { object, key } => {
-            rewrite_expr(object, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(key, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(object, closure_bodies, event_name)?;
+            rewrite_expr(key, closure_bodies, event_name)?;
         }
         JsExpr::Cast { expr: inner, .. } => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::TypeCheck {
             expr: inner,
@@ -670,55 +627,56 @@ fn rewrite_expr_children(
             if matches!(ty, reincarnate_core::ir::ty::Type::Instance(_)) {
                 *use_instanceof = true;
             }
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         // Arrow functions are closures: `event_inherited` inside a closure is
         // not meaningful (closures don't have a "current event"), so pass None.
         JsExpr::ArrowFunction { body, .. } => {
-            rewrite_stmts(body, object_names, closure_bodies, None, name_map)
+            rewrite_stmts(body, closure_bodies, None)?
         }
         JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(arg, closure_bodies, event_name)?;
             }
         }
         JsExpr::SuperGet(_) => {}
         JsExpr::SuperSet { value, .. } => {
-            rewrite_expr(value, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(value, closure_bodies, event_name)?
         }
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(arg, closure_bodies, event_name)?;
             }
         }
         JsExpr::GeneratorResume(inner) => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::Yield(inner) => {
             if let Some(e) = inner {
-                rewrite_expr(e, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(e, closure_bodies, event_name)?;
             }
         }
         JsExpr::NonNull(inner) => {
-            rewrite_expr(inner, object_names, closure_bodies, event_name, name_map)
+            rewrite_expr(inner, closure_bodies, event_name)?
         }
         JsExpr::NullCoalesceAssign { target, value } => {
-            rewrite_expr(target, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(value, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(target, closure_bodies, event_name)?;
+            rewrite_expr(value, closure_bodies, event_name)?;
         }
         JsExpr::Assign { lhs, rhs } => {
-            rewrite_expr(lhs, object_names, closure_bodies, event_name, name_map);
-            rewrite_expr(rhs, object_names, closure_bodies, event_name, name_map);
+            rewrite_expr(lhs, closure_bodies, event_name)?;
+            rewrite_expr(rhs, closure_bodies, event_name)?;
         }
         JsExpr::Activation => {}
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
-                rewrite_expr(arg, object_names, closure_bodies, event_name, name_map);
+                rewrite_expr(arg, closure_bodies, event_name)?;
             }
         }
         // Leaf nodes — nothing to recurse into.
         JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::Regex(_) | JsExpr::This => {}
     }
+    Ok(())
 }
 
 /// Try to rewrite a GameMaker SystemCall into a native JS expression.
@@ -726,9 +684,7 @@ fn try_rewrite_system_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
-    object_names: &[String],
     closure_bodies: &HashMap<String, JsFunction>,
-    name_map: &HashMap<String, String>,
     event_name: Option<&str>,
 ) -> Option<JsExpr> {
     match (system, method) {
@@ -868,99 +824,6 @@ fn try_rewrite_system_call(
                 ))
             }
         }
-        // GameMaker.Instance.getOn(objName, field) → ObjName.instances[0]!.field
-        // GameMaker.Instance.getOn(objIdx,  field) → ObjName.instances[0]!.field  (resolved)
-        // GameMaker.Instance.getOn(objId,   field) → getInstanceField(objId, field)
-        ("GameMaker.Instance", "getOn") if args.len() == 2 => {
-            let field = take_arg(args, "GameMaker.Instance.getOn");
-            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
-            // Resolve the object: string literal name or constant integer class index.
-            let instances0 = get_instances_0(&obj_id, object_names, name_map);
-            if let Some(base) = instances0 {
-                if let JsExpr::Literal(Constant::String(ref field_name)) = field {
-                    Some(JsExpr::Field {
-                        object: Box::new(base),
-                        field: field_name.clone(),
-                    })
-                } else {
-                    Some(JsExpr::Index {
-                        collection: Box::new(base),
-                        index: Box::new(field),
-                    })
-                }
-            } else {
-                let obj_id = resolve_instance_target(obj_id, object_names);
-                Some(rt_call(
-                    "getInstanceField",
-                    vec![obj_id, field],
-                    event_name.is_some(),
-                ))
-            }
-        }
-        // GameMaker.Instance.getOn(objName, field, index) → ObjName.instances[0]!.field[index]
-        // GameMaker.Instance.getOn(objIdx,  field, index) → ObjName.instances[0]!.field[index] (resolved)
-        // GameMaker.Instance.getOn(objId,   field, index) → getInstanceField(objId, field)[index]
-        ("GameMaker.Instance", "getOn") if args.len() == 3 => {
-            let index = take_arg(args, "GameMaker.Instance.getOn");
-            let field = take_arg(args, "GameMaker.Instance.getOn");
-            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
-            let instances0 = get_instances_0(&obj_id, object_names, name_map);
-            let base = if let Some(base) = instances0 {
-                if let JsExpr::Literal(Constant::String(ref field_name)) = field {
-                    JsExpr::Field {
-                        object: Box::new(base),
-                        field: field_name.clone(),
-                    }
-                } else {
-                    JsExpr::Index {
-                        collection: Box::new(base),
-                        index: Box::new(field),
-                    }
-                }
-            } else {
-                let obj_id = resolve_instance_target(obj_id, object_names);
-                rt_call(
-                    "getInstanceField",
-                    vec![obj_id, field],
-                    event_name.is_some(),
-                )
-            };
-            Some(JsExpr::Index {
-                collection: Box::new(base),
-                index: Box::new(index),
-            })
-        }
-        // GameMaker.Instance.setOn(objId, field, val) → setInstanceField(objId, field, val)
-        // Named object+field case is handled at statement level (→ assignment).
-        ("GameMaker.Instance", "setOn") if args.len() == 3 => {
-            let val = take_arg(args, "GameMaker.Instance.setOn");
-            let field = take_arg(args, "GameMaker.Instance.setOn");
-            let obj_id = resolve_instance_target(
-                strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")),
-                object_names,
-            );
-            Some(rt_call(
-                "setInstanceField",
-                vec![obj_id, field, val],
-                event_name.is_some(),
-            ))
-        }
-        // GameMaker.Instance.setOn(objId, field, index, val) → setInstanceFieldIndex(objId, field, index, val)
-        // Named object+field case is handled at statement level (→ indexed assignment).
-        ("GameMaker.Instance", "setOn") if args.len() == 4 => {
-            let val = take_arg(args, "GameMaker.Instance.setOn");
-            let index = take_arg(args, "GameMaker.Instance.setOn");
-            let field = take_arg(args, "GameMaker.Instance.setOn");
-            let obj_id = resolve_instance_target(
-                strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")),
-                object_names,
-            );
-            Some(rt_call(
-                "setInstanceFieldIndex",
-                vec![obj_id, field, index, val],
-                event_name.is_some(),
-            ))
-        }
         // GameMaker.Instance.getOther(field) → _rt.other[field]
         //
         // `other` is a stateful field on the runtime (set by withInstances), not
@@ -997,69 +860,131 @@ fn try_rewrite_system_call(
                 event_name.is_some(),
             ))
         }
-        // GameMaker.Instance.getField(target, field)
-        //   If target is a const int (object index), resolve to ObjName.instances[0]!.field
-        //   Otherwise → target[field]
-        ("GameMaker.Instance", "getField") if args.len() == 2 => {
-            let field = take_arg(args, "GameMaker.Instance.getField");
-            let target = strip_int_coerce(take_arg(args, "GameMaker.Instance.getField"));
-            if let JsExpr::Literal(Constant::Int(idx)) = &target {
-                let idx = *idx;
-                if idx >= 0 {
-                    if let Some(obj_name) = object_names.get(idx as usize) {
-                        let base = instances_0(obj_name.clone());
-                        if let JsExpr::Literal(Constant::String(ref field_name)) = field {
-                            Some(JsExpr::Field {
-                                object: Box::new(base),
-                                field: field_name.clone(),
-                            })
-                        } else {
-                            Some(JsExpr::Index {
-                                collection: Box::new(base),
-                                index: Box::new(field),
-                            })
-                        }
-                    } else {
-                        Some(rt_call(
-                            "getInstanceField",
-                            vec![target, field],
-                            event_name.is_some(),
-                        ))
-                    }
-                } else {
-                    // Negative object index (e.g. -4 for noone) — game author bug
-                    // but faithfully translate via runtime lookup.
-                    Some(rt_call(
-                        "getInstanceField",
-                        vec![target, field],
-                        event_name.is_some(),
-                    ))
-                }
-            } else {
-                // Non-constant target (dynamic instance reference) — use runtime lookup.
-                Some(rt_call(
+        _ => None,
+    }
+}
+
+/// Dispatch a GameMaker SystemCall: instance-target accesses first (these can
+/// refuse), then the infallible rewrites.
+fn rewrite_system_call(
+    system: &str,
+    method: &str,
+    args: &mut Vec<JsExpr>,
+    closure_bodies: &HashMap<String, JsFunction>,
+    event_name: Option<&str>,
+) -> Result<Option<JsExpr>, CoreError> {
+    if let Some(e) = try_rewrite_instance_target_call(system, method, args, event_name)? {
+        return Ok(Some(e));
+    }
+    Ok(try_rewrite_system_call(
+        system,
+        method,
+        args,
+        closure_bodies,
+        event_name,
+    ))
+}
+
+/// Rewrite `GameMaker.Instance` getOn/setOn/getField/setField, whose first
+/// operand is an object reference. A constant non-negative integer reference is
+/// refused (see `resolve_instance_target`). Returns `Ok(None)` for any other
+/// system call without touching `args`.
+fn try_rewrite_instance_target_call(
+    system: &str,
+    method: &str,
+    args: &mut Vec<JsExpr>,
+    event_name: Option<&str>,
+) -> Result<Option<JsExpr>, CoreError> {
+    let in_class = event_name.is_some();
+    let named_field = |base: JsExpr, field: JsExpr| match field {
+        JsExpr::Literal(Constant::String(field_name)) => JsExpr::Field {
+            object: Box::new(base),
+            field: field_name,
+        },
+        field => JsExpr::Index {
+            collection: Box::new(base),
+            index: Box::new(field),
+        },
+    };
+    let out = match (system, method) {
+        // getOn(objName, field) → ObjName.instances[0]!.field
+        // getOn(objId,   field) → getInstanceField(objId, field)
+        ("GameMaker.Instance", "getOn") if args.len() == 2 => {
+            let field = take_arg(args, "GameMaker.Instance.getOn");
+            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
+            match get_instances_0(&obj_id) {
+                Some(base) => named_field(base, field),
+                None => rt_call(
                     "getInstanceField",
-                    vec![target, field],
-                    event_name.is_some(),
-                ))
+                    vec![resolve_instance_target(obj_id)?, field],
+                    in_class,
+                ),
             }
         }
-        // GameMaker.Instance.setField(target, field, val) → _rt.setInstanceField(target, field, val)
+        // getOn(objName, field, index) → ObjName.instances[0]!.field[index]
+        // getOn(objId,   field, index) → getInstanceField(objId, field)[index]
+        ("GameMaker.Instance", "getOn") if args.len() == 3 => {
+            let index = take_arg(args, "GameMaker.Instance.getOn");
+            let field = take_arg(args, "GameMaker.Instance.getOn");
+            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
+            let base = match get_instances_0(&obj_id) {
+                Some(base) => named_field(base, field),
+                None => rt_call(
+                    "getInstanceField",
+                    vec![resolve_instance_target(obj_id)?, field],
+                    in_class,
+                ),
+            };
+            JsExpr::Index {
+                collection: Box::new(base),
+                index: Box::new(index),
+            }
+        }
+        // setOn(objId, field, val) → setInstanceField(objId, field, val)
+        // Named object+field case is handled at statement level (→ assignment).
+        ("GameMaker.Instance", "setOn") if args.len() == 3 => {
+            let val = take_arg(args, "GameMaker.Instance.setOn");
+            let field = take_arg(args, "GameMaker.Instance.setOn");
+            let obj_id =
+                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")))?;
+            rt_call("setInstanceField", vec![obj_id, field, val], in_class)
+        }
+        // setOn(objId, field, index, val) → setInstanceFieldIndex(objId, field, index, val)
+        // Named object+field case is handled at statement level (→ indexed assignment).
+        ("GameMaker.Instance", "setOn") if args.len() == 4 => {
+            let val = take_arg(args, "GameMaker.Instance.setOn");
+            let index = take_arg(args, "GameMaker.Instance.setOn");
+            let field = take_arg(args, "GameMaker.Instance.setOn");
+            let obj_id =
+                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")))?;
+            rt_call(
+                "setInstanceFieldIndex",
+                vec![obj_id, field, index, val],
+                in_class,
+            )
+        }
+        // getField(target, field) → getInstanceField(target, field)
+        ("GameMaker.Instance", "getField") if args.len() == 2 => {
+            let field = take_arg(args, "GameMaker.Instance.getField");
+            let target = resolve_instance_target(strip_int_coerce(take_arg(
+                args,
+                "GameMaker.Instance.getField",
+            )))?;
+            rt_call("getInstanceField", vec![target, field], in_class)
+        }
+        // setField(target, field, val) → setInstanceField(target, field, val)
         ("GameMaker.Instance", "setField") if args.len() == 3 => {
             let val = take_arg(args, "GameMaker.Instance.setField");
             let field = take_arg(args, "GameMaker.Instance.setField");
-            let target = resolve_instance_target(
-                strip_int_coerce(take_arg(args, "GameMaker.Instance.setField")),
-                object_names,
-            );
-            Some(rt_call(
-                "setInstanceField",
-                vec![target, field, val],
-                event_name.is_some(),
-            ))
+            let target = resolve_instance_target(strip_int_coerce(take_arg(
+                args,
+                "GameMaker.Instance.setField",
+            )))?;
+            rt_call("setInstanceField", vec![target, field, val], in_class)
         }
-        _ => None,
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------

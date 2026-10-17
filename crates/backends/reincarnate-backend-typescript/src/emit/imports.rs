@@ -565,7 +565,6 @@ pub(super) fn collect_class_references(
             static_method_owners,
             static_field_owners,
             global_names,
-            &module.object_names,
             engine,
             None,
             Some(&func_names),
@@ -593,7 +592,6 @@ pub(super) fn collect_type_refs_from_function(
     static_method_owners: &HashMap<String, String>,
     static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
-    object_names: &[String],
     engine: EngineKind,
     intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
     func_names: Option<&HashMap<FuncId, String>>,
@@ -798,19 +796,6 @@ pub(super) fn collect_type_refs_from_function(
                     {
                         // Integer class-index case: first arg is a const int
                         // (possibly dyn-coerced — covered by the extended const_ints).
-                        if let Some(&obj_idx) = args.first().and_then(|v| const_ints.get(v)) {
-                            if obj_idx >= 0 {
-                                if let Some(obj_name) = object_names.get(obj_idx as usize) {
-                                    if obj_name != self_name {
-                                        if let Some(entry) = registry.lookup(obj_name) {
-                                            refs.value_refs.insert(entry.short_name.clone());
-                                        } else if external_imports.contains_key(obj_name.as_str()) {
-                                            refs.ext_value_refs.insert(obj_name.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         // String object-name case (getOn/setOn only): first arg
                         // is a const string naming the class → instances[0]!.
                         if method == "getOn" || method == "setOn" {
@@ -866,19 +851,6 @@ pub(super) fn collect_type_refs_from_function(
                                 || method == "setOn")
                             && !args.is_empty() =>
                     {
-                        if let Some(&obj_idx) = args.first().and_then(|v| const_ints.get(v)) {
-                            if obj_idx >= 0 {
-                                if let Some(obj_name) = object_names.get(obj_idx as usize) {
-                                    if obj_name != self_name {
-                                        if let Some(entry) = registry.lookup(obj_name) {
-                                            refs.value_refs.insert(entry.short_name.clone());
-                                        } else if external_imports.contains_key(obj_name.as_str()) {
-                                            refs.ext_value_refs.insert(obj_name.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         if method == "getOn" || method == "setOn" {
                             crate::rewrites::gamemaker::collect_gamemaker_instance_refs(
                                 args,
@@ -941,19 +913,6 @@ pub(super) fn collect_type_refs_from_function(
                         && args.len() >= 2 =>
                     {
                         // args[0] is _rt; args[1] is the instance/object arg.
-                        if let Some(&obj_idx) = args.get(1).and_then(|v| const_ints.get(v)) {
-                            if obj_idx >= 0 {
-                                if let Some(obj_name) = object_names.get(obj_idx as usize) {
-                                    if obj_name != self_name {
-                                        if let Some(entry) = registry.lookup(obj_name) {
-                                            refs.value_refs.insert(entry.short_name.clone());
-                                        } else if external_imports.contains_key(obj_name.as_str()) {
-                                            refs.ext_value_refs.insert(obj_name.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         if fname == "GameMaker.Instance.getOn"
                             || fname == "GameMaker.Instance.setOn"
                         {

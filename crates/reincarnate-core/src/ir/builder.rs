@@ -1105,14 +1105,6 @@ impl ModuleBuilder {
         self.module.external_imports.insert(qualified_name, import);
     }
 
-    pub fn set_room_creation_code(&mut self, map: std::collections::BTreeMap<usize, String>) {
-        self.module.room_creation_code = map;
-    }
-
-    pub fn set_object_names(&mut self, names: Vec<String>) {
-        self.module.object_names = names;
-    }
-
     pub fn add_passage_name(&mut self, display_name: String, func_name: String) {
         self.module.passage_names.insert(display_name, func_name);
     }

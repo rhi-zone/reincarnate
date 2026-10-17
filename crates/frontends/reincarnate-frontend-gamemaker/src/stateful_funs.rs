@@ -573,7 +573,6 @@ pub(crate) static STATEFUL_RUNTIME_FUNS: std::sync::LazyLock<
         "mp_potential_settings",
         "mp_potential_step",
         "mp_potential_step_object",
-        "__NewGMLArray__",
         "__NewGMLObject__",
         "__NullObject__",
         "object_exists",

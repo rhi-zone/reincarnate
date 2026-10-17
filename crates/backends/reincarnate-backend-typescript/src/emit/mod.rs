@@ -274,14 +274,6 @@ pub fn emit_module_to_string(
         let closure_bodies =
             compile_closures(&closure_fids, module, lowering_config, engine, debug)?;
         let stateful_names = crate::lower::collect_stateful_runtime_names(module);
-        let object_ts_names = class::resolve_object_ts_names(&module.object_names, &class_names);
-        let name_map: HashMap<String, String> = module
-            .object_names
-            .iter()
-            .zip(object_ts_names.iter())
-            .filter(|(raw, ts)| raw != ts)
-            .map(|(raw, ts)| (raw.clone(), ts.clone()))
-            .collect();
         for &fid in &free_funcs {
             if module.functions[fid].method_kind != MethodKind::Closure {
                 let func_name = module.name_table.func_name(fid).to_string();
@@ -294,12 +286,10 @@ pub fn emit_module_to_string(
                     &no_mutable_globals,
                     lowering_config,
                     engine,
-                    &object_ts_names,
                     &closure_bodies,
                     &no_sys_aliases,
                     &stateful_names,
                     runtime_config,
-                    &name_map,
                     debug,
                     &mut out,
                 )?;
@@ -1104,14 +1094,6 @@ fn emit_runtime_functions_file(
     // Import any handwritten runtime functions called from within this file.
     emit_function_imports_with_prefix(&external_calls, &mut out, "..", runtime_config, module);
 
-    let object_ts_names = class::resolve_object_ts_names(&module.object_names, class_names);
-    let name_map: HashMap<String, String> = module
-        .object_names
-        .iter()
-        .zip(object_ts_names.iter())
-        .filter(|(raw, ts)| raw != ts)
-        .map(|(raw, ts)| (raw.clone(), ts.clone()))
-        .collect();
 
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
@@ -1133,12 +1115,10 @@ fn emit_runtime_functions_file(
             &HashSet::new(),
             effective_lowering_ref,
             engine,
-            &object_ts_names,
             &closure_bodies,
             &no_sys_aliases,
             &no_stateful_names,
             runtime_config,
-            &name_map,
             debug,
             &mut out,
         )?;
@@ -1175,14 +1155,6 @@ fn emit_free_functions_file(
     }
     let mut out = String::new();
     let free_fn_iter = || free_funcs.iter().map(|&fid| &module.functions[fid]);
-    let object_ts_names = class::resolve_object_ts_names(&module.object_names, class_names);
-    let name_map: HashMap<String, String> = module
-        .object_names
-        .iter()
-        .zip(object_ts_names.iter())
-        .filter(|(raw, ts)| raw != ts)
-        .map(|(raw, ts)| (raw.clone(), ts.clone()))
-        .collect();
     let all_free_systems = collect_system_names_from_funcs(free_fn_iter(), None);
     // Flash.Memory is per-instance (accessed via _shims) — no module-level import.
     let systems = if engine == EngineKind::Flash {
@@ -1278,7 +1250,6 @@ fn emit_free_functions_file(
             &HashMap::new(),
             &HashMap::new(),
             global_names,
-            &object_ts_names,
             engine,
             None,
             Some(&free_fid_names),
@@ -1356,12 +1327,10 @@ fn emit_free_functions_file(
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
-                &object_ts_names,
                 &closure_bodies,
                 &no_sys_aliases,
                 &stateful_names,
                 runtime_config,
-                &name_map,
                 debug,
                 &mut out,
             )?;
