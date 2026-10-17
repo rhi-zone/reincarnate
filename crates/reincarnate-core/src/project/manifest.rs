@@ -51,11 +51,17 @@ pub struct AssetMapping {
 }
 
 impl AssetMapping {
-    /// The output-relative path for this asset.
-    pub fn dest_name(&self) -> &std::path::Path {
-        self.dest
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new(self.src.file_name().unwrap_or_default()))
+    /// The output-relative path for this asset. A source path with no file
+    /// name (`..`, `/`) and no explicit `dest` has none.
+    pub fn dest_name(&self) -> Result<&std::path::Path, crate::error::CoreError> {
+        match (self.dest.as_deref(), self.src.file_name()) {
+            (Some(dest), _) => Ok(dest),
+            (None, Some(name)) => Ok(std::path::Path::new(name)),
+            (None, None) => Err(crate::error::CoreError::Project(format!(
+                "manifest asset {:?} has no file name and no `dest`",
+                self.src
+            ))),
+        }
     }
 }
 

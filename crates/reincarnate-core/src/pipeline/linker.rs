@@ -44,8 +44,19 @@ impl SymbolTable {
 /// Build a symbol table from all modules and validate that every import
 /// resolves to a public symbol. Returns the symbol table on success.
 pub fn link_modules(modules: &[Module]) -> Result<SymbolTable, Vec<CoreError>> {
+    // Two modules with one name would be merged into one export table.
+    let mut errors = Vec::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    for module in modules {
+        if !seen_names.insert(module.name.as_str()) {
+            errors.push(CoreError::Project(format!(
+                "two modules are named `{}`",
+                module.name
+            )));
+        }
+    }
     let table = build_symbol_table(modules);
-    let errors = validate_imports(modules, &table);
+    errors.extend(validate_imports(modules, &table));
     if errors.is_empty() {
         Ok(table)
     } else {

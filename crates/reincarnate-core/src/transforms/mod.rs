@@ -98,7 +98,7 @@ mod pipeline_order_tests {
     /// redundant-cast-elimination requires).
     #[test]
     fn skipped_pass_not_reinserted_by_invalidation() {
-        let config = PassConfig::from_skip_list(&["constant-folding"]);
+        let config = PassConfig::from_skip_list(&["constant-folding"]).unwrap();
         let pipeline = build_pipeline(&config);
         assert!(
             !pipeline.pass_names().contains(&"constant-folding"),

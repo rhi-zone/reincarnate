@@ -417,13 +417,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
 fn copy_manifest_assets(assets: &[AssetMapping], output_dir: &Path) -> Result<()> {
     for mapping in assets {
         if !mapping.src.exists() {
-            eprintln!(
-                "[warn] manifest asset not found, skipping: {}",
-                mapping.src.display()
-            );
-            continue;
+            bail!("manifest asset not found: {}", mapping.src.display());
         }
-        let dest = output_dir.join(mapping.dest_name());
+        let dest = output_dir.join(mapping.dest_name()?);
         if mapping.src.is_dir() {
             let count = copy_dir_recursive(&mapping.src, &dest)?;
             eprintln!(
@@ -471,75 +467,92 @@ static EMBEDDED_RUNTIME: include_dir::Dir =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../runtime");
 
 #[cfg(not(debug_assertions))]
-fn runtime_base_dir() -> Option<PathBuf> {
+fn runtime_base_dir() -> Result<PathBuf> {
     let tmp = std::env::temp_dir().join("reincarnate-runtime");
-    EMBEDDED_RUNTIME.extract(&tmp).ok()?;
-    Some(tmp)
+    EMBEDDED_RUNTIME.extract(&tmp).with_context(|| {
+        format!(
+            "failed to extract the embedded runtime to {}",
+            tmp.display()
+        )
+    })?;
+    Ok(tmp)
 }
 
 #[cfg(debug_assertions)]
-fn runtime_base_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let mut dir = exe.parent()?;
+fn runtime_base_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot locate the running executable")?;
+    let mut dir = exe
+        .parent()
+        .context("the running executable has no parent directory")?;
     loop {
         let cargo_toml = dir.join("Cargo.toml");
         if cargo_toml.exists() {
-            let content = std::fs::read_to_string(&cargo_toml).ok()?;
+            let content = std::fs::read_to_string(&cargo_toml)
+                .with_context(|| format!("failed to read {}", cargo_toml.display()))?;
             if content.contains("[workspace]") {
-                return Some(dir.join("runtime"));
+                return Ok(dir.join("runtime"));
             }
         }
-        dir = dir.parent()?;
+        dir = dir.parent().with_context(|| {
+            format!(
+                "no workspace Cargo.toml above {}; cannot locate the runtime directory",
+                exe.display()
+            )
+        })?;
     }
 }
 
+/// Locate and load the runtime package for an engine/backend pair.
+///
+/// `Ok(None)` means no runtime is defined for the pair (an engine or backend
+/// without one). Any runtime that should exist but cannot be found, read,
+/// parsed or validated is an error.
 fn resolve_runtime(
     engine: &EngineOrigin,
     backend: &TargetBackend,
     variant: Option<&str>,
-) -> Option<RuntimePackage> {
+) -> Result<Option<RuntimePackage>> {
     let engine_name = match engine {
         EngineOrigin::Flash => "flash",
         EngineOrigin::GameMaker => "gamemaker",
         EngineOrigin::Twine => "twine",
-        _ => return None,
+        _ => return Ok(None),
     };
     let lang = match backend {
         TargetBackend::TypeScript => "ts",
-        _ => return None,
+        _ => return Ok(None),
     };
     let runtime_base = runtime_base_dir()?;
     let source_dir = runtime_base.join(engine_name).join(lang);
     if !source_dir.is_dir() {
-        return None;
+        bail!(
+            "runtime directory for {engine_name}/{lang} not found: {}",
+            source_dir.display()
+        );
     }
-    let config_path = if let Some(v) = variant {
-        let variant_path = source_dir.join(format!("runtime.{v}.json"));
-        if variant_path.exists() {
-            variant_path
-        } else {
-            source_dir.join("runtime.json")
-        }
-    } else {
-        source_dir.join("runtime.json")
+    let config_path = match variant {
+        Some(v) => source_dir.join(format!("runtime.{v}.json")),
+        None => source_dir.join("runtime.json"),
     };
-    let config_file = std::fs::File::open(&config_path).ok()?;
+    let config_file = std::fs::File::open(&config_path)
+        .with_context(|| format!("failed to open {}", config_path.display()))?;
     let config: reincarnate_core::project::RuntimeConfig =
         serde_json::from_reader(std::io::BufReader::new(config_file))
-            .unwrap_or_else(|e| panic!("failed to parse {}: {e}", config_path.display()));
+            .with_context(|| format!("failed to parse {}", config_path.display()))?;
     let validation_errors = config.validate();
     if !validation_errors.is_empty() {
-        eprintln!(
-            "runtime.json: {} validation error(s) in {}:",
+        let msgs: Vec<String> = validation_errors
+            .iter()
+            .map(|d| format!("  {}: {}", d.code, d.message))
+            .collect();
+        bail!(
+            "runtime.json: {} validation error(s) in {}:\n{}",
             validation_errors.len(),
-            config_path.display()
+            config_path.display(),
+            msgs.join("\n")
         );
-        for d in &validation_errors {
-            eprintln!("  {}: {}", d.code, d.message);
-        }
-        std::process::exit(1);
     }
-    Some(RuntimePackage { source_dir, config })
+    Ok(Some(RuntimePackage { source_dir, config }))
 }
 
 fn find_backend(backend: &TargetBackend) -> Option<Box<dyn Backend>> {
@@ -586,7 +599,7 @@ fn cmd_print_ir(file: &Path) -> Result<()> {
 
 /// Reject `--skip-pass` names that do not identify a skippable pass.
 ///
-/// `PassConfig::set_skip` ignores unknown names silently; a removed or
+/// Fails before the (expensive) extraction rather than after it: a removed or
 /// misspelled pass name (and the unskippable `validate-no-escaped-type-vars`
 /// gate) must not look like it took effect.
 fn check_skip_passes(skip_passes: &[String]) -> Result<()> {
@@ -614,7 +627,7 @@ fn cmd_extract(manifest_path: &Path, skip_passes: &[String]) -> Result<()> {
     let output = frontend.extract(input)?;
 
     let skip_refs: Vec<&str> = skip_passes.iter().map(|s| s.as_str()).collect();
-    let config = PassConfig::from_skip_list(&skip_refs);
+    let config = PassConfig::from_skip_list(&skip_refs)?;
     let mut pipeline = build_pipeline(&config);
     for extra in output.frontend_passes {
         pipeline.add_pure(extra);
@@ -680,8 +693,10 @@ fn cmd_emit(
 
     let runtime_variant = output.runtime_variant.as_deref();
     let first_backend = manifest.targets.first().map(|t| &t.backend);
-    let early_runtime =
-        first_backend.and_then(|b| resolve_runtime(&manifest.engine, b, runtime_variant));
+    let early_runtime = first_backend
+        .map(|b| resolve_runtime(&manifest.engine, b, runtime_variant))
+        .transpose()?
+        .flatten();
     let external_type_defs = early_runtime
         .as_ref()
         .map(|rt| rt.config.type_definitions.clone())
@@ -692,10 +707,7 @@ fn cmd_emit(
         .unwrap_or_default();
 
     let skip_refs: Vec<&str> = skip_passes.iter().map(|s| s.as_str()).collect();
-    let (mut pass_config, lowering_config) =
-        resolve_preset(preset, &skip_refs).ok_or_else(|| {
-            anyhow::anyhow!("unknown preset: {preset:?} (valid: \"literal\", \"optimized\")")
-        })?;
+    let (mut pass_config, lowering_config) = resolve_preset(preset, &skip_refs)?;
     if fixpoint {
         pass_config.fixpoint = true;
     }
@@ -778,7 +790,12 @@ fn cmd_emit(
                 let ext = icon_src
                     .extension()
                     .and_then(|e| e.to_str())
-                    .unwrap_or("png");
+                    .with_context(|| {
+                        format!(
+                            "manifest icon has no file extension: {}",
+                            icon_src.display()
+                        )
+                    })?;
                 let favicon_name = format!("favicon.{ext}");
                 fs::create_dir_all(&target.output_dir)?;
                 fs::copy(icon_src, target.output_dir.join(&favicon_name))
@@ -790,8 +807,7 @@ fn cmd_emit(
                 );
                 Some(favicon_name)
             } else {
-                eprintln!("[warn] icon not found, skipping: {icon_path}");
-                None
+                bail!("manifest icon not found: {icon_path}");
             }
         } else if let Some(icon_asset) = output
             .assets
@@ -804,7 +820,12 @@ fn cmd_emit(
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("favicon.ico")
+                .with_context(|| {
+                    format!(
+                        "extracted icon asset has no usable file name: {}",
+                        icon_asset.path.display()
+                    )
+                })?
                 .to_string();
             fs::create_dir_all(&target.output_dir)?;
             fs::write(target.output_dir.join(&favicon_name), &icon_asset.data)
@@ -820,7 +841,7 @@ fn cmd_emit(
             assets: output.assets.clone(),
             output_dir: target.output_dir.clone(),
             lowering_config: lowering_config.clone(),
-            runtime: resolve_runtime(&manifest.engine, &target.backend, runtime_variant),
+            runtime: resolve_runtime(&manifest.engine, &target.backend, runtime_variant)?,
             debug: debug.clone(),
             persistence: manifest.persistence.clone(),
             favicon,
@@ -982,8 +1003,7 @@ fn run_checks(
 
     for (output_dir, backend) in targets {
         let Some(checker) = find_checker(backend) else {
-            eprintln!("[check] no checker for {:?}, skipping", backend);
-            continue;
+            bail!("no checker available for {:?}", backend);
         };
 
         // Check cache: if the output directory contents haven't changed since
@@ -1045,7 +1065,13 @@ fn run_checks(
     // Merge pipeline diagnostics into check output, respecting severity.
     let filtered_pipeline_diags: Vec<_> = pipeline_diagnostics.iter().collect();
     if !filtered_pipeline_diags.is_empty() {
-        if let Some(first) = all_outputs.first_mut() {
+        let Some(first) = all_outputs.first_mut() else {
+            bail!(
+                "{} pipeline diagnostic(s) but no check output to report them in",
+                filtered_pipeline_diags.len()
+            );
+        };
+        {
             for diag in filtered_pipeline_diags.iter() {
                 if diag.severity == reincarnate_core::pipeline::checker::Severity::Error {
                     first.summary.total_errors += 1;
@@ -1603,7 +1629,7 @@ fn format_instruction(
     func_ref_map: &HashMap<usize, usize>,
     bytecode_offset: usize,
     dw: &DataWin,
-) -> String {
+) -> Result<String> {
     let opcode_str = match inst.opcode {
         Opcode::Conv => "Conv",
         Opcode::Mul => "Mul",
@@ -1668,7 +1694,7 @@ fn format_instruction(
         Operand::StringIndex(idx) => {
             let s = dw
                 .resolve_string(datawin::StringRef(*idx))
-                .unwrap_or_else(|_| format!("<string#{idx}>"));
+                .with_context(|| format!("failed to resolve string operand #{idx}"))?;
             // Truncate at 40 chars
             if s.chars().count() > 40 {
                 let truncated: String = s.chars().take(40).collect();
@@ -1688,7 +1714,12 @@ fn format_instruction(
                 .and_then(|&idx| vari_names.get(&(idx as u32)))
                 .or_else(|| vari_names.get(&var_ref.variable_id))
                 .map(|s| s.as_str())
-                .unwrap_or("<unknown>");
+                .with_context(|| {
+                    format!(
+                        "variable operand at {abs_addr:#x} (id {}) names no VARI entry",
+                        var_ref.variable_id
+                    )
+                })?;
             if var_ref.ref_type != 0 {
                 format!(
                     "{inst_name}.{var_name}  [ref_type={:#04x}]",
@@ -1721,7 +1752,9 @@ fn format_instruction(
                 .and_then(|&idx| func_names.get(&(idx as u32)))
                 .or_else(|| func_names.get(function_id))
                 .map(|s| s.as_str())
-                .unwrap_or("<unknown>");
+                .with_context(|| {
+                    format!("call operand at {abs_addr:#x} (id {function_id}) names no FUNC entry")
+                })?;
             format!("{name}  (argc={argc})")
         }
         Operand::Dup(val) => format!("{val}"),
@@ -1738,14 +1771,14 @@ fn format_instruction(
         }
     };
 
-    if operand_str.is_empty() {
+    Ok(if operand_str.is_empty() {
         format!("  {:#06x}: {opcode_str}{type_suffix}", inst.offset)
     } else {
         format!(
             "  {:#06x}: {opcode_str}{type_suffix}  {operand_str}",
             inst.offset
         )
-    }
+    })
 }
 
 /// Check whether `name` matches `filter` using the same logic as DebugConfig::should_dump.
@@ -1791,22 +1824,24 @@ fn cmd_disasm(manifest_path: &Path, function_filter: Option<&str>) -> Result<()>
     let vari = dw.vari().context("failed to parse VARI chunk")?;
     let bc_version = dw
         .bytecode_version()
-        .unwrap_or(datawin::BytecodeVersion(15));
+        .context("failed to read the bytecode version from GEN8")?;
 
     // Build variable name lookup: variable_id → name.
     let mut vari_names: HashMap<u32, String> = HashMap::new();
     for (i, entry) in vari.variables.iter().enumerate() {
-        if let Ok(name) = dw.resolve_string(entry.name) {
-            vari_names.insert(i as u32, name);
-        }
+        let name = dw
+            .resolve_string(entry.name)
+            .with_context(|| format!("VARI entry {i}: failed to resolve name"))?;
+        vari_names.insert(i as u32, name);
     }
 
     // Build function name lookup: function_id (index) → name.
     let mut func_names: HashMap<u32, String> = HashMap::new();
     for (i, entry) in func.functions.iter().enumerate() {
-        if let Ok(name) = dw.resolve_string(entry.name) {
-            func_names.insert(i as u32, name);
-        }
+        let name = dw
+            .resolve_string(entry.name)
+            .with_context(|| format!("FUNC entry {i}: failed to resolve name"))?;
+        func_names.insert(i as u32, name);
     }
 
     // Build ref maps for GMS2.3+ correct name resolution.
@@ -1826,12 +1861,10 @@ fn cmd_disasm(manifest_path: &Path, function_filter: Option<&str>) -> Result<()>
     // Collect all CODE entry names.
     let mut entries: Vec<(usize, String)> = Vec::new();
     for (i, entry) in code.entries.iter().enumerate() {
-        match dw.resolve_string(entry.name) {
-            Ok(name) => entries.push((i, name)),
-            Err(e) => {
-                eprintln!("[warn] CODE entry {i}: failed to resolve name: {e}");
-            }
-        }
+        let name = dw
+            .resolve_string(entry.name)
+            .with_context(|| format!("CODE entry {i}: failed to resolve name"))?;
+        entries.push((i, name));
     }
 
     // If no filter, just list all entry names.
@@ -1864,17 +1897,11 @@ fn cmd_disasm(manifest_path: &Path, function_filter: Option<&str>) -> Result<()>
         let num_bytes = entry.length as usize;
 
         let Some(bytecode) = code.entry_bytecode(*idx, dw.data()) else {
-            eprintln!("[warn] {name}: bytecode out of bounds, skipping");
-            continue;
+            bail!("{name}: bytecode out of bounds");
         };
 
-        let instructions = match decode::decode(bytecode) {
-            Ok(insts) => insts,
-            Err(e) => {
-                eprintln!("[warn] {name}: decode failed: {e}, skipping");
-                continue;
-            }
-        };
+        let instructions =
+            decode::decode(bytecode).with_context(|| format!("{name}: decode failed"))?;
 
         println!(
             "{name} ({} instructions, {num_bytes} bytes)",
@@ -1889,7 +1916,8 @@ fn cmd_disasm(manifest_path: &Path, function_filter: Option<&str>) -> Result<()>
                 &func_ref_map,
                 entry.bytecode_offset,
                 &dw,
-            );
+            )
+            .with_context(|| format!("{name}: failed to format instruction"))?;
             println!("{line}");
         }
     }
@@ -2049,7 +2077,7 @@ fn cmd_inspect_runtime(
         .targets
         .first()
         .ok_or_else(|| anyhow::anyhow!("manifest has no targets"))?;
-    let pkg = resolve_runtime(&manifest.engine, &first_target.backend, None)
+    let pkg = resolve_runtime(&manifest.engine, &first_target.backend, None)?
         .ok_or_else(|| anyhow::anyhow!("no runtime available for this engine/backend"))?;
     let config = &pkg.config;
 
@@ -2131,9 +2159,7 @@ fn cmd_stress(
 
     check_skip_passes(skip_passes)?;
     let skip_refs: Vec<&str> = skip_passes.iter().map(|s| s.as_str()).collect();
-    let (pass_config, _lowering_config) = resolve_preset(preset, &skip_refs).ok_or_else(|| {
-        anyhow::anyhow!("unknown preset: {preset:?} (valid: \"literal\", \"optimized\")")
-    })?;
+    let (pass_config, _lowering_config) = resolve_preset(preset, &skip_refs)?;
 
     // Extract the initial modules once.
     let initial_input = FrontendInput {
@@ -2145,8 +2171,10 @@ fn cmd_stress(
 
     let runtime_variant = initial_output.runtime_variant.as_deref();
     let first_backend = manifest.targets.first().map(|t| &t.backend);
-    let early_runtime =
-        first_backend.and_then(|b| resolve_runtime(&manifest.engine, b, runtime_variant));
+    let early_runtime = first_backend
+        .map(|b| resolve_runtime(&manifest.engine, b, runtime_variant))
+        .transpose()?
+        .flatten();
     let external_type_defs = early_runtime
         .as_ref()
         .map(|rt| rt.config.type_definitions.clone())

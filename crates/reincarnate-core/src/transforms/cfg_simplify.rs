@@ -809,9 +809,9 @@ impl Transform for CfgSimplify {
         mut module: Module,
         dirty: Option<&HashSet<FuncId>>,
     ) -> Result<TransformResult, CoreError> {
-        let select_fid = module
-            .lookup_runtime("select")
-            .expect("CfgSimplify: 'select' builtin not registered");
+        let select_fid = module.lookup_runtime("select").ok_or_else(|| {
+            CoreError::Project("cfg-simplify: the `select` builtin is not registered".into())
+        })?;
         let mut changed_funcs: HashSet<FuncId> = HashSet::new();
         for func_id in module.functions.keys().collect::<Vec<_>>() {
             if dirty.is_some_and(|d| !d.contains(&func_id)) {

@@ -162,14 +162,19 @@ impl TransformPipeline {
         descriptors: &[PassDescriptor],
         config: &super::config::PassConfig,
     ) -> Self {
-        let enabled_descriptors: Vec<&PassDescriptor> = descriptors
+        let enabled_descriptors: Vec<(usize, &PassDescriptor)> = descriptors
             .iter()
-            .filter(|d| (d.config_enabled)(config))
+            .enumerate()
+            .filter(|(_, d)| (d.config_enabled)(config))
             .collect();
-        let enabled: Vec<Box<dyn Transform>> =
-            enabled_descriptors.iter().map(|d| (d.factory)()).collect();
+        let enabled: Vec<(usize, Box<dyn Transform>)> = enabled_descriptors
+            .iter()
+            .map(|(i, d)| (*i, (d.factory)()))
+            .collect();
+        let enabled_descriptors: Vec<&PassDescriptor> =
+            enabled_descriptors.into_iter().map(|(_, d)| d).collect();
 
-        let ordered = topo_sort(enabled, descriptors);
+        let ordered = topo_sort(enabled);
         let expanded = expand_invalidations(ordered, &enabled_descriptors);
 
         Self {
@@ -419,8 +424,8 @@ impl TransformPipeline {
 /// Edges are derived from `requires()` declarations: if `B.requires()` contains
 /// `A.name()` and A is enabled, then A must appear before B.
 ///
-/// Ties in in-degree-0 candidates are broken by registration order in
-/// `descriptors`, so the output is deterministic and matches the natural
+/// Each pass carries its registration index in the descriptor list. Ties in
+/// in-degree-0 candidates are broken by that index, so the output is deterministic and matches the natural
 /// pipeline order when no dependencies force a different arrangement.
 ///
 /// Passes whose `requires()` entries are all absent from the enabled set
@@ -429,22 +434,14 @@ impl TransformPipeline {
 /// of the full pipeline without errors.
 ///
 /// Panics if a dependency cycle is detected among the enabled passes.
-fn topo_sort(
-    passes: Vec<Box<dyn Transform>>,
-    descriptors: &[PassDescriptor],
-) -> Vec<Box<dyn Transform>> {
-    let desc_idx: std::collections::HashMap<&str, usize> = descriptors
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.name, i))
-        .collect();
-
+fn topo_sort(passes: Vec<(usize, Box<dyn Transform>)>) -> Vec<Box<dyn Transform>> {
     let enabled_names: std::collections::HashSet<String> =
-        passes.iter().map(|p| p.name().to_string()).collect();
+        passes.iter().map(|(_, p)| p.name().to_string()).collect();
 
     let n = passes.len();
     let mut result = Vec::with_capacity(n);
-    let mut remaining: Vec<Option<Box<dyn Transform>>> = passes.into_iter().map(Some).collect();
+    let mut remaining: Vec<Option<(usize, Box<dyn Transform>)>> =
+        passes.into_iter().map(Some).collect();
 
     let mut added_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -453,7 +450,7 @@ fn topo_sort(
         // all already in `added_names`.
         let mut candidates: Vec<usize> = (0..remaining.len())
             .filter(|&i| {
-                if let Some(p) = &remaining[i] {
+                if let Some((_, p)) = &remaining[i] {
                     p.requires()
                         .iter()
                         .filter(|r| enabled_names.contains(**r))
@@ -469,15 +466,10 @@ fn topo_sort(
         }
 
         // Break ties by descriptor registration order.
-        candidates.sort_by_key(|&i| {
-            desc_idx
-                .get(remaining[i].as_ref().unwrap().name())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        candidates.sort_by_key(|&i| remaining[i].as_ref().map(|(idx, _)| *idx));
 
         for i in candidates {
-            if let Some(p) = remaining[i].take() {
+            if let Some((_, p)) = remaining[i].take() {
                 added_names.insert(p.name().to_string());
                 result.push(p);
             }
@@ -487,7 +479,7 @@ fn topo_sort(
     // Check for cycles: any remaining Some entries have unresolvable deps.
     let leftover: Vec<String> = remaining
         .iter()
-        .filter_map(|opt| opt.as_ref().map(|p| p.name().to_string()))
+        .filter_map(|opt| opt.as_ref().map(|(_, p)| p.name().to_string()))
         .collect();
     if !leftover.is_empty() {
         panic!(

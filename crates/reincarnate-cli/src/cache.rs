@@ -118,8 +118,8 @@ fn binary_mtime_hash() -> Option<String> {
 /// Key components (each individually sha256'd, then combined):
 /// - Binary mtime: `std::env::current_exe()` modification time, or cache miss
 ///   on failure (never a spurious hit).
-/// - Manifest file sha256.
-/// - Source file sha256.
+/// - Manifest file sha256, or cache miss if the manifest cannot be read.
+/// - Source file sha256, or cache miss if the source cannot be read.
 /// - Pipeline config string (preset + sorted skip-passes + fixpoint flag).
 pub fn emit_cache_key(
     manifest_path: &Path,
@@ -131,9 +131,10 @@ pub fn emit_cache_key(
     // If we can't determine the binary's identity, always treat as a miss.
     let binary_hash = binary_mtime_hash()?;
 
-    let manifest_hash = sha256_file(manifest_path).unwrap_or_else(|| "dev".repeat(16));
+    // An unreadable manifest or source is a cache miss, never a shared key.
+    let manifest_hash = sha256_file(manifest_path)?;
 
-    let source_hash = sha256_file(source_path).unwrap_or_else(|| "dev".repeat(16));
+    let source_hash = sha256_file(source_path)?;
 
     let mut sorted_passes = skip_passes.to_vec();
     sorted_passes.sort();

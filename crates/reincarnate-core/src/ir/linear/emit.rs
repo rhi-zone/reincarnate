@@ -442,15 +442,20 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Resolve a TypeId to its name string.
-    ///
-    /// Returns an empty string when the TypeId is not in the arena (e.g. in
-    /// unit tests where `module_types` is empty).
-    fn type_name(&self, id: TypeId) -> &str {
-        self.module_types
-            .get(id)
-            .and_then(|t| t.name())
-            .unwrap_or("")
+    /// Resolve a TypeId to its name string. A TypeId that is not in the type
+    /// arena, or names no type, is a lowering error.
+    fn type_name(&mut self, id: TypeId) -> String {
+        match self.module_types.get(id).and_then(|t| t.name()) {
+            Some(name) => name.to_string(),
+            None => {
+                let function = self.func.name.clone();
+                self.fail(CoreError::UnsupportedLowering {
+                    function,
+                    message: format!("type {id:?} is not a named type in the module type table"),
+                });
+                String::new()
+            }
+        }
     }
 
     fn value_name(&self, v: ValueId) -> String {
@@ -466,10 +471,10 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Check if a value has Dictionary type (flash.utils::Dictionary).
-    fn is_dictionary(&self, v: ValueId) -> bool {
-        match self.func.value_types.get(v) {
+    fn is_dictionary(&mut self, v: ValueId) -> bool {
+        match self.func.value_types.get(v).cloned() {
             Some(Type::Instance(id)) => {
-                let name = self.type_name(*id);
+                let name = self.type_name(id);
                 name.rsplit("::").next() == Some("Dictionary")
             }
             // AS3 Dictionary fields are often typed as Map<k, v> after type inference.
@@ -484,10 +489,10 @@ impl<'a> EmitCtx<'a> {
     ///
     /// Returns true when the collection is a concrete class (Instance) that isn't
     /// Object/Class/Dictionary — types that already have index signatures in TS.
-    fn is_struct_needing_index_coerce(&self, v: ValueId) -> bool {
-        if let Some(Type::Instance(id)) = self.func.value_types.get(v) {
-            let name = self.type_name(*id);
-            let short = name.rsplit("::").next().unwrap_or(name);
+    fn is_struct_needing_index_coerce(&mut self, v: ValueId) -> bool {
+        if let Some(Type::Instance(id)) = self.func.value_types.get(v).cloned() {
+            let name = self.type_name(id);
+            let short = name.rsplit("::").next().unwrap_or(&name);
             !matches!(short, "Object" | "Class" | "Dictionary")
         } else {
             false
@@ -495,10 +500,10 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Check if a value is XML or XMLList typed (needs String coercion when used as index).
-    fn is_xml_typed(&self, v: ValueId) -> bool {
-        if let Some(Type::Instance(id)) = self.func.value_types.get(v) {
-            let name = self.type_name(*id);
-            let short = name.rsplit("::").next().unwrap_or(name);
+    fn is_xml_typed(&mut self, v: ValueId) -> bool {
+        if let Some(Type::Instance(id)) = self.func.value_types.get(v).cloned() {
+            let name = self.type_name(id);
+            let short = name.rsplit("::").next().unwrap_or(&name);
             matches!(short, "XML" | "XMLList")
         } else {
             false

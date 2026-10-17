@@ -65,7 +65,7 @@ struct InlineSite {
 /// Attempt to inline all eligible calls in a single function.
 ///
 /// Returns `true` if at least one call was inlined.
-fn inline_function(caller: &mut Function, module: &Module) -> bool {
+fn inline_function(caller: &mut Function, module: &Module) -> Result<bool, CoreError> {
     // Collect eligible call sites.
     // We need block_idx + inst_pos so we can splice instructions in place.
     let mut sites: Vec<InlineSite> = vec![];
@@ -78,10 +78,20 @@ fn inline_function(caller: &mut Function, module: &Module) -> bool {
                 if callee.inline_hint != InlineHint::Always {
                     continue;
                 }
-                if callee.blocks.len() != 1 {
+                let mut callee_blocks = callee.blocks.values();
+                let (Some(callee_block), None) = (callee_blocks.next(), callee_blocks.next())
+                else {
                     continue;
+                };
+                if args.len() != callee.sig.params.len() {
+                    return Err(CoreError::Project(format!(
+                        "`{}` calls inline-always `{}` with {} argument(s) but it takes {}",
+                        caller.name,
+                        callee.name,
+                        args.len(),
+                        callee.sig.params.len()
+                    )));
                 }
-                let callee_block = callee.blocks.values().next().unwrap();
                 // Only inline single-block callees with a simple Return(Some(v)) terminator.
                 if !matches!(callee_block.terminator, Terminator::Return(Some(_))) {
                     continue;
@@ -110,7 +120,7 @@ fn inline_function(caller: &mut Function, module: &Module) -> bool {
     }
 
     if sites.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     // Process sites in reverse order within each block so that earlier
@@ -172,9 +182,12 @@ fn inline_function(caller: &mut Function, module: &Module) -> bool {
         }
 
         // Determine the caller-side value that maps to the callee's return value.
-        let inlined_return_vid: ValueId = *value_map
-            .get(&callee_ret_val)
-            .expect("callee return value must be in value_map");
+        let inlined_return_vid: ValueId = *value_map.get(&callee_ret_val).ok_or_else(|| {
+            CoreError::Project(format!(
+                "inline-always `{}` returns a value that none of its instructions or parameters define",
+                callee.name
+            ))
+        })?;
 
         // Remove the call instruction from the block and splice in the new instructions.
         let block_insts = &mut caller.blocks[block_id].insts;
@@ -207,7 +220,7 @@ fn inline_function(caller: &mut Function, module: &Module) -> bool {
         }
     }
 
-    true
+    Ok(true)
 }
 
 /// Substitute ValueIds in a Terminator using a substitution map.
@@ -285,7 +298,7 @@ impl Transform for Inline {
 
             for func_id in user_func_ids {
                 let mut func = module.functions[func_id].clone();
-                if inline_function(&mut func, &module) {
+                if inline_function(&mut func, &module)? {
                     module.functions[func_id] = func;
                     changed_this_round = true;
                 }

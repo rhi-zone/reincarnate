@@ -1,3 +1,5 @@
+use crate::error::CoreError;
+
 /// Configuration for debug dumps during the pipeline.
 ///
 /// When enabled, dumps IR and/or AST to stderr at key points. An optional
@@ -136,16 +138,22 @@ impl PassConfig {
     ///
     /// Note: passes injected by frontends via `FrontendOutput::frontend_passes`
     /// are not in `PassConfig` and cannot be skipped through it.
-    pub fn from_skip_list(skip: &[&str]) -> Self {
+    ///
+    /// A name that identifies no skippable pass is an error.
+    pub fn from_skip_list(skip: &[&str]) -> Result<Self, CoreError> {
         let mut config = Self::default();
         for name in skip {
-            config.set_skip(name);
+            if !config.set_skip(name) {
+                return Err(CoreError::Project(format!(
+                    "skip pass {name:?}: not a skippable pass"
+                )));
+            }
         }
-        config
+        Ok(config)
     }
 
     /// Disable the pass identified by `name`. Returns `true` if the name was
-    /// recognized, `false` otherwise (unknown names are silently ignored).
+    /// recognized, `false` otherwise (the config is left unchanged).
     pub fn set_skip(&mut self, name: &str) -> bool {
         match name {
             "inline" => self.inline = false,
@@ -331,7 +339,10 @@ impl LoweringConfig {
 ///
 /// `skip_passes` are applied on top of the preset's base `PassConfig`,
 /// allowing fine-grained overrides.
-pub fn resolve_preset(name: &str, skip_passes: &[&str]) -> Option<(PassConfig, LoweringConfig)> {
+pub fn resolve_preset(
+    name: &str,
+    skip_passes: &[&str],
+) -> Result<(PassConfig, LoweringConfig), CoreError> {
     let (mut pass, lowering) = match name {
         "literal" => (
             PassConfig {
@@ -350,15 +361,23 @@ pub fn resolve_preset(name: &str, skip_passes: &[&str]) -> Option<(PassConfig, L
             LoweringConfig::literal(),
         ),
         "optimized" => (PassConfig::default(), LoweringConfig::optimized()),
-        _ => return None,
+        _ => {
+            return Err(CoreError::Project(format!(
+                "unknown preset: {name:?} (valid: \"literal\", \"optimized\")"
+            )))
+        }
     };
 
     // Apply --skip-pass overrides on top of the preset.
     for name in skip_passes {
-        pass.set_skip(name);
+        if !pass.set_skip(name) {
+            return Err(CoreError::Project(format!(
+                "skip pass {name:?}: not a skippable pass"
+            )));
+        }
     }
 
-    Some((pass, lowering))
+    Ok((pass, lowering))
 }
 
 #[cfg(test)]
@@ -377,7 +396,7 @@ mod tests {
 
     #[test]
     fn skip_list_disables_passes() {
-        let config = PassConfig::from_skip_list(&["constant-folding"]);
+        let config = PassConfig::from_skip_list(&["constant-folding"]).unwrap();
         assert!(!config.constant_folding);
         assert!(config.cfg_simplify);
         assert!(config.coroutine_lowering);
@@ -394,7 +413,8 @@ mod tests {
             "redundant-cast-elimination",
             "mem2reg",
             "dead-code-elimination",
-        ]);
+        ])
+        .unwrap();
         assert!(!config.inline);
         assert!(!config.constant_folding);
         assert!(!config.cfg_simplify);
@@ -406,10 +426,9 @@ mod tests {
     }
 
     #[test]
-    fn skip_list_unknown_ignored() {
-        let config = PassConfig::from_skip_list(&["nonexistent"]);
-        assert!(config.constant_folding);
-        assert!(config.cfg_simplify);
+    fn skip_list_unknown_is_error() {
+        assert!(PassConfig::from_skip_list(&["nonexistent"]).is_err());
+        assert!(resolve_preset("optimized", &["nonexistent"]).is_err());
     }
 
     #[test]
@@ -449,8 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn preset_unknown_returns_none() {
-        assert!(resolve_preset("unknown", &[]).is_none());
+    fn preset_unknown_is_error() {
+        assert!(resolve_preset("unknown", &[]).is_err());
     }
 
     fn debug_with_filter(filter: &str) -> DebugConfig {
