@@ -14,6 +14,7 @@ use datawin::DataWin;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::func::{FuncId, MethodKind, Visibility};
+use reincarnate_core::ir::inst::CmpKind;
 use reincarnate_core::ir::module::{FieldDef, Global, Module, StructDef};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
 use reincarnate_core::pipeline::{Frontend, FrontendInput, FrontendOutput};
@@ -128,6 +129,7 @@ impl Frontend for GameMakerFrontend {
             register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone())?
                 .into_iter()
                 .collect();
+        register_gml_operator_builtins(mb.module_mut(), rt_ty.clone())?;
 
         // Generate throw-stubs for extension functions (EXTN chunk).
         // These resolve TS2304 "Cannot find name 'FS_*'" errors.
@@ -1625,6 +1627,38 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
         },
     )?;
     Ok(newly_registered(module, &before))
+}
+
+/// Register the runtime functions the bytecode operators lower to.
+///
+/// These have IR bodies (attached by `runtime_bodies::register_runtime_bodies`),
+/// so they are not backend-lowered. Each takes the runtime handle `_rt` as an
+/// explicit first parameter because its behaviour reads runtime state.
+///
+/// - `eps_{eq,ne,lt,le,gt,ge}_f64(_rt, a, b) -> Bool`: the number comparisons
+///   (`Cmp` on numeric operands), which use the `math_set_epsilon` epsilon.
+pub(crate) fn register_gml_operator_builtins(
+    module: &mut Module,
+    rt_ty: Type,
+) -> Result<(), CoreError> {
+    for kind in [
+        CmpKind::Eq,
+        CmpKind::Ne,
+        CmpKind::Lt,
+        CmpKind::Le,
+        CmpKind::Gt,
+        CmpKind::Ge,
+    ] {
+        module.register_runtime(
+            runtime_bodies::epsilon_comparison_name(kind),
+            FunctionSig {
+                params: vec![rt_ty.clone(), Type::Float(64), Type::Float(64)],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Register all GML syscall intrinsics on the module as plain runtime functions.

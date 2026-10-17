@@ -89,7 +89,7 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_arcsin(module)?;
     attach_body_arccos(module)?;
     attach_body_ln(module)?;
-    attach_body_math_get_epsilon(module)?;
+    attach_epsilon_comparisons(module)?;
     attach_body_is_nan(module)?;
     attach_body_is_infinity(module)?;
     attach_body_is_bool(module)?;
@@ -1114,16 +1114,95 @@ fn attach_body_ln(module: &mut Module) -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
-// math_get_epsilon() -> f64  =  0.00001
+// Number comparisons with the math_set_epsilon epsilon
+//
+// `eps_{eq,ne,lt,le,gt,ge}_f64(rt, a, b) -> Bool`, the GML `==`, `!=`, `<`,
+// `<=`, `>`, `>=` on two numbers. Source: GameMaker-HTML5
+// (https://github.com/YoYoGames/GameMaker-HTML5, commit 60e51be5)
+// scripts/functions/Function_Maths.js, `yyCompareVal` (number/number branch) and
+// `yyfequal`/`yyfnotequal`/`yyfless`/`yyflessequal`/`yyfgreater`/`yyfgreaterequal`:
+//
+//   f = a - b; if f is NaN and both a and b are infinite, f = 0;
+//   ret = NaN ? -2 : |f| <= eps ? 0 : f < 0 ? -1 : 1
+//   ==: ret == 0; !=: ret != 0; <: ret == -1; <=: ret in {-1, 0};
+//   >: ret == 1; >=: ret in {0, 1}   (ret == -2 is false for every ordering)
+//
+// `eps` is `math_get_epsilon()` of the runtime instance, which the same file
+// stores in `g_GMLMathEpsilon`. The branch conditions below are those
+// definitions with `ret` eliminated (`|f| <= eps` is `-eps <= f <= eps`; two
+// equal infinities are `a == b`; a NaN operand makes every test false).
 // ---------------------------------------------------------------------------
 
-fn attach_body_math_get_epsilon(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body("math_get_epsilon", &[], Type::Float(64), |b| {
-        let result = b.const_float(0.00001);
-        b.ret(Some(result));
-        Ok(())
-    })?;
+fn attach_epsilon_comparisons(module: &mut Module) -> Result<(), CoreError> {
+    let rt_ty = module
+        .runtime_type_id
+        .map(Type::Instance)
+        .ok_or_else(|| CoreError::Project("runtime bodies: no GameRuntime type".to_string()))?;
+    for kind in [
+        CmpKind::Eq,
+        CmpKind::Ne,
+        CmpKind::Lt,
+        CmpKind::Le,
+        CmpKind::Gt,
+        CmpKind::Ge,
+    ] {
+        module.attach_runtime_body(
+            epsilon_comparison_name(kind),
+            &[rt_ty.clone(), Type::Float(64), Type::Float(64)],
+            Type::Bool,
+            |b| {
+                let rt = b.param(0);
+                let a = b.param(1);
+                let bv = b.param(2);
+                let eps = b.try_call_named("math_get_epsilon", &[rt], Type::Float(64))?;
+                let diff = b.sub(a, bv)?;
+                let result = match kind {
+                    CmpKind::Eq | CmpKind::Ne => {
+                        let abs = b.try_call_named("abs_f64", &[diff], Type::Float(64))?;
+                        let near = b.cmp(CmpKind::Le, abs, eps);
+                        let same = b.cmp(CmpKind::Eq, a, bv);
+                        let eq = b.bool_or(same, near);
+                        if kind == CmpKind::Eq {
+                            eq
+                        } else {
+                            b.not(eq)
+                        }
+                    }
+                    CmpKind::Lt => {
+                        let neg_eps = b.neg(eps)?;
+                        b.cmp(CmpKind::Lt, diff, neg_eps)
+                    }
+                    CmpKind::Gt => b.cmp(CmpKind::Gt, diff, eps),
+                    CmpKind::Le => {
+                        let within = b.cmp(CmpKind::Le, diff, eps);
+                        let same = b.cmp(CmpKind::Eq, a, bv);
+                        b.bool_or(within, same)
+                    }
+                    CmpKind::Ge => {
+                        let neg_eps = b.neg(eps)?;
+                        let within = b.cmp(CmpKind::Ge, diff, neg_eps);
+                        let same = b.cmp(CmpKind::Eq, a, bv);
+                        b.bool_or(within, same)
+                    }
+                };
+                b.ret(Some(result));
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
+}
+
+/// The runtime function name of the epsilon comparison for `kind`.
+pub(crate) fn epsilon_comparison_name(kind: CmpKind) -> &'static str {
+    match kind {
+        CmpKind::Eq => "eps_eq_f64",
+        CmpKind::Ne => "eps_ne_f64",
+        CmpKind::Lt => "eps_lt_f64",
+        CmpKind::Le => "eps_le_f64",
+        CmpKind::Gt => "eps_gt_f64",
+        CmpKind::Ge => "eps_ge_f64",
+    }
 }
 
 // ---------------------------------------------------------------------------

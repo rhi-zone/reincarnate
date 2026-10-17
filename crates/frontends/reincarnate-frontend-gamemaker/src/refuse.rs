@@ -232,6 +232,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
+        crate::register_gml_operator_builtins(mb.module_mut(), Type::Instance(rt_type_id))
+            .unwrap();
         let mut module = mb.build();
         declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
         crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();

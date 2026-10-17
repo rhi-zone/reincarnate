@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use datawin::bytecode::decode::{Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::DataType;
+use datawin::bytecode::types::{ComparisonKind, DataType};
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::inst::CmpKind;
@@ -72,7 +72,7 @@ pub(super) fn translate_instruction(
 
         // Bitwise, boolean, comparison
         Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr | Opcode::Cmp => {
-            translate_bitwise_cmp_op(inst, fb, stack, gml_sizes)?;
+            translate_bitwise_cmp_op(inst, fb, stack, gml_sizes, rt_val)?;
         }
 
         // Control flow (branches, return, exit)
@@ -470,6 +470,7 @@ fn translate_bitwise_cmp_op(
     fb: &mut FunctionBuilder,
     stack: &mut Vec<ValueId>,
     gml_sizes: &mut HashMap<ValueId, u8>,
+    rt_val: ValueId,
 ) -> Result<(), String> {
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
 
@@ -527,28 +528,77 @@ fn translate_bitwise_cmp_op(
             stack.push(r);
         }
         Opcode::Cmp => {
-            if let Operand::Comparison(kind) = inst.operand {
-                // The manual states that the epsilon of math_set_epsilon
-                // (default 0.00001) applies to every comparison operator on
-                // numbers (`<`, `<=`, `==`, `!=`, `>`, `>=`), so the emitted
-                // strict JS comparison is not equivalent. It says only that
-                // comparisons "also work for strings" (no equality or
-                // ordering rule) and nothing about mixed or Variable operands.
-                // No operand combination is proven equivalent.
-                return Err(format!(
-                    "{:#x}: Cmp {:?} on {:?} and {:?} operands is not translated",
-                    inst.offset, kind, inst.type1, inst.type2
-                ));
-            } else {
+            let Operand::Comparison(kind) = inst.operand else {
                 return Err(format!(
                     "{:#x}: Cmp without comparison operand",
                     inst.offset
                 ));
-            }
+            };
+            let cmp_kind = match kind {
+                ComparisonKind::Less => CmpKind::Lt,
+                ComparisonKind::LessEqual => CmpKind::Le,
+                ComparisonKind::Equal => CmpKind::Eq,
+                ComparisonKind::NotEqual => CmpKind::Ne,
+                ComparisonKind::GreaterEqual => CmpKind::Ge,
+                ComparisonKind::Greater => CmpKind::Gt,
+            };
+            // `Type1` is the right operand, `Type2` the left (Underanalyzer
+            // `BytecodeContext.Emit`: `rightType, leftType`); the left operand
+            // was pushed first, so it is popped second.
+            let is_real = |dt: DataType| {
+                matches!(dt, DataType::Double | DataType::Int32 | DataType::Int16)
+            };
+            let b = pop(stack, inst)?;
+            let a = pop(stack, inst)?;
+            let r = if is_real(inst.type1) && is_real(inst.type2) {
+                // Two numbers. GameMaker-HTML5 (scripts/functions/Function_Maths.js:
+                // `yyCompareVal`, `yyfequal` ... `yyfgreaterequal`) compares them
+                // with the epsilon of `math_set_epsilon`, read here from the
+                // runtime instance. An `Int32`/`Int16` operand is a whole number,
+                // for which an epsilon below 1 changes nothing, and is promoted
+                // to the other operand's type (see `binary_arith_suffix`).
+                fb.try_call_named(
+                    crate::runtime_bodies::epsilon_comparison_name(cmp_kind),
+                    &[rt_val, a, b],
+                    Type::Bool,
+                )
+                .map_err(|e| e.to_string())?
+            } else if inst.type1 == DataType::String && inst.type2 == DataType::String {
+                // Two strings: equal iff identical, otherwise ordered by the
+                // target's string order (GameMaker-HTML5 `yyCompareVal`, string
+                // branch: `===`, then `>`; no epsilon).
+                fb.cmp(cmp_kind, a, b)
+            } else {
+                return Err(cmp_refusal(inst, kind));
+            };
+            // The result of a comparison is a Boolean stack slot (Underanalyzer
+            // `BinaryResultWith`, `Opcode.Compare`).
+            gml_sizes.insert(r, gml_slot_units(DataType::Bool));
+            stack.push(r);
         }
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// Why a comparison between these operand types is refused.
+fn cmp_refusal(inst: &Instruction, kind: ComparisonKind) -> String {
+    let (t1, t2) = (inst.type1, inst.type2);
+    let why = if t1 == DataType::Variable || t2 == DataType::Variable {
+        // GameMaker-HTML5 `yyCompareVal` (scripts/functions/Function_Maths.js)
+        // decides a comparison of values of different kinds by coercions specific
+        // to that runner (a string is parsed as a number by a prefix match, a
+        // boolean becomes 0 or 1, ...), and `yyfless` and its siblings raise "illegal
+        // array use" when an operand is an array. No other source gives the VM's
+        // rule, and the IR cannot raise a GML error.
+        "a Variable operand holds a value of a type only known at run time; the rule for operands of different types is runner specific and an array operand is a GML error"
+    } else {
+        "no source establishes the comparison for this operand pair (Bool, Int64, Float and String against a number are not covered)"
+    };
+    format!(
+        "{:#x}: Cmp {kind:?} on {t1:?} and {t2:?} operands is not translated: {why}",
+        inst.offset
+    )
 }
 
 // ============================================================

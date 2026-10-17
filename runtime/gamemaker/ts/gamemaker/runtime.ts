@@ -101,6 +101,16 @@ export class GameRuntime {
     }
   }
 
+  /**
+   * Epsilon of the number comparisons (`math_get_epsilon` / `math_set_epsilon`).
+   * Default 0.00001, as in GameMaker-HTML5 `g_GMLMathEpsilon`
+   * (scripts/functions/Function_Maths.js) and the manual's `math_set_epsilon` page.
+   */
+  private _mathEpsilon = 0.00001;
+
+  /** GML `math_get_epsilon()`: the epsilon the number comparisons use. */
+  math_get_epsilon(): number { return this._mathEpsilon; }
+
   // ---- Draw config setters ----
 
   draw_set_halign(halign: number): void { this._draw.config.halign = halign; }

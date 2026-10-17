@@ -4,7 +4,7 @@ use datawin::bytecode::encode::encode;
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, VariableRef};
 use reincarnate_core::entity::EntityRef as _;
-use reincarnate_core::ir::inst::{Op, Terminator};
+use reincarnate_core::ir::inst::{CmpKind, Op, Terminator};
 use reincarnate_core::ir::module::Module;
 
 static EMPTY_ASSET_REF_NAMES: std::sync::LazyLock<HashMap<u32, String>> =
@@ -41,7 +41,8 @@ static GML_MODULE: std::sync::LazyLock<Module> = std::sync::LazyLock::new(|| {
     let mut m = Module::new("test_gml".to_string());
     let rt_type_id = m.intern_type("GameRuntime");
     let rt_ty = reincarnate_core::ir::ty::Type::Instance(rt_type_id);
-    crate::register_gml_syscall_intrinsics(&mut m, rt_ty).unwrap();
+    crate::register_gml_syscall_intrinsics(&mut m, rt_ty.clone()).unwrap();
+    crate::register_gml_operator_builtins(&mut m, rt_ty).unwrap();
     m
 });
 
@@ -887,40 +888,227 @@ fn test_arithmetic_add_sub_mul() {
 }
 
 // -----------------------------------------------------------------------
-// Comparison (Cmp): never translated
+// Comparison (Cmp)
 // -----------------------------------------------------------------------
 
-/// The manual applies the math_set_epsilon epsilon to every number
-/// comparison and states no string, mixed or Variable comparison rule, so no
-/// Cmp is proven equivalent to the emitted strict comparison.
-#[test]
-fn test_cmp_is_an_error_for_every_kind_and_operand_type() {
+/// Translate `instructions` against the GML test module and return the function.
+fn translate_gml(instructions: Vec<Instruction>) -> reincarnate_core::ir::func::Function {
+    let bytecode = encode(&instructions).expect("encode");
+    let vars: Vec<(String, i32)> = vec![];
+    let vari_ref_map: HashMap<usize, usize> = HashMap::new();
+    let fn_names: HashMap<u32, String> = HashMap::new();
+    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        false,
+        0,
+        &vars,
+        &vari_ref_map,
+        &func_ref_map,
+        &obj_names,
+        &fn_names,
+        &script_names,
+        &GML_MODULE.runtime_registry,
+    );
+    translate_code_entry(&bytecode, "test_gml", &ctx)
+        .expect("translation failed")
+        .0
+}
+
+/// The (callee name, args) of every `Op::Call` in `func`.
+fn named_calls(func: &reincarnate_core::ir::func::Function) -> Vec<(&'static str, Vec<ValueId>)> {
+    func.insts
+        .values()
+        .filter_map(|i| match &i.op {
+            Op::Call { func: f, args } => Some((gml_func_name(*f), args.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The float constant that produced `v`, if it is one.
+fn float_const_of(func: &reincarnate_core::ir::func::Function, v: ValueId) -> Option<f64> {
+    func.insts.values().find_map(|i| match (&i.op, i.result) {
+        (Op::Const(Constant::Float(f)), Some(r)) if r == v => Some(*f),
+        _ => None,
+    })
+}
+
+fn cmp_inst(
+    kind: datawin::bytecode::types::ComparisonKind,
+    type1: DataType,
+    type2: DataType,
+) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Cmp,
+        type1,
+        type2,
+        operand: Operand::Comparison(kind),
+    }
+}
+
+fn all_comparison_kinds() -> [datawin::bytecode::types::ComparisonKind; 6] {
     use datawin::bytecode::types::ComparisonKind;
-    for kind in [
+    [
         ComparisonKind::Less,
         ComparisonKind::LessEqual,
         ComparisonKind::Equal,
         ComparisonKind::NotEqual,
         ComparisonKind::GreaterEqual,
         ComparisonKind::Greater,
-    ] {
+    ]
+}
+
+/// A comparison of two numbers (Double, Int32 or Int16 in any combination)
+/// calls the epsilon comparison of its kind with the runtime handle first and
+/// the operands in push order (the left operand is the one pushed first).
+/// Source: GameMaker-HTML5 Function_Maths.js `yyCompareVal`.
+#[test]
+fn test_number_cmp_calls_the_epsilon_comparison() {
+    use datawin::bytecode::types::ComparisonKind;
+    let name_of = |kind| match kind {
+        ComparisonKind::Less => "eps_lt_f64",
+        ComparisonKind::LessEqual => "eps_le_f64",
+        ComparisonKind::Equal => "eps_eq_f64",
+        ComparisonKind::NotEqual => "eps_ne_f64",
+        ComparisonKind::GreaterEqual => "eps_ge_f64",
+        ComparisonKind::Greater => "eps_gt_f64",
+    };
+    for kind in all_comparison_kinds() {
         for (t1, t2) in [
             (DataType::Double, DataType::Double),
+            (DataType::Int32, DataType::Double),
+            (DataType::Double, DataType::Int32),
+            (DataType::Int32, DataType::Int32),
             (DataType::Int16, DataType::Int16),
-            (DataType::String, DataType::String),
+        ] {
+            let func = translate_gml(vec![
+                pushi(1),
+                pushi(2),
+                cmp_inst(kind, t1, t2),
+                popz_any(),
+                exit_inst(),
+            ]);
+            let calls = named_calls(&func);
+            assert_eq!(calls.len(), 1, "{kind:?} {t1:?} {t2:?}: {calls:?}");
+            let (name, args) = &calls[0];
+            assert_eq!(*name, name_of(kind), "{kind:?} {t1:?} {t2:?}");
+            assert_eq!(args.len(), 3, "{kind:?} {t1:?} {t2:?}");
+            assert_eq!(args[0], func.blocks[func.entry].params[0].value, "rt first");
+            assert_eq!(float_const_of(&func, args[1]), Some(1.0), "left operand");
+            assert_eq!(float_const_of(&func, args[2]), Some(2.0), "right operand");
+        }
+    }
+}
+
+/// The epsilon comparison bodies read the epsilon from the runtime instance
+/// (`math_get_epsilon(_rt)`), never from a constant.
+#[test]
+fn test_epsilon_comparison_bodies_read_the_runtime_epsilon() {
+    let (module, _) = crate::refuse::tests::gml_module();
+    for kind in all_comparison_kinds() {
+        let cmp_kind = match kind {
+            datawin::bytecode::types::ComparisonKind::Less => CmpKind::Lt,
+            datawin::bytecode::types::ComparisonKind::LessEqual => CmpKind::Le,
+            datawin::bytecode::types::ComparisonKind::Equal => CmpKind::Eq,
+            datawin::bytecode::types::ComparisonKind::NotEqual => CmpKind::Ne,
+            datawin::bytecode::types::ComparisonKind::GreaterEqual => CmpKind::Ge,
+            datawin::bytecode::types::ComparisonKind::Greater => CmpKind::Gt,
+        };
+        let name = crate::runtime_bodies::epsilon_comparison_name(cmp_kind);
+        let f = &module.functions[module.runtime_registry[name]];
+        let epsilon_reads: Vec<_> = f
+            .insts
+            .values()
+            .filter_map(|i| match &i.op {
+                Op::Call { func, args } => {
+                    (module.functions[*func].name == "math_get_epsilon").then_some(args.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(epsilon_reads.len(), 1, "{name}");
+        assert_eq!(epsilon_reads[0], vec![f.blocks[f.entry].params[0].value]);
+        assert!(
+            f.insts
+                .values()
+                .all(|i| !matches!(&i.op, Op::Const(Constant::Float(v)) if *v == 0.00001)),
+            "{name} hard-codes the default epsilon"
+        );
+        assert_eq!(f.sig.params.len(), 3, "{name}");
+        assert_eq!(f.sig.return_ty, reincarnate_core::ir::ty::Type::Bool);
+    }
+}
+
+/// A comparison of two strings is the target's string comparison, with no
+/// epsilon (GameMaker-HTML5 `yyCompareVal`, string branch).
+#[test]
+fn test_string_cmp_is_a_plain_comparison() {
+    let core_name = |kind| match kind {
+        datawin::bytecode::types::ComparisonKind::Less => "cmp_lt",
+        datawin::bytecode::types::ComparisonKind::LessEqual => "cmp_le",
+        datawin::bytecode::types::ComparisonKind::Equal => "cmp_eq",
+        datawin::bytecode::types::ComparisonKind::NotEqual => "cmp_ne",
+        datawin::bytecode::types::ComparisonKind::GreaterEqual => "cmp_ge",
+        datawin::bytecode::types::ComparisonKind::Greater => "cmp_gt",
+    };
+    for kind in all_comparison_kinds() {
+        let func = translate_gml(vec![
+            pushi(1),
+            pushi(2),
+            cmp_inst(kind, DataType::String, DataType::String),
+            popz_any(),
+            exit_inst(),
+        ]);
+        let calls = named_calls(&func);
+        assert_eq!(calls.len(), 1, "{kind:?}: {calls:?}");
+        assert_eq!(calls[0].0, core_name(kind));
+        assert_eq!(calls[0].1.len(), 2);
+    }
+}
+
+/// The result of a comparison is a Boolean stack slot (one unit), so a `Dup`
+/// after it duplicates one slot.
+#[test]
+fn test_cmp_result_is_a_bool_slot() {
+    use datawin::bytecode::types::ComparisonKind;
+    let func = translate_gml(vec![
+        pushi(1),
+        pushi(2),
+        cmp_inst(ComparisonKind::Less, DataType::Double, DataType::Double),
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Dup,
+            type1: DataType::Bool,
+            type2: DataType::Double,
+            operand: Operand::Dup(0),
+        },
+        popz_any(),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func).len(), 1);
+}
+
+/// Operand pairs no source establishes stay refused, each naming the pair.
+#[test]
+fn test_unestablished_cmp_operand_pairs_are_errors() {
+    for kind in all_comparison_kinds() {
+        for (t1, t2) in [
             (DataType::Variable, DataType::Variable),
             (DataType::Variable, DataType::Double),
+            (DataType::Int32, DataType::Variable),
+            (DataType::String, DataType::Double),
+            (DataType::Bool, DataType::Bool),
+            (DataType::Int64, DataType::Int64),
+            (DataType::Float, DataType::Float),
         ] {
             let err = translate_expecting_error(vec![
                 pushi(1),
                 pushi(2),
-                Instruction {
-                    offset: 0,
-                    opcode: Opcode::Cmp,
-                    type1: t1,
-                    type2: t2,
-                    operand: Operand::Comparison(kind),
-                },
+                cmp_inst(kind, t1, t2),
                 popz_any(),
                 exit_inst(),
             ]);

@@ -153,6 +153,7 @@ static STATEFUL_RUNTIME_NAMES: &[&str] = &[
     "is_instanceof",
     "matrix_multiply",
     "matrix_transform_vertex",
+    "math_get_epsilon",
     "method",
     "mp_grid_add_cell",
     "mp_grid_add_rectangle",

@@ -1998,7 +1998,8 @@
         "setAllField",
         "withInstances",
         "getInstances",
-        "getInstancesOf"
+        "getInstancesOf",
+        "math_get_epsilon"
       ],
       "path": "gamemaker/runtime",
       "stateful": true
