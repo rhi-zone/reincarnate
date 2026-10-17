@@ -104,13 +104,12 @@ Always pass `--include-ignored`. Edit all files first, then build once.
 
 The single authoritative type representation. `TypeDecl::Object` carries `name`, `namespace`, `visibility`, `parent`, `fields`, `methods`, `class_ref`, and `inferred`.
 
-**Lifecycle:** Written by `ModuleBuilder::add_struct()` and `intern_type()`. Enriched by the core pass `ConstructorStructInfer` (adds `inferred` entries) and by frontend passes (e.g. GameMaker's `GmlConstructorParent` sets `parent`). Read by all passes and backend emitters.
+**Lifecycle:** Written by `ModuleBuilder::add_struct()` and `intern_type()`. Read by all passes and backend emitters.
 
 **Key invariants:**
 - Instance-side entries are keyed by plain name in `module.type_names` (e.g. `"Foo"` → TypeId).
 - Static-side (classref) entries are keyed by `"classref::Foo"` in `module.type_names`. Both have `name: Some("Foo")`.
 - `ClassDef.type_id` points to the instance-side TypeId. Pure structs are TypeDecl::Object entries whose TypeId does not appear as any `ClassDef.type_id`.
-- `build_own_fields` in `constraint_solve_hm.rs` reads fields from `module.types`. `build_all_fields` walks the `parent` chain via `module.types`.
 
 `StructDef` is retained as a parameter type for `ModuleBuilder::add_struct()` for frontend convenience — it is not stored on `Module`. Frontends call `add_struct(def: StructDef) -> TypeId` which interns the name and writes namespace, visibility, and fields into `module.types`.
 
