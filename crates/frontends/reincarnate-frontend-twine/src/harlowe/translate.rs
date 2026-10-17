@@ -29,9 +29,6 @@ pub struct TranslateResult {
     pub func: Function,
     /// Callback functions generated for link hooks, live intervals, etc.
     pub callbacks: Vec<Function>,
-    /// Optional storylet condition function generated from `(storylet: when expr)`.
-    /// Standalone exported function `(_rt) -> condition` for the storylet system.
-    pub storylet_cond: Option<Function>,
 }
 
 /// Sanitize a passage name into a valid function name.
@@ -77,7 +74,6 @@ pub fn translate_passage(
         set_target: None,
         passage_name: name.to_string(),
         source: source.to_string(),
-        storylet_cond: None,
         errors: Vec::new(),
     };
 
@@ -89,12 +85,10 @@ pub fn translate_passage(
     }
 
     let callbacks = std::mem::take(&mut ctx.callbacks);
-    let storylet_cond = ctx.storylet_cond.take();
 
     Ok(TranslateResult {
         func: ctx.fb.build(),
         callbacks,
-        storylet_cond,
     })
 }
 
@@ -113,8 +107,6 @@ struct TranslateCtx {
     passage_name: String,
     /// Raw passage source text, for span-based diagnostic context.
     source: String,
-    /// Storylet condition function, if this passage contains `(storylet: when expr)`.
-    storylet_cond: Option<Function>,
     /// Constructs this translator does not implement, one message each. Any entry
     /// makes translation of the passage fail.
     errors: Vec<String>,
@@ -825,9 +817,8 @@ impl TranslateCtx {
                 self.unhandled_macro(mac, "has no lowering");
             }
 
-            // Storylet system (Harlowe 3.3+)
-            "storylet" => self.lower_storylet_macro(mac),
-            "exclusivity" | "iconundo" | "iconredo" | "iconrestart" => {
+            // Storylet system (Harlowe 3.3+) and sidebar icons
+            "storylet" | "exclusivity" | "iconundo" | "iconredo" | "iconrestart" => {
                 self.unhandled_macro(mac, "has no runtime implementation");
             }
 
@@ -1688,47 +1679,6 @@ impl TranslateCtx {
         }
     }
 
-    // ── Storylet system ────────────────────────────────────────────
-
-    /// `(storylet: when expr)` — marks this passage as a storylet.
-    ///
-    /// Builds a standalone condition function `storylet_cond_<passage>(_rt)`
-    /// and stores it in `self.storylet_cond` for export.
-    fn lower_storylet_macro(&mut self, mac: &MacroNode) {
-        let cond_arg = match mac.args.first() {
-            Some(a) => a.clone(),
-            None => {
-                self.unhandled_macro(mac, "without a condition");
-                return;
-            }
-        };
-
-        // Build a standalone condition function (no `h` param — only `_rt` via
-        // emit.rs's stateful-module prepend).
-        let cond_name = format!("storylet_cond_{}", self.func_name);
-        let cond_sig = FunctionSig {
-            params: vec![],
-            return_ty: self.fb.fresh_var(),
-            defaults: vec![],
-            has_rest_param: false,
-        };
-        let cond_fb = FunctionBuilder::new(&cond_name, cond_sig, Visibility::Public);
-
-        // Evaluate the condition inside the new FunctionBuilder context.
-        let saved_fb = std::mem::replace(&mut self.fb, cond_fb);
-        let saved_temps = std::mem::take(&mut self.temp_vars);
-        self.closure_depth += 1;
-
-        let result = self.lower_expr(&cond_arg);
-        self.fb.ret(Some(result));
-
-        let cond_fb = std::mem::replace(&mut self.fb, saved_fb);
-        self.temp_vars = saved_temps;
-        self.closure_depth -= 1;
-
-        self.storylet_cond = Some(cond_fb.build());
-    }
-
     // ── HAL (Harlowe Audio Library) macros ─────────────────────────
 
     /// `(track: name, command, ...args)`, `(playlist: ...)`, `(group: ...)` —
@@ -2518,6 +2468,9 @@ You are at the plaza
             "(print: (monthname:))",
             "(print: (yearday:))",
             "(current-time:)",
+            "(storylet: when $x is 1)",
+            "(print: (open-storylets:))",
+            "(print: (storylets-of: ?a))",
             "(set: $x to (print: (sorted: ...$a)))",
             "(save-game: \"a\")",
             "(savegame: \"a\", \"file\")",

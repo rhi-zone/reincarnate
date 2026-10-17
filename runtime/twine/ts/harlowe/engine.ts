@@ -24,8 +24,6 @@ export interface PassageInfo {
 // HANDWRITTEN
 export class HarloweEngine {
   private rt: HarloweRuntime;
-  /** Map from passage name to its storylet condition function. */
-  storyletConditions: Record<string, (rt: HarloweRuntime) => boolean> = {};
   /** Map from passage name to its raw source text, for `(passage:)'s source`. */
   passageSources: Map<string, string> = new Map();
 
@@ -51,11 +49,6 @@ export class HarloweEngine {
       throw new Error(`[harlowe] no source recorded for passage "${name}"`);
     }
     return src;
-  }
-
-  /** Register the storylet condition map. Nothing reads it: `(open-storylets:)` is not implemented. */
-  registerStoryletsConditions(conditions: Record<string, (rt: HarloweRuntime) => boolean>): void {
-    this.storyletConditions = conditions;
   }
 
   // --- DOM helpers ---

@@ -257,25 +257,6 @@ fn build_passage_sources(modules: &[Module]) -> String {
     }
 }
 
-/// Build storylet conditions map: `{ "Name": storylet_cond_fn, ... }`.
-fn build_storylet_conditions(modules: &[Module]) -> String {
-    let mut entries = Vec::new();
-    for module in modules {
-        for (display_name, cond_func_name) in &module.passage_storylets {
-            let escaped = display_name.replace('\\', "\\\\").replace('"', "\\\"");
-            entries.push(format!(
-                "  \"{escaped}\": {}",
-                sanitize_ident(cond_func_name)
-            ));
-        }
-    }
-    if entries.is_empty() {
-        "{}".to_string()
-    } else {
-        format!("{{\n{}\n}}", entries.join(",\n"))
-    }
-}
-
 /// Build user script call statements (e.g. `__user_script_0();`).
 ///
 /// Detects functions named `__user_script_*` in the module and emits
@@ -494,7 +475,6 @@ fn generate_main(
             })?,
             None => "undefined".to_string(),
         };
-        let storylet_conditions = build_storylet_conditions(modules);
         let expanded = entry
             .replace("{classes}", &class_list)
             .replace("{passages}", &passage_map)
@@ -503,8 +483,7 @@ fn generate_main(
             .replace("{userScripts}", &user_scripts)
             .replace("{startPassage}", &start_passage)
             .replace("{rootClass}", &root_class)
-            .replace("{persistence}", &persistence_json)
-            .replace("{storylets}", &storylet_conditions);
+            .replace("{persistence}", &persistence_json);
         let _ = writeln!(out, "{}", expanded);
     } else if let Some(code) = metadata_entry_code(modules, runtime_config)? {
         out.push_str(&code);
