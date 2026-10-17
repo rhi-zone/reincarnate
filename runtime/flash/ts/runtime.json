@@ -1,8 +1,5 @@
 {
-  "system_modules": {
-    "Flash.Object": { "path": "flash/object" },
-    "Flash.Class": { "path": "flash/class" }
-  },
+  "system_modules": {},
   "scaffold": {
     "imports": [
       { "names": ["createFlashRuntime"], "path": "flash/runtime" }
@@ -10,7 +7,7 @@
     "entry": "createFlashRuntime().start({rootClass});"
   },
   "class_preamble": {
-    "names": ["QN_KEY", "registerClass", "registerClassTraits", "registerInterface", "isType", "asType", "int", "uint", "Class", "getDefinitionByName", "registerClassAlias"],
+    "names": ["int", "uint"],
     "path": "flash/utils"
   },
   "type_definitions": {
