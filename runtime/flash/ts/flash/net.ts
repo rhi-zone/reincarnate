@@ -8,7 +8,7 @@
  * FileReference, SharedObject.
  */
 
-import { EventDispatcher, Event, IOErrorEvent, ProgressEvent, SecurityErrorEvent } from "./events";
+import { EventDispatcher, Event, IOErrorEvent, ProgressEvent } from "./events";
 import {
   fetchResource,
   hasFetch,
@@ -210,16 +210,9 @@ export class FileReference extends EventDispatcher {
   }
 
   save(data: unknown, defaultFileName?: string): void {
-    // Best-effort download via platform API.
-    try {
-      const blob = new Blob([typeof data === "string" ? data : JSON.stringify(data)]);
-      triggerDownload(blob, defaultFileName ?? "download");
-      this.dispatchEvent(new Event(Event.COMPLETE));
-    } catch {
-      this.dispatchEvent(
-        new SecurityErrorEvent(SecurityErrorEvent.SECURITY_ERROR),
-      );
-    }
+    const blob = new Blob([typeof data === "string" ? data : JSON.stringify(data)]);
+    triggerDownload(blob, defaultFileName ?? "download");
+    this.dispatchEvent(new Event(Event.COMPLETE));
   }
 
   upload(_request: URLRequest, _uploadDataFieldName?: string, _testUpload?: boolean): void {}
@@ -278,12 +271,8 @@ export class SharedObject {
     so._name = name;
     const stored = loadLocal(SHARED_OBJECT_PREFIX + name);
     if (stored) {
-      try {
-        so._data = JSON.parse(stored);
-        so.size = stored.length;
-      } catch {
-        so._data = {};
-      }
+      so._data = JSON.parse(stored);
+      so.size = stored.length;
     }
     return so;
   }

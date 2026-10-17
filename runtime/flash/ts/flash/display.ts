@@ -1041,26 +1041,18 @@ function _initTimelineChildren(obj: MovieClip): void {
 
     // Fall back to getDefinitionByName for user-defined types (UIScrollBar, etc.).
     if (!factory) {
-      try {
-        const ctor = getDefinitionByName(trait.type);
-        if (typeof ctor === "function" && _isDisplayObjectSubclass(ctor)) {
-          factory = () => new (ctor as any)();
-        }
-      } catch {
-        // Type not registered — skip this trait.
+      const ctor = getDefinitionByName(trait.type);
+      if (typeof ctor === "function" && _isDisplayObjectSubclass(ctor)) {
+        factory = () => new (ctor as any)();
       }
     }
 
     if (!factory) continue;
 
-    try {
-      const child = factory();
-      child.name = trait.name;
-      obj.addChild(child);
-      (obj as any)[trait.name] = child;
-    } catch {
-      // Constructor may require arguments we can't provide — skip.
-    }
+    const child = factory();
+    child.name = trait.name;
+    obj.addChild(child);
+    (obj as any)[trait.name] = child;
   }
 }
 
@@ -1211,12 +1203,6 @@ export class Loader extends DisplayObjectContainer {
         this.content = sprite;
         this.addChild(sprite);
         this.contentLoaderInfo.content = sprite;
-        this.contentLoaderInfo.bytesLoaded = data.byteLength;
-        this.contentLoaderInfo.bytesTotal = data.byteLength;
-        this.contentLoaderInfo.dispatchEvent(new Event(Event.COMPLETE));
-      })
-      .catch(() => {
-        // Not an image — still dispatch COMPLETE (some content types don't produce bitmaps).
         this.contentLoaderInfo.bytesLoaded = data.byteLength;
         this.contentLoaderInfo.bytesTotal = data.byteLength;
         this.contentLoaderInfo.dispatchEvent(new Event(Event.COMPLETE));

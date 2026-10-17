@@ -504,11 +504,7 @@ export class ByteArray {
     this._checkRead(length);
     const bytes = new Uint8Array(this._buffer, this.position, length);
     this.position += length;
-    try {
-      return new TextDecoder(charSet).decode(bytes);
-    } catch {
-      return new TextDecoder("utf-8").decode(bytes);
-    }
+    return new TextDecoder(charSet).decode(bytes);
   }
 
   readObject(): unknown {

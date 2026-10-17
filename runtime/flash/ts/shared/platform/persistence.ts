@@ -33,7 +33,7 @@ function keyToFilename(key: string): string {
   return encodeURIComponent(key);
 }
 function filenameToKey(name: string): string {
-  try { return decodeURIComponent(name); } catch { return name; }
+  return decodeURIComponent(name);
 }
 
 function bytesToBase64(data: Uint8Array): string {
@@ -52,36 +52,19 @@ function base64ToBytes(b64: string): Uint8Array {
 /**
  * Initialize persistence. Await once at startup before the game loop begins.
  * Loads all OPFS files into the in-memory cache for subsequent sync reads.
- * Falls back to preloading from localStorage when OPFS is unavailable.
+ * Reads of keys not in the cache fall through to localStorage.
  */
 // HANDWRITTEN
 export async function initPersistence(state: PersistenceState): Promise<void> {
   if (typeof navigator === "undefined" || !("storage" in navigator)) return;
-  try {
-    const dir = await navigator.storage.getDirectory();
-    state.opfsDir = dir;
-    // Preload all OPFS entries into cache so reads are sync after init.
-    for await (const [filename, handle] of dir.entries()) {
-      if (handle.kind === "file") {
-        try {
-          const file = await (handle as FileSystemFileHandle).getFile();
-          const buf = await file.arrayBuffer();
-          state.cache.set(filenameToKey(filename), new Uint8Array(buf));
-        } catch { /* skip unreadable files */ }
-      }
-    }
-  } catch {
-    // OPFS unavailable (older browser, incognito with restrictions, etc.).
-    // Preload from localStorage so reads are still sync after init.
-    if (typeof localStorage !== "undefined") {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key === null) continue;
-        const val = localStorage.getItem(key);
-        if (val !== null) {
-          try { state.cache.set(key, base64ToBytes(val)); } catch { /* skip malformed entries */ }
-        }
-      }
+  const dir = await navigator.storage.getDirectory();
+  state.opfsDir = dir;
+  // Preload all OPFS entries into cache so reads are sync after init.
+  for await (const [filename, handle] of dir.entries()) {
+    if (handle.kind === "file") {
+      const file = await (handle as FileSystemFileHandle).getFile();
+      const buf = await file.arrayBuffer();
+      state.cache.set(filenameToKey(filename), new Uint8Array(buf));
     }
   }
 }
@@ -95,8 +78,7 @@ export async function initPersistence(state: PersistenceState): Promise<void> {
 export function storePersistence(state: PersistenceState, key: string, data: Uint8Array): void {
   state.cache.set(key, data);
   // localStorage is string-based; encode as base64.
-  // Swallow quota errors: data is already in cache, so the session is unaffected.
-  try { localStorage.setItem(key, bytesToBase64(data)); } catch (e) { console.warn("persistence: localStorage write failed", e); }
+  localStorage.setItem(key, bytesToBase64(data));
   if (state.opfsDir) {
     const dir = state.opfsDir;
     const filename = keyToFilename(key);
@@ -114,9 +96,8 @@ export function storePersistence(state: PersistenceState, key: string, data: Uin
             .then(dst => dst.createWritable())
             .then(w => w.write(buf).then(() => w.close()))
           )
-          .then(() => dir.removeEntry(tmpFilename).catch(() => {}))
-      ))
-      .catch(() => { /* OPFS write failed; localStorage retains the data */ });
+          .then(() => dir.removeEntry(tmpFilename))
+      ));
   }
 }
 
@@ -132,13 +113,9 @@ export function fetchPersistence(state: PersistenceState, key: string): Uint8Arr
   if (typeof localStorage !== "undefined") {
     const val = localStorage.getItem(key);
     if (val !== null) {
-      try {
-        const bytes = base64ToBytes(val);
-        state.cache.set(key, bytes); // promote to cache for future reads
-        return bytes;
-      } catch {
-        return null; // malformed base64
-      }
+      const bytes = base64ToBytes(val);
+      state.cache.set(key, bytes); // promote to cache for future reads
+      return bytes;
     }
   }
   return null;
@@ -153,7 +130,7 @@ export function removePersistence(state: PersistenceState, key: string): void {
   state.cache.delete(key);
   localStorage.removeItem(key);
   if (state.opfsDir) {
-    state.opfsDir.removeEntry(keyToFilename(key)).catch(() => {});
+    void state.opfsDir.removeEntry(keyToFilename(key));
   }
 }
 

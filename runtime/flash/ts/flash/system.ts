@@ -187,7 +187,7 @@ export class System {
 
   static setClipboard(string: string): void {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
-      navigator.clipboard.writeText(string).catch(() => {});
+      void navigator.clipboard.writeText(string);
     }
   }
 }

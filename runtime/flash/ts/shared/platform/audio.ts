@@ -135,24 +135,12 @@ export async function loadAudio(
     });
   }
 
+  if (!url) throw new Error("loadAudio: empty url");
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`loadAudio: fetch of "${url}" failed with status ${res.status}`);
+  const decoded = await state.ctx.decodeAudioData(await res.arrayBuffer());
   const bufferId = state.buffers.length;
-
-  if (!url) {
-    state.buffers.push(null);
-    return bufferId;
-  }
-
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      state.buffers.push(null);
-      return bufferId;
-    }
-    state.buffers.push(await state.ctx.decodeAudioData(await res.arrayBuffer()));
-  } catch {
-    state.buffers.push(null);
-  }
-
+  state.buffers.push(decoded);
   return bufferId;
 }
 
@@ -347,7 +335,7 @@ export function stop(state: AudioState, voiceId: VoiceHandle): void {
   const v = state.voices.get(voiceId);
   if (!v) return;
   v.stoppedProgrammatically = true;
-  try { v.source.stop(); } catch { /* already ended */ }
+  v.source.stop();
   state.voices.delete(voiceId);
 }
 
@@ -363,7 +351,7 @@ export function pause(state: AudioState, voiceId: VoiceHandle): void {
   v.pauseOffset = state.ctx.currentTime - v.startTime;
   v.paused = true;
   v.stoppedProgrammatically = true;
-  try { v.source.stop(); } catch { /* already ended */ }
+  v.source.stop();
 }
 
 // HANDWRITTEN

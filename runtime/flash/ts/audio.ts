@@ -29,14 +29,10 @@ export class AudioShim {
 
   /**
    * Decode an audio file from a URL and return a BufferHandle.
-   * Returns -1 on failure.
+   * Rejects on failure.
    */
   async load_sound(url: string): Promise<number> {
-    try {
-      return await loadAudio(this._state, url, url);
-    } catch {
-      return -1;
-    }
+    return await loadAudio(this._state, url, url);
   }
 
   /** Play a loaded sound. Returns a VoiceHandle, or -1 on failure. */
