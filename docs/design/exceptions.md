@@ -8,6 +8,8 @@ Provenance markers:
 - **[source]**: a fact about a source engine or target, with its citation.
 - **[derived]**: follows from the requirements by the argument given.
 - **[unverified]**: an external fact not yet checked against a primary source.
+- **[speculation]**: an inference that no source or stated argument
+  establishes.
 
 ## 1. Requirements
 
@@ -51,10 +53,15 @@ Law 3]. The sources differ in six respects [source]:
     propagates to the caller. A `Resume` with no active error raises error 20.
   - Ren'Py continues at the next node.
   - SugarCube shows an inline error and keeps rendering the passage
-    (`parserlib.js:245-252`).
+    (sugarcube-2 `develop` `ba17b123`, `src/markup/parserlib.js:249-254`).
 - **Uncaught behaviour** is engine-defined:
   - GMS 2.3+: `exception_unhandled_handler`, then the game ends.
-  - AVM2 release player: the error is dropped.
+  - AVM2 (Flash Player 10.1+): the player dispatches an `UncaughtErrorEvent`
+    on `loaderInfo.uncaughtErrorEvents`, which game code can handle. The
+    debugger player shows a dialog unless the handler calls `preventDefault()`;
+    the release player shows none. Execution does not continue in the call
+    stack that raised (Adobe AS3 reference, `UncaughtErrorEvent`). That the
+    player keeps running later frames and events is [unverified].
   - QSP: the code stack is aborted.
   - Ink: `ForceEnd`.
   - GM8 / GMS < 2.3: the error can be ignored and the game continues. What
@@ -332,7 +339,23 @@ universal exception type.
 
 ## 4. Open questions
 
-These cannot be derived from the requirements:
+These cannot be derived from the requirements.
+
+For each question, the findings ask whether a most-general answer exists: one
+that subsumes every alternative, so that choosing it loses nothing any
+alternative keeps. Sources read for them:
+
+- avmplus `858d034a` (paths below are relative to its root);
+- the AVM2 overview, via the Wayback copy (the adobe.com link returns 404);
+- the Adobe AS3 reference, read through a summarising fetch, so its quoted
+  wording is close but not exact;
+- GameMaker-HTML5 `60e51be5` (`scripts/…`), the GameMaker manual, and the GM8
+  manual PDF;
+- sugarcube-2 `develop` `ba17b123` (`src/…`) and Harlowe `v3.3.8` (`js/…`).
+
+avmplus is not Flash Player. The handlers for stack overflow, timeouts,
+uncaught errors and out-of-memory are host code, and the Player's host code is
+not public.
 
 1. **Which runtime is the reference when one engine has several.** The answer
    cannot be derived from the game file alone:
@@ -344,9 +367,78 @@ These cannot be derived from the requirements:
      calls `alert()`).
    - GM8: "abort on all error messages" is a game setting, so it can be
      derived.
+   - SugarCube and Harlowe: the text shown for a native JS error is the
+     browser's own:
+     - SugarCube puts `ex.message` verbatim into inline errors
+       (`macro/macros/script.js:31-36`, `markup/parserlib.js:249-254`).
+     - Harlowe puts `String(e)` into the explanation of a `<script>` error
+       (`section.js:1543-1561`).
+     - In both, the alerts for uncaught errors include `error.stack`, whose
+       format is engine-specific (SugarCube `lib/alert.js:82-99`; Harlowe
+       `harlowe.js:20-66`).
 
    Law 3 says "the source runtime", but there is more than one, so the choice
    is external, per project or per manifest.
+
+   **Findings: no most-general reference exists.** The runtimes give
+   conflicting observable output for the same program, and one output cannot
+   be equivalent to two conflicting ones [derived]. Examples [source]:
+   - AVM2 messages:
+     - A release build's `message` is `"Error #1009"`.
+     - A debugger build appends `": "` and localized text in the player's
+       language (`AvmCore::getErrorMessage`, `core/AvmCore.cpp:1815-1843`;
+       `formatErrorMessageV`, `:1998-2032`).
+   - AVM2 stack traces:
+     - Whether `getStackTrace()` returns a trace depends on the SWF version of
+       the running code: the flag `bugzilla619148` is set for SWF ≥ 18
+       (`core/AvmCore.cpp:5995-5998`). Without the flag it returns null
+       unless the build is a debugger build with a debugger attached
+       (`core/ErrorClass.cpp:49-72`).
+     - Adobe's reference instead states the gate by player version (11.4 and
+       earlier return null in release players). Which gate the shipping
+       Player uses is [unverified].
+     - `[file:line]` appears only with a debugger attached
+       (`core/Interpreter.cpp:1087-1110`).
+   - GameMaker HTML5:
+     - `yyError` throws a `YYErrorObject` whose `message` equals its
+       `longMessage` and whose `line` is -1
+       (`scripts/functions/Function_Debug.js:138-144`).
+     - Its `stacktrace` walks the JS caller chain, giving entries such as
+       `"function yyfdiv(5, 0)\n"` (`:1172-1207`).
+     - Its message texts are the runner's own: `"divide by zero"`
+       (`Function_Maths.js:2047`), `"unable to mod with zero"` (`:2021`).
+   - GameMaker VM vs YYC [unverified]: for the same uncaught
+     `throw "X"`, the VM's unhandled-exception handler receives a struct and
+     YYC's receives the raw string. The only evidence is a third-party README
+     (KeeVeeGames/Exception.gml).
+
+   A most-general *mechanism* exists: parameterise the runtime by variant, so
+   that a fixed reference is the special case of one variant [derived]. It
+   moves the choice into configuration; it does not remove it. Its costs:
+   - **Per-variant runtime code** for every behaviour that differs.
+   - **Undocumented variants cannot be implemented.** No primary source gives
+     exact VM or YYC error strings. The manual lists the struct fields
+     (`message`, `longMessage`, `script`, `stacktrace`, and `line` in current
+     versions), not their formats.
+   - **Some variants are families of runtimes:**
+     - If GML `catch` in HTML5 receives native JS errors, the browser is part
+       of the reference. The runner's `__yy__processException`
+       (`Function_Debug.js:115-131`) converts a JS `Error`, keeping its
+       browser-specific `message` and `stack`. Only compiler-emitted code
+       calls it; the compiler is closed source. That the emitted `catch`
+       calls it rests on a third-party decompiler [speculation].
+     - SugarCube and Harlowe already depend on the browser, as listed above.
+     - A TS target delegates this to whatever browser runs it. A native target
+       has to pin one browser's text [derived].
+   - **Further external axes:**
+     - the AVM2 debugger locale (`determineLanguage()`);
+     - the avmplus host setting `config.methodNames`, which changes frame
+       names (`core/MethodInfo.cpp:975-1053`).
+
+   Trade-off between selection points:
+   - Selecting at compile time emits one variant per build.
+   - Dispatching at run time keeps every variant in one output, at the cost of
+     branches a human port would not contain.
 
 2. **How stack data is produced.** Several sources put source script names and
    lines into observable values:
@@ -368,6 +460,50 @@ These cannot be derived from the requirements:
      translated functions. It depends on each target's stack format, which is
      non-standard in JS, and inlining has to keep the frame mapping intact.
 
+   **Findings: (a) is most general in fidelity, not in cost.** Every stack
+   value (b) can produce, (a) can produce too [derived]. (a) can also produce
+   values (b) cannot:
+   - **Frames with no native counterpart:**
+     - GML event frames such as
+       `gml_Object_obj_X_Step_0 (line 8) - <source line>`. This format comes
+       only from a third-party README [unverified].
+     - AVM2 initializer frames, printed as `Type$init` and `Typecinit`
+       (`core/MethodInfo.cpp:506-511`).
+     - HTML5's runner-internal frames with their argument values (Q1).
+   - **Source limits and timing:**
+     - AVM2 shows at most 64 frames (`core/StackTrace.h:285`).
+     - AVM2 captures the trace at construction (`core/ErrorClass.cpp:36-46`).
+   - **Every target**, including those without a usable native stack.
+
+   Where (b) fails:
+   - **JS stack formats differ by engine.** SugarCube's own comment lists five
+     prolog formats (`lib/alert.js:1-17`).
+   - **JS truncates traces.** V8 keeps 10 frames by default [unverified].
+     Raising `Error.stackTraceLimit` changes a setting shared by the whole JS
+     realm, which conflicts with the no-global-state rule [derived].
+   - **Frames have to be repaired.** Inlining, frontend-introduced helpers and
+     runtime dispatch frames each need hiding or remapping.
+   - Where stack data is observed, each of these failures changes behaviour,
+     so it is an equivalence failure rather than a quality issue [derived].
+
+   What (a) costs:
+   - a call per statement, and a changed shape for every tracked function;
+   - possibly most of the program. If the source's own uncaught-error display
+     counts as an observer, nearly every function that can raise needs
+     tracking. Examples are GMS `longMessage` in its crash dialog, and
+     SugarCube's `window.onerror` alert, which shows `error.stack`
+     (`lib/alert.js:82-99`). Whether such displays count is a scope decision.
+
+   Q2 depends on Q1:
+   - Under AVM2 release with SWF < 18, `getStackTrace()` is null, so nothing
+     needs tracking.
+   - Under HTML5, the data to reproduce is the runner's JS caller chain, not
+     source frames.
+
+   The trade-off is fidelity everywhere with (a), against no added code with
+   (b) on targets where (b) is exact. Whether any target is exact for (b) is
+   [unverified].
+
 3. **Resource exhaustion.** Stack depth, memory limits and the AVM2 script
    timeout are observable faults, but they are determined by the original
    runtime's frame sizes, heap, and wall clock. They are not determined by the
@@ -376,6 +512,74 @@ These cannot be derived from the requirements:
      accounting;
    - if it does not, a target-native exhaustion fault reaching a source
      handler is a stated divergence.
+
+   **Findings: no most-general answer, because the source is not
+   deterministic here.** What the sources do [source unless marked]:
+   - **AVM2 stack overflow (#1023).**
+     - The check compares a native stack address with `minstack`, a limit the
+       host sets (`core/AvmCore-inlines.h:84-100`). It runs at method entry in
+       the interpreter (`core/Interpreter.cpp:737`) and in the JIT
+       (`core/CodegenLIR.cpp:1751-1756`).
+     - Native frame sizes differ between interpreter and JIT, so the depth
+       reached varies by execution mode and platform [speculation].
+     - avmshell throws it as an ordinary catchable error
+       (`shell/ShellCore.cpp:79-103`), and Adobe's reference catches
+       `StackOverflowError`.
+     - Whether the Player also enforces the SWF `ScriptLimits` recursion depth
+       is [unverified].
+   - **AVM2 script timeout (#1502).**
+     - The interpreter checks it only at backward branches (`branchCheck`,
+       `core/Interpreter.cpp:204-216`). The JIT checks only when the host
+       enables interrupts (`core/CodegenLIR.cpp:2624-2640`).
+     - The handler is chosen by the loop-header offset, not by the branch
+       instruction (`SAVE_EXPC_TARGET`).
+     - The first timeout is catchable. avmshell then throws #1503 as an
+       `EXIT_EXCEPTION`, which no AS3 handler matches, `finally` included
+       (`core/AvmCore.cpp:2826-2832`, `shell/ShellCore.cpp:111-131`).
+       Adobe's reference describes the same two-stage pattern.
+     - The Player's grace period, and whether its second error is #1502 or
+       #1503, are [unverified].
+   - **AVM2 out of memory.**
+     - General heap exhaustion aborts the process, and is not an AS3
+       exception (`MMgc/GCHeap.cpp:2662-2700`).
+     - A few native sites throw a catchable MemoryError #1000: ByteArray,
+       AMF serialization, and hashtable growth past `MAX_CAPACITY`
+       (`core/ByteArrayGlue.cpp`, `core/AvmSerializer.cpp:1054`,
+       `core/avmplusHashtable.cpp:246-251`).
+     - The hashtable case is deterministic [derived].
+   - **GameMaker.**
+     - The manual lists stack overflow as an engine error that results in a
+       program crash (Runner Errors page). Whether VM or YYC can catch it is
+       [unverified].
+     - On HTML5 it is a JS `RangeError`, which a GML `catch` may receive
+       (Q1) [speculation].
+
+   Because the source's own behaviour is a set (depth by mode, timing by
+   machine), equivalence needs a definition for this case. This document has
+   none. One candidate is "the emitted program's behaviours are a subset of the
+   source's" [speculation; not an owner rule].
+
+   If exhaustion is in scope:
+   - Every call can overflow. Every function's `raises` then includes the
+     overflow type, every call is may-raise, and the §2.5 ordering constraints
+     apply to all calls [derived].
+   - The timeout raises at loop back-edges, which §2.1 cannot express without
+     an engine-op call at every back-edge (item 5).
+   - The second, uncatchable timeout needs unwinding that skips handlers
+     (item 6).
+   - Any limit chosen is still only one member of the source's set.
+
+   If exhaustion is out of scope:
+   - A target-native fault, such as a TS `RangeError`, can reach a translated
+     catch-all whose parameter is typed from `raises` (§2.4).
+   - That parameter then holds a value outside its type. This breaks §2.4
+     typing and the no-casts rule at that point, unless every catch-all
+     filters foreign values [derived].
+   - "A stated divergence" understates this.
+
+   Scope can be decided per kind (overflow, timeout, out-of-memory) and per
+   engine. Each kind has its own cost, and the deterministic kinds are the
+   cheapest to cover [derived].
 
 4. **Presenting the payload at an untyped target catch.** A TS `catch`
    variable is always `unknown`. Kotlin/Java can only catch `Throwable` and
@@ -400,3 +604,65 @@ These cannot be derived from the requirements:
    idiomatic" (type-inference §9) does not decide between (a) and (b), because
    both are idiomatic for class payloads and neither is for structural ones.
    The trade-off is the owner's to make.
+
+   **Findings: no most-general answer.** (a) and (b) each lose something the
+   other keeps, and neither handles a type parameter [derived].
+   - **(a) loses:**
+     - It cannot separate union members that share a runtime representation.
+       For example, `Int | Float` is `number` in TS for both.
+     - A structural check can mistake a foreign value for a payload. A JS
+       `RangeError` has a `message` field, so it matches a struct with one
+       (Q3).
+   - **(b) loses:**
+     - The thrown value's identity, wherever a runtime primitive or browser
+       hook reads the thrown value directly. For example, SugarCube's
+       `getErrorMessage` reads `.message` (`util/geterrormessage.js`), and
+       `window.onerror` receives the thrown value.
+     - Output quality for class payloads, which (a) handles at no cost.
+   - **(b) keeps:**
+     - sound narrowing for every non-parametric type;
+     - a clean split between source payloads and foreign values: anything
+       that is not a wrapper is foreign.
+
+   Kotlin already needs (b) for payloads that are not `Throwable` (§3 table),
+   so the open choice is mainly TS [derived].
+
+   The option list may not be exhaustive [speculation]. A runtime type test
+   passed as an extra parameter would cover a type-parameter `raises` without
+   duplicating functions, at the cost of that parameter. This document has not
+   examined it.
+
+5. **Raises at points that are not calls.**
+   - The AVM2 script timeout is raised at backward branches, and the handler
+     is chosen by the loop-header offset (Q3).
+   - §2.1 allows only calls to raise. This can be expressed only by having the
+     frontend insert an engine-op call at every back-edge, which §2.3 does not
+     describe [derived].
+   - Whether that is done follows Q3.
+
+6. **Unwinding that skips handlers.**
+   - AVM2's second timeout is an `EXIT_EXCEPTION` that no AS3 handler
+     matches, including the catch-any handler a `finally` compiles to (Q3).
+   - Every `Invoke` unwind edge receives everything raised, so neither form
+     below is described yet [derived]:
+     - a check at the start of every handler that re-raises an uncatchable
+       value, which also changes every handler parameter's type; or
+     - a `Never` abort that does not unwind. TS cannot stop a call stack
+       without throwing through the emitted `catch` and `finally` blocks.
+   - Related cases may or may not need the same mechanism; that is undecided:
+     - GMS ends the game after `exception_unhandled_handler` returns (manual,
+       `exception_unhandled_handler`);
+     - MMgc aborts the process on heap exhaustion (Q3).
+
+7. **Target-native faults as source behaviour.**
+   - §2.4 assumes the raised values are exactly those from `Raise` and from
+     declared `raises`.
+   - If HTML5 is the reference and its `catch` converts native JS errors
+     (Q1) [speculation], native faults are catchable GML values.
+   - The set of such faults is the browser's, not the program's [derived].
+
+8. **Raising into a coroutine.**
+   - Only `CoroutineResume` raising outward is modelled (§2.5). A raise
+     injected into a suspended coroutine, as with a generator's `throw`, is
+     not.
+   - Whether any planned source needs it is [speculation].
