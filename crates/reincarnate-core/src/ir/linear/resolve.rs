@@ -48,7 +48,6 @@ pub(crate) struct ResolveCtx {
 pub(crate) fn resolve(
     func: &Function,
     stmts: &[LinearStmt],
-    scope_lookup_systems: &[String],
     pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>,
 ) -> ResolveCtx {
     // Step 1: compute use counts from LinearStmt.
@@ -83,7 +82,6 @@ pub(crate) fn resolve(
         &mut constant_inlines,
         &mut always_inlines,
         &mut lazy_inlines,
-        scope_lookup_systems,
         pure_fids,
     );
 
@@ -451,21 +449,7 @@ fn collect_dead_uses(
 // Classification
 // -----------------------------------------------------------------------
 
-/// Scope-lookup calls are pure metadata — always rebuild.
-fn is_scope_lookup_op(op: &Op, scope_lookup_systems: &[String]) -> bool {
-    if scope_lookup_systems.is_empty() {
-        return false;
-    }
-    matches!(
-        op,
-        Op::SystemCall { system, method, .. }
-            if scope_lookup_systems.contains(system)
-                && (method == "findPropStrict" || method == "findProperty")
-    )
-}
-
 /// Classify non-dead Defs into constant, always-inline, or lazy-inline.
-#[allow(clippy::too_many_arguments)]
 fn classify_defs(
     func: &Function,
     stmts: &[LinearStmt],
@@ -473,7 +457,6 @@ fn classify_defs(
     constant_inlines: &mut HashMap<ValueId, Constant>,
     always_inlines: &mut HashSet<ValueId>,
     lazy_inlines: &mut HashSet<ValueId>,
-    scope_lookup_systems: &[String],
     pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>,
 ) {
     for stmt in stmts {
@@ -490,12 +473,6 @@ fn classify_defs(
                     constant_inlines.insert(*result, c.clone());
                     continue;
                 }
-
-                if is_scope_lookup_op(op, scope_lookup_systems) {
-                    always_inlines.insert(*result);
-                    continue;
-                }
-
                 if matches!(op, Op::GlobalRef(_)) {
                     always_inlines.insert(*result);
                     continue;
@@ -529,7 +506,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
                 classify_defs(
@@ -539,7 +515,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }
@@ -551,7 +526,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
                 classify_defs(
@@ -561,7 +535,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }
@@ -579,7 +552,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
                 classify_defs(
@@ -589,7 +561,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
                 classify_defs(
@@ -599,7 +570,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
                 classify_defs(
@@ -609,7 +579,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }
@@ -621,7 +590,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }
@@ -633,7 +601,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }
@@ -650,7 +617,6 @@ fn classify_defs(
                         constant_inlines,
                         always_inlines,
                         lazy_inlines,
-                        scope_lookup_systems,
                         pure_fids,
                     );
                 }
@@ -661,7 +627,6 @@ fn classify_defs(
                     constant_inlines,
                     always_inlines,
                     lazy_inlines,
-                    scope_lookup_systems,
                     pure_fids,
                 );
             }

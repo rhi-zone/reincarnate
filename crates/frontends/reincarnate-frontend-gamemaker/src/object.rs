@@ -222,7 +222,6 @@ pub fn translate_objects(
             visibility: Visibility::Public,
             static_fields: Vec::new(),
             is_interface: false,
-            interfaces: Vec::new(),
             abstract_members: Vec::new(),
             is_dynamic: false,
             zero_initialized: false,

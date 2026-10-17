@@ -180,12 +180,7 @@ fn rewrite_expr(expr: JsExpr, has_super: bool) -> Result<JsExpr, String> {
                 args.len()
             ));
         }
-        JsExpr::Literal(_)
-        | JsExpr::Var(_)
-        | JsExpr::Regex(_)
-        | JsExpr::This
-        | JsExpr::Activation
-        | JsExpr::SuperGet(_) => expr,
+        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::Regex(_) | JsExpr::This => expr,
         JsExpr::Binary { op, lhs, rhs } => JsExpr::Binary {
             op,
             lhs: b(lhs)?,
@@ -270,14 +265,9 @@ fn rewrite_expr(expr: JsExpr, has_super: bool) -> Result<JsExpr, String> {
             object: b(object)?,
             key: b(key)?,
         },
-        JsExpr::SuperCall(args) => JsExpr::SuperCall(rewrite_all(args, has_super)?),
         JsExpr::SuperMethodCall { method, args } => JsExpr::SuperMethodCall {
             method,
             args: rewrite_all(args, has_super)?,
-        },
-        JsExpr::SuperSet { prop, value } => JsExpr::SuperSet {
-            prop,
-            value: b(value)?,
         },
         JsExpr::Assign { lhs, rhs } => JsExpr::Assign {
             lhs: b(lhs)?,

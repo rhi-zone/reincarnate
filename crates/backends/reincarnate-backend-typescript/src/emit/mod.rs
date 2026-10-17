@@ -242,7 +242,6 @@ pub fn emit_module_to_string(
         )?;
     } else {
         // Single-file mode: no circular imports (all classes in one scope).
-        let no_late_bound = HashMap::new();
         let (class_groups, free_funcs) = group_by_class(module)?;
         let no_sys_aliases = BTreeMap::new();
         for group in &class_groups {
@@ -252,7 +251,6 @@ pub fn emit_module_to_string(
                 &class_names,
                 &class_meta,
                 &no_mutable_globals,
-                &no_late_bound,
                 lowering_config,
                 engine,
                 debug,
@@ -725,7 +723,6 @@ fn emit_class_file(
     global_names: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     free_func_names: &HashSet<String>,
-    short_to_qualified: &HashMap<String, String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
     generated_runtime_names: &BTreeSet<String>,
@@ -869,7 +866,7 @@ fn emit_class_file(
         self_ts_name_owned = class_ts_name(class_names, &group.class_def)?.clone();
         &self_ts_name_owned
     };
-    let late_bound = emit_intra_imports(
+    emit_intra_imports(
         group,
         module,
         &segments,
@@ -878,7 +875,6 @@ fn emit_class_file(
         mutable_global_names,
         module_exports,
         transitive_value_imports,
-        short_to_qualified,
         depth,
         engine,
         self_ts_name,
@@ -891,7 +887,6 @@ fn emit_class_file(
         class_names,
         class_meta,
         mutable_global_names,
-        &late_bound,
         lowering_config,
         engine,
         debug,
@@ -994,9 +989,8 @@ fn emit_runtime_functions_file(
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
 
-    // Runtime body functions are pure — no stateful names, no game free funcs.
     let no_sys_aliases = BTreeMap::new();
-    let no_call_names = crate::lower::CallNames::default();
+    let call_names = crate::lower::collect_call_names(module);
     for &fid in runtime_fids {
         let func_name = module.name_table.func_name(fid).to_string();
         emit_function(
@@ -1007,7 +1001,7 @@ fn emit_runtime_functions_file(
             effective_lowering_ref,
             engine,
             &no_sys_aliases,
-            &no_call_names,
+            &call_names,
             runtime_config,
             debug,
             &mut out,
@@ -1248,11 +1242,6 @@ pub fn emit_module_to_dir(
         .filter(|g| g.mutable)
         .map(|g| g.name.clone())
         .collect();
-    let short_to_qualified: HashMap<String, String> = module
-        .classes
-        .iter()
-        .map(|c| (c.name.clone(), qualified_class_name(c)))
-        .collect();
     let mut known_classes: HashSet<String> = class_names.values().cloned().collect();
     if let Some(rc) = runtime_config {
         known_classes.extend(rc.type_definitions.keys().cloned());
@@ -1325,7 +1314,6 @@ pub fn emit_module_to_dir(
             &global_names,
             &mutable_global_names,
             &free_func_names,
-            &short_to_qualified,
             module_exports,
             &transitive_value_imports,
             &generated_runtime_names,

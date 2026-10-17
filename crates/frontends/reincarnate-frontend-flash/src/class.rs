@@ -22,7 +22,6 @@ pub struct ClassInfo {
     pub super_class: Option<String>,
     pub static_fields: Vec<StaticField>,
     pub is_interface: bool,
-    pub interfaces: Vec<String>,
     /// Abstract member declarations for interface classes: (name, return_ty, params, kind).
     pub abstract_members: Vec<AbstractMember>,
     /// AS3 `dynamic` class — not sealed, allows arbitrary property access.
@@ -57,11 +56,10 @@ pub fn translate_class(
 
     // Interface metadata.
     let is_interface = instance.is_interface;
-    let interfaces: Vec<String> = instance
-        .interfaces
-        .iter()
-        .map(|idx| class_reference(pool, idx, program_classes))
-        .collect::<Result<_, _>>()?;
+    // An implemented interface must be defined by the program.
+    for idx in &instance.interfaces {
+        class_reference(pool, idx, program_classes)?;
+    }
 
     // Trait names are reduced to their bare name, so two traits that differ
     // only by namespace would collapse into one.
@@ -223,7 +221,6 @@ pub fn translate_class(
         super_class,
         static_fields,
         is_interface,
-        interfaces,
         abstract_members,
         // AS3: a class is "dynamic" when it is NOT sealed (allows arbitrary property access).
         // Interfaces are never dynamic.
@@ -698,7 +695,6 @@ pub fn translate_abc_to_module(
             visibility: Visibility::Public,
             static_fields: info.static_fields,
             is_interface: info.is_interface,
-            interfaces: info.interfaces,
             abstract_members: info.abstract_members,
             is_dynamic: info.is_dynamic,
             // An AVM2 slot defaults to its type's default (NaN, null, undefined),

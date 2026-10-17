@@ -641,7 +641,6 @@ fn emit_class_with_methods() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -722,7 +721,6 @@ fn emit_class_and_free_functions() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -836,7 +834,6 @@ fn emit_nested_class_directory() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -899,7 +896,6 @@ fn emit_class_extending(
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -996,7 +992,6 @@ fn emit_intra_module_imports() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -1012,7 +1007,6 @@ fn emit_intra_module_imports() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -1474,7 +1468,6 @@ fn emit_interface_class() {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: true,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -1740,7 +1733,6 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
             visibility: Visibility::Public,
             static_fields: vec![],
             is_interface: false,
-            interfaces: vec![],
             abstract_members: vec![],
             is_dynamic: false,
             zero_initialized: false,
@@ -1767,7 +1759,6 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
         visibility: Visibility::Public,
         static_fields: vec![],
         is_interface: false,
-        interfaces: vec![],
         abstract_members: vec![],
         is_dynamic: false,
         zero_initialized: false,
@@ -1827,40 +1818,6 @@ fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error:
         Some(&flash_runtime_config()),
         &DebugConfig::none(),
     )
-}
-
-#[test]
-fn late_bound_type_check_resolves_its_name_through_the_module_types() {
-    use crate::js_ast::{JsExpr, JsStmt};
-    let mut mb = ModuleBuilder::new("test");
-    let id = mb.intern_type("Monster");
-    let module = mb.build();
-    let late_bound: HashMap<String, String> =
-        [("Monster".to_string(), "classes::Monster".to_string())].into();
-    let mut body = vec![JsStmt::Expr(JsExpr::TypeCheck {
-        expr: Box::new(JsExpr::Var("x".into())),
-        ty: Type::Instance(id),
-        use_instanceof: false,
-    })];
-    rewrites::rewrite_late_bound_types(&mut body, &late_bound, &module.types).unwrap();
-    let JsStmt::Expr(JsExpr::Call { callee, args }) = &body[0] else {
-        panic!("type check was not rewritten: {body:?}");
-    };
-    assert!(matches!(callee.as_ref(), JsExpr::Var(n) if n == "isType"));
-    assert!(matches!(
-        &args[1],
-        JsExpr::Call { args, .. }
-            if matches!(&args[0], JsExpr::Literal(reincarnate_core::ir::Constant::String(q)) if q == "classes::Monster")
-    ));
-
-    // A type id outside the module's type table is an error, not a panic.
-    let stray = <reincarnate_core::ir::TypeId as reincarnate_core::entity::EntityRef>::new(9999);
-    let mut body = vec![JsStmt::Expr(JsExpr::TypeCheck {
-        expr: Box::new(JsExpr::Var("x".into())),
-        ty: Type::Instance(stray),
-        use_instanceof: false,
-    })];
-    assert!(rewrites::rewrite_late_bound_types(&mut body, &late_bound, &module.types).is_err());
 }
 
 #[test]

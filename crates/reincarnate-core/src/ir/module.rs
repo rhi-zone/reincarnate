@@ -307,9 +307,6 @@ pub struct ClassDef {
     /// Whether this class is an interface (emitted as `abstract class`).
     #[serde(default)]
     pub is_interface: bool,
-    /// Interfaces implemented by this class (short names).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub interfaces: Vec<String>,
     /// Abstract member declarations for interface classes.
     /// Emitted as `abstract get/set name(): Type;` in TypeScript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

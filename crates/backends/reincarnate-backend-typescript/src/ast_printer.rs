@@ -1079,22 +1079,9 @@ fn print_expr(expr: &JsExpr) -> String {
             format!("delete {}[{}]", print_expr_operand(object), print_expr(key))
         }
 
-        JsExpr::SuperCall(args) => {
-            let args_str: Vec<_> = args.iter().map(print_expr).collect();
-            format!("super({})", args_str.join(", "))
-        }
-
         JsExpr::SuperMethodCall { method, args } => {
             let args_str: Vec<_> = args.iter().map(print_expr).collect();
             format!("super.{}({})", ident(method), args_str.join(", "))
-        }
-
-        JsExpr::SuperGet(prop) => {
-            format!("super.{}", ident(prop))
-        }
-
-        JsExpr::SuperSet { prop, value } => {
-            format!("(super.{} = {})", ident(prop), print_expr(value),)
         }
 
         JsExpr::Assign { lhs, rhs } => {
@@ -1108,8 +1095,6 @@ fn print_expr(expr: &JsExpr) -> String {
         JsExpr::NullCoalesceAssign { target, value } => {
             format!("({} ??= {})", print_expr(target), print_expr(value))
         }
-
-        JsExpr::Activation => "({})".to_string(),
 
         JsExpr::ArrowFunction {
             params,
@@ -1194,7 +1179,6 @@ fn needs_parens(expr: &JsExpr) -> bool {
         | JsExpr::Unary { .. }
         | JsExpr::Not(_)
         | JsExpr::In { .. }
-        | JsExpr::SuperSet { .. }
         | JsExpr::Assign { .. }
         | JsExpr::ArrowFunction { .. } => true,
         _ => false,

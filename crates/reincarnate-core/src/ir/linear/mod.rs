@@ -29,11 +29,9 @@ use super::ast::{AstFunction, Stmt};
 use super::ast_passes;
 use super::func::Function;
 use super::inst::{InstId, Op};
-use super::module::TypeDecl;
 use super::structurize::Shape;
-use super::ty::{Type, TypeId};
+use super::ty::Type;
 use super::value::{Constant, ValueId};
-use crate::entity::PrimaryMap;
 use crate::error::CoreError;
 use crate::pipeline::DebugConfig;
 use crate::pipeline::LoweringConfig;
@@ -118,28 +116,16 @@ pub(crate) enum LinearStmt {
 // -----------------------------------------------------------------------
 
 /// Lower a function through all 3 phases of the hybrid pipeline.
-///
-/// `module_types` is the module's type arena used to resolve `TypeId → name`
-/// in emitted type annotations.  Pass `None` (or an empty map reference) when
-/// no named types are expected (e.g. in unit tests).
 pub fn lower_function_linear(
     func: &Function,
     func_name: &str,
     shape: &Shape,
     config: &LoweringConfig,
     debug: &DebugConfig,
-    module_types: Option<&PrimaryMap<TypeId, TypeDecl>>,
 ) -> Result<AstFunction, CoreError> {
-    static EMPTY: std::sync::OnceLock<PrimaryMap<TypeId, TypeDecl>> = std::sync::OnceLock::new();
-    let module_types = module_types.unwrap_or_else(|| EMPTY.get_or_init(PrimaryMap::new));
     let linear = linearize(func, shape);
-    let rctx = resolve(
-        func,
-        &linear,
-        &config.scope_lookup_systems,
-        &config.pure_fids,
-    );
-    let mut ctx = EmitCtx::new(func, &rctx, config, module_types)?;
+    let rctx = resolve(func, &linear, &config.pure_fids);
+    let mut ctx = EmitCtx::new(func, &rctx, config)?;
 
     let mut body = ctx.emit_stmts(&linear);
     if let Some(e) = ctx.error.take() {
@@ -203,15 +189,6 @@ pub fn lower_function_linear(
     // sites in declaration order. Only inlines into unconditional positions
     // (not inside if/loop bodies) to avoid making calls conditional.
     ast_passes::inline_ordered_single_use(&mut full_body);
-
-    if let Some(iterator_system) = config.foreach_iterator_system.as_deref() {
-        ast_passes::rewrite_foreach_loops(&mut full_body, iterator_system);
-        // Clean up dead variables left by the foreach rewrite
-        // (e.g., the index register decl, single-use collection var).
-        ast_passes::narrow_var_scope(&mut full_body);
-        ast_passes::merge_decl_init(&mut full_body);
-        ast_passes::fold_single_use_consts(&mut full_body);
-    }
 
     ast_passes::rewrite_loop_to_while(&mut full_body);
 

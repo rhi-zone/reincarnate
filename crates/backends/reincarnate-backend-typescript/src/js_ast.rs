@@ -140,14 +140,8 @@ pub enum JsExpr {
         object: Box<JsExpr>,
         key: Box<JsExpr>,
     },
-    /// `super(args)` — super constructor call in expression context.
-    SuperCall(Vec<JsExpr>),
     /// `super.method(args)`.
     SuperMethodCall { method: String, args: Vec<JsExpr> },
-    /// `super.prop` — super property read.
-    SuperGet(String),
-    /// `super.prop = value` — super property write in expression context.
-    SuperSet { prop: String, value: Box<JsExpr> },
     /// Property/variable assignment in expression context: `lhs = rhs`.
     ///
     /// Used where an assignment must appear as an expression (e.g.
@@ -175,9 +169,6 @@ pub enum JsExpr {
         target: Box<JsExpr>,
         value: Box<JsExpr>,
     },
-    /// Activation object: `({})`.
-    /// Only emitted for functions with closures that need scope-chain access.
-    Activation,
     /// Arrow function: `(params) => { body }`.
     ArrowFunction {
         params: Vec<(String, Type)>,

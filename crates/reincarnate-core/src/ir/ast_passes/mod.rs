@@ -25,7 +25,7 @@ pub use cleanup::{
     invert_empty_then,
 };
 pub use control_flow::{
-    lower_output_nodes, rewrite_foreach_loops, rewrite_loop_to_while, rewrite_minmax,
+    lower_output_nodes, rewrite_loop_to_while, rewrite_minmax,
     rewrite_ternary, simplify_ternary_to_logical,
 };
 pub use variables::{

@@ -185,12 +185,6 @@ pub struct LoweringConfig {
     /// Hoist loop conditions into `while (cond)` instead of
     /// `while (true) { if (!cond) break; ... }`.
     pub while_condition_hoisting: bool,
-    /// System names whose `SystemCall` ops are scope-lookup ops that must be
-    /// always-inline so call sites can detect and resolve them (e.g. scope
-    /// lookup chains like `Field(scope_lookup, field)`).
-    ///
-    /// Flash sets this to `["Flash.Scope"]`; other engines leave it empty.
-    pub scope_lookup_systems: Vec<String>,
     /// Rewrite `SystemCall(system, method, args)` to `MethodCall(receiver, method, args)`
     /// when `system` matches.  Used to lower engine-specific output-node calls to regular
     /// method calls before optimization passes run.
@@ -198,33 +192,6 @@ pub struct LoweringConfig {
     /// Stored as `Some((system_name, receiver_var_name))`.
     /// Twine sets this to `Some(("Harlowe.H", "h"))`; all other engines leave it `None`.
     pub output_node_system: Option<(String, String)>,
-    /// Rewrite `while(true) { hasNext2 ... }` loops to `for (const x of ...)`.
-    ///
-    /// Set to the `SystemCall` system name that provides `hasNext2`, `nextValue`,
-    /// and `nextName` (e.g. `"Flash.Iterator"`).  `None` disables the rewrite.
-    ///
-    /// Flash sets this to `Some("Flash.Iterator")`; all other engines leave it `None`.
-    pub foreach_iterator_system: Option<String>,
-    /// Insert `.toString()` on `SystemCall` construct ops that produce a String
-    /// result type.  In AS3, constructing `XML`/`XMLList` from a string
-    /// implicitly coerces the result to a string, but the TypeScript backend
-    /// rewrites `construct` to `new XML(...)` whose TS type is `XML`, not
-    /// `string`.  This flag restores the correct string type at the IR-to-AST
-    /// lowering boundary.
-    ///
-    /// Flash sets this to `true`; all other engines leave it `false`.
-    pub construct_string_coerce: bool,
-    /// Coerce index expressions for type-safe bracket access.
-    ///
-    /// When `true`, two coercions are applied in `GetIndex` emission:
-    /// 1. If the collection is a `Struct` type (not Object/Class/Dictionary)
-    ///    and the index is `Value`, the collection is wrapped with
-    ///    `(collection as any)` so bracket access is allowed.
-    /// 2. If the index is an XML/XMLList type, it is wrapped with
-    ///    `String(index)` to coerce to a valid TS index type.
-    ///
-    /// Flash sets this to `true`; all other engines leave it `false`.
-    pub coerce_index_types: bool,
     /// Maps function call names to their `(system, method)` pair.
     ///
     /// When `Op::Call { func: name }` is emitted and this map contains `name`,
@@ -263,11 +230,7 @@ impl LoweringConfig {
             minmax: false,
             logical_operators: true,
             while_condition_hoisting: true,
-            scope_lookup_systems: vec![],
             output_node_system: None,
-            foreach_iterator_system: None,
-            construct_string_coerce: false,
-            coerce_index_types: false,
             intrinsic_calls: std::collections::HashMap::new(),
             pure_fids: std::collections::HashSet::new(),
             func_names: std::collections::HashMap::new(),
@@ -280,11 +243,7 @@ impl LoweringConfig {
             minmax: true,
             logical_operators: true,
             while_condition_hoisting: true,
-            scope_lookup_systems: vec![],
             output_node_system: None,
-            foreach_iterator_system: None,
-            construct_string_coerce: false,
-            coerce_index_types: false,
             intrinsic_calls: std::collections::HashMap::new(),
             pure_fids: std::collections::HashSet::new(),
             func_names: std::collections::HashMap::new(),

@@ -568,20 +568,6 @@ pub(super) fn collect_class_references(
         }
     }
 
-    // Interface references — runtime value (registerInterface needs constructors).
-    for iface in &group.class_def.interfaces {
-        let short = iface.rsplit("::").next().unwrap_or(iface);
-        if short != self_name {
-            if let Some(entry) = registry.lookup(iface) {
-                refs.value_refs.insert(entry.short_name.clone());
-            } else if external_imports.contains_key(iface.as_str()) {
-                refs.ext_value_refs.insert(iface.to_string());
-            } else {
-                return Err(unresolved_reference(self_name, iface));
-            }
-        }
-    }
-
     // Struct fields (class instance fields) — type-only.
     for field in &group.fields {
         collect_type_ref(
@@ -1506,8 +1492,8 @@ pub(super) fn compute_transitive_value_imports(
 
 /// Emit `import` / `import type` statements for intra-module class references.
 ///
-/// Returns the set of short names that are late-bound (circular TypeCheck/NullableCoerce
-/// refs that should use `getDefinitionByName()` instead of a static import).
+/// A type-check or nullable-coerce reference to a class that transitively
+/// imports this class would need a circular static import; it is refused.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_intra_imports(
     group: &ClassGroup,
@@ -1518,12 +1504,11 @@ pub(super) fn emit_intra_imports(
     mutable_global_names: &HashSet<String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
-    short_to_qualified: &HashMap<String, String>,
     depth: usize,
     engine: EngineKind,
     self_ts_name: &str,
     out: &mut String,
-) -> Result<HashMap<String, String>, CoreError> {
+) -> Result<(), CoreError> {
     let refs = collect_class_references(
         group,
         module,
@@ -1534,43 +1519,29 @@ pub(super) fn emit_intra_imports(
         self_ts_name,
     )?;
 
-    // Compute late-bound set: typecheck refs whose targets transitively import
-    // this class (i.e. adding a static import would create a cycle), and that
-    // are NOT also referenced as regular value refs (e.g. `new X()` or `extends X`).
-    // Use self_ts_name for cycle detection since transitive_value_imports is keyed
-    // by disambiguated TypeScript identifier.
-    let mut late_bound: HashMap<String, String> = HashMap::new();
+    // A typecheck ref (not also referenced as a regular value ref, e.g. `new X()`
+    // or `extends X`) whose target transitively imports this class would make
+    // the static import circular.
+    let mut effective_value_refs = refs.value_refs.clone();
     for name in &refs.typecheck_value_refs {
         if !refs.value_refs.contains(name) {
-            // Target T transitively imports self → adding self→T would be circular.
             let target_imports_self = transitive_value_imports
                 .get(name.as_str())
                 .is_some_and(|reachable| reachable.contains(self_ts_name));
             if target_imports_self {
-                // Late-binding resolves the class by qualified name at runtime.
-                let qualified = short_to_qualified.get(name.as_str()).ok_or_else(|| {
-                    CoreError::Project(format!(
-                        "{self_ts_name}: circular type-check reference to '{name}', which has no qualified class name to late-bind"
-                    ))
-                })?;
-                late_bound.insert(name.clone(), qualified.clone());
+                return Err(CoreError::Project(format!(
+                    "{self_ts_name}: circular type-check reference to '{name}'"
+                )));
             }
         }
-    }
-
-    // Merge non-late-bound typecheck refs back into value_refs for import generation.
-    let mut effective_value_refs = refs.value_refs.clone();
-    for name in &refs.typecheck_value_refs {
-        if !late_bound.contains_key(name) {
-            effective_value_refs.insert(name.clone());
-        }
+        effective_value_refs.insert(name.clone());
     }
 
     let has_intra = !effective_value_refs.is_empty() || !refs.type_refs.is_empty();
     let has_ext = !refs.ext_value_refs.is_empty() || !refs.ext_type_refs.is_empty();
     let has_globals = !refs.globals_used.is_empty();
     if !has_intra && !has_ext && !has_globals {
-        return Ok(late_bound);
+        return Ok(());
     }
 
     // External runtime imports — grouped by sub-module.
@@ -1625,7 +1596,7 @@ pub(super) fn emit_intra_imports(
         );
     }
     out.push('\n');
-    Ok(late_bound)
+    Ok(())
 }
 
 /// Emit IR-level imports (Module.imports).

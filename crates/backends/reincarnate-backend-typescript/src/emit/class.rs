@@ -147,14 +147,7 @@ pub(super) fn emit_function(
     func.hoist_allocs();
     let shape = structurize::structurize(func)?;
     let effective_config = lowering_config_for_engine(lowering_config, engine, None);
-    let ast = linear::lower_function_linear(
-        func,
-        func_name,
-        &shape,
-        &effective_config,
-        debug,
-        Some(module_types),
-    )?;
+    let ast = linear::lower_function_linear(func, func_name, &shape, &effective_config, debug)?;
     let ctx = crate::lower::LowerCtx {
         self_param_name: None,
         stateful_names: call_names.stateful.clone(),
@@ -237,7 +230,6 @@ pub(super) fn emit_class(
     class_names: &HashMap<String, String>,
     class_meta: &ClassMeta,
     mutable_global_names: &HashSet<String>,
-    late_bound: &HashMap<String, String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     debug: &DebugConfig,
@@ -409,7 +401,6 @@ pub(super) fn emit_class(
             suppress_super,
             &const_instance_fields,
             mutable_global_names,
-            late_bound,
             &call_names,
             effective_lowering_class_ref,
             engine,
@@ -488,7 +479,6 @@ fn emit_class_method(
     suppress_super: bool,
     const_instance_fields: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
-    late_bound: &HashMap<String, String>,
     call_names: &crate::lower::CallNames,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
@@ -522,14 +512,7 @@ fn emit_class_method(
     func.hoist_allocs();
     let shape = structurize::structurize(func)?;
     let effective_config = lowering_config_for_engine(lowering_config, engine, None);
-    let ast = linear::lower_function_linear(
-        func,
-        func_name,
-        &shape,
-        &effective_config,
-        debug,
-        Some(module_types),
-    )?;
+    let ast = linear::lower_function_linear(func, func_name, &shape, &effective_config, debug)?;
 
     // Determine self_param_name for `this` substitution.
     // GameMaker IR places `_rt` as param 0; the real self parameter follows.
@@ -576,7 +559,6 @@ fn emit_class_method(
     };
     crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
-    rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound, module_types)?;
     // Filter cinit: remove assignments that duplicate static readonly field defaults,
     // and skip emitting entirely if the body is empty after filtering.
     if is_cinit {

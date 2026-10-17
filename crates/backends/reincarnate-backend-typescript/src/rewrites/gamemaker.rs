@@ -542,13 +542,11 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
         // Arrow functions are closures: `event_inherited` inside a closure is
         // not meaningful (closures don't have a "current event"), so pass None.
         JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body, None)?,
-        JsExpr::SuperCall(args) | JsExpr::SuperMethodCall { args, .. } => {
+        JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, event_name)?;
             }
         }
-        JsExpr::SuperGet(_) => {}
-        JsExpr::SuperSet { value, .. } => rewrite_expr(value, event_name)?,
         JsExpr::GeneratorCreate { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, event_name)?;
@@ -569,7 +567,6 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
             rewrite_expr(lhs, event_name)?;
             rewrite_expr(rhs, event_name)?;
         }
-        JsExpr::Activation => {}
         JsExpr::SystemCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, event_name)?;

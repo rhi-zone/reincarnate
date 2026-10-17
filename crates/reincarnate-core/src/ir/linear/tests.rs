@@ -120,7 +120,7 @@ fn resolve_constant_classified() {
 
     let shape = Shape::Block(func.entry);
     let linear = linearize(&func, &shape);
-    let ctx = resolve(&func, &linear, &[], &core_pure_fids());
+    let ctx = resolve(&func, &linear, &core_pure_fids());
 
     assert!(ctx.constant_inlines.contains_key(&c));
     assert!(ctx.lazy_inlines.contains(&sum));
@@ -143,7 +143,7 @@ fn resolve_dead_pure_eliminated() {
 
     let shape = Shape::Block(func.entry);
     let linear = linearize(&func, &shape);
-    let ctx = resolve(&func, &linear, &[], &core_pure_fids());
+    let ctx = resolve(&func, &linear, &core_pure_fids());
 
     // Dead add: use_count == 0, not in any inline set.
     assert_eq!(ctx.use_counts.get(&_dead).copied().unwrap_or(0), 0);
@@ -168,7 +168,7 @@ fn resolve_cascading_dead_code() {
 
     let shape = Shape::Block(func.entry);
     let linear = linearize(&func, &shape);
-    let ctx = resolve(&func, &linear, &[], &core_pure_fids());
+    let ctx = resolve(&func, &linear, &core_pure_fids());
 
     // Both neg and sum should be dead after fixpoint.
     assert_eq!(ctx.use_counts.get(&_neg).copied().unwrap_or(0), 0);
@@ -192,7 +192,7 @@ fn resolve_multi_use_not_lazy() {
 
     let shape = Shape::Block(func.entry);
     let linear = linearize(&func, &shape);
-    let ctx = resolve(&func, &linear, &[], &core_pure_fids());
+    let ctx = resolve(&func, &linear, &core_pure_fids());
 
     // sum has 2 uses — should NOT be lazy-inlined.
     assert_eq!(ctx.use_counts.get(&sum).copied().unwrap_or(0), 2);
@@ -224,7 +224,6 @@ fn full_pipeline_simple_add() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -259,7 +258,6 @@ fn full_pipeline_constant_inlining() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -294,7 +292,6 @@ fn full_pipeline_dead_pure_eliminated() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -336,7 +333,6 @@ fn full_pipeline_if_else() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -387,7 +383,6 @@ fn empty_if_keeps_side_effecting_condition() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -557,7 +552,6 @@ fn loop_init_assigns_emitted() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -614,7 +608,6 @@ fn pipeline_deterministic() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
     let ast2 = lower_function_linear(
@@ -623,7 +616,6 @@ fn pipeline_deterministic() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -661,7 +653,6 @@ fn shared_name_gets_decl() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -695,7 +686,6 @@ fn shared_name_with_different_types_is_an_error() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap_err();
     assert!(
@@ -729,7 +719,6 @@ fn duplicate_param_names_deduped() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -772,7 +761,6 @@ fn reassigned_self_param_renamed() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -813,10 +801,9 @@ fn store_target_uses_var_name() {
     let func = fb.build();
     let shape = Shape::Block(func.entry);
     let linear = linearize(&func, &shape);
-    let resolved = resolve(&func, &linear, &[], &std::collections::HashSet::new());
+    let resolved = resolve(&func, &linear, &std::collections::HashSet::new());
     let config = LoweringConfig::with_core_module();
-    let empty_types = crate::entity::PrimaryMap::new();
-    let mut ctx = EmitCtx::new(&func, &resolved, &config, &empty_types).unwrap();
+    let mut ctx = EmitCtx::new(&func, &resolved, &config).unwrap();
     let body = ctx.emit_stmts(&linear);
 
     // The Store should produce assignments with Var("x") target.
@@ -865,7 +852,6 @@ fn debug_name_propagates_through_cast() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -923,7 +909,6 @@ fn short_circuit_lowering_keeps_call_unconditional() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
     let ret = ast
@@ -983,7 +968,6 @@ fn logical_or_no_double_build() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1025,7 +1009,6 @@ fn flush_skips_consumed_values() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
     let _ = debug_body(&ast.body);
@@ -1074,7 +1057,6 @@ fn flush_scoped_to_prevent_use_before_def() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1128,7 +1110,6 @@ fn se_chain_through_cast() {
         &shape,
         &LoweringConfig::default().with_module(&mb.build()),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1190,7 +1171,6 @@ fn inverted_cmp_not_wrapped_in_not() {
         &shape,
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1254,7 +1234,6 @@ fn logical_and_no_duplicate_decl() {
         &shape,
         &LoweringConfig::default().with_module(&mb.build()),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1328,7 +1307,6 @@ fn minmax_se_flush_correct() {
         &shape,
         &LoweringConfig::default().with_module(&mb.build()),
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1386,7 +1364,6 @@ fn while_loop_condition_hoisted() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1490,7 +1467,6 @@ fn switch_se_inline_flushed_to_outer_scope() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 
@@ -1716,7 +1692,6 @@ fn logical_or_in_branch_no_duplicate_decl() {
         &shape,
         &config,
         &DebugConfig::none(),
-        None,
     )
     .unwrap();
 

@@ -10,14 +10,13 @@ use super::{
     is_deferrable, is_js_ident, is_memory_write, is_side_effecting_op, strip_trailing_continue,
     types_coalesce_compatible, LinearStmt,
 };
-use crate::entity::{EntityRef, PrimaryMap};
+use crate::entity::EntityRef;
 use crate::error::CoreError;
 use crate::ir::ast::{Expr, Stmt};
 use crate::ir::block::BlockId;
 use crate::ir::func::{Function, MethodKind};
-use crate::ir::inst::{CastKind, InstId, Op, Terminator};
-use crate::ir::module::TypeDecl;
-use crate::ir::ty::{Type, TypeId};
+use crate::ir::inst::{InstId, Op, Terminator};
+use crate::ir::ty::Type;
 use crate::ir::value::{Constant, ValueId};
 use crate::pipeline::LoweringConfig;
 use crate::transforms::util::value_operands;
@@ -30,8 +29,6 @@ pub(super) struct EmitCtx<'a> {
     func: &'a Function,
     config: &'a LoweringConfig,
     resolve: &'a ResolveCtx,
-    /// Named type arena from the module — used for resolving TypeId → name.
-    module_types: &'a PrimaryMap<TypeId, TypeDecl>,
     /// Debug names for values (func.value_names + out-of-SSA coalescing).
     value_names: HashMap<ValueId, String>,
     /// Entry-block parameter ValueIds.
@@ -77,7 +74,6 @@ impl<'a> EmitCtx<'a> {
         func: &'a Function,
         resolve: &'a ResolveCtx,
         config: &'a LoweringConfig,
-        module_types: &'a PrimaryMap<TypeId, TypeDecl>,
     ) -> Result<Self, CoreError> {
         let mut value_names: HashMap<ValueId, String> = func
             .value_names
@@ -417,7 +413,6 @@ impl<'a> EmitCtx<'a> {
             func,
             config,
             resolve,
-            module_types,
             value_names,
             entry_params,
             shared_names,
@@ -442,22 +437,6 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Resolve a TypeId to its name string. A TypeId that is not in the type
-    /// arena, or names no type, is a lowering error.
-    fn type_name(&mut self, id: TypeId) -> String {
-        match self.module_types.get(id).and_then(|t| t.name()) {
-            Some(name) => name.to_string(),
-            None => {
-                let function = self.func.name.clone();
-                self.fail(CoreError::UnsupportedLowering {
-                    function,
-                    message: format!("type {id:?} is not a named type in the module type table"),
-                });
-                String::new()
-            }
-        }
-    }
-
     fn value_name(&self, v: ValueId) -> String {
         if let Some(name) = self.value_names.get(&v) {
             name.clone()
@@ -470,44 +449,18 @@ impl<'a> EmitCtx<'a> {
         self.resolve.use_counts.get(&v).copied().unwrap_or(0)
     }
 
-    /// Check if a value has Dictionary type (flash.utils::Dictionary).
-    fn is_dictionary(&mut self, v: ValueId) -> bool {
-        match self.func.value_types.get(v).cloned() {
-            Some(Type::Instance(id)) => {
-                let name = self.type_name(id);
-                name.rsplit("::").next() == Some("Dictionary")
-            }
-            // AS3 Dictionary fields are often typed as Map<k, v> after type inference.
-            // Map<K,V> doesn't have an index signature in TypeScript, so bracket access
-            // produces TS7052. Treat any Map-typed value as a dictionary to emit .get()/.set().
-            Some(Type::Map(_, _)) => true,
-            _ => false,
+    /// A `Map`-typed collection indexed with `[]`: the target representation of
+    /// a map is a backend decision core cannot make, so lowering refuses it.
+    fn refuse_map_index(&mut self, collection: ValueId) -> bool {
+        if matches!(self.func.value_types.get(collection), Some(Type::Map(_, _))) {
+            let function = self.func.name.clone();
+            self.fail(CoreError::UnsupportedLowering {
+                function,
+                message: "index access on a map-typed collection".into(),
+            });
+            return true;
         }
-    }
-
-    /// Check if a Instance-typed collection needs `(as any)` wrapping for bracket access.
-    ///
-    /// Returns true when the collection is a concrete class (Instance) that isn't
-    /// Object/Class/Dictionary — types that already have index signatures in TS.
-    fn is_struct_needing_index_coerce(&mut self, v: ValueId) -> bool {
-        if let Some(Type::Instance(id)) = self.func.value_types.get(v).cloned() {
-            let name = self.type_name(id);
-            let short = name.rsplit("::").next().unwrap_or(&name);
-            !matches!(short, "Object" | "Class" | "Dictionary")
-        } else {
-            false
-        }
-    }
-
-    /// Check if a value is XML or XMLList typed (needs String coercion when used as index).
-    fn is_xml_typed(&mut self, v: ValueId) -> bool {
-        if let Some(Type::Instance(id)) = self.func.value_types.get(v).cloned() {
-            let name = self.type_name(id);
-            let short = name.rsplit("::").next().unwrap_or(&name);
-            matches!(short, "XML" | "XMLList")
-        } else {
-            false
-        }
+        false
     }
 
     /// Build an expression for a value reference.
@@ -563,15 +516,8 @@ impl<'a> EmitCtx<'a> {
                 field: field.clone(),
             },
             Op::GetIndex { collection, index } => {
-                if self.is_dictionary(*collection) {
-                    // Dictionary -> Map: dict.get(key)
-                    Expr::CallIndirect {
-                        callee: Box::new(Expr::Field {
-                            object: Box::new(self.build_val(*collection)),
-                            field: "get".into(),
-                        }),
-                        args: vec![self.build_val(*index)],
-                    }
+                if self.refuse_map_index(*collection) {
+                    Expr::Var(self.value_name(*collection))
                 } else if let Some(Constant::String(s)) = self.resolve.constant_inlines.get(index) {
                     if is_js_ident(s) {
                         let field = s.clone();
@@ -587,7 +533,7 @@ impl<'a> EmitCtx<'a> {
                     }
                 } else {
                     let coll_expr = self.build_val(*collection);
-                    let mut idx_expr = self.build_val(*index);
+                    let idx_expr = self.build_val(*index);
                     // A numeric-typed collection cannot be indexed; the source
                     // program is ill-typed here and lowering refuses it.
                     if let Some(ty @ (Type::Int(_) | Type::UInt(_) | Type::Float(_))) =
@@ -598,28 +544,6 @@ impl<'a> EmitCtx<'a> {
                             function: self.func.name.clone(),
                             message: format!("index access on numeric collection of type {ty:?}"),
                         });
-                    }
-                    if self.config.coerce_index_types {
-                        // Struct-typed collection indexed by a dynamic key.
-                        if self.is_struct_needing_index_coerce(*collection)
-                            && matches!(self.func.value_types.get(*index), Some(Type::Value) | None)
-                        {
-                            let function = self.func.name.clone();
-                            self.fail(CoreError::UnsupportedLowering {
-                                function,
-                                message:
-                                    "struct-typed collection indexed by a dynamically typed key"
-                                        .into(),
-                            });
-                        }
-                        // XML/XMLList index → String(index)
-                        if self.is_xml_typed(*index) {
-                            idx_expr = Expr::Cast {
-                                expr: Box::new(idx_expr),
-                                ty: Type::String,
-                                kind: CastKind::Coerce,
-                            };
-                        }
                     }
                     Expr::Index {
                         collection: Box::new(coll_expr),
@@ -671,32 +595,6 @@ impl<'a> EmitCtx<'a> {
                 method,
                 args,
             } => {
-                // Dictionary-specific rewrites for Flash.Object operations.
-                if system == "Flash.Object" && args.len() >= 2 && self.is_dictionary(args[0]) {
-                    match method.as_str() {
-                        // deleteProperty(dict, key) -> dict.delete(key)
-                        "deleteProperty" => {
-                            return Some(Expr::CallIndirect {
-                                callee: Box::new(Expr::Field {
-                                    object: Box::new(self.build_val(args[0])),
-                                    field: "delete".into(),
-                                }),
-                                args: vec![self.build_val(args[1])],
-                            });
-                        }
-                        // hasProperty(dict, key) -> dict.has(key)
-                        "hasProperty" => {
-                            return Some(Expr::CallIndirect {
-                                callee: Box::new(Expr::Field {
-                                    object: Box::new(self.build_val(args[0])),
-                                    field: "has".into(),
-                                }),
-                                args: vec![self.build_val(args[1])],
-                            });
-                        }
-                        _ => {}
-                    }
-                }
                 Expr::SystemCall {
                     system: system.clone(),
                     method: method.clone(),
@@ -1283,35 +1181,6 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Wraps a `SystemCall` `construct` op with `.toString()` when the IR result
-    /// type is `String`.  In AS3, constructing `XML`/`XMLList` from a string
-    /// implicitly coerces the result to a string.  The IR captures this as a
-    /// `String` result type on the `SystemCall`, but the TypeScript backend rewrites
-    /// `construct` to `new XML(...)` whose TS type is `XML`, not `string`.
-    /// Inserting `.toString()` here restores the correct string type and avoids
-    /// TS2345/TS2322 errors at call sites.
-    ///
-    /// Only fires when `LoweringConfig::construct_string_coerce` is `true`
-    /// (set by the Flash backend).  Other engines never produce this pattern.
-    fn construct_string_coerce(enabled: bool, result_ty: &Type, op: &Op, expr: Expr) -> Expr {
-        if !enabled {
-            return expr;
-        }
-        if !matches!(result_ty, Type::String) {
-            return expr;
-        }
-        if let Op::SystemCall { method, .. } = op {
-            if method == "construct" {
-                return Expr::MethodCall {
-                    receiver: Box::new(expr),
-                    method: "toString".into(),
-                    args: vec![],
-                };
-            }
-        }
-        expr
-    }
-
     fn emit_def(&mut self, result: ValueId, inst_id: InstId, stmts: &mut Vec<Stmt>) {
         // `and_bool`/`or_bool`/`select` are lowered to `&&`/`||`/`?:`, which
         // evaluate some operands conditionally, while the IR call evaluated
@@ -1391,13 +1260,6 @@ impl<'a> EmitCtx<'a> {
         let expr = self
             .build_expr_from_op(&op_clone)
             .unwrap_or_else(|| Expr::Var(self.value_name(result)));
-        let result_ty = self.func.value_types[result].clone();
-        let expr = Self::construct_string_coerce(
-            self.config.construct_string_coerce,
-            &result_ty,
-            &op_clone,
-            expr,
-        );
         let side_effecting = is_side_effecting_op(&op_clone);
 
         if count == 0 && side_effecting {
@@ -1493,18 +1355,7 @@ impl<'a> EmitCtx<'a> {
                 index,
                 value,
             } => {
-                if self.is_dictionary(*collection) {
-                    // Dictionary -> Map: dict.set(key, value)
-                    let dict = self.build_val(*collection);
-                    let key = self.build_val(*index);
-                    let val = self.build_val(*value);
-                    stmts.push(Stmt::Expr(Expr::CallIndirect {
-                        callee: Box::new(Expr::Field {
-                            object: Box::new(dict),
-                            field: "set".into(),
-                        }),
-                        args: vec![key, val],
-                    }));
+                if self.refuse_map_index(*collection) {
                 } else if let Some(Constant::String(s)) = self.resolve.constant_inlines.get(index) {
                     let target = if is_js_ident(s) {
                         let field = s.clone();

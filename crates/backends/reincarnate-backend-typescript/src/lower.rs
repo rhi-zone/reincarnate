@@ -30,7 +30,6 @@ pub fn collect_stateful_runtime_names(module: &Module) -> std::collections::BTre
 }
 
 /// The call names the emitter treats specially, collected from a module.
-#[derive(Default)]
 pub struct CallNames {
     /// Stateful runtime functions (see [`collect_stateful_runtime_names`]).
     pub stateful: std::collections::BTreeSet<String>,
