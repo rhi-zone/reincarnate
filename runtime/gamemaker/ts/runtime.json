@@ -1609,19 +1609,7 @@
       ],
       "returns": "number"
     },
-    "string_digits": {
-      "params": [
-        "string"
-      ],
-      "returns": "string"
-    },
     "string_hash_to_newline": {
-      "params": [
-        "string"
-      ],
-      "returns": "string"
-    },
-    "string_letters": {
       "params": [
         "string"
       ],
@@ -1633,26 +1621,6 @@
         "number"
       ],
       "returns": "string"
-    },
-    "struct_exists": {
-      "params": [
-        "unknown",
-        "string"
-      ],
-      "returns": "boolean"
-    },
-    "struct_get": {
-      "params": [
-        "unknown",
-        "string"
-      ],
-      "returns": "unknown"
-    },
-    "struct_get_names": {
-      "params": [
-        "unknown"
-      ],
-      "returns": "unknown"
     },
     "tan": {
       "params": [
