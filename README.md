@@ -6,9 +6,9 @@ Part of the [rhi.zone](https://rhi.zone) ecosystem.
 
 ## Overview
 
-Reincarnate translates games from a source engine into code on a target platform: a frontend lowers the source to an intermediate representation (IR), transform passes run over the IR, and a backend emits code in the target language together with a replacement runtime. The original engine is not bundled or interpreted.
+Reincarnate translates games from a source engine into code on a target platform: a frontend lowers the source to an intermediate representation (IR), transform passes run over the IR, and a backend emits code in the target language together with a replacement runtime. The original engine is not bundled or interpreted. The aim is preservation, migration, and cross-platform deployment, with emitted code that reads like a skilled human port rather than merely compiling or running.
 
-Frontends in the workspace: Flash (AVM2), GameMaker (data.win), Twine (SugarCube and Harlowe). Backend in the workspace: TypeScript. Further planned frontends and backends are listed in `CLAUDE.md`.
+Frontends in the workspace: Flash (AVM2), GameMaker (data.win), Twine (SugarCube and Harlowe). Backend in the workspace: TypeScript. Further planned frontends and backends are listed in `docs/targets/index.md`.
 
 ## Crates
 
