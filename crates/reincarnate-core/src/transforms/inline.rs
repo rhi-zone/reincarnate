@@ -266,10 +266,6 @@ impl Transform for Inline {
         true
     }
 
-    fn requires(&self) -> &[&str] {
-        &["builtin-overload-select"]
-    }
-
     fn apply(
         &self,
         mut module: Module,

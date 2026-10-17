@@ -8,7 +8,6 @@ use crate::entity::PrimaryMap;
 use super::block::{Block, BlockId};
 use super::coroutine::CoroutineInfo;
 use super::inst::{Inst, InstId, Op};
-use super::module::SystemCallTypeRule;
 use super::ty::{FunctionSig, Type};
 use super::value::ValueId;
 
@@ -104,50 +103,6 @@ pub struct Function {
     /// `sig.params`. Use [`FunctionBuilder::capture_param`] to access them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capture_params: Vec<CaptureParam>,
-    /// ValueIds of Mem2Reg null-sentinel constants — one per promoted alloc.
-    ///
-    /// Mem2Reg inserts a `Const` at the function entry as the initial
-    /// "reaching definition" for each promoted alloc (the conservative SSA
-    /// value for the pre-first-store case): a typed zero (`Bool(false)`,
-    /// `Int(0)`, `UInt(0)`, `Float(0.0)` — the last also for `Value`/`InferVar`
-    /// allocs) or `Null` for other types. These are not values from user code;
-    /// they represent an uninitialized slot. Block-arg assignments
-    /// from these sentinels should be skipped during code emission so that
-    /// TypeScript's definite-assignment analysis can verify correct initialization.
-    ///
-    /// Populated by Mem2Reg. Skipped during serialization — this data is only valid
-    /// within a single pipeline run and cannot be reconstructed from the serialized IR.
-    /// If IR is ever serialized post-Mem2Reg (e.g. for incremental builds), this field
-    /// would need to be either serialized or the sentinel logic made reconstructable.
-    #[serde(skip)]
-    pub null_sentinel_values: HashSet<ValueId>,
-    /// Type rule for syscall-replacement functions.
-    ///
-    /// When set, the constraint collector and HM solver use this rule to infer
-    /// the result type of `Op::Call` invocations targeting this function,
-    /// exactly as they would for `Op::SystemCall` entries in `system_call_type_rules`.
-    ///
-    /// `None` for regular functions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub type_rule: Option<SystemCallTypeRule>,
-    /// Typed overload specializations for polymorphic `_any` builtins.
-    ///
-    /// Maps a concrete argument-type signature (ordered list of [`Type`] values,
-    /// one per argument) to the [`FuncId`] of the typed variant that should be
-    /// called when those argument types are known at compile time.
-    ///
-    /// Non-empty only on `xxx_any` stubs registered by frontends: the GML
-    /// frontend's `register_arithmetic_any_builtins` (a free function in its
-    /// `lib.rs`) and the Flash frontend's `runtime_bodies.rs`.  All other
-    /// functions leave this empty.
-    ///
-    /// The `BuiltinOverloadSelect` transform reads this table to replace
-    /// `_any` calls with their concrete typed counterparts without any
-    /// string manipulation or hardcoded type maps.
-    ///
-    /// Not serialized — rebuilt by the frontend on every run.
-    #[serde(skip)]
-    pub specializations: HashMap<Vec<Type>, FuncId>,
     /// Inlining hint — whether the inliner should substitute this function's
     /// body at call sites.
     ///

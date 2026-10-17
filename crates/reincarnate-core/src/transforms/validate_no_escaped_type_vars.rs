@@ -1,36 +1,33 @@
-//! `ValidateNoEscapedTypeVars` validation pass.
+//! `ValidateNoEscapedTypeVars` pass: the gate that stops the pipeline on
+//! unresolved inference.
 //!
-//! Enforces the invariant that `Type::InferVar` must never persist in
-//! `func.value_types`, `func.sig.params`, `func.sig.return_ty`, `module.globals`,
-//! or any `TypeDecl::Object` field type in `module.types` after inference
-//! completes. Block-param `ty` fields are not walked (see TODO.md: non-entry
+//! No `Type::InferVar` may remain in `func.value_types`, `func.sig.params`,
+//! `func.sig.return_ty`, `module.globals`, or any `TypeDecl::Object` field
+//! type. Every surviving one is a location nothing resolved. This pass lists
+//! each such location by name and returns
+//! [`CoreError::UnresolvedInference`], which aborts the pipeline before emit.
+//! There is no non-fatal mode and the pass cannot be skipped through
+//! `PassConfig`.
+//!
+//! Block-param `ty` fields are not walked (see TODO.md: non-entry
 //! block-param `ty` is never synced from `value_types`).
 //!
-//! An `InferVar` surviving past the inference phase means the solver failed to
-//! resolve a type variable — it is an inference gap, not a legitimate type.
-//! This pass reports each such location as an error-severity diagnostic
-//! (RC0006). It does not stop emit: the CLI emit path does not inspect
-//! diagnostic severity, and the TypeScript backend still lowers a residual
-//! `InferVar` to `unknown` (`backend-typescript/src/types.rs`). `check` counts
-//! RC0006 as an error. Whether RC0006 should block emit is an open decision
-//! (see TODO.md).
+//! Only values that are defined (block param or instruction result) are
+//! walked: arena slots of removed instructions are not locations. The pass
+//! runs after dead-code-elimination so dead values that were never
+//! emitted are not listed.
 //!
-//! This pass runs after all inference and dead-code-elimination passes.
-//! Running after DCE avoids flagging dead values that were never emitted.
-//!
-//! **Source-location note:** like `ValidateCalledStubs`, precise per-value
-//! source locations are not available at this stage; diagnostics use the
-//! function or type name with `line: 0, col: 0`.  See TODO.md for the
-//! source-location-granularity follow-up task.
+//! Source locations are not available at this stage; locations are named by
+//! function, value id (and source name where one exists), type or global.
 
 use std::collections::HashSet;
 
+use crate::entity::EntityRef;
 use crate::error::CoreError;
 use crate::ir::func::FuncId;
 use crate::ir::module::TypeDecl;
 use crate::ir::ty::Type;
 use crate::ir::Module;
-use crate::pipeline::checker::{Diagnostic, DiagnosticCode, RcDiagnostic, Severity};
 use crate::pipeline::{Transform, TransformResult};
 
 // ---------------------------------------------------------------------------
@@ -39,8 +36,8 @@ use crate::pipeline::{Transform, TransformResult};
 
 /// Returns `true` if `ty` contains a `Type::InferVar` anywhere in its tree.
 ///
-/// Modeled on `is_concrete` in `constraint_collect.rs` — exhaustive match,
-/// no `_` wildcard, so future `Type` variants force a decision at this site.
+/// Exhaustive match, no `_` wildcard, so future `Type` variants force a
+/// decision at this site.
 ///
 /// When `Type::Template` is added, add an arm here:
 ///
@@ -88,8 +85,8 @@ fn contains_nonpersistable_typevar(ty: &Type) -> bool {
 // ValidateNoEscapedTypeVars
 // ---------------------------------------------------------------------------
 
-/// `ValidateNoEscapedTypeVars` — hard-error on any `Type::InferVar` that
-/// persists in the module after inference completes.
+/// `ValidateNoEscapedTypeVars` — fails the pipeline on any `Type::InferVar`
+/// that remains in the module, naming every such location.
 pub struct ValidateNoEscapedTypeVars;
 
 impl Transform for ValidateNoEscapedTypeVars {
@@ -101,118 +98,81 @@ impl Transform for ValidateNoEscapedTypeVars {
         true
     }
 
-    /// Requires at least: all inference passes (ConstraintSolveHM runs twice —
-    /// once before and once after mem2reg; requiring it here places this pass
-    /// after the second run) and DCE (so dead values don't produce spurious
-    /// diagnostics).  Mirrors the convention of `ValidateCalledStubs`.
+    /// Requires DCE so dead values don't produce spurious locations.
     fn requires(&self) -> &[&str] {
-        &["constraint-solve-hm", "dead-code-elimination"]
+        &["dead-code-elimination"]
     }
 
     fn apply(
         &self,
-        mut module: Module,
+        module: Module,
         _dirty: Option<&HashSet<FuncId>>,
     ) -> Result<TransformResult, CoreError> {
-        // --- Walk all functions -------------------------------------------
+        let mut locations: Vec<String> = Vec::new();
+
         for (_func_id, func) in module.functions.iter() {
-            let func_name = func.name.clone();
+            let func_name = &func.name;
 
-            // value_types: every SSA value's recorded type.
-            for (_vid, ty) in func.value_types.iter() {
-                if contains_nonpersistable_typevar(ty) {
-                    module.diagnostics.push(Diagnostic {
-                        file: func_name.clone(),
-                        line: 0,
-                        col: 0,
-                        code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
-                        severity: Severity::Error,
-                        message: format!(
-                            "InferVar escaped inference in `{func_name}` value_types: \
-                             type variable was not resolved — this is an inference bug"
-                        ),
-                    });
-                    // One diagnostic per function is enough to surface the issue;
-                    // additional value hits in the same function are redundant noise.
-                    break;
+            // `value_types` is an arena: removing an instruction (Mem2Reg
+            // promoting an Alloc, DCE) leaves its value's slot behind. Only
+            // values with a definition (block param or instruction result)
+            // can be emitted, so only those are locations.
+            let mut defined: HashSet<crate::ir::ValueId> = HashSet::new();
+            for (_bid, block) in func.blocks.iter() {
+                defined.extend(block.params.iter().map(|p| p.value));
+                defined.extend(block.insts.iter().filter_map(|&iid| func.insts[iid].result));
+            }
+
+            for (vid, ty) in func.value_types.iter() {
+                if defined.contains(&vid) && contains_nonpersistable_typevar(ty) {
+                    let named = match func.value_names.get(&vid) {
+                        Some(n) => format!(" (`{n}`)"),
+                        None => String::new(),
+                    };
+                    locations.push(format!(
+                        "function `{func_name}`: value v{}{named} has no resolved type",
+                        vid.index()
+                    ));
                 }
             }
 
-            // sig.params: function parameter types.
-            for param_ty in &func.sig.params {
+            for (i, param_ty) in func.sig.params.iter().enumerate() {
                 if contains_nonpersistable_typevar(param_ty) {
-                    module.diagnostics.push(Diagnostic {
-                        file: func_name.clone(),
-                        line: 0,
-                        col: 0,
-                        code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
-                        severity: Severity::Error,
-                        message: format!(
-                            "InferVar escaped inference in `{func_name}` sig.params: \
-                             parameter type was not resolved — this is an inference bug"
-                        ),
-                    });
-                    break;
+                    locations.push(format!(
+                        "function `{func_name}`: parameter {i} has no resolved type"
+                    ));
                 }
             }
 
-            // sig.return_ty: function return type.
             if contains_nonpersistable_typevar(&func.sig.return_ty) {
-                module.diagnostics.push(Diagnostic {
-                    file: func_name.clone(),
-                    line: 0,
-                    col: 0,
-                    code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
-                    severity: Severity::Error,
-                    message: format!(
-                        "InferVar escaped inference in `{func_name}` sig.return_ty: \
-                         return type was not resolved — this is an inference bug"
-                    ),
-                });
+                locations.push(format!(
+                    "function `{func_name}`: return type has no resolved type"
+                ));
             }
         }
 
-        // --- Walk all globals ---------------------------------------------
-        // Frontends may declare globals with a `fresh_var()` placeholder; the
-        // solver's global write-back leaves an unresolved one in place.
         for global in &module.globals {
             if contains_nonpersistable_typevar(&global.ty) {
-                module.diagnostics.push(Diagnostic {
-                    file: global.name.clone(),
-                    line: 0,
-                    col: 0,
-                    code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
-                    severity: Severity::Error,
-                    message: format!(
-                        "InferVar escaped inference in global `{}`: \
-                         global type was not resolved",
-                        global.name
-                    ),
-                });
+                locations.push(format!("global `{}`: no resolved type", global.name));
             }
         }
 
-        // --- Walk all type declarations -----------------------------------
         for (_type_id, type_decl) in module.types.iter() {
             if let TypeDecl::Object { name, fields, .. } = type_decl {
                 let type_name = name.as_deref().unwrap_or("<anonymous>");
                 for field in fields {
                     if contains_nonpersistable_typevar(&field.ty) {
-                        module.diagnostics.push(Diagnostic {
-                            file: type_name.to_string(),
-                            line: 0,
-                            col: 0,
-                            code: DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar),
-                            severity: Severity::Error,
-                            message: format!(
-                                "InferVar escaped inference in type `{type_name}` \
-                                 field `{}`: field type was not resolved — this is an inference bug",
-                                field.name
-                            ),
-                        });
+                        locations.push(format!(
+                            "type `{type_name}`: field `{}` has no resolved type",
+                            field.name
+                        ));
                     }
                 }
             }
+        }
+
+        if !locations.is_empty() {
+            return Err(CoreError::UnresolvedInference { locations });
         }
 
         Ok(TransformResult {
@@ -230,23 +190,27 @@ impl Transform for ValidateNoEscapedTypeVars {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::EntityRef;
     use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
     use crate::ir::module::{FieldDef, TypeDecl};
     use crate::ir::ty::{FunctionSig, TypeVarId};
     use crate::ir::{Type, Visibility};
-    use crate::pipeline::checker::{DiagnosticCode, RcDiagnostic};
     use crate::pipeline::Transform;
 
     fn infer_var() -> Type {
         Type::InferVar(TypeVarId::new(0))
     }
 
-    /// (1) A Module with an InferVar left in value_types → Error diagnostic produced.
+    fn unresolved(result: Result<TransformResult, CoreError>) -> Vec<String> {
+        match result {
+            Err(CoreError::UnresolvedInference { locations }) => locations,
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("expected the pipeline to stop on unresolved inference"),
+        }
+    }
+
+    /// An InferVar left in value_types stops the pipeline and names the value.
     #[test]
-    fn infervar_in_value_types_produces_diagnostic() {
-        // Build a fully-typed function, then manually inject an InferVar into
-        // value_types after the fact.
+    fn infervar_in_value_types_is_an_error() {
         let sig = FunctionSig {
             params: vec![Type::Float(64)],
             return_ty: Type::Float(64),
@@ -256,34 +220,41 @@ mod tests {
         let p = fb.param(0);
         fb.ret(Some(p));
         let mut func = fb.build();
-
-        // Inject an InferVar into the first value's type.
-        if let Some(vid) = func.value_types.keys().next() {
-            func.value_types[vid] = infer_var();
-        }
+        let vid = func.value_types.keys().next().unwrap();
+        func.value_types[vid] = infer_var();
 
         let mut mb = ModuleBuilder::new("test");
         mb.add_function(func);
-        let module = mb.build();
-
-        let result = ValidateNoEscapedTypeVars.apply(module, None).unwrap();
-        let escaped_diags: Vec<_> = result
-            .module
-            .diagnostics
-            .iter()
-            .filter(|d| d.code == DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar))
-            .collect();
-        assert!(
-            !escaped_diags.is_empty(),
-            "expected EscapedTypeVar diagnostic for InferVar in value_types"
-        );
-        assert_eq!(escaped_diags[0].severity, Severity::Error);
-        assert!(!result.changed);
+        let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
+        assert_eq!(locations.len(), 1);
+        assert!(locations[0].contains("leaky_fn"));
+        assert!(locations[0].contains(&format!("v{}", vid.index())));
     }
 
-    /// (2) A clean Module with no InferVars → no EscapedTypeVar diagnostic.
+    /// A value slot with no definition (its instruction was removed) is not a
+    /// location; a surviving Alloc whose cell type is unresolved is.
     #[test]
-    fn clean_module_no_diagnostic() {
+    fn undefined_slot_is_skipped_but_live_alloc_is_listed() {
+        let sig = FunctionSig {
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("alloc_fn", sig, Visibility::Private);
+        let live = fb.alloc(Type::Int(64));
+        fb.ret(None);
+        let mut func = fb.build();
+        func.value_types.push(infer_var());
+
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_function(func);
+        let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
+        assert_eq!(locations.len(), 1);
+        assert!(locations[0].contains(&format!("v{}", live.index())));
+    }
+
+    /// A module with no InferVars passes.
+    #[test]
+    fn clean_module_passes() {
         let sig = FunctionSig {
             params: vec![Type::Float(64)],
             return_ty: Type::Float(64),
@@ -295,38 +266,24 @@ mod tests {
 
         let mut mb = ModuleBuilder::new("test");
         mb.add_function(fb.build());
-        let module = mb.build();
-
-        let result = ValidateNoEscapedTypeVars.apply(module, None).unwrap();
-        let escaped_diags: Vec<_> = result
-            .module
-            .diagnostics
-            .iter()
-            .filter(|d| d.code == DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar))
-            .collect();
-        assert!(
-            escaped_diags.is_empty(),
-            "expected no EscapedTypeVar diagnostics for clean module"
-        );
+        let result = ValidateNoEscapedTypeVars.apply(mb.build(), None).unwrap();
         assert!(!result.changed);
     }
 
-    /// (3) InferVar in sig.return_ty and in a TypeDecl::Object field → both detected.
+    /// InferVar in sig.return_ty, sig.params and a TypeDecl::Object field are
+    /// all listed.
     #[test]
-    fn infervar_in_return_ty_and_type_field_both_detected() {
-        // Function with InferVar as its return type.
+    fn infervar_in_signature_and_type_field_all_listed() {
         let sig = FunctionSig {
-            params: vec![],
+            params: vec![infer_var()],
             return_ty: infer_var(),
             ..Default::default()
         };
-        let mut fb = FunctionBuilder::new("leaky_return", sig, Visibility::Private);
+        let mut fb = FunctionBuilder::new("leaky_sig", sig, Visibility::Private);
         fb.ret(None);
 
         let mut mb = ModuleBuilder::new("test");
         mb.add_function(fb.build());
-
-        // TypeDecl::Object with an InferVar field type.
         mb.module_mut().types.push(TypeDecl::Object {
             name: Some("LeakyStruct".to_string()),
             namespace: vec![],
@@ -339,46 +296,23 @@ mod tests {
             }],
             methods: vec![],
             class_ref: None,
-            inferred: false,
         });
 
-        let module = mb.build();
-
-        let result = ValidateNoEscapedTypeVars.apply(module, None).unwrap();
-        let escaped_diags: Vec<_> = result
-            .module
-            .diagnostics
+        let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
+        assert!(locations
             .iter()
-            .filter(|d| d.code == DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar))
-            .collect();
-
-        // At least two diagnostics: one for return_ty, one for the field.
-        assert!(
-            escaped_diags.len() >= 2,
-            "expected at least 2 EscapedTypeVar diagnostics (return_ty + field), got {}",
-            escaped_diags.len()
-        );
-
-        // Check that the return_ty diagnostic mentions the function name.
-        let return_diag = escaped_diags
+            .any(|l| l.contains("leaky_sig") && l.contains("parameter 0")));
+        assert!(locations
             .iter()
-            .find(|d| d.message.contains("return_ty"))
-            .expect("expected a diagnostic mentioning return_ty");
-        assert!(return_diag.message.contains("leaky_return"));
-
-        // Check that the field diagnostic mentions the struct and field.
-        let field_diag = escaped_diags
+            .any(|l| l.contains("leaky_sig") && l.contains("return type")));
+        assert!(locations
             .iter()
-            .find(|d| d.message.contains("bad_field"))
-            .expect("expected a diagnostic mentioning bad_field");
-        assert!(field_diag.message.contains("LeakyStruct"));
-
-        assert!(!result.changed);
+            .any(|l| l.contains("LeakyStruct") && l.contains("bad_field")));
     }
 
-    /// (4) An InferVar left in a global's type → Error diagnostic naming it.
+    /// An InferVar left in a global's type is listed by global name.
     #[test]
-    fn infervar_in_global_detected() {
+    fn infervar_in_global_is_an_error() {
         use crate::ir::module::Global;
 
         let mut mb = ModuleBuilder::new("test");
@@ -389,16 +323,7 @@ mod tests {
             mutable: true,
             init: None,
         });
-        let module = mb.build();
-
-        let result = ValidateNoEscapedTypeVars.apply(module, None).unwrap();
-        let diag = result
-            .module
-            .diagnostics
-            .iter()
-            .find(|d| d.code == DiagnosticCode::Rc(RcDiagnostic::EscapedTypeVar))
-            .expect("expected an EscapedTypeVar diagnostic for the global");
-        assert_eq!(diag.severity, Severity::Error);
-        assert!(diag.message.contains("leaky_global"));
+        let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
+        assert!(locations.iter().any(|l| l.contains("leaky_global")));
     }
 }

@@ -104,7 +104,7 @@ impl Transform for RedundantCastElimination {
     }
 
     fn requires(&self) -> &[&str] {
-        &["constraint-solve-hm", "mem2reg", "constant-folding"]
+        &["mem2reg", "constant-folding"]
     }
 
     fn apply(

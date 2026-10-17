@@ -13,8 +13,7 @@ use crate::ir::{FuncId, Module, Type, Visibility};
 use crate::pipeline::Transform;
 use crate::transforms::util::test_helpers::assert_well_formed;
 use crate::transforms::{
-    CfgSimplify, ConstantFolding, ConstraintSolveHM, DeadCodeElimination, IntToBoolPromotion,
-    Mem2Reg, RedundantCastElimination,
+    CfgSimplify, ConstantFolding, DeadCodeElimination, Mem2Reg, RedundantCastElimination,
 };
 
 /// Arithmetic-compatible types for functions that use `fb.add` / `fb.sub` etc.
@@ -255,35 +254,6 @@ fn stress_pass<T: Transform>(pass: &T, func: crate::ir::Function) {
     assert_well_formed(&r2.module.functions[FuncId::new(Module::NUM_CORE_BUILTINS)]);
 }
 
-/// Apply a pass to a module with two functions (needed for ConstraintSolve).
-fn stress_pass_module<T: Transform>(
-    pass: &T,
-    func1: crate::ir::Function,
-    func2: crate::ir::Function,
-) {
-    let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func1);
-    mb.add_function(func2);
-    let module = mb.build();
-
-    let r1 = pass.apply(module, None).unwrap();
-    for func in r1.module.functions.values() {
-        assert_well_formed(func);
-    }
-
-    let mut module2 = r1.module;
-    for func in module2.functions.values_mut() {
-        func.compact_insts();
-    }
-
-    let r2 = pass.apply(module2, None).unwrap();
-    assert!(
-        !r2.changed,
-        "{} not idempotent on stress input",
-        pass.name()
-    );
-}
-
 // ---- ConstantFolding stress tests ----
 
 #[test]
@@ -362,33 +332,6 @@ fn stress_mem2reg_alloc_patterns() {
     }
 }
 
-// ---- ConstraintSolveHM stress tests ----
-
-#[test]
-fn stress_constraint_solve_hm_varied_shapes() {
-    let pass = ConstraintSolveHM;
-    for ty in ARITH_TYPES {
-        stress_pass(&pass, build_linear_chain(3, ty.clone()));
-        stress_pass(&pass, build_diamond(ty.clone()));
-        stress_pass(&pass, build_loop(ty.clone()));
-    }
-    for ty in TYPES {
-        stress_pass(&pass, build_cast_chain(ty.clone()));
-    }
-}
-
-#[test]
-fn stress_constraint_solve_hm_multi_function() {
-    let pass = ConstraintSolveHM;
-    for ty in ARITH_TYPES {
-        stress_pass_module(
-            &pass,
-            build_linear_chain(3, ty.clone()),
-            build_diamond(ty.clone()),
-        );
-    }
-}
-
 // ---- RedundantCastElim stress tests ----
 
 #[test]
@@ -396,18 +339,6 @@ fn stress_red_cast_elim_cast_chains() {
     let pass = RedundantCastElimination;
     for ty in TYPES {
         stress_pass(&pass, build_cast_chain(ty.clone()));
-    }
-}
-
-// ---- IntToBoolPromotion stress tests ----
-
-#[test]
-fn stress_int_to_bool_promotion() {
-    let pass = IntToBoolPromotion;
-    stress_pass(&pass, build_bool_return());
-    // Non-bool functions: no panic, well-formed, idempotent.
-    for ty in ARITH_TYPES {
-        stress_pass(&pass, build_linear_chain(3, ty.clone()));
     }
 }
 

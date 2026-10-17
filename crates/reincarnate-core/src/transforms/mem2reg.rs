@@ -5,7 +5,6 @@ use crate::error::CoreError;
 use crate::ir::block::BlockParam;
 use crate::ir::func::FuncId;
 use crate::ir::structurize::{build_cfg, compute_dominators_lt};
-use crate::ir::value::Constant;
 use crate::ir::{BlockId, Function, InstId, Module, Op, Type, ValueId};
 use crate::pipeline::{Transform, TransformResult};
 
@@ -357,12 +356,9 @@ fn promote_multi_store(func: &mut Function) -> bool {
             }
         }
 
-        // Handle allocs with ≥1 store: single-store cases where the store does
-        // NOT dominate all loads (e.g. store inside a loop, load after loop)
-        // were rejected by promote_single_store's dominance check and must be
-        // handled here so they receive a proper null-sentinel initial value and
-        // SSA phi rather than being left as uninitialized `let` declarations
-        // (which would cause TS2454 "variable used before assignment").
+        // Handle allocs with ≥1 store. Single-store allocs whose store does
+        // not dominate all loads reach here too; those are left unpromoted
+        // below because they have a path with no reaching store.
         if store_count >= 1 {
             alloc_infos.push((
                 ptr,
@@ -396,46 +392,7 @@ fn promote_multi_store(func: &mut Function) -> bool {
 
     // Step 3: Phi placement per alloc.
     for (alloc_idx, (ptr, info)) in alloc_infos.iter().enumerate() {
-        // Refine the phi/sentinel type from stored values when the declared
-        // alloc type is `Value` or `InferVar`, using the value types
-        // constraint-solve-hm (which runs before Mem2Reg) assigned to the stored
-        // values. This is a type fixup outside the solver that resolves from
-        // partial evidence and widens mixed numeric stores to Float(64)
-        // (TODO.md).
-        let effective_ty = if matches!(info.ty, Type::Value | Type::InferVar(_)) {
-            let stored_tys: Vec<&Type> = info
-                .stores
-                .iter()
-                .filter_map(|(sid, _)| {
-                    if let Op::Store { value, .. } = &func.insts[*sid].op {
-                        let ty = &func.value_types[*value];
-                        // Exclude unresolved types (Unknown or InferVar) — treat them
-                        // as abstentions, not as evidence for a concrete type.
-                        if !matches!(ty, Type::Value | Type::InferVar(_)) {
-                            Some(ty)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if stored_tys.is_empty() {
-                Type::Value
-            } else if stored_tys.iter().all(|t| **t == *stored_tys[0]) {
-                stored_tys[0].clone()
-            } else if stored_tys
-                .iter()
-                .all(|t| matches!(t, Type::Int(_) | Type::UInt(_) | Type::Float(_)))
-            {
-                Type::Float(64)
-            } else {
-                Type::Value
-            }
-        } else {
-            info.ty.clone()
-        };
+        let effective_ty = info.ty.clone();
 
         let store_blocks: HashSet<BlockId> = info.stores.iter().map(|(_, b)| *b).collect();
 
@@ -450,6 +407,16 @@ fn promote_multi_store(func: &mut Function) -> bool {
                     }
                 }
             }
+        }
+
+        // A load reachable without a dominating store would read an
+        // uninitialized slot. What that evaluates to is defined by the source
+        // engine and the IR has no representation for it, so the alloc is not
+        // promoted: it keeps its Alloc/Store/Load ops.
+        if !info.loads.is_empty()
+            && reaches_uninitialized_read(func, ptr, &phi_blocks, &dom_order, &idom)
+        {
+            continue;
         }
 
         // Insert block params for phi nodes.
@@ -480,57 +447,20 @@ fn promote_multi_store(func: &mut Function) -> bool {
         // Step 4: Rename — preorder dom-tree walk.
         // Track the reaching definition at exit of each block so children in the
         // dom tree can restore the correct state.
-        let mut reaching_at_exit: HashMap<BlockId, ValueId> = HashMap::new();
-
-        // Create initial value at entry for the "load before store" case.
-        // This is the conservative SSA reaching-definition for code paths where
-        // no store dominates — representing "uninitialized". We use a
-        // type-appropriate zero constant and mark it as a sentinel so the
-        // linearizer skips its block-arg assign (emitting `let name!: T`).
-        //
-        // For numeric / Unknown types we use 0.0 rather than null so that any
-        // arithmetic involving the sentinel (e.g. `null * 1.66`) is
-        // TypeScript-valid. What an uninitialized read evaluates to is
-        // engine-specific and not yet represented in the IR (TODO.md).
-        let initial_value = {
-            let sentinel_const = match &effective_ty {
-                Type::Bool => Constant::Bool(false),
-                Type::Int(_) => Constant::Int(0),
-                Type::UInt(_) => Constant::UInt(0),
-                Type::Float(_) | Type::Value | Type::InferVar(_) => Constant::Float(0.0),
-                // Struct / String / Array / opaque: keep null (not used in
-                // arithmetic; a null struct ref is the right uninitialized
-                // sentinel for reference types).
-                _ => Constant::Null,
-            };
-            let v = func.value_types.push(effective_ty.clone());
-            let init_inst_id = func.insts.push(crate::ir::Inst {
-                op: Op::Const(sentinel_const),
-                result: Some(v),
-                span: None,
-            });
-            func.blocks[func.entry].insts.insert(0, init_inst_id);
-            inst_block.insert(init_inst_id, func.entry);
-            func.null_sentinel_values.insert(v);
-            v
-        };
+        let mut reaching_at_exit: HashMap<BlockId, Option<ValueId>> = HashMap::new();
 
         for &block in &dom_order {
-            // Restore reaching def from this block's idom (or use initial).
-            let mut current_def = if block == func.entry {
-                initial_value
-            } else if let Some(&idom_block) = idom.get(&block) {
-                reaching_at_exit
-                    .get(&idom_block)
-                    .copied()
-                    .unwrap_or(initial_value)
-            } else {
-                initial_value
+            // Restore the reaching def from this block's idom.
+            let mut current_def: Option<ValueId> = match idom.get(&block) {
+                Some(idom_block) if block != func.entry => {
+                    reaching_at_exit.get(idom_block).copied().flatten()
+                }
+                _ => None,
             };
 
             // If this block has a phi for this alloc, use the phi value.
             if let Some(&phi_val) = phi_values.get(&(block, alloc_idx)) {
-                current_def = phi_val;
+                current_def = Some(phi_val);
                 // Transfer name from alloc to phi.
                 if let Some(name) = func.value_names.get(ptr).cloned() {
                     func.value_names.entry(phi_val).or_insert(name);
@@ -543,7 +473,7 @@ fn promote_multi_store(func: &mut Function) -> bool {
                 let op = func.insts[inst_id].op.clone();
                 match &op {
                     Op::Store { ptr: p, value } if *p == *ptr => {
-                        current_def = *value;
+                        current_def = Some(*value);
                         dead_insts.insert(inst_id);
                         // Transfer name from alloc to stored value so the
                         // instruction result keeps the source-level variable
@@ -554,7 +484,10 @@ fn promote_multi_store(func: &mut Function) -> bool {
                     }
                     Op::Load(p) if *p == *ptr => {
                         if let Some(r) = func.insts[inst_id].result {
-                            subst.insert(r, current_def);
+                            let def = current_def.expect(
+                                "reaches_uninitialized_read ruled out a load with no reaching store",
+                            );
+                            subst.insert(r, def);
                             dead_insts.insert(inst_id);
                         }
                     }
@@ -569,23 +502,16 @@ fn promote_multi_store(func: &mut Function) -> bool {
             let targets: Vec<BlockId> = super::util::branch_targets(&func.blocks[block].terminator);
             for succ in targets {
                 if phi_values.contains_key(&(succ, alloc_idx)) {
-                    append_branch_arg_for_target(
-                        &mut func.blocks[block].terminator,
-                        succ,
-                        current_def,
+                    let def = current_def.expect(
+                        "reaches_uninitialized_read ruled out a phi input with no reaching store",
                     );
+                    append_branch_arg_for_target(&mut func.blocks[block].terminator, succ, def);
                 }
             }
         }
 
         // Mark alloc dead.
         dead_insts.insert(info.alloc_inst);
-
-        // Transfer the alloc pointer's name to the initial (sentinel) value,
-        // unless that value already has a name.
-        if let Some(name) = func.value_names.remove(ptr) {
-            func.value_names.entry(initial_value).or_insert(name);
-        }
     }
 
     if subst.is_empty() && dead_insts.is_empty() {
@@ -595,6 +521,50 @@ fn promote_multi_store(func: &mut Function) -> bool {
     resolve_transitive(&mut subst);
     apply_subst_and_remove(func, &subst, &dead_insts);
     true
+}
+
+/// Whether promoting `ptr` would need a value on some path that has no
+/// reaching store: a load with no reaching store, or a phi input from a
+/// predecessor with no reaching store. Mirrors the rename walk in
+/// [`promote_multi_store`] without mutating anything.
+///
+/// A phi input with no reaching store is reported even when the phi is never
+/// loaded before a store, so the alloc is left unpromoted in that case too.
+fn reaches_uninitialized_read(
+    func: &Function,
+    ptr: &ValueId,
+    phi_blocks: &HashSet<BlockId>,
+    dom_order: &[BlockId],
+    idom: &HashMap<BlockId, BlockId>,
+) -> bool {
+    let mut defined_at_exit: HashMap<BlockId, bool> = HashMap::new();
+    for &block in dom_order {
+        let mut defined = match idom.get(&block) {
+            Some(idom_block) if block != func.entry => {
+                defined_at_exit.get(idom_block).copied().unwrap_or(false)
+            }
+            _ => false,
+        };
+        if phi_blocks.contains(&block) {
+            defined = true;
+        }
+        for &inst_id in &func.blocks[block].insts {
+            match &func.insts[inst_id].op {
+                Op::Store { ptr: p, .. } if p == ptr => defined = true,
+                Op::Load(p) if p == ptr && !defined => return true,
+                _ => {}
+            }
+        }
+        defined_at_exit.insert(block, defined);
+        if !defined
+            && super::util::branch_targets(&func.blocks[block].terminator)
+                .iter()
+                .any(|succ| phi_blocks.contains(succ))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // -------------------------------------------------------------------------
@@ -666,7 +636,7 @@ impl Transform for Mem2Reg {
     }
 
     fn invalidates(&self) -> &[&str] {
-        &["constraint-solve-hm", "constant-folding"]
+        &["constant-folding"]
     }
 
     fn apply(
@@ -898,8 +868,9 @@ mod tests {
 
     /// Store value depends (directly or transitively) on the load result of the
     /// same alloc (`x = f(x)` pattern). Promoting would create a circular
-    /// substitution `x = f(x)`. The alloc must not be promoted by single-store;
-    /// multi-store should handle it correctly instead.
+    /// substitution `x = f(x)`, so single-store rejects it. The first load has
+    /// no reaching store (an uninitialized read the IR cannot represent), so
+    /// multi-store leaves the alloc unpromoted too.
     #[test]
     fn single_store_circular_dep_not_promoted() {
         // entry: alloc, load(ptr) → v_load, add(v_load, 1) → v_result,
@@ -921,15 +892,13 @@ mod tests {
 
         let func = apply_mem2reg(fb.build());
 
-        // The alloc should NOT have been promoted via single-store (circular dep).
-        // Multi-store handles it: no raw Load should remain.
         let has_raw_load = func.blocks[func.entry]
             .insts
             .iter()
             .any(|&id| matches!(func.insts[id].op, Op::Load(_)));
         assert!(
-            !has_raw_load,
-            "circular-dep alloc should be promoted via multi-store, no raw Load"
+            has_raw_load,
+            "alloc with a load before any store must stay unpromoted"
         );
     }
 
@@ -1185,12 +1154,12 @@ mod tests {
         }
     }
 
-    /// Single store inside a loop body — single-store fast path must reject it
-    /// (store doesn't dominate exit load), but multi-store must handle it via
-    /// phi placement so no raw Load or Store remains and no `let` is left
-    /// uninitialized (which would cause TS2454).
+    /// Single store inside a loop body, load after the loop: the load is
+    /// reachable without a reaching store (header entered from entry, loop
+    /// never taken). The IR has no value for an uninitialized slot, so the
+    /// alloc must stay as Alloc/Store/Load, with no phi invented for it.
     #[test]
-    fn single_store_in_loop_promoted_via_phi() {
+    fn single_store_in_loop_not_promoted() {
         // CFG:
         //   entry: alloc, br → header
         //   header: br_if(cond) → body, exit
@@ -1225,24 +1194,17 @@ mod tests {
 
         let func = apply_mem2reg(fb.build());
 
-        // No raw Load or Store should remain — multi-store must have promoted it.
-        for (_, block) in func.blocks.iter() {
-            for &inst_id in &block.insts {
-                assert!(
-                    !matches!(func.insts[inst_id].op, Op::Load(_)),
-                    "no Load should remain after phi-based promotion"
-                );
-                assert!(
-                    !matches!(func.insts[inst_id].op, Op::Store { .. }),
-                    "no Store should remain after phi-based promotion"
-                );
-            }
-        }
-        // Header should have a phi param (merges initial_sentinel from entry
-        // and the stored value from the back-edge).
+        let ops: Vec<&Op> = func
+            .blocks
+            .values()
+            .flat_map(|b| b.insts.iter().map(|&id| &func.insts[id].op))
+            .collect();
+        assert!(ops.iter().any(|op| matches!(op, Op::Alloc(_))));
+        assert!(ops.iter().any(|op| matches!(op, Op::Store { .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::Load(_))));
         assert!(
-            !func.blocks[header].params.is_empty(),
-            "header should have a phi param for the loop variable"
+            func.blocks[header].params.is_empty(),
+            "no phi may be invented for an alloc with an uninitialized path"
         );
     }
 

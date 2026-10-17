@@ -45,8 +45,7 @@ pub trait Transform {
     ) -> Result<TransformResult, CoreError>;
 
     /// If true, the pipeline skips this pass on fixpoint iterations after the
-    /// first. Use for interprocedural passes whose evidence becomes circular
-    /// when repeated with bidirectional constraint solving.
+    /// first.
     fn run_once(&self) -> bool {
         false
     }

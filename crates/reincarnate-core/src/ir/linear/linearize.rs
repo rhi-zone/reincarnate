@@ -16,9 +16,8 @@ use crate::ir::structurize::{BlockArgAssign, Shape};
 /// No inlining decisions, no dead code elimination, no expression building.
 /// Every non-terminator instruction becomes a `Def` or `Effect`, and control
 /// flow shapes map 1:1 to LinearStmt control flow variants. Branch args become
-/// `Assign`s, except: args whose source is a Mem2Reg null sentinel are skipped,
-/// and dispatch blocks drop their branch terminators and args entirely (see
-/// `emit_dispatch_block_insts`).
+/// `Assign`s, except that dispatch blocks drop their branch terminators and
+/// args entirely (see `emit_dispatch_block_insts`).
 pub(crate) fn linearize(func: &Function, shape: &Shape) -> Vec<LinearStmt> {
     let mut out = Vec::new();
     linearize_into(func, shape, &mut out, false);
@@ -72,14 +71,14 @@ fn linearize_into(func: &Function, shape: &Shape, out: &mut Vec<LinearStmt>, ski
             emit_block_insts(func, *block, out);
 
             let mut then_stmts = Vec::new();
-            emit_arg_assigns(then_assigns, func, &mut then_stmts);
+            emit_arg_assigns(then_assigns, &mut then_stmts);
             linearize_into(func, then_body, &mut then_stmts, false);
-            emit_arg_assigns(then_trailing_assigns, func, &mut then_stmts);
+            emit_arg_assigns(then_trailing_assigns, &mut then_stmts);
 
             let mut else_stmts = Vec::new();
-            emit_arg_assigns(else_assigns, func, &mut else_stmts);
+            emit_arg_assigns(else_assigns, &mut else_stmts);
             linearize_into(func, else_body, &mut else_stmts, false);
-            emit_arg_assigns(else_trailing_assigns, func, &mut else_stmts);
+            emit_arg_assigns(else_trailing_assigns, &mut else_stmts);
 
             out.push(LinearStmt::If {
                 cond: *cond,
@@ -120,7 +119,7 @@ fn linearize_into(func: &Function, shape: &Shape, out: &mut Vec<LinearStmt>, ski
                 Vec::new()
             } else {
                 let mut stmts = Vec::new();
-                emit_arg_assigns(init_assigns, func, &mut stmts);
+                emit_arg_assigns(init_assigns, &mut stmts);
                 stmts
             };
 
@@ -136,7 +135,7 @@ fn linearize_into(func: &Function, shape: &Shape, out: &mut Vec<LinearStmt>, ski
             strip_back_edge_assigns(&mut body_stmts, update_assigns);
 
             let mut update_stmts = Vec::new();
-            emit_arg_assigns(update_assigns, func, &mut update_stmts);
+            emit_arg_assigns(update_assigns, &mut update_stmts);
 
             out.push(LinearStmt::For {
                 init,
@@ -207,16 +206,16 @@ fn linearize_into(func: &Function, shape: &Shape, out: &mut Vec<LinearStmt>, ski
             let mut case_stmts = Vec::with_capacity(cases.len());
             for case in cases {
                 let mut stmts = Vec::new();
-                emit_arg_assigns(&case.entry_assigns, func, &mut stmts);
+                emit_arg_assigns(&case.entry_assigns, &mut stmts);
                 linearize_into(func, &case.body, &mut stmts, false);
-                emit_arg_assigns(&case.trailing_assigns, func, &mut stmts);
+                emit_arg_assigns(&case.trailing_assigns, &mut stmts);
                 case_stmts.push((case.value.clone(), stmts));
             }
 
             let mut default_stmts = Vec::new();
-            emit_arg_assigns(default_assigns, func, &mut default_stmts);
+            emit_arg_assigns(default_assigns, &mut default_stmts);
             linearize_into(func, default_body, &mut default_stmts, false);
-            emit_arg_assigns(default_trailing_assigns, func, &mut default_stmts);
+            emit_arg_assigns(default_trailing_assigns, &mut default_stmts);
 
             out.push(LinearStmt::Switch {
                 value: *value,
@@ -287,7 +286,7 @@ fn emit_br_assigns(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt>
     if let Terminator::Br { target, ref args } = block.terminator {
         let target_block = &func.blocks[target];
         for (param, &src) in target_block.params.iter().zip(args.iter()) {
-            if param.value == src || func.null_sentinel_values.contains(&src) {
+            if param.value == src {
                 continue;
             }
             out.push(LinearStmt::Assign {
@@ -298,13 +297,9 @@ fn emit_br_assigns(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt>
     }
 }
 
-/// Emit BlockArgAssign entries as Assign statements, skipping any assignment
-/// whose source is a Mem2Reg null sentinel.
-fn emit_arg_assigns(assigns: &[BlockArgAssign], func: &Function, out: &mut Vec<LinearStmt>) {
+/// Emit BlockArgAssign entries as Assign statements.
+fn emit_arg_assigns(assigns: &[BlockArgAssign], out: &mut Vec<LinearStmt>) {
     for assign in assigns {
-        if func.null_sentinel_values.contains(&assign.src) {
-            continue;
-        }
         out.push(LinearStmt::Assign {
             dst: assign.dst,
             src: assign.src,

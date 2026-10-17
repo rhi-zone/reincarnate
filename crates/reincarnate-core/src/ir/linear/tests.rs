@@ -3,6 +3,7 @@ use super::linearize::linearize;
 use super::resolve::resolve;
 use super::*;
 use crate::entity::EntityRef;
+use crate::error::CoreError;
 use crate::ir::ast::{Expr, Stmt};
 use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
 use crate::ir::func::{MethodKind, Visibility};
@@ -224,7 +225,8 @@ fn full_pipeline_simple_add() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     assert_eq!(ast.name, "add");
     assert_eq!(ast.params.len(), 2);
@@ -258,7 +260,8 @@ fn full_pipeline_constant_inlining() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Constant and sum both inlined into return.
     assert_eq!(ast.body.len(), 1);
@@ -292,7 +295,8 @@ fn full_pipeline_dead_pure_eliminated() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     assert!(
         ast.body.is_empty(),
@@ -333,7 +337,8 @@ fn full_pipeline_if_else() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     assert!(!ast.body.is_empty());
 }
@@ -490,7 +495,8 @@ fn loop_init_assigns_emitted() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Should have an init assign before the loop, not just a naked while.
     // Verify the body is non-empty and has a loop.
@@ -545,7 +551,8 @@ fn pipeline_deterministic() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
     let ast2 = lower_function_linear(
         &func,
         &func.name,
@@ -553,7 +560,8 @@ fn pipeline_deterministic() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         format!("{:?}", ast1.body),
@@ -570,7 +578,7 @@ fn shared_name_gets_decl() {
     //        Name both v_src and v_cast as "x" to trigger shared_names.
     //        return v_cast
     let sig = FunctionSig {
-        params: vec![Type::Int(64)],
+        params: vec![Type::Int(32)],
         return_ty: Type::Int(32),
         ..Default::default()
     };
@@ -590,12 +598,46 @@ fn shared_name_gets_decl() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // The output should not panic or produce undeclared variables.
     // It may inline the cast or produce a declaration — either is correct.
     // The key property: no undeclared variable reference.
     let _body_str = debug_body(&ast.body);
+}
+
+// Values that share a source name are one variable. A name shared across
+// different types is an error, never a widened declaration.
+#[test]
+fn shared_name_with_different_types_is_an_error() {
+    let sig = FunctionSig {
+        params: vec![Type::Int(64)],
+        return_ty: Type::Int(32),
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    let v_src = fb.param(0);
+    fb.name_value(v_src, "x".to_string());
+    let v_cast = fb.cast(v_src, Type::Int(32));
+    fb.name_value(v_cast, "x".to_string());
+    fb.ret(Some(v_cast));
+
+    let func = fb.build();
+    let shape = Shape::Block(func.entry);
+    let err = lower_function_linear(
+        &func,
+        &func.name,
+        &shape,
+        &LoweringConfig::with_core_module(),
+        &DebugConfig::none(),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ConflictingNameTypes { ref name, .. } if name == "x"),
+        "unexpected error: {err}"
+    );
 }
 
 // Regression: 4c7c747 — duplicate parameter names must be deduplicated.
@@ -624,7 +666,8 @@ fn duplicate_param_names_deduped() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Params should have distinct names.
     assert_eq!(ast.params.len(), 2);
@@ -666,7 +709,8 @@ fn reassigned_self_param_renamed() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // The two "this" params should have different names.
     // param(0) keeps "this", param(1) gets "_this" or similar.
@@ -708,7 +752,7 @@ fn store_target_uses_var_name() {
     let resolved = resolve(&func, &linear, &[], &std::collections::HashSet::new());
     let config = LoweringConfig::default();
     let empty_types = crate::entity::PrimaryMap::new();
-    let mut ctx = EmitCtx::new(&func, &resolved, &config, &empty_types);
+    let mut ctx = EmitCtx::new(&func, &resolved, &config, &empty_types).unwrap();
     let body = ctx.emit_stmts(&linear);
 
     // The Store should produce assignments with Var("x") target.
@@ -758,7 +802,8 @@ fn debug_name_propagates_through_cast() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Output should reference "hp" somewhere, not a vN identifier.
     let body_str = debug_body(&ast.body);
@@ -813,7 +858,8 @@ fn short_circuit_lowering_keeps_call_unconditional() {
         &config,
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
     let ret = ast
         .body
         .iter()
@@ -872,7 +918,8 @@ fn logical_or_no_double_build() {
         &config,
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Should not panic. Output should contain a LogicalOr or similar.
     assert!(!ast.body.is_empty(), "Expected non-empty body");
@@ -913,7 +960,8 @@ fn flush_skips_consumed_values() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
     let _ = debug_body(&ast.body);
 }
 
@@ -961,7 +1009,8 @@ fn flush_scoped_to_prevent_use_before_def() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // v_field's declaration must appear before the if/else, not inside it.
     // The return should reference the field value.
@@ -987,7 +1036,7 @@ fn se_chain_through_cast() {
         "f",
         FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::Int(32),
             ..Default::default()
         },
     );
@@ -998,7 +1047,7 @@ fn se_chain_through_cast() {
     };
     let mut fb = FunctionBuilder::new("g", sig, Visibility::Public);
     fb.set_registry(mb.runtime_registry().clone());
-    let v_call = fb.call_named("f", &[], Type::Value);
+    let v_call = fb.call_named("f", &[], Type::Int(32));
     fb.name_value(v_call, "result".to_string());
     let v_cast = fb.cast(v_call, Type::Int(32));
     fb.name_value(v_cast, "result".to_string());
@@ -1013,7 +1062,8 @@ fn se_chain_through_cast() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Should produce clean output with "result" name, no broken references.
     assert_eq!(
@@ -1074,7 +1124,8 @@ fn inverted_cmp_not_wrapped_in_not() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Find the If statement and check its condition.
     let if_stmt = ast.body.iter().find(|s| matches!(s, Stmt::If { .. }));
@@ -1136,7 +1187,8 @@ fn logical_and_no_duplicate_decl() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Count VarDecl statements for the phi value's name. There should be
     // at most 1 declaration (not duplicated).
@@ -1208,7 +1260,8 @@ fn minmax_se_flush_correct() {
         &LoweringConfig::with_core_module(),
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // Should produce clean output — no panic from SE flush timing.
     assert!(
@@ -1265,7 +1318,8 @@ fn while_loop_condition_hoisted() {
         &config,
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // With while_condition_hoisting enabled (default), should be While
     // with a real condition, not `While { cond: Literal(true), ... }`.
@@ -1366,7 +1420,8 @@ fn switch_se_inline_flushed_to_outer_scope() {
         &config,
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // The Switch must appear in the output.
     assert!(
@@ -1590,7 +1645,8 @@ fn logical_or_in_branch_no_duplicate_decl() {
         &config,
         &DebugConfig::none(),
         None,
-    );
+    )
+    .unwrap();
 
     // The phi variable name must appear in at most ONE VarDecl across
     // the entire body.  Two VarDecls = duplicate declaration error.

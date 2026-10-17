@@ -3,13 +3,10 @@
 use crate::entity::EntityRef;
 use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
 use crate::ir::ty::FunctionSig;
-use crate::ir::{CmpKind, FuncId, Module, Op, Type, Visibility};
+use crate::ir::{FuncId, Module, Op, Type, Visibility};
 use crate::pipeline::{PassConfig, Transform};
 use crate::transforms::util::test_helpers::assert_well_formed;
-use crate::transforms::{
-    CfgSimplify, ConstantFolding, ConstraintSolveHM, DeadCodeElimination, Mem2Reg,
-    RedundantCastElimination,
-};
+use crate::transforms::{CfgSimplify, ConstantFolding, DeadCodeElimination, Mem2Reg};
 
 /// ConstantFolding folds `1 + 2` → `3`, leaving the original Const(1) and Const(2)
 /// dead. DCE should remove them.
@@ -55,49 +52,6 @@ fn const_fold_then_dce() {
             .count()
             <= 1,
         "at most one constant should survive after fold+DCE"
-    );
-}
-
-/// ConstraintSolveHM infers that a Cmp result is Bool (from the Cmp constraint),
-/// making a Cast(v, Bool) redundant. RedundantCastElim should then eliminate it
-/// entirely, substituting all uses with the source value.
-#[test]
-fn hm_solver_then_red_cast_elim() {
-    let sig = FunctionSig {
-        params: vec![Type::Int(64)],
-        return_ty: Type::Bool,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("test", sig, Visibility::Private);
-    let p = fb.param(0);
-    let zero = fb.const_int(0, 64);
-    let cmp_result = fb.cmp(CmpKind::Eq, p, zero); // produces Bool
-    let cast = fb.cast(cmp_result, Type::Bool); // redundant: Bool -> Bool
-    fb.ret(Some(cast));
-    let func = fb.build();
-
-    let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
-    let module = mb.build();
-
-    // HM solver should confirm cmp_result is Bool.
-    let r1 = ConstraintSolveHM.apply(module, None).unwrap();
-
-    // Redundant cast elimination should eliminate Cast(Bool, Bool) entirely.
-    let r2 = RedundantCastElimination.apply(r1.module, None).unwrap();
-    assert!(r2.changed, "cast should become redundant after HM solver");
-
-    let func = &r2.module.functions[FuncId::new(Module::NUM_CORE_BUILTINS)];
-    assert_well_formed(func);
-    // The cast instruction should not appear in any block.
-    let live: std::collections::HashSet<_> = func
-        .blocks
-        .values()
-        .flat_map(|b| b.insts.iter().copied())
-        .collect();
-    assert!(
-        !live.iter().any(|&id| func.insts[id].result == Some(cast)),
-        "redundant Bool->Bool cast should be eliminated entirely"
     );
 }
 

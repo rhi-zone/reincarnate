@@ -76,7 +76,6 @@ impl FunctionBuilder {
             namespace: Vec::new(),
             class: None,
             method_kind: MethodKind::Free,
-            specializations: HashMap::new(),
             blocks,
             insts: PrimaryMap::new(),
             value_types,
@@ -84,8 +83,6 @@ impl FunctionBuilder {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
-            null_sentinel_values: std::collections::HashSet::new(),
-            type_rule: None,
             inline_hint: InlineHint::Default,
         };
 
@@ -674,10 +671,6 @@ impl FunctionBuilder {
     }
 
     pub fn load(&mut self, ptr: ValueId, ty: Type) -> ValueId {
-        // A placeholder (`fresh_var()`) load result is an inference gap — the
-        // type is determinable from the alloc cell constraints. The constraint
-        // solver frees the placeholder into an arena var and propagates the
-        // alloc's concrete type to this load result.
         self.emit(Op::Load(ptr), ty)
     }
 
@@ -876,14 +869,10 @@ impl FunctionBuilder {
         self.emit(Op::Spread(value), ty)
     }
 
-    /// Return a solvable placeholder for a value whose type the frontend does
-    /// not yet know — an open inference target the constraint collector will
-    /// free into a real arena variable.
-    ///
-    /// The builder has no arena, so it cannot allocate a real [`TypeVarId`];
-    /// it delegates to [`Type::fresh_var`], which documents how the fixed
-    /// placeholder id behaves. This is distinct from [`Type::Value`], the
-    /// honest type of a genuinely-dynamic value, which is concrete and pre-binds.
+    /// Return an untyped placeholder for a value whose type the frontend does
+    /// not know. Delegates to [`Type::fresh_var`]; the placeholder must not
+    /// survive the pipeline (RC0006). Distinct from [`Type::Value`], the
+    /// honest type of a genuinely-dynamic value.
     /// Frontends should call this wherever a value's concrete type is an
     /// inference gap (not where it is genuinely dynamic).
     pub fn fresh_var(&mut self) -> Type {
@@ -955,7 +944,6 @@ impl ModuleBuilder {
             namespace: Vec::new(),
             class: None,
             method_kind: MethodKind::Free,
-            specializations: HashMap::new(),
             blocks,
             insts: PrimaryMap::new(),
             value_types: PrimaryMap::new(),
@@ -963,8 +951,6 @@ impl ModuleBuilder {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
-            null_sentinel_values: std::collections::HashSet::new(),
-            type_rule: None,
             inline_hint: InlineHint::Default,
         };
         let name_id = self.module.name_table.func_names.push(name);
@@ -1044,7 +1030,7 @@ impl ModuleBuilder {
 
     pub fn add_class(&mut self, class: ClassDef) {
         // Wire TypeDecl.parent from ClassDef.super_class so that inference
-        // (e.g. `build_all_fields` in constraint_solve_hm.rs) can walk the
+        // (e.g. field lookup through `parent`) can walk the
         // inheritance chain. `intern_type` creates a new empty TypeDecl when
         // `super_name` is not already interned; Flash passes qualified
         // `"ns::Name"` superclass names while instance types are interned by

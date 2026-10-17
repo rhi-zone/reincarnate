@@ -86,7 +86,6 @@ impl<'a> TypeInterner<'a> {
             fields: Vec::new(),
             methods: Vec::new(),
             class_ref: None,
-            inferred: false,
         });
         self.name_table_type_names.push(Some(name.to_string()));
         self.type_names.insert(name.to_string(), id);
@@ -117,7 +116,6 @@ impl<'a> TypeInterner<'a> {
             fields: Vec::new(),
             methods: Vec::new(),
             class_ref: None,
-            inferred: false,
         });
         self.name_table_type_names.push(Some(name.to_string()));
         self.type_names.insert(key, id);
@@ -191,9 +189,6 @@ pub enum TypeDecl {
         /// `None`, for classes as well as pure structs (TODO.md).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_ref: Option<TypeId>,
-        /// Whether this type was inferred from constructor body vs. declared by frontend.
-        #[serde(default)]
-        inferred: bool,
     },
     /// An enum type.
     Enum {
@@ -279,24 +274,6 @@ impl TypeDecl {
         }
     }
 
-    /// Return whether this is an inferred (not declared) type.
-    pub fn inferred(&self) -> bool {
-        match self {
-            TypeDecl::Object { inferred, .. } => *inferred,
-            TypeDecl::Enum { .. } => false,
-        }
-    }
-
-    /// Set the inferred flag on an Object TypeDecl.
-    ///
-    /// # Panics
-    /// Panics if this TypeDecl is not an Object.
-    pub fn set_inferred(&mut self, value: bool) {
-        match self {
-            TypeDecl::Object { inferred, .. } => *inferred = value,
-            TypeDecl::Enum { .. } => panic!("TypeDecl::Enum has no inferred flag"),
-        }
-    }
 }
 
 /// An enum variant.
@@ -401,55 +378,6 @@ pub struct ClassDef {
     /// emits `!` (definite-assignment assertion) on un-initialized fields.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zero_initialized: bool,
-    /// Emit TypeScript index signatures (`[key: string]: any`).
-    ///
-    /// True for AS3 `dynamic` classes and Proxy subclasses — these allow
-    /// arbitrary property access by string or number key.  Set by the Flash
-    /// frontend; read by the TypeScript backend.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub needs_index_signature: bool,
-}
-
-/// How type inference should treat the result of a system call.
-///
-/// Frontends attach these either to `Module::system_call_type_rules` (keyed by
-/// `(system, method)`, for `Op::SystemCall`) or to `Function::type_rule` (for
-/// `Op::Call` to a runtime stub). The constraint collector
-/// (`constraint_collect.rs`, `emit_type_rule_constraints`) and the HM solver's
-/// global-name pre-scan (`constraint_solve_hm.rs`) read them.
-///
-/// The argument positions are hardcoded in those readers and are not
-/// consistent between them; see the per-variant notes and TODO.md.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SystemCallTypeRule {
-    /// Set by the Flash frontend. No core pass reads it: the constraint
-    /// collector emits no constraints for this rule.
-    ResolveClassName,
-    /// Set by the Flash frontend. No core pass reads it: the constraint
-    /// collector emits no constraints for this rule.
-    ConstructFromFirstArgType,
-    /// The result has the type of the global whose name is a const-string
-    /// argument. The constraint collector reads the name from `args[1]`
-    /// (assuming `args[0]` is the runtime handle); the HM solver's global-name
-    /// pre-scan reads it from `args[0]`.
-    ResolveGlobalType,
-    /// Set by the Twine (SugarCube) frontend. The constraint collector emits no
-    /// constraints for it; the HM solver's global-name pre-scan treats it like
-    /// `ResolveGlobalType` (name at `args[0]`). `skip_names` is not read by any
-    /// core pass.
-    ResolveGlobalTypeStructOnly { skip_names: Vec<String> },
-    /// This system call stores a value into a global variable.
-    /// `name_arg` is the index of the argument containing the global name
-    /// (a const string), `value_arg` is the index of the argument containing
-    /// the value being stored.  The constraint collector equates the stored
-    /// value's type with the global's type variable; the HM solver's
-    /// global-name pre-scan reads the name from `name_arg`.
-    GlobalStore { name_arg: usize, value_arg: usize },
-    /// The result has the type of a field of the receiver. The constraint
-    /// collector reads the receiver from `args[1]` and the const-string field
-    /// name from `args[2]` (assuming `args[0]` is the runtime handle) and emits
-    /// a `HasField` constraint.
-    ResolveInstanceField,
 }
 
 /// A module — the top-level compilation unit.
@@ -484,14 +412,12 @@ pub struct Module {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external_imports: BTreeMap<String, ExternalImport>,
     /// External type definitions from the runtime package.
-    /// Populated by the CLI before running transforms so that type inference
-    /// and constraint solving can resolve fields/methods on external types.
+    /// Populated by the CLI before running transforms.
     /// Skipped during serialization to avoid bloating IR JSON output.
     #[serde(default, skip_serializing)]
     pub external_type_defs: BTreeMap<String, ExternalTypeDef>,
     /// External function signatures from the runtime package.
     /// Maps function name → signature for free functions (not methods on types).
-    /// Used by type inference and constraint solving to infer return types.
     #[serde(default, skip_serializing)]
     pub external_function_sigs: BTreeMap<String, ExternalMethodSig>,
     /// Registry mapping stdlib/builtin function names to their `FuncId` in
@@ -499,8 +425,7 @@ pub struct Module {
     ///
     /// Populated by frontends via [`Module::register_runtime`] before
     /// translation.  Runtime functions are real `Function` entries (with an
-    /// empty stub body) so the constraint collector sees them automatically
-    /// when it iterates `module.functions`.
+    /// empty stub body).
     ///
     /// The linear emitter dispatches on exact name membership to map each
     /// core builtin to its target-language operator instead of emitting a
@@ -555,58 +480,14 @@ pub struct Module {
     /// availability condition with the runtime's storylet system.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passage_storylets: BTreeMap<String, String>,
-    /// Type inference rules for `SystemCall` results, keyed by `(system, method)`.
-    ///
-    /// Populated by frontends so the shared type inference pass can infer
-    /// result types without hardcoding engine-specific dispatch.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub system_call_type_rules: BTreeMap<(String, String), SystemCallTypeRule>,
-    /// System calls whose callbacks hide the real return path.
-    ///
-    /// `IntToBoolPromotion` (`infer_bool_return`) skips Bool return promotion
-    /// for functions containing an `Op::SystemCall` to a `(system, method)` in
-    /// this set.
-    ///
-    /// Dead in practice: GML sets `[("GameMaker.Instance", "withInstances")]`,
-    /// but the GML frontend emits `withInstances` as an `Op::Call`, not an
-    /// `Op::SystemCall`, so the check never matches (TODO.md).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub callback_return_calls: BTreeMap<(String, String), ()>,
     /// Diagnostics accumulated during compilation (transforms, backend, etc.).
     ///
     /// These include warnings about the source program (e.g. game-author bugs
     /// like duplicate switch cases) and error-severity diagnostics for
-    /// compiler-internal failures (e.g. RC0005 from `validate-called-stubs`,
-    /// RC0006 from `validate-no-escaped-type-vars`). They are merged with
+    /// compiler-internal failures. They are merged with
     /// external checker diagnostics (e.g. TypeScript errors) in the CLI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
-    /// Whether the source language implicitly returns a value from every
-    /// function. Set by the GML frontend.
-    ///
-    /// Not read by any pass: its only reader was removed with the old type
-    /// inference passes (485325d5) (TODO.md).
-    #[serde(default)]
-    pub implicit_return_value: bool,
-    /// Struct names that are accessed with dynamic string keys (e.g. `obj[strVar]`).
-    ///
-    /// Not populated: its writer was removed with the old type inference
-    /// passes (485325d5), so it is always empty. The TypeScript backend still
-    /// reads it (TODO.md).
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub string_indexed_structs: HashSet<String>,
-    /// FuncIds of functions that should be treated as array-length-like by core passes.
-    ///
-    /// When a value is passed as the first argument to any function in this set,
-    /// the HM solver (`constraint_solve_hm.rs`, `param_used_as_collection`)
-    /// treats that value as a collection.
-    ///
-    /// Populated by frontends via opaque `FuncId`s. GML inserts the `FuncId`
-    /// for `array_length` because `array_length(arr)` is emitted as `arr.length`
-    /// and the IR uses a `Call` op rather than `GetField`. Core passes read this
-    /// set instead of hardcoding engine-specific function names.
-    #[serde(skip)]
-    pub array_like_fids: HashSet<FuncId>,
     /// Set by frontends that define a GameRuntime type.
     /// Used by backends to identify which function calls are runtime method calls.
     #[serde(skip)]
@@ -650,7 +531,6 @@ impl Module {
             fields: Vec::new(),
             methods: Vec::new(),
             class_ref: None,
-            inferred: false,
         });
         self.name_table.type_names.push(Some(name.to_string()));
         self.type_names.insert(name.to_string(), id);
@@ -700,7 +580,6 @@ impl Module {
             fields: Vec::new(),
             methods: Vec::new(),
             class_ref: None,
-            inferred: false,
         });
         self.name_table.type_names.push(Some(name.to_string()));
         self.type_names.insert(key, id);
@@ -749,20 +628,20 @@ impl Module {
     ///
     /// Breakdown: 5 arith ops × 4 types = 20, concat_str = 1, neg × 4 = 4,
     /// not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 35.
-    /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 12, array ops = 3
-    /// (array_length_arr, array_contains_arr, string_join_arr) → 72,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 77.
-    /// predicate ops = 2 (is_struct_unknown, is_numeric_unknown) → 79.
+    /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 11, array ops = 3
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 71,
+    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 76.
+    /// predicate ops = 2 (is_struct_unknown, is_numeric_unknown) → 78.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// typeof_gml = 1 (typeof_gml) → 80.
-    /// select = 1 (select) → 81.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 87.
+    /// typeof_gml = 1 (typeof_gml) → 79.
+    /// select = 1 (select) → 80.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 86.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 87;
+    pub const NUM_CORE_BUILTINS: u32 = 86;
 
     pub fn new(name: String) -> Self {
         let mut module = Self {
@@ -789,12 +668,7 @@ impl Module {
             passage_tags: BTreeMap::new(),
             passage_sources: BTreeMap::new(),
             passage_storylets: BTreeMap::new(),
-            system_call_type_rules: BTreeMap::new(),
-            callback_return_calls: BTreeMap::new(),
             diagnostics: Vec::new(),
-            implicit_return_value: false,
-            string_indexed_structs: HashSet::new(),
-            array_like_fids: HashSet::new(),
             runtime_type_id: None,
         };
         module.register_core_builtins();
@@ -802,9 +676,8 @@ impl Module {
     }
 
     /// Register core arithmetic, bitwise, boolean, and string builtins that
-    /// all frontends share.  These stubs give the constraint collector proper
-    /// typed signatures; the linear emitter dispatches on exact name membership
-    /// to lower each call to a native target-language operator.
+    /// all frontends share.  The linear emitter dispatches on exact name
+    /// membership to lower each call to a native target-language operator.
     fn register_core_builtins(&mut self) {
         // Helper: binary sig (ty, ty) -> ty.
         let bin = |ty: Type| FunctionSig {
@@ -988,16 +861,6 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // string_trim: (String) -> String
-        let fid = self.register_runtime(
-            "string_trim_str",
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
         // array_length: (Array(Value)) -> Float(64)
         let fid = self.register_runtime(
             "array_length_arr",
@@ -1146,10 +1009,7 @@ impl Module {
     /// name → `FuncId` mapping in `runtime_registry`.
     ///
     /// Frontends call this before translation to declare typed arithmetic,
-    /// logic, and stdlib builtins they will emit as `Op::Call`.  Because the
-    /// stub is a real `Function`, the constraint collector picks it up
-    /// automatically when it iterates `module.functions` — no separate chain
-    /// is needed.
+    /// logic, and stdlib builtins they will emit as `Op::Call`.
     ///
     /// The linear emitter dispatches on exact name membership (via
     /// `core_builtin_fids`) to emit the corresponding target-language operator
@@ -1171,7 +1031,6 @@ impl Module {
             namespace: Vec::new(),
             class: None,
             method_kind: MethodKind::Free,
-            specializations: HashMap::new(),
             blocks,
             insts: crate::entity::PrimaryMap::new(),
             value_types: crate::entity::PrimaryMap::new(),
@@ -1179,8 +1038,6 @@ impl Module {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
-            null_sentinel_values: std::collections::HashSet::new(),
-            type_rule: None,
             inline_hint: InlineHint::Default,
         };
         let name_id = self.name_table.func_names.push(name.clone());
@@ -1222,7 +1079,6 @@ impl Module {
             return_ty,
             defaults: vec![],
             has_rest_param: false,
-            param_lower_bounds: vec![],
         };
         let mut b = super::builder::FunctionBuilder::new(name, sig, Visibility::Public);
         b.set_registry(self.runtime_registry.clone());
@@ -1252,14 +1108,9 @@ impl Module {
         self.runtime_registry.get(name).copied()
     }
 
-    /// Return a solvable placeholder for use by frontends that do not yet know
-    /// a value's type — an open inference target the constraint collector frees
-    /// into a real arena variable.
-    ///
-    /// Delegates to [`Type::fresh_var`], which documents how the fixed
-    /// placeholder id behaves (for value types it stays free; in persisted
-    /// field, global and `Function` types it can reach the HM arena as var 0).
-    /// Distinct from [`Type::Value`], the honest type of a genuinely-dynamic
+    /// Return an untyped placeholder for use by frontends that do not know a
+    /// value's type. Delegates to [`Type::fresh_var`]; it must not survive
+    /// the pipeline (RC0006). Distinct from [`Type::Value`], the honest type of a genuinely-dynamic
     /// value, which is concrete and pre-binds.
     pub fn fresh_var(&mut self) -> Type {
         Type::fresh_var()

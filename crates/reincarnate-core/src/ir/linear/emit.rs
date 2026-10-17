@@ -7,16 +7,17 @@ use std::collections::{HashMap, HashSet};
 
 use super::resolve::ResolveCtx;
 use super::{
-    is_deferrable, is_js_ident, is_memory_write, is_side_effecting_op, merge_coalesce_type,
-    strip_trailing_continue, types_coalesce_compatible, LinearStmt,
+    is_deferrable, is_js_ident, is_memory_write, is_side_effecting_op, strip_trailing_continue,
+    types_coalesce_compatible, LinearStmt,
 };
 use crate::entity::{EntityRef, PrimaryMap};
+use crate::error::CoreError;
 use crate::ir::ast::{Expr, Stmt};
 use crate::ir::block::BlockId;
 use crate::ir::func::{Function, MethodKind};
 use crate::ir::inst::{CastKind, InstId, Op, Terminator};
 use crate::ir::module::TypeDecl;
-use crate::ir::ty::{FunctionSig, Type, TypeId};
+use crate::ir::ty::{Type, TypeId};
 use crate::ir::value::{Constant, ValueId};
 use crate::pipeline::LoweringConfig;
 use crate::transforms::util::value_operands;
@@ -74,7 +75,7 @@ impl<'a> EmitCtx<'a> {
         resolve: &'a ResolveCtx,
         config: &'a LoweringConfig,
         module_types: &'a PrimaryMap<TypeId, TypeDecl>,
-    ) -> Self {
+    ) -> Result<Self, CoreError> {
         let mut value_names: HashMap<ValueId, String> = func
             .value_names
             .iter()
@@ -303,33 +304,36 @@ impl<'a> EmitCtx<'a> {
             .map(|(name, _)| name.to_string())
             .collect();
 
-        // Compute widened declaration types for all coalesced (shared) names.
-        // When multiple values share a name but have different IR types, widen
-        // the declared type to Unknown so TypeScript doesn't flag TS2739/TS2322
-        // on assignments from a branch with a different type.  Covers both
-        // block params AND instruction results that end up sharing a name.
-        let mut coalesced_decl_types: HashMap<String, Type> = {
-            let mut name_types: HashMap<String, Type> = HashMap::new();
-            for (vid, name) in &value_names {
-                if !shared_names.contains(name.as_str()) {
-                    continue;
-                }
-                if propagated_sources.contains(vid) {
-                    continue; // absorbed side-effecting inlines — never standalone stmts
-                }
-                if func.null_sentinel_values.contains(vid) {
-                    continue; // sentinels are never emitted as standalone stmts
-                }
-                let ty = func.value_types[*vid].clone();
-                name_types
-                    .entry(name.clone())
-                    .and_modify(|existing| {
-                        *existing = merge_coalesce_type(existing.clone(), ty.clone());
-                    })
-                    .or_insert(ty);
+        // Declaration type for each coalesced (shared) name. Values that share
+        // a name are one source variable and must have one type. Differing
+        // types are not reconciled: that is an error naming the variable.
+        let mut coalesced_decl_types: HashMap<String, Type> = HashMap::new();
+        for (vid, name) in &value_names {
+            if !shared_names.contains(name.as_str()) {
+                continue;
             }
-            name_types
-        };
+            if propagated_sources.contains(vid) {
+                continue; // absorbed side-effecting inlines — never standalone stmts
+            }
+            let ty = func.value_types[*vid].clone();
+            match coalesced_decl_types.get(name) {
+                Some(existing) if *existing != ty => {
+                    return Err(CoreError::ConflictingNameTypes {
+                        function: func.name.clone(),
+                        name: name.clone(),
+                        types: [existing.clone(), ty]
+                            .iter()
+                            .map(|t| format!("{t:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" vs "),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    coalesced_decl_types.insert(name.clone(), ty);
+                }
+            }
+        }
 
         let all_block_params: HashSet<ValueId> = func
             .blocks
@@ -406,7 +410,7 @@ impl<'a> EmitCtx<'a> {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             func,
             config,
             resolve,
@@ -424,7 +428,7 @@ impl<'a> EmitCtx<'a> {
             referenced_block_params: HashSet::new(),
             all_block_params,
             flush_protected: HashSet::new(),
-        }
+        })
     }
 
     /// Resolve a TypeId to its name string.
@@ -501,15 +505,6 @@ impl<'a> EmitCtx<'a> {
         if let Some(&inst_id) = self.always_inline_map.get(&v) {
             let op = self.func.insts[inst_id].op.clone();
             if let Some(expr) = self.build_expr_from_op(&op) {
-                if self.config.wrap_class_refs_as_any {
-                    if let Type::ClassRef(_) = &self.func.value_types[v] {
-                        return Expr::Cast {
-                            expr: Box::new(expr),
-                            ty: self.func.value_types[v].clone(),
-                            kind: CastKind::NullableCoerce,
-                        };
-                    }
-                }
                 return expr;
             }
         }
@@ -523,15 +518,6 @@ impl<'a> EmitCtx<'a> {
         if let Some(inst_id) = self.pending_lazy.remove(&v) {
             let op = self.func.insts[inst_id].op.clone();
             if let Some(expr) = self.build_expr_from_op(&op) {
-                if self.config.wrap_class_refs_as_any {
-                    if let Type::ClassRef(_) = &self.func.value_types[v] {
-                        return Expr::Cast {
-                            expr: Box::new(expr),
-                            ty: self.func.value_types[v].clone(),
-                            kind: CastKind::NullableCoerce,
-                        };
-                    }
-                }
                 return expr;
             }
         }
@@ -654,31 +640,7 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             Op::CallIndirect { callee, args } => {
-                let callee_ty = self.func.value_types[*callee].clone();
-                let callee_expr = self.build_val(*callee);
-                // When `cast_unknown_indirect_callee` is enabled and the callee is
-                // `unknown` (Type::Value), calling it directly causes TS2571.
-                // Cast to a typed function with matching arity so the call is valid.
-                // Params and return type remain `unknown`; downstream uses of the
-                // return value that need a concrete type require their own cast.
-                //
-                // Not enabled for Flash/GML: those backends have scope-resolution
-                // rewrites (e.g. findPropStrict → bare name) that run after core emit
-                // and cannot see through a cast wrapper.
-                let callee_expr =
-                    if self.config.cast_unknown_indirect_callee && callee_ty == Type::Value {
-                        Expr::Cast {
-                            expr: Box::new(callee_expr),
-                            ty: Type::Function(Box::new(FunctionSig {
-                                params: vec![Type::Value; args.len()],
-                                return_ty: Type::Value,
-                                ..Default::default()
-                            })),
-                            kind: CastKind::NullableCoerce,
-                        }
-                    } else {
-                        callee_expr
-                    };
+                                let callee_expr = self.build_val(*callee);
                 Expr::CallIndirect {
                     callee: Box::new(callee_expr),
                     args: args.iter().map(|a| self.build_val(*a)).collect(),
@@ -689,29 +651,6 @@ impl<'a> EmitCtx<'a> {
                 method,
                 args,
             } => {
-                // Cast Unknown constructor callee for SugarCube.Engine.new so that
-                // `new (Engine.resolve("DateTime"))()` doesn't produce TS2571.
-                // Same flag as cast_unknown_indirect_callee — both are Engine.resolve
-                // patterns that need a cast when the callee is untyped.
-                if system == "SugarCube.Engine"
-                    && method == "new"
-                    && self.config.cast_unknown_indirect_callee
-                    && !args.is_empty()
-                    && self.func.value_types.get(args[0]) == Some(&Type::Value)
-                {
-                    let callee_cast = Expr::Cast {
-                        expr: Box::new(self.build_val(args[0])),
-                        ty: Type::Value,
-                        kind: CastKind::NullableCoerce,
-                    };
-                    let rest: Vec<_> = args[1..].iter().map(|a| self.build_val(*a)).collect();
-                    return Some(Expr::SystemCall {
-                        system: system.clone(),
-                        method: method.clone(),
-                        args: std::iter::once(callee_cast).chain(rest).collect(),
-                    });
-                }
-
                 // Dictionary-specific rewrites for Flash.Object operations.
                 if system == "Flash.Object" && args.len() >= 2 && self.is_dictionary(args[0]) {
                     match method.as_str() {
@@ -1172,9 +1111,8 @@ impl<'a> EmitCtx<'a> {
                 if self.referenced_block_params.contains(&param.value)
                     && declared.insert(name.clone())
                 {
-                    // Use coalesced_decl_types: if multiple block params share
-                    // this name with different types, the map holds Unknown.
-                    // Fall back to value_types for names with a single type.
+                    // Shared names have one type (see EmitCtx::new); other
+                    // names use the param's own type.
                     let ty = self
                         .coalesced_decl_types
                         .get(&name)
@@ -1198,10 +1136,9 @@ impl<'a> EmitCtx<'a> {
         sorted_shared.sort();
         for name in sorted_shared {
             if declared.insert(name.clone()) {
-                // Use coalesced_decl_types if available — this holds the widened
-                // type (Unknown) when multiple values share the name with different
-                // types.  Fall back to cross_scope_hoisted_types for closure-lifted
-                // variables, then None (no annotation) as last resort.
+                // Use coalesced_decl_types if available, else
+                // cross_scope_hoisted_types for closure-lifted variables, else
+                // no annotation.
                 let ty = self
                     .coalesced_decl_types
                     .get(name)
@@ -1476,99 +1413,6 @@ impl<'a> EmitCtx<'a> {
             &op_clone,
             expr,
         );
-        // Inject `as <type>` cast when type inference has narrowed a SystemCall
-        // result that the runtime still declares as `unknown` in TypeScript.
-        // Controlled by `LoweringConfig::cast_narrowed_syscall_results_for`.
-        //
-        // Cast kind selection:
-        // - Scalar (Float/Int/Bool/String): NullableCoerce → `expr as number/boolean/string`
-        // - Struct/Enum: Coerce → `expr as TypeName` (TS assertion, no runtime asType())
-        // - Array: NullableCoerce → `expr as T[]` (propagates through array indexing)
-        // Other types (Unknown, Void, Union, etc.) are skipped — no cast.
-        let syscall_cast_kind = match &result_ty {
-            Type::Float(_) | Type::Int(_) | Type::UInt(_) | Type::Bool | Type::String => {
-                Some(CastKind::NullableCoerce)
-            }
-            Type::Instance(_) => Some(CastKind::Coerce),
-            Type::Array(_) | Type::Function(_) => Some(CastKind::NullableCoerce),
-            _ => None,
-        };
-        let expr = {
-            // Determine whether to inject `as <type>` cast for narrowed syscall results.
-            // Checks cast_narrowed_syscall_results_for and cast_struct_syscall_results_for
-            // against the (system, method) pair from:
-            // - Op::SystemCall: directly available.
-            // - Op::Call with dotted name (e.g. "GameMaker.Instance.getField"): split at
-            //   the last dot to get (system, method). Also checks intrinsic_calls map
-            //   for Flash/Twine Op::Call intrinsics.
-            let in_narrowed_or_struct_only = match &op_clone {
-                Op::SystemCall { system, method, .. } => {
-                    let in_narrowed = self
-                        .config
-                        .cast_narrowed_syscall_results_for
-                        .iter()
-                        .any(|(s, m)| s == system && m == method);
-                    let in_struct_only = matches!(&result_ty, Type::Instance(_))
-                        && self
-                            .config
-                            .cast_struct_syscall_results_for
-                            .iter()
-                            .any(|(s, m)| s == system && m == method);
-                    in_narrowed || in_struct_only
-                }
-                Op::Call {
-                    func: callee_fid, ..
-                } => {
-                    let fname = self.config.func_names.get(callee_fid).map(|s| s.as_str());
-                    if let Some(fname) = fname {
-                        // Check explicit intrinsic_calls map first (Flash/Twine).
-                        let sm_from_map = self
-                            .config
-                            .intrinsic_calls
-                            .get(fname)
-                            .map(|(s, m)| (s.as_str(), m.as_str()));
-                        // Fall back to dotted-name split (GML plain Op::Call).
-                        let sm = sm_from_map.or_else(|| {
-                            fname
-                                .rfind('.')
-                                .map(|dot| (&fname[..dot], &fname[dot + 1..]))
-                        });
-                        if let Some((system, method)) = sm {
-                            let in_narrowed = self
-                                .config
-                                .cast_narrowed_syscall_results_for
-                                .iter()
-                                .any(|(s, m)| s == system && m == method);
-                            let in_struct_only = matches!(&result_ty, Type::Instance(_))
-                                && self
-                                    .config
-                                    .cast_struct_syscall_results_for
-                                    .iter()
-                                    .any(|(s, m)| s == system && m == method);
-                            in_narrowed || in_struct_only
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if in_narrowed_or_struct_only {
-                if let Some(cast_kind) = syscall_cast_kind {
-                    Expr::Cast {
-                        expr: Box::new(expr),
-                        ty: result_ty.clone(),
-                        kind: cast_kind,
-                    }
-                } else {
-                    expr
-                }
-            } else {
-                expr
-            }
-        };
         let side_effecting = is_side_effecting_op(&op_clone);
 
         if count == 0 && side_effecting {
@@ -1587,14 +1431,8 @@ impl<'a> EmitCtx<'a> {
                 // Record the type so collect_block_param_decls can emit
                 // `let name!: ty;` (with definite-assignment assertion) instead
                 // of the untyped `let name;` that would trigger TS2454.
-                // Struct types are suppressed here for the same reason as in
-                // types_coalesce_compatible: a Struct annotation can prevent
-                // TypeScript from inferring `any` from e.g. instance_create_depth
-                // when called with `cls as any`, causing TS2362 on arithmetic.
                 let ty = self.func.value_types[result].clone();
-                if !matches!(ty, Type::Instance(_)) {
-                    self.cross_scope_hoisted_types.insert(name.clone(), ty);
-                }
+                self.cross_scope_hoisted_types.insert(name.clone(), ty);
                 stmts.push(Stmt::Assign {
                     target: Expr::Var(name),
                     value: expr,
@@ -1615,9 +1453,7 @@ impl<'a> EmitCtx<'a> {
                 // Hoist the declaration to function scope via shared_names.
                 self.shared_names.insert(name.clone());
                 let ty = self.func.value_types[result].clone();
-                if !matches!(ty, Type::Instance(_)) {
-                    self.cross_scope_hoisted_types.insert(name.clone(), ty);
-                }
+                self.cross_scope_hoisted_types.insert(name.clone(), ty);
                 stmts.push(Stmt::Assign {
                     target: Expr::Var(name),
                     value: expr,

@@ -102,7 +102,7 @@ fn build_const_map(func: &Function) -> HashMap<ValueId, Constant> {
                             agreed = Some(c.clone());
                             true
                         }
-                        Some(a) => a == c,
+                        Some(a) => constants_identical(a, c),
                     }
                 } else {
                     false
@@ -116,6 +116,15 @@ fn build_const_map(func: &Function) -> HashMap<ValueId, Constant> {
         }
     }
     map
+}
+
+/// Whether two constants are the same value. Floats compare by bit pattern:
+/// `0.0` and `-0.0` are distinguishable (e.g. through `1 / x`).
+fn constants_identical(a: &Constant, b: &Constant) -> bool {
+    match (a, b) {
+        (Constant::Float(x), Constant::Float(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
 }
 
 /// Try to fold a binary arithmetic operation on two constants.
@@ -161,16 +170,18 @@ fn fold_binary_bitwise(op_name: &str, a: &Constant, b: &Constant) -> Option<Cons
         ("xor", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(x ^ y)),
         ("xor", Constant::UInt(x), Constant::UInt(y)) => Some(Constant::UInt(x ^ y)),
 
-        ("shl", Constant::Int(x), Constant::Int(y)) => {
-            Some(Constant::Int(x.wrapping_shl(*y as u32)))
-        }
+        // The only core shift builtins are `shl_i32`/`shr_i32`: shift as a
+        // 32-bit integer (count masked to 5 bits, result wrapped to i32).
+        ("shl", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(i64::from(
+            (*x as i32).wrapping_shl(*y as u32),
+        ))),
         ("shl", Constant::UInt(x), Constant::UInt(y)) => {
             Some(Constant::UInt(x.wrapping_shl(*y as u32)))
         }
 
-        ("shr", Constant::Int(x), Constant::Int(y)) => {
-            Some(Constant::Int(x.wrapping_shr(*y as u32)))
-        }
+        ("shr", Constant::Int(x), Constant::Int(y)) => Some(Constant::Int(i64::from(
+            (*x as i32).wrapping_shr(*y as u32),
+        ))),
         ("shr", Constant::UInt(x), Constant::UInt(y)) => {
             Some(Constant::UInt(x.wrapping_shr(*y as u32)))
         }
@@ -627,10 +638,6 @@ impl Transform for ConstantFolding {
         "constant-folding"
     }
 
-    fn requires(&self) -> &[&str] {
-        &["constraint-solve-hm"]
-    }
-
     fn apply(
         &self,
         mut module: Module,
@@ -955,6 +962,63 @@ mod tests {
         };
         assert_eq!(name_of(not_ge), "not_bool");
         assert_eq!(name_of(not_eq), "cmp_ne");
+    }
+
+    /// `shl_i32` folds as a 32-bit shift: the count is masked to 5 bits and
+    /// the result wraps (`1 << 31` is `-2^31`, `1 << 32` is `1`).
+    #[test]
+    fn shl_i32_folds_with_32_bit_semantics() {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Int(32),
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let one = fb.const_int(1, 32);
+        let c31 = fb.const_int(31, 32);
+        let c32 = fb.const_int(32, 32);
+        let a = fb.shl(one, c31);
+        let b = fb.shl(one, c32);
+        let sum = fb.bit_or(a, b);
+        fb.ret(Some(sum));
+        let (func, _) = apply_fold(fb.build());
+        assert!(matches!(
+            find_inst_for(&func, a).op,
+            Op::Const(Constant::Int(-2147483648))
+        ));
+        assert!(matches!(
+            find_inst_for(&func, b).op,
+            Op::Const(Constant::Int(1))
+        ));
+    }
+
+    /// A block param receiving `0.0` on one edge and `-0.0` on the other is
+    /// not a constant.
+    #[test]
+    fn signed_zero_block_param_not_constant() {
+        let sig = FunctionSig {
+            params: vec![Type::Bool],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let cond = fb.param(0);
+        let then_b = fb.create_block();
+        let else_b = fb.create_block();
+        let (merge, merge_params) = fb.create_block_with_params(&[Type::Float(64)]);
+        fb.br_if(cond, then_b, &[], else_b, &[]);
+        fb.switch_to_block(then_b);
+        let pos = fb.const_float(0.0);
+        fb.br(merge, &[pos]);
+        fb.switch_to_block(else_b);
+        let neg = fb.const_float(-0.0);
+        fb.br(merge, &[neg]);
+        fb.switch_to_block(merge);
+        let one = fb.const_float(1.0);
+        let q = fb.div(one, merge_params[0]);
+        fb.ret(Some(q));
+        let (func, _) = apply_fold(fb.build());
+        assert!(matches!(find_inst_for(&func, q).op, Op::Call { .. }));
     }
 
     // ---- Identity & idempotency tests ----

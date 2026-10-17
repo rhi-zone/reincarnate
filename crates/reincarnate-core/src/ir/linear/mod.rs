@@ -9,8 +9,7 @@
 //!
 //! - **Phase 2** (`resolve`): Pure resolution on LinearStmt. Constants always
 //!   inlined, scope lookups marked always-rebuild, pure single-use values
-//!   marked for substitution, dead pure code dropped. This handles ~90% of
-//!   inlining with zero side-effect concerns.
+//!   marked for substitution, dead pure code dropped.
 //!
 //! - **Phase 3** (`emit`): LinearStmt → Vec<Stmt>. Remaining side-effecting
 //!   single-use values are inlined at their use. They are flushed to
@@ -35,6 +34,7 @@ use super::structurize::Shape;
 use super::ty::{Type, TypeId};
 use super::value::{Constant, ValueId};
 use crate::entity::PrimaryMap;
+use crate::error::CoreError;
 use crate::pipeline::DebugConfig;
 use crate::pipeline::LoweringConfig;
 
@@ -134,7 +134,7 @@ pub fn lower_function_linear(
     config: &LoweringConfig,
     debug: &DebugConfig,
     module_types: Option<&PrimaryMap<TypeId, TypeDecl>>,
-) -> AstFunction {
+) -> Result<AstFunction, CoreError> {
     static EMPTY: std::sync::OnceLock<PrimaryMap<TypeId, TypeDecl>> = std::sync::OnceLock::new();
     let module_types = module_types.unwrap_or_else(|| EMPTY.get_or_init(PrimaryMap::new));
     let linear = linearize(func, shape);
@@ -144,7 +144,7 @@ pub fn lower_function_linear(
         &config.scope_lookup_systems,
         &config.pure_fids,
     );
-    let mut ctx = EmitCtx::new(func, &rctx, config, module_types);
+    let mut ctx = EmitCtx::new(func, &rctx, config, module_types)?;
 
     let mut body = ctx.emit_stmts(&linear);
     strip_trailing_void_return(&mut body);
@@ -222,7 +222,7 @@ pub fn lower_function_linear(
     let total_params = func.sig.params.len() + func.capture_params.len();
     param_defaults.resize(total_params, None);
 
-    AstFunction {
+    Ok(AstFunction {
         name: func_name.to_string(),
         params: ctx.build_params(),
         param_defaults,
@@ -234,7 +234,7 @@ pub fn lower_function_linear(
         has_rest_param: func.sig.has_rest_param,
         num_capture_params: func.capture_params.len(),
         capture_modes: func.capture_params.iter().map(|cp| cp.mode).collect(),
-    }
+    })
 }
 
 // -----------------------------------------------------------------------
@@ -295,57 +295,8 @@ fn is_js_ident(s: &str) -> bool {
     chars.all(|c| c == '_' || c == '$' || unicode_ident::is_xid_continue(c))
 }
 
-/// Merge two IR types for the purpose of a shared TypeScript `let` declaration.
-///
-/// When multiple values share a source-level name (e.g. a loop counter `i`
-/// used across SSA phi nodes and stored values), their IR types may differ
-/// even though they all map to the same TypeScript type.  This function merges
-/// them without unnecessarily widening to `unknown`:
-///
-/// - Equal types → keep as-is.
-/// - Both numeric (Int / UInt / Float, or a Union of numerics) → `Float(64)`
-///   (all map to TypeScript `number`).
-/// - Any other mismatch → `Type::Value`.
-///
-/// The numeric rule encodes a TypeScript assumption in core and the mismatch
-/// rule widens to `Value` (TODO.md).
-pub(super) fn merge_coalesce_type(a: Type, b: Type) -> Type {
-    if a == b {
-        return a;
-    }
-    fn is_numeric(t: &Type) -> bool {
-        match t {
-            Type::Int(_) | Type::UInt(_) | Type::Float(_) => true,
-            Type::Union(vs) => vs.iter().all(is_numeric),
-            _ => false,
-        }
-    }
-    if is_numeric(&a) && is_numeric(&b) {
-        return Type::Float(64);
-    }
-    Type::Value
-}
-
-/// Return true if `init_ty` is assignment-compatible with `decl_ty` for
-/// TypeScript purposes.
+/// Return true if `init_ty` is assignment-compatible with `decl_ty`.
 fn types_coalesce_compatible(decl_ty: &Type, init_ty: &Type) -> bool {
-    // Struct annotations are suppressed unconditionally: TypeScript infers the
-    // same struct type from the init expression in the normal case. When the
-    // init comes from a call that returns `any` (e.g. `instance_create_depth`
-    // with a `cls as any` argument), suppressing the annotation lets TypeScript
-    // infer `any` — needed so that GML patterns like `instance_id - 1` compile
-    // (TS2362: `OMortonsForkButton` is not assignable to arithmetic).
-    if matches!(decl_ty, Type::Instance(_)) {
-        return false;
-    }
-    // Unknown annotations are suppressed when an init value exists: TypeScript
-    // infers from the init expression. If the init returns `any` (e.g. a runtime
-    // call like `getInstanceField`), TS infers `any` — operations work without
-    // narrowing. If the init is a concrete type, TS infers that type directly.
-    // Adding `: unknown` overrides both, forcing callers to narrow unnecessarily.
-    if matches!(decl_ty, Type::Value) {
-        return false;
-    }
     if decl_ty == init_ty {
         return true;
     }

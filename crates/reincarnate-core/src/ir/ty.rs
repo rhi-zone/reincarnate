@@ -45,14 +45,12 @@ pub enum Type {
         yield_ty: Box<Type>,
         return_ty: Box<Type>,
     },
-    /// Inference-internal unification variable, owned by the HM solver's `TypeVarArena`.
+    /// A location that has no type yet. Frontends spell "the source does not
+    /// type this" as `InferVar`.
     ///
-    /// INVARIANT: never persisted past inference. It must not remain in `module.types`
-    /// or `func.value_types` after inference completes. The solver's write-back leaves
-    /// an unresolved `InferVar` in place (it is never lowered to `Type::Value`) so that
-    /// `ValidateNoEscapedTypeVars` reports it as RC0006. Before inference, frontends
-    /// spell solvable placeholders as `InferVar` via [`Type::fresh_var`] and
-    /// genuinely-dynamic values as `Value`.
+    /// INVARIANT: never persists past the pipeline. `ValidateNoEscapedTypeVars`
+    /// reports every surviving `InferVar` as RC0006 and stops the pipeline
+    /// before emit. It is never lowered to [`Type::Value`].
     InferVar(TypeVarId),
     /// Union of distinct concrete types.
     Union(Vec<Type>),
@@ -63,20 +61,11 @@ pub enum Type {
 }
 
 impl Type {
-    /// Returns a solvable inference placeholder: [`Type::InferVar`] with a fixed
-    /// id (`0`).
+    /// Returns an untyped placeholder: [`Type::InferVar`] with a fixed id (`0`).
     ///
-    /// The id is not an arena variable. For a value's type, the constraint
-    /// collector matches the *variant* (`is_concrete(InferVar) == false`),
-    /// leaves the value free, and allocates a fresh arena var keyed by
-    /// `ValueId`. A placeholder pushed raw into the shared arena instead resolves
-    /// as arena var 0 (the first global's var, since the solver allocates globals
-    /// first). Placeholders in persisted field, global and `Function` types still
-    /// reach the arena that way (see TODO.md). This is the single
-    /// canonical producer of the frontend-side placeholder; [`ModuleBuilder`] and
-    /// [`FunctionBuilder`] `fresh_var()` and frontend signature construction all
-    /// route through it. Distinct from [`Type::Value`], the honest, concrete type
-    /// of a genuinely-dynamic value, which pre-binds rather than staying free.
+    /// The id does not identify a variable: every placeholder from this
+    /// function compares equal to every other. Distinct from [`Type::Value`],
+    /// the honest, concrete type of a genuinely-dynamic value.
     pub fn fresh_var() -> Type {
         use crate::entity::EntityRef;
         Type::InferVar(TypeVarId::new(0))
@@ -104,13 +93,6 @@ pub struct FunctionSig {
     /// Whether the last parameter is a rest/variadic parameter (`...args`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_rest_param: bool,
-    /// Lower bounds for parameters (parallel vec, `None` = no lower bound).
-    ///
-    /// When the solver cannot narrow a parameter via call-site inference,
-    /// it falls back to this lower bound.  Used for ownerless GML scripts
-    /// whose `self` param should default to `GMLObject` rather than `unknown`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_lower_bounds: Vec<Option<Type>>,
 }
 
 impl Default for FunctionSig {
@@ -120,7 +102,6 @@ impl Default for FunctionSig {
             return_ty: Type::Void,
             defaults: Vec::new(),
             has_rest_param: false,
-            param_lower_bounds: Vec::new(),
         }
     }
 }

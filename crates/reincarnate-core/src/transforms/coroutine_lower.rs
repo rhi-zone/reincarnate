@@ -498,7 +498,6 @@ fn build_resume_function(
         namespace: orig_func.namespace.clone(),
         class: orig_func.class.clone(),
         method_kind: orig_func.method_kind,
-        specializations: std::collections::HashMap::new(),
         blocks: rb.blocks,
         insts: rb.insts,
         value_types: rb.value_types,
@@ -506,8 +505,6 @@ fn build_resume_function(
         coroutine: None, // No longer a coroutine after lowering.
         value_names: std::collections::HashMap::new(),
         capture_params: Vec::new(),
-        null_sentinel_values: std::collections::HashSet::new(),
-        type_rule: None,
         inline_hint: InlineHint::Default,
     }
 }
@@ -889,10 +886,6 @@ fn find_inst_block(func: &Function, target_inst: InstId) -> Option<BlockId> {
 impl Transform for CoroutineLowering {
     fn name(&self) -> &str {
         "coroutine-lowering"
-    }
-
-    fn requires(&self) -> &[&str] {
-        &["constraint-solve-hm"]
     }
 
     fn apply(

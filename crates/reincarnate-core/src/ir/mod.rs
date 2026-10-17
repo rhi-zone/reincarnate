@@ -23,7 +23,7 @@ pub use inst::{CastKind, CmpKind, Inst, InstId, Op, Span, Terminator};
 pub use linear::lower_function_linear;
 pub use module::{
     AbstractMember, ClassDef, EntryPoint, EnumDef, EnumVariant, ExternalImport, FieldDef, Global,
-    Import, Module, StaticField, StructDef, SystemCallTypeRule, TypeDecl, TypeInterner,
+    Import, Module, StaticField, StructDef, TypeDecl, TypeInterner,
 };
 pub use name_interner::NameInterner;
 pub use name_table::NameTable;

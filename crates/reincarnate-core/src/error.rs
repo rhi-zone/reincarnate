@@ -15,6 +15,22 @@ pub enum CoreError {
     #[error("project error: {0}")]
     Project(String),
 
+    #[error(
+        "inference left {} location(s) unresolved; refusing to emit:\n  {}",
+        .locations.len(),
+        .locations.join("\n  ")
+    )]
+    UnresolvedInference { locations: Vec<String> },
+
+    #[error(
+        "in `{function}`: values named `{name}` share one variable but have different types ({types})"
+    )]
+    ConflictingNameTypes {
+        function: String,
+        name: String,
+        types: String,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
