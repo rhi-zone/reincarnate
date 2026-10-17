@@ -385,6 +385,33 @@ not public.
        third-party README (KeeVeeGames/Exception.gml) are [unverified].
    - **GM8:** "Abort on all error messages" is a game setting (GM8 manual,
      *Error options*), so it can be derived from the input.
+   - **Flash: both the release and the debugger player are supported** [user,
+     2026-10-18]. The SWF does not record which player ran it. Whatever
+     differs between the two has to be reproducible for each. What differs
+     [source]:
+     - **Message text.** A release build gives `message` as `"Error #NNNN"`.
+       A debugger build with a debugger present appends `": "` and localized
+       text in the player's language (`AvmCore::getErrorMessage`,
+       `core/AvmCore.cpp:1815-1843`; `formatErrorMessageV`, `:1998-2032`).
+       Whether the shipping debugger player always has a debugger present is
+       [unverified].
+     - **`getStackTrace()`.**
+       - The flag `bugzilla619148`, set for SWF ≥ 18
+         (`core/AvmCore.cpp:5995-5998`), makes it return a trace. Without the
+         flag it returns null unless the build is a debugger build with a
+         debugger attached (`core/ErrorClass.cpp:49-72`).
+       - Adobe's reference states the gate by player version instead (11.4
+         and earlier return null in release players). Which gate the
+         shipping Player uses is [unverified].
+       - Frames carry `[file:line]` only with a debugger attached
+         (`core/Interpreter.cpp:1087-1110`).
+     - **The uncaught-error dialog**, shown only by the debugger player (§1).
+     - Frame names also depend on the avmplus host setting
+       `config.methodNames` (`core/MethodInfo.cpp:975-1053`). Its value in
+       either shipping player is [unverified].
+
+     How the player variant is selected for a given translation is open
+     (item 9).
    - **Twine: the browser's JS engine is the environment.**
      - SugarCube expressions are JS, and a native JS error's text reaches the
        player. SugarCube puts `ex.message` verbatim into inline errors
@@ -460,9 +487,14 @@ not public.
      SugarCube's `window.onerror` alert, which shows `error.stack`
      (`lib/alert.js:82-99`). Whether such displays count is a scope decision.
 
-   For GameMaker bytecode input (the VM, item 1), `stacktrace` and
-   `longMessage` carry script names and lines; their exact format has no
-   primary source.
+   What has to be reproduced follows from item 1:
+   - GameMaker bytecode input (the VM): `stacktrace` and `longMessage` carry
+     script names and lines; their exact format has no primary source.
+   - Flash, for each player variant:
+     - Release: for SWF < 18, `getStackTrace()` is null, so nothing needs
+       tracking. For SWF ≥ 18 its frames carry method names and no
+       `[file:line]`.
+     - Debugger with a debugger attached: frames also carry `[file:line]`.
 
    The trade-off is fidelity everywhere with (a), against no added code with
    (b) on targets where (b) is exact. Whether any target is exact for (b) is
@@ -631,3 +663,7 @@ not public.
      injected into a suspended coroutine, as with a generator's `throw`, is
      not.
    - Whether any planned source needs it is [speculation].
+
+9. **Selecting the Flash player variant.** Item 1 supports both the release
+   and the debugger player, and the SWF does not record which one ran it. How
+   the variant is selected for a translation is not decided.
