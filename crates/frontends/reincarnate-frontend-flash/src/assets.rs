@@ -3,7 +3,11 @@
 use reincarnate_core::project::{Asset, AssetCatalog, AssetKind};
 
 /// Walk SWF tags and extract assets into the catalog.
-pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> AssetCatalog {
+///
+/// Fails on assets whose SWF metadata cannot be carried by the catalog
+/// (lossless bitmaps, JPEG alpha channels, non-MP3/AAC sounds) instead of
+/// writing undecodable or lossy data.
+pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> Result<AssetCatalog, String> {
     let mut catalog = AssetCatalog::new();
 
     // Collect JPEG tables (shared across DefineBits tags).
@@ -51,6 +55,12 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> AssetCatalog {
 
             // JPEG images (v3/v4 — with alpha or deblocking).
             swf::Tag::DefineBitsJpeg3(jpeg3) => {
+                if !jpeg3.alpha_data.is_empty() {
+                    return Err(format!(
+                        "DefineBitsJpeg3 character {}: alpha channel data is not extracted",
+                        jpeg3.id
+                    ));
+                }
                 let data = jpeg3.data.to_vec();
                 let size = data.len() as u64;
                 let ext = detect_image_ext(&data);
@@ -64,25 +74,23 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> AssetCatalog {
                 });
             }
 
-            // Lossless bitmaps (PNG-like, zlib-compressed).
             swf::Tag::DefineBitsLossless(lossless) => {
-                let data = lossless.data.to_vec();
-                let size = data.len() as u64;
-                catalog.add(Asset {
-                    id: format!("char_{}", lossless.id),
-                    kind: AssetKind::Image,
-                    original_name: format!("char_{}", lossless.id),
-                    path: format!("assets/image_{}.bin", lossless.id).into(),
-                    size,
-                    data,
-                });
+                return Err(format!(
+                    "DefineBitsLossless character {}: lossless bitmap decoding (format, width, height) is not implemented",
+                    lossless.id
+                ));
             }
 
             // Sound assets.
             swf::Tag::DefineSound(sound) => {
                 let data = sound.data.to_vec();
                 let size = data.len() as u64;
-                let ext = sound_ext(&sound.format.compression);
+                let ext = sound_ext(&sound.format.compression).ok_or_else(|| {
+                    format!(
+                        "DefineSound character {}: compression {:?} is not extracted",
+                        sound.id, sound.format.compression
+                    )
+                })?;
                 catalog.add(Asset {
                     id: format!("char_{}", sound.id),
                     kind: AssetKind::Audio,
@@ -111,7 +119,7 @@ pub fn extract_assets<'a>(tags: &[swf::Tag<'a>]) -> AssetCatalog {
         }
     }
 
-    catalog
+    Ok(catalog)
 }
 
 /// Detect image format from magic bytes.
@@ -126,10 +134,10 @@ fn detect_image_ext(data: &[u8]) -> &'static str {
 }
 
 /// Map SWF audio compression to a file extension.
-fn sound_ext(compression: &swf::AudioCompression) -> &'static str {
+fn sound_ext(compression: &swf::AudioCompression) -> Option<&'static str> {
     match compression {
-        swf::AudioCompression::Mp3 => "mp3",
-        swf::AudioCompression::Aac => "aac",
-        _ => "bin",
+        swf::AudioCompression::Mp3 => Some("mp3"),
+        swf::AudioCompression::Aac => Some("aac"),
+        _ => None,
     }
 }

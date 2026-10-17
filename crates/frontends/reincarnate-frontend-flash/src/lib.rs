@@ -6,10 +6,8 @@
 
 pub(crate) mod abc;
 pub(crate) mod assets;
-pub(crate) mod bool_coerce;
 pub(crate) mod class;
 pub(crate) mod multiname;
-pub(crate) mod runtime_bodies;
 pub(crate) mod scope;
 pub(crate) mod translate;
 
@@ -43,7 +41,10 @@ impl Frontend for FlashFrontend {
         })?;
 
         let mut modules = Vec::new();
-        let assets = assets::extract_assets(&swf.tags);
+        let assets = assets::extract_assets(&swf.tags).map_err(|message| CoreError::Translate {
+            file: input.source.clone(),
+            message,
+        })?;
 
         // Find the document class from SymbolClass (symbol ID 0).
         let mut document_class: Option<String> = None;
@@ -96,10 +97,7 @@ impl Frontend for FlashFrontend {
             modules,
             assets,
             runtime_variant: None,
-            frontend_passes: vec![
-                Box::new(bool_coerce::FlashBoolCoerce),
-                Box::new(reincarnate_core::transforms::RedundantInheritedFieldPrune),
-            ],
+            frontend_passes: vec![],
         })
     }
 }

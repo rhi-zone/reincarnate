@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    AbstractMember, ClassDef, Constant, EntryPoint, ExternalImport, FieldDef, FuncId, Function,
-    FunctionSig, Global, MethodKind, Module, ModuleBuilder, Op, StaticField, StructDef,
-    SystemCallTypeRule, Type, TypeId, Visibility,
+    AbstractMember, ClassDef, Constant, EntryPoint, ExternalImport, FieldDef, Function,
+    FunctionSig, Global, MethodKind, Module, ModuleBuilder, Op, StaticField, StructDef, Type,
+    TypeId, Visibility,
 };
 use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, Trait, TraitKind};
 
@@ -35,7 +35,6 @@ pub fn translate_class(
     abc: &AbcFile,
     class_idx: usize,
     class_type_ids: &HashMap<String, TypeId>,
-    registry: &HashMap<String, FuncId>,
 ) -> Result<ClassInfo, String> {
     let instance = &abc.instances[class_idx];
     let class = &abc.classes[class_idx];
@@ -71,7 +70,7 @@ pub fn translate_class(
     // Build StructDef from instance Slot traits (mutable instance fields).
     // Instance Const traits become static readonly fields on the class.
     let (instance_fields, const_fields) =
-        extract_instance_fields(pool, &instance.traits, class_private_ns.as_deref());
+        extract_instance_fields(pool, &instance.traits, class_private_ns.as_deref())?;
     let struct_def = StructDef {
         name: class_short_name.clone(),
         namespace: class_ns.clone(),
@@ -90,7 +89,6 @@ pub fn translate_class(
         true,
         Some(&class_short_name),
         class_type_ids,
-        registry,
         &mut inner_functions,
     )? {
         func.namespace = class_ns.clone();
@@ -115,7 +113,6 @@ pub fn translate_class(
                 true,
                 Some(&class_short_name),
                 class_type_ids,
-                registry,
                 &mut inner_functions,
             )? {
                 func.namespace = class_ns.clone();
@@ -156,7 +153,6 @@ pub fn translate_class(
         true,
         None,
         class_type_ids,
-        registry,
         &mut inner_functions,
     )? {
         func.namespace = class_ns.clone();
@@ -167,7 +163,7 @@ pub fn translate_class(
     }
 
     // Extract static fields: class-level slot/const traits + promoted instance Const traits.
-    let mut static_fields = extract_fields(pool, &class.traits, class_private_ns.as_deref());
+    let mut static_fields = extract_fields(pool, &class.traits, class_private_ns.as_deref())?;
     static_fields.extend(const_fields);
 
     // Static methods from class traits.
@@ -187,7 +183,6 @@ pub fn translate_class(
                 true,
                 None,
                 class_type_ids,
-                registry,
                 &mut inner_functions,
             )? {
                 func.namespace = class_ns.clone();
@@ -234,7 +229,7 @@ fn extract_instance_fields(
     pool: &ConstantPool,
     traits: &[Trait],
     class_private_ns: Option<&str>,
-) -> (StructFieldVec, Vec<StaticField>) {
+) -> Result<(StructFieldVec, Vec<StaticField>), String> {
     let mut slots = Vec::new();
     let mut consts = Vec::new();
     for trait_ in traits {
@@ -246,7 +241,8 @@ fn extract_instance_fields(
                 let ty = resolve_type(pool, type_name);
                 let default = value
                     .as_ref()
-                    .and_then(|dv| convert_default_value(pool, dv));
+                    .map(|dv| convert_default_value(pool, dv))
+                    .transpose()?;
                 slots.push(FieldDef { name, ty, default });
             }
             TraitKind::Const {
@@ -256,7 +252,8 @@ fn extract_instance_fields(
                 let ty = resolve_type(pool, type_name);
                 let default = value
                     .as_ref()
-                    .and_then(|dv| convert_default_value(pool, dv));
+                    .map(|dv| convert_default_value(pool, dv))
+                    .transpose()?;
                 consts.push(StaticField {
                     name,
                     ty,
@@ -267,7 +264,7 @@ fn extract_instance_fields(
             _ => {}
         }
     }
-    (slots, consts)
+    Ok((slots, consts))
 }
 
 /// Extract slot/const trait fields as IR struct fields with optional default values.
@@ -275,7 +272,7 @@ fn extract_fields(
     pool: &ConstantPool,
     traits: &[Trait],
     class_private_ns: Option<&str>,
-) -> Vec<StaticField> {
+) -> Result<Vec<StaticField>, String> {
     let mut fields = Vec::new();
     for trait_ in traits {
         match &trait_.kind {
@@ -286,7 +283,8 @@ fn extract_fields(
                 let ty = resolve_type(pool, type_name);
                 let default = value
                     .as_ref()
-                    .and_then(|dv| convert_default_value(pool, dv));
+                    .map(|dv| convert_default_value(pool, dv))
+                    .transpose()?;
                 fields.push(StaticField {
                     name,
                     ty,
@@ -301,7 +299,8 @@ fn extract_fields(
                 let ty = resolve_type(pool, type_name);
                 let default = value
                     .as_ref()
-                    .and_then(|dv| convert_default_value(pool, dv));
+                    .map(|dv| convert_default_value(pool, dv))
+                    .transpose()?;
                 fields.push(StaticField {
                     name,
                     ty,
@@ -312,7 +311,7 @@ fn extract_fields(
             _ => {}
         }
     }
-    fields
+    Ok(fields)
 }
 
 /// Get the method index from a trait that references a method.
@@ -420,12 +419,14 @@ fn translate_class_method(
     has_self: bool,
     class_name: Option<&str>,
     class_type_ids: &HashMap<String, TypeId>,
-    registry: &HashMap<String, FuncId>,
     inner_functions: &mut Vec<Function>,
 ) -> Result<Option<Function>, String> {
     let idx = method_idx.0 as usize;
     if idx >= abc.methods.len() {
-        return Ok(None);
+        return Err(format!(
+            "{func_name}: method index {idx} is out of range ({} methods)",
+            abc.methods.len()
+        ));
     }
     let method = &abc.methods[idx];
     let pool = &abc.constant_pool;
@@ -443,14 +444,19 @@ fn translate_class_method(
     let mut param_types = Vec::new();
     let mut param_names: Vec<Option<String>> = Vec::new();
     if has_self {
-        let self_ty = class_name
-            .and_then(|name| {
+        let self_ty = match class_name {
+            Some(name) => {
                 // Look up the short class name (strip package prefix) in the pre-interned map.
                 let short = name.rsplit("::").next().unwrap_or(name);
-                class_type_ids.get(short).copied()
-            })
-            .map(Type::Instance)
-            .unwrap_or(Type::Value);
+                let id = class_type_ids.get(short).copied().ok_or_else(|| {
+                    format!("{func_name}: class `{short}` has no interned TypeId for its `this` parameter")
+                })?;
+                Type::Instance(id)
+            }
+            // Static methods and the static initializer: register 0 is the class/global
+            // scope object, which has no declared type.
+            None => Type::fresh_var(),
+        };
         param_types.push(self_ty);
         param_names.push(None); // `this` — backend handles via self_value
     }
@@ -470,16 +476,17 @@ fn translate_class_method(
             param
                 .default_value
                 .as_ref()
-                .and_then(|dv| convert_default_value(pool, dv)),
+                .map(|dv| convert_default_value(pool, dv))
+                .transpose()?,
         );
     }
 
     // AVM2 NEED_REST: the method receives extra arguments as an Array in the
-    // next register after the declared params.  Add an Array(Unknown) param
+    // next register after the declared params.  Add an untyped-element Array param
     // so translate_method_body initializes the register from the function arg.
     let has_rest = method.flags.contains(MethodFlags::NEED_REST);
     if has_rest {
-        param_types.push(Type::Array(Box::new(Type::Value)));
+        param_types.push(Type::Array(Box::new(Type::fresh_var())));
         param_names.push(None); // name comes from Op::Debug
     }
 
@@ -495,7 +502,6 @@ fn translate_class_method(
         return_ty: return_type,
         defaults,
         has_rest_param: has_rest,
-        param_lower_bounds: vec![],
     };
 
     let func = translate_method_body(
@@ -505,54 +511,56 @@ fn translate_class_method(
         sig,
         &param_names,
         has_self,
-        registry,
         inner_functions,
     )?;
     Ok(Some(func))
 }
 
 /// Convert an AVM2 `DefaultValue` to an IR `Constant`.
-pub fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Option<Constant> {
+///
+/// Fails on a constant-pool index that is out of range, on `undefined` (the IR
+/// has no undefined constant) and on namespace defaults (no IR constant).
+pub fn convert_default_value(pool: &ConstantPool, dv: &DefaultValue) -> Result<Constant, String> {
     match dv {
-        DefaultValue::True => Some(Constant::Bool(true)),
-        DefaultValue::False => Some(Constant::Bool(false)),
-        DefaultValue::Null | DefaultValue::Undefined => Some(Constant::Null),
+        DefaultValue::True => Ok(Constant::Bool(true)),
+        DefaultValue::False => Ok(Constant::Bool(false)),
+        DefaultValue::Null => Ok(Constant::Null),
+        DefaultValue::Undefined => Err("default value `undefined` has no IR constant".to_string()),
         DefaultValue::Int(idx) => {
             let i = idx.0 as usize;
-            let val = if i > 0 && i <= pool.ints.len() {
-                pool.ints[i - 1] as i64
-            } else {
-                0
-            };
-            Some(Constant::Int(val))
+            match i.checked_sub(1).and_then(|i| pool.ints.get(i)) {
+                Some(v) => Ok(Constant::Int(*v as i64)),
+                None => Err(format!("default value: int pool index {i} is out of range")),
+            }
         }
         DefaultValue::Uint(idx) => {
             let i = idx.0 as usize;
-            let val = if i > 0 && i <= pool.uints.len() {
-                pool.uints[i - 1] as u64
-            } else {
-                0
-            };
-            Some(Constant::UInt(val))
+            match i.checked_sub(1).and_then(|i| pool.uints.get(i)) {
+                Some(v) => Ok(Constant::UInt(*v as u64)),
+                None => Err(format!(
+                    "default value: uint pool index {i} is out of range"
+                )),
+            }
         }
         DefaultValue::Double(idx) => {
             let i = idx.0 as usize;
-            let val = if i > 0 && i <= pool.doubles.len() {
-                pool.doubles[i - 1]
-            } else {
-                f64::NAN
-            };
-            Some(Constant::Float(val))
+            match i.checked_sub(1).and_then(|i| pool.doubles.get(i)) {
+                Some(v) => Ok(Constant::Float(*v)),
+                None => Err(format!(
+                    "default value: double pool index {i} is out of range"
+                )),
+            }
         }
-        DefaultValue::String(idx) => Some(Constant::String(pool_string(pool, idx))),
-        // Namespace variants are rare and don't map to simple constants.
+        DefaultValue::String(idx) => Ok(Constant::String(pool_string(pool, idx))),
         DefaultValue::Namespace(_)
         | DefaultValue::Package(_)
         | DefaultValue::PackageInternal(_)
         | DefaultValue::Protected(_)
         | DefaultValue::Explicit(_)
         | DefaultValue::StaticProtected(_)
-        | DefaultValue::Private(_) => None,
+        | DefaultValue::Private(_) => {
+            Err("namespace default values have no IR constant".to_string())
+        }
     }
 }
 
@@ -563,12 +571,6 @@ pub fn translate_abc_to_module(
     document_class: Option<&str>,
 ) -> Result<Module, String> {
     let mut mb = ModuleBuilder::new(module_name);
-
-    // Register Flash polymorphic builtins (add_any) and attach their IR
-    // dispatch bodies before any method translation, then snapshot the
-    // runtime registry so translators can resolve them via `call_named`.
-    crate::runtime_bodies::register_runtime_bodies(mb.module_mut());
-    let registry = mb.module_mut().runtime_registry.clone();
 
     // Pre-intern TypeIds for all class names so translate_class_method can type `self` params.
     let class_type_ids: HashMap<String, TypeId> = (0..abc.instances.len())
@@ -582,7 +584,7 @@ pub fn translate_abc_to_module(
 
     // Translate classes
     for i in 0..abc.instances.len() {
-        let info = translate_class(abc, i, &class_type_ids, &registry)?;
+        let info = translate_class(abc, i, &class_type_ids)?;
         let type_id = mb.add_struct(info.struct_def);
 
         let mut method_ids = Vec::new();
@@ -605,10 +607,6 @@ pub fn translate_abc_to_module(
             is_dynamic: info.is_dynamic,
             // AS3 instance fields are zero-initialized before the constructor runs.
             zero_initialized: true,
-            // needs_index_signature is computed in a post-processing pass below
-            // after all classes are known (Proxy ancestor detection requires the
-            // full class list).
-            needs_index_signature: false,
         });
     }
 
@@ -631,7 +629,8 @@ pub fn translate_abc_to_module(
                     let ty = resolve_type(&abc.constant_pool, type_name);
                     let init = value
                         .as_ref()
-                        .and_then(|dv| convert_default_value(&abc.constant_pool, dv));
+                        .map(|dv| convert_default_value(&abc.constant_pool, dv))
+                        .transpose()?;
                     mb.add_global(Global {
                         name,
                         ty,
@@ -650,7 +649,8 @@ pub fn translate_abc_to_module(
                     let ty = resolve_type(&abc.constant_pool, type_name);
                     let init = value
                         .as_ref()
-                        .and_then(|dv| convert_default_value(&abc.constant_pool, dv));
+                        .map(|dv| convert_default_value(&abc.constant_pool, dv))
+                        .transpose()?;
                     mb.add_global(Global {
                         name,
                         ty,
@@ -670,33 +670,6 @@ pub fn translate_abc_to_module(
 
     let mut module = mb.build();
     populate_external_imports(&mut module);
-
-    // Post-processing pass: set needs_index_signature on ALL classes.
-    //
-    // AS3 allows bracket property access (`obj["prop"]`) on ALL objects,
-    // including sealed (non-dynamic) classes.  In TypeScript, this requires
-    // an index signature.  Without it, `player[statName]` on a sealed
-    // Player class produces TS7053.
-    //
-    // Unknown classes additionally allow *creating* new properties via
-    // bracket access, but TypeScript's `[key: string]: any` doesn't
-    // distinguish read-only vs read-write bracket access, so we emit it
-    // for all classes uniformly.
-    for class in &mut module.classes {
-        if !class.is_interface {
-            class.needs_index_signature = true;
-        }
-    }
-
-    // Register SystemCall type inference rules for the Flash engine.
-    module.system_call_type_rules.insert(
-        ("Flash.Scope".into(), "findPropStrict".into()),
-        SystemCallTypeRule::ResolveClassName,
-    );
-    module.system_call_type_rules.insert(
-        ("Flash.Object".into(), "construct".into()),
-        SystemCallTypeRule::ConstructFromFirstArgType,
-    );
 
     Ok(module)
 }

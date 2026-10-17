@@ -2,14 +2,13 @@
 //!
 //! Three-pass algorithm:
 //! 1. Parse bytecode into `LocatedOp`s, find basic block boundaries
-//! 2. Create IR blocks (exception handler entries get a `Unknown` param)
+//! 2. Create IR blocks (methods with exception handlers are rejected)
 //! 3. Walk opcodes, maintaining virtual operand stack, scope stack, and local registers
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type, ValueId,
-    Visibility,
+    BlockId, CmpKind, Constant, Function, FunctionBuilder, FunctionSig, Type, ValueId, Visibility,
 };
 use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op, TraitKind};
 
@@ -25,9 +24,6 @@ use crate::scope::ScopeStack;
 
 /// Translate a single method body into an IR function.
 ///
-/// `registry` is the module's runtime registry snapshot (taken after
-/// `runtime_bodies::register_runtime_bodies`) so `call_named` can resolve
-/// Flash-specific polymorphic builtins such as `add_any`.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_method_body(
     abc: &AbcFile,
@@ -36,14 +32,19 @@ pub fn translate_method_body(
     sig: FunctionSig,
     param_names: &[Option<String>],
     has_self: bool,
-    registry: &HashMap<String, FuncId>,
     inner_functions: &mut Vec<Function>,
 ) -> Result<Function, String> {
+    if !body.exceptions.is_empty() {
+        return Err(format!(
+            "{func_name}: {} exception handler(s) have no IR representation",
+            body.exceptions.len()
+        ));
+    }
     let ops = parse_bytecode(&body.code)?;
     let offset_map = offset_to_index_map(&ops);
 
     // Pass 1: Find block boundaries.
-    let mut block_starts = find_block_starts(&ops, &offset_map, body);
+    let mut block_starts = find_block_starts(&ops, &offset_map);
 
     // Always have index 0 as a block start.
     block_starts.insert(0);
@@ -52,7 +53,6 @@ pub fn translate_method_body(
 
     // Pass 2: Create IR blocks.
     let mut fb = FunctionBuilder::new(func_name, sig.clone(), Visibility::Public);
-    fb.set_registry(registry.clone());
 
     // Map from op index → BlockId.
     let mut block_map: HashMap<usize, BlockId> = HashMap::new();
@@ -60,26 +60,12 @@ pub fn translate_method_body(
     // The entry block (block0) corresponds to op index 0.
     block_map.insert(0, fb.entry_block());
 
-    // Exception handler entry blocks.
-    let exception_entries: BTreeSet<usize> = body
-        .exceptions
-        .iter()
-        .filter_map(|e| offset_map.get(&(e.target_offset as usize)).copied())
-        .collect();
-
     for &start in &block_start_list {
         if start == 0 {
             continue; // Already have entry block.
         }
-        if exception_entries.contains(&start) {
-            // Exception handlers receive the caught exception as an inferred-type parameter.
-            let exc_ty = fb.fresh_var();
-            let (block, _params) = fb.create_block_with_params(&[exc_ty]);
-            block_map.insert(start, block);
-        } else {
-            let block = fb.create_block();
-            block_map.insert(start, block);
-        }
+        let block = fb.create_block();
+        block_map.insert(start, block);
     }
 
     // Pass 3: Translate opcodes.
@@ -129,11 +115,6 @@ pub fn translate_method_body(
     // Track block params we've already created for merge points (op_idx → Vec<ValueId>).
     let mut block_param_values: HashMap<usize, Vec<ValueId>> = HashMap::new();
 
-    // Track ValueIds that are known to represent class/type references (from GetLex,
-    // FindPropStrict). Used by IsTypeLate/AsTypeLate/InstanceOf to resolve the runtime
-    // type argument instead of falling back to Unknown.
-    let mut class_value_hints: HashMap<ValueId, String> = HashMap::new();
-
     // Map activation object slot IDs to their real variable names from body traits.
     // AVM2 MethodBody.traits maps slot IDs to variable names for activation objects.
     let activation_slot_names: HashMap<u32, String> = body
@@ -174,17 +155,6 @@ pub fn translate_method_body(
     // the activation object can be redirected to Load/Store on individual allocs.
     // Only active when activation_allocs is non-empty (no closures).
     let mut activation_vid: Option<ValueId> = None;
-
-    // For exception handler entry blocks, record the param values.
-    for &start in &exception_entries {
-        if let Some(&block) = block_map.get(&start) {
-            let params = fb.add_block_params(block, &[]);
-            // The block was created with one Unknown param already.
-            // We need to get the param ValueId. Since it was created with create_block_with_params,
-            // we can't easily get it here. We'll handle it when we switch to that block.
-            let _ = params;
-        }
-    }
 
     let mut current_block_start: usize = 0;
 
@@ -239,15 +209,13 @@ pub fn translate_method_body(
             num_params,
             func_name,
             inner_functions,
-            &mut class_value_hints,
             &activation_slot_names,
             &activation_allocs,
             &mut activation_vid,
         )?;
     }
 
-    // Infer names for unnamed parameters (methods without Op::Debug info).
-    let inferred = infer_param_names(func_name, &sig, has_self);
+    // Name parameters that Op::Debug did not name (methods without Op::Debug info).
     #[allow(clippy::needless_range_loop)]
     for i in 0..num_params {
         let param_val = fb.param(i);
@@ -257,17 +225,10 @@ pub fn translate_method_body(
         if has_self && i == 0 {
             continue; // skip `this`
         }
-        let real_idx = if has_self { i - 1 } else { i };
-        if let Some(Some(name)) = inferred.get(real_idx) {
-            fb.name_value(param_val, name.clone());
-            // Also name the alloc slot so Mem2Reg can propagate the name.
-            fb.name_value(locals[i], name.clone());
-        } else {
-            let display_idx = if has_self { i } else { i + 1 };
-            let name = format!("param{display_idx}");
-            fb.name_value(param_val, name.clone());
-            fb.name_value(locals[i], name);
-        }
+        let display_idx = if has_self { i } else { i + 1 };
+        let name = format!("param{display_idx}");
+        fb.name_value(param_val, name.clone());
+        fb.name_value(locals[i], name);
     }
 
     // Synthesize names for unnamed local registers (matching ffdec's `_locN`
@@ -284,95 +245,6 @@ pub fn translate_method_body(
     }
 
     Ok(fb.build())
-}
-
-/// Infer parameter names for methods that lack Op::Debug info.
-///
-/// Four layers of inference, applied per-param in priority order:
-/// 1. Method-name table (exact match on bare method name + param count)
-/// 2. Pattern rules (suffix matching on method name)
-/// 3. Type-based inference (derive name from Struct type)
-/// 4. Generic fallback (param1, param2, …)
-fn infer_param_names(method_name: &str, sig: &FunctionSig, has_self: bool) -> Vec<Option<String>> {
-    let bare = method_name.rsplit("::").next().unwrap_or(method_name);
-    // Real param count excludes `this`.
-    let skip = if has_self { 1 } else { 0 };
-    let real_params: Vec<&Type> = sig.params.iter().skip(skip).collect();
-    let count = real_params.len();
-
-    // Layer 1: Method-name table.
-    if let Some(names) = match_method_table(bare, count) {
-        return names;
-    }
-
-    let mut result = Vec::with_capacity(count);
-
-    for (i, &ty) in real_params.iter().enumerate() {
-        // Layer 2: Pattern rules.
-        if count == 1 && (bare.ends_with("Handler") || bare.ends_with("Listener")) {
-            result.push(Some("event".to_string()));
-            continue;
-        }
-
-        // Layer 3: Type-based inference.
-        if let Some(name) = name_from_type(ty) {
-            result.push(Some(name));
-            continue;
-        }
-
-        // Layer 4: Generic fallback.
-        result.push(Some(format!("param{}", i + 1)));
-    }
-
-    result
-}
-
-/// Layer 1 lookup: exact match on bare method name + param count.
-fn match_method_table(bare: &str, count: usize) -> Option<Vec<Option<String>>> {
-    let names: &[&str] = match (bare, count) {
-        ("setSize", 2) => &["width", "height"],
-        ("move", 2) => &["x", "y"],
-        ("setStyle", 2) => &["name", "value"],
-        ("addItem", 1) => &["item"],
-        ("addItemAt", 2) => &["item", "index"],
-        ("removeItem", 1) => &["item"],
-        ("removeItemAt", 1) => &["index"],
-        ("replaceItemAt", 2) => &["item", "index"],
-        ("getItemAt", 1) => &["index"],
-        ("getItemIndex", 1) => &["item"],
-        ("itemToLabel", 1) => &["item"],
-        ("sortItemsOn", 2) => &["field", "options"],
-        ("setVerticalScrollPosition", 2) => &["position", "fireEvent"],
-        ("setHorizontalScrollPosition", 2) => &["position", "fireEvent"],
-        ("setScrollPosition", 2) => &["position", "fireEvent"],
-        ("scrollToIndex", 1) => &["index"],
-        ("drawFocus", 1) => &["focused"],
-        ("dispatchEvent", 1) => &["event"],
-        ("passEvent", 1) => &["event"],
-        ("moveSelectionHorizontally", 3) => &["code", "shiftKey", "ctrlKey"],
-        ("moveSelectionVertically", 3) => &["code", "shiftKey", "ctrlKey"],
-        ("setButton", 4) => &["index", "label", "callback", "toolTip"],
-        ("showBottomButton", 4) => &["index", "label", "callback", "toolTip"],
-        ("setMenuButton", 3) => &["name", "label", "callback"],
-        ("setStatText", 2) => &["name", "value"],
-        ("setStatBar", 2) => &["name", "value"],
-        ("setOutputText", 1) => &["text"],
-        ("selectSprite", 1) => &["index"],
-        ("getMenuButtonByName", 1) => &["name"],
-        ("indexOfButtonWithLabel", 1) => &["label"],
-        _ => return None,
-    };
-    Some(names.iter().map(|s| Some(s.to_string())).collect())
-}
-
-/// Layer 3: derive a parameter name from a type's class name.
-///
-/// Previously used `Type::Struct(name)` which had the class name as a string.
-/// With `Type::Instance(id)`, the name requires `module.types` which is not
-/// available in this function. Layer 0 (Op::Debug) covers most cases; fall
-/// back to the generic `paramN` naming (layer 4) for the rest.
-fn name_from_type(_ty: &Type) -> Option<String> {
-    None
 }
 
 /// Check if the block ending just before `op_idx` has already been terminated.
@@ -417,11 +289,7 @@ fn is_terminated(
 }
 
 /// Find all basic block start indices.
-fn find_block_starts(
-    ops: &[LocatedOp],
-    offset_map: &HashMap<usize, usize>,
-    body: &MethodBody,
-) -> BTreeSet<usize> {
+fn find_block_starts(ops: &[LocatedOp], offset_map: &HashMap<usize, usize>) -> BTreeSet<usize> {
     let mut starts = BTreeSet::new();
     starts.insert(0);
 
@@ -485,13 +353,6 @@ fn find_block_starts(
         }
     }
 
-    // Exception handler targets.
-    for exception in &body.exceptions {
-        if let Some(&idx) = offset_map.get(&(exception.target_offset as usize)) {
-            starts.insert(idx);
-        }
-    }
-
     starts
 }
 
@@ -527,35 +388,15 @@ fn resolve_property(
     pool: &swf::avm2::types::ConstantPool,
     index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
     stack: &mut Vec<ValueId>,
+    loc: &LocatedOp,
 ) -> Result<PropertyAccess, String> {
     match classify_multiname(pool, index) {
         MultinameKind::Named(name) => Ok(PropertyAccess::Named(name)),
-        MultinameKind::RuntimeNs(name) => {
-            // Pop the namespace value from the stack and discard it.
-            stack.pop();
-            Ok(PropertyAccess::Named(name))
-        }
-        MultinameKind::RuntimeName => {
-            // Pop the name/index value from the stack.
-            let idx = stack.pop().ok_or_else(|| {
-                format!(
-                    "stack underflow for RuntimeName at multiname index {}",
-                    index.0
-                )
-            })?;
-            Ok(PropertyAccess::Indexed(idx))
-        }
-        MultinameKind::RuntimeBoth => {
-            // Pop name first, then namespace (AVM2 stack order).
-            let idx = stack.pop().ok_or_else(|| {
-                format!(
-                    "stack underflow for RuntimeBoth name at multiname index {}",
-                    index.0
-                )
-            })?;
-            stack.pop(); // namespace, discard
-            Ok(PropertyAccess::Indexed(idx))
-        }
+        MultinameKind::RuntimeNs | MultinameKind::RuntimeBoth => Err(unrepresentable(
+            loc,
+            "a runtime namespace operand is discarded by the translation",
+        )),
+        MultinameKind::RuntimeName => Ok(PropertyAccess::Indexed(pop1(stack, loc)?)),
     }
 }
 
@@ -577,7 +418,6 @@ fn translate_op(
     num_params: usize,
     func_name: &str,
     inner_functions: &mut Vec<Function>,
-    class_value_hints: &mut HashMap<ValueId, String>,
     activation_slot_names: &HashMap<u32, String>,
     activation_allocs: &HashMap<u32, ValueId>,
     activation_vid: &mut Option<ValueId>,
@@ -598,32 +438,17 @@ fn translate_op(
             stack.push(v);
         }
         Op::PushInt { value } => {
-            let i = value.0 as usize;
-            let val = if i > 0 && i <= pool.ints.len() {
-                pool.ints[i - 1] as i64
-            } else {
-                0
-            };
+            let val = pool_const(&pool.ints, value.0, "int", loc)? as i64;
             let v = fb.const_int(val, 64);
             stack.push(v);
         }
         Op::PushUint { value } => {
-            let i = value.0 as usize;
-            let val = if i > 0 && i <= pool.uints.len() {
-                pool.uints[i - 1] as u64
-            } else {
-                0
-            };
+            let val = pool_const(&pool.uints, value.0, "uint", loc)? as u64;
             let v = fb.const_uint(val);
             stack.push(v);
         }
         Op::PushDouble { value } => {
-            let i = value.0 as usize;
-            let val = if i > 0 && i <= pool.doubles.len() {
-                pool.doubles[i - 1]
-            } else {
-                f64::NAN
-            };
+            let val = pool_const(&pool.doubles, value.0, "double", loc)?;
             let v = fb.const_float(val);
             stack.push(v);
         }
@@ -645,17 +470,14 @@ fn translate_op(
             stack.push(v);
         }
         Op::PushUndefined => {
-            let v = fb.const_null();
-            stack.push(v);
+            return Err(unrepresentable(loc, "the IR has no undefined constant"));
         }
         Op::PushNaN => {
             let v = fb.const_float(f64::NAN);
             stack.push(v);
         }
         Op::PushNamespace { .. } => {
-            // Push a namespace as a dynamic value
-            let v = fb.const_null();
-            stack.push(v);
+            return Err(unrepresentable(loc, "the IR has no namespace value"));
         }
 
         // ====================================================================
@@ -663,441 +485,368 @@ fn translate_op(
         // ====================================================================
         Op::GetLocal { index } => {
             let idx = *index as usize;
-            if idx < locals.len() {
-                let ty = fb.fresh_var();
-                let v = fb.load(locals[idx], ty);
-                stack.push(v);
-            }
+            check_local(locals, idx, loc)?;
+
+            let ty = fb.fresh_var();
+            let v = fb.load(locals[idx], ty);
+            stack.push(v);
         }
         Op::SetLocal { index } => {
             let idx = *index as usize;
-            if let Some(val) = stack.pop() {
-                if idx < locals.len() {
-                    fb.store(locals[idx], val);
-                }
-            }
+            let val = pop1(stack, loc)?;
+            check_local(locals, idx, loc)?;
+            fb.store(locals[idx], val);
         }
-        Op::Kill { index } => {
-            let idx = *index as usize;
-            if idx < locals.len() {
-                let null = fb.const_null();
-                fb.store(locals[idx], null);
-            }
+        Op::Kill { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "kill sets the register to undefined and the IR has no undefined constant",
+            ));
         }
 
-        // ====================================================================
-        // Arithmetic
-        // ====================================================================
         Op::Add => {
-            // AVM2 `add` is the ECMAScript `+` operator: string concatenation
-            // when either operand is a String, numeric addition otherwise.
-            // Operand types are not carried on the opcode, so emit the
-            // polymorphic `add_any` builtin (registered by
-            // `runtime_bodies::register_runtime_bodies`); the core
-            // `BuiltinOverloadSelect` pass rewrites call sites whose operand
-            // types inference resolves to the typed variants
-            // (`add_f64` / `concat_str`).
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.call_named("add_any", &[a, b], Type::Value);
-                stack.push(v);
-            }
+            return Err(unrepresentable(
+                loc,
+                "AVM2 add is the ECMAScript + operator, whose ToPrimitive dispatch has no IR body",
+            ));
         }
         Op::AddI => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.cast(a, Type::Int(32));
-                let b = fb.cast(b, Type::Int(32));
-                let v = fb.add(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.cast(a, Type::Int(32));
+            let b = fb.cast(b, Type::Int(32));
+            let v = fb.add(a, b);
+            stack.push(v);
         }
         Op::Subtract => {
             // AVM2 `subtract` applies ToNumber to both operands (same
             // `coerce` the translator emits for `convert_d`), so the typed
             // f64 builtin is correct regardless of the incoming types.
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.coerce(a, Type::Float(64));
-                let b = fb.coerce(b, Type::Float(64));
-                let v = fb.sub(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.coerce(a, Type::Float(64));
+            let b = fb.coerce(b, Type::Float(64));
+            let v = fb.sub(a, b);
+            stack.push(v);
         }
         Op::SubtractI => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.cast(a, Type::Int(32));
-                let b = fb.cast(b, Type::Int(32));
-                let v = fb.sub(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.cast(a, Type::Int(32));
+            let b = fb.cast(b, Type::Int(32));
+            let v = fb.sub(a, b);
+            stack.push(v);
         }
         Op::Multiply => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.coerce(a, Type::Float(64));
-                let b = fb.coerce(b, Type::Float(64));
-                let v = fb.mul(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.coerce(a, Type::Float(64));
+            let b = fb.coerce(b, Type::Float(64));
+            let v = fb.mul(a, b);
+            stack.push(v);
         }
         Op::MultiplyI => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.cast(a, Type::Int(32));
-                let b = fb.cast(b, Type::Int(32));
-                let v = fb.mul(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.cast(a, Type::Int(32));
+            let b = fb.cast(b, Type::Int(32));
+            let v = fb.mul(a, b);
+            stack.push(v);
         }
         Op::Divide => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.coerce(a, Type::Float(64));
-                let b = fb.coerce(b, Type::Float(64));
-                let v = fb.div(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.coerce(a, Type::Float(64));
+            let b = fb.coerce(b, Type::Float(64));
+            let v = fb.div(a, b);
+            stack.push(v);
         }
         Op::Modulo => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.coerce(a, Type::Float(64));
-                let b = fb.coerce(b, Type::Float(64));
-                let v = fb.rem(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.coerce(a, Type::Float(64));
+            let b = fb.coerce(b, Type::Float(64));
+            let v = fb.rem(a, b);
+            stack.push(v);
         }
         Op::Negate => {
-            if let Some(a) = stack.pop() {
-                let a = fb.coerce(a, Type::Float(64));
-                let v = fb.neg(a);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.coerce(a, Type::Float(64));
+            let v = fb.neg(a);
+            stack.push(v);
         }
         Op::NegateI => {
-            if let Some(a) = stack.pop() {
-                let a = fb.cast(a, Type::Int(32));
-                let v = fb.neg(a);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.cast(a, Type::Int(32));
+            let v = fb.neg(a);
+            stack.push(v);
         }
         Op::Increment => {
-            if let Some(a) = stack.pop() {
-                let a = fb.coerce(a, Type::Float(64));
-                let one = fb.const_float(1.0);
-                let v = fb.add(a, one);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.coerce(a, Type::Float(64));
+            let one = fb.const_float(1.0);
+            let v = fb.add(a, one);
+            stack.push(v);
         }
         Op::IncrementI => {
-            if let Some(a) = stack.pop() {
-                let a = fb.cast(a, Type::Int(32));
-                let one = fb.const_int(1, 64);
-                let v = fb.add(a, one);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.cast(a, Type::Int(32));
+            let one = fb.const_int(1, 64);
+            let v = fb.add(a, one);
+            stack.push(v);
         }
         Op::Decrement => {
-            if let Some(a) = stack.pop() {
-                let a = fb.coerce(a, Type::Float(64));
-                let one = fb.const_float(1.0);
-                let v = fb.sub(a, one);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.coerce(a, Type::Float(64));
+            let one = fb.const_float(1.0);
+            let v = fb.sub(a, one);
+            stack.push(v);
         }
         Op::DecrementI => {
-            if let Some(a) = stack.pop() {
-                let a = fb.cast(a, Type::Int(32));
-                let one = fb.const_int(1, 64);
-                let v = fb.sub(a, one);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let a = fb.cast(a, Type::Int(32));
+            let one = fb.const_int(1, 64);
+            let v = fb.sub(a, one);
+            stack.push(v);
         }
         Op::IncLocal { index } => {
             let idx = *index as usize;
-            if idx < locals.len() {
-                let ty = fb.fresh_var();
-                let val = fb.load(locals[idx], ty);
-                let val = fb.coerce(val, Type::Float(64));
-                let one = fb.const_float(1.0);
-                let inc = fb.add(val, one);
-                fb.store(locals[idx], inc);
-            }
+            check_local(locals, idx, loc)?;
+
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = fb.coerce(val, Type::Float(64));
+            let one = fb.const_float(1.0);
+            let inc = fb.add(val, one);
+            fb.store(locals[idx], inc);
         }
         Op::IncLocalI { index } => {
             let idx = *index as usize;
-            if idx < locals.len() {
-                let ty = fb.fresh_var();
-                let val = fb.load(locals[idx], ty);
-                let val = fb.cast(val, Type::Int(32));
-                let one = fb.const_int(1, 64);
-                let inc = fb.add(val, one);
-                fb.store(locals[idx], inc);
-            }
+            check_local(locals, idx, loc)?;
+
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = fb.cast(val, Type::Int(32));
+            let one = fb.const_int(1, 64);
+            let inc = fb.add(val, one);
+            fb.store(locals[idx], inc);
         }
         Op::DecLocal { index } => {
             let idx = *index as usize;
-            if idx < locals.len() {
-                let ty = fb.fresh_var();
-                let val = fb.load(locals[idx], ty);
-                let val = fb.coerce(val, Type::Float(64));
-                let one = fb.const_float(1.0);
-                let dec = fb.sub(val, one);
-                fb.store(locals[idx], dec);
-            }
+            check_local(locals, idx, loc)?;
+
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = fb.coerce(val, Type::Float(64));
+            let one = fb.const_float(1.0);
+            let dec = fb.sub(val, one);
+            fb.store(locals[idx], dec);
         }
         Op::DecLocalI { index } => {
             let idx = *index as usize;
-            if idx < locals.len() {
-                let ty = fb.fresh_var();
-                let val = fb.load(locals[idx], ty);
-                let val = fb.cast(val, Type::Int(32));
-                let one = fb.const_int(1, 64);
-                let dec = fb.sub(val, one);
-                fb.store(locals[idx], dec);
-            }
+            check_local(locals, idx, loc)?;
+
+            let ty = fb.fresh_var();
+            let val = fb.load(locals[idx], ty);
+            let val = fb.cast(val, Type::Int(32));
+            let one = fb.const_int(1, 64);
+            let dec = fb.sub(val, one);
+            fb.store(locals[idx], dec);
         }
 
         // ====================================================================
         // Bitwise
         // ====================================================================
         Op::BitAnd => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.bit_and(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.bit_and(a, b);
+            stack.push(v);
         }
         Op::BitOr => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.bit_or(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.bit_or(a, b);
+            stack.push(v);
         }
         Op::BitXor => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.bit_xor(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.bit_xor(a, b);
+            stack.push(v);
         }
         Op::BitNot => {
-            if let Some(a) = stack.pop() {
-                let v = fb.bit_not(a);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.bit_not(a);
+            stack.push(v);
         }
         Op::LShift => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.shl(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.shl(a, b);
+            stack.push(v);
         }
         Op::RShift => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.shr(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.shr(a, b);
+            stack.push(v);
         }
         Op::URShift => {
             // Unsigned right shift — cast to uint first.
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let a = fb.cast(a, Type::UInt(32));
-                let v = fb.shr(a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let a = fb.cast(a, Type::UInt(32));
+            let v = fb.shr(a, b);
+            stack.push(v);
         }
 
         // ====================================================================
         // Comparison
         // ====================================================================
         Op::Equals => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Eq, a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.cmp(CmpKind::Eq, a, b);
+            stack.push(v);
         }
         Op::StrictEquals => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Eq, a, b);
-                stack.push(v);
-            }
+            return Err(unrepresentable(
+                loc,
+                "the IR has no strict-equality comparison",
+            ));
         }
         Op::LessThan => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Lt, a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.cmp(CmpKind::Lt, a, b);
+            stack.push(v);
         }
         Op::LessEquals => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Le, a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.cmp(CmpKind::Le, a, b);
+            stack.push(v);
         }
         Op::GreaterThan => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Gt, a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.cmp(CmpKind::Gt, a, b);
+            stack.push(v);
         }
         Op::GreaterEquals => {
-            if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-                let v = fb.cmp(CmpKind::Ge, a, b);
-                stack.push(v);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.cmp(CmpKind::Ge, a, b);
+            stack.push(v);
         }
         Op::Not => {
-            if let Some(a) = stack.pop() {
-                let v = fb.not(a);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.not(a);
+            stack.push(v);
         }
 
         // ====================================================================
         // Type coercion / conversion
         // ====================================================================
         Op::CoerceA => {
-            // Coerce to * (any) — no-op in IR, type is Unknown.
+            // Coerce to * (any) — leaves the value unchanged.
         }
         Op::CoerceB | Op::ConvertB => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::Bool);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, Type::Bool);
+            stack.push(v);
         }
         Op::CoerceD | Op::ConvertD => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::Float(64));
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, Type::Float(64));
+            stack.push(v);
         }
         Op::CoerceI | Op::ConvertI => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::Int(32));
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, Type::Int(32));
+            stack.push(v);
         }
         Op::CoerceU | Op::ConvertU => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::UInt(32));
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, Type::UInt(32));
+            stack.push(v);
         }
         Op::CoerceS | Op::ConvertS => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::String);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, Type::String);
+            stack.push(v);
         }
         Op::CoerceO | Op::ConvertO => {
-            if let Some(a) = stack.pop() {
-                let v = fb.coerce(a, Type::Value);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.coerce(a, type_from_name("Object"));
+            stack.push(v);
         }
         Op::Coerce { index } => {
-            if let Some(a) = stack.pop() {
-                let ty = resolve_type(pool, index);
-                let v = fb.coerce(a, ty);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let ty = typed_operand(pool, index, loc)?;
+            let v = fb.coerce(a, ty);
+            stack.push(v);
         }
 
-        // ====================================================================
-        // Type checking
-        // ====================================================================
         Op::IsType { index } => {
-            if let Some(a) = stack.pop() {
-                let ty = resolve_type(pool, index);
-                let v = fb.type_check(a, ty);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let ty = typed_operand(pool, index, loc)?;
+            let v = fb.type_check(a, ty);
+            stack.push(v);
         }
         Op::IsTypeLate => {
-            if let (Some(type_val), Some(a)) = (stack.pop(), stack.pop()) {
-                let ty = class_value_hints
-                    .get(&type_val)
-                    .map(|name| type_from_name(name))
-                    .unwrap_or(Type::Value);
-                let v = fb.type_check(a, ty);
-                stack.push(v);
-            }
+            return Err(unrepresentable(
+                loc,
+                "the type operand comes from the stack and has no IR type",
+            ));
         }
         Op::AsType { type_name } => {
-            if let Some(a) = stack.pop() {
-                let ty = resolve_type(pool, type_name);
-                let v = fb.cast(a, ty);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let ty = typed_operand(pool, type_name, loc)?;
+            let v = fb.cast(a, ty);
+            stack.push(v);
         }
         Op::AsTypeLate => {
-            if let (Some(type_val), Some(a)) = (stack.pop(), stack.pop()) {
-                let ty = class_value_hints
-                    .get(&type_val)
-                    .map(|name| type_from_name(name))
-                    .unwrap_or(Type::Value);
-                let v = fb.cast(a, ty);
-                stack.push(v);
-            }
+            return Err(unrepresentable(
+                loc,
+                "the type operand comes from the stack and has no IR type",
+            ));
         }
         Op::InstanceOf => {
-            if let (Some(type_val), Some(a)) = (stack.pop(), stack.pop()) {
-                let ty = class_value_hints
-                    .get(&type_val)
-                    .map(|name| type_from_name(name))
-                    .unwrap_or(Type::Value);
-                let v = fb.type_check(a, ty);
-                stack.push(v);
-            }
+            return Err(unrepresentable(
+                loc,
+                "the type operand comes from the stack and has no IR type",
+            ));
         }
         Op::TypeOf => {
-            if let Some(a) = stack.pop() {
-                let v = fb.system_call("Flash.Object", "typeOf", &[a], Type::String);
-                stack.push(v);
-            }
+            let a = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Object", "typeOf", &[a], Type::String);
+            stack.push(v);
         }
 
-        // ====================================================================
-        // Stack manipulation
-        // ====================================================================
         Op::Dup => {
-            if let Some(a) = stack.last().copied() {
-                stack.push(a);
-            }
+            let a = *stack.last().ok_or_else(|| underflow(loc))?;
+            stack.push(a);
         }
         Op::Swap => {
-            let len = stack.len();
-            if len >= 2 {
-                stack.swap(len - 1, len - 2);
-            }
+            let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            stack.push(b);
+            stack.push(a);
         }
         Op::Pop => {
-            stack.pop();
+            pop1(stack, loc)?;
         }
 
         // ====================================================================
         // Scope stack
         // ====================================================================
         Op::PushScope => {
-            if let Some(val) = stack.pop() {
-                scope_stack.push(val);
-            }
+            let val = pop1(stack, loc)?;
+            scope_stack.push(val);
         }
         Op::PushWith => {
-            if let Some(val) = stack.pop() {
-                scope_stack.push(val);
-            }
+            let val = pop1(stack, loc)?;
+            scope_stack.push(val);
         }
         Op::PopScope => {
-            scope_stack.pop();
+            scope_stack.pop().ok_or_else(|| underflow(loc))?;
         }
         Op::GetScopeObject { index } => {
-            let v = if let Some(val) = scope_stack.get(*index as usize) {
-                val
-            } else {
-                fb.const_null()
-            };
+            let v = scope_stack.get(*index as usize).ok_or_else(|| {
+                unrepresentable(
+                    loc,
+                    "scope stack entry is not in the method's own scope stack",
+                )
+            })?;
             stack.push(v);
         }
         Op::GetGlobalScope => {
-            let v = if let Some(val) = scope_stack.get(0) {
-                val
-            } else {
-                fb.const_null()
-            };
+            let v = scope_stack.get(0).ok_or_else(|| {
+                unrepresentable(loc, "global scope is not in the method's own scope stack")
+            })?;
             stack.push(v);
         }
         Op::GetOuterScope { index } => {
@@ -1111,126 +860,106 @@ fn translate_op(
         // Property access
         // ====================================================================
         Op::GetProperty { index } => {
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let ty = fb.fresh_var();
-                let v = match prop {
-                    PropertyAccess::Named(name) => fb.get_field(obj, &name, ty),
-                    PropertyAccess::Indexed(idx) => fb.get_index(obj, idx, ty),
-                };
-                stack.push(v);
-            }
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let ty = fb.fresh_var();
+            let v = match prop {
+                PropertyAccess::Named(name) => fb.get_field(obj, &name, ty),
+                PropertyAccess::Indexed(idx) => fb.get_index(obj, idx, ty),
+            };
+            stack.push(v);
         }
         Op::SetProperty { index } | Op::InitProperty { index } => {
             // AVM2 stack order: ..., object, [ns], [name], value
             // Pop value first, then resolve multiname (may pop runtime name),
             // then pop object.
-            let val = stack.pop();
-            let prop = resolve_property(pool, index, stack)?;
-            if let (Some(val), Some(obj)) = (val, stack.pop()) {
-                match prop {
-                    PropertyAccess::Named(name) => fb.set_field(obj, &name, val),
-                    PropertyAccess::Indexed(idx) => fb.set_index(obj, idx, val),
-                }
+            let val = pop1(stack, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            match prop {
+                PropertyAccess::Named(name) => fb.set_field(obj, &name, val),
+                PropertyAccess::Indexed(idx) => fb.set_index(obj, idx, val),
             }
         }
         Op::DeleteProperty { index } => {
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let key_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                let v = fb.system_call(
-                    "Flash.Object",
-                    "deleteProperty",
-                    &[obj, key_val],
-                    Type::Bool,
-                );
-                stack.push(v);
-            }
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let key_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            let v = fb.system_call(
+                "Flash.Object",
+                "deleteProperty",
+                &[obj, key_val],
+                Type::Bool,
+            );
+            stack.push(v);
         }
         Op::GetSlot { index } => {
-            if let Some(obj) = stack.pop() {
-                if *activation_vid == Some(obj) {
-                    if let Some(&alloc) = activation_allocs.get(index) {
-                        let ty = fb.fresh_var();
-                        let v = fb.load(alloc, ty);
-                        stack.push(v);
-                    } else {
-                        // Unknown activation slot — fall back to field access.
-                        let slot_name = format!("slot{index}");
-                        let ty = fb.fresh_var();
-                        let v = fb.get_field(obj, &slot_name, ty);
-                        stack.push(v);
-                    }
-                } else {
-                    // Non-activation GetSlot (e.g. on a class instance).
-                    let slot_name = activation_slot_names
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| format!("slot{index}"));
-                    let ty = fb.fresh_var();
-                    let v = fb.get_field(obj, &slot_name, ty);
-                    stack.push(v);
-                }
+            let obj = pop1(stack, loc)?;
+            let ty = fb.fresh_var();
+            if *activation_vid == Some(obj) {
+                let alloc = activation_allocs.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not a trait of the activation object")
+                })?;
+                let v = fb.load(*alloc, ty);
+                stack.push(v);
+            } else {
+                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not resolved to a trait name")
+                })?;
+                let v = fb.get_field(obj, slot_name, ty);
+                stack.push(v);
             }
         }
         Op::SetSlot { index } => {
-            if let (Some(val), Some(obj)) = (stack.pop(), stack.pop()) {
-                if *activation_vid == Some(obj) {
-                    if let Some(&alloc) = activation_allocs.get(index) {
-                        fb.store(alloc, val);
-                    } else {
-                        let slot_name = format!("slot{index}");
-                        fb.set_field(obj, &slot_name, val);
-                    }
-                } else {
-                    let slot_name = activation_slot_names
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| format!("slot{index}"));
-                    fb.set_field(obj, &slot_name, val);
-                }
+            let (val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            if *activation_vid == Some(obj) {
+                let alloc = activation_allocs.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not a trait of the activation object")
+                })?;
+                fb.store(*alloc, val);
+            } else {
+                let slot_name = activation_slot_names.get(index).ok_or_else(|| {
+                    unrepresentable(loc, "slot id is not resolved to a trait name")
+                })?;
+                fb.set_field(obj, slot_name, val);
             }
         }
-        Op::GetGlobalSlot { index } => {
-            let name = format!("global_slot{index}");
-            let ty = fb.fresh_var();
-            let v = fb.global_ref(&name, ty);
-            stack.push(v);
+        Op::GetGlobalSlot { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "global slots are not resolved to a global",
+            ));
         }
-        Op::SetGlobalSlot { index } => {
-            if let Some(val) = stack.pop() {
-                let name = format!("global_slot{index}");
-                let ty = fb.fresh_var();
-                let ptr = fb.global_ref(&name, ty);
-                fb.store(ptr, val);
-            }
+        Op::SetGlobalSlot { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "global slots are not resolved to a global",
+            ));
         }
         Op::GetSuper { index } => {
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let name_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Class", "getSuper", &[obj, name_val], ty);
-                stack.push(v);
-            }
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let name_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Class", "getSuper", &[obj, name_val], ty);
+            stack.push(v);
         }
         Op::SetSuper { index } => {
             // AVM2 stack order: ..., object, [ns], [name], value
-            let val = stack.pop();
-            let prop = resolve_property(pool, index, stack)?;
-            if let (Some(val), Some(obj)) = (val, stack.pop()) {
-                let name_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                fb.system_call("Flash.Class", "setSuper", &[obj, name_val, val], Type::Void);
-            }
+            let val = pop1(stack, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let name_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            fb.system_call("Flash.Class", "setSuper", &[obj, name_val, val], Type::Void);
         }
         Op::GetLex { index } => {
             // GetLex is always statically named (AVM2 spec: no runtime multinames).
@@ -1240,7 +969,6 @@ fn translate_op(
             let v = fb.system_call("Flash.Scope", "findPropStrict", &[name_val], ty);
             let ty = fb.fresh_var();
             let result = fb.get_field(v, &name, ty);
-            class_value_hints.insert(result, name);
             stack.push(result);
         }
 
@@ -1248,7 +976,7 @@ fn translate_op(
         // Find property (scope chain)
         // ====================================================================
         Op::FindProperty { index } => {
-            let prop = resolve_property(pool, index, stack)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
             let name_val = match prop {
                 PropertyAccess::Named(name) => fb.const_string(&name),
                 PropertyAccess::Indexed(idx) => idx,
@@ -1258,16 +986,13 @@ fn translate_op(
             stack.push(v);
         }
         Op::FindPropStrict { index } => {
-            let prop = resolve_property(pool, index, stack)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
             let name_val = match prop {
                 PropertyAccess::Named(ref name) => fb.const_string(name),
                 PropertyAccess::Indexed(idx) => idx,
             };
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Scope", "findPropStrict", &[name_val], ty);
-            if let PropertyAccess::Named(name) = prop {
-                class_value_hints.insert(v, name);
-            }
             stack.push(v);
         }
         Op::FindDef { index } => {
@@ -1283,135 +1008,121 @@ fn translate_op(
         // ====================================================================
         Op::CallProperty { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let ty = fb.fresh_var();
-                match prop {
-                    PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                        let method = name.rsplit("::").next().unwrap_or(name);
-                        let v = fb.system_call("Flash.Utils", method, &args, ty);
-                        stack.push(v);
-                    }
-                    PropertyAccess::Named(name) => {
-                        let v = fb.call_method(obj, &name, &args, ty);
-                        stack.push(v);
-                    }
-                    PropertyAccess::Indexed(idx) => {
-                        let callee_ty = fb.fresh_var();
-                        let callee = fb.get_index(obj, idx, callee_ty);
-                        let v = fb.call_indirect(callee, &args, ty);
-                        stack.push(v);
-                    }
+            let args = pop_n(stack, n, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let ty = fb.fresh_var();
+            match prop {
+                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
+                    let method = name.rsplit("::").next().unwrap_or(name);
+                    let v = fb.system_call("Flash.Utils", method, &args, ty);
+                    stack.push(v);
+                }
+                PropertyAccess::Named(name) => {
+                    let v = fb.call_method(obj, &name, &args, ty);
+                    stack.push(v);
+                }
+                PropertyAccess::Indexed(idx) => {
+                    let callee_ty = fb.fresh_var();
+                    let callee = fb.get_index(obj, idx, callee_ty);
+                    let v = fb.call_indirect(callee, &args, ty);
+                    stack.push(v);
                 }
             }
         }
         Op::CallPropVoid { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                match prop {
-                    PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                        let method = name.rsplit("::").next().unwrap_or(name);
-                        fb.system_call("Flash.Utils", method, &args, Type::Void);
-                    }
-                    PropertyAccess::Named(name) => {
-                        fb.call_method(obj, &name, &args, Type::Void);
-                    }
-                    PropertyAccess::Indexed(idx) => {
-                        let ty = fb.fresh_var();
-                        let callee = fb.get_index(obj, idx, ty);
-                        fb.call_indirect(callee, &args, Type::Void);
-                    }
+            let args = pop_n(stack, n, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            match prop {
+                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
+                    let method = name.rsplit("::").next().unwrap_or(name);
+                    fb.system_call("Flash.Utils", method, &args, Type::Void);
+                }
+                PropertyAccess::Named(name) => {
+                    fb.call_method(obj, &name, &args, Type::Void);
+                }
+                PropertyAccess::Indexed(idx) => {
+                    let ty = fb.fresh_var();
+                    let callee = fb.get_index(obj, idx, ty);
+                    fb.call_indirect(callee, &args, Type::Void);
                 }
             }
         }
         Op::CallPropLex { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let ty = fb.fresh_var();
-                match prop {
-                    PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
-                        let method = name.rsplit("::").next().unwrap_or(name);
-                        let v = fb.system_call("Flash.Utils", method, &args, ty);
-                        stack.push(v);
-                    }
-                    PropertyAccess::Named(name) => {
-                        let v = fb.call_method(obj, &name, &args, ty);
-                        stack.push(v);
-                    }
-                    PropertyAccess::Indexed(idx) => {
-                        let callee_ty = fb.fresh_var();
-                        let callee = fb.get_index(obj, idx, callee_ty);
-                        let v = fb.call_indirect(callee, &args, ty);
-                        stack.push(v);
-                    }
+            let args = pop_n(stack, n, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let ty = fb.fresh_var();
+            match prop {
+                PropertyAccess::Named(ref name) if name.starts_with("flash.utils::") => {
+                    let method = name.rsplit("::").next().unwrap_or(name);
+                    let v = fb.system_call("Flash.Utils", method, &args, ty);
+                    stack.push(v);
+                }
+                PropertyAccess::Named(name) => {
+                    let v = fb.call_method(obj, &name, &args, ty);
+                    stack.push(v);
+                }
+                PropertyAccess::Indexed(idx) => {
+                    let callee_ty = fb.fresh_var();
+                    let callee = fb.get_index(obj, idx, callee_ty);
+                    let v = fb.call_indirect(callee, &args, ty);
+                    stack.push(v);
                 }
             }
         }
         Op::CallSuper { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let name_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                let mut call_args = vec![obj, name_val];
-                call_args.extend(args);
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Class", "callSuper", &call_args, ty);
-                stack.push(v);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let name_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            let mut call_args = vec![obj, name_val];
+            call_args.extend(args);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Class", "callSuper", &call_args, ty);
+            stack.push(v);
         }
         Op::CallSuperVoid { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let name_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                let mut call_args = vec![obj, name_val];
-                call_args.extend(args);
-                fb.system_call("Flash.Class", "callSuper", &call_args, Type::Void);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let name_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            let mut call_args = vec![obj, name_val];
+            call_args.extend(args);
+            fb.system_call("Flash.Class", "callSuper", &call_args, Type::Void);
         }
-        Op::CallStatic { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            if let Some(receiver) = stack.pop() {
-                let func_name = format!("method{}", index.0);
-                let ty = fb.fresh_var();
-                let v = fb.call_method(receiver, &func_name, &args, ty);
-                stack.push(v);
-            }
+        Op::CallStatic { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "callstatic's method index is not resolved to a callee",
+            ));
         }
-        Op::CallMethod { index, num_args } => {
-            let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            if let Some(receiver) = stack.pop() {
-                let func_name = format!("disp{index}");
-                let ty = fb.fresh_var();
-                let v = fb.call_method(receiver, &func_name, &args, ty);
-                stack.push(v);
-            }
+        Op::CallMethod { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "callmethod's dispatch id is not resolved to a method",
+            ));
         }
         Op::Call { num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            if let (Some(receiver), Some(callee)) = (stack.pop(), stack.pop()) {
-                let mut call_args = vec![receiver];
-                call_args.extend(args);
-                let ty = fb.fresh_var();
-                let v = fb.call_indirect(callee, &call_args, ty);
-                stack.push(v);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let (receiver, callee) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let mut call_args = vec![receiver];
+            call_args.extend(args);
+            let ty = fb.fresh_var();
+            let v = fb.call_indirect(callee, &call_args, ty);
+            stack.push(v);
         }
 
         // ====================================================================
@@ -1419,40 +1130,37 @@ fn translate_op(
         // ====================================================================
         Op::Construct { num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            if let Some(obj) = stack.pop() {
-                let mut call_args = vec![obj];
-                call_args.extend(args);
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Object", "construct", &call_args, ty);
-                stack.push(v);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let obj = pop1(stack, loc)?;
+            let mut call_args = vec![obj];
+            call_args.extend(args);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Object", "construct", &call_args, ty);
+            stack.push(v);
         }
         Op::ConstructProp { index, num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            let prop_access = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let prop_ty = fb.fresh_var();
-                let prop = match prop_access {
-                    PropertyAccess::Named(name) => fb.get_field(obj, &name, prop_ty),
-                    PropertyAccess::Indexed(idx) => fb.get_index(obj, idx, prop_ty),
-                };
-                let mut call_args = vec![prop];
-                call_args.extend(args);
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Object", "construct", &call_args, ty);
-                stack.push(v);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let prop_access = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let prop_ty = fb.fresh_var();
+            let prop = match prop_access {
+                PropertyAccess::Named(name) => fb.get_field(obj, &name, prop_ty),
+                PropertyAccess::Indexed(idx) => fb.get_index(obj, idx, prop_ty),
+            };
+            let mut call_args = vec![prop];
+            call_args.extend(args);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Object", "construct", &call_args, ty);
+            stack.push(v);
         }
         Op::ConstructSuper { num_args } => {
             let n = *num_args as usize;
-            let args = pop_n(stack, n);
-            if let Some(obj) = stack.pop() {
-                let mut call_args = vec![obj];
-                call_args.extend(args);
-                fb.system_call("Flash.Class", "constructSuper", &call_args, Type::Void);
-            }
+            let args = pop_n(stack, n, loc)?;
+            let obj = pop1(stack, loc)?;
+            let mut call_args = vec![obj];
+            call_args.extend(args);
+            fb.system_call("Flash.Class", "constructSuper", &call_args, Type::Void);
         }
 
         // ====================================================================
@@ -1461,15 +1169,16 @@ fn translate_op(
         Op::NewObject { num_args } => {
             // Pops num_args * 2 values (name, value pairs)
             let n = (*num_args as usize) * 2;
-            let pairs = pop_n(stack, n);
+            let pairs = pop_n(stack, n, loc)?;
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Object", "newObject", &pairs, ty);
             stack.push(v);
         }
         Op::NewArray { num_args } => {
             let n = *num_args as usize;
-            let elems = pop_n(stack, n);
-            let v = fb.array_init(&elems, Type::Value);
+            let elems = pop_n(stack, n, loc)?;
+            let ty = fb.fresh_var();
+            let v = fb.array_init(&elems, ty);
             stack.push(v);
         }
         Op::NewActivation => {
@@ -1489,80 +1198,64 @@ fn translate_op(
             let class_prefix = func_name.split("::").next().unwrap_or(func_name);
             let closure_name = format!("{class_prefix}::$closure{}", index.0);
 
-            // Try to compile the closure body.
             let method_idx = index.0 as usize;
-            let compiled = if method_idx < abc.methods.len() {
-                let closure_method = &abc.methods[method_idx];
-                let closure_body = abc.method_bodies.iter().find(|b| b.method.0 == index.0);
-                if let Some(closure_body) = closure_body {
-                    let mut closure_params = vec![Type::Value]; // register 0 = scope
-                    let mut closure_param_names: Vec<Option<String>> = vec![None];
-                    let mut closure_defaults: Vec<Option<Constant>> = vec![None];
-                    for param in &closure_method.params {
-                        closure_params.push(resolve_type(pool, &param.kind));
-                        closure_param_names.push(None);
-                        closure_defaults.push(
-                            param
-                                .default_value
-                                .as_ref()
-                                .and_then(|dv| convert_default_value(pool, dv)),
-                        );
-                    }
-                    while closure_defaults.last() == Some(&None) {
-                        closure_defaults.pop();
-                    }
-                    let closure_return = resolve_type(pool, &closure_method.return_type);
-                    let has_rest = closure_method.flags.contains(MethodFlags::NEED_REST);
-                    if has_rest {
-                        closure_params.push(Type::Array(Box::new(Type::Value)));
-                        closure_param_names.push(None);
-                    }
-                    let closure_sig = FunctionSig {
-                        params: closure_params,
-                        return_ty: closure_return,
-                        defaults: closure_defaults,
-                        has_rest_param: has_rest,
-                        param_lower_bounds: vec![],
-                    };
-                    match translate_method_body(
-                        abc,
-                        closure_body,
-                        &closure_name,
-                        closure_sig,
-                        &closure_param_names,
-                        true,
-                        fb.registry(),
-                        inner_functions,
-                    ) {
-                        Ok(func) => {
-                            inner_functions.push(func);
-                            true
-                        }
-                        Err(_) => false,
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
+            let closure_method = abc
+                .methods
+                .get(method_idx)
+                .ok_or_else(|| unrepresentable(loc, "closure method index is out of range"))?;
+            let closure_body = abc
+                .method_bodies
+                .iter()
+                .find(|b| b.method.0 == index.0)
+                .ok_or_else(|| unrepresentable(loc, "closure method has no body"))?;
+            // register 0 = scope
+            let mut closure_params = vec![fb.fresh_var()];
+            let mut closure_param_names: Vec<Option<String>> = vec![None];
+            let mut closure_defaults: Vec<Option<Constant>> = vec![None];
+            for param in &closure_method.params {
+                closure_params.push(resolve_type(pool, &param.kind));
+                closure_param_names.push(None);
+                closure_defaults.push(
+                    param
+                        .default_value
+                        .as_ref()
+                        .map(|dv| convert_default_value(pool, dv))
+                        .transpose()?,
+                );
+            }
+            while closure_defaults.last() == Some(&None) {
+                closure_defaults.pop();
+            }
+            let closure_return = resolve_type(pool, &closure_method.return_type);
+            let has_rest = closure_method.flags.contains(MethodFlags::NEED_REST);
+            if has_rest {
+                closure_params.push(Type::Array(Box::new(fb.fresh_var())));
+                closure_param_names.push(None);
+            }
+            let closure_sig = FunctionSig {
+                params: closure_params,
+                return_ty: closure_return,
+                defaults: closure_defaults,
+                has_rest_param: has_rest,
             };
+            let func = translate_method_body(
+                abc,
+                closure_body,
+                &closure_name,
+                closure_sig,
+                &closure_param_names,
+                true,
+                inner_functions,
+            )?;
+            inner_functions.push(func);
 
-            let name_val = if compiled {
-                fb.const_string(&closure_name)
-            } else {
-                fb.const_string(format!("anon_func{}", index.0))
-            };
+            let name_val = fb.const_string(&closure_name);
             let ty = fb.fresh_var();
             let v = fb.system_call("Flash.Object", "newFunction", &[name_val], ty);
             stack.push(v);
         }
-        Op::NewClass { index } => {
-            let base = stack.pop().unwrap_or_else(|| fb.const_null());
-            let class_name = format!("class{}", index.0);
-            let name_val = fb.const_string(&class_name);
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Class", "initClass", &[base, name_val], ty);
-            stack.push(v);
+        Op::NewClass { .. } => {
+            return Err(unrepresentable(loc, "newclass is not translated"));
         }
         Op::NewCatch { index } => {
             let idx_val = fb.const_int(index.0 as i64, 64);
@@ -1572,32 +1265,20 @@ fn translate_op(
         }
         Op::ApplyType { num_types } => {
             let n = *num_types as usize;
-            let type_args = pop_n(stack, n);
-            if let Some(base) = stack.pop() {
-                let mut args = vec![base];
-                args.extend(type_args);
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Object", "applyType", &args, ty);
-                stack.push(v);
-            }
+            let type_args = pop_n(stack, n, loc)?;
+            let base = pop1(stack, loc)?;
+            let mut args = vec![base];
+            args.extend(type_args);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Object", "applyType", &args, ty);
+            stack.push(v);
         }
 
-        // ====================================================================
-        // Control flow - branches
-        // ====================================================================
         Op::Jump { offset } => {
-            if let Some(target_idx) = resolve_branch_target(ops, offset_map, op_idx, *offset) {
-                if let Some(&target_block) = block_map.get(&target_idx) {
-                    let args = prepare_branch_args(
-                        fb,
-                        stack,
-                        target_block,
-                        target_idx,
-                        block_param_values,
-                    );
-                    fb.br(target_block, &args);
-                }
-            }
+            let (target_idx, target_block) =
+                branch_target(ops, offset_map, block_map, op_idx, *offset, loc)?;
+            let args = prepare_branch_args(fb, stack, target_block, target_idx, block_param_values);
+            fb.br(target_block, &args);
         }
         Op::IfTrue { offset } => {
             emit_conditional_branch(
@@ -1610,7 +1291,7 @@ fn translate_op(
                 stack,
                 block_param_values,
                 |_fb, val| val,
-            );
+            )?;
         }
         Op::IfFalse { offset } => {
             emit_conditional_branch(
@@ -1623,7 +1304,7 @@ fn translate_op(
                 stack,
                 block_param_values,
                 |fb, val| fb.not(val),
-            );
+            )?;
         }
         Op::IfEq { offset } => {
             emit_comparison_branch(
@@ -1636,7 +1317,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
         Op::IfNe { offset } => {
             emit_comparison_branch(
@@ -1649,7 +1330,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
         Op::IfLt { offset } => {
             emit_comparison_branch(
@@ -1662,7 +1343,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
         Op::IfLe { offset } => {
             emit_comparison_branch(
@@ -1675,7 +1356,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
         Op::IfGt { offset } => {
             emit_comparison_branch(
@@ -1688,7 +1369,7 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
         Op::IfGe { offset } => {
             emit_comparison_branch(
@@ -1701,162 +1382,76 @@ fn translate_op(
                 block_map,
                 stack,
                 block_param_values,
-            );
+            )?;
         }
-        Op::IfStrictEq { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Eq,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfStrictEq { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "the IR has no strict-equality comparison",
+            ));
         }
-        Op::IfStrictNe { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Ne,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfStrictNe { .. } => {
+            return Err(unrepresentable(
+                loc,
+                "the IR has no strict-equality comparison",
+            ));
         }
-        // IfNge = !(a >= b) = a < b
-        Op::IfNge { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Lt,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfNge { .. } => {
+            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
         }
-        // IfNgt = !(a > b) = a <= b
-        Op::IfNgt { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Le,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfNgt { .. } => {
+            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
         }
-        // IfNle = !(a <= b) = a > b
-        Op::IfNle { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Gt,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfNle { .. } => {
+            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
         }
-        // IfNlt = !(a < b) = a >= b
-        Op::IfNlt { offset } => {
-            emit_comparison_branch(
-                fb,
-                ops,
-                op_idx,
-                *offset,
-                CmpKind::Ge,
-                offset_map,
-                block_map,
-                stack,
-                block_param_values,
-            );
+        Op::IfNlt { .. } => {
+            return Err(unrepresentable(loc, "negated ordered comparisons are not equivalent to the inverse comparison when an operand is NaN"));
         }
 
-        // ====================================================================
-        // Control flow - switch
-        // ====================================================================
         Op::LookupSwitch(switch) => {
-            if let Some(value) = stack.pop() {
-                let mut cases = Vec::new();
-                for (i, &case_offset) in switch.case_offsets.iter().enumerate() {
-                    if let Some(target_idx) =
-                        resolve_switch_target(ops, offset_map, op_idx, case_offset)
-                    {
-                        if let Some(&target_block) = block_map.get(&target_idx) {
-                            let args = prepare_branch_args(
-                                fb,
-                                stack,
-                                target_block,
-                                target_idx,
-                                block_param_values,
-                            );
-                            cases.push((
-                                reincarnate_core::ir::Constant::Int(i as i64),
-                                target_block,
-                                args,
-                            ));
-                        }
-                    }
-                }
-                if let Some(default_idx) =
-                    resolve_switch_target(ops, offset_map, op_idx, switch.default_offset)
-                {
-                    if let Some(&default_block) = block_map.get(&default_idx) {
-                        let default_args = prepare_branch_args(
-                            fb,
-                            stack,
-                            default_block,
-                            default_idx,
-                            block_param_values,
-                        );
-                        fb.switch(value, cases, (default_block, default_args));
-                    }
-                }
+            let value = pop1(stack, loc)?;
+            let mut cases = Vec::new();
+            for (i, &case_offset) in switch.case_offsets.iter().enumerate() {
+                let (target_idx, target_block) =
+                    switch_target(ops, offset_map, block_map, op_idx, case_offset, loc)?;
+                let args =
+                    prepare_branch_args(fb, stack, target_block, target_idx, block_param_values);
+                cases.push((Constant::Int(i as i64), target_block, args));
             }
+            let (default_idx, default_block) = switch_target(
+                ops,
+                offset_map,
+                block_map,
+                op_idx,
+                switch.default_offset,
+                loc,
+            )?;
+            let default_args =
+                prepare_branch_args(fb, stack, default_block, default_idx, block_param_values);
+            fb.switch(value, cases, (default_block, default_args));
         }
 
-        // ====================================================================
-        // Return / throw
-        // ====================================================================
         Op::ReturnValue => {
-            if let Some(val) = stack.pop() {
-                fb.ret(Some(val));
-            } else {
-                fb.ret(None);
-            }
+            let val = pop1(stack, loc)?;
+            fb.ret(Some(val));
         }
         Op::ReturnVoid => {
             fb.ret(None);
         }
         Op::Throw => {
-            if let Some(val) = stack.pop() {
-                fb.system_call("Flash.Exception", "throw", &[val], Type::Void);
-            }
+            let val = pop1(stack, loc)?;
+            fb.system_call("Flash.Exception", "throw", &[val], Type::Void);
         }
 
         // ====================================================================
         // Iterator / enumeration
         // ====================================================================
         Op::HasNext => {
-            if let (Some(idx_val), Some(obj)) = (stack.pop(), stack.pop()) {
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Iterator", "hasNext", &[obj, idx_val], ty);
-                stack.push(v);
-            }
+            let (idx_val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Iterator", "hasNext", &[obj, idx_val], ty);
+            stack.push(v);
         }
         Op::HasNext2 {
             object_register,
@@ -1864,18 +1459,12 @@ fn translate_op(
         } => {
             let obj_idx = *object_register as usize;
             let idx_idx = *index_register as usize;
-            let obj = if obj_idx < locals.len() {
-                let ty = fb.fresh_var();
-                fb.load(locals[obj_idx], ty)
-            } else {
-                fb.const_null()
-            };
-            let idx = if idx_idx < locals.len() {
-                let ty = fb.fresh_var();
-                fb.load(locals[idx_idx], ty)
-            } else {
-                fb.const_null()
-            };
+            check_local(locals, obj_idx, loc)?;
+            check_local(locals, idx_idx, loc)?;
+            let ty = fb.fresh_var();
+            let obj = fb.load(locals[obj_idx], ty);
+            let ty = fb.fresh_var();
+            let idx = fb.load(locals[idx_idx], ty);
             // hasNext2 returns [updatedObj, newIndex, hasMore]
             let ty = fb.fresh_var();
             let result = fb.system_call("Flash.Iterator", "hasNext2", &[obj, idx], ty);
@@ -1887,145 +1476,121 @@ fn translate_op(
             let ty = fb.fresh_var();
             let new_idx = fb.get_index(result, idx1, ty);
             let has_more = fb.get_index(result, idx2, Type::Bool);
-            if obj_idx < locals.len() {
-                fb.store(locals[obj_idx], new_obj);
-            }
-            if idx_idx < locals.len() {
-                fb.store(locals[idx_idx], new_idx);
-            }
+            fb.store(locals[obj_idx], new_obj);
+            fb.store(locals[idx_idx], new_idx);
             stack.push(has_more);
         }
         Op::NextName => {
-            if let (Some(idx_val), Some(obj)) = (stack.pop(), stack.pop()) {
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Iterator", "nextName", &[obj, idx_val], ty);
-                stack.push(v);
-            }
+            let (idx_val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Iterator", "nextName", &[obj, idx_val], ty);
+            stack.push(v);
         }
         Op::NextValue => {
-            if let (Some(idx_val), Some(obj)) = (stack.pop(), stack.pop()) {
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.Iterator", "nextValue", &[obj, idx_val], ty);
-                stack.push(v);
-            }
+            let (idx_val, obj) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.Iterator", "nextValue", &[obj, idx_val], ty);
+            stack.push(v);
         }
         Op::In => {
-            if let (Some(obj), Some(name)) = (stack.pop(), stack.pop()) {
-                let v = fb.system_call("Flash.Object", "hasProperty", &[obj, name], Type::Bool);
-                stack.push(v);
-            }
+            let (obj, name) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            let v = fb.system_call("Flash.Object", "hasProperty", &[obj, name], Type::Bool);
+            stack.push(v);
         }
 
         // ====================================================================
         // Domain memory (Alchemy ops)
         // ====================================================================
         Op::Li8 => {
-            if let Some(addr) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "load_i8", &[addr], Type::Int(32));
-                stack.push(v);
-            }
+            let addr = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "load_i8", &[addr], Type::Int(32));
+            stack.push(v);
         }
         Op::Li16 => {
-            if let Some(addr) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "load_i16", &[addr], Type::Int(32));
-                stack.push(v);
-            }
+            let addr = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "load_i16", &[addr], Type::Int(32));
+            stack.push(v);
         }
         Op::Li32 => {
-            if let Some(addr) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "load_i32", &[addr], Type::Int(32));
-                stack.push(v);
-            }
+            let addr = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "load_i32", &[addr], Type::Int(32));
+            stack.push(v);
         }
         Op::Lf32 => {
-            if let Some(addr) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "load_f32", &[addr], Type::Float(32));
-                stack.push(v);
-            }
+            let addr = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "load_f32", &[addr], Type::Float(32));
+            stack.push(v);
         }
         Op::Lf64 => {
-            if let Some(addr) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "load_f64", &[addr], Type::Float(64));
-                stack.push(v);
-            }
+            let addr = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "load_f64", &[addr], Type::Float(64));
+            stack.push(v);
         }
         Op::Si8 => {
-            if let (Some(val), Some(addr)) = (stack.pop(), stack.pop()) {
-                fb.system_call("Flash.Memory", "store_i8", &[addr, val], Type::Void);
-            }
+            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            fb.system_call("Flash.Memory", "store_i8", &[addr, val], Type::Void);
         }
         Op::Si16 => {
-            if let (Some(val), Some(addr)) = (stack.pop(), stack.pop()) {
-                fb.system_call("Flash.Memory", "store_i16", &[addr, val], Type::Void);
-            }
+            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            fb.system_call("Flash.Memory", "store_i16", &[addr, val], Type::Void);
         }
         Op::Si32 => {
-            if let (Some(val), Some(addr)) = (stack.pop(), stack.pop()) {
-                fb.system_call("Flash.Memory", "store_i32", &[addr, val], Type::Void);
-            }
+            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            fb.system_call("Flash.Memory", "store_i32", &[addr, val], Type::Void);
         }
         Op::Sf32 => {
-            if let (Some(val), Some(addr)) = (stack.pop(), stack.pop()) {
-                fb.system_call("Flash.Memory", "store_f32", &[addr, val], Type::Void);
-            }
+            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            fb.system_call("Flash.Memory", "store_f32", &[addr, val], Type::Void);
         }
         Op::Sf64 => {
-            if let (Some(val), Some(addr)) = (stack.pop(), stack.pop()) {
-                fb.system_call("Flash.Memory", "store_f64", &[addr, val], Type::Void);
-            }
+            let (val, addr) = (pop1(stack, loc)?, pop1(stack, loc)?);
+            fb.system_call("Flash.Memory", "store_f64", &[addr, val], Type::Void);
         }
         Op::Sxi1 => {
-            if let Some(val) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "sxi1", &[val], Type::Int(32));
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "sxi1", &[val], Type::Int(32));
+            stack.push(v);
         }
         Op::Sxi8 => {
-            if let Some(val) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "sxi8", &[val], Type::Int(32));
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "sxi8", &[val], Type::Int(32));
+            stack.push(v);
         }
         Op::Sxi16 => {
-            if let Some(val) = stack.pop() {
-                let v = fb.system_call("Flash.Memory", "sxi16", &[val], Type::Int(32));
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.Memory", "sxi16", &[val], Type::Int(32));
+            stack.push(v);
         }
 
         // ====================================================================
         // XML
         // ====================================================================
         Op::EscXAttr => {
-            if let Some(val) = stack.pop() {
-                let v = fb.system_call("Flash.XML", "escapeAttribute", &[val], Type::String);
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.XML", "escapeAttribute", &[val], Type::String);
+            stack.push(v);
         }
         Op::EscXElem => {
-            if let Some(val) = stack.pop() {
-                let v = fb.system_call("Flash.XML", "escapeElement", &[val], Type::String);
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let v = fb.system_call("Flash.XML", "escapeElement", &[val], Type::String);
+            stack.push(v);
         }
         Op::CheckFilter => {
-            if let Some(val) = stack.pop() {
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.XML", "checkFilter", &[val], ty);
-                stack.push(v);
-            }
+            let val = pop1(stack, loc)?;
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.XML", "checkFilter", &[val], ty);
+            stack.push(v);
         }
         Op::GetDescendants { index } => {
-            let prop = resolve_property(pool, index, stack)?;
-            if let Some(obj) = stack.pop() {
-                let name_val = match prop {
-                    PropertyAccess::Named(name) => fb.const_string(&name),
-                    PropertyAccess::Indexed(idx) => idx,
-                };
-                let ty = fb.fresh_var();
-                let v = fb.system_call("Flash.XML", "getDescendants", &[obj, name_val], ty);
-                stack.push(v);
-            }
+            let prop = resolve_property(pool, index, stack, loc)?;
+            let obj = pop1(stack, loc)?;
+            let name_val = match prop {
+                PropertyAccess::Named(name) => fb.const_string(&name),
+                PropertyAccess::Indexed(idx) => idx,
+            };
+            let ty = fb.fresh_var();
+            let v = fb.system_call("Flash.XML", "getDescendants", &[obj, name_val], ty);
+            stack.push(v);
         }
         Op::Dxns { index } => {
             let ns = pool_string(pool, index);
@@ -2033,9 +1598,8 @@ fn translate_op(
             fb.system_call("Flash.XML", "setDefaultNamespace", &[ns_val], Type::Void);
         }
         Op::DxnsLate => {
-            if let Some(val) = stack.pop() {
-                fb.system_call("Flash.XML", "setDefaultNamespace", &[val], Type::Void);
-            }
+            let val = pop1(stack, loc)?;
+            fb.system_call("Flash.XML", "setDefaultNamespace", &[val], Type::Void);
         }
 
         // ====================================================================
@@ -2082,11 +1646,164 @@ fn translate_op(
     Ok(())
 }
 
+/// Pop one value from the operand stack; underflow is a translation error.
+fn pop1(stack: &mut Vec<ValueId>, loc: &LocatedOp) -> Result<ValueId, String> {
+    stack.pop().ok_or_else(|| {
+        format!(
+            "operand stack underflow at byte offset {} ({:?})",
+            loc.offset, loc.op
+        )
+    })
+}
+
 /// Pop N values from the stack (in stack order, so last popped = deepest).
-fn pop_n(stack: &mut Vec<ValueId>, n: usize) -> Vec<ValueId> {
-    let start = stack.len().saturating_sub(n);
-    let args: Vec<ValueId> = stack.drain(start..).collect();
-    args
+fn pop_n(stack: &mut Vec<ValueId>, n: usize, loc: &LocatedOp) -> Result<Vec<ValueId>, String> {
+    if stack.len() < n {
+        return Err(format!(
+            "operand stack underflow at byte offset {}: {:?} needs {n} values, stack has {}",
+            loc.offset,
+            loc.op,
+            stack.len()
+        ));
+    }
+    let start = stack.len() - n;
+    Ok(stack.drain(start..).collect())
+}
+
+/// A translation error for an opcode whose semantics the IR cannot express.
+fn unrepresentable(loc: &LocatedOp, why: &str) -> String {
+    format!(
+        "unhandled opcode at byte offset {} ({:?}): {why}",
+        loc.offset, loc.op
+    )
+}
+
+fn underflow(loc: &LocatedOp) -> String {
+    format!(
+        "operand stack underflow at byte offset {} ({:?})",
+        loc.offset, loc.op
+    )
+}
+
+/// Look up a constant-pool entry (1-based; index 0 and out-of-range are errors).
+fn pool_const<T: Copy>(
+    entries: &[T],
+    index: u32,
+    kind: &str,
+    loc: &LocatedOp,
+) -> Result<T, String> {
+    (index as usize)
+        .checked_sub(1)
+        .and_then(|i| entries.get(i))
+        .copied()
+        .ok_or_else(|| {
+            unrepresentable(
+                loc,
+                &format!("{kind} constant-pool index {index} is out of range"),
+            )
+        })
+}
+
+fn check_local(locals: &[ValueId], idx: usize, loc: &LocatedOp) -> Result<(), String> {
+    if idx < locals.len() {
+        Ok(())
+    } else {
+        Err(unrepresentable(
+            loc,
+            &format!(
+                "register {idx} is out of range ({} registers)",
+                locals.len()
+            ),
+        ))
+    }
+}
+
+/// Whether a type still contains an untyped placeholder.
+fn is_untyped(ty: &Type) -> bool {
+    match ty {
+        Type::InferVar(_) => true,
+        Type::Array(t) | Type::Option(t) => is_untyped(t),
+        Type::Map(k, v) => is_untyped(k) || is_untyped(v),
+        _ => false,
+    }
+}
+
+/// The target type of a coerce / type-check / cast opcode. The target is
+/// part of the opcode's behaviour, so a target with no IR type is an error
+/// rather than an untyped operand.
+fn typed_operand(
+    pool: &swf::avm2::types::ConstantPool,
+    index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
+    loc: &LocatedOp,
+) -> Result<Type, String> {
+    let ty = resolve_type(pool, index);
+    if is_untyped(&ty) {
+        return Err(unrepresentable(
+            loc,
+            "the target type has no IR type (class types are not resolved to TypeIds)",
+        ));
+    }
+    Ok(ty)
+}
+
+/// Resolve a branch offset to its target op index and IR block.
+fn branch_target(
+    ops: &[LocatedOp],
+    offset_map: &HashMap<usize, usize>,
+    block_map: &HashMap<usize, BlockId>,
+    op_idx: usize,
+    offset: i32,
+    loc: &LocatedOp,
+) -> Result<(usize, BlockId), String> {
+    let target_idx = resolve_branch_target(ops, offset_map, op_idx, offset)
+        .ok_or_else(|| unrepresentable(loc, "branch target is not an instruction boundary"))?;
+    let block = *block_map
+        .get(&target_idx)
+        .ok_or_else(|| unrepresentable(loc, "branch target has no block"))?;
+    Ok((target_idx, block))
+}
+
+/// Resolve a lookupswitch offset to its target op index and IR block.
+fn switch_target(
+    ops: &[LocatedOp],
+    offset_map: &HashMap<usize, usize>,
+    block_map: &HashMap<usize, BlockId>,
+    op_idx: usize,
+    offset: i32,
+    loc: &LocatedOp,
+) -> Result<(usize, BlockId), String> {
+    let target_idx = resolve_switch_target(ops, offset_map, op_idx, offset)
+        .ok_or_else(|| unrepresentable(loc, "switch target is not an instruction boundary"))?;
+    let block = *block_map
+        .get(&target_idx)
+        .ok_or_else(|| unrepresentable(loc, "switch target has no block"))?;
+    Ok((target_idx, block))
+}
+
+/// Emit the two-way branch of a conditional jump: taken -> target, not taken
+/// -> the next instruction.
+#[allow(clippy::too_many_arguments)]
+fn emit_branch_on(
+    fb: &mut FunctionBuilder,
+    ops: &[LocatedOp],
+    op_idx: usize,
+    offset: i32,
+    offset_map: &HashMap<usize, usize>,
+    block_map: &HashMap<usize, BlockId>,
+    stack: &[ValueId],
+    block_param_values: &mut HashMap<usize, Vec<ValueId>>,
+    cond: ValueId,
+) -> Result<(), String> {
+    let loc = &ops[op_idx];
+    let (target_idx, then_block) = branch_target(ops, offset_map, block_map, op_idx, offset, loc)?;
+    let fallthrough_idx = op_idx + 1;
+    let else_block = *block_map.get(&fallthrough_idx).ok_or_else(|| {
+        unrepresentable(loc, "conditional branch has no fall-through instruction")
+    })?;
+    let then_args = prepare_branch_args(fb, stack, then_block, target_idx, block_param_values);
+    let else_args = prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values);
+    fb.br_if(cond, then_block, &then_args, else_block, &else_args);
+    Ok(())
 }
 
 /// Emit a conditional branch from a single boolean value on the stack.
@@ -2101,22 +1818,20 @@ fn emit_conditional_branch(
     stack: &mut Vec<ValueId>,
     block_param_values: &mut HashMap<usize, Vec<ValueId>>,
     transform: impl FnOnce(&mut FunctionBuilder, ValueId) -> ValueId,
-) {
-    if let Some(cond) = stack.pop() {
-        let cond = transform(fb, cond);
-        if let Some(target_idx) = resolve_branch_target(ops, offset_map, op_idx, offset) {
-            let fallthrough_idx = op_idx + 1;
-            if let (Some(&then_block), Some(&else_block)) =
-                (block_map.get(&target_idx), block_map.get(&fallthrough_idx))
-            {
-                let then_args =
-                    prepare_branch_args(fb, stack, then_block, target_idx, block_param_values);
-                let else_args =
-                    prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values);
-                fb.br_if(cond, then_block, &then_args, else_block, &else_args);
-            }
-        }
-    }
+) -> Result<(), String> {
+    let cond = pop1(stack, &ops[op_idx])?;
+    let cond = transform(fb, cond);
+    emit_branch_on(
+        fb,
+        ops,
+        op_idx,
+        offset,
+        offset_map,
+        block_map,
+        stack,
+        block_param_values,
+        cond,
+    )
 }
 
 /// Emit a conditional branch from a comparison of two stack values.
@@ -2131,28 +1846,26 @@ fn emit_comparison_branch(
     block_map: &HashMap<usize, BlockId>,
     stack: &mut Vec<ValueId>,
     block_param_values: &mut HashMap<usize, Vec<ValueId>>,
-) {
-    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
-        let cond = fb.cmp(cmp_kind, a, b);
-        if let Some(target_idx) = resolve_branch_target(ops, offset_map, op_idx, offset) {
-            let fallthrough_idx = op_idx + 1;
-            if let (Some(&then_block), Some(&else_block)) =
-                (block_map.get(&target_idx), block_map.get(&fallthrough_idx))
-            {
-                let then_args =
-                    prepare_branch_args(fb, stack, then_block, target_idx, block_param_values);
-                let else_args =
-                    prepare_branch_args(fb, stack, else_block, fallthrough_idx, block_param_values);
-                fb.br_if(cond, then_block, &then_args, else_block, &else_args);
-            }
-        }
-    }
+) -> Result<(), String> {
+    let loc = &ops[op_idx];
+    let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
+    let cond = fb.cmp(cmp_kind, a, b);
+    emit_branch_on(
+        fb,
+        ops,
+        op_idx,
+        offset,
+        offset_map,
+        block_map,
+        stack,
+        block_param_values,
+        cond,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reincarnate_core::entity::EntityRef;
     use swf::avm2::types::*;
 
     fn empty_pool() -> ConstantPool {
@@ -2165,14 +1878,6 @@ mod tests {
             namespace_sets: vec![],
             multinames: vec![],
         }
-    }
-
-    /// Runtime registry including the Flash polymorphic builtins (`add_any`),
-    /// matching what `translate_abc_to_module` installs before translation.
-    fn test_registry() -> HashMap<String, FuncId> {
-        let mut module = reincarnate_core::ir::Module::new("test".to_string());
-        crate::runtime_bodies::register_runtime_bodies(&mut module);
-        module.runtime_registry
     }
 
     fn make_abc(pool: ConstantPool, bodies: Vec<MethodBody>, methods: Vec<Method>) -> AbcFile {
@@ -2218,17 +1923,8 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(output.contains("return"), "expected return in:\n{output}");
     }
@@ -2262,17 +1958,8 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "answer",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "answer", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("const 42"),
@@ -2282,56 +1969,31 @@ mod tests {
     }
 
     #[test]
-    fn translate_add_two_bytes() {
-        let pool = empty_pool();
+    fn translate_add_is_rejected() {
         // pushbyte 3, pushbyte 4, add, returnvalue
-        let code = vec![0x24, 3, 0x24, 4, 0xA0, 0x48];
-        let body = MethodBody {
-            method: Index::new(0),
-            max_stack: 2,
-            num_locals: 1,
-            init_scope_depth: 0,
-            max_scope_depth: 1,
-            code,
-            exceptions: vec![],
-            traits: vec![],
-        };
-        let method = Method {
-            name: Index::new(0),
-            params: vec![],
-            return_type: Index::new(0),
-            flags: MethodFlags::empty(),
-            body: Some(Index::new(0)),
-        };
-        let abc = make_abc(pool, vec![body.clone()], vec![method]);
+        let (abc, body) = build_abc(empty_pool(), vec![0x24, 3, 0x24, 4, 0xA0, 0x48], 2, 1);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
+        let err = translate_method_body(&abc, &body, "add_test", sig, &[], false, &mut vec![])
+            .unwrap_err();
+        assert!(err.contains("add"), "unexpected error: {err}");
+    }
 
-        let registry = test_registry();
-        let add_any = registry["add_any"];
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "add_test",
-            sig,
-            &[],
-            false,
-            &registry,
-            &mut vec![],
-        )
-        .unwrap();
-        let output = format!("{func}");
-        assert!(output.contains("const 3"), "expected const 3 in:\n{output}");
-        assert!(output.contains("const 4"), "expected const 4 in:\n{output}");
-        // AVM2 `add` is polymorphic (ECMAScript `+`) — translated as a call
-        // to the `add_any` dispatch builtin, specialized after inference.
-        assert!(
-            output.contains(&format!("call func{}(", add_any.index())),
-            "expected add_any call in:\n{output}"
-        );
+    #[test]
+    fn translate_stack_underflow_is_rejected() {
+        // pop on an empty stack, returnvoid
+        let (abc, body) = build_abc(empty_pool(), vec![0x29, 0x47], 1, 1);
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let err = translate_method_body(&abc, &body, "underflow", sig, &[], false, &mut vec![])
+            .unwrap_err();
+        assert!(err.contains("underflow"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2360,21 +2022,12 @@ mod tests {
         let abc = make_abc(pool, vec![body.clone()], vec![method]);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "local_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "local_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(output.contains("store"), "expected store in:\n{output}");
         assert!(output.contains("load"), "expected load in:\n{output}");
@@ -2437,21 +2090,12 @@ mod tests {
         let (abc, body) = build_abc(empty_pool(), code, 1, 1);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "branch_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func = translate_method_body(&abc, &body, "branch_test", sig, &[], false, &mut vec![])
+            .unwrap();
         let output = format!("{func}");
         assert!(output.contains("br_if"), "expected br_if in:\n{output}");
         assert!(
@@ -2477,21 +2121,12 @@ mod tests {
         let (abc, body) = build_abc(empty_pool(), code, 1, 1);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "iftrue_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func = translate_method_body(&abc, &body, "iftrue_test", sig, &[], false, &mut vec![])
+            .unwrap();
         let output = format!("{func}");
         assert!(output.contains("br_if"), "expected br_if in:\n{output}");
         assert!(
@@ -2514,21 +2149,12 @@ mod tests {
         let (abc, body) = build_abc(pool, code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "prop_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "prop_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("set_field"),
@@ -2556,21 +2182,12 @@ mod tests {
         let (abc, body) = build_abc(pool, code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "call_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "call_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("call_method"),
@@ -2594,21 +2211,12 @@ mod tests {
         let (abc, body) = build_abc(empty_pool(), code, 1, 3);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "array_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "array_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("array_init"),
@@ -2632,21 +2240,12 @@ mod tests {
         let (abc, body) = build_abc(pool, code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "obj_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "obj_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("syscall \"Flash.Object\".\"newObject\""),
@@ -2675,7 +2274,7 @@ mod tests {
         ];
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
@@ -2687,7 +2286,6 @@ mod tests {
             sig.clone(),
             &[],
             false,
-            &test_registry(),
             &mut vec![],
         )
         .unwrap();
@@ -2705,7 +2303,6 @@ mod tests {
             sig,
             &[],
             false,
-            &test_registry(),
             &mut vec![],
         )
         .unwrap();
@@ -2731,17 +2328,8 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "str_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "str_test", sig, &[], false, &mut vec![]).unwrap();
         let output = format!("{func}");
         assert!(
             output.contains("\"hello\""),
@@ -2765,17 +2353,8 @@ mod tests {
             ..Default::default()
         };
 
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "double_test",
-            sig,
-            &[],
-            false,
-            &test_registry(),
-            &mut vec![],
-        )
-        .unwrap();
+        let func = translate_method_body(&abc, &body, "double_test", sig, &[], false, &mut vec![])
+            .unwrap();
         let output = format!("{func}");
         assert!(output.contains("2.75"), "expected const 2.75 in:\n{output}");
     }
@@ -2785,7 +2364,7 @@ mod tests {
         let code = vec![
             0x24, 7,    // pushbyte 7
             0x2a, // dup
-            0xA0, // add
+            0xA2, // multiply
             0x24, 1,    // pushbyte 1
             0x2b, // swap
             0xA1, // subtract
@@ -2794,30 +2373,15 @@ mod tests {
         let (abc, body) = build_abc(empty_pool(), code, 1, 2);
         let sig = FunctionSig {
             params: vec![],
-            return_ty: Type::Value,
+            return_ty: Type::fresh_var(),
             ..Default::default()
         };
 
-        let registry = test_registry();
-        let add_any = registry["add_any"];
-        let func = translate_method_body(
-            &abc,
-            &body,
-            "dup_swap_test",
-            sig,
-            &[],
-            false,
-            &registry,
-            &mut vec![],
-        )
-        .unwrap();
+        let func =
+            translate_method_body(&abc, &body, "dup_swap_test", sig, &[], false, &mut vec![])
+                .unwrap();
         let output = format!("{func}");
-        // Dup reuses the same ValueId, so add_any(v1, v1) (not via copy).
-        // AVM2 `add` is polymorphic — translated as a call to `add_any`.
-        assert!(
-            output.contains(&format!("call func{}(v1, v1)", add_any.index())),
-            "expected add_any call in:\n{output}"
-        );
+        assert!(output.contains("mul "), "expected mul in:\n{output}");
         assert!(output.contains("sub "), "expected sub in:\n{output}");
     }
 }

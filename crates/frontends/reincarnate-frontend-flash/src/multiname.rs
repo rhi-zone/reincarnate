@@ -185,8 +185,8 @@ pub fn resolve_multiname_index(pool: &ConstantPool, index: &Index<Multiname>) ->
 pub enum MultinameKind {
     /// Fully resolved at compile time — no extra stack pops.
     Named(String),
-    /// Name is known but a namespace was popped from the runtime stack (discard it).
-    RuntimeNs(String),
+    /// Name is known but the namespace comes from the runtime stack.
+    RuntimeNs,
     /// The property name/index comes from the runtime stack (pop 1).
     RuntimeName,
     /// Both name and namespace come from the runtime stack (pop 2: name first, then namespace).
@@ -205,9 +205,7 @@ pub fn classify_multiname(pool: &ConstantPool, index: &Index<Multiname>) -> Mult
         | Multiname::Multiname { .. }
         | Multiname::MultinameA { .. }
         | Multiname::TypeName { .. } => MultinameKind::Named(resolve_multiname_index(pool, index)),
-        Multiname::RTQName { name } | Multiname::RTQNameA { name } => {
-            MultinameKind::RuntimeNs(pool_string(pool, name))
-        }
+        Multiname::RTQName { .. } | Multiname::RTQNameA { .. } => MultinameKind::RuntimeNs,
         Multiname::RTQNameL | Multiname::RTQNameLA => MultinameKind::RuntimeBoth,
         Multiname::MultinameL { .. } | Multiname::MultinameLA { .. } => MultinameKind::RuntimeName,
     }
@@ -246,8 +244,11 @@ pub fn resolve_multiname_structured(
 
 /// Convert a resolved class/type name string to an IR `Type`.
 ///
-/// This is the core name→type mapping shared by `resolve_type` (multiname index)
-/// and runtime type resolution (e.g. `IsTypeLate` where the type comes from the stack).
+/// Only the AS3 primitive types have an IR type of their own. Every other
+/// name (`*`, `Object`, `Function`, class and interface names) is left
+/// untyped (`InferVar`): the declaration is not evidence of the value's type,
+/// and a `TypeId` is unavailable without module access. `Array` and
+/// `Dictionary` have untyped element types.
 pub fn type_from_name(name: &str) -> reincarnate_core::ir::Type {
     use reincarnate_core::ir::Type;
     match name {
@@ -257,16 +258,11 @@ pub fn type_from_name(name: &str) -> reincarnate_core::ir::Type {
         "Boolean" => Type::Bool,
         "String" => Type::String,
         "void" => Type::Void,
-        "*" | "Object" | "Function" => Type::Value,
-        "Array" => Type::Array(Box::new(Type::Value)),
+        "Array" => Type::Array(Box::new(Type::fresh_var())),
         "flash.utils::Dictionary" | "Dictionary" => {
-            Type::Map(Box::new(Type::Value), Box::new(Type::Value))
+            Type::Map(Box::new(Type::fresh_var()), Box::new(Type::fresh_var()))
         }
-        // Named class/interface types: return Unknown here. TypeId is unavailable
-        // without module access. The Flash frontend pre-interns class TypeIds in
-        // build_module_from_abc and passes them for self-param typing. Other named
-        // type references (field types, cast targets, etc.) remain Unknown.
-        _ => Type::Value,
+        _ => Type::fresh_var(),
     }
 }
 
@@ -275,7 +271,7 @@ pub fn resolve_type(pool: &ConstantPool, index: &Index<Multiname>) -> reincarnat
     use reincarnate_core::ir::Type;
 
     if index.0 == 0 {
-        return Type::Value;
+        return Type::fresh_var();
     }
 
     // Inspect the raw multiname for generic types (Vector.<T>) before
@@ -290,7 +286,7 @@ pub fn resolve_type(pool: &ConstantPool, index: &Index<Multiname>) -> reincarnat
             let elem = parameters
                 .first()
                 .map(|p| resolve_type(pool, p))
-                .unwrap_or(Type::Value);
+                .unwrap_or_else(Type::fresh_var);
             return Type::Array(Box::new(elem));
         }
     }
@@ -407,13 +403,14 @@ mod tests {
             name: Index::new(6),
         }); // mn 6 = MyClass
 
-        assert_eq!(resolve_type(&pool, &Index::new(0)), Type::Value); // index 0 = *
+        assert_eq!(resolve_type(&pool, &Index::new(0)), Type::fresh_var()); // index 0 = *
+                                                                            // Every InferVar placeholder compares equal (id 0); this pins "untyped", not a shared variable.
         assert_eq!(resolve_type(&pool, &Index::new(1)), Type::Int(32));
         assert_eq!(resolve_type(&pool, &Index::new(2)), Type::Float(64));
         assert_eq!(resolve_type(&pool, &Index::new(3)), Type::Bool);
         assert_eq!(resolve_type(&pool, &Index::new(4)), Type::String);
         assert_eq!(resolve_type(&pool, &Index::new(5)), Type::Void);
-        // Named class types resolve to Unknown — TypeId is unavailable without module access.
-        assert_eq!(resolve_type(&pool, &Index::new(6)), Type::Value);
+        // Named class types are left untyped.
+        assert_eq!(resolve_type(&pool, &Index::new(6)), Type::fresh_var());
     }
 }
