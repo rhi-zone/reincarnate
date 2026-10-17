@@ -242,7 +242,8 @@ export class GameRuntime {
 
   draw_self(): void {
     const self = this._self;
-    if (!self || self.sprite_index < 0 || !self.visible) return;
+    if (!self) throw new Error("draw_self: no current instance");
+    if (self.sprite_index < 0 || !self.visible) return;
     this.drawSprite(self.sprite_index, Math.floor(self.image_index), self.x, self.y, self);
   }
 
@@ -716,27 +717,30 @@ export class GameRuntime {
   getInstanceField(cls: GMLObject | typeof GMLObject | number | null, field: string): unknown {
     if (cls instanceof GMLObject) return (cls as unknown as Record<string, unknown>)[field];
     const clazz = typeof cls === 'number' ? this.classes[cls] : cls;
-    if (!clazz) return undefined;
+    if (!clazz) throw new Error(`getInstanceField: unknown object ${String(cls)}`);
     const inst = this.roomVariables.find((o) => o instanceof clazz);
-    return inst ? (inst as unknown as Record<string, unknown>)[field] : undefined;
+    if (!inst) throw new Error(`getInstanceField: no instance of ${clazz.name} exists`);
+    return (inst as unknown as Record<string, unknown>)[field];
   }
 
   /** Set a field value on a specific instance or the first instance of a given class. */
   setInstanceField(cls: GMLObject | typeof GMLObject | number | null, field: string, value: unknown): void {
     if (cls instanceof GMLObject) { (cls as unknown as Record<string, unknown>)[field] = value; return; }
     const clazz = typeof cls === 'number' ? this.classes[cls] : cls;
-    if (!clazz) return;
+    if (!clazz) throw new Error(`setInstanceField: unknown object ${String(cls)}`);
     const inst = this.roomVariables.find((o) => o instanceof clazz);
-    if (inst) (inst as unknown as Record<string, unknown>)[field] = value;
+    if (!inst) throw new Error(`setInstanceField: no instance of ${clazz.name} exists`);
+    (inst as unknown as Record<string, unknown>)[field] = value;
   }
 
   /** Set an indexed element of a field on a specific instance or the first instance of a given class. */
   setInstanceFieldIndex(cls: GMLObject | typeof GMLObject | number | null, field: string, index: number, value: unknown): void {
     if (cls instanceof GMLObject) { (cls as unknown as Record<string, unknown[]>)[field]![index] = value; return; }
     const clazz = typeof cls === 'number' ? this.classes[cls] : cls;
-    if (!clazz) return;
+    if (!clazz) throw new Error(`setInstanceFieldIndex: unknown object ${String(cls)}`);
     const inst = this.roomVariables.find((o) => o instanceof clazz);
-    if (inst) (inst as unknown as Record<string, unknown[]>)[field]![index] = value;
+    if (!inst) throw new Error(`setInstanceFieldIndex: no instance of ${clazz.name} exists`);
+    (inst as unknown as Record<string, unknown[]>)[field]![index] = value;
   }
 
   /** Get a field value from ALL instances.
@@ -915,7 +919,9 @@ export class GameRuntime {
   sprite_get_yoffset(spr: number): number { throw new Error("gamemaker runtime: sprite_get_yoffset requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_get_number(spr: number): number { throw new Error("gamemaker runtime: sprite_get_number requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_get_speed(spr: number): number {
-    return this._spriteSpeedOverrides.get(spr) ?? this.room_speed;
+    const speed = this._spriteSpeedOverrides.get(spr);
+    if (speed === undefined) throw new Error(`sprite_get_speed: sprite ${spr} has no known speed (sprite data is not emitted)`);
+    return speed;
   }
   sprite_set_offset(spr: number, xoff: number, yoff: number): void { throw new Error("gamemaker runtime: sprite_set_offset requires the sprite/texture/font/room data that the frontend no longer emits"); }
   sprite_get_texture(spr: number, sub: number): number { throw new Error("gamemaker runtime: sprite_get_texture requires the sprite/texture/font/room data that the frontend no longer emits"); }
@@ -929,7 +935,8 @@ export class GameRuntime {
   // ---- Alarm API ----
 
   alarm_set(alarm: number, steps: number): void {
-    if (this._self) this._self.alarm[alarm] = steps;
+    if (!this._self) throw new Error("alarm_set: no current instance");
+    this._self.alarm[alarm] = steps;
   }
   alarm_get(inst: any, alarm: number): number {
     if (inst == null) throw new Error("alarm_get: no instance");
@@ -1068,9 +1075,9 @@ export class GameRuntime {
    * active shader program can composite it as a post-process effect.
    */
   shader_set(sh: number): void {
-    if (!initWebGL(this._gfx)) return; // WebGL2 unavailable — stay no-op
+    if (!initWebGL(this._gfx)) throw new Error("shader_set: WebGL2 is unavailable");
     const prog = this._compileShader(sh);
-    if (!prog) return;
+    if (!prog) throw new Error(`shader_set: shader ${sh} failed to compile`);
 
     const gl = this._gfx.gl!;
     const w = this._gfx.canvas.width;
@@ -1112,11 +1119,11 @@ export class GameRuntime {
   /** Composite the captured frame through the active shader back to the main canvas. */
   shader_reset(): void {
     const gl = this._gfx.gl;
-    if (!gl || this._activeShader === null || !this._captureCanvas) {
+    if (this._activeShader === null) {
       this._gfx.ctx = this._gfx.mainCtx;
-      this._activeShader = null;
       return;
     }
+    if (!gl || !this._captureCanvas) throw new Error("shader_reset: shader is active but WebGL or the capture canvas is missing");
 
     // Restore main canvas as drawing target.
     this._gfx.ctx = this._gfx.mainCtx;
@@ -1146,70 +1153,59 @@ export class GameRuntime {
   }
 
   shader_get_uniform(sh: number, name: string): number {
-    const gl = this._gfx.gl;
-    const prog = gl ? this._shaderCache.get(sh) : undefined;
-    if (!prog) return -1;
+    return this._uniformHandle("shader_get_uniform", sh, name);
+  }
+
+  private _uniformHandle(fn: string, sh: number, name: string): number {
+    if (!this._gfx.gl) throw new Error(`${fn}: WebGL is unavailable`);
+    if (!this._shaderCache.has(sh)) throw new Error(`${fn}: shader ${sh} is not compiled`);
     const handle = this._nextUniformHandle++;
     this._uniformHandleToName.set(handle, { sh, name });
     return handle;
   }
 
-  shader_set_uniform_f(handle: number, ...vals: number[]): void {
-    const gl = this._gfx.gl; if (!gl) return;
+  private _uniformLocation(fn: string, handle: number): { gl: WebGL2RenderingContext; loc: WebGLUniformLocation } {
+    const gl = this._gfx.gl;
+    if (!gl) throw new Error(`${fn}: WebGL is unavailable`);
     const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
-    const prog = this._shaderCache.get(info.sh); if (!prog) return;
+    const prog = this._shaderCache.get(info.sh);
+    if (!prog) throw new Error(`${fn}: shader ${info.sh} is not compiled`);
     let loc = prog.uniformLocations.get(info.name);
     if (!loc) {
       const l = gl.getUniformLocation(prog.program, info.name);
-      if (!l) return;
+      if (!l) throw new Error(`${fn}: shader ${info.sh} has no uniform "${info.name}"`);
       loc = l;
       prog.uniformLocations.set(info.name, loc);
     }
+    return { gl, loc };
+  }
+
+  shader_set_uniform_f(handle: number, ...vals: number[]): void {
+    const { gl, loc } = this._uniformLocation("shader_set_uniform_f", handle);
     if (vals.length === 1) gl.uniform1f(loc, vals[0]!);
     else if (vals.length === 2) gl.uniform2f(loc, vals[0]!, vals[1]!);
     else if (vals.length === 3) gl.uniform3f(loc, vals[0]!, vals[1]!, vals[2]!);
-    else if (vals.length >= 4) gl.uniform4f(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
+    else if (vals.length === 4) gl.uniform4f(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
+    else throw new Error(`shader_set_uniform_f: unsupported value count ${vals.length}`);
   }
 
   shader_set_uniform_i(handle: number, ...vals: number[]): void {
-    const gl = this._gfx.gl; if (!gl) return;
-    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
-    const prog = this._shaderCache.get(info.sh); if (!prog) return;
-    let loc = prog.uniformLocations.get(info.name);
-    if (!loc) {
-      const l = gl.getUniformLocation(prog.program, info.name);
-      if (!l) return;
-      loc = l;
-      prog.uniformLocations.set(info.name, loc);
-    }
+    const { gl, loc } = this._uniformLocation("shader_set_uniform_i", handle);
     if (vals.length === 1) gl.uniform1i(loc, vals[0]!);
     else if (vals.length === 2) gl.uniform2i(loc, vals[0]!, vals[1]!);
     else if (vals.length === 3) gl.uniform3i(loc, vals[0]!, vals[1]!, vals[2]!);
-    else if (vals.length >= 4) gl.uniform4i(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
+    else if (vals.length === 4) gl.uniform4i(loc, vals[0]!, vals[1]!, vals[2]!, vals[3]!);
+    else throw new Error(`shader_set_uniform_i: unsupported value count ${vals.length}`);
   }
 
   shader_set_uniform_f_array(handle: number, arr: number[]): void {
-    const gl = this._gfx.gl; if (!gl) return;
-    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
-    const prog = this._shaderCache.get(info.sh); if (!prog) return;
-    let loc = prog.uniformLocations.get(info.name);
-    if (!loc) {
-      const l = gl.getUniformLocation(prog.program, info.name);
-      if (!l) return;
-      loc = l;
-      prog.uniformLocations.set(info.name, loc);
-    }
+    const { gl, loc } = this._uniformLocation("shader_set_uniform_f_array", handle);
     gl.uniform1fv(loc, arr);
   }
 
   shader_get_sampler_index(sh: number, name: string): number {
     // Unit 0 is gm_BaseTexture; assign subsequent units starting at 1.
-    const gl = this._gfx.gl;
-    const prog = gl ? this._shaderCache.get(sh) : undefined;
-    if (!prog) return -1;
-    const handle = this._nextUniformHandle++;
-    this._uniformHandleToName.set(handle, { sh, name });
-    return handle;
+    return this._uniformHandle("shader_get_sampler_index", sh, name);
   }
 
   /** Compile or retrieve cached ShaderProgram for index sh. */
@@ -1217,16 +1213,16 @@ export class GameRuntime {
 
   // ---- GPU state API — partial Canvas 2D support ----
 
-  gpu_set_colourwriteenable(_r: boolean, _g: boolean, _b: boolean, _a: boolean): void { /* no-op — Canvas 2D has no per-channel write mask */ }
-  gpu_get_colourwriteenable(): [boolean, boolean, boolean, boolean] { return [true, true, true, true]; }
-  gpu_set_fog(_enabled: boolean, _color: number, _start: number, _end: number): void { /* no-op — Canvas 2D has no depth fog */ }
+  gpu_set_colourwriteenable(_r: boolean, _g: boolean, _b: boolean, _a: boolean): void { throw new Error("gpu_set_colourwriteenable: not yet implemented"); }
+  gpu_get_colourwriteenable(): [boolean, boolean, boolean, boolean] { throw new Error("gpu_get_colourwriteenable: not yet implemented"); }
+  gpu_set_fog(_enabled: boolean, _color: number, _start: number, _end: number): void { throw new Error("gpu_set_fog: not yet implemented"); }
   gpu_set_blendmode(mode: number): void {
     // GML bm_normal=0, bm_add=1, bm_subtract=2, bm_max=3, bm_subtract_ext=4
     const ctx = this._gfx.ctx;
     switch (mode) {
       case 1: ctx.globalCompositeOperation = "lighter"; break; // bm_add
-      case 2: ctx.globalCompositeOperation = "difference"; break; // approximate bm_subtract
-      default: ctx.globalCompositeOperation = "source-over"; break; // bm_normal
+      case 0: ctx.globalCompositeOperation = "source-over"; break; // bm_normal
+      default: throw new Error(`gpu_set_blendmode: blend mode ${mode} is not implemented`);
     }
   }
   gpu_set_blendmode_ext(src: number, dst: number): void {
@@ -1234,13 +1230,13 @@ export class GameRuntime {
     const ctx = this._gfx.ctx;
     if (src === 2 && dst === 1) ctx.globalCompositeOperation = "lighter"; // bm_src_alpha + bm_inv_src_alpha = additive
     else if (src === 5 && dst === 6) ctx.globalCompositeOperation = "source-over"; // normal
-    else ctx.globalCompositeOperation = "source-over"; // default: source-over
+    else throw new Error(`gpu_set_blendmode_ext: blend factors ${src}/${dst} are not implemented`);
   }
-  gpu_set_alphatestenable(_enabled: boolean): void { /* no-op — Canvas 2D does not support alpha testing */ }
-  gpu_set_alphatestref(_ref: number): void { /* no-op */ }
-  gpu_set_ztestenable(_enabled: boolean): void { /* no-op — Canvas 2D is 2D, no depth buffer */ }
-  gpu_set_zwriteenable(_enabled: boolean): void { /* no-op */ }
-  gpu_set_cullmode(_mode: number): void { /* no-op — Canvas 2D is 2D, no face culling */ }
+  gpu_set_alphatestenable(_enabled: boolean): void { throw new Error("gpu_set_alphatestenable: not yet implemented"); }
+  gpu_set_alphatestref(_ref: number): void { throw new Error("gpu_set_alphatestref: not yet implemented"); }
+  gpu_set_ztestenable(_enabled: boolean): void { throw new Error("gpu_set_ztestenable: not yet implemented"); }
+  gpu_set_zwriteenable(_enabled: boolean): void { throw new Error("gpu_set_zwriteenable: not yet implemented"); }
+  gpu_set_cullmode(_mode: number): void { throw new Error("gpu_set_cullmode: not yet implemented"); }
 
   // ---- Audio API ----
 
@@ -1270,12 +1266,12 @@ export class GameRuntime {
   audio_sound_get_track_position(handle: number): number { return audioGetPosition(this._audio, handle); }
   audio_exists(sound: number): boolean { throw new Error("gamemaker runtime: audio_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
   audio_get_name(sound: number): string { throw new Error("gamemaker runtime: audio_get_name requires the sprite/texture/font/room data that the frontend no longer emits"); }
-  audio_group_is_loaded(_group: number): boolean { return true; /* all audio loaded at startup */ }
-  audio_group_load(_group: number): void { /* no-op — all audio loaded at startup */ }
-  audio_group_unload(_group: number): void { /* no-op */ }
+  audio_group_is_loaded(_group: number): boolean { throw new Error("audio_group_is_loaded: not yet implemented"); }
+  audio_group_load(_group: number): void { throw new Error("audio_group_load: not yet implemented"); }
+  audio_group_unload(_group: number): void { throw new Error("audio_group_unload: not yet implemented"); }
   audio_group_stop_all(_group: number): void { audioStopAll(this._audio); }
   audio_group_set_gain(_group: number, gain: number, timeMs: number): void { audioSetNodeParam(this._audio, 0, "gain", gain, timeMs); }
-  audio_channel_num(_num: number): void { /* no-op — browser audio has no fixed channel limit */ }
+  audio_channel_num(_num: number): void { throw new Error("audio_channel_num: not yet implemented"); }
 
   // ---- Audio Emitter API ----
 
@@ -1303,8 +1299,8 @@ export class GameRuntime {
     void emitter;
     return this.audio_play_sound(sound, priority, loop);
   }
-  audio_emitter_gain(_id: number, _gain: number): void { /* no-op until spatial audio is implemented */ }
-  audio_emitter_pitch(_id: number, _pitch: number): void { /* no-op until spatial audio is implemented */ }
+  audio_emitter_gain(_id: number, _gain: number): void { throw new Error("audio_emitter_gain: not yet implemented"); }
+  audio_emitter_pitch(_id: number, _pitch: number): void { throw new Error("audio_emitter_pitch: not yet implemented"); }
 
   // ---- Particle API ----
 
@@ -1352,7 +1348,7 @@ export class GameRuntime {
   part_type_size_y(type: number, ymin: number, ymax: number, yinc: number, ywiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.sizeY = [ymin, ymax, yinc, ywiggle]; }
   part_type_orientation(type: number, min: number, max: number, inc: number, wiggle: number, relative: boolean): void { const t = this._need(this._partTypes, "partTypes", type); t.orientation = [min, max, inc, wiggle, relative]; }
   part_type_shape(type: number, shape: number): void { const t = this._need(this._partTypes, "partTypes", type); t.shape = shape; }
-  part_type_death(_type: number, _kind: number, _step: number): void { /* no-op: on-death particle spawning not implemented */ }
+  part_type_death(_type: number, _kind: number, _step: number): void { throw new Error("part_type_death: not yet implemented"); }
   part_type_gravity(type: number, gx: number, gy: number): void { const t = this._need(this._partTypes, "partTypes", type); t.gravity = [gx, gy]; }
   part_particles_create(sys: number, x: number, y: number, typeId: number, count: number): void {
     const s = this._need(this._partSystems, "partSystems", sys);
@@ -1522,10 +1518,12 @@ export class GameRuntime {
   ds_grid_destroy(grid: number): void { this._dsGrids.delete(grid); }
   ds_grid_get(grid: number, x: number, y: number): any {
     const g = this._grid(grid);
+    if (x < 0 || x >= g.w || y < 0 || y >= g.h) throw new Error(`ds_grid_get: (${x}, ${y}) is outside ${g.w}x${g.h} grid ${grid}`);
     return g.data[y * g.w + x];
   }
   ds_grid_set(grid: number, x: number, y: number, val: any): void {
     const g = this._grid(grid);
+    if (x < 0 || x >= g.w || y < 0 || y >= g.h) throw new Error(`ds_grid_set: (${x}, ${y}) is outside ${g.w}x${g.h} grid ${grid}`);
     g.data[y * g.w + x] = val;
   }
   ds_grid_width(grid: number): number { return this._grid(grid).w; }
@@ -1533,6 +1531,7 @@ export class GameRuntime {
   ds_grid_clear(grid: number, val: any): void { this._grid(grid).data.fill(val); }
   ds_grid_add(grid: number, x: number, y: number, val: any): void {
     const g = this._grid(grid);
+    if (x < 0 || x >= g.w || y < 0 || y >= g.h) throw new Error(`ds_grid_add: (${x}, ${y}) is outside ${g.w}x${g.h} grid ${grid}`);
     g.data[y * g.w + x] = g.data[y * g.w + x] + val;
   }
 
@@ -1623,10 +1622,12 @@ export class GameRuntime {
     return struct != null && Object.prototype.hasOwnProperty.call(struct, name);
   }
   struct_set(struct: any, name: string, value: any): void {
-    if (struct != null) struct[name] = value;
+    if (struct == null) throw new Error(`struct_set: cannot set "${name}" on ${struct}`);
+    struct[name] = value;
   }
   variable_struct_get(struct: any, name: string): any {
-    return struct?.[name];
+    if (struct == null) throw new Error(`variable_struct_get: cannot read "${name}" from ${struct}`);
+    return struct[name];
   }
   variable_struct_remove(struct: any, name: string): void {
     if (struct != null) delete struct[name];
@@ -1657,7 +1658,7 @@ export class GameRuntime {
   }
   distance_to_object(cls: typeof GMLObject | GMLObject | null): number {
     if (cls === null) return 0;
-    if (!this._self) return 0;
+    if (!this._self) throw new Error("distance_to_object: no current instance");
     const sx = this._self.x, sy = this._self.y;
     if (cls instanceof GMLObject) {
       return Math.hypot(cls.x - sx, cls.y - sy);
@@ -1704,7 +1705,8 @@ export class GameRuntime {
       : candidates.filter((o) => !deact.has(o));
   }
 
-  collision_line(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean): any {
+  collision_line(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+    if (prec) throw new Error("collision_line: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
       if (!bb) continue;
@@ -1726,7 +1728,8 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_rectangle(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean): any {
+  collision_rectangle(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+    if (prec) throw new Error("collision_rectangle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
       if (bb && this._bboxOverlapsRect(bb, x1, y1, x2, y2)) return inst;
@@ -1734,7 +1737,7 @@ export class GameRuntime {
     return -4;
   }
   place_meeting(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): boolean {
-    if (!this._self) return false;
+    if (!this._self) throw new Error("place_meeting: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
     if (!selfBB) return false;
     for (const inst of this._getCandidates(cls, true)) {
@@ -1744,7 +1747,7 @@ export class GameRuntime {
     return false;
   }
   instance_place(x: number, y: number, cls: typeof GMLObject | GMLObject | -1): any {
-    if (!this._self) return -4;
+    if (!this._self) throw new Error("instance_place: no current instance");
     const selfBB = this._getBBox(this._self, x, y);
     if (!selfBB) return -4;
     for (const inst of this._getCandidates(cls, true)) {
@@ -1770,15 +1773,8 @@ export class GameRuntime {
   make_color_hsv(_h: number, _s: number, _v: number): number { throw new Error("gamemaker runtime: make_color_hsv is not implemented"); }
 
   // ---- String helpers ----
-  string_width(_str: number | string): number {
-    // Approximate — requires canvas font metrics for accuracy
-    const s = String(_str ?? "");
-    return s.length * 8;
-  }
-  string_height(_str: number | string): number {
-    // Approximate — requires canvas font metrics for accuracy
-    return 16;
-  }
+  string_width(_str: number | string): number { throw new Error("string_width: not yet implemented (requires font metrics)"); }
+  string_height(_str: number | string): number { throw new Error("string_height: not yet implemented (requires font metrics)"); }
   font_add(_name: string, _size: number, _bold: boolean, _italic: boolean, _first: number, _last: number): number { throw new Error("font_add: not yet implemented"); }
   font_get_name(font: number): string { throw new Error("gamemaker runtime: font_get_name requires the sprite/texture/font/room data that the frontend no longer emits"); }
   font_exists(font: number): boolean { throw new Error("gamemaker runtime: font_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
@@ -1894,17 +1890,14 @@ export class GameRuntime {
     }
     this._primVerts = [];
   }
-  draw_rectangle_color(x1: number, y1: number, x2: number, y2: number, c1: number, _c2: number, _c3: number, c4: number, outline: boolean): void {
+  draw_rectangle_color(x1: number, y1: number, x2: number, y2: number, c1: number, c2: number, c3: number, c4: number, outline: boolean): void {
     const ctx = this._gfx.ctx;
+    if (c1 !== c2 || c1 !== c3 || c1 !== c4) throw new Error("draw_rectangle_color: per-corner colour gradients are not implemented");
     if (outline) {
       ctx.strokeStyle = gmlColorToCss(c1);
       ctx.strokeRect(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
     } else {
-      // Linear gradient approximation from top-left (c1) to bottom-right (c4).
-      const g = ctx.createLinearGradient(x1, y1, x2, y2);
-      g.addColorStop(0, gmlColorToCss(c1));
-      g.addColorStop(1, gmlColorToCss(c4));
-      ctx.fillStyle = g;
+      ctx.fillStyle = gmlColorToCss(c1);
       ctx.fillRect(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
     }
   }
@@ -1959,7 +1952,7 @@ export class GameRuntime {
       if (inst instanceof cls) this._deactivatedInstances.add(inst);
     }
   }
-  instance_deactivate_layer(_layer: any): void { /* no-op: layer data not available */ }
+  instance_deactivate_layer(_layer: any): void { throw new Error("instance_deactivate_layer: not yet implemented"); }
   instance_deactivate_region(x1: number, y1: number, x2: number, y2: number, inside: boolean, notme: boolean = false): void {
     for (const inst of this.roomVariables) {
       if (notme && inst === this._self) continue;
@@ -1969,7 +1962,10 @@ export class GameRuntime {
   }
 
   // ---- Variable instance helpers ----
-  variable_instance_get(inst: any, name: string): any { return inst?.[name]; }
+  variable_instance_get(inst: any, name: string): any {
+    if (inst == null) throw new Error(`variable_instance_get: cannot read "${name}" from ${inst}`);
+    return inst[name];
+  }
   variable_instance_exists(inst: any, name: string): boolean { return inst != null && name in Object(inst); }
 
   // ---- Surface API (stubs — requires WebGL offscreen rendering) ----
@@ -1987,17 +1983,17 @@ export class GameRuntime {
     return this._surfaceIdStack[this._surfaceIdStack.length - 1] ?? -1;
   }
   application_surface_draw_enable(_enable: boolean): void {
-    /* no-op — the web runtime always draws the application surface automatically */
+    throw new Error("application_surface_draw_enable: not yet implemented");
   }
   application_surface_enable(_enable: boolean): void {
-    /* no-op — the web runtime always uses the application surface */
+    throw new Error("application_surface_enable: not yet implemented");
   }
 
   // ---- Misc ----
   show_error(str: string, _abort: boolean): void { throw new Error(`GML show_error: ${str}`); }
   show_debug_message(msg: any): void { console.log(msg); }
   event_user(n: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("event_user: no current instance");
     const method = (this._self as unknown as Record<string, unknown>)["user" + n];
     if (method && method !== noop) { const prev = this._self; (method as () => void).call(prev); this._self = prev; }
   }
@@ -2050,21 +2046,21 @@ export class GameRuntime {
   buffer_write(bufId: number, type: number, value: any): void {
     const buf = this._buffer(bufId);
     if (type === 14 || type === 15) {  // string types
-      const str = String(value ?? "");
-      const encoded = new TextEncoder().encode(str);
+      if (value == null) throw new Error(`buffer_write: cannot write ${value} as a string`);
+      const encoded = new TextEncoder().encode(String(value));
       const needed = buf.pos + encoded.length + (type === 14 ? 1 : 0);
       this._bufferGrow(buf, needed);
-      if (buf.pos + encoded.length > buf.data.length) return;
+      if (needed > buf.data.length) throw new Error(`buffer_write: string of ${encoded.length} bytes does not fit in fixed buffer ${bufId}`);
       buf.data.set(encoded, buf.pos);
       buf.pos += encoded.length;
-      if (type === 14 && buf.pos < buf.data.length) { buf.data[buf.pos++] = 0; }
+      if (type === 14) buf.data[buf.pos++] = 0;
       return;
     }
     const sz = bufferTypeSize(type);
-    if (sz === 0) return;
+    if (sz === 0) throw new Error(`buffer_write: unknown buffer type ${type}`);
     this._bufferAlignPos(buf, sz);
     this._bufferGrow(buf, buf.pos + sz);
-    if (buf.pos + sz > buf.data.length) return;  // fixed buffer full
+    if (buf.pos + sz > buf.data.length) throw new Error(`buffer_write: fixed buffer ${bufId} is full`);
     const view = new DataView(buf.data.buffer, buf.data.byteOffset, buf.data.byteLength);
     switch (type) {
       case 1:  view.setUint8(buf.pos, (value as number) & 0xFF); break;
@@ -2099,9 +2095,9 @@ export class GameRuntime {
       return str;
     }
     const sz = bufferTypeSize(type);
-    if (sz === 0) return 0;
+    if (sz === 0) throw new Error(`buffer_read: unknown buffer type ${type}`);
     this._bufferAlignPos(buf, sz);
-    if (buf.pos + sz > buf.data.length) return 0;
+    if (buf.pos + sz > buf.data.length) throw new Error(`buffer_read: read past end of buffer ${bufId}`);
     const view = new DataView(buf.data.buffer, buf.data.byteOffset, buf.data.byteLength);
     let result: any;
     switch (type) {
@@ -2115,7 +2111,7 @@ export class GameRuntime {
       case 8:  result = view.getFloat64(buf.pos, true); break;
       case 13: result = view.getUint8(buf.pos) !== 0; break;
       case 16: result = Number(view.getBigUint64(buf.pos, true)); break;
-      default: return 0;
+      default: throw new Error(`buffer_read: unknown buffer type ${type}`);
     }
     buf.pos += sz;
     // buffer_wrap (kind=2): wrap position circularly.
@@ -2159,9 +2155,11 @@ export class GameRuntime {
       sk: "slovak", uk: "ukrainian", bg: "bulgarian", el: "greek",
       th: "thai", vi: "vietnamese",
     };
-    return map[code] ?? "english";
+    const lang = map[code];
+    if (lang === undefined) throw new Error(`steam_current_game_language: no Steam language for "${code}"`);
+    return lang;
   }
-  steam_inventory_result_destroy(_result: number): void { /* no-op — Steam inventory not available in browser */ }
+  steam_inventory_result_destroy(_result: number): void { throw new Error("steam_inventory_result_destroy: not yet implemented"); }
   steam_ugc_get_item_install_info(_id: number, _arr: any): boolean { throw new Error("steam_ugc_get_item_install_info: not yet implemented"); }
   steam_ugc_get_subscribed_items(_arr: any): number { throw new Error("steam_ugc_get_subscribed_items: not yet implemented"); }
   steam_lobby_get_lobby_id(): number { throw new Error("steam_lobby_get_lobby_id: not yet implemented"); }
@@ -2186,7 +2184,8 @@ export class GameRuntime {
   steam_ugc_submit_item_update(_handle: number, _note: string): void { throw new Error("steam_ugc_submit_item_update: not yet implemented"); }
 
   // ---- More collision ----
-  collision_point(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean): any {
+  collision_point(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+    if (prec) throw new Error("collision_point: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
       if (bb && this._bboxContainsPoint(bb, x, y)) return inst;
@@ -2194,16 +2193,16 @@ export class GameRuntime {
     return -4;
   }
   collision_circle(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -1,
-    // TODO: prec=true should use pixel-precise sprite masks; currently always uses bounding box
-    _prec: boolean, notme: boolean): any {
+    prec: boolean, notme: boolean): any {
+    if (prec) throw new Error("collision_circle: precise (pixel mask) collision is not implemented");
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
       if (bb && this._bboxOverlapsCircle(bb, x, y, r)) return inst;
     }
     return -4;
   }
-  collision_ellipse(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean): any {
-    // Approximate with circle using average radius
+  collision_ellipse(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean): any {
+    if (prec) throw new Error("collision_ellipse: precise (pixel mask) collision is not implemented");
     const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
     const rx = Math.abs(x2 - x1) / 2, ry = Math.abs(y2 - y1) / 2;
     for (const inst of this._getCandidates(cls, notme)) {
@@ -2216,7 +2215,9 @@ export class GameRuntime {
     }
     return -4;
   }
-  collision_line_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean, list: number, _ordered: number | boolean = 0): number {
+  collision_line_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: number | boolean = 0): number {
+    if (prec) throw new Error("collision_line_list: precise (pixel mask) collision is not implemented");
+    if (ordered) throw new Error("collision_line_list: ordered results are not implemented");
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -2241,7 +2242,9 @@ export class GameRuntime {
     }
     return count;
   }
-  collision_rectangle_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean, list: number, _ordered: boolean = false): number {
+  collision_rectangle_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+    if (prec) throw new Error("collision_rectangle_list: precise (pixel mask) collision is not implemented");
+    if (ordered) throw new Error("collision_rectangle_list: ordered results are not implemented");
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -2252,7 +2255,7 @@ export class GameRuntime {
     return count;
   }
   distance_to_point(x: number, y: number): number {
-    if (!this._self) return 0;
+    if (!this._self) throw new Error("distance_to_point: no current instance");
     return Math.hypot(x - this._self.x, y - this._self.y);
   }
 
@@ -2282,27 +2285,18 @@ export class GameRuntime {
     else { ctx.fillStyle = css; ctx.fill(); }
   }
   draw_triangle_colour(x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, c1: number, c2: number, c3: number, outline: boolean): void {
+    if (c1 !== c2 || c1 !== c3) throw new Error("draw_triangle_colour: per-vertex colour gradients are not implemented");
     const ctx = this._gfx.ctx;
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.closePath();
     if (outline) {
       ctx.strokeStyle = gmlColorToCss(c1);
       ctx.stroke();
     } else {
-      // Canvas 2D has no per-vertex colors. Approximate: gradient from vertex 1 to midpoint of v2/v3.
-      // Average c2 and c3 channel-wise (GML colors are BGR packed integers).
-      const avgR = ((c2 & 0xff) + (c3 & 0xff)) >> 1;
-      const avgG = (((c2 >> 8) & 0xff) + ((c3 >> 8) & 0xff)) >> 1;
-      const avgB = (((c2 >> 16) & 0xff) + ((c3 >> 16) & 0xff)) >> 1;
-      const cAvg = avgR | (avgG << 8) | (avgB << 16);
-      const mx = (x2 + x3) / 2, my = (y2 + y3) / 2;
-      const g = ctx.createLinearGradient(x1, y1, mx, my);
-      g.addColorStop(0, gmlColorToCss(c1));
-      g.addColorStop(1, gmlColorToCss(cAvg));
-      ctx.fillStyle = g;
+      ctx.fillStyle = gmlColorToCss(c1);
       ctx.fill();
     }
   }
-  draw_set_circle_precision(_n: number): void { /* canvas uses native arcs */ }
+  draw_set_circle_precision(_n: number): void { throw new Error("draw_set_circle_precision: not yet implemented"); }
   draw_sprite_part_ext(spr: number, sub: number, left: number, top: number, w: number, h: number, x: number, y: number, xscale: number, yscale: number, _col: number, alpha: number): void { throw new Error("gamemaker runtime: draw_sprite_part_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_sprite_pos(spr: number, sub: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number, alpha: number): void { throw new Error("gamemaker runtime: draw_sprite_pos requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_sprite_tiled(spr: number, sub: number, x: number, y: number): void { throw new Error("gamemaker runtime: draw_sprite_tiled requires the sprite/texture/font/room data that the frontend no longer emits"); }
@@ -2352,7 +2346,7 @@ export class GameRuntime {
     m.clear();
     for (const [k, v] of Object.entries(obj)) m.set(k, v);
   }
-  ds_map_secure_load(_filename: string): number { return this.ds_map_create(); }
+  ds_map_secure_load(_filename: string): number { throw new Error("ds_map_secure_load: not yet implemented"); }
   ds_priority_clear(id: number): void { this._map(id).clear(); }
   ds_priority_delete_max(id: number): void {
     const m = this._map(id);
@@ -2400,11 +2394,11 @@ export class GameRuntime {
   }
   file_find_first(_mask: string, _attr: number): string { throw Error("file_find_first: not yet implemented"); /* no filesystem enumeration in browser */ }
   file_find_next(): string { throw Error("file_find_next: not yet implemented"); }
-  file_find_close(): void { /* no-op */ }
+  file_find_close(): void { throw new Error("file_find_close: not yet implemented"); }
 
   // ---- Directory ----
-  directory_create(_path: string): void { /* no-op: no filesystem access in browser */ }
-  directory_exists(_path: string): boolean { return false; /* no-op — no filesystem in browser; callers use this as a precondition guard */ }
+  directory_create(_path: string): void { throw new Error("directory_create: not yet implemented"); }
+  directory_exists(_path: string): boolean { throw new Error("directory_exists: not yet implemented"); }
 
 
   // ---- Buffer extras ----
@@ -2485,13 +2479,13 @@ export class GameRuntime {
       }
     }
   }
-  buffer_async_group_begin(_groupname: string): void { /* no-op — async buffer groups not needed in browser */ }
+  buffer_async_group_begin(_groupname: string): void { throw new Error("buffer_async_group_begin: not yet implemented"); }
   buffer_async_group_end(): number { throw Error("buffer_async_group_end: not yet implemented"); }
 
   // ---- Display extras ----
   display_get_gui_width(): number { return displayWidth(); }
   display_get_gui_height(): number { return displayHeight(); }
-  display_reset(_antialias: number, _vsync: boolean): void { /* no-op */ }
+  display_reset(_antialias: number, _vsync: boolean): void { throw new Error("display_reset: not yet implemented"); }
 
   // ---- Font extras ----
   font_add_sprite_ext(spr: number, str: string, _prop: boolean, sep: number): number { throw new Error("gamemaker runtime: font_add_sprite_ext requires the sprite/texture/font/room data that the frontend no longer emits"); }
@@ -2502,7 +2496,10 @@ export class GameRuntime {
   string_letters(str: string): string { return str.replace(/[^a-zA-Z]/g, ""); }
 
   // ---- Struct extras ----
-  struct_get(struct: any, name: string): any { return struct?.[name]; }
+  struct_get(struct: any, name: string): any {
+    if (struct == null) throw new Error(`struct_get: cannot read "${name}" from ${struct}`);
+    return struct[name];
+  }
   variable_get_hash(name: string): number {
     let h = this._varHashMap.get(name);
     if (h === undefined) {
@@ -2514,7 +2511,9 @@ export class GameRuntime {
   }
   struct_get_from_hash(struct: any, hash: number): any {
     const name = this._hashVarMap.get(hash);
-    return name != null && struct != null ? struct[name] : undefined;
+    if (name == null) throw new Error(`struct_get_from_hash: unknown variable hash ${hash}`);
+    if (struct == null) throw new Error(`struct_get_from_hash: cannot read "${name}" from ${struct}`);
+    return struct[name];
   }
 
   // ---- Surface extras ----
@@ -2525,13 +2524,13 @@ export class GameRuntime {
   }
 
   // ---- Tags / misc ----
-  tag_get_assets(_tag: string): any[] { return []; /* no tag data available */ }
-  url_get_domain(): string { return "localhost"; }
+  tag_get_assets(_tag: string): any[] { throw new Error("tag_get_assets: not yet implemented"); }
+  url_get_domain(): string { throw new Error("url_get_domain: not yet implemented"); }
   url_open_ext(url: string, _target: string): void { openUrl(url); }
 
   // ---- View extras ----
-  view_set_hport(_view: number, _h: number): void { /* no-op */ }
-  view_set_wport(_view: number, _w: number): void { /* no-op */ }
+  view_set_hport(_view: number, _h: number): void { throw new Error("view_set_hport: not yet implemented"); }
+  view_set_wport(_view: number, _w: number): void { throw new Error("view_set_wport: not yet implemented"); }
 
   // ---- Window extras ----
   window_set_caption(_caption: string): void { setWindowTitle(_caption); }
@@ -2541,7 +2540,9 @@ export class GameRuntime {
       4: "nesw-resize", 5: "ns-resize", 6: "nwse-resize", 7: "ew-resize",
       8: "n-resize", 9: "wait", 10: "grab", 11: "no-drop", 12: "col-resize", 13: "row-resize",
     };
-    this._gfx.canvas.style.cursor = map[cursor] ?? "default";
+    const css = map[cursor];
+    if (css === undefined) throw new Error(`window_set_cursor: unknown cursor ${cursor}`);
+    this._gfx.canvas.style.cursor = css;
   }
   window_set_fullscreen(enable: boolean): void {
     if (enable) { requestFullscreen(); }
@@ -2570,7 +2571,7 @@ export class GameRuntime {
   }
   steam_file_exists(_path: string): boolean { return fetchPersistence(this._persistence, this._steamCloudKey(_path)) !== null; }
   /** UDS (User Data System) is PS4-specific telemetry — no browser equivalent. */
-  psn_post_uds_event(_evtype: number, ..._args: any[]): void { /* no-op — PS4 telemetry, no browser equivalent */ }
+  psn_post_uds_event(_evtype: number, ..._args: any[]): void { throw new Error("psn_post_uds_event: not yet implemented"); }
 
   // ---- More file/buffer API ----
   file_text_open_write(path: string): number {
@@ -2595,7 +2596,7 @@ export class GameRuntime {
     }
     buf.pos = Math.max(0, Math.min(buf.pos, buf.data.length));
   }
-  buffer_async_group_option(_option: string, _value: any): void { /* no-op — async buffer groups not needed in browser */ }
+  buffer_async_group_option(_option: string, _value: any): void { throw new Error("buffer_async_group_option: not yet implemented"); }
 
   // ---- Array/struct GML internals ----
   // GMS2.3+ runtime sentinels.  As values they act as: null object = null,
@@ -2639,7 +2640,7 @@ export class GameRuntime {
   variable_instance_set(instance: any, name: string, value: any): void {
     if (instance != null) instance[name] = value;
   }
-  sprite_delete(_spr: number): void { /* no-op */ }
+  sprite_delete(_spr: number): void { throw new Error("sprite_delete: not yet implemented"); }
   surface_get_texture(_surf: number): number {
     // Returns a texture handle for use with draw_primitive_begin_texture.
     // In our 2D canvas model, texture primitives are not supported.
@@ -2650,23 +2651,23 @@ export class GameRuntime {
     if (inst === undefined) throw new Error("object_get_sprite: no instance of the object exists to read the sprite from");
     return inst.sprite_index;
   }
-  room_duplicate(_room: number): number { return _room; /* shallow alias — creating separate room instances not yet supported */ }
-  room_set_persistent(_room: number, _persistent: boolean): void { /* no-op: persistence state not tracked per-room */ }
+  room_duplicate(_room: number): number { throw new Error("room_duplicate: not yet implemented"); }
+  room_set_persistent(_room: number, _persistent: boolean): void { throw new Error("room_set_persistent: not yet implemented"); }
   event_perform(type: number, n: number): void {
     // type 10 = user event; type 7 = alarm — dispatch on _self if available
-    if (!this._self) return;
+    if (!this._self) throw new Error("event_perform: no current instance");
     if (type === 10) { const m = (this._self as unknown as Record<string, unknown>)["user" + n]; if (m && m !== noop) (m as () => void).call(this._self); }
     else if (type === 7) { const m = (this._self as unknown as Record<string, unknown>)["alarm" + n]; if (m && m !== noop) (m as () => void).call(this._self); }
   }
   event_inherited(): void {
     throw new Error("event_inherited: not yet implemented (should be rewritten to super call at compile time)");
   }
-  is_debug_overlay_open(): boolean { return false; }
+  is_debug_overlay_open(): boolean { throw new Error("is_debug_overlay_open: not yet implemented"); }
   path_exists(_path: number): boolean { throw new Error("path_exists: not yet implemented"); }
-  path_delete(_path: number): void { /* no-op */ }
-  layer_background_visible(_bg: number, _visible: boolean): void { /* no-op */ }
-  layer_sequence_create(_layer: any, _x: number, _y: number, _seq: number): number { return -1; }
-  layer_sequence_is_finished(_seq: number): boolean { return true; }
+  path_delete(_path: number): void { throw new Error("path_delete: not yet implemented"); }
+  layer_background_visible(_bg: number, _visible: boolean): void { throw new Error("layer_background_visible: not yet implemented"); }
+  layer_sequence_create(_layer: any, _x: number, _y: number, _seq: number): number { throw new Error("layer_sequence_create: not yet implemented"); }
+  layer_sequence_is_finished(_seq: number): boolean { throw new Error("layer_sequence_is_finished: not yet implemented"); }
   string_repeat(str: string, count: number): string { return str.repeat(count); }
 
   // ---- Gamepad API ----
@@ -2689,14 +2690,18 @@ export class GameRuntime {
   }
   gamepad_button_check(device: number, button: number): boolean { return deviceButtonPressed(this._platformInput, device, button); }
   gamepad_is_connected(device: number): boolean { return deviceConnected(this._platformInput, device); }
-  gamepad_set_vibration(_device: number, _left: number, _right: number): void { /* no-op */ }
+  gamepad_set_vibration(_device: number, _left: number, _right: number): void { throw new Error("gamepad_set_vibration: not yet implemented"); }
 
   // ---- Display ----
   display_get_width(): number { return displayWidth(); }
   display_get_height(): number { return displayHeight(); }
 
   // ---- JSON ----
-  json_stringify(val: any): string { return JSON.stringify(val) ?? "undefined"; }
+  json_stringify(val: any): string {
+    const out = JSON.stringify(val);
+    if (out === undefined) throw new Error("json_stringify: value is not serializable");
+    return out;
+  }
   json_parse(str: string): any { return JSON.parse(str); }
 
   // ---- More draw functions ----
@@ -2714,7 +2719,7 @@ export class GameRuntime {
       ctx.fillStyle = g; ctx.fill();
     }
   }
-  draw_path(_path: number, _x: number, _y: number, _absolute: boolean): void { /* no-op: path system not implemented */ }
+  draw_path(_path: number, _x: number, _y: number, _absolute: boolean): void { throw new Error("draw_path: not yet implemented"); }
 
   // ---- More buffer functions ----
   buffer_get_size(bufId: number): number {
@@ -2726,10 +2731,12 @@ export class GameRuntime {
   layer_get_x(_layer: any): number { throw new Error("layer_get_x: not yet implemented"); }
   layer_get_y(_layer: any): number { throw new Error("layer_get_y: not yet implemented"); }
   layer_depth(_layer: any, _depth?: number): number { throw new Error("layer_depth: not yet implemented"); }
-  layer_sequence_destroy(_seq: number): void { /* no-op */ }
+  layer_sequence_destroy(_seq: number): void { throw new Error("layer_sequence_destroy: not yet implemented"); }
 
   // ---- More collision ----
-  collision_ellipse_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean, list: number, _ordered: boolean = false): number {
+  collision_ellipse_list(x1: number, y1: number, x2: number, y2: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+    if (prec) throw new Error("collision_ellipse_list: precise (pixel mask) collision is not implemented");
+    if (ordered) throw new Error("collision_ellipse_list: ordered results are not implemented");
     const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
     const rx = Math.abs(x2 - x1) / 2, ry = Math.abs(y2 - y1) / 2;
     let count = 0;
@@ -2746,7 +2753,7 @@ export class GameRuntime {
 
   // ---- Instance change ----
   instance_change(cls: typeof GMLObject, performEvents: boolean): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("instance_change: no current instance");
     const NewClass = cls;
     const old = this._self;
     // Remove old instance and create new one at same position
@@ -2770,7 +2777,7 @@ export class GameRuntime {
   // ---- More Steam ----
   steam_init(): boolean { throw new Error("steam_init: not yet implemented"); }
   steam_initialised(): boolean { throw new Error("steam_initialised: not yet implemented"); }
-  steam_indicate_achievement_progress(_name: string, _cur: number, _max: number): void { /* no-op — progress display only */ }
+  steam_indicate_achievement_progress(_name: string, _cur: number, _max: number): void { throw new Error("steam_indicate_achievement_progress: not yet implemented"); }
   steam_get_user_steam_id(): number { throw new Error("steam_get_user_steam_id: not yet implemented"); }
   steam_get_persona_name(): string { throw new Error("steam_get_persona_name: not yet implemented"); }
   steam_set_achievement(_name: string): void {
@@ -2778,7 +2785,7 @@ export class GameRuntime {
     set.add(_name);
     this._steamAchSave(set);
   }
-  steam_request_global_achievement_percentages(): void { /* no-op */ }
+  steam_request_global_achievement_percentages(): void { throw new Error("steam_request_global_achievement_percentages: not yet implemented"); }
   steam_get_achievement(_name: string): boolean { return this._steamAchSet().has(_name); }
   steam_store_stats(): void { /* no-op — stats are already persisted to platform persistence immediately */ }
   steam_set_stat_int(_name: string, _val: number): void { storePersistence(this._persistence, this._steamStatKey(_name), new TextEncoder().encode(String(Math.trunc(_val)))); }
@@ -2787,8 +2794,8 @@ export class GameRuntime {
   steam_ugc_create_query_user(_account_id: number, _list_type: number, _matching_type: number, _sort_order: number, _creator_app_id?: number, _consumer_app_id?: number, _page?: number): number { throw new Error("steam_ugc_create_query_user: not yet implemented"); }
 
   // ---- Misc ----
-  show_message_async(_str: string): void { console.log("GML show_message_async:", _str); }
-  sprite_get_name(_spr: number): string { return `sprite_${_spr}`; }
+  show_message_async(_str: string): void { throw new Error("show_message_async: not yet implemented"); }
+  sprite_get_name(_spr: number): string { throw new Error("sprite_get_name: not yet implemented"); }
   room_exists(_room: number): boolean { return _room >= 0 && _room < this._roomInstances.length; }
   string_byte_at(_str: string, _n: number): number { throw new Error("gamemaker runtime: string_byte_at is not implemented"); }
 
@@ -2805,7 +2812,9 @@ export class GameRuntime {
     if (sx1 >= dx1 && sx2 <= dx2 && sy1 >= dy1 && sy2 <= dy2) return 2;
     return 1;
   }
-  collision_circle_list(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean, notme: boolean, list: number, _ordered: boolean = false): number {
+  collision_circle_list(x: number, y: number, r: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean, notme: boolean, list: number, ordered: boolean = false): number {
+    if (prec) throw new Error("collision_circle_list: precise (pixel mask) collision is not implemented");
+    if (ordered) throw new Error("collision_circle_list: ordered results are not implemented");
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
       const bb = this._getBBox(inst);
@@ -2856,7 +2865,7 @@ export class GameRuntime {
   }
 
   // ---- More string ----
-  string_width_ext(_str: string, _sep: number, _w: number): number { return _str.length * 8; }
+  string_width_ext(_str: string, _sep: number, _w: number): number { throw new Error("string_width_ext: not yet implemented (requires font metrics)"); }
 
 
   // ---- Clipboard ----
@@ -2871,30 +2880,34 @@ export class GameRuntime {
   // ---- Window extras ----
   window_mouse_get_x(): number { return this.mouse_x(); }
   window_mouse_get_y(): number { return this.mouse_y(); }
-  window_mouse_set(_x: number, _y: number): void { /* no-op: browser disallows programmatic cursor movement */ }
+  window_mouse_set(_x: number, _y: number): void { throw new Error("window_mouse_set: not yet implemented"); }
   window_get_x(): number { return window.screenX; }
   window_get_y(): number { return window.screenY; }
-  window_set_size(_w: number, _h: number): void { /* no-op */ }
-  window_set_position(_x: number, _y: number): void { /* no-op */ }
+  window_set_size(_w: number, _h: number): void { throw new Error("window_set_size: not yet implemented"); }
+  window_set_position(_x: number, _y: number): void { throw new Error("window_set_position: not yet implemented"); }
 
   // ---- View helpers ----
-  view_set_visible(_view: number, _vis: boolean): void { /* no-op */ }
+  view_set_visible(_view: number, _vis: boolean): void { throw new Error("view_set_visible: not yet implemented"); }
   view_get_camera(view: number): number { return view; }
-  view_set_camera(_view: number, _cam: number): void { /* no-op */ }
-  view_set_surface_id(_view: number, _surface: number): void { /* no-op */ }
+  view_set_camera(_view: number, _cam: number): void { throw new Error("view_set_camera: not yet implemented"); }
+  view_set_surface_id(_view: number, _surface: number): void { throw new Error("view_set_surface_id: not yet implemented"); }
 
   // ---- Display extras ----
-  display_set_gui_maximize(_xscale: number, _yscale: number, _xoffset: number, _yoffset: number): void { /* no-op */ }
-  display_set_gui_size(_w: number, _h: number): void { /* no-op */ }
+  display_set_gui_maximize(_xscale: number, _yscale: number, _xoffset: number, _yoffset: number): void { throw new Error("display_set_gui_maximize: not yet implemented"); }
+  display_set_gui_size(_w: number, _h: number): void { throw new Error("display_set_gui_size: not yet implemented"); }
 
   // ---- Room extras ----
-  room_get_name(room: number): string { return `room_${room}`; }
+  room_get_name(room: number): string { throw new Error("room_get_name: not yet implemented"); }
 
   // ---- Font extras ----
   font_get_size(font: number): number { throw new Error("gamemaker runtime: font_get_size requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- JSON legacy names ----
-  json_encode(val: any): string { return JSON.stringify(val) ?? "undefined"; }
+  json_encode(val: any): string {
+    const out = JSON.stringify(val);
+    if (out === undefined) throw new Error("json_encode: value is not serializable");
+    return out;
+  }
   json_decode(str: string): any { return JSON.parse(str); }
 
   // ---- Game lifecycle ----
@@ -2963,7 +2976,7 @@ export class GameRuntime {
   layer_exists(_layer: any): boolean { throw new Error("layer_exists: not yet implemented"); }
   layer_vspeed(_layer: any, _speed?: number): any { if (_speed !== undefined) return; throw new Error("layer_vspeed: not yet implemented"); }
   layer_background_sprite(_bg: number, _spr?: number): any { if (_spr !== undefined) return; throw new Error("layer_background_sprite: not yet implemented"); }
-  layer_background_index(_bg: number, _sprite: number): void { /* no-op */ }
+  layer_background_index(_bg: number, _sprite: number): void { throw new Error("layer_background_index: not yet implemented"); }
   layer_background_get_index(bg: number): number { return this._layerBackground(bg); }
 
   // ---- GPU extras ----
@@ -2974,8 +2987,8 @@ export class GameRuntime {
   texture_set_interpolation(enable: boolean): void {
     this._gfx.ctx.imageSmoothingEnabled = enable;
   }
-  texture_set_stage(_stage: number, _tex: number): void { /* no-op: 2D canvas has no texture stages */ }
-  texture_is_ready(_tex: number | string): boolean { return true; }
+  texture_set_stage(_stage: number, _tex: number): void { throw new Error("texture_set_stage: not yet implemented"); }
+  texture_is_ready(_tex: number | string): boolean { throw new Error("texture_is_ready: not yet implemented"); }
   texture_get_texel_height(tex: number): number { throw new Error("gamemaker runtime: texture_get_texel_height requires the sprite/texture/font/room data that the frontend no longer emits"); }
   texture_get_texel_width(tex: number): number { throw new Error("gamemaker runtime: texture_get_texel_width requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
@@ -2995,7 +3008,7 @@ export class GameRuntime {
   vertex_format_add_texcoord(): void    { this._vfmtBuilding.push({ kind: 'texcoord', size: 2 }); }
   vertex_format_add_colour(): void      { this._vfmtBuilding.push({ kind: 'colour',   size: 4 }); }
   vertex_format_add_color(): void       { this.vertex_format_add_colour(); }
-  vertex_format_add_custom(_type: number, _usage: number): void { /* custom attrs not mapped to shader attribs */ }
+  vertex_format_add_custom(_type: number, _usage: number): void { throw new Error("vertex_format_add_custom: not yet implemented"); }
   vertex_format_delete(fmt: number): void { this._vertexFmts.delete(fmt); }
 
   // ---- Vertex buffer API ----
@@ -3043,13 +3056,12 @@ export class GameRuntime {
         pos2: 0, pos3: 0, normal: 1, texcoord: 2, colour: 3,
       };
       const prog = this._shaderCache.get(this._activeShader);
+      if (!prog) throw new Error(`vertex_submit: active shader ${this._activeShader} is not compiled`);
       for (const attr of fmt.attrs) {
         const locIdx = attrNames[attr.kind];
         if (locIdx === undefined) throw new Error(`vertex_submit: unknown vertex attribute kind "${attr.kind}"`);
-        if (prog) {
-          gl.enableVertexAttribArray(locIdx);
-          gl.vertexAttribPointer(locIdx, attr.size, gl.FLOAT, false, stride, offset);
-        }
+        gl.enableVertexAttribArray(locIdx);
+        gl.vertexAttribPointer(locIdx, attr.size, gl.FLOAT, false, stride, offset);
         offset += attr.size * 4;
       }
       gl.drawArrays(glPrim, 0, b.count);
@@ -3103,7 +3115,7 @@ export class GameRuntime {
     const v = document.createElement("video");
     v.src = path; v.style.display = "none";
     v.autoplay = true; v.preload = "auto";
-    document.body?.appendChild(v);
+    document.body.appendChild(v);
     this._video = v;
   }
   video_close(): void {
@@ -3111,7 +3123,8 @@ export class GameRuntime {
     this._video.pause(); this._video.remove(); this._video = null;
   }
   video_draw(): any[] {
-    const v = this._video; if (!v || v.readyState < 2) return [0, -1, -1];
+    const v = this._requireVideo("video_draw");
+    if (v.readyState < 2) return [0, -1, -1];
     const ctx = this._gfx.ctx;
     ctx.drawImage(v, 0, 0, ctx.canvas.width, ctx.canvas.height);
     return [1, -1, -1]; // [status, surface, chroma_surface]
@@ -3163,8 +3176,8 @@ export class GameRuntime {
     if (Number.isNaN(v)) throw new Error(`get_integer: "${r}" is not an integer`);
     return v;
   }
-  get_integer_async(_message: string, _default: number): number { return _default; }
-  show_message(_str: string): void { console.log("GML show_message:", _str); }
+  get_integer_async(_message: string, _default: number): number { throw new Error("get_integer_async: not yet implemented"); }
+  show_message(_str: string): void { throw new Error("show_message: not yet implemented"); }
 
   // ---- More buffer ----
   buffer_peek(bufId: number, offset: number, type: number): any {
@@ -3214,15 +3227,15 @@ export class GameRuntime {
   steam_get_local_file_change_count(): number { throw new Error("steam_get_local_file_change_count: not yet implemented"); }
   steam_available_languages(): string { return this.steam_current_game_language(); }
   steam_inventory_get_all_items(_arr?: any): number { throw new Error("steam_inventory_get_all_items: not yet implemented"); }
-  steam_get_quota_total(): number { return 104857600; /* 100 MB typical Steam Cloud quota */ }
+  steam_get_quota_total(): number { throw new Error("steam_get_quota_total: not yet implemented"); }
   steam_get_global_stat_history_real(_name: string, _days?: number): number { throw new Error("steam_get_global_stat_history_real: not yet implemented"); }
   steam_file_read(_path: string): string { const d = fetchPersistence(this._persistence, this._steamCloudKey(_path)); return d ? new TextDecoder().decode(d) : ""; }
   steam_set_rich_presence(_key: string, _val: string): void { throw new Error("steam_set_rich_presence: not yet implemented"); }
   steam_user_get_auth_session_ticket(_arr?: any): number { throw new Error("steam_user_get_auth_session_ticket: not yet implemented"); }
 
   // ---- PS5 stubs ----
-  ps5_gamepad_set_vibration_mode(_port: number, _mode: number): void { /* no-op */ }
-  ps5_gamepad_set_trigger_effect_vibration(_port: number, _trigger: number, _start: number, _end: number, _str: number): void { /* no-op */ }
+  ps5_gamepad_set_vibration_mode(_port: number, _mode: number): void { throw new Error("ps5_gamepad_set_vibration_mode: not yet implemented"); }
+  ps5_gamepad_set_trigger_effect_vibration(_port: number, _trigger: number, _start: number, _end: number, _str: number): void { throw new Error("ps5_gamepad_set_trigger_effect_vibration: not yet implemented"); }
 
   // ---- pass (no-op — used in some GML contexts) ----
   pass(): void { /* no-op: GMS2.3+ no-op statement */ }
@@ -3241,7 +3254,7 @@ export class GameRuntime {
   steam_ugc_set_item_preview(_handle: number, _path: string): void { throw new Error("steam_ugc_set_item_preview: not yet implemented"); }
   steam_ugc_set_item_title(_handle: number, _title: string): void { throw new Error("steam_ugc_set_item_title: not yet implemented"); }
   steam_ugc_set_item_visibility(_handle: number, _vis: number): void { throw new Error("steam_ugc_set_item_visibility: not yet implemented"); }
-  steam_stats_ready(): boolean { return true; }
+  steam_stats_ready(): boolean { throw new Error("steam_stats_ready: not yet implemented"); }
   steam_send_screenshot(_path?: string, _w?: number, _h?: number): void { throw new Error("steam_send_screenshot: not yet implemented"); }
   steam_request_global_stats(_days: number): void { throw new Error("steam_request_global_stats: not yet implemented"); }
   steam_reset_all_stats_achievements(_also_achievements?: boolean): void {
@@ -3267,11 +3280,12 @@ export class GameRuntime {
   steam_is_user_logged_on(): boolean { throw new Error("steam_is_user_logged_on: not yet implemented"); }
   steam_is_screenshot_requested(): boolean { throw new Error("steam_is_screenshot_requested: not yet implemented"); }
   steam_is_overlay_enabled(): boolean { throw new Error("steam_is_overlay_enabled: not yet implemented"); }
-  steam_get_quota_free(): number { return 104857600; }
+  steam_get_quota_free(): number { throw new Error("steam_get_quota_free: not yet implemented"); }
   steam_get_number_of_current_players(): void { throw new Error("steam_get_number_of_current_players: not yet implemented"); }
   steam_get_app_ownership_ticket_data(_appId: number): string { throw new Error("steam_get_app_ownership_ticket_data: not yet implemented"); }
   steam_file_read_buffer(path: string): number {
-    const data = fetchPersistence(this._persistence, this._steamCloudKey(path)); if (!data) return -1;
+    const data = fetchPersistence(this._persistence, this._steamCloudKey(path));
+    if (!data) throw new Error(`steam_file_read_buffer: no cloud file "${path}"`);
     const id = this.buffer_create(data.length, 0, 1);
     const b = this._buffer(id);
     b.data.set(data, 0);
@@ -3287,8 +3301,8 @@ export class GameRuntime {
   steam_music_set_volume(_vol: number): number { throw new Error("steam_music_set_volume: not yet implemented"); }
   steam_music_is_playing(): boolean { throw new Error("steam_music_is_playing: not yet implemented"); }
   steam_user_cancel_auth_ticket(_ticket: number): void { throw new Error("steam_user_cancel_auth_ticket: not yet implemented"); }
-  steam_user_installed_dlc(_appId: number): boolean { return true; /* assume all DLC available when running from extracted files */ }
-  steam_user_owns_dlc(_appId: number): boolean { return true; }
+  steam_user_installed_dlc(_appId: number): boolean { throw new Error("steam_user_installed_dlc: not yet implemented"); }
+  steam_user_owns_dlc(_appId: number): boolean { throw new Error("steam_user_owns_dlc: not yet implemented"); }
   steam_user_request_encrypted_app_ticket(_extra: any): void { throw new Error("steam_user_request_encrypted_app_ticket: not yet implemented"); }
   steam_utils_get_server_real_time(): number { return Math.floor(currentWallTimeMs() / 1000); }
   steam_utils_is_steam_running_on_steam_deck(): boolean { throw new Error("steam_utils_is_steam_running_on_steam_deck: not yet implemented"); }
@@ -3318,12 +3332,12 @@ export class GameRuntime {
   }
 
   // ---- Game speed ----
-  game_get_speed(_type: number): number { return this.room_speed; }
+  game_get_speed(_type: number): number { throw new Error("game_get_speed: not yet implemented"); }
 
   // ---- Layer extras ----
   layer_get_depth(_layer: any): number { throw new Error("layer_get_depth: not yet implemented"); }
   layer_get_visible(_layer: any): boolean { throw new Error("layer_get_visible: not yet implemented"); }
-  layer_set_visible(_layer: any, _visible: boolean): void { /* no-op */ }
+  layer_set_visible(_layer: any, _visible: boolean): void { throw new Error("layer_set_visible: not yet implemented"); }
   layer_x(_layer: any, _x?: number): any { if (_x !== undefined) return; throw new Error("layer_x: not yet implemented"); }
   layer_y(_layer: any, _y?: number): any { if (_y !== undefined) return; throw new Error("layer_y: not yet implemented"); }
 
@@ -3343,7 +3357,7 @@ export class GameRuntime {
       if (inRegion === inside) this._deactivatedInstances.delete(inst);
     }
   }
-  instance_activate_layer(_layer: any): void { /* no-op: layer data not available */ }
+  instance_activate_layer(_layer: any): void { throw new Error("instance_activate_layer: not yet implemented"); }
   instance_furthest<T extends GMLObject>(x: number, y: number, cls: new() => T): T | null {
     let best: T | null = null, bestDist = -1;
     for (const inst of this.roomVariables) {
@@ -3380,8 +3394,8 @@ export class GameRuntime {
   room_instance_clear(room: number): void { throw new Error("gamemaker runtime: room_instance_clear requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- GPU extras ----
-  gpu_set_blendmode_ext_sepalpha(src: number, dest: number, _srcA: number, _destA: number): void {
-    // Canvas 2D cannot separate alpha blend modes; approximate with the color channels
+  gpu_set_blendmode_ext_sepalpha(src: number, dest: number, srcA: number, destA: number): void {
+    if (srcA !== src || destA !== dest) throw new Error("gpu_set_blendmode_ext_sepalpha: separate alpha blend factors are not implemented");
     this.gpu_set_blendmode_ext(src, dest);
   }
   draw_set_blend_mode(mode: number): void { this.gpu_set_blendmode(mode); }
@@ -3391,7 +3405,7 @@ export class GameRuntime {
   gamepad_get_description(device: number): string { return deviceDescription(this._platformInput, device); }
   gamepad_is_supported(): boolean { return "getGamepads" in navigator; }
   gamepad_set_axis_deadzone(device: number, deadzone: number): void { this._gamepadDeadzones.set(device, deadzone); }
-  gamepad_set_color(_device: number, _col: number): void { /* no-op */ }
+  gamepad_set_color(_device: number, _col: number): void { throw new Error("gamepad_set_color: not yet implemented"); }
 
   // ---- GC extras ----
   gc_enable(_enable: boolean): void { /* no-op */ }
@@ -3413,12 +3427,12 @@ export class GameRuntime {
       x, y, z, 1,
     ];
   }
-  matrix_set(_type: number, _matrix: any[]): void { /* no-op in 2D canvas mode */ }
+  matrix_set(_type: number, _matrix: any[]): void { throw new Error("matrix_set: not yet implemented"); }
 
   // ---- Xbox One (platform stubs) ----
-  xboxone_fire_event(_event: string, _uid: string, _data: string, _extra0?: any, _extra1?: any): void { /* no-op — Xbox not available in browser */ }
-  xboxone_user_for_pad(_pad: number): number { return -1; /* no-op — Xbox not available in browser */ }
-  xboxone_user_id_for_user(_user: number): string { return ""; /* no-op — Xbox not available in browser */ }
+  xboxone_fire_event(_event: string, _uid: string, _data: string, _extra0?: any, _extra1?: any): void { throw new Error("xboxone_fire_event: not yet implemented"); }
+  xboxone_user_for_pad(_pad: number): number { throw new Error("xboxone_user_for_pad: not yet implemented"); }
+  xboxone_user_id_for_user(_user: number): string { throw new Error("xboxone_user_id_for_user: not yet implemented"); }
 
   // ---- MP grid (A* pathfinding) ----
   mp_grid_create(left: number, top: number, hcells: number, vcells: number, cellw: number, cellh: number): number {
@@ -3435,7 +3449,8 @@ export class GameRuntime {
     const cy2 = Math.min(g.vcells - 1, Math.floor((y2 - g.top) / g.cellh));
     for (let cy = cy1; cy <= cy2; cy++) for (let cx = cx1; cx <= cx2; cx++) g.blocked[cy * g.hcells + cx] = 1;
   }
-  mp_grid_add_instances(id: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean): void {
+  mp_grid_add_instances(id: number, cls: typeof GMLObject | GMLObject | -1, prec: boolean): void {
+    if (prec) throw new Error("mp_grid_add_instances: precise (pixel mask) collision is not implemented");
     const g = this._need(this._mpGrids, "mpGrids", id);
     for (const inst of this._getCandidates(cls, false)) {
       const bb = this._getBBox(inst); if (!bb) continue;
@@ -3538,18 +3553,18 @@ export class GameRuntime {
     for (let i = 1; i < p.points.length; i++) len += Math.hypot(p.points[i]!.x - p.points[i-1]!.x, p.points[i]!.y - p.points[i-1]!.y);
     return len;
   }
-  path_start(_path: number, _speed: number, _end: number, _abs: boolean): void { /* no-op: path following not yet implemented */ }
+  path_start(_path: number, _speed: number, _end: number, _abs: boolean): void { throw new Error("path_start: not yet implemented"); }
 
   // ---- Debug ----
   show_debug_log(_str: string): void { console.debug("GML debug:", _str); }
-  show_debug_overlay(_enable: boolean): void { /* no-op */ }
+  show_debug_overlay(_enable: boolean): void { throw new Error("show_debug_overlay: not yet implemented"); }
 
   // ---- More async ----
   get_string(message: string, defaultVal: string): string { const r = prompt(message, defaultVal); return r ?? defaultVal; }
-  get_string_async(_message: string, _default: string): string { return _default; }
+  get_string_async(_message: string, _default: string): string { throw new Error("get_string_async: not yet implemented"); }
 
   // ---- Video extras ----
-  video_get_format(): number { return this._video ? 1 : 0; }
+  video_get_format(): number { throw new Error("video_get_format: not yet implemented"); }
 
   // ---- PSN — mapped to browser equivalents ----
   // Trophy state is stored under __psn_trophy_<gameName> (distinct from __gml_fs_ ini saves).
@@ -3557,10 +3572,10 @@ export class GameRuntime {
   // Communication restrictions and commerce dialogs have no browser equivalent.
 
   /** Load trophy unlock state from storage into the in-memory set. */
-  psn_init_np_libs(_titleId: string, _titleSecret: string, _passphrase: string): void { /* no-op — PSN not available in browser */ }
-  psn_setup_trophies(): number { return 0; /* no-op — PSN not available in browser; trophy init via psn_init_trophy */ }
-  psn_check_np_availability(_pad: number, _refresh: number): boolean { return false; /* no-op — PSN not available in browser */ }
-  psn_name_for_pad(_pad: number): string { return ""; /* no-op — PSN not available in browser */ }
+  psn_init_np_libs(_titleId: string, _titleSecret: string, _passphrase: string): void { throw new Error("psn_init_np_libs: not yet implemented"); }
+  psn_setup_trophies(): number { throw new Error("psn_setup_trophies: not yet implemented"); }
+  psn_check_np_availability(_pad: number, _refresh: number): boolean { throw new Error("psn_check_np_availability: not yet implemented"); }
+  psn_name_for_pad(_pad: number): string { throw new Error("psn_name_for_pad: not yet implemented"); }
   psn_init_trophy(_pad_index: number, _count?: number): void {
     const gameName = this._storage.gameName;
     const raw = fetchPersistence(this._persistence, "__psn_trophy_" + gameName);
@@ -3586,17 +3601,17 @@ export class GameRuntime {
 
   /** Process pending PSN async callbacks. All our PSN ops are synchronous, so this is a no-op. */
   psn_tick(): void { /* no-op — all PSN operations are synchronous in browser */ }
-  psn_tick_error_dialog(): void { /* no-op — no PSN errors in browser */ }
-  psn_np_commerce_dialog_tick(): void { /* no-op — PSN commerce not available in browser */ }
+  psn_tick_error_dialog(): void { throw new Error("psn_tick_error_dialog: not yet implemented"); }
+  psn_np_commerce_dialog_tick(): void { throw new Error("psn_np_commerce_dialog_tick: not yet implemented"); }
 
   /**
    * Request a cloud backup of save data. localStorage is already persistent,
    * so this is a no-op in the browser (data is not lost between sessions).
    */
-  psn_save_data_backup(_slot?: any, _id?: any): void { /* no-op — localStorage is already persistent */ }
+  psn_save_data_backup(_slot?: any, _id?: any): void { throw new Error("psn_save_data_backup: not yet implemented"); }
 
   /** Return communication restriction status. 0 = unrestricted (no PSN parental controls in browser). */
-  psn_communication_restriction_status(_pad_index?: number): number { return 0; }
+  psn_communication_restriction_status(_pad_index?: number): number { throw new Error("psn_communication_restriction_status: not yet implemented"); }
   // ---- Steam Cloud VFS helpers ----
   private _steamCloudKey(path: string): string {
     return "__steam_cloud_" + this._storage.gameName + "_" + path;
@@ -3681,7 +3696,7 @@ export class GameRuntime {
   // ---- Instance position/collision with DS list ----
 
   instance_place_list(x: number, y: number, cls: typeof GMLObject | GMLObject | -1, list: number, notme: boolean): number {
-    if (!this._self) return 0;
+    if (!this._self) throw new Error("instance_place_list: no current instance");
     const selfBB = this._getBBox(this._self, x, y); if (!selfBB) return 0;
     let count = 0;
     for (const inst of this._getCandidates(cls, notme)) {
@@ -3756,7 +3771,7 @@ export class GameRuntime {
     const dt = Math.min((now - this._lastFrameTime) / 1000, 0.1);
     this._lastFrameTime = now;
 
-    const stepInterval = 1 / (this.room_speed || 60);
+    const stepInterval = 1 / this.room_speed;
     this._stepAccumulator += dt;
 
     const start = currentTimeMs();
@@ -3787,7 +3802,7 @@ export class GameRuntime {
 
   // ---- Motion built-ins ----
   move_towards_point(x: number, y: number, sp: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("move_towards_point: no current instance");
     const self = this._self;
     const dx = x - self.x, dy = y - self.y;
     const dist = Math.sqrt(dx * dx + dy * dy);
@@ -3797,7 +3812,7 @@ export class GameRuntime {
     }
   }
   motion_set(dir: number, speed: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("motion_set: no current instance");
     this._self.direction = dir;
     this._self.speed = speed;
   }
@@ -3823,7 +3838,7 @@ export class GameRuntime {
     throw Error("move_outside_solid: not yet implemented");
   }
   move_snap(_hsnap: number, _vsnap: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("move_snap: no current instance");
     this._self.x = Math.round(this._self.x / _hsnap) * _hsnap;
     this._self.y = Math.round(this._self.y / _vsnap) * _vsnap;
   }
@@ -3838,7 +3853,7 @@ export class GameRuntime {
 
   // ---- Tile management ----
   tile_layer_shift(_layer: number, _x: number, _y: number): void {
-    /* no-op: tile layer shifting not supported in Canvas 2D renderer */
+    throw new Error("tile_layer_shift: not yet implemented");
   }
 
   // ---- Date/time ----
@@ -3864,7 +3879,7 @@ export class GameRuntime {
     if (this._self) this.instance_destroy(this._self);
   }
   action_move_to(_x: number, _y: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("action_move_to: no current instance");
     this._self.x = _x;
     this._self.y = _y;
   }
@@ -3881,7 +3896,7 @@ export class GameRuntime {
     if (this._self) this._self.vspeed = vspeed;
   }
   action_set_gravity(dir: number, amount: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("action_set_gravity: no current instance");
     this._self.gravity_direction = dir;
     this._self.gravity = amount;
   }
@@ -3889,7 +3904,7 @@ export class GameRuntime {
     if (this._self) this._self.friction = amount;
   }
   action_move_start(): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("action_move_start: no current instance");
     this._self.x = this._self.xstart;
     this._self.y = this._self.ystart;
   }
@@ -3932,7 +3947,7 @@ export class GameRuntime {
     }
   }
   action_set_alarm(steps: number, alarm: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("action_set_alarm: no current instance");
     (this._self as unknown as Record<string, unknown>)["alarm" + alarm] = steps;
   }
   action_execute_script(script_id: number, ...args: any[]): any {
@@ -3945,13 +3960,13 @@ export class GameRuntime {
     this.room_goto_previous();
   }
   action_sleep(_ms: number): void {
-    /* no-op: blocking sleep not possible in browser event loop */
+    throw new Error("action_sleep: not yet implemented");
   }
   action_message(_msg: string): void {
-    console.log(_msg);
+    throw new Error("action_message: not yet implemented");
   }
   action_sprite_set(sprite: number, subimg: number, speed: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("action_sprite_set: no current instance");
     this._self.sprite_index = sprite;
     this._self.image_index = subimg;
     this._self.image_speed = speed;
@@ -3983,7 +3998,7 @@ export class GameRuntime {
     throw Error("place_empty: not yet implemented");
   }
   place_snapped(_hsnap: number, _vsnap: number): boolean {
-    if (!this._self) return false;
+    if (!this._self) throw new Error("place_snapped: no current instance");
     return this._self.x % _hsnap === 0 && this._self.y % _vsnap === 0;
   }
 
@@ -4001,12 +4016,12 @@ export class GameRuntime {
     throw Error("mp_potential_step_object: not yet implemented");
   }
   mp_potential_settings(_maxrot: number, _rotstep: number, _ahead: number, _onspot: boolean): void {
-    /* no-op: potential field settings not yet supported */
+    throw new Error("mp_potential_settings: not yet implemented");
   }
 
   // ---- Legacy D&D actions (batch 2) ----
   action_set_relative(_relative: boolean): void {
-    /* no-op: relative mode flag not tracked */
+    throw new Error("action_set_relative: not yet implemented");
   }
   action_move(_dir: string, _speed: number): void {
     throw Error("action_move: not yet implemented");
@@ -4032,19 +4047,19 @@ export class GameRuntime {
 
   // ---- Draw extras (batch 2) ----
   draw_background(_bg: number, _x: number, _y: number): void {
-    /* no-op: background drawing not supported in Canvas 2D renderer */
+    throw new Error("draw_background: not yet implemented");
   }
   draw_background_ext(_bg: number, _x: number, _y: number, _xscale: number, _yscale: number, _rot: number, _col: number, _alpha: number): void {
-    /* no-op */
+    throw new Error("draw_background_ext: not yet implemented");
   }
   draw_background_part_ext(_bg: number, _left: number, _top: number, _w: number, _h: number, _x: number, _y: number, _xscale: number, _yscale: number, _col: number, _alpha: number): void {
-    /* no-op */
+    throw new Error("draw_background_part_ext: not yet implemented");
   }
   draw_background_tiled(_bg: number, _x: number, _y: number): void {
-    /* no-op */
+    throw new Error("draw_background_tiled: not yet implemented");
   }
   draw_background_stretched(_bg: number, _x: number, _y: number, _w: number, _h: number): void {
-    /* no-op */
+    throw new Error("draw_background_stretched: not yet implemented");
   }
   draw_line_width_color(x1: number, y1: number, x2: number, y2: number, _w: number, _c1: number, _c2: number): void {
     const ctx = this._gfx.ctx;
@@ -4056,13 +4071,13 @@ export class GameRuntime {
     ctx.stroke();
   }
   draw_enable_alphablend(_enable: boolean): void {
-    /* no-op: alpha blending always enabled in Canvas 2D */
+    throw new Error("draw_enable_alphablend: not yet implemented");
   }
   background_get_width(_bg: number): number { throw new Error("background_get_width: not yet implemented"); }
   background_get_height(_bg: number): number { throw new Error("background_get_height: not yet implemented"); }
 
   // ---- Joystick API (legacy) ----
-  joystick_buttons(_id: number): number { return 0; }
+  joystick_buttons(_id: number): number { throw new Error("joystick_buttons: not yet implemented"); }
   joystick_check_button(_id: number, _btn: number): boolean { throw new Error("joystick_check_button: not yet implemented"); }
   joystick_xpos(_id: number): number { throw new Error("joystick_xpos: not yet implemented"); }
   joystick_ypos(_id: number): number { throw new Error("joystick_ypos: not yet implemented"); }
@@ -4080,16 +4095,16 @@ export class GameRuntime {
   }
 
   // ---- Tile API (legacy GMS1) ----
-  tile_layer_hide(_layer: number): void { /* no-op */ }
+  tile_layer_hide(_layer: number): void { throw new Error("tile_layer_hide: not yet implemented"); }
   tile_layer_find(_depth: number, _x: number, _y: number): number { throw new Error("tile_layer_find: not yet implemented"); }
-  tile_layer_delete(_layer: number): void { /* no-op */ }
-  tile_layer_depth(_layer: number, _depth: number): void { /* no-op */ }
-  tile_set_position(_tile: number, _x: number, _y: number): void { /* no-op */ }
-  tile_set_scale(_tile: number, _xscale: number, _yscale: number): void { /* no-op */ }
+  tile_layer_delete(_layer: number): void { throw new Error("tile_layer_delete: not yet implemented"); }
+  tile_layer_depth(_layer: number, _depth: number): void { throw new Error("tile_layer_depth: not yet implemented"); }
+  tile_set_position(_tile: number, _x: number, _y: number): void { throw new Error("tile_set_position: not yet implemented"); }
+  tile_set_scale(_tile: number, _xscale: number, _yscale: number): void { throw new Error("tile_set_scale: not yet implemented"); }
   tile_get_x(_tile: number): number { throw new Error("tile_get_x: not yet implemented"); }
   tile_get_y(_tile: number): number { throw new Error("tile_get_y: not yet implemented"); }
   tile_exists(_tile: number): boolean { throw new Error("tile_exists: not yet implemented"); }
-  tile_delete(_tile: number): void { /* no-op */ }
+  tile_delete(_tile: number): void { throw new Error("tile_delete: not yet implemented"); }
   tile_add(_bg: number, _left: number, _top: number, _w: number, _h: number, _x: number, _y: number, _depth: number): number { throw new Error("tile_add: not yet implemented"); }
 
   // ---- Room navigation extras ----
@@ -4112,7 +4127,7 @@ export class GameRuntime {
   }
 
   // ---- Window extras (batch 2) ----
-  window_center(): void { /* no-op in browser */ }
+  window_center(): void { throw new Error("window_center: not yet implemented"); }
 
   // ---- File extras (batch 3) ----
   file_rename(_oldname: string, _newname: string): boolean {
@@ -4123,8 +4138,8 @@ export class GameRuntime {
   joystick_has_pov(_id: number): boolean { throw new Error("joystick_has_pov: not yet implemented"); }
 
   // ---- OS extras ----
-  os_is_paused(): boolean { return false; }
-  os_get_language(): string { return navigator?.language?.split("-")[0] ?? "en"; }
+  os_is_paused(): boolean { throw new Error("os_is_paused: not yet implemented"); }
+  os_get_language(): string { throw new Error("os_get_language: not yet implemented"); }
   os_get_region(): string {
     const region = navigator.language.split("-")[1];
     if (region === undefined) throw new Error(`os_get_region: navigator.language "${navigator.language}" has no region subtag`);
@@ -4134,11 +4149,11 @@ export class GameRuntime {
   extension_stubfunc_string(..._args: any[]): string { throw new Error("extension_stubfunc_string: not yet implemented"); }
 
   // ---- Tile extras ----
-  tile_layer_show(_layer: number): void { /* no-op */ }
+  tile_layer_show(_layer: number): void { throw new Error("tile_layer_show: not yet implemented"); }
 
   // ---- Motion extras ----
   motion_add(dir: number, speed: number): void {
-    if (!this._self) return;
+    if (!this._self) throw new Error("motion_add: no current instance");
     const rad = (dir * Math.PI) / 180;
     this._self.hspeed += Math.cos(rad) * speed;
     this._self.vspeed -= Math.sin(rad) * speed;
@@ -4229,7 +4244,7 @@ export class GameRuntime {
   action_if_collision(x: number, y: number, obj: any): boolean {
     return Boolean(this.place_meeting(x, y, obj));
   }
-  action_bounce(_precise: boolean, _against: number): void { /* no-op — needs physics */ }
+  action_bounce(_precise: boolean, _against: number): void { throw new Error("action_bounce: not yet implemented"); }
   action_move_contact(dir: number, maxdist: number, _against: number = 0): void {
     this.move_contact_solid(dir, maxdist);
   }
@@ -4247,8 +4262,8 @@ export class GameRuntime {
 
   // ---- Script / shader / draw misc ----
   script_exists(name: string): boolean { return typeof (this as unknown as Record<string, unknown>)[name] === "function"; }
-  shader_current(): number { return -1; /* no shader support in 2D canvas */ }
-  draw_texture_flush(): void { /* no-op in canvas mode */ }
+  shader_current(): number { throw new Error("shader_current: not yet implemented"); }
+  draw_texture_flush(): void { throw new Error("draw_texture_flush: not yet implemented"); }
   make_colour_hsv(h: number, s: number, v: number): number { return this.make_color_hsv(h, s, v); }
 
   // ---- Vertex color and primitive (no-ops / extensions of existing prim support) ----
@@ -4285,8 +4300,8 @@ export class GameRuntime {
 
   // ---- Platform stubs ----
   ptr(val: number): number { return val; }
-  achievement_load_leaderboard(_name: string, _start: number, _count: number, _filter: number): void { /* no-op — leaderboards not available in browser */ }
-  xboxone_gamedisplayname_for_user(_user: number): string { return ""; /* no-op — Xbox not available in browser */ }
+  achievement_load_leaderboard(_name: string, _start: number, _count: number, _filter: number): void { throw new Error("achievement_load_leaderboard: not yet implemented"); }
+  xboxone_gamedisplayname_for_user(_user: number): string { throw new Error("xboxone_gamedisplayname_for_user: not yet implemented"); }
 
   // ---- Surface/background save stubs ----
   background_save(_bg: number, _fname: string): void { throw new Error("background_save: not yet implemented"); }
@@ -4300,27 +4315,27 @@ export class GameRuntime {
   // ---- Audio (GMS1 legacy + 3D) ----
   sound_isplaying(snd: number): boolean { return this.audio_is_playing(snd); }
   sound_stop(snd: number): void { this.audio_stop_sound(snd); }
-  sound_volume(_snd: number, _vol: number): void { /* no-op — legacy API, use audio_sound_gain */ }
-  audio_set_master_gain(_listenerIndex: number, _gain: number): void { /* no-op until audio system is implemented */ }
-  audio_group_get_gain(_groupId: number): number { return 1; }
-  audio_listener_position(_x: number, _y: number, _z: number): void { /* no-op — 3D audio not supported in 2D canvas */ }
-  audio_listener_orientation(_lookat_x: number, _lookat_y: number, _lookat_z: number, _up_x: number, _up_y: number, _up_z: number): void { /* no-op */ }
-  audio_falloff_set_model(_model: number): void { /* no-op */ }
+  sound_volume(_snd: number, _vol: number): void { throw new Error("sound_volume: not yet implemented"); }
+  audio_set_master_gain(_listenerIndex: number, _gain: number): void { throw new Error("audio_set_master_gain: not yet implemented"); }
+  audio_group_get_gain(_groupId: number): number { throw new Error("audio_group_get_gain: not yet implemented"); }
+  audio_listener_position(_x: number, _y: number, _z: number): void { throw new Error("audio_listener_position: not yet implemented"); }
+  audio_listener_orientation(_lookat_x: number, _lookat_y: number, _lookat_z: number, _up_x: number, _up_y: number, _up_z: number): void { throw new Error("audio_listener_orientation: not yet implemented"); }
+  audio_falloff_set_model(_model: number): void { throw new Error("audio_falloff_set_model: not yet implemented"); }
 
   // ---- Draw ----
-  draw_enable_drawevent(_enable: boolean): void { /* no-op */ }
-  draw_set_alpha_test(_enable: boolean): void { /* no-op — canvas 2D doesn't support alpha test */ }
-  draw_set_alpha_test_ref_value(_val: number): void { /* no-op */ }
+  draw_enable_drawevent(_enable: boolean): void { throw new Error("draw_enable_drawevent: not yet implemented"); }
+  draw_set_alpha_test(_enable: boolean): void { throw new Error("draw_set_alpha_test: not yet implemented"); }
+  draw_set_alpha_test_ref_value(_val: number): void { throw new Error("draw_set_alpha_test_ref_value: not yet implemented"); }
 
   // ---- Display/OS ----
-  display_set_gui_maximise(): void { /* no-op */ }
-  display_set_windows_alternate_sync(_enable: boolean): void { /* no-op */ }
+  display_set_gui_maximise(): void { throw new Error("display_set_gui_maximise: not yet implemented"); }
+  display_set_windows_alternate_sync(_enable: boolean): void { throw new Error("display_set_windows_alternate_sync: not yet implemented"); }
   os_is_network_connected(): boolean { return isNetworkConnected(); }
   os_get_info(): any { throw new Error("os_get_info: not yet implemented"); }
 
   // ---- Input ----
-  keyboard_set_map(_key1: number, _key2: number): void { /* no-op */ }
-  gamepad_set_button_threshold(_device: number, _threshold: number): void { /* no-op */ }
+  keyboard_set_map(_key1: number, _key2: number): void { throw new Error("keyboard_set_map: not yet implemented"); }
+  gamepad_set_button_threshold(_device: number, _threshold: number): void { throw new Error("gamepad_set_button_threshold: not yet implemented"); }
 
   // ---- Data structures ----
   ds_map_empty(map: number): boolean { return this._map(map).size === 0; }
@@ -4360,28 +4375,28 @@ export class GameRuntime {
   get_timer(): number { return Math.floor(currentTimeMs() * 1000); }
 
   // ---- Tiles (GMS1) ----
-  tile_set_blend(_tile: number, _col: number): void { /* no-op */ }
+  tile_set_blend(_tile: number, _col: number): void { throw new Error("tile_set_blend: not yet implemented"); }
 
   // ---- Particles ----
   part_type_colour1(pt: number, col: number): void { this.part_type_color1(pt, col); }
-  part_type_blend(_pt: number, _additive: boolean): void { /* no-op — blend mode for particles not implemented */ }
+  part_type_blend(_pt: number, _additive: boolean): void { throw new Error("part_type_blend: not yet implemented"); }
   part_particles_count(_ps: number): number { throw new Error("part_particles_count: not yet implemented"); }
-  effect_create_above(_kind: number, _x: number, _y: number, _size: number, _color: number): void { /* no-op — effect system not implemented */ }
-  effect_create_below(_kind: number, _x: number, _y: number, _size: number, _color: number): void { /* no-op — effect system not implemented */ }
+  effect_create_above(_kind: number, _x: number, _y: number, _size: number, _color: number): void { throw new Error("effect_create_above: not yet implemented"); }
+  effect_create_below(_kind: number, _x: number, _y: number, _size: number, _color: number): void { throw new Error("effect_create_below: not yet implemented"); }
 
   // ---- Layer system (GMS2) ----
-  layer_create(_depth: number, _name?: string): number { return _depth; }
-  layer_destroy(_layerId: number): void { /* no-op */ }
-  layer_force_draw_depth(_force: boolean, _depth: number): void { /* no-op */ }
-  layer_sequence_x(_seqElId: number, _x: number): void { /* no-op — sequence layer position not tracked */ }
-  layer_sequence_y(_seqElId: number, _y: number): void { /* no-op — sequence layer position not tracked */ }
-  layer_sequence_pause(_seqElId: number): void { /* no-op */ }
-  layer_sequence_play(_seqElId: number): void { /* no-op */ }
+  layer_create(_depth: number, _name?: string): number { throw new Error("layer_create: not yet implemented"); }
+  layer_destroy(_layerId: number): void { throw new Error("layer_destroy: not yet implemented"); }
+  layer_force_draw_depth(_force: boolean, _depth: number): void { throw new Error("layer_force_draw_depth: not yet implemented"); }
+  layer_sequence_x(_seqElId: number, _x: number): void { throw new Error("layer_sequence_x: not yet implemented"); }
+  layer_sequence_y(_seqElId: number, _y: number): void { throw new Error("layer_sequence_y: not yet implemented"); }
+  layer_sequence_pause(_seqElId: number): void { throw new Error("layer_sequence_pause: not yet implemented"); }
+  layer_sequence_play(_seqElId: number): void { throw new Error("layer_sequence_play: not yet implemented"); }
   layer_tilemap_get_id(layerId: number): number { return layerId; }
 
   // ---- Tilemap (GMS2) ----
-  tilemap_set(_tilemapId: number, _data: number, _cellX: number, _cellY: number): void { /* no-op — tilemap editing not implemented */ }
-  tilemap_tileset(_tilemapId: number, _tileset: number): void { /* sets tileset for tilemap element */ }
+  tilemap_set(_tilemapId: number, _data: number, _cellX: number, _cellY: number): void { throw new Error("tilemap_set: not yet implemented"); }
+  tilemap_tileset(_tilemapId: number, _tileset: number): void { throw new Error("tilemap_tileset: not yet implemented"); }
 
   // ---- Camera (GMS2) ----
   camera_create(): number {
@@ -4390,41 +4405,44 @@ export class GameRuntime {
     return id;
   }
   camera_get_view_angle(_cam: number): number { throw new Error("camera_get_view_angle: not yet implemented"); }
-  camera_set_view_angle(_cam: number, _angle: number): void { /* no-op */ }
-  camera_get_view_border_x(_cam: number): number { return 32; }
-  camera_get_view_border_y(_cam: number): number { return 32; }
-  camera_set_view_border(_cam: number, _x: number, _y: number): void { /* no-op */ }
+  camera_set_view_angle(_cam: number, _angle: number): void { throw new Error("camera_set_view_angle: not yet implemented"); }
+  camera_get_view_border_x(_cam: number): number { throw new Error("camera_get_view_border_x: not yet implemented"); }
+  camera_get_view_border_y(_cam: number): number { throw new Error("camera_get_view_border_y: not yet implemented"); }
+  camera_set_view_border(_cam: number, _x: number, _y: number): void { throw new Error("camera_set_view_border: not yet implemented"); }
   camera_get_view_speed_x(_cam: number): number { throw new Error("camera_get_view_speed_x: not yet implemented"); }
   camera_get_view_speed_y(_cam: number): number { throw new Error("camera_get_view_speed_y: not yet implemented"); }
-  camera_set_view_speed(_cam: number, _x: number, _y: number): void { /* no-op */ }
+  camera_set_view_speed(_cam: number, _x: number, _y: number): void { throw new Error("camera_set_view_speed: not yet implemented"); }
   camera_get_view_target(_cam: number): number { throw new Error("camera_get_view_target: not yet implemented"); }
-  camera_set_view_target(_cam: number, _target: any): void { /* no-op */ }
+  camera_set_view_target(_cam: number, _target: any): void { throw new Error("camera_set_view_target: not yet implemented"); }
 
   // ---- View (GMS1 legacy) ----
   view_get_wport(_view: number): number { return this._gfx.canvas.width; }
   view_get_hport(_view: number): number { return this._gfx.canvas.height; }
-  view_get_xport(_view: number): number { return 0; }
-  view_get_yport(_view: number): number { return 0; }
-  view_set_xport(_view: number, _val: number): void { /* no-op */ }
-  view_set_yport(_view: number, _val: number): void { /* no-op */ }
+  view_get_xport(_view: number): number { throw new Error("view_get_xport: not yet implemented"); }
+  view_get_yport(_view: number): number { throw new Error("view_get_yport: not yet implemented"); }
+  view_set_xport(_view: number, _val: number): void { throw new Error("view_set_xport: not yet implemented"); }
+  view_set_yport(_view: number, _val: number): void { throw new Error("view_set_yport: not yet implemented"); }
   view_get_visible(view: number): boolean { return view === 0; }
   view_get_surface_id(_view: number): number { throw new Error("view_get_surface_id: not yet implemented"); }
 
   // ---- GPU ----
-  gpu_get_tex_filter(): boolean { return false; }
-  gpu_set_tex_filter(_linear: boolean): void { /* no-op */ }
+  gpu_get_tex_filter(): boolean { throw new Error("gpu_get_tex_filter: not yet implemented"); }
+  gpu_set_tex_filter(_linear: boolean): void { throw new Error("gpu_set_tex_filter: not yet implemented"); }
 
   // ---- Matrix ----
-  matrix_get(_type: number): any[] { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+  matrix_get(_type: number): any[] { throw new Error("matrix_get: not yet implemented"); }
 
   // ---- Script/Reflection ----
-  script_get_name(script: any): string { return typeof script === "function" ? (script.name || "unknown") : "unknown"; }
+  script_get_name(script: any): string {
+    if (typeof script !== "function" || !script.name) throw new Error("script_get_name: argument is not a named function");
+    return script.name;
+  }
 
   // ---- Font/Sprite ----
   font_add_sprite(_spr: number, _first: number, _prop: boolean, _sep: number): number { throw new Error("font_add_sprite: not yet implemented"); }
   font_get_info(_font: number): any { throw new Error("font_get_info: not yet implemented"); }
   font_get_texture(_font: number): number { throw new Error("font_get_texture: not yet implemented"); }
-  font_get_uvs(_font: number): number[] { return [0, 0, 1, 1]; }
+  font_get_uvs(_font: number): number[] { throw new Error("font_get_uvs: not yet implemented"); }
   sprite_get_info(_spr: number): any { throw new Error("sprite_get_info: not yet implemented"); }
   sprite_get_speed_type(_spr: number): number { throw new Error("sprite_get_speed_type: not yet implemented"); }
 
@@ -4440,7 +4458,7 @@ export class GameRuntime {
     nb.set(b.data.subarray(0, Math.min(b.data.length, newSize)));
     b.data = nb;
   }
-  buffer_get_surface(_buf: number, _surface: number, _offset: number): void { /* no-op — surface pixel readback not implemented */ }
+  buffer_get_surface(_buf: number, _surface: number, _offset: number): void { throw new Error("buffer_get_surface: not yet implemented"); }
 
   // ---- Misc ----
   url_open(url: string): void { openUrl(url); }
@@ -4448,39 +4466,39 @@ export class GameRuntime {
   file_copy(_src: string, _dest: string): void { throw new Error("file_copy: not yet implemented"); }
 
   // ---- Skeleton/Spine ----
-  skeleton_skin_set(_skin: string): void { /* no-op — Spine not implemented */ }
-  skeleton_animation_set(_anim: string): void { /* no-op — Spine not implemented */ }
+  skeleton_skin_set(_skin: string): void { throw new Error("skeleton_skin_set: not yet implemented"); }
+  skeleton_animation_set(_anim: string): void { throw new Error("skeleton_animation_set: not yet implemented"); }
   skeleton_animation_get(): string { throw new Error("skeleton_animation_get: not yet implemented"); }
 
   // ---- GMS1 action functions ----
   action_sound(snd: number, loop: boolean): void { this.audio_play_sound(snd, 0, loop); }
-  action_snap(_hsnap: number, _vsnap: number): void { /* no-op — snaps current instance to grid */ }
+  action_snap(_hsnap: number, _vsnap: number): void { throw new Error("action_snap: not yet implemented"); }
   action_current_room(): number { return this.room; }
 
   // ---- Platform stubs (PSN) ----
-  psn_get_leaderboard_score_range(_board: string, _start: number, _count: number, _end: number): number { return -1; }
-  psn_get_leaderboard_score(_user: number, _boardIndex: number): number { return 0; }
-  psn_get_friends_scores(_board: string, _boardIndex: number, _start: number, _end: number): number { return -1; }
-  psn_np_status(_user: number): number { return 0; }
-  psn_net_check(_mode: number): boolean { return false; }
-  psn_default_user(): number { return 0; }
-  psn_set_content_restriction(_age: number): void { /* no-op */ }
-  psn_post_leaderboard_score(_board: number, _idx: number, _score: number): void { /* no-op */ }
-  psn_name_for_user(_user: number): string { return ""; }
-  psn_load_modules(): void { /* no-op */ }
-  psn_user_for_pad(_pad: number): number { return -1; }
+  psn_get_leaderboard_score_range(_board: string, _start: number, _count: number, _end: number): number { throw new Error("psn_get_leaderboard_score_range: not yet implemented"); }
+  psn_get_leaderboard_score(_user: number, _boardIndex: number): number { throw new Error("psn_get_leaderboard_score: not yet implemented"); }
+  psn_get_friends_scores(_board: string, _boardIndex: number, _start: number, _end: number): number { throw new Error("psn_get_friends_scores: not yet implemented"); }
+  psn_np_status(_user: number): number { throw new Error("psn_np_status: not yet implemented"); }
+  psn_net_check(_mode: number): boolean { throw new Error("psn_net_check: not yet implemented"); }
+  psn_default_user(): number { throw new Error("psn_default_user: not yet implemented"); }
+  psn_set_content_restriction(_age: number): void { throw new Error("psn_set_content_restriction: not yet implemented"); }
+  psn_post_leaderboard_score(_board: number, _idx: number, _score: number): void { throw new Error("psn_post_leaderboard_score: not yet implemented"); }
+  psn_name_for_user(_user: number): string { throw new Error("psn_name_for_user: not yet implemented"); }
+  psn_load_modules(): void { throw new Error("psn_load_modules: not yet implemented"); }
+  psn_user_for_pad(_pad: number): number { throw new Error("psn_user_for_pad: not yet implemented"); }
 
   // ---- Platform stubs (Xbox One) ----
-  xboxone_read_player_leaderboard(_stat: string, _start: number, _count: number, _filter: number): number { return -1; }
-  xboxone_show_account_picker(_pad: number, _allowGuests: number): void { /* no-op */ }
-  xboxone_show_profile_card_for_user(_userId: number, _pad: number): void { /* no-op */ }
-  xboxone_set_rich_presence(_presence: string, _presenceDetail: number, _context: any): void { /* no-op */ }
-  xboxone_user_is_signed_in(_userId: number): boolean { return false; }
-  xboxone_suspend(): void { /* no-op */ }
-  xboxone_stats_setup(_userId: number, _scid: string, _titleId: number): void { /* no-op */ }
-  xboxone_show_help(_userId: number): void { /* no-op */ }
-  xboxone_set_savedata_user(_userId: number): void { /* no-op */ }
-  xboxone_is_suspending(): boolean { return false; }
+  xboxone_read_player_leaderboard(_stat: string, _start: number, _count: number, _filter: number): number { throw new Error("xboxone_read_player_leaderboard: not yet implemented"); }
+  xboxone_show_account_picker(_pad: number, _allowGuests: number): void { throw new Error("xboxone_show_account_picker: not yet implemented"); }
+  xboxone_show_profile_card_for_user(_userId: number, _pad: number): void { throw new Error("xboxone_show_profile_card_for_user: not yet implemented"); }
+  xboxone_set_rich_presence(_presence: string, _presenceDetail: number, _context: any): void { throw new Error("xboxone_set_rich_presence: not yet implemented"); }
+  xboxone_user_is_signed_in(_userId: number): boolean { throw new Error("xboxone_user_is_signed_in: not yet implemented"); }
+  xboxone_suspend(): void { throw new Error("xboxone_suspend: not yet implemented"); }
+  xboxone_stats_setup(_userId: number, _scid: string, _titleId: number): void { throw new Error("xboxone_stats_setup: not yet implemented"); }
+  xboxone_show_help(_userId: number): void { throw new Error("xboxone_show_help: not yet implemented"); }
+  xboxone_set_savedata_user(_userId: number): void { throw new Error("xboxone_set_savedata_user: not yet implemented"); }
+  xboxone_is_suspending(): boolean { throw new Error("xboxone_is_suspending: not yet implemented"); }
 
 }
 

@@ -13,25 +13,28 @@ export function createInstanceAPI(rt: GameRuntime) {
   /** Get a field value from the first instance of a given object type. */
   function getInstanceField(cls: typeof GMLObject | number, field: string): unknown {
     const clazz = typeof cls === 'function' ? cls : rt.classes[cls];
-    if (!clazz) return undefined;
+    if (!clazz) throw new Error(`getInstanceField: unknown object ${String(cls)}`);
     const inst = rt.roomVariables.find((o) => o instanceof clazz);
-    return inst ? (inst as unknown as Record<string, unknown>)[field] : undefined;
+    if (!inst) throw new Error(`getInstanceField: no instance of ${clazz.name} exists`);
+    return (inst as unknown as Record<string, unknown>)[field];
   }
 
   /** Set a field value on the first instance of a given object type. */
   function setInstanceField(cls: typeof GMLObject | number, field: string, value: unknown): void {
     const clazz = typeof cls === 'function' ? cls : rt.classes[cls];
-    if (!clazz) return;
+    if (!clazz) throw new Error(`setInstanceField: unknown object ${String(cls)}`);
     const inst = rt.roomVariables.find((o) => o instanceof clazz);
-    if (inst) (inst as unknown as Record<string, unknown>)[field] = value;
+    if (!inst) throw new Error(`setInstanceField: no instance of ${clazz.name} exists`);
+    (inst as unknown as Record<string, unknown>)[field] = value;
   }
 
   /** Set an indexed element of a field on the first instance of a given object type. */
   function setInstanceFieldIndex(cls: typeof GMLObject | number, field: string, index: number, value: unknown): void {
     const clazz = typeof cls === 'function' ? cls : rt.classes[cls];
-    if (!clazz) return;
+    if (!clazz) throw new Error(`setInstanceFieldIndex: unknown object ${String(cls)}`);
     const inst = rt.roomVariables.find((o) => o instanceof clazz);
-    if (inst) (inst as unknown as Record<string, unknown[]>)[field]![index] = value;
+    if (!inst) throw new Error(`setInstanceFieldIndex: no instance of ${clazz.name} exists`);
+    (inst as unknown as Record<string, unknown[]>)[field]![index] = value;
   }
 
   /** Get a field value from ALL instances. */

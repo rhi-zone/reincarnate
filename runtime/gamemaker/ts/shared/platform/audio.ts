@@ -152,10 +152,10 @@ export function audioReady(state: AudioState): boolean {
 
 // ---- Setup tier: node graph construction ----
 
-/** Create a DSP node. Returns its NodeHandle, or -1 if the audio system is not initialized. */
+/** Create a DSP node. Returns its NodeHandle. Throws if the audio system is not initialized. */
 // HANDWRITTEN
 export function createNode(state: AudioState, kind: NodeKind): NodeHandle {
-  if (!state.ctx) return -1;
+  if (!state.ctx) throw new Error("createNode: audio is not initialized");
   const ctx = state.ctx;
   let node: GraphNode;
 
@@ -235,7 +235,8 @@ export function disconnect(state: AudioState, from: NodeHandle, to: NodeHandle):
 // HANDWRITTEN
 export function setNodeParam(state: AudioState, nodeId: NodeHandle, kind: ParamKind, value: number, fadeMs = 0): void {
   const node = state.nodes.get(nodeId);
-  if (!state.ctx || !node) return;
+  if (!state.ctx) throw new Error("setNodeParam: audio is not initialized");
+  if (!node) throw new Error(`setNodeParam: unknown node ${nodeId}`);
   const ap = node.audioParams.get(kind);
   if (ap === undefined) {
     throw new Error(`setNodeParam: node kind "${node.kind}" does not support param "${kind}"`);
@@ -268,6 +269,18 @@ export function destroyNode(state: AudioState, nodeId: NodeHandle): void {
 
 // ---- Internal voice helper ----
 
+function requireGroup(state: AudioState, fn: string, group: GroupHandle): Set<VoiceHandle> {
+  const g = state.groups.get(group);
+  if (!g) throw new Error(`${fn}: unknown group ${group}`);
+  return g;
+}
+
+/** Remove a voice that has ended or been stopped from every group. */
+function forgetVoice(state: AudioState, voiceId: VoiceHandle): void {
+  state.voices.delete(voiceId);
+  for (const members of state.groups.values()) members.delete(voiceId);
+}
+
 function requireVoice(state: AudioState, fn: string, voiceId: VoiceHandle): PlayingVoice {
   const v = state.voices.get(voiceId);
   if (!v) throw new Error(`${fn}: unknown voice ${voiceId}`);
@@ -293,7 +306,7 @@ function _makeSource(
     const v = state.voices.get(voiceId);
     if (v && !v.paused) {
       if (!v.stoppedProgrammatically) v.onEnd?.();
-      state.voices.delete(voiceId);
+      forgetVoice(state, voiceId);
     }
   };
   return source;
@@ -303,7 +316,7 @@ function _makeSource(
 
 /**
  * Play a buffer, routing output through sinkId (a NodeHandle).
- * Returns a VoiceHandle, or -1 on failure.
+ * Returns a VoiceHandle. Throws on failure.
  * All arguments are primitives — no object allocation at the call site.
  */
 // HANDWRITTEN
@@ -317,11 +330,11 @@ export function play(
   pan: number,
   offset: number,
 ): VoiceHandle {
-  if (!state.ctx) return -1;
+  if (!state.ctx) throw new Error("play: audio is not initialized");
   const buffer = state.buffers[bufferId];
-  if (!buffer) return -1;
+  if (!buffer) throw new Error(`play: unknown or freed buffer ${bufferId}`);
   const sink = state.nodes.get(sinkId);
-  if (!sink) return -1;
+  if (!sink) throw new Error(`play: unknown sink node ${sinkId}`);
   if (state.ctx.state === "suspended") void state.ctx.resume();
 
   const gainNode = state.ctx.createGain();
@@ -348,7 +361,7 @@ export function stop(state: AudioState, voiceId: VoiceHandle): void {
   if (!v) return;
   v.stoppedProgrammatically = true;
   v.source.stop();
-  state.voices.delete(voiceId);
+  forgetVoice(state, voiceId);
 }
 
 // HANDWRITTEN
@@ -359,7 +372,8 @@ export function stopAll(state: AudioState): void {
 // HANDWRITTEN
 export function pause(state: AudioState, voiceId: VoiceHandle): void {
   const v = state.voices.get(voiceId);
-  if (!v || !state.ctx || v.paused) return;
+  if (!v || v.paused) return;
+  if (!state.ctx) throw new Error("pause: audio is not initialized");
   v.pauseOffset = state.ctx.currentTime - v.startTime;
   v.paused = true;
   v.stoppedProgrammatically = true;
@@ -369,9 +383,10 @@ export function pause(state: AudioState, voiceId: VoiceHandle): void {
 // HANDWRITTEN
 export function resume(state: AudioState, voiceId: VoiceHandle): void {
   const v = state.voices.get(voiceId);
-  if (!v || !state.ctx || !v.paused) return;
+  if (!v || !v.paused) return;
+  if (!state.ctx) throw new Error("resume: audio is not initialized");
   const buffer = state.buffers[v.bufferId];
-  if (!buffer) return;
+  if (!buffer) throw new Error(`resume: buffer ${v.bufferId} of voice ${voiceId} was freed`);
   v.stoppedProgrammatically = false;
   v.source = _makeSource(state, voiceId, buffer, v.gainNode, v.loop, v.pitch, v.pauseOffset);
   v.startTime = state.ctx.currentTime - v.pauseOffset;
@@ -396,22 +411,21 @@ export function isPlaying(state: AudioState, voiceId: VoiceHandle): boolean {
 
 // HANDWRITTEN
 export function isPaused(state: AudioState, voiceId: VoiceHandle): boolean {
-  return requireVoice(state, "isPaused", voiceId).paused;
+  return state.voices.get(voiceId)?.paused === true;
 }
 
 /** Register a callback for natural completion of a voice (not triggered by stop/pause/stopAll/stopGroup/stopNode). */
 // HANDWRITTEN
 export function onVoiceEnd(state: AudioState, voiceId: VoiceHandle, cb: () => void): void {
-  const v = state.voices.get(voiceId);
-  if (v) v.onEnd = cb;
+  requireVoice(state, "onVoiceEnd", voiceId).onEnd = cb;
 }
 
 // ---- Hot tier: per-voice parameter control ----
 
 // HANDWRITTEN
 export function setVoiceGain(state: AudioState, voiceId: VoiceHandle, gain: number, fadeMs = 0): void {
-  const v = state.voices.get(voiceId);
-  if (!v || !state.ctx) return;
+  const v = requireVoice(state, "setVoiceGain", voiceId);
+  if (!state.ctx) throw new Error("setVoiceGain: audio is not initialized");
   if (fadeMs > 0) {
     v.gainNode.gain.linearRampToValueAtTime(gain, state.ctx.currentTime + fadeMs / 1000);
   } else {
@@ -426,8 +440,8 @@ export function getVoiceGain(state: AudioState, voiceId: VoiceHandle): number {
 
 // HANDWRITTEN
 export function setVoicePitch(state: AudioState, voiceId: VoiceHandle, pitch: number, fadeMs = 0): void {
-  const v = state.voices.get(voiceId);
-  if (!v || !state.ctx) return;
+  const v = requireVoice(state, "setVoicePitch", voiceId);
+  if (!state.ctx) throw new Error("setVoicePitch: audio is not initialized");
   if (fadeMs > 0) {
     v.source.playbackRate.linearRampToValueAtTime(pitch, state.ctx.currentTime + fadeMs / 1000);
   } else {
@@ -443,8 +457,7 @@ export function getVoicePitch(state: AudioState, voiceId: VoiceHandle): number {
 
 // HANDWRITTEN
 export function setVoicePan(state: AudioState, voiceId: VoiceHandle, pan: number): void {
-  const v = state.voices.get(voiceId);
-  if (!v) return;
+  const v = requireVoice(state, "setVoicePan", voiceId);
   v.panNode.pan.value = pan;
   v.pan = pan;
 }
@@ -462,21 +475,22 @@ export function setMasterGain(state: AudioState, gain: number): void {
 
 // HANDWRITTEN
 export function getPosition(state: AudioState, voiceId: VoiceHandle): number {
-  const v = state.voices.get(voiceId);
-  if (!v || !state.ctx) return 0;
+  const v = requireVoice(state, "getPosition", voiceId);
+  if (!state.ctx) throw new Error("getPosition: audio is not initialized");
   return v.paused ? v.pauseOffset : state.ctx.currentTime - v.startTime;
 }
 
 // HANDWRITTEN
 export function setPosition(state: AudioState, voiceId: VoiceHandle, pos: number): void {
-  const v = state.voices.get(voiceId);
-  if (!v || !state.ctx) return;
+  const v = requireVoice(state, "setPosition", voiceId);
+  if (!state.ctx) throw new Error("setPosition: audio is not initialized");
   const { bufferId, loop, gainNode, panNode, sinkId, pitch, pan } = v;
-  stop(state, voiceId);
   const buffer = state.buffers[bufferId];
-  if (!buffer) return;
+  if (!buffer) throw new Error(`setPosition: buffer ${bufferId} of voice ${voiceId} was freed`);
   const sink = state.nodes.get(sinkId);
-  if (!sink) return;
+  if (!sink) throw new Error(`setPosition: sink node ${sinkId} of voice ${voiceId} is gone`);
+  v.stoppedProgrammatically = true;
+  v.source.stop();
   if (state.ctx.state === "suspended") void state.ctx.resume();
   // Reuse the existing gainNode/panNode — they're still connected to the sink.
   const source = _makeSource(state, voiceId, buffer, gainNode, loop, pitch, pos);
@@ -541,49 +555,45 @@ export function createVoiceGroup(state: AudioState): GroupHandle {
 /** Add a voice to a group. */
 // HANDWRITTEN
 export function addToGroup(state: AudioState, group: GroupHandle, voice: VoiceHandle): void {
-  state.groups.get(group)?.add(voice);
+  requireGroup(state, "addToGroup", group).add(voice);
 }
 
 /** Remove a voice from a group. */
 // HANDWRITTEN
 export function removeFromGroup(state: AudioState, group: GroupHandle, voice: VoiceHandle): void {
-  state.groups.get(group)?.delete(voice);
+  requireGroup(state, "removeFromGroup", group).delete(voice);
 }
 
 /** Stop all voices in a group. */
 // HANDWRITTEN
 export function stopGroup(state: AudioState, group: GroupHandle): void {
-  const voices = state.groups.get(group);
-  if (!voices) return;
+  const voices = requireGroup(state, "stopGroup", group);
   for (const id of [...voices]) stop(state, id);
 }
 
 /** Pause all non-paused voices in a group. */
 // HANDWRITTEN
 export function pauseGroup(state: AudioState, group: GroupHandle): void {
-  const voices = state.groups.get(group);
-  if (!voices) return;
+  const voices = requireGroup(state, "pauseGroup", group);
   for (const id of voices) pause(state, id);
 }
 
 /** Resume all paused voices in a group. */
 // HANDWRITTEN
 export function resumeGroup(state: AudioState, group: GroupHandle): void {
-  const voices = state.groups.get(group);
-  if (!voices) return;
+  const voices = requireGroup(state, "resumeGroup", group);
   for (const id of voices) resume(state, id);
 }
 
 /** Set gain for all voices in a group, with optional fade. */
 // HANDWRITTEN
 export function setGroupGain(state: AudioState, group: GroupHandle, gain: number, fadeMs = 0): void {
-  const voices = state.groups.get(group);
-  if (!voices) return;
+  const voices = requireGroup(state, "setGroupGain", group);
   for (const id of voices) setVoiceGain(state, id, gain, fadeMs);
 }
 
 /** Destroy a group (does not stop its voices). */
 // HANDWRITTEN
 export function destroyGroup(state: AudioState, groupId: GroupHandle): void {
-  state.groups.delete(groupId);
+  if (!state.groups.delete(groupId)) throw new Error(`destroyGroup: unknown group ${groupId}`);
 }

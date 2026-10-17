@@ -8,7 +8,7 @@
 /** Browser locale language code (e.g. "en", "fr", "de"). */
 // HANDWRITTEN
 export function systemLanguage(): string {
-  return (navigator.language ?? "en").split("-")[0]!.toLowerCase();
+  return navigator.language.split("-")[0]!.toLowerCase();
 }
 
 /** Whether the browser believes a network connection is available. */

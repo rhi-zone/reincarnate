@@ -54,7 +54,8 @@ export async function loadImageUrl(state: ImageState, url: string): Promise<Imag
 
 // HANDWRITTEN
 export async function loadImageBytes(state: ImageState, data: Uint8Array, format: string | null): Promise<ImageHandle> {
-  const mime = format ?? "image/png";
+  if (format === null) throw new Error("loadImageBytes: image format is required");
+  const mime = format;
   const blob = new Blob([data as unknown as BlobPart], { type: mime });
   const bitmap = await createImageBitmap(blob);
   return state.allocate({ bitmap, x: 0, y: 0, w: bitmap.width, h: bitmap.height, refCount: 0 });
@@ -114,18 +115,17 @@ export function writePixels(state: ImageState, handle: ImageHandle, x: number, y
 // HANDWRITTEN
 export function destroyImage(state: ImageState, handle: ImageHandle): void {
   const entry = state.get(handle);
-  if (!entry) return;
+  if (!entry) throw new Error(`destroyImage: unknown image ${handle}`);
 
   if (entry.parent !== undefined) {
     // Sub-image: decrement parent refCount.
     state.release(handle);
     const parentEntry = state.get(entry.parent);
-    if (parentEntry) {
-      parentEntry.refCount--;
-      if (parentEntry.refCount === 0 && parentEntry.pendingDestroy) {
-        parentEntry.bitmap.close();
-        state.release(entry.parent);
-      }
+    if (!parentEntry) throw new Error(`destroyImage: parent image ${entry.parent} of ${handle} is gone`);
+    parentEntry.refCount--;
+    if (parentEntry.refCount === 0 && parentEntry.pendingDestroy) {
+      parentEntry.bitmap.close();
+      state.release(entry.parent);
     }
   } else {
     // Root image.

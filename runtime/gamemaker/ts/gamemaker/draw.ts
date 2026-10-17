@@ -57,7 +57,8 @@ export function createDrawAPI(rt: GameRuntime) {
       let width = 0;
       for (; j < line.length; j++) {
         const g = lookup.get(line.charCodeAt(j));
-        if (g) width += g.shift;
+        if (!g) throw new Error(`wrapLines: font has no glyph for character code ${line.charCodeAt(j)}`);
+        width += g.shift;
         if (width > maxWidth) {
           let breakAt = j;
           while (breakAt > 0 && line[breakAt] !== " ") breakAt--;

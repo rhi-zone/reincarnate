@@ -38,7 +38,7 @@ export function createStorageAPI(rt: GameRuntime) {
     const sectionList = str.split(/\s+(?=\[[^\]]+\])/g);
     for (const sectionStr of sectionList) {
       const m = sectionStr.match(/^(?:\[([^\]]+)\])([\s\S]+)/);
-      if (!m) continue;
+      if (!m) throw new Error(`ini_open_from_string: malformed section "${sectionStr}"`);
       const [, name, contents] = m;
       const section: Record<string, string> = {};
       const keyList = contents!.trim().split(/\s+(?=.+=.+)/g);
