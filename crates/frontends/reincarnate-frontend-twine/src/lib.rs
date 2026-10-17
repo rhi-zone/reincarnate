@@ -30,8 +30,8 @@ fn source_context_snippet(source: &str, start: usize, end: usize) -> String {
         .map(|i| end + i)
         .unwrap_or(len);
     let line = source[line_start..line_end.min(len)].trim();
-    if line.len() > 80 {
-        format!("{}…", &line[..80])
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(80).collect::<String>())
     } else {
         line.to_string()
     }
@@ -65,6 +65,24 @@ fn hal_error(input: &FrontendInput, passage: &str, what: &str) -> CoreError {
         file: input.source.clone(),
         message: format!("passage '{passage}': {what}"),
     }
+}
+
+/// Passages are registered by name, so a repeated name would silently shadow another
+/// passage.
+fn check_unique_passage_names(
+    story: &extract::Story,
+    input: &FrontendInput,
+) -> Result<(), CoreError> {
+    let mut seen = std::collections::HashSet::new();
+    for p in &story.passages {
+        if !seen.insert(p.name.as_str()) {
+            return Err(CoreError::Parse {
+                file: input.source.clone(),
+                message: format!("passage '{}' is defined more than once", p.name),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The name of the passage `startnode` refers to. A story whose start passage does
@@ -125,17 +143,20 @@ impl TwineFrontend {
         let mut assets = AssetCatalog::new();
 
         // Find start passage name
+        check_unique_passage_names(story, input)?;
         let start_passage_name = find_start_passage(story, input)?;
 
-        // Custom macros (`Macro.add`) have no lowering: a passage calling one, or a
-        // script replacing a built-in macro, would be translated against the wrong
-        // definition. Any script that mentions `Macro` is refused.
+        // Story JavaScript runs before any passage and can redefine built-in macros,
+        // `setup`, `State` and anything else the translated passages were lowered
+        // against. Detecting that by name is bypassable (`window["Mac" + "ro"]`), so
+        // any non-blank user script is refused.
         for (i, script) in story.user_scripts.iter().enumerate() {
-            if script.contains("Macro") {
+            if !script.trim().is_empty() {
                 return Err(CoreError::Parse {
                     file: input.source.clone(),
                     message: format!(
-                        "user script {i} mentions `Macro`: custom SugarCube macros are not supported"
+                        "user script {i}: story JavaScript is not supported (it can redefine \
+                         the macros and globals the passages are translated against)"
                     ),
                 });
             }
@@ -145,13 +166,14 @@ impl TwineFrontend {
         let mut parsed = Vec::new();
         let mut parse_errors: Vec<String> = Vec::new();
         for passage in &story.passages {
-            if passage.tags.iter().any(|t| {
-                matches!(t.as_str(), "stylesheet" | "Twine.private" | "annotation")
-            }) {
+            if passage
+                .tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "stylesheet" | "Twine.private" | "annotation"))
+            {
                 continue;
             }
-            let ast =
-                sugarcube::parse_passage(&passage.source);
+            let ast = sugarcube::parse_passage(&passage.source);
             for err in &ast.errors {
                 let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
                 parse_errors.push(format!(
@@ -166,9 +188,26 @@ impl TwineFrontend {
         }
 
         // Every `<<widget>>` defined anywhere in the story.
-        let mut widget_names = std::collections::HashSet::new();
+        // Widgets are registered in the passage registry under their own name, so a
+        // repeated widget name or a widget named like a passage would shadow one another.
+        let mut widget_list = Vec::new();
         for (_, ast) in &parsed {
-            translate::collect_widget_names(&ast.body, &mut widget_names);
+            translate::collect_widget_names(&ast.body, &mut widget_list);
+        }
+        let mut widget_names = std::collections::HashSet::new();
+        for name in widget_list {
+            if !widget_names.insert(name.clone()) {
+                return Err(CoreError::Parse {
+                    file: input.source.clone(),
+                    message: format!("widget '{name}' is defined more than once"),
+                });
+            }
+            if story.passages.iter().any(|p| p.name == name) {
+                return Err(CoreError::Parse {
+                    file: input.source.clone(),
+                    message: format!("widget '{name}' has the same name as a passage"),
+                });
+            }
         }
 
         // Translate each passage → Function
@@ -198,19 +237,15 @@ impl TwineFrontend {
                 continue;
             }
 
-            let ast = &parsed
-                .iter()
-                .find(|(n, _)| n == &passage.name)
-                .expect("every translatable passage was parsed above")
-                .1;
+            let Some((_, ast)) = parsed.iter().find(|(n, _)| n == &passage.name) else {
+                return Err(CoreError::Parse {
+                    file: input.source.clone(),
+                    message: format!("passage '{}' was not parsed", passage.name),
+                });
+            };
 
             let func_name = translate::passage_func_name(&passage.name);
-            let result =
-                translate::translate_passage(
-                &passage.name,
-                ast,
-                &widget_names,
-            )?;
+            let result = translate::translate_passage(&passage.name, ast, &widget_names)?;
             let func_id = mb.add_function(result.func);
 
             // Register passage name → function name mapping for the passage registry
@@ -233,7 +268,7 @@ impl TwineFrontend {
                     widget_name,
                     widget_body,
                     widget_source,
-                        &widget_names,
+                    &widget_names,
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
@@ -242,15 +277,6 @@ impl TwineFrontend {
                     mb.add_function(cb);
                 }
             }
-        }
-
-        // Handle user scripts: store as metadata via a special init function
-        for (i, script) in story.user_scripts.iter().enumerate() {
-            if script.trim().is_empty() {
-                continue;
-            }
-            let func = translate::translate_user_script(i, script);
-            mb.add_function(func);
         }
 
         // Collect user stylesheets as assets
@@ -297,9 +323,9 @@ impl TwineFrontend {
         // HAL audio macro translation (default: enabled). A non-boolean value is an error.
         let hal_audio = match input.options.get("hal_audio") {
             None => true,
-            Some(v) => v.as_bool().ok_or_else(|| {
-                option_error(input, "hal_audio", "must be a boolean")
-            })?,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| option_error(input, "hal_audio", "must be a boolean"))?,
         };
 
         // `source_strings` emission mode (default: gamewide). Unknown values are errors.
@@ -330,6 +356,7 @@ impl TwineFrontend {
         let mut hal_config: Vec<(String, String)> = Vec::new();
 
         // Find start passage name
+        check_unique_passage_names(story, input)?;
         let start_passage_name = find_start_passage(story, input)?;
 
         // Translate each passage → Function
@@ -507,13 +534,9 @@ fn parse_hal_tracks(source: &str) -> Result<Vec<(String, Vec<String>)>, String> 
             return Err(format!("line without `name: url`: {line:?}"));
         };
         let name = name.trim().to_string();
-        let urls: Vec<String> = urls_raw
-            .split(',')
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty())
-            .collect();
-        if name.is_empty() || urls.is_empty() {
-            return Err(format!("track with no name or no urls: {line:?}"));
+        let urls: Vec<String> = urls_raw.split(',').map(|u| u.trim().to_string()).collect();
+        if name.is_empty() || urls.iter().any(|u| u.is_empty()) {
+            return Err(format!("track with no name or an empty url: {line:?}"));
         }
         tracks.push((name, urls));
     }

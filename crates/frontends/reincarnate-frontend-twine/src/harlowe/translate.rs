@@ -17,8 +17,7 @@ use std::collections::HashMap;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CaptureMode, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type,
-    ValueId, Visibility,
+    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type, ValueId, Visibility,
 };
 
 use super::ast::*;
@@ -71,6 +70,7 @@ pub fn translate_passage(
     let mut ctx = TranslateCtx {
         fb,
         temp_vars: HashMap::new(),
+        closure_depth: 0,
         func_name: func_name.clone(),
         callback_count: 0,
         callbacks: Vec::new(),
@@ -101,6 +101,8 @@ pub fn translate_passage(
 struct TranslateCtx {
     fb: FunctionBuilder,
     temp_vars: HashMap<String, ValueId>,
+    /// Nesting depth of closure bodies being lowered.
+    closure_depth: usize,
     func_name: String,
     callback_count: usize,
     callbacks: Vec<Function>,
@@ -122,25 +124,117 @@ struct TranslateCtx {
 /// against `runtime/twine/ts/harlowe/engine.ts`. The runtime keys hyphenated macros by
 /// their hyphenated spelling, which the frontend's normalised names never match.
 const RUNTIME_VALUE_MACROS: &[&str] = &[
-    "str", "string", "num", "number", "random", "either", "a", "array", "dm", "datamap", "ds",
-    "dataset", "round", "floor", "ceil", "abs", "min", "max", "sqrt", "sin", "cos", "tan", "log",
-    "log10", "log2", "pow", "sign", "clamp", "lerp", "trunc", "exp", "upperfirst", "lowerfirst",
-    "trimmed", "words", "replaced", "plural", "sorted", "reversed", "rotated", "shuffled", "range",
-    "folded", "interlaced", "repeated", "joined", "subarray", "substring", "lowercase",
-    "uppercase", "count", "unique", "find", "altered", "datanames", "datavalues", "dataentries",
-    "permutations", "pass", "passage", "passages", "visited", "visits", "turns", "history",
-    "source", "metadata", "weekday", "monthday", "monthname", "yearday", "split", "splitted",
-    "cond", "nth",
+    "str",
+    "string",
+    "num",
+    "number",
+    "random",
+    "either",
+    "a",
+    "array",
+    "dm",
+    "datamap",
+    "ds",
+    "dataset",
+    "round",
+    "floor",
+    "ceil",
+    "abs",
+    "min",
+    "max",
+    "sqrt",
+    "sin",
+    "cos",
+    "tan",
+    "log",
+    "log10",
+    "log2",
+    "pow",
+    "sign",
+    "clamp",
+    "lerp",
+    "trunc",
+    "exp",
+    "upperfirst",
+    "lowerfirst",
+    "trimmed",
+    "words",
+    "replaced",
+    "plural",
+    "sorted",
+    "reversed",
+    "rotated",
+    "shuffled",
+    "range",
+    "folded",
+    "interlaced",
+    "repeated",
+    "joined",
+    "subarray",
+    "substring",
+    "lowercase",
+    "uppercase",
+    "count",
+    "unique",
+    "find",
+    "altered",
+    "datanames",
+    "datavalues",
+    "dataentries",
+    "permutations",
+    "pass",
+    "passage",
+    "passages",
+    "visited",
+    "visits",
+    "turns",
+    "history",
+    "source",
+    "metadata",
+    "weekday",
+    "monthday",
+    "monthname",
+    "yearday",
+    "split",
+    "splitted",
+    "cond",
+    "nth",
 ];
 
 /// Names `Harlowe.Engine.str_op` resolves (runtime `StringOps` keys / aliases).
-const RUNTIME_STR_OPS: &[&str] = &["upperfirst", "lowerfirst", "trimmed", "words", "replaced", "plural"];
+const RUNTIME_STR_OPS: &[&str] = &[
+    "upperfirst",
+    "lowerfirst",
+    "trimmed",
+    "words",
+    "replaced",
+    "plural",
+];
 
 /// Names `Harlowe.Engine.collection_op` resolves (runtime `Collections` keys).
 const RUNTIME_COLLECTION_OPS: &[&str] = &[
-    "sorted", "reversed", "rotated", "shuffled", "count", "range", "find", "joined", "subarray",
-    "substring", "lowercase", "uppercase", "datanames", "datavalues", "dataentries", "altered",
-    "interlaced", "repeated", "folded", "pass", "permutations", "unique",
+    "sorted",
+    "reversed",
+    "rotated",
+    "shuffled",
+    "count",
+    "range",
+    "find",
+    "joined",
+    "subarray",
+    "substring",
+    "lowercase",
+    "uppercase",
+    "datanames",
+    "datavalues",
+    "dataentries",
+    "altered",
+    "interlaced",
+    "repeated",
+    "folded",
+    "pass",
+    "permutations",
+    "unique",
 ];
 
 /// Names `Harlowe.Engine.color_op` resolves (runtime `Colors` keys).
@@ -176,7 +270,8 @@ impl TranslateCtx {
     /// placeholder for the caller's data flow; it is never emitted, because a
     /// recorded error makes the enclosing translation fail.
     fn unhandled(&mut self, what: impl std::fmt::Display) -> ValueId {
-        self.errors.push(format!("in passage '{}': {what}", self.passage_name));
+        self.errors
+            .push(format!("in passage '{}': {what}", self.passage_name));
         self.fb.const_null()
     }
 
@@ -1194,9 +1289,7 @@ impl TranslateCtx {
     ) -> ValueId {
         let cb_name = self.make_callback_name("lambda");
 
-        // --- 1. Capture outer temp vars by value ---
-        let (outer_temps, capture_spec) = self.collect_outer_captures();
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
+        self.refuse_outer_temps();
 
         // --- 2. Build the closure FunctionBuilder ---
         // Only include the position param for macros that actually pass it (e.g. `altered`).
@@ -1219,15 +1312,10 @@ impl TranslateCtx {
         cb_fb.set_method_kind(MethodKind::Closure);
         let item_param = cb_fb.param(0);
 
-        // Register capture params (appended after regular params in entry block).
-        let cap_ids = cb_fb.add_capture_params(capture_spec);
-
         // --- 3. Lower the body in the closure context ---
         let saved_fb = std::mem::replace(&mut self.fb, cb_fb);
         let saved_temps = std::mem::take(&mut self.temp_vars);
-
-        // Pre-populate temp_vars from capture params so outer var references resolve.
-        self.init_captured_temps(&outer_temps, &cap_ids);
+        self.closure_depth += 1;
 
         // Bind the loop variable to the item parameter.
         let alloc = self.fb.alloc(param_ty);
@@ -1259,6 +1347,7 @@ impl TranslateCtx {
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
+        self.closure_depth -= 1;
 
         let mut func = cb_fb.build();
         func.method_kind = MethodKind::Closure;
@@ -1266,7 +1355,7 @@ impl TranslateCtx {
 
         // --- 4. Emit Op::MakeClosure ---
         let ty = self.fb.fresh_var();
-        self.fb.make_closure(&cb_name, &capture_vals, ty)
+        self.fb.make_closure(&cb_name, &[], ty)
     }
 
     /// Build a two-parameter fold callback `(item, acc) => body`.
@@ -1275,9 +1364,7 @@ impl TranslateCtx {
     fn build_fold_callback(&mut self, item_var: &str, acc_var: &str, body: &Expr) -> ValueId {
         let cb_name = self.make_callback_name("fold");
 
-        // --- 1. Capture outer temp vars by value ---
-        let (outer_temps, capture_spec) = self.collect_outer_captures();
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
+        self.refuse_outer_temps();
 
         // --- 2. Build the closure FunctionBuilder ---
         let sig = FunctionSig {
@@ -1291,14 +1378,10 @@ impl TranslateCtx {
         let item_param = cb_fb.param(0);
         let acc_param = cb_fb.param(1);
 
-        // Register capture params (appended after regular params).
-        let cap_ids = cb_fb.add_capture_params(capture_spec);
-
         // --- 3. Lower body in the closure context ---
         let saved_fb = std::mem::replace(&mut self.fb, cb_fb);
         let saved_temps = std::mem::take(&mut self.temp_vars);
-
-        self.init_captured_temps(&outer_temps, &cap_ids);
+        self.closure_depth += 1;
 
         // Bind item parameter.
         let ty = self.fb.fresh_var();
@@ -1319,6 +1402,7 @@ impl TranslateCtx {
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
+        self.closure_depth -= 1;
 
         let mut func = cb_fb.build();
         func.method_kind = MethodKind::Closure;
@@ -1326,7 +1410,7 @@ impl TranslateCtx {
 
         // --- 4. Emit Op::MakeClosure ---
         let ty = self.fb.fresh_var();
-        self.fb.make_closure(&cb_name, &capture_vals, ty)
+        self.fb.make_closure(&cb_name, &[], ty)
     }
 
     /// Lower a collection op whose first argument is a lambda.
@@ -1371,16 +1455,7 @@ impl TranslateCtx {
         filter: Option<&Expr>,
         body: &[Node],
     ) -> ValueId {
-        // --- 1. Capture outer temp vars by value ---
-        let (outer_temps, capture_spec) = self.collect_outer_captures();
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
-        if !outer_temps.is_empty() {
-            self.unhandled(
-                "`(for:)` body lowered as a closure while temp variables are in scope: they would \
-                 be captured by value, so writes inside the body (and later writes outside) are \
-                 not seen on the other side",
-            );
-        }
+        self.refuse_outer_temps();
 
         // --- 2. Build the closure FunctionBuilder ---
         let sig = FunctionSig {
@@ -1395,15 +1470,10 @@ impl TranslateCtx {
         cb_fb.name_value(h_param, "h".to_string());
         let item_param = cb_fb.param(1);
 
-        // Register capture params.
-        let cap_ids = cb_fb.add_capture_params(capture_spec);
-
         // --- 3. Lower body in the closure context ---
         let saved_fb = std::mem::replace(&mut self.fb, cb_fb);
         let saved_temps = std::mem::take(&mut self.temp_vars);
-
-        // Pre-populate temp_vars from capture params.
-        self.init_captured_temps(&outer_temps, &cap_ids);
+        self.closure_depth += 1;
 
         // Store the loop variable param into an alloc so temp var accesses work.
         let ty = self.fb.fresh_var();
@@ -1428,6 +1498,7 @@ impl TranslateCtx {
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
+        self.closure_depth -= 1;
 
         let mut func = cb_fb.build();
         func.method_kind = MethodKind::Closure;
@@ -1435,7 +1506,7 @@ impl TranslateCtx {
 
         // --- 4. Emit Op::MakeClosure ---
         let ty = self.fb.fresh_var();
-        self.fb.make_closure(name, &capture_vals, ty)
+        self.fb.make_closure(name, &[], ty)
     }
 
     // ── (goto:) ────────────────────────────────────────────────────
@@ -1691,8 +1762,17 @@ impl TranslateCtx {
             )
         } else if !matches!(
             mac.name.as_str(),
-            "color" | "colour" | "background" | "font" | "align" | "opacity" | "css"
-                | "transition" | "collapse" | "nobr" | "hidden"
+            "color"
+                | "colour"
+                | "background"
+                | "font"
+                | "align"
+                | "opacity"
+                | "css"
+                | "transition"
+                | "collapse"
+                | "nobr"
+                | "hidden"
         ) {
             // The runtime applies a changer value by its own (hyphenated) name; only the
             // names above are spelled identically after Harlowe name normalisation.
@@ -1751,7 +1831,8 @@ impl TranslateCtx {
 
     fn lower_value_macro_as_value(&mut self, mac: &MacroNode) -> ValueId {
         if !RUNTIME_VALUE_MACROS.contains(&mac.name.as_str()) {
-            return self.unhandled_macro(mac, "has no matching case in the runtime's `value_macro`");
+            return self
+                .unhandled_macro(mac, "has no matching case in the runtime's `value_macro`");
         }
         let name = self.fb.const_string(&mac.name);
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
@@ -2028,12 +2109,14 @@ impl TranslateCtx {
         // Evaluate the condition inside the new FunctionBuilder context.
         let saved_fb = std::mem::replace(&mut self.fb, cond_fb);
         let saved_temps = std::mem::take(&mut self.temp_vars);
+        self.closure_depth += 1;
 
         let result = self.lower_expr(&cond_arg);
         self.fb.ret(Some(result));
 
         let cond_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
+        self.closure_depth -= 1;
 
         self.storylet_cond = Some(cond_fb.build());
     }
@@ -2120,16 +2203,7 @@ impl TranslateCtx {
     }
 
     fn build_callback(&mut self, name: &str, body: &[Node]) -> ValueId {
-        // --- 1. Capture outer temp vars by value ---
-        let (outer_temps, capture_spec) = self.collect_outer_captures();
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
-        if !outer_temps.is_empty() {
-            self.unhandled(
-                "hook body lowered as a closure while temp variables are in scope: they would be \
-                 captured by value, but Harlowe's hooks share the temp variable scope (later \
-                 writes, in either direction, are not seen)",
-            );
-        }
+        self.refuse_outer_temps();
 
         // --- 2. Build the closure FunctionBuilder ---
         // h param is the Harlowe renderer — its type is not known to this frontend: untyped.
@@ -2144,21 +2218,17 @@ impl TranslateCtx {
         let h_param = cb_fb.param(0);
         cb_fb.name_value(h_param, "h".to_string());
 
-        // Register capture params.
-        let cap_ids = cb_fb.add_capture_params(capture_spec);
-
         // --- 3. Lower body in the closure context ---
         let saved_fb = std::mem::replace(&mut self.fb, cb_fb);
         let saved_temps = std::mem::take(&mut self.temp_vars);
-
-        // Pre-populate temp_vars from capture params.
-        self.init_captured_temps(&outer_temps, &cap_ids);
+        self.closure_depth += 1;
 
         self.emit_content(body);
         self.fb.ret(None);
 
         let cb_fb = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
+        self.closure_depth -= 1;
 
         let mut func = cb_fb.build();
         func.method_kind = MethodKind::Closure;
@@ -2166,10 +2236,32 @@ impl TranslateCtx {
 
         // --- 4. Emit Op::MakeClosure ---
         let ty = self.fb.fresh_var();
-        self.fb.make_closure(name, &capture_vals, ty)
+        self.fb.make_closure(name, &[], ty)
     }
 
     // ── Temp variable helpers ──────────────────────────────────────
+
+    /// Harlowe temp variables are shared by reference between a hook and the hooks and
+    /// lambdas nested in it, and are live in either direction. A closure body is lowered
+    /// as a separate function with its own scope, so a temp variable that is in scope where
+    /// the closure is created cannot be shared with it. Capturing by value is not that
+    /// (writes on either side would not be seen), so it is refused.
+    fn refuse_outer_temps(&mut self) {
+        if !self.temp_vars.is_empty() {
+            let mut names: Vec<&String> = self.temp_vars.keys().collect();
+            names.sort();
+            let names = names
+                .iter()
+                .map(|n| format!("_{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.unhandled(format!(
+                "closure (hook, lambda, fold or loop body) created while temp variables are in \
+                 scope ({names}): Harlowe shares them by reference, which a separate function \
+                 cannot do"
+            ));
+        }
+    }
 
     fn get_or_create_temp(&mut self, name: &str) -> ValueId {
         if let Some(&alloc) = self.temp_vars.get(name) {
@@ -2183,51 +2275,16 @@ impl TranslateCtx {
     }
 
     fn get_or_load_temp(&mut self, name: &str) -> ValueId {
+        if self.closure_depth > 0 && !self.temp_vars.contains_key(name) {
+            // Not bound by this closure itself, so it can only be an outer temp variable.
+            self.unhandled(format!(
+                "read of temp variable `_{name}` inside a closure that does not bind it (it \
+                 would be an outer variable, shared by reference in Harlowe)"
+            ));
+        }
         let alloc = self.get_or_create_temp(name);
         let ty = self.fb.fresh_var();
         self.fb.load(alloc, ty)
-    }
-
-    /// Load all outer temp var values in the current builder (creation-time snapshot).
-    ///
-    /// Returns `(outer_temps, capture_spec)` for use with `add_capture_params` and
-    /// `init_captured_temps`.  The first element is `(name, loaded_val)` pairs;
-    /// the second is the corresponding `(cap_name, ty, mode)` triples.
-    #[allow(clippy::type_complexity)]
-    fn collect_outer_captures(
-        &mut self,
-    ) -> (Vec<(String, ValueId)>, Vec<(String, Type, CaptureMode)>) {
-        let outer_temps: Vec<(String, ValueId)> = self
-            .temp_vars
-            .iter()
-            .map(|(name, &alloc_id)| {
-                let ty = self.fb.fresh_var();
-                let val = self.fb.load(alloc_id, ty);
-                (name.clone(), val)
-            })
-            .collect();
-        let cap_types: Vec<Type> = (0..outer_temps.len())
-            .map(|_| self.fb.fresh_var())
-            .collect();
-        let spec: Vec<(String, Type, CaptureMode)> = outer_temps
-            .iter()
-            .zip(cap_types)
-            .map(|((name, _), ty)| (format!("cap_{name}"), ty, CaptureMode::ByValue))
-            .collect();
-        (outer_temps, spec)
-    }
-
-    /// After swapping to a new FunctionBuilder, pre-populate `temp_vars` with
-    /// alloc/store chains backed by the given capture param values.
-    ///
-    /// Mem2Reg will later promote the single-store allocs to direct references.
-    fn init_captured_temps(&mut self, outer_temps: &[(String, ValueId)], cap_ids: &[ValueId]) {
-        for (i, (name, _)) in outer_temps.iter().enumerate() {
-            let ty = self.fb.fresh_var();
-            let alloc = self.fb.alloc(ty);
-            self.fb.store(alloc, cap_ids[i]);
-            self.temp_vars.insert(name.clone(), alloc);
-        }
     }
 
     // ── Expression lowering ────────────────────────────────────────
@@ -2370,19 +2427,20 @@ impl TranslateCtx {
                     ty,
                 )
             }
-            ExprKind::Error(msg) => self.unhandled(format!("expression that failed to parse: {msg:?}")),
+            ExprKind::Error(msg) => {
+                self.unhandled(format!("expression that failed to parse: {msg:?}"))
+            }
         }
     }
 
     fn lower_ordinal(&mut self, ord: &Ordinal) -> ValueId {
         match ord {
             Ordinal::Length => self.fb.const_string("length"),
-            Ordinal::Nth(_) | Ordinal::NthLast(_) | Ordinal::Last | Ordinal::Range { .. } => {
-                self.unhandled(
+            Ordinal::Nth(_) | Ordinal::NthLast(_) | Ordinal::Last | Ordinal::Range { .. } => self
+                .unhandled(
                     "ordinal (`1st`, `last`, `2ndlast`, ranges): an ordinal is not a number, and \
                      the IR has no ordinal value",
-                )
-            }
+                ),
         }
     }
 
@@ -2646,8 +2704,17 @@ impl TranslateCtx {
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
                     name,
-                    "color" | "colour" | "background" | "font" | "align" | "opacity" | "css"
-                        | "transition" | "collapse" | "nobr" | "hidden"
+                    "color"
+                        | "colour"
+                        | "background"
+                        | "font"
+                        | "align"
+                        | "opacity"
+                        | "css"
+                        | "transition"
+                        | "collapse"
+                        | "nobr"
+                        | "hidden"
                 ) {
                     return self.unhandled(format!(
                         "changer value `({name}:)` (the runtime does not recognise this normalised name)"
@@ -2669,6 +2736,25 @@ impl TranslateCtx {
 mod tests {
     use super::*;
     use crate::harlowe::parser;
+
+    /// Temp variables are shared by reference with hooks and lambdas, which are
+    /// lowered as separate functions: every closure that could see one is refused.
+    #[test]
+    fn closures_with_outer_temps_are_errors() {
+        for src in [
+            "(set: _a to 1)(link-repeat: \"x\")[(print: _a)]",
+            "(link-repeat: \"x\")[(print: _a)]",
+            "(set: _a to 1)(set: $r to (find: each _x where _x > _a, 1, 2))",
+            "(set: _a to 1)(set: $r to (folded: each _x making _y via _x + _y + _a, 1, 2))",
+            "(set: _a to 1)(for: each _x, ...(a: 1, 2))[(print: _x)]",
+        ] {
+            let ast = parser::parse(src);
+            assert!(
+                translate_passage("test", &ast, "").is_err(),
+                "expected a hard error for {src}"
+            );
+        }
+    }
 
     #[test]
     fn test_plain_text_emits_h_text() {
@@ -2733,7 +2819,10 @@ mod tests {
         assert_eq!(result.callbacks.len(), 1);
         // Callback takes the h param, returns void
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
-        assert!(matches!(result.callbacks[0].sig.params[0], Type::InferVar(_)));
+        assert!(matches!(
+            result.callbacks[0].sig.params[0],
+            Type::InferVar(_)
+        ));
         assert_eq!(result.callbacks[0].sig.return_ty, Type::Void);
     }
 
@@ -2783,7 +2872,10 @@ You are at the plaza
         assert_eq!(result.callbacks.len(), 1);
         // Callback takes the h param
         assert_eq!(result.callbacks[0].sig.params.len(), 1);
-        assert!(matches!(result.callbacks[0].sig.params[0], Type::InferVar(_)));
+        assert!(matches!(
+            result.callbacks[0].sig.params[0],
+            Type::InferVar(_)
+        ));
     }
 
     #[test]
