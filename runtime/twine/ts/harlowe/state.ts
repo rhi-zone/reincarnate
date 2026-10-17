@@ -10,19 +10,13 @@
  * Harlowe also tracks `it` — the result of the most recent expression.
  */
 
-import { type SaveableState, type HistoryStrategy, type PlatformBundle, snapshotHistory, jsonStringifyStrict } from "../platform";
+import { type HistoryStrategy, snapshotHistory } from "../platform";
 
 // HANDWRITTEN
-export class HarloweState implements SaveableState {
+export class HarloweState {
   storyVars: Record<string, unknown> = {};
   tempVars: Record<string, unknown> = {};
-  private history: HistoryStrategy;
-  private platform: PlatformBundle;
-
-  constructor(platform: PlatformBundle, history?: HistoryStrategy) {
-    this.platform = platform;
-    this.history = history ?? snapshotHistory();
-  }
+  private history: HistoryStrategy = snapshotHistory();
 
   // --- Variable accessors ---
 
@@ -32,8 +26,13 @@ export class HarloweState implements SaveableState {
     return name in this.storyVars ? this.storyVars[name] : 0;
   }
 
-  /** Set a story variable by name (without the $ prefix). */
+  /** Set a story variable by name (without the $ prefix). Harlowe stores a copy of an array,
+   *  datamap or dataset, so that changing one variable never changes another; this runtime stores
+   *  the reference, so collections cannot be stored. */
   set(name: string, value: unknown): void {
+    if (Array.isArray(value) || value instanceof Map || value instanceof Set) {
+      throw new Error(`[harlowe] storing ${value.constructor.name} in $${name} is not implemented (Harlowe stores a copy; this runtime would share the reference)`);
+    }
     this.storyVars[name] = value;
   }
 
@@ -88,18 +87,6 @@ export class HarloweState implements SaveableState {
     return restored.title;
   }
 
-  historyLength(): number {
-    return this.history.length;
-  }
-
-  hasVisited(title: string): boolean {
-    return this.history.hasVisited(title);
-  }
-
-  visits(title: string): number {
-    return this.history.countVisits(title);
-  }
-
   currentPassage(): string | undefined {
     return this.history.peek();
   }
@@ -113,57 +100,5 @@ export class HarloweState implements SaveableState {
   /** `turns` keyword — number of passage transitions so far. */
   turns(): number {
     return this.history.length;
-  }
-
-  historyTitles(): string[] {
-    return this.history.titles();
-  }
-
-  forgetUndos(n: number): void {
-    this.history.forgetUndos(n);
-  }
-
-  forgetVisits(): void {
-    this.history.forgetVisits();
-  }
-
-  // --- Save slots (delegate to platform save service) ---
-
-  /** Save current state to a named slot. Returns true on success. */
-  saveSlot(name: string): boolean {
-    return this.platform.saveSlot(name);
-  }
-
-  /** Load state from a named slot. Returns passage title or undefined. */
-  loadSlot(name: string): string | undefined {
-    return this.platform.loadSlot(name);
-  }
-
-  /** Check if a save slot exists. */
-  hasSlot(name: string): boolean {
-    return this.platform.hasSlot(name);
-  }
-
-  // --- SaveableState implementation ---
-
-  serialize(): string {
-    const title = this.history.peek();
-    if (title === undefined) throw new Error("[harlowe] cannot serialize state before the first passage");
-    return jsonStringifyStrict({ title, variables: this.storyVars });
-  }
-
-  deserialize(data: string): string | undefined {
-    const parsed = JSON.parse(data);
-    if (typeof parsed.title !== "string" || typeof parsed.variables !== "object" || parsed.variables === null) {
-      throw new Error("[harlowe] malformed save data");
-    }
-    for (const key of Object.keys(this.storyVars)) {
-      delete this.storyVars[key];
-    }
-    Object.assign(this.storyVars, parsed.variables);
-    // Reset history — a loaded save starts a fresh history from the restored passage
-    this.history.forgetUndos(-1);
-    this.pushMoment(parsed.title);
-    return parsed.title;
   }
 }

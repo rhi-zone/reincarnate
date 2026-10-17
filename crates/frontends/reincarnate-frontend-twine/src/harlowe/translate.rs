@@ -171,8 +171,6 @@ const RUNTIME_VALUE_MACROS: &[&str] = &[
     "unique",
     "find",
     "passage",
-    "visited",
-    "history",
     "monthday",
     "cond",
 ];
@@ -808,13 +806,12 @@ impl TranslateCtx {
             "linkgoto" => {
                 self.emit_link_goto(mac);
             }
-            "linkrerun" => self.lower_link_rerun(mac),
 
             // URL navigation
             "openurl" => self.lower_open_url(mac),
 
             // Changers (side effect when hook present, otherwise create changer value)
-            "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font" | "align"
+            "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font"
             | "transition" | "t8n" | "transitionarrive" | "transitiondepart" | "hoverstyle"
             | "css" | "background" | "opacity" => {
                 self.emit_changer(mac);
@@ -835,10 +832,6 @@ impl TranslateCtx {
                 self.emit_value_macro_standalone(mac);
             }
 
-            // Save/load (side effects, with aliases)
-            "savegame" => self.lower_save_game(mac),
-            "loadgame" => self.lower_load_game(mac),
-
             // DOM manipulation (side effects)
             "replace" | "append" | "prepend" => {
                 self.lower_dom_macro(mac);
@@ -849,16 +842,6 @@ impl TranslateCtx {
                 self.lower_click_macro(mac);
             }
 
-            // State management
-            "forgetundos" => {
-                let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-                self.fb
-                    .system_call("Harlowe.Engine", "forget_undos", &args, Type::Void);
-            }
-            "forgetvisits" => {
-                self.fb
-                    .system_call("Harlowe.Engine", "forget_visits", &[], Type::Void);
-            }
             "ignore" => {
                 self.unhandled_macro(mac, "has no lowering");
             }
@@ -887,12 +870,6 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Navigation", "restart", &[], Type::Void);
             }
-
-            // link-fullscreen — link that toggles fullscreen
-            "linkfullscreen" => self.lower_simple_command(mac, "Harlowe.Engine", "link_fullscreen"),
-
-            // after — show hook after a delay
-            "after" => self.lower_after_macro(mac),
 
             // `(else-if:)` / `(else:)` outside an if-chain depend on the state of the
             // previous hook, which is not modelled.
@@ -980,16 +957,12 @@ impl TranslateCtx {
 
             "link" | "linkreplace" => Some(self.lower_link_macro_as_value(mac)),
             "linkgoto" => Some(self.lower_link_goto_as_value(mac)),
-            "linkrerun" => {
-                self.lower_link_rerun(mac);
-                None
-            }
             "openurl" => {
                 self.lower_open_url(mac);
                 None
             }
 
-            "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font" | "align"
+            "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font"
             | "transition" | "t8n" | "transitionarrive" | "transitiondepart" | "hoverstyle"
             | "css" | "background" | "opacity" => self.lower_changer_as_value(mac),
 
@@ -1635,13 +1608,26 @@ impl TranslateCtx {
         Some((result, end))
     }
 
+    /// Lower an argument of the changer macro `name`. A colour name given directly to
+    /// `(text-colour:)` or `(background:)` is passed as the string the runtime's colour
+    /// resolver reads; any other colour use is refused by `lower_expr`.
+    fn lower_changer_arg(&mut self, name: &str, arg: &Expr) -> ValueId {
+        match &arg.kind {
+            ExprKind::ColorLiteral(color)
+                if matches!(name, "color" | "colour" | "textcolour" | "textcolor" | "background") =>
+            {
+                self.fb.const_string(color.as_str())
+            }
+            _ => self.lower_expr(arg),
+        }
+    }
+
     fn lower_changer_as_value(&mut self, mac: &MacroNode) -> Option<ValueId> {
         let builder_name = match mac.name.as_str() {
             "color" | "colour" | "textcolour" | "textcolor" => "color",
             "background" => "background",
             "textstyle" => "textStyle",
             "font" => "font",
-            "align" => "align",
             "opacity" => "opacity",
             "css" => "css",
             "transition" | "t8n" | "transitionarrive" => "transition",
@@ -1664,7 +1650,11 @@ impl TranslateCtx {
 
         if let Some(ref hook) = mac.hook {
             // Changer with hook → h.color("red", child1, child2)
-            let mut call_args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
+            let mut call_args: Vec<ValueId> = mac
+                .args
+                .iter()
+                .map(|a| self.lower_changer_arg(&mac.name, a))
+                .collect();
             let children: Vec<ValueId> = self.lower_children_as_values(hook);
             call_args.extend(children);
             let ty = self.fb.fresh_var();
@@ -1675,7 +1665,7 @@ impl TranslateCtx {
             )
         } else if !matches!(
             mac.name.as_str(),
-            "color" | "colour" | "background" | "font" | "align" | "opacity" | "css" | "transition"
+            "color" | "colour" | "background" | "font" | "opacity" | "css" | "transition"
         ) {
             // The runtime applies a changer value by its own (hyphenated) name; only the
             // names above are spelled identically after Harlowe name normalisation.
@@ -1686,7 +1676,11 @@ impl TranslateCtx {
         } else {
             // Changer in expression context (no hook) → create_changer value
             let changer_name = self.fb.const_string(&mac.name);
-            let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
+            let args: Vec<ValueId> = mac
+                .args
+                .iter()
+                .map(|a| self.lower_changer_arg(&mac.name, a))
+                .collect();
             let mut call_args = vec![changer_name];
             call_args.extend(args);
             let ty = self.fb.fresh_var();
@@ -1757,37 +1751,6 @@ impl TranslateCtx {
         }
     }
 
-    // ── Save/load ──────────────────────────────────────────────────
-
-    fn lower_save_game(&mut self, mac: &MacroNode) {
-        if let Some(arg) = mac.args.first() {
-            let slot = self.lower_expr(arg);
-            let ty = self.fb.fresh_var();
-            self.fb
-                .system_call("Harlowe.Engine", "save_game", &[slot], ty);
-        } else {
-            self.unhandled_macro(mac, "without an argument");
-        }
-    }
-
-    fn lower_load_game(&mut self, mac: &MacroNode) {
-        if let Some(arg) = mac.args.first() {
-            let slot = self.lower_expr(arg);
-            self.fb
-                .system_call("Harlowe.Engine", "load_game", &[slot], Type::Void);
-        } else {
-            self.unhandled_macro(mac, "without an argument");
-        }
-    }
-
-    // ── Simple commands ────────────────────────────────────────────
-
-    fn lower_simple_command(&mut self, mac: &MacroNode, system: &str, method: &str) {
-        let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        let ty = self.fb.fresh_var();
-        self.fb.system_call(system, method, &args, ty);
-    }
-
     // ── DOM macros ─────────────────────────────────────────────────
 
     fn lower_dom_macro(&mut self, mac: &MacroNode) {
@@ -1834,25 +1797,6 @@ impl TranslateCtx {
 
         self.fb
             .system_call("Harlowe.Engine", "click_macro", &call_args, Type::Void);
-    }
-
-    // ── link-rerun ─────────────────────────────────────────────────
-
-    fn lower_link_rerun(&mut self, mac: &MacroNode) {
-        if let Some(arg) = mac.args.first() {
-            let text = self.lower_expr(arg);
-            if let Some(ref hook) = mac.hook {
-                let cb_name = self.make_callback_name("link_rerun");
-                let cb_ref = self.build_callback(&cb_name, hook);
-                self.fb
-                    .system_call("Harlowe.Engine", "link_rerun", &[text, cb_ref], Type::Void);
-            } else {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "printVal", &[text], ty);
-            }
-        } else {
-            self.unhandled_macro(mac, "without an argument");
-        }
     }
 
     // ── open-url ───────────────────────────────────────────────────
@@ -1907,28 +1851,6 @@ impl TranslateCtx {
         self.closure_depth -= 1;
 
         self.storylet_cond = Some(cond_fb.build());
-    }
-
-    // ── after ──────────────────────────────────────────────────────
-
-    fn lower_after_macro(&mut self, mac: &MacroNode) {
-        let delay = if let Some(arg) = mac.args.first() {
-            self.lower_expr(arg)
-        } else {
-            self.unhandled_macro(mac, "without a delay")
-        };
-        if let Some(ref hook) = mac.hook {
-            let cb_name = self.make_callback_name("after");
-            let cb_ref = self.build_callback(&cb_name, hook);
-            self.fb.system_call(
-                "Harlowe.Engine",
-                "after_macro",
-                &[delay, cb_ref],
-                Type::Void,
-            );
-        } else {
-            self.unhandled_macro(mac, "without a hook");
-        }
     }
 
     // ── HAL (Harlowe Audio Library) macros ─────────────────────────
@@ -2093,7 +2015,13 @@ impl TranslateCtx {
                     _ => self.unhandled(format!("bareword `{name}`")),
                 }
             }
-            ExprKind::ColorLiteral(color) => self.fb.const_string(color.as_str()),
+            // A Harlowe colour is a value of its own (it prints as a swatch, `+` blends two, `is`
+            // compares them); the runtime has only strings. The one place a colour name is
+            // faithfully a string is the argument of a colour changer (`lower_changer_arg`).
+            ExprKind::ColorLiteral(color) => self.unhandled(format!(
+                "colour `{color}` outside the argument of (text-colour:) or (background:): the \
+                 runtime represents colours as strings"
+            )),
             ExprKind::TimeLiteral(secs) => self.unhandled(format!(
                 "time literal ({secs} seconds): it has no lowering"
             )),
@@ -2348,7 +2276,10 @@ impl TranslateCtx {
             _ => {}
         }
 
-        let lowered_args: Vec<ValueId> = args.iter().map(|a| self.lower_expr(a)).collect();
+        let lowered_args: Vec<ValueId> = args
+            .iter()
+            .map(|a| self.lower_changer_arg(name, a))
+            .collect();
         let ty = self.fb.fresh_var();
 
         match name {
@@ -2416,14 +2347,6 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.Engine", "current_passage", &lowered_args, ty)
             }
-            "history" if lowered_args.is_empty() => {
-                let n = self.fb.const_string(name);
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.Engine", "meta", &[n], ty)
-            }
-            "history" => self.unhandled(
-                "function call `(history:)` with a lambda (the runtime ignores arguments)",
-            ),
             "macro" | "output" | "outputdata" => self.unhandled("custom macros have no lowering"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
@@ -2432,7 +2355,6 @@ impl TranslateCtx {
                         | "colour"
                         | "background"
                         | "font"
-                        | "align"
                         | "opacity"
                         | "css"
                         | "transition"
@@ -2721,6 +2643,21 @@ You are at the plaza
             "(print: (yearday:))",
             "(current-time:)",
             "(set: $x to (print: (sorted: ...$a)))",
+            "(save-game: \"a\")",
+            "(savegame: \"a\", \"file\")",
+            "(load-game: \"a\")",
+            "(forget-undos: 1)",
+            "(forget-visits: 1)",
+            "(link-rerun: \"x\")[y]",
+            "(link-fullscreen: \"a\", \"b\")",
+            "(after: 1s)[x]",
+            "(align: \"==>\")[x]",
+            "(set: $x to (align: \"==>\"))",
+            "(print: (history:))",
+            "(print: (visited: \"a\"))",
+            "(set: $c to red)",
+            "(print: red)",
+            "(set: $c to (text-colour: red + blue))",
         ] {
             let ast = parser::parse(src);
             assert!(
@@ -2855,10 +2792,10 @@ You are at the plaza
     #[test]
     fn test_changer_chain_in_content_composed_via_plus() {
         use reincarnate_core::ir::inst::Op;
-        // (align: "=><=")+(color: red)[content] in passage content:
+        // (opacity: 0.5)+(color: red)[content] in passage content:
         // the two changers must be composed via Harlowe.Engine.plus() and the result
         // applied to a styled() call. The "+" between them is changer composition, not text.
-        let ast = parser::parse("(align: \"=><=\")+(color: red)[hello]");
+        let ast = parser::parse("(opacity: 0.5)+(color: red)[hello]");
         let result = translate_passage("test_chain", &ast, "").unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {

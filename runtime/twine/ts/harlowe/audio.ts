@@ -48,7 +48,7 @@ export class HarloweAudio {
   /** Register a track from `hal.tracks` or `(newtrack:)`. */
   define_track(name: string, ...urls: string[]): void {
     if (urls.length === 0) throw new Error(`[harlowe-audio] track "${name}" has no sources`);
-    if (this.tracks.has(name)) return;
+    if (this.tracks.has(name)) throw new Error(`[harlowe-audio] track "${name}" is already defined`);
     const audio = new Audio();
     audio.preload = "auto";
     // Multi-format fallback via <source> elements

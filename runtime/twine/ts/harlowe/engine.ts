@@ -70,13 +70,6 @@ export class HarloweEngine {
     return s as Element;
   }
 
-  /** Get the current tw-passage. */
-  private passage(): Element {
-    const p = this.story().querySelector("tw-passage");
-    if (!p) throw new Error("[harlowe] no tw-passage in the story container");
-    return p;
-  }
-
   // --- Changers ---
 
   /** Create a changer value from a macro name and arguments. */
@@ -122,23 +115,6 @@ export class HarloweEngine {
       throw new Error(`[harlowe] \`not\` can only be used on booleans, not ${describe(val)}`);
     }
     return !val;
-  }
-
-  // --- Save/load ---
-
-  /** `(save-game: slot)` — save current game state. Returns true on success. */
-  save_game(slot: unknown): boolean {
-    return this.rt.State.saveSlot(requireString("save-game", slot));
-  }
-
-  /** `(load-game: slot)` — load game state and navigate to saved passage. */
-  load_game(slot: unknown): void {
-    const name = requireString("load-game", slot);
-    const title = this.rt.State.loadSlot(name);
-    if (!title) {
-      throw new Error(`[harlowe] (load-game:) slot "${name}" holds no saved game`);
-    }
-    this.rt.Navigation.goto(title);
   }
 
   // --- Collection operations ---
@@ -353,12 +329,6 @@ export class HarloweEngine {
           throw new Error("[harlowe] (passage:) takes an optional passage name");
         }
         return this.current_passage(args[0] as string | undefined);
-      // Meta queries
-      case "visited":
-        return this.rt.State.hasVisited(requireString("visited", args[0]));
-      case "history":
-        if (args.length > 0) throw new Error("[harlowe] (history:) with a lambda is not implemented");
-        return this.meta("history");
       case "monthday":
         if (args.length > 0) throw new Error("[harlowe] (monthday:) takes no values");
         return new Date().getDate();
@@ -391,16 +361,6 @@ export class HarloweEngine {
       throw new Error(`[harlowe] (passage:) no tags recorded for passage "${title}"`);
     }
     return this.passageInfo(title, tags);
-  }
-
-  // --- Meta queries ---
-
-  /** `(history:)` */
-  meta(name: string): unknown {
-    if (name !== "history") {
-      throw new Error(`[harlowe] unknown meta query: ${name}`);
-    }
-    return this.rt.State.historyTitles();
   }
 
   // --- DOM macros ---
@@ -482,91 +442,11 @@ export class HarloweEngine {
     });
   }
 
-  // --- State management ---
-
-  /** `(forget-undos: n)` */
-  forget_undos(n: unknown): void {
-    if (typeof n !== "number" || !Number.isInteger(n)) {
-      throw new Error(`[harlowe] (forget-undos:) requires an integer, got ${describe(n)}`);
-    }
-    this.rt.State.forgetUndos(n);
-  }
-
-  /** `(forget-visits:)` — clear visit history. */
-  forget_visits(): void {
-    this.rt.State.forgetVisits();
-  }
-
   // --- Navigation macros ---
 
   /** `(open-url:)` — open a URL in a new window. */
   open_url(url: unknown): void {
     window.open(requireString("open-url", url), "");
-  }
-
-  // --- Interactive link macros ---
-
-  /** `(link-rerun: text)[hook]` — link that reruns the hook on each click. */
-  link_rerun(text: unknown, cb: (h: HarloweContext) => void): void {
-    const doc = this.doc();
-    const link = doc.createElement("tw-link");
-    link.textContent = requireString("link-rerun", text);
-    const output = doc.createElement("span");
-    const rerun = (): void => {
-      output.innerHTML = "";
-      const h = new HarloweContext(output, this.rt, doc);
-      try { cb(h); } finally { h.closeAll(); }
-    };
-    link.addEventListener("click", (e: Event) => {
-      e.preventDefault();
-      rerun();
-    });
-    const wrapper = doc.createElement("span");
-    wrapper.appendChild(link);
-    wrapper.appendChild(output);
-    this.passage().appendChild(wrapper);
-  }
-
-  /** `(link-fullscreen:)` — link that toggles browser fullscreen. */
-  link_fullscreen(enterText: string, exitText: string, blockedText?: string): void {
-    if (typeof enterText !== "string" || typeof exitText !== "string") {
-      throw new Error("[harlowe] (link-fullscreen:) requires two strings");
-    }
-    if (blockedText !== undefined) {
-      throw new Error("[harlowe] (link-fullscreen:) blocked-text is not implemented");
-    }
-    if (!document.fullscreenEnabled) {
-      throw new Error("[harlowe] (link-fullscreen:) fullscreen is not available");
-    }
-    const doc = this.doc();
-    const link = doc.createElement("tw-link");
-    link.textContent = document.fullscreenElement ? exitText : enterText;
-    link.addEventListener("click", (e: Event) => {
-      e.preventDefault();
-      if (!document.fullscreenElement) {
-        void document.documentElement.requestFullscreen();
-        link.textContent = exitText;
-      } else {
-        void document.exitFullscreen();
-        link.textContent = enterText;
-      }
-    });
-    this.passage().appendChild(link);
-  }
-
-  // --- Timed macro ---
-
-  /** `(after: ms)[hook]` — render the hook after a delay in milliseconds. */
-  after_macro(delay: number, cb: (h: HarloweContext) => void): void {
-    const container = this.passage();
-    const doc = this.doc();
-    if (typeof delay !== "number" || Number.isNaN(delay)) {
-      throw new Error(`[harlowe] (after:) requires a number of milliseconds, got ${describe(delay)}`);
-    }
-    setTimeout(() => {
-      const h = new HarloweContext(container, this.rt, doc);
-      try { cb(h); } finally { h.closeAll(); }
-    }, delay);
   }
 }
 

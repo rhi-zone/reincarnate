@@ -15,7 +15,7 @@ import { HarloweState } from "./state";
 import { HarloweNavigation } from "./navigation";
 import { HarloweEngine } from "./engine";
 import { HarloweAudio } from "./audio";
-import { PlatformBundle, diffHistory, snapshotHistory, localStorageBackend, debounced } from "../platform";
+import { PlatformBundle } from "../platform";
 import type { PersistenceOpts } from "../platform";
 
 // HANDWRITTEN
@@ -26,12 +26,9 @@ export class HarloweRuntime {
   readonly Engine: HarloweEngine;
   readonly Audio: HarloweAudio;
 
-  constructor(persistence?: PersistenceOpts) {
+  constructor() {
     this.Platform = new PlatformBundle();
-    const history = persistence?.history === "diff"
-      ? diffHistory()
-      : snapshotHistory();
-    this.State = new HarloweState(this.Platform, history);
+    this.State = new HarloweState();
     this.Navigation = new HarloweNavigation(this);
     this.Engine = new HarloweEngine(this);
     this.Audio = new HarloweAudio();
@@ -69,32 +66,10 @@ export class HarloweRuntime {
       }
     }
 
-    const p = opts?.persistence;
-
-    // Wire persistence
-    let backend = localStorageBackend();
-    if (p?.debounce_ms) {
-      backend = debounced(backend, p.debounce_ms);
-    }
-    this.Platform.initSave(
-      this.State,
-      backend,
-      "reincarnate-harlowe-save-",
-      p?.autosave,
-    );
-
-    // Try to resume from autosave (unless autosave is explicitly disabled or resume is "ignore")
-    const autosave = p?.autosave !== false;
-    const resume = p?.resume ?? "auto";
-    if (resume === "prompt") throw new Error('[harlowe] persistence.resume "prompt" is not implemented');
-    if (autosave && resume !== "ignore") {
-      const resumed = this.Platform.tryResume();
-      if (resumed) {
-        const fn = this.Navigation.passages.get(resumed);
-        if (!fn) throw new Error(`[harlowe] autosave refers to unknown passage: "${resumed}"`);
-        this.Navigation.renderPassage(resumed, fn);
-        return;
-      }
+    // Harlowe's session autosave and save slots are not implemented, so no persistence
+    // configuration has an effect: any is refused.
+    if (opts?.persistence !== undefined) {
+      throw new Error("[harlowe] persistence configuration is not implemented (autosave, resume, save slots and history strategy have no effect)");
     }
 
     this.Navigation.goto(startPassage);

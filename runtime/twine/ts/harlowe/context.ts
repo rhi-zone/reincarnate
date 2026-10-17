@@ -128,28 +128,6 @@ function wrapInTransitionContainer(parent: HTMLElement, name: string, doc: Docum
   }, { once: true });
 }
 
-// --- Alignment resolution ---
-
-/** Alignment arrows as Harlowe's `(align:)` accepts them. Harlowe also gives the aligned element
- *  `max-width`, `margin-left` and `display: inline-block` styles, which are not implemented. */
-function resolveAlign(value: string): string {
-  if (!/^(==+>|<=+|=+><=+|<==+>)$/.test(value)) {
-    throw new Error(`[harlowe] (align:) requires an alignment arrow ("==>", "<==", "==><=" etc.), not "${value}"`);
-  }
-  const centre = value.indexOf("><");
-  if (centre !== -1) {
-    // Harlowe offsets a centred block by `round(centre / (length - 2) * 50)` percent; only the
-    // symmetric arrow (25) is a plain centring.
-    if (Math.round(centre / (value.length - 2) * 50) !== 25) {
-      throw new Error(`[harlowe] (align:) "${value}" is an off-centre alignment, which is not implemented`);
-    }
-    return "center";
-  }
-  if (value.startsWith("<") && value.endsWith(">")) return "justify";
-  if (value.includes(">")) return "right";
-  return "left";
-}
-
 // --- Changer application ---
 
 function requireArg<T>(changer: Changer, type: "string" | "number"): T {
@@ -188,9 +166,6 @@ function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = 
     }
     case "font":
       el.style.fontFamily = requireArg<string>(changer, "string");
-      break;
-    case "align":
-      el.style.textAlign = resolveAlign(requireArg<string>(changer, "string"));
       break;
     case "opacity": {
       const opacity = requireArg<number>(changer, "number");
@@ -557,15 +532,6 @@ export class HarloweContext {
   }
   font(v: string, ...children: Child[]): Node {
     return this.styled({ name: "font", args: [v] }, ...children);
-  }
-  align(v: string, ...children: Child[]): Node {
-    const el = this.doc.createElement("tw-align") as HTMLElement;
-    const a = resolveAlign(v);
-    el.style.textAlign = a;
-    this.appendChildren(el, children);
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
   }
   opacity(v: number, ...children: Child[]): Node {
     return this.styled({ name: "opacity", args: [v] }, ...children);

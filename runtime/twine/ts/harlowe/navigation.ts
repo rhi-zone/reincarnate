@@ -86,7 +86,6 @@ export class HarloweNavigation {
     }
     this.rt.State.pushMoment(target);
     this.renderPassage(target, fn);
-    this.rt.Platform.commitSave();
   }
 
   /** Include (embed) another passage inline using the provided context. */
@@ -131,7 +130,12 @@ export class HarloweNavigation {
     this.renderPassage(title, pfn);
   }
 
+  /** `(restart:)` — reload the page; Harlowe refuses it in the starting passage (the reload
+   *  would restart the story there again). */
   restart(): void {
+    if (this.rt.State.turns() <= 1) {
+      throw new Error("[harlowe] I mustn't (restart:) the story in the starting passage.");
+    }
     location.reload();
   }
 }
