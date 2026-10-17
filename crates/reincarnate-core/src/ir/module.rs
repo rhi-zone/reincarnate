@@ -618,18 +618,18 @@ impl Module {
     ///
     /// Breakdown: 5 arith ops × 4 types = 20, concat_str = 1, neg × 4 = 4,
     /// not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 35.
-    /// Math single-arg f64 = 17, math binary f64 = 5, string ops = 11, array ops = 3
-    /// (array_length_arr, array_contains_arr, string_join_arr) → 71,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 76.
+    /// Math single-arg f64 = 16, math binary f64 = 5, string ops = 10, array ops = 3
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 69,
+    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 74.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// select = 1 (select) → 77.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 83.
+    /// select = 1 (select) → 75.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 81.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 83;
+    pub const NUM_CORE_BUILTINS: u32 = 81;
 
     pub fn new(name: String) -> Self {
         let mut module = Self {
@@ -727,7 +727,7 @@ impl Module {
         // Math: single-argument f64 → f64.
         for op in &[
             "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "exp", "ln", "log2", "log10",
-            "abs", "floor", "ceil", "round", "trunc", "sign",
+            "abs", "floor", "ceil", "trunc", "sign",
         ] {
             let fid = self.register_runtime(format!("{op}_f64"), un(Type::Float(64)));
             self.core_builtin_fids.insert(fid);
@@ -773,16 +773,6 @@ impl Module {
             FunctionSig {
                 params: vec![Type::String, Type::Float(64)],
                 return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // string_index_of: (String, String) -> Float(64)  [needle, haystack]
-        let fid = self.register_runtime(
-            "string_index_of_str",
-            FunctionSig {
-                params: vec![Type::String, Type::String],
-                return_ty: Type::Float(64),
                 ..Default::default()
             },
         );
