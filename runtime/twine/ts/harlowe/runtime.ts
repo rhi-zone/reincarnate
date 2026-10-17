@@ -9,8 +9,6 @@
  * each with its own HarloweRuntime. No module-level mutable state.
  */
 
-import type { RenderRoot } from "../shared/render-root";
-import type { PassageFn } from "./navigation";
 import { HarloweState } from "./state";
 import { HarloweNavigation } from "./navigation";
 import { HarloweEngine } from "./engine";
@@ -36,12 +34,7 @@ export class HarloweRuntime {
    * first load, so a runtime that started would silently begin a fresh session where Harlowe
    * would resume; it does not start.
    */
-  start(
-    _passageMap: Record<string, PassageFn>,
-    _startPassage: string,
-    _tagMap?: Record<string, string[]>,
-    _opts?: { root?: RenderRoot },
-  ): never {
+  start(): never {
     throw new Error("[harlowe] starting is not supported: Harlowe resumes its session from sessionStorage on later loads in the same tab, which this runtime does not implement");
   }
 }
