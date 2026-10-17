@@ -502,7 +502,7 @@ pub(super) fn collect_class_references(
                 refs.value_refs.insert(entry.short_name.clone());
             } else if external_imports.contains_key(sc) {
                 refs.ext_value_refs.insert(sc.to_string());
-            } else if short != "Object" {
+            } else if short != "Object" && !registry.is_runtime_provided(short) {
                 // `extends Object` is omitted from the emitted class (every
                 // class is an Object), so it needs no import.
                 return Err(unresolved_reference(self_name, sc));
@@ -1020,7 +1020,7 @@ fn collect_named_type_ref(
         // Not in the intra-module registry — check external imports.
         if external_imports.contains_key(name) {
             ext_refs.insert(name.to_string());
-        } else {
+        } else if !registry.is_runtime_provided(short) {
             return Err(unresolved_reference(self_name, name));
         }
     }

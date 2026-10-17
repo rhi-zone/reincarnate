@@ -845,6 +845,78 @@ fn emit_nested_class_directory() {
     );
 }
 
+/// A one-class module whose class extends `super_class`, emitted to a directory.
+fn emit_class_extending(
+    super_class: &str,
+    runtime_config: &reincarnate_core::project::RuntimeConfig,
+) -> Result<(tempfile::TempDir, String), reincarnate_core::error::CoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mb = ModuleBuilder::new("game");
+    let type_id = mb.add_struct(StructDef {
+        name: "Child".into(),
+        namespace: Vec::new(),
+        fields: vec![],
+        visibility: Visibility::Public,
+    });
+    let sig = FunctionSig {
+        params: vec![Type::Value],
+        return_ty: Type::Void,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
+    fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
+    fb.ret(None);
+    let ctor_id = mb.add_function(fb.build());
+    mb.add_class(ClassDef {
+        name: "Child".into(),
+        namespace: Vec::new(),
+        type_id,
+        methods: vec![ctor_id],
+        super_class: Some(super_class.into()),
+        visibility: Visibility::Public,
+        static_fields: vec![],
+        is_interface: false,
+        interfaces: vec![],
+        abstract_members: vec![],
+        is_dynamic: false,
+        zero_initialized: false,
+    });
+    let mut module = mb.build();
+    emit_module_to_dir(
+        &mut module,
+        dir.path(),
+        &LoweringConfig::default(),
+        Some(runtime_config),
+        &DebugConfig::none(),
+    )?;
+    let out = fs::read_to_string(dir.path().join("game/Child.ts")).unwrap();
+    Ok((dir, out))
+}
+
+#[test]
+fn superclass_provided_by_the_class_preamble_needs_no_import() {
+    let config: reincarnate_core::project::RuntimeConfig = serde_json::from_str(
+        r#"{
+            "system_modules": {},
+            "scaffold": {},
+            "class_preamble": { "path": "gamemaker/object", "names": ["GMLObject"] },
+            "type_definitions": { "GMLObject": { "methods": {}, "fields": {} } }
+        }"#,
+    )
+    .unwrap();
+    let (_dir, out) = emit_class_extending("GMLObject", &config).unwrap();
+    assert!(out.contains("class Child extends GMLObject"), "{out}");
+}
+
+#[test]
+fn undeclared_superclass_is_an_error() {
+    let err = emit_class_extending("Missing", &flash_runtime_config()).unwrap_err();
+    assert!(
+        err.to_string().contains("Missing"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn emit_intra_module_imports() {
     let dir = tempfile::tempdir().unwrap();

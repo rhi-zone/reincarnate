@@ -284,6 +284,10 @@ pub(crate) struct ClassEntry {
 pub(crate) struct ClassRegistry {
     /// Keyed by both qualified name and bare name (fallback).
     pub(crate) classes: HashMap<String, ClassEntry>,
+    /// Type names the runtime config makes available to every emitted file
+    /// without a per-reference import: the class preamble's names and the
+    /// runtime type.
+    runtime_provided: HashSet<String>,
 }
 
 impl ClassRegistry {
@@ -294,6 +298,7 @@ impl ClassRegistry {
     fn from_module(
         module: &Module,
         class_names: &HashMap<String, String>,
+        runtime_config: Option<&RuntimeConfig>,
     ) -> Result<Self, CoreError> {
         let mut classes = HashMap::new();
         for class in &module.classes {
@@ -331,7 +336,32 @@ impl ClassRegistry {
                 path_segments: segments,
             });
         }
-        Ok(Self { classes })
+        let mut runtime_provided = HashSet::new();
+        if let Some(cfg) = runtime_config {
+            if let Some(preamble) = &cfg.class_preamble {
+                runtime_provided.extend(preamble.names.iter().cloned());
+            }
+            if let Some(rt_type) = &cfg.runtime_type {
+                runtime_provided.insert(rt_type.name.clone());
+            }
+        }
+        if let Some(name) = module
+            .runtime_type_id
+            .and_then(|id| module.types.get(id))
+            .and_then(|decl| decl.name())
+        {
+            runtime_provided.insert(name.to_string());
+        }
+        Ok(Self {
+            classes,
+            runtime_provided,
+        })
+    }
+
+    /// Whether `short_name` is a type the runtime config provides to every
+    /// emitted file (see [`ClassRegistry::runtime_provided`]).
+    pub(crate) fn is_runtime_provided(&self, short_name: &str) -> bool {
+        self.runtime_provided.contains(short_name)
     }
 
     pub(crate) fn lookup(&self, name: &str) -> Option<&ClassEntry> {
@@ -1168,7 +1198,7 @@ pub fn emit_module_to_dir(
 
     let (class_groups, free_funcs) = group_by_class(module)?;
     let class_names = build_class_names(module);
-    let registry = ClassRegistry::from_module(module, &class_names)?;
+    let registry = ClassRegistry::from_module(module, &class_names, runtime_config)?;
     let empty_type_defs = BTreeMap::new();
     let type_defs = runtime_config
         .map(|c| &c.type_definitions)
