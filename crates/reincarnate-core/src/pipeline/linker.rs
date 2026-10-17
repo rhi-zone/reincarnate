@@ -189,7 +189,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("helper", sig, Visibility::Public);
         fb.ret(None);
-        mb_a.add_function(fb.build());
+        mb_a.add_function(fb.build()).unwrap();
         let mod_a = mb_a.build();
 
         let mut mb_b = ModuleBuilder::new("mod_b");
@@ -252,7 +252,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("secret", sig, Visibility::Private);
         fb.ret(None);
-        mb_a.add_function(fb.build());
+        mb_a.add_function(fb.build()).unwrap();
         let mod_a = mb_a.build();
 
         let mut mb_b = ModuleBuilder::new("mod_b");
@@ -340,7 +340,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("main", sig, Visibility::Public);
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
 
         let result = link_modules(&[module]);
@@ -357,10 +357,10 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("f1", sig.clone(), Visibility::Public);
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let mut fb2 = FunctionBuilder::new("f2", sig, Visibility::Public);
         fb2.ret(None);
-        mb.add_function(fb2.build());
+        mb.add_function(fb2.build()).unwrap();
         let mod_a = mb.build();
 
         let table = link_modules(&[mod_a]).unwrap();
@@ -374,11 +374,16 @@ mod tests {
     #[test]
     fn duplicate_public_symbol_in_one_module_is_an_error() {
         let mut mb = ModuleBuilder::new("mod_a");
-        for _ in 0..2 {
-            let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
-            fb.ret(None);
-            mb.add_function(fb.build());
-        }
+        let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+        mb.add_global(Global {
+            name: "twice".to_string(),
+            ty: Type::Float(64),
+            visibility: Visibility::Public,
+            mutable: false,
+            init: None,
+        });
         let errors = link_modules(&[mb.build()]).unwrap_err();
         assert!(
             errors
@@ -386,6 +391,17 @@ mod tests {
                 .any(|e| e.to_string().contains("`twice` more than once")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn duplicate_function_name_is_refused_by_the_builder() {
+        let mut mb = ModuleBuilder::new("mod_a");
+        for n in 0..2 {
+            let mut fb = FunctionBuilder::new("twice", FunctionSig::default(), Visibility::Public);
+            fb.ret(None);
+            let added = mb.add_function(fb.build());
+            assert_eq!(added.is_err(), n == 1);
+        }
     }
 
     #[test]

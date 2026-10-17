@@ -677,7 +677,7 @@ mod tests {
 
     fn apply_mem2reg(func: Function) -> Function {
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let module = mb.build();
         let result = Mem2Reg.apply(module, None).unwrap();
         result.module.functions[FuncId::new(Module::NUM_CORE_BUILTINS)].clone()
@@ -987,7 +987,7 @@ mod tests {
         fb.ret(Some(loaded));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let r1 = Mem2Reg.apply(module, None).unwrap();
         assert!(r1.changed);
@@ -1014,7 +1014,7 @@ mod tests {
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = Mem2Reg.apply(module, None).unwrap();
         assert!(!result.changed, "no alloc/copy to eliminate → unchanged");

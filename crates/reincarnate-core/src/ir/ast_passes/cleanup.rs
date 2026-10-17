@@ -73,12 +73,14 @@ pub fn fold_identical_branch_assigns(body: &mut Vec<Stmt>) {
             _ => {}
         }
 
-        // Now try to hoist from this if/else.
+        // Now try to hoist from this if/else. When that leaves both branches
+        // empty the `if` itself goes, so its condition is taken out here (the
+        // emptied `if` is removed below, with a placeholder condition).
         let hoisted = match &mut body[i] {
             Stmt::If {
+                cond,
                 then_body,
                 else_body,
-                ..
             } if !then_body.is_empty() && !else_body.is_empty() => {
                 match (then_body.last(), else_body.last()) {
                     (
@@ -92,9 +94,13 @@ pub fn fold_identical_branch_assigns(body: &mut Vec<Stmt>) {
                         }),
                     ) if t1 == t2 && v1 == v2 => {
                         // Both branches end with the same assign -- hoist it.
-                        let assign = then_body.pop().unwrap();
                         else_body.pop();
-                        Some(assign)
+                        then_body.pop().map(|assign| {
+                            let emptied = then_body.is_empty() && else_body.is_empty();
+                            let cond = emptied
+                                .then(|| std::mem::replace(cond, Expr::Literal(Constant::Null)));
+                            (assign, cond)
+                        })
                     }
                     _ => None,
                 }
@@ -102,23 +108,11 @@ pub fn fold_identical_branch_assigns(body: &mut Vec<Stmt>) {
             _ => None,
         };
 
-        if let Some(assign) = hoisted {
-            // Clean up: if both branches are now empty, remove the if entirely
-            // (or keep the condition as an expr if it has side effects).
-            let remove_if = match &body[i] {
-                Stmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => then_body.is_empty() && else_body.is_empty(),
-                _ => false,
-            };
-
-            if remove_if {
-                let cond = match body.remove(i) {
-                    Stmt::If { cond, .. } => cond,
-                    _ => unreachable!(),
-                };
+        if let Some((assign, emptied_cond)) = hoisted {
+            if let Some(cond) = emptied_cond {
+                // Both branches are now empty: remove the `if` entirely (or
+                // keep the condition as an expr if it has side effects).
+                body.remove(i);
                 if expr_has_side_effects(&cond) {
                     body.insert(i, Stmt::Expr(cond));
                     body.insert(i + 1, assign);
@@ -582,16 +576,22 @@ fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
 
     for i in 0..body.len().saturating_sub(1) {
         // Match: if (C) { ...; vN = E; } else { B; }
-        let var_name = match &body[i] {
-            Stmt::If { then_body, .. } => match then_body.last() {
-                Some(Stmt::Assign {
-                    target: Expr::Var(name),
-                    ..
-                }) => name.clone(),
-                _ => continue,
-            },
+        let (outer_then, outer_else) = match &body[i] {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => (then_body, else_body),
             _ => continue,
         };
+        let Some(Stmt::Assign {
+            target: Expr::Var(name),
+            value: assign_value,
+        }) = outer_then.last()
+        else {
+            continue;
+        };
+        let var_name = name.clone();
 
         // Must have a corresponding uninit decl earlier in this scope.
         let decl_idx = (0..i).rev().find(|&j| {
@@ -620,12 +620,7 @@ fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
         // vN must not appear in the else_body at all (reads or writes).
         // Use stmt_references_var which checks both, unlike
         // count_var_reads_in_stmt which only counts reads.
-        let else_has_refs = match &body[i] {
-            Stmt::If { else_body, .. } => {
-                else_body.iter().any(|s| stmt_references_var(s, &var_name))
-            }
-            _ => unreachable!(),
-        };
+        let else_has_refs = outer_else.iter().any(|s| stmt_references_var(s, &var_name));
         if else_has_refs {
             continue;
         }
@@ -651,12 +646,9 @@ fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
         // vN's declaration is removed, so vN must not be referenced anywhere
         // else: not earlier in the outer then-branch, and not in either branch
         // of the use-site `if` (which moves inside the outer then-branch).
-        let then_prefix_refs = match &body[i] {
-            Stmt::If { then_body, .. } => then_body[..then_body.len() - 1]
-                .iter()
-                .any(|s| stmt_references_var(s, &var_name)),
-            _ => unreachable!(),
-        };
+        let then_prefix_refs = outer_then[..outer_then.len() - 1]
+            .iter()
+            .any(|s| stmt_references_var(s, &var_name));
         if then_prefix_refs
             || use_then.iter().any(|s| stmt_references_var(s, &var_name))
             || use_else.iter().any(|s| stmt_references_var(s, &var_name))
@@ -677,13 +669,7 @@ fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
         // Case C: use_else non-empty, neither exits -- duplicate else into outer else.
 
         // Clone values before mutating.
-        let assign_value = match &body[i] {
-            Stmt::If { then_body, .. } => match then_body.last() {
-                Some(Stmt::Assign { value, .. }) => value.clone(),
-                _ => unreachable!(),
-            },
-            _ => unreachable!(),
-        };
+        let assign_value = assign_value.clone();
         let mut new_cond = use_cond.clone();
         let use_then = use_then.clone();
         let use_else = use_else.clone();

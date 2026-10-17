@@ -102,18 +102,21 @@ fn try_fold_batch(body: &mut Vec<Stmt>) -> bool {
             // refs_after_decl = total - 1.
             let total = counts.get(name.as_str()).copied().unwrap_or(0);
             if total <= 1 {
-                remove_dead_var_decl(body, i);
-                changed = true;
+                let removed = remove_dead_var_decl(body, i);
+                if !removed {
+                    i += 1;
+                }
+                changed |= removed;
                 continue;
             }
         }
 
-        let name = match &body[i] {
+        let (name, init) = match &body[i] {
             Stmt::VarDecl {
                 name,
-                init: Some(_),
+                init: Some(init),
                 ..
-            } => name.clone(),
+            } => (name.clone(), init),
             _ => {
                 i += 1;
                 continue;
@@ -125,8 +128,11 @@ fn try_fold_batch(body: &mut Vec<Stmt>) -> bool {
 
         // Dead declaration: zero reads after the decl.
         if refs_after == 0 {
-            remove_dead_var_decl(body, i);
-            changed = true;
+            let removed = remove_dead_var_decl(body, i);
+            if !removed {
+                i += 1;
+            }
+            changed |= removed;
             continue;
         }
 
@@ -150,13 +156,6 @@ fn try_fold_batch(body: &mut Vec<Stmt>) -> bool {
                     continue;
                 }
             };
-
-        let init = match &body[i] {
-            Stmt::VarDecl {
-                init: Some(init), ..
-            } => init,
-            _ => unreachable!(),
-        };
 
         // The read must execute exactly once, unconditionally, or the init's
         // evaluation would become conditional or repeated. A literal is the
@@ -293,12 +292,12 @@ fn try_inline_ordered(body: &mut Vec<Stmt>) {
 
         let mut i = 0;
         while i < body.len() {
-            let (name, init_has_effects) = match &body[i] {
+            let (name, init_has_effects, init) = match &body[i] {
                 Stmt::VarDecl {
                     name,
                     init: Some(e),
                     ..
-                } => (name.clone(), expr_has_side_effects(e)),
+                } => (name.clone(), expr_has_side_effects(e), e),
                 _ => {
                     i += 1;
                     continue;
@@ -335,13 +334,6 @@ fn try_inline_ordered(body: &mut Vec<Stmt>) {
                 i += 1;
                 continue;
             }
-
-            let init = match &body[i] {
-                Stmt::VarDecl {
-                    init: Some(init), ..
-                } => init,
-                _ => unreachable!(),
-            };
 
             // If the init contains calls, don't move it past any statement
             // that also contains calls -- that would rearrange call order.
@@ -429,11 +421,11 @@ pub fn forward_substitute(body: &mut Vec<Stmt>) {
 fn try_forward_substitute_one(body: &mut Vec<Stmt>) -> bool {
     for i in 0..body.len() {
         // Match: x = E; where x is a Var
-        let name = match &body[i] {
+        let (name, value) = match &body[i] {
             Stmt::Assign {
                 target: Expr::Var(name),
-                ..
-            } => name.clone(),
+                value,
+            } => (name.clone(), value.clone()),
             _ => continue,
         };
 
@@ -465,11 +457,6 @@ fn try_forward_substitute_one(body: &mut Vec<Stmt>) -> bool {
         if i + 1 >= body.len() || count_var_reads_in_stmt(&body[i + 1], &name) == 0 {
             continue;
         }
-
-        let value = match &body[i] {
-            Stmt::Assign { value, .. } => value.clone(),
-            _ => unreachable!(),
-        };
 
         // The read must execute exactly once, unconditionally (a literal is
         // exempt), or the value's evaluation would become conditional or
@@ -570,25 +557,19 @@ fn try_merge_one_decl(body: &mut Vec<Stmt>) -> bool {
             }
 
             // First reference found. Is it a plain `name = value;`?
-            let is_plain_assign = matches!(
-                &body[j],
-                Stmt::Assign { target: Expr::Var(tname), value }
-                    if tname == &name && !expr_references_var(value, &name)
-            );
-
-            if !is_plain_assign {
-                break; // first reference isn't a mergeable assign
-            }
+            let value = match &body[j] {
+                Stmt::Assign {
+                    target: Expr::Var(tname),
+                    value,
+                } if tname == &name && !expr_references_var(value, &name) => value.clone(),
+                _ => break, // first reference isn't a mergeable assign
+            };
 
             // Safe to merge. Remove the uninit decl at i.
             body.remove(i);
             // The assign shifted left by 1.
             let assign_idx = j - 1;
             // Extract the value and replace with an initialized VarDecl.
-            let value = match std::mem::replace(&mut body[assign_idx], Stmt::Break) {
-                Stmt::Assign { value, .. } => value,
-                _ => unreachable!(),
-            };
             body[assign_idx] = Stmt::VarDecl {
                 name,
                 ty,

@@ -782,7 +782,7 @@ fn choose(v0: bool, v1: i64, v2: i64) -> i64 {
         let b = fb.param(1);
         let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
 
         let module = mb.build();
         let output = format!("{module}");

@@ -224,7 +224,7 @@ mod tests {
         func.value_types[vid] = infer_var();
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
         assert_eq!(locations.len(), 1);
         assert!(locations[0].contains("leaky_fn"));
@@ -246,7 +246,7 @@ mod tests {
         func.value_types.push(infer_var());
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let locations = unresolved(ValidateNoEscapedTypeVars.apply(mb.build(), None));
         assert_eq!(locations.len(), 1);
         assert!(locations[0].contains(&format!("v{}", live.index())));
@@ -265,7 +265,7 @@ mod tests {
         fb.ret(Some(p));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let result = ValidateNoEscapedTypeVars.apply(mb.build(), None).unwrap();
         assert!(!result.changed);
     }
@@ -283,7 +283,7 @@ mod tests {
         fb.ret(None);
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         mb.module_mut().types.push(TypeDecl::Object {
             name: Some("LeakyStruct".to_string()),
             namespace: vec![],

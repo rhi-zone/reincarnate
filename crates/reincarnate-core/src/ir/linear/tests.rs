@@ -888,18 +888,20 @@ fn count_calls_named(body: &[Stmt], name: &str) -> usize {
 #[test]
 fn short_circuit_lowering_keeps_call_unconditional() {
     let mut mb = ModuleBuilder::new("m");
-    let f = mb.add_function(
-        FunctionBuilder::new(
-            "f",
-            FunctionSig {
-                params: vec![],
-                return_ty: Type::Bool,
-                ..Default::default()
-            },
-            Visibility::Public,
+    let f = mb
+        .add_function(
+            FunctionBuilder::new(
+                "f",
+                FunctionSig {
+                    params: vec![],
+                    return_ty: Type::Bool,
+                    ..Default::default()
+                },
+                Visibility::Public,
+            )
+            .build(),
         )
-        .build(),
-    );
+        .unwrap();
     let sig = FunctionSig {
         params: vec![Type::Bool],
         return_ty: Type::Bool,

@@ -661,6 +661,13 @@ pub fn translate_abc_to_module(
         let id = mb.intern_type(&short);
         class_type_ids.insert(short, id);
     }
+    // `Object` is the root every AS3 class names as its superclass
+    // (`class_reference` admits only `Object` or a program class). It is not
+    // a class of the program, so it is declared here; `add_class` refuses a
+    // superclass that was never declared.
+    if abc.instances.iter().any(|i| i.super_name.0 != 0) {
+        mb.intern_type("Object");
+    }
 
     // Translate classes
     let mut entry_class_found = false;
@@ -676,7 +683,9 @@ pub fn translate_abc_to_module(
 
         let mut method_ids = Vec::new();
         for func in info.functions {
-            let fid = mb.add_function(func);
+            let fid = mb
+                .add_function(func)
+                .map_err(|e| format!("class #{i}: {e}"))?;
             method_ids.push(fid);
         }
 

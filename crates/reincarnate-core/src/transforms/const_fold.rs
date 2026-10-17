@@ -693,7 +693,7 @@ mod tests {
 
     fn apply_fold(func: crate::ir::Function) -> (crate::ir::Function, crate::ir::Module) {
         let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         let module = mb.build();
         let result = ConstantFolding.apply(module, None).unwrap();
         let func = result.module.functions[fid].clone();
@@ -723,30 +723,34 @@ mod tests {
     #[test]
     fn non_core_builtin_lookalikes_not_folded() {
         let mut mb = ModuleBuilder::new("test");
-        let add_x = mb.add_function(
-            FunctionBuilder::new(
-                "add_x",
-                FunctionSig {
-                    params: vec![Type::Int(64), Type::Int(64)],
-                    return_ty: Type::Int(64),
-                    ..Default::default()
-                },
-                Visibility::Public,
+        let add_x = mb
+            .add_function(
+                FunctionBuilder::new(
+                    "add_x",
+                    FunctionSig {
+                        params: vec![Type::Int(64), Type::Int(64)],
+                        return_ty: Type::Int(64),
+                        ..Default::default()
+                    },
+                    Visibility::Public,
+                )
+                .build(),
             )
-            .build(),
-        );
-        let string_upper = mb.add_function(
-            FunctionBuilder::new(
-                "string_upper",
-                FunctionSig {
-                    params: vec![Type::String],
-                    return_ty: Type::String,
-                    ..Default::default()
-                },
-                Visibility::Public,
+            .unwrap();
+        let string_upper = mb
+            .add_function(
+                FunctionBuilder::new(
+                    "string_upper",
+                    FunctionSig {
+                        params: vec![Type::String],
+                        return_ty: Type::String,
+                        ..Default::default()
+                    },
+                    Visibility::Public,
+                )
+                .build(),
             )
-            .build(),
-        );
+            .unwrap();
         let mut fb = FunctionBuilder::new(
             "caller",
             FunctionSig {
@@ -762,7 +766,7 @@ mod tests {
         let s = fb.const_string("abc");
         let up = fb.call(string_upper, &[s], Type::String);
         fb.ret(Some(up));
-        let caller = mb.add_function(fb.build());
+        let caller = mb.add_function(fb.build()).unwrap();
         let module = ConstantFolding.apply(mb.build(), None).unwrap().module;
         let func = &module.functions[caller];
         assert!(matches!(find_inst_for(func, sum).op, Op::Call { .. }));
@@ -1004,7 +1008,7 @@ mod tests {
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = ConstantFolding.apply(module, None).unwrap();
         assert!(!result.changed);
@@ -1136,7 +1140,7 @@ mod tests {
         fb.ret(None);
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = ConstantFolding.apply(module, None).unwrap();
         assert!(!result.changed);

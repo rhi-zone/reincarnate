@@ -124,7 +124,7 @@ pub(crate) mod tests {
             fb.try_call_named(callee, &[], Type::Void).unwrap();
         }
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     }
 
     #[test]
@@ -194,7 +194,7 @@ pub(crate) mod tests {
         fb.try_call_named("declared", &[], Type::Void).unwrap();
         fb.try_call_named("stateful", &[], Type::Void).unwrap();
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let declared: HashSet<FuncId> = [declared].into_iter().collect();
         refuse_unimplemented_runtime_calls(&mb.build(), &declared, src()).unwrap();
     }

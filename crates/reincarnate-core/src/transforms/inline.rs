@@ -349,7 +349,7 @@ mod tests {
         let callee_func = fb.build();
 
         // Pre-register my_abs stub so we have its FuncId before building the caller.
-        let callee_id = mb.register_function_stub("my_abs");
+        let callee_id = mb.register_function_stub("my_abs").unwrap();
 
         // Build caller: fn caller(v: f64) -> f64 { return my_abs(v) }
         let caller_sig = FunctionSig {
@@ -364,8 +364,8 @@ mod tests {
         let caller_func = fb2.build();
 
         // Replace stub with real callee body.
-        mb.replace_function(callee_id, callee_func);
-        let caller_id = mb.add_function(caller_func);
+        mb.replace_function(callee_id, callee_func).unwrap();
+        let caller_id = mb.add_function(caller_func).unwrap();
 
         let mut module = mb.build();
 

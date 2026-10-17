@@ -698,7 +698,7 @@ fn cleanup_unreachable(func: &mut Function) -> bool {
 /// to merge the values.
 ///
 /// Returns true if any changes were made.
-fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> bool {
+fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> Result<bool, CoreError> {
     let mut changed = false;
 
     // Unreachable blocks are skipped: earlier phases only keep branch args
@@ -726,12 +726,19 @@ fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> bool {
         // Both edges target the same block, so both must pass exactly one arg
         // per target param; anything else is malformed IR.
         let param_count = func.blocks[target].params.len();
-        assert!(
-            then_args.len() == param_count && else_args.len() == param_count,
-            "BrIf in {block_id:?} passes {} / {} args to {target:?}, which has {param_count} params",
-            then_args.len(),
-            else_args.len(),
-        );
+        if then_args.len() != param_count || else_args.len() != param_count {
+            return Err(CoreError::BranchArgCountMismatch {
+                function: func.name.clone(),
+                edge: format!(
+                    "br_if in {block_id:?} (then: {} args, else: {} args)",
+                    then_args.len(),
+                    else_args.len()
+                ),
+                target: format!("{target:?}"),
+                args: then_args.len().max(else_args.len()),
+                params: param_count,
+            });
+        }
 
         // Build unified args, inserting Select where they differ.
         let mut unified_args = Vec::with_capacity(then_args.len());
@@ -769,12 +776,12 @@ fn collapse_same_target_brif(func: &mut Function, select_fid: FuncId) -> bool {
         changed = true;
     }
 
-    changed
+    Ok(changed)
 }
 
 /// Run CFG simplification on a single function.
 /// Returns true if any changes were made.
-fn simplify_cfg(func: &mut Function, select_fid: FuncId) -> bool {
+fn simplify_cfg(func: &mut Function, select_fid: FuncId) -> Result<bool, CoreError> {
     let mut any_changed = false;
     loop {
         let mut changed = false;
@@ -785,14 +792,14 @@ fn simplify_cfg(func: &mut Function, select_fid: FuncId) -> bool {
         // the param is eliminated first.  This avoids inserting an unnecessary
         // select(cond, false, false) that would require a second fold to remove.
         changed |= eliminate_trivial_params(func);
-        changed |= collapse_same_target_brif(func, select_fid);
+        changed |= collapse_same_target_brif(func, select_fid)?;
         changed |= cleanup_unreachable(func);
         if !changed {
             break;
         }
         any_changed = true;
     }
-    any_changed
+    Ok(any_changed)
 }
 
 impl Transform for CfgSimplify {
@@ -817,7 +824,7 @@ impl Transform for CfgSimplify {
             if dirty.is_some_and(|d| !d.contains(&func_id)) {
                 continue;
             }
-            if simplify_cfg(&mut module.functions[func_id], select_fid) {
+            if simplify_cfg(&mut module.functions[func_id], select_fid)? {
                 changed_funcs.insert(func_id);
             }
         }
@@ -840,7 +847,7 @@ mod tests {
 
     fn apply_cfg_simplify(func: Function) -> Function {
         let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         let module = mb.build();
         let result = CfgSimplify.apply(module, None).unwrap();
         result.module.functions[fid].clone()
@@ -848,7 +855,7 @@ mod tests {
 
     fn apply_cfg_simplify_with_module(func: Function) -> (Function, Module) {
         let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         let module = mb.build();
         let result = CfgSimplify.apply(module, None).unwrap();
         let func = result.module.functions[fid].clone();
@@ -1399,7 +1406,7 @@ mod tests {
         fb.ret(Some(p));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = CfgSimplify.apply(module, None).unwrap();
         assert!(!result.changed);

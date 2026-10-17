@@ -246,7 +246,7 @@ impl TwineFrontend {
 
             let func_name = translate::passage_func_name(&passage.name);
             let result = translate::translate_passage(&passage.name, ast, &widget_names)?;
-            let func_id = mb.add_function(result.func);
+            let func_id = mb.add_function(result.func)?;
 
             // Register passage name → function name mapping for the passage registry
             mb.add_passage_name(passage.name.clone(), func_name);
@@ -259,7 +259,7 @@ impl TwineFrontend {
 
             // Add setter callback functions
             for setter_func in result.setter_callbacks {
-                mb.add_function(setter_func);
+                mb.add_function(setter_func)?;
             }
 
             // Translate extracted widgets as separate functions
@@ -272,9 +272,9 @@ impl TwineFrontend {
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
-                mb.add_function(widget_func);
+                mb.add_function(widget_func)?;
                 for cb in widget_callbacks {
-                    mb.add_function(cb);
+                    mb.add_function(cb)?;
                 }
             }
         }
@@ -399,7 +399,7 @@ impl TwineFrontend {
             let func_name = harlowe::translate::passage_func_name(&passage.name);
             let result =
                 harlowe::translate::translate_passage(&passage.name, &ast, &passage.source)?;
-            let func_id = mb.add_function(result.func);
+            let func_id = mb.add_function(result.func)?;
 
             // Register passage name → function name mapping
             mb.add_passage_name(passage.name.clone(), func_name);
@@ -412,7 +412,7 @@ impl TwineFrontend {
 
             // Add callback functions (link hooks, live intervals, etc.)
             for cb_func in result.callbacks {
-                mb.add_function(cb_func);
+                mb.add_function(cb_func)?;
             }
         }
 
@@ -444,7 +444,7 @@ impl TwineFrontend {
 
         // Generate HAL audio init function if any tracks or config were found.
         if hal_audio && (!hal_tracks.is_empty() || !hal_config.is_empty()) {
-            mb.add_function(generate_hal_init_function(&hal_tracks, &hal_config));
+            mb.add_function(generate_hal_init_function(&hal_tracks, &hal_config))?;
         }
 
         // Add format CSS (Harlowe built-in stylesheet) as an asset

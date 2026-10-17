@@ -702,7 +702,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("update", sig, Visibility::Public);
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
 
         assert!(generate_main(&[module], None, None).is_err());
@@ -723,7 +723,7 @@ mod tests {
         let mut fb = FunctionBuilder::new("MyApp::new", sig, Visibility::Public);
         fb.set_class(Vec::new(), "MyApp".into(), MethodKind::Constructor);
         fb.ret(None);
-        let ctor_id = mb.add_function(fb.build());
+        let ctor_id = mb.add_function(fb.build()).unwrap();
 
         mb.add_class(ClassDef {
             name: "MyApp".into(),
@@ -771,7 +771,7 @@ mod tests {
         };
         let mut fb = FunctionBuilder::new("start_game", sig, Visibility::Public);
         fb.ret(None);
-        let fid = mb.add_function(fb.build());
+        let fid = mb.add_function(fb.build()).unwrap();
 
         mb.set_entry_point(EntryPoint::CallFunction(fid));
         let module = mb.build();
@@ -803,7 +803,7 @@ mod tests {
         let mut fb_ctor = FunctionBuilder::new("App::new", sig, Visibility::Public);
         fb_ctor.set_class(Vec::new(), "App".into(), MethodKind::Constructor);
         fb_ctor.ret(None);
-        let ctor_id = mb.add_function(fb_ctor.build());
+        let ctor_id = mb.add_function(fb_ctor.build()).unwrap();
 
         mb.add_class(ClassDef {
             name: "App".into(),
@@ -869,7 +869,7 @@ mod tests {
             Visibility::Private,
         );
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let err = build_user_script_calls(&[mb.build()])
             .unwrap_err()
             .to_string();
@@ -885,7 +885,7 @@ mod tests {
             Visibility::Public,
         );
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         assert_eq!(
             build_user_script_calls(&[mb.build()]).unwrap(),
             "__user_script_0(_rt);"

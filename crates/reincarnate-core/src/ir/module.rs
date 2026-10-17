@@ -419,6 +419,10 @@ pub struct Module {
     /// Used by backends to identify which function calls are runtime method calls.
     #[serde(skip)]
     pub runtime_type_id: Option<TypeId>,
+    /// Function name -> id, for duplicate detection. Not serialized; rebuilt
+    /// on demand when it is out of step with `functions`.
+    #[serde(skip)]
+    func_index: HashMap<String, FuncId>,
 }
 
 impl Module {
@@ -440,6 +444,81 @@ impl Module {
         for (_id, func) in self.functions.iter() {
             self.name_table.func_names.push(func.name.clone());
         }
+        self.func_index.clear();
+        self.sync_func_index();
+    }
+
+    /// Bring `func_index` in step with `functions` (a no-op when it already is).
+    fn sync_func_index(&mut self) {
+        if self.func_index.len() != self.functions.len() {
+            self.func_index = self
+                .functions
+                .iter()
+                .map(|(id, f)| (f.name.clone(), id))
+                .collect();
+        }
+    }
+
+    /// Append `func` to the module without checking its name for a duplicate.
+    /// Only for [`Module::register_core_builtins`] (distinct literal names into
+    /// an empty module); everything else uses [`Module::push_function`].
+    fn push_function_unchecked(&mut self, func: Function) -> FuncId {
+        let name = func.name.clone();
+        self.name_table.func_names.push(name.clone());
+        let id = self.functions.push(func);
+        self.func_index.insert(name, id);
+        id
+    }
+
+    /// Append `func` to the module and return its id.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if a
+    /// function with the same name already exists, or if the name table is out
+    /// of step with the function arena.
+    pub fn push_function(&mut self, func: Function) -> Result<FuncId, crate::error::CoreError> {
+        if self.name_table.func_names.len() != self.functions.len() {
+            return Err(crate::error::CoreError::Project(format!(
+                "adding function `{}`: the name table has {} entries for {} functions",
+                func.name,
+                self.name_table.func_names.len(),
+                self.functions.len()
+            )));
+        }
+        self.sync_func_index();
+        if self.func_index.contains_key(&func.name) {
+            return Err(crate::error::CoreError::Project(format!(
+                "function `{}` is already defined in module `{}`",
+                func.name, self.name
+            )));
+        }
+        Ok(self.push_function_unchecked(func))
+    }
+
+    /// Replace the function at `id` with `func`, which must carry the same name.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if `id`
+    /// is not a function of this module or its name differs from `func.name`.
+    pub fn replace_function(
+        &mut self,
+        id: FuncId,
+        func: Function,
+    ) -> Result<(), crate::error::CoreError> {
+        let Some(existing) = self.functions.get(id) else {
+            return Err(crate::error::CoreError::Project(format!(
+                "replace_function: {id:?} is not a function of module `{}` (replacing `{}`)",
+                self.name, func.name
+            )));
+        };
+        if existing.name != func.name {
+            return Err(crate::error::CoreError::Project(format!(
+                "replace_function: {id:?} is `{}` but the replacement is `{}`",
+                existing.name, func.name
+            )));
+        }
+        self.functions[id] = func;
+        Ok(())
     }
 
     /// Get or create a [`TypeId`] for a named Object type.
@@ -588,6 +667,7 @@ impl Module {
             passage_storylets: BTreeMap::new(),
             diagnostics: Vec::new(),
             runtime_type_id: None,
+            func_index: HashMap::new(),
         };
         let core = module.register_core_builtins();
         (module, core)
@@ -787,6 +867,12 @@ impl Module {
                 "register_runtime: '{name}' is already registered"
             )));
         }
+        self.sync_func_index();
+        if self.func_index.contains_key(&name) {
+            return Err(crate::error::CoreError::Project(format!(
+                "register_runtime: '{name}' is already defined as a function"
+            )));
+        }
         Ok(self.push_runtime_stub(name, sig))
     }
 
@@ -822,9 +908,7 @@ impl Module {
             capture_params: Vec::new(),
             inline_hint: InlineHint::Default,
         };
-        let name_id = self.name_table.func_names.push(name.clone());
-        let id = self.functions.push(func);
-        debug_assert_eq!(id, name_id);
+        let id = self.push_function_unchecked(func);
         self.runtime_registry.insert(name, id);
         id
     }

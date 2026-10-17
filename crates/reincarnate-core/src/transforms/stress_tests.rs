@@ -224,7 +224,7 @@ fn build_diamond_chain(depth: usize) -> crate::ir::Function {
 /// Apply a pass to a function, check well-formedness, and verify idempotency.
 fn stress_pass<T: Transform>(pass: &T, func: crate::ir::Function) {
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     // First application.
@@ -357,7 +357,7 @@ fn stress_full_pipeline_varied_shapes() {
 
     for func in shapes {
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let module = mb.build();
 
         let pipeline = build_pipeline(&config).unwrap();

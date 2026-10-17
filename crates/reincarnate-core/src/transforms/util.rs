@@ -482,7 +482,7 @@ pub(crate) mod test_helpers {
     /// the second run reports no changes (idempotent).
     pub fn assert_idempotent<T: Transform>(pass: &T, func: Function) {
         let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         let module = mb.build();
         let r1 = pass.apply(module, None).unwrap();
         assert_well_formed(&r1.module.functions[fid]);

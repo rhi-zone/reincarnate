@@ -48,7 +48,7 @@ fn simple_add_function() {
         let b = fb.param(1);
         let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(out.contains("export function add(v0: number, v1: number): number {"));
@@ -90,7 +90,7 @@ fn branching_with_block_args() {
         fb.switch_to_block(else_block);
         fb.ret(Some(else_vals[0]));
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     // Structured output: if/else instead of dispatch loop.
@@ -215,7 +215,7 @@ fn no_runtime_import_without_system_calls() {
         };
         let mut fb = FunctionBuilder::new("noop", sig, Visibility::Public);
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(!out.contains("import"));
@@ -254,7 +254,7 @@ fn constants_all_types() {
         let f = fb.const_string("hello \"world\"\nnewline");
         fb.try_call_named("use_val", &[f], Type::Void).unwrap();
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(out.contains("null"), "Should contain null:\n{out}");
@@ -300,7 +300,7 @@ fn array_and_struct_init() {
         fb.try_call_named("use_val", &[obj], Type::Void).unwrap();
 
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     // Constants are inlined into the aggregate expressions.
@@ -333,7 +333,7 @@ fn mem2reg_plus_emit_eliminates_alloc_store_load() {
     fb.ret(Some(loaded));
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
     let module = mb.build();
 
     // Run mem2reg IR pass, then emit.
@@ -393,7 +393,7 @@ fn bracket_notation_for_non_ident_fields() {
         // Qualified field → short name extraction.
         let result = fb.get_field(obj, "flash.display::Loader", Type::Value);
         fb.ret(Some(result));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     // Qualified field should extract short name and use dot notation.
@@ -434,7 +434,7 @@ fn emit_structured_if_else() {
         fb.switch_to_block(merge_block);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     // Both branches are empty — entire if should be omitted.
@@ -479,7 +479,7 @@ fn emit_while_loop() {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -523,7 +523,7 @@ fn emit_for_loop() {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -576,7 +576,7 @@ fn emit_class_with_methods() {
         MethodKind::Constructor,
     );
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
 
     // Instance method: (this: unknown, amount: i32) -> void
     let method_sig = FunctionSig {
@@ -593,7 +593,7 @@ fn emit_class_with_methods() {
     let _this = fb.param(0);
     let _amount = fb.param(1);
     fb.ret(None);
-    let method_id = mb.add_function(fb.build());
+    let method_id = mb.add_function(fb.build()).unwrap();
 
     // Static method: (self: unknown, amount: i32) -> i32
     // AVM2 register 0 is always reserved, so static methods include
@@ -612,7 +612,7 @@ fn emit_class_with_methods() {
     let _self = fb.param(0);
     let p = fb.param(1);
     fb.ret(Some(p));
-    let static_id = mb.add_function(fb.build());
+    let static_id = mb.add_function(fb.build()).unwrap();
 
     // Getter: (this: unknown) -> i32
     let getter_sig = FunctionSig {
@@ -629,7 +629,7 @@ fn emit_class_with_methods() {
     let this = fb.param(0);
     let hp = fb.get_field(this, "hp", Type::Int(32));
     fb.ret(Some(hp));
-    let getter_id = mb.add_function(fb.build());
+    let getter_id = mb.add_function(fb.build()).unwrap();
 
     mb.intern_type("Object");
     mb.add_class(ClassDef {
@@ -711,7 +711,7 @@ fn emit_class_and_free_functions() {
     let mut fb = FunctionBuilder::new("Foo::new", sig, Visibility::Public);
     fb.set_class(Vec::new(), "Foo".into(), MethodKind::Constructor);
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
 
     mb.add_class(ClassDef {
         name: "Foo".into(),
@@ -737,7 +737,7 @@ fn emit_class_and_free_functions() {
     };
     let mut fb = FunctionBuilder::new("init", sig, Visibility::Public);
     fb.ret(None);
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
 
     let mut module = mb.build();
     let out = emit_module_to_string(
@@ -825,7 +825,7 @@ fn emit_nested_class_directory() {
         MethodKind::Constructor,
     );
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
 
     mb.add_class(ClassDef {
         name: "Swamp".into(),
@@ -888,7 +888,7 @@ fn emit_class_extending(
     let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
     fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
     mb.intern_type(super_class);
     mb.add_class(ClassDef {
         name: "Child".into(),
@@ -976,7 +976,7 @@ fn emit_intra_module_imports() {
         MethodKind::Constructor,
     );
     fb.ret(None);
-    let monster_ctor = mb.add_function(fb.build());
+    let monster_ctor = mb.add_function(fb.build()).unwrap();
 
     let mut fb = FunctionBuilder::new("Swamp::new", sig, Visibility::Public);
     fb.set_class(
@@ -985,7 +985,7 @@ fn emit_intra_module_imports() {
         MethodKind::Constructor,
     );
     fb.ret(None);
-    let swamp_ctor = mb.add_function(fb.build());
+    let swamp_ctor = mb.add_function(fb.build()).unwrap();
 
     mb.add_class(ClassDef {
         name: "Monster".into(),
@@ -1054,7 +1054,7 @@ fn qualified_call_emits_method_dispatch() {
         // Method call: receiver.outputText("text", true)
         let result = fb.call_method(receiver, "outputText", &[arg1, arg2], Type::Value);
         fb.ret(Some(result));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1079,7 +1079,7 @@ fn qualified_get_field_emits_short_name() {
         let obj = fb.param(0);
         let result = fb.get_field(obj, "classes:BaseContent::flags", Type::Value);
         fb.ret(Some(result));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1105,7 +1105,7 @@ fn qualified_set_field_emits_short_name() {
         let val = fb.param(1);
         fb.set_field(obj, "classes:BaseContent::flags", val);
         fb.ret(None);
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1132,7 +1132,7 @@ fn call_method_emits_receiver_dot_method() {
         let b = fb.param(1);
         let result = fb.call_method(a, "add", &[b], Type::Int(64));
         fb.ret(Some(result));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1154,7 +1154,7 @@ fn unqualified_callproperty_emits_receiver_dot_method() {
         let player = fb.param(0);
         let result = fb.call_method(player, "isNaga", &[], Type::Bool);
         fb.ret(Some(result));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1176,7 +1176,7 @@ fn cast_elided_when_source_type_matches() {
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         fb.ret(Some(casted));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1198,7 +1198,7 @@ fn cast_inlined_uses_as_t() {
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         fb.ret(Some(casted));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1223,7 +1223,7 @@ fn cast_binding_uses_type_annotation() {
         // Use the cast result in a non-dead side-effecting call to keep both uses alive.
         fb.call_method(x, "log", &[casted], Type::Void);
         fb.ret(Some(casted));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1266,7 +1266,7 @@ fn if_else_empty_else_suppressed() {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(out.contains("if (v0) {"), "Should have if block:\n{out}");
@@ -1306,7 +1306,7 @@ fn if_else_empty_then_flips_condition() {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1347,7 +1347,7 @@ fn if_else_both_empty_omits_entire_if() {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1389,7 +1389,7 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1431,7 +1431,7 @@ fn if_else_empty_then_flips_cmp_operator() {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1463,7 +1463,7 @@ fn emit_interface_class() {
     let mut fb = FunctionBuilder::new("IEventListener::new", sig, Visibility::Public);
     fb.set_class(Vec::new(), "IEventListener".into(), MethodKind::Constructor);
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
 
     mb.add_class(ClassDef {
         name: "IEventListener".into(),
@@ -1513,7 +1513,7 @@ fn type_check_struct_uses_is_type() {
         let x = fb.param(0);
         let check = fb.type_check(x, Type::Instance(monster_id));
         fb.ret(Some(check));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1539,7 +1539,7 @@ fn cast_struct_uses_as_type() {
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Instance(monster_id));
         fb.ret(Some(casted));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1564,7 +1564,7 @@ fn coerce_int_emits_inline_bitor() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Int(32));
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1585,7 +1585,7 @@ fn coerce_float_emits_number_call() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Float(64));
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1606,7 +1606,7 @@ fn coerce_uint_emits_inline_ushr() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::UInt(32));
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1627,7 +1627,7 @@ fn coerce_string_emits_string_call() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::String);
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1648,7 +1648,7 @@ fn coerce_bool_emits_boolean_call() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Bool);
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1670,7 +1670,7 @@ fn coerce_struct_emits_ts_assertion() {
         let x = fb.param(0);
         let coerced = fb.coerce(x, Type::Instance(monster_id));
         fb.ret(Some(coerced));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1698,7 +1698,7 @@ fn redundant_astype_eliminated() {
         // Cast to same type — should be eliminated by linear lowering.
         let casted = fb.cast(x, Type::Instance(monster_id));
         fb.ret(Some(casted));
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
     });
 
     assert!(
@@ -1757,7 +1757,7 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
     let this = fb.param(0);
     fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
     fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
+    let ctor_id = mb.add_function(fb.build()).unwrap();
     mb.add_class(ClassDef {
         name: "Child".into(),
         namespace: Vec::new(),
@@ -1820,7 +1820,7 @@ fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error:
     };
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.ret(None);
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
     emit_module_to_string(
         &mut mb.build(),
         &LoweringConfig::default(),
@@ -1902,7 +1902,7 @@ fn unresolved_flash_system_calls_are_errors() {
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
     fb.system_call("renderer", "clear", &[], Type::Void);
     fb.ret(None);
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
     let err = emit_module_to_string(
         &mut mb.build(),
         &LoweringConfig::default(),
@@ -1933,7 +1933,7 @@ fn emit_calling(callee: &str) -> Result<String, CoreError> {
     fb.set_registry(mb.runtime_registry().clone());
     fb.try_call_named(callee, &[], Type::Void).unwrap();
     fb.ret(None);
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
     emit_module_to_string(
         &mut mb.build(),
         &LoweringConfig::default(),
@@ -1974,7 +1974,7 @@ fn closure_reference_is_refused() {
     let c = fb.const_int(1, 64);
     let f = fb.make_closure("inner", &[c], Type::Value);
     fb.ret(Some(f));
-    mb.add_function(fb.build());
+    mb.add_function(fb.build()).unwrap();
     let err = emit_module_to_string(
         &mut mb.build(),
         &LoweringConfig::default(),

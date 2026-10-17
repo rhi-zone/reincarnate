@@ -182,7 +182,9 @@ pub fn translate_objects(
                             } else {
                                 MethodKind::Instance
                             };
-                            let fid = mb.add_function(func);
+                            let fid = mb
+                                .add_function(func)
+                                .map_err(|e| format!("{obj_name}: {e}"))?;
                             method_ids.push(fid);
                             // Closure functions extracted from with-bodies: same
                             // namespace/class as the event handler so that
@@ -191,7 +193,9 @@ pub fn translate_objects(
                                 extra.namespace = ns.clone();
                                 extra.class = Some(obj_name.clone());
                                 // method_kind = Closure already set by translate_with_body
-                                let fid = mb.add_function(extra);
+                                let fid = mb
+                                    .add_function(extra)
+                                    .map_err(|e| format!("{obj_name}: {e}"))?;
                                 method_ids.push(fid);
                             }
                             translated += 1;

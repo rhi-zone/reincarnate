@@ -442,8 +442,10 @@ pub(crate) fn substitute_var_in_expr(
 
     if let Expr::Var(n) = expr {
         if n.as_str() == name {
-            *expr = replacement.take().unwrap();
-            return true;
+            if let Some(value) = replacement.take() {
+                *expr = value;
+                return true;
+            }
         }
         return false;
     }
@@ -942,27 +944,23 @@ fn accumulate_reads_expr(expr: &Expr, counts: &mut HashMap<String, usize>) {
 /// expression statements.
 /// Remove a dead VarDecl at `idx` and clean up all orphaned assignments to it.
 /// If the init expression has side effects, it's preserved as an expression statement.
-pub(crate) fn remove_dead_var_decl(body: &mut Vec<Stmt>, idx: usize) {
-    let name = match &body[idx] {
-        Stmt::VarDecl { name, .. } => name.clone(),
-        _ => panic!("remove_dead_var_decl called on non-VarDecl"),
-    };
-    let has_side_effects = matches!(
-        &body[idx],
-        Stmt::VarDecl { init: Some(e), .. } if expr_has_side_effects(e)
-    );
-    if has_side_effects {
-        let init = match body.remove(idx) {
-            Stmt::VarDecl {
-                init: Some(expr), ..
-            } => expr,
-            _ => unreachable!(),
-        };
-        body.insert(idx, Stmt::Expr(init));
-    } else {
-        body.remove(idx);
+///
+/// Returns `false`, leaving `body` untouched, when the statement at `idx` is
+/// not a `VarDecl` (so a caller that loops on success cannot spin).
+pub(crate) fn remove_dead_var_decl(body: &mut Vec<Stmt>, idx: usize) -> bool {
+    match body.remove(idx) {
+        Stmt::VarDecl { name, init, .. } => {
+            if let Some(init) = init.filter(expr_has_side_effects) {
+                body.insert(idx, Stmt::Expr(init));
+            }
+            remove_dead_assigns(body, &name);
+            true
+        }
+        other => {
+            body.insert(idx, other);
+            false
+        }
     }
-    remove_dead_assigns(body, &name);
 }
 
 fn remove_dead_assigns(body: &mut Vec<Stmt>, name: &str) {

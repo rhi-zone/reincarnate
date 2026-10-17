@@ -25,7 +25,7 @@ fn const_fold_then_dce() {
     let func = fb.build();
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     // Fold constants.
@@ -77,7 +77,7 @@ fn mem2reg_then_dce() {
     let func = fb.build();
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     // Mem2Reg promotes to SSA (Load substituted with stored value, removed from blocks).
@@ -131,7 +131,7 @@ fn cfg_simplify_then_mem2reg() {
     let func = fb.build();
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     // Simplify CFG first.
@@ -189,7 +189,7 @@ fn full_pipeline_well_formed() {
     let func = fb.build();
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     let config = PassConfig::default();
@@ -226,7 +226,7 @@ fn full_pipeline_idempotent() {
     let func = fb.build();
 
     let mut mb = ModuleBuilder::new("test");
-    mb.add_function(func);
+    mb.add_function(func).unwrap();
     let module = mb.build();
 
     let config = PassConfig::default();

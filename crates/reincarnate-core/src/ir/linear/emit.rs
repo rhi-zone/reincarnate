@@ -921,10 +921,9 @@ impl<'a> EmitCtx<'a> {
 
     /// Flush all pending side-effecting inline expressions as statements.
     fn flush_side_effecting_inlines(&mut self, stmts: &mut Vec<Stmt>) {
-        let mut to_flush: Vec<ValueId> = self.side_effecting_inlines.keys().copied().collect();
-        to_flush.sort_by_key(|v| v.index());
-        for v in to_flush {
-            let expr = self.side_effecting_inlines.remove(&v).unwrap();
+        let mut to_flush: Vec<_> = self.side_effecting_inlines.drain().collect();
+        to_flush.sort_by_key(|(v, _)| v.index());
+        for (v, expr) in to_flush {
             self.se_flush_declared.insert(v);
             let name = self.value_name(v);
             if self.all_block_params.contains(&v) {

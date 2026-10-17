@@ -470,7 +470,7 @@ mod tests {
 
     fn apply_dce(func: Function) -> (Function, crate::ir::Module) {
         let mut mb = ModuleBuilder::new("test");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         let module = mb.build();
         let result = DeadCodeElimination.apply(module, None).unwrap();
         let func = result.module.functions[fid].clone();
@@ -561,7 +561,7 @@ mod tests {
         let _call_result = fb.call(side_effect_fid, &[], Type::Void);
         fb.ret(None);
 
-        let fid = mb.add_function(fb.build());
+        let fid = mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = DeadCodeElimination.apply(module, None).unwrap();
         let func = result.module.functions[fid].clone();
@@ -648,7 +648,7 @@ mod tests {
         fb.ret(Some(sum));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = DeadCodeElimination.apply(module, None).unwrap();
         assert!(!result.changed);

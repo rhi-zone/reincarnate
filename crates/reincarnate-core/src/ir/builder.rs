@@ -930,11 +930,13 @@ impl ModuleBuilder {
         }
     }
 
-    pub fn add_function(&mut self, func: Function) -> FuncId {
-        let name_id = self.module.name_table.func_names.push(func.name.clone());
-        let id = self.module.functions.push(func);
-        debug_assert_eq!(id, name_id);
-        id
+    /// Add a function to the module.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Project`](crate::error::CoreError::Project) if a
+    /// function with the same name already exists.
+    pub fn add_function(&mut self, func: Function) -> Result<FuncId, crate::error::CoreError> {
+        self.module.push_function(func)
     }
 
     /// Delegate to [`Module::register_runtime`] for pre-translation builtin registration.
@@ -965,7 +967,10 @@ impl ModuleBuilder {
     /// Creates a minimal stub (empty entry block, no params, `Void` return, Public)
     /// and pushes it into the module.  The stub body is replaced by
     /// [`replace_function`] after translation.
-    pub fn register_function_stub(&mut self, name: impl Into<String>) -> FuncId {
+    pub fn register_function_stub(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<FuncId, crate::error::CoreError> {
         use super::block::Block;
         use super::func::{InlineHint, MethodKind, Visibility};
         use super::inst::Terminator;
@@ -995,19 +1000,20 @@ impl ModuleBuilder {
             capture_params: Vec::new(),
             inline_hint: InlineHint::Default,
         };
-        let name_id = self.module.name_table.func_names.push(name);
-        let id = self.module.functions.push(stub);
-        debug_assert_eq!(id, name_id);
-        id
+        self.module.push_function(stub)
     }
 
     /// Replace a pre-registered stub with the real translated function.
     ///
-    /// # Panics
-    /// Panics (debug only) if the function name at `id` does not match `func.name`.
-    pub fn replace_function(&mut self, id: FuncId, func: Function) {
-        debug_assert_eq!(self.module.name_table.func_names[id], func.name);
-        self.module.functions[id] = func;
+    /// # Errors
+    /// Returns an error if `id` is not a function of the module or its name
+    /// does not match `func.name`.
+    pub fn replace_function(
+        &mut self,
+        id: FuncId,
+        func: Function,
+    ) -> Result<(), crate::error::CoreError> {
+        self.module.replace_function(id, func)
     }
 
     /// Return the set of all function names currently in the module.
@@ -1182,6 +1188,23 @@ mod tests {
 
     fn void_fn(name: &str) -> FunctionBuilder {
         FunctionBuilder::new(name, FunctionSig::default(), Visibility::Public)
+    }
+
+    #[test]
+    fn replace_function_checks_id_and_name() {
+        let mut mb = ModuleBuilder::new("m");
+        let stub = mb.register_function_stub("f").unwrap();
+        let mut ok = void_fn("f");
+        ok.ret(None);
+        mb.replace_function(stub, ok.build()).unwrap();
+        let mut renamed = void_fn("g");
+        renamed.ret(None);
+        assert!(mb.replace_function(stub, renamed.build()).is_err());
+        let missing = <FuncId as crate::entity::EntityRef>::new(10_000);
+        let mut other = void_fn("f");
+        other.ret(None);
+        assert!(mb.replace_function(missing, other.build()).is_err());
+        assert!(mb.register_function_stub("f").is_err());
     }
 
     #[test]
@@ -1381,7 +1404,7 @@ mod tests {
         let func = fb.build();
 
         let mut mb = ModuleBuilder::new("test_module");
-        let fid = mb.add_function(func);
+        let fid = mb.add_function(func).unwrap();
         mb.add_global(Global {
             name: "counter".into(),
             ty: Type::Int(64),

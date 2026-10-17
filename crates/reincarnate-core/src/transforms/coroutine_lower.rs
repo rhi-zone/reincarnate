@@ -78,7 +78,7 @@ mod tests {
             return_ty: Type::Void,
         });
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         mb.build()
     }
 
@@ -108,7 +108,7 @@ mod tests {
         let mut fb = FunctionBuilder::new("normal", sig, Visibility::Private);
         fb.ret(None);
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let result = CoroutineLowering.apply(mb.build(), None).unwrap();
         assert!(!result.changed);
     }

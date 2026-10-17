@@ -178,8 +178,8 @@ impl Frontend for GameMakerFrontend {
             .into_iter()
             .map(|(_, name)| name)
             .filter(|name| !runtime_reg.contains_key(name.as_str()))
-            .map(|name| (name.clone(), mb.register_function_stub(name)))
-            .collect();
+            .map(|name| Ok((name.clone(), mb.register_function_stub(name)?)))
+            .collect::<Result<_, CoreError>>()?;
 
         // Build combined registry: runtime builtins + user function stubs.
         let combined_registry: HashMap<String, FuncId> = mb
@@ -377,12 +377,12 @@ impl Frontend for GameMakerFrontend {
                     translate::translate_code_entry(bytecode, func_name, &ctx).map_err(|e| {
                         translate_err(&input.source, format!("stub {func_name}: {e}"))
                     })?;
-                mb.replace_function(*fid, func);
+                mb.replace_function(*fid, func)?;
                 for extra in extra_funcs {
                     if let Some(&efid) = user_func_registry.get(&extra.name) {
-                        mb.replace_function(efid, extra);
+                        mb.replace_function(efid, extra)?;
                     } else {
-                        mb.add_function(extra);
+                        mb.add_function(extra)?;
                     }
                 }
                 stub_count += 1;
@@ -841,15 +841,15 @@ fn translate_scripts(
         }
         // Use replace_function for pre-registered stubs, add_function for new ones.
         if let Some(&fid) = user_func_registry.get(&func.name) {
-            mb.replace_function(fid, func);
+            mb.replace_function(fid, func)?;
         } else {
-            mb.add_function(func);
+            mb.add_function(func)?;
         }
         for extra in extra_funcs {
             if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra);
+                mb.replace_function(fid, extra)?;
             } else {
-                mb.add_function(extra);
+                mb.add_function(extra)?;
             }
         }
         translated += 1;
@@ -959,12 +959,12 @@ fn translate_global_inits(
 
         let (func, extra_funcs) = translate::translate_code_entry(bytecode, &func_name, &ctx)
             .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
-        mb.add_function(func);
+        mb.add_function(func)?;
         for extra in extra_funcs {
             if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra);
+                mb.replace_function(fid, extra)?;
             } else {
-                mb.add_function(extra);
+                mb.add_function(extra)?;
             }
         }
         count += 1;
@@ -1554,7 +1554,7 @@ fn add_extension_stubs(
         let result = fb.try_call_named(stub_call, &[], ret_ty)?;
         fb.ret(Some(result));
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build())?;
     }
     Ok(())
 }

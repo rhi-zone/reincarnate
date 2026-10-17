@@ -175,7 +175,7 @@ impl TransformPipeline {
             enabled_descriptors.into_iter().map(|(_, d)| d).collect();
 
         let ordered = topo_sort(enabled)?;
-        let expanded = expand_invalidations(ordered, &enabled_descriptors);
+        let expanded = expand_invalidations(ordered, &enabled_descriptors)?;
 
         Ok(Self {
             transforms: expanded,
@@ -314,10 +314,11 @@ impl TransformPipeline {
             let mut first_iteration = true;
             let mut iterations_remaining = MAX_FIXPOINT_ITERATIONS;
             loop {
-                assert!(
-                    iterations_remaining > 0,
-                    "fixpoint did not converge after {MAX_FIXPOINT_ITERATIONS} iterations"
-                );
+                if iterations_remaining == 0 {
+                    return Err(CoreError::Project(format!(
+                        "fixpoint did not converge after {MAX_FIXPOINT_ITERATIONS} iterations"
+                    )));
+                }
                 iterations_remaining -= 1;
                 let mut any_changed = false;
                 let mut next_dirty: HashSet<FuncId> = HashSet::new();
@@ -507,7 +508,7 @@ fn topo_sort(
 fn expand_invalidations(
     mut passes: Vec<Box<dyn Transform>>,
     enabled: &[&PassDescriptor],
-) -> Vec<Box<dyn Transform>> {
+) -> Result<Vec<Box<dyn Transform>>, CoreError> {
     let mut changed = true;
     while changed {
         changed = false;
@@ -545,13 +546,14 @@ fn expand_invalidations(
                 };
 
                 let fresh = factory();
-                assert!(
-                    !fresh.run_once(),
-                    "pass {:?} invalidates {:?} but {:?} is run_once — it cannot be re-inserted",
-                    passes[i].name(),
-                    inv_name,
-                    inv_name,
-                );
+                if fresh.run_once() {
+                    return Err(CoreError::Project(format!(
+                        "pass {:?} invalidates {:?} but {:?} is run_once — it cannot be re-inserted",
+                        passes[i].name(),
+                        inv_name,
+                        inv_name,
+                    )));
+                }
                 let fresh_requires: Vec<&str> = fresh.requires().to_vec();
 
                 // Insert after the last dep of fresh in (i, abs_first_needer),
@@ -575,7 +577,7 @@ fn expand_invalidations(
             }
         }
     }
-    passes
+    Ok(passes)
 }
 
 /// Dump IR for all functions in `module` that pass the debug filter.

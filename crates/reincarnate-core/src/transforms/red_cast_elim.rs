@@ -166,7 +166,7 @@ mod tests {
         fb.ret(Some(cast));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = RedundantCastElimination.apply(module, None).unwrap();
         assert!(!result.changed);
@@ -208,7 +208,7 @@ mod tests {
         let func = fb.build();
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let module = mb.build();
 
         let result = RedundantCastElimination.apply(module, None).unwrap();
@@ -245,7 +245,7 @@ mod tests {
         fb.ret(Some(coerced));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = RedundantCastElimination.apply(module, None).unwrap();
         assert!(result.changed, "same-type coerce should be eliminated");
@@ -271,7 +271,7 @@ mod tests {
         fb.ret(Some(c2));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let module = mb.build();
         let result = RedundantCastElimination.apply(module, None).unwrap();
         assert!(result.changed);
@@ -307,7 +307,7 @@ mod tests {
         fb.ret(Some(cast));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let result = RedundantCastElimination.apply(mb.build(), None).unwrap();
         assert!(!result.changed, "Unknown -> Int cast is NOT redundant");
     }
@@ -328,7 +328,7 @@ mod tests {
         let cast = fb.cast(p, Type::Instance(foo_id));
         fb.ret(Some(cast));
 
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let result = RedundantCastElimination.apply(mb.build(), None).unwrap();
         assert!(
             result.changed,
@@ -356,7 +356,7 @@ mod tests {
         fb.ret(Some(coerced));
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(fb.build());
+        mb.add_function(fb.build()).unwrap();
         let result = RedundantCastElimination.apply(mb.build(), None).unwrap();
         assert!(
             result.changed,
@@ -384,7 +384,7 @@ mod tests {
         let func = fb.build();
 
         let mut mb = ModuleBuilder::new("test");
-        mb.add_function(func);
+        mb.add_function(func).unwrap();
         let module = mb.build();
 
         let result = RedundantCastElimination.apply(module, None).unwrap();
