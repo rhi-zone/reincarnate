@@ -513,7 +513,11 @@ fn datatype_to_ir_type(
 ) -> Result<Type, String> {
     match dt {
         DataType::Double | DataType::Int32 | DataType::Int16 => Ok(Type::Float(64)),
-        DataType::Float => Ok(Type::Float(32)),
+        // The emitted code has no single-precision rounding.
+        DataType::Float => Err(format!(
+            "{:#x}: {:?} on a Float (single-precision) operand is not translated",
+            inst.offset, inst.opcode
+        )),
         DataType::Int64 => Ok(Type::Int(64)),
         DataType::Bool => Ok(Type::Bool),
         DataType::String => Ok(Type::String),

@@ -269,6 +269,21 @@ fn translate_arithmetic_op(
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
     // Derive the return type from type1 (primary type tag on the instruction).
     let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
+    // The callee and result type are chosen from type1 alone, so a binary
+    // operation is translated only when type2 selects the same callee. An
+    // operand whose type is only known at run time (Variable), or any other
+    // pairing, would have its operation decided by type1 regardless of what the
+    // second operand is at run time.
+    if matches!(
+        inst.opcode,
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod
+    ) && type_suffix_for(inst.type1, inst)? != type_suffix_for(inst.type2, inst)?
+    {
+        return Err(format!(
+            "{:#x}: {:?} with operand types {:?} and {:?} (mixed operand types) is not translated",
+            inst.offset, inst.opcode, inst.type1, inst.type2
+        ));
+    }
 
     match inst.opcode {
         Opcode::Add => {
@@ -312,7 +327,13 @@ fn translate_arithmetic_op(
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
-        Opcode::Rem | Opcode::Mod => {
+        Opcode::Rem => {
+            return Err(format!(
+                "{:#x}: Rem is not translated (its semantics, distinct from Mod, are not established)",
+                inst.offset
+            ));
+        }
+        Opcode::Mod => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let suffix = type_suffix_for(inst.type1, inst)?;
@@ -354,7 +375,12 @@ fn translate_arithmetic_op(
 fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
     match dt {
         DataType::Double | DataType::Int32 | DataType::Int16 => Ok("f64"),
-        DataType::Float => Ok("f32"),
+        // The emitted code has no single-precision rounding, so a Float
+        // (f32) operation would compute in double precision.
+        DataType::Float => Err(format!(
+            "{:#x}: {:?} on a Float (single-precision) operand is not translated",
+            inst.offset, inst.opcode
+        )),
         DataType::Int64 => Err(format!(
             "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated",
             inst.offset, inst.opcode
@@ -1326,9 +1352,9 @@ fn translate_break_op(
                 // chknullish — GMS2.3+ only. Check if top of stack is nullish.
                 // Pushes boolean; original value stays on stack below.
                 // Used for ?? (nullish coalescing) and ?. (optional chaining).
-                if !ctx.bytecode_version.is_gms23_plus() {
+                if ctx.bytecode_version < datawin::BytecodeVersion::V17 {
                     return Err(format!(
-                        "{:#x}: chknullish (Break -10) in bytecode version {}, which predates GMS2.3",
+                        "{:#x}: chknullish (Break -10) in bytecode version {}, below 17",
                         inst.offset, ctx.bytecode_version.0
                     ));
                 }
@@ -1343,9 +1369,9 @@ fn translate_break_op(
             0xFFF5 => {
                 // pushref — GMS2.3+ only. Push asset reference onto stack.
                 // The extra Int32 operand encodes (type_tag << 24) | asset_index.
-                if !ctx.bytecode_version.is_gms23_plus() {
+                if ctx.bytecode_version < datawin::BytecodeVersion::V17 {
                     return Err(format!(
-                        "{:#x}: pushref (Break -11) in bytecode version {}, which predates GMS2.3",
+                        "{:#x}: pushref (Break -11) in bytecode version {}, below 17",
                         inst.offset, ctx.bytecode_version.0
                     ));
                 }

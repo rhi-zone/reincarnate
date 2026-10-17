@@ -1298,6 +1298,59 @@ fn test_variable_arithmetic_is_an_error() {
     assert!(err.contains("Variable-typed operand"), "{err}");
 }
 
+fn binary_arith(opcode: Opcode, type1: DataType, type2: DataType) -> Vec<Instruction> {
+    vec![
+        pushi(1),
+        pushi(2),
+        Instruction {
+            offset: 0,
+            opcode,
+            type1,
+            type2,
+            operand: Operand::None,
+        },
+        popz_any(),
+        exit_inst(),
+    ]
+}
+
+/// The callee is chosen from type1 alone, so an Int32 operand combined with a
+/// Variable operand is not translated.
+#[test]
+fn test_mixed_int32_variable_arithmetic_is_an_error() {
+    for (t1, t2) in [
+        (DataType::Int32, DataType::Variable),
+        (DataType::Double, DataType::Variable),
+        (DataType::Double, DataType::String),
+    ] {
+        let err = translate_expecting_error(binary_arith(Opcode::Add, t1, t2));
+        assert!(
+            err.contains("Variable-typed operand") || err.contains("mixed operand types"),
+            "{t1:?}/{t2:?}: {err}"
+        );
+    }
+}
+
+/// The emitted code has no single-precision rounding, so Float (f32)
+/// operations are not translated.
+#[test]
+fn test_float_arithmetic_is_an_error() {
+    let err =
+        translate_expecting_error(binary_arith(Opcode::Add, DataType::Float, DataType::Float));
+    assert!(err.contains("Float (single-precision)"), "{err}");
+}
+
+/// Rem is not translated.
+#[test]
+fn test_rem_is_an_error() {
+    let err = translate_expecting_error(binary_arith(
+        Opcode::Rem,
+        DataType::Double,
+        DataType::Double,
+    ));
+    assert!(err.contains("Rem is not translated"), "{err}");
+}
+
 /// A branch to something that is not a decoded instruction is an error, not a
 /// branch that is dropped.
 #[test]

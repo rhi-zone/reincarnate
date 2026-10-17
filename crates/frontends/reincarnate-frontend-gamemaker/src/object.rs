@@ -64,33 +64,35 @@ pub fn translate_objects(
 
         // Build instance field defaults from OBJT properties.
         let mut fields = Vec::new();
+        // The OBJT record stores sprite_index and depth as i32 and visible and
+        // persistent as u32. The GML-level types of these instance variables are
+        // not established, so the fields are untyped (unresolved inference is
+        // reported by RC0006); the file's own integer is the default.
         if obj.sprite_index >= 0 {
             fields.push(FieldDef {
                 name: "sprite_index".into(),
-                ty: Type::Float(64),
-                default: Some(Constant::Float(obj.sprite_index as f64)),
+                ty: Type::fresh_var(),
+                default: Some(Constant::Int(i64::from(obj.sprite_index))),
             });
         }
         if obj.depth != 0 {
             fields.push(FieldDef {
                 name: "depth".into(),
-                ty: Type::Float(64),
-                default: Some(Constant::Float(obj.depth as f64)),
+                ty: Type::fresh_var(),
+                default: Some(Constant::Int(i64::from(obj.depth))),
             });
         }
+        // datawin reduces the u32 `persistent` and `visible` words to bool, so the
+        // word the runtime would store is not available.
         if obj.persistent {
-            fields.push(FieldDef {
-                name: "persistent".into(),
-                ty: Type::Bool,
-                default: Some(Constant::Bool(true)),
-            });
+            return Err(format!(
+                "object {obj_name}: persistent is set, and its OBJT u32 word is not preserved by the parser (the GML type of persistent is not established)"
+            ));
         }
         if !obj.visible {
-            fields.push(FieldDef {
-                name: "visible".into(),
-                ty: Type::Bool,
-                default: Some(Constant::Bool(false)),
-            });
+            return Err(format!(
+                "object {obj_name}: visible is cleared, and its OBJT u32 word is not preserved by the parser (the GML type of visible is not established)"
+            ));
         }
 
         let ns = vec!["objects".into()];
