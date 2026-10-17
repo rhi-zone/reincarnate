@@ -17,7 +17,6 @@ use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, Visib
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use reincarnate_core::project::RuntimeConfig;
 
-use crate::runtime::SYSTEM_NAMES;
 use crate::types::ts_type;
 
 // Re-export public items from sub-modules.
@@ -68,9 +67,6 @@ fn detect_engine(runtime_config: Option<&RuntimeConfig>) -> EngineKind {
 
 /// Build a `LoweringConfig` augmented with engine-specific settings.
 ///
-/// - Flash: sets `scope_lookup_systems = ["Flash.Scope"]` so that scope-lookup
-///   SystemCalls are always-inlined for chain resolution in flash.rs.
-///   Also sets `foreach_iterator_system = "Flash.Iterator"` (HasNext2 for-of pattern).
 /// - Twine: sets `output_node_system = ("Harlowe.H", "h")` so that Harlowe output-node
 ///   SystemCalls are lowered to `h.method()` MethodCalls before optimization.
 pub(crate) fn lowering_config_for_engine<'a>(
@@ -104,26 +100,15 @@ pub(crate) fn lowering_config_for_engine<'a>(
         None
     };
 
-    let needs_flash = engine == EngineKind::Flash
-        && (config.scope_lookup_systems.is_empty()
-            || config.foreach_iterator_system.is_none()
-            || !config.construct_string_coerce
-            || !config.coerce_index_types);
     let needs_twine = engine == EngineKind::Twine && config.output_node_system.is_none();
     let needs_func_names = module_func_names.is_some() || module_pure_fids.is_some();
-    if needs_flash || needs_twine || needs_func_names {
+    if needs_twine || needs_func_names {
         let mut c = config.clone();
         if let Some(fnames) = module_func_names {
             c.func_names = fnames;
         }
         if let Some(pfids) = module_pure_fids {
             c.pure_fids = pfids;
-        }
-        if needs_flash {
-            c.scope_lookup_systems = vec!["Flash.Scope".to_string()];
-            c.foreach_iterator_system = Some("Flash.Iterator".to_string());
-            c.construct_string_coerce = true;
-            c.coerce_index_types = true;
         }
         if needs_twine {
             c.output_node_system = Some(("Harlowe.H".to_string(), "h".to_string()));
@@ -185,10 +170,6 @@ pub fn emit_module_to_string(
         .map(|c| &c.type_definitions)
         .unwrap_or(&empty_type_defs);
     let class_meta = ClassMeta::build(module, type_defs);
-    let mut known_classes: HashSet<String> = class_names.values().cloned().collect();
-    if let Some(rc) = runtime_config {
-        known_classes.extend(rc.type_definitions.keys().cloned());
-    }
 
     let engine = detect_engine(runtime_config);
     let mut stateful_system_aliases = BTreeMap::new();
@@ -229,8 +210,6 @@ pub fn emit_module_to_string(
     if module.classes.is_empty() {
         emit_functions(
             module,
-            &class_names,
-            &known_classes,
             &no_mutable_globals,
             lowering_config,
             engine,
@@ -246,7 +225,6 @@ pub fn emit_module_to_string(
         let (class_groups, free_funcs) = group_by_class(module)?;
         let no_sys_aliases = BTreeMap::new();
         for group in &class_groups {
-            let mut traits_buf = String::new();
             emit_class(
                 group,
                 module,
@@ -255,16 +233,12 @@ pub fn emit_module_to_string(
                 &no_mutable_globals,
                 &no_late_bound,
                 &no_short_to_qualified,
-                &known_classes,
                 lowering_config,
                 engine,
                 debug,
                 &mut out,
-                &mut traits_buf,
                 None,
             )?;
-            // In string mode (tests), append traits inline.
-            out.push_str(&traits_buf);
         }
         let closure_fids: Vec<FuncId> = free_funcs
             .iter()
@@ -281,8 +255,6 @@ pub fn emit_module_to_string(
                     &mut module.functions[fid],
                     &func_name,
                     &module.types,
-                    &class_names,
-                    &known_classes,
                     &no_mutable_globals,
                     lowering_config,
                     engine,
@@ -643,23 +615,12 @@ fn collect_transitive_imports(
     class_groups: &[ClassGroup],
     module: &Module,
     registry: &ClassRegistry,
-    class_meta: &ClassMeta,
     class_names: &HashMap<String, String>,
     global_names: &HashSet<String>,
     engine: EngineKind,
 ) -> HashMap<String, HashSet<String>> {
     let mut direct_value_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
     for group in class_groups {
-        let qualified = qualified_class_name(&group.class_def);
-        let empty_smo = HashMap::new();
-        let smo = class_meta
-            .static_method_owner_map
-            .get(&qualified)
-            .unwrap_or(&empty_smo);
-        let sfo = class_meta
-            .static_field_owner_map
-            .get(&qualified)
-            .unwrap_or(&empty_smo);
         let qualified = qualified_class_name(&group.class_def);
         let ts_name = class_names
             .get(&qualified)
@@ -670,8 +631,6 @@ fn collect_transitive_imports(
             module,
             registry,
             &module.external_imports,
-            smo,
-            sfo,
             global_names,
             engine,
             &ts_name,
@@ -694,7 +653,6 @@ fn emit_class_file(
     global_names: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     free_func_names: &HashSet<String>,
-    known_classes: &HashSet<String>,
     short_to_qualified: &HashMap<String, String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
@@ -757,18 +715,7 @@ fn emit_class_file(
     let mut out = String::new();
     let class_funcs = || group.methods.iter().map(|&fid| &module.functions[fid]);
     let all_systems = collect_system_names_from_funcs(class_funcs(), None);
-    // For Flash class files, generic shims and Flash.Memory are accessed via
-    // `this._shims` — strip them from the import set (no module-level singleton
-    // import needed).
-    let known_generics: BTreeSet<&str> = SYSTEM_NAMES.iter().copied().collect();
-    let systems = if engine == EngineKind::Flash {
-        all_systems
-            .into_iter()
-            .filter(|s| !known_generics.contains(s.as_str()) && s != "Flash.Memory")
-            .collect()
-    } else {
-        all_systems
-    };
+    let systems = all_systems;
     let mut _class_sys_aliases = BTreeMap::new();
     emit_runtime_imports_for(
         systems,
@@ -777,13 +724,6 @@ fn emit_class_file(
         runtime_config,
         &mut _class_sys_aliases,
     )?;
-    // Flash class files need the FlashShims type for constructor parameter annotations.
-    if engine == EngineKind::Flash && !group.class_def.is_interface {
-        let pref = "../".repeat(depth + 1);
-        let pref = pref.trim_end_matches('/');
-        let _ = writeln!(out, "import type {{ FlashShims }} from \"{pref}/runtime\";");
-        out.push('\n');
-    }
     let func_names_class: HashMap<FuncId, String> = module
         .functions
         .keys()
@@ -853,15 +793,6 @@ fn emit_class_file(
         out.push('\n');
     }
     let qualified = qualified_class_name(&group.class_def);
-    let empty_smo = HashMap::new();
-    let static_method_owners = class_meta
-        .static_method_owner_map
-        .get(&qualified)
-        .unwrap_or(&empty_smo);
-    let static_field_owners = class_meta
-        .static_field_owner_map
-        .get(&qualified)
-        .unwrap_or(&empty_smo);
     // Compute the disambiguated TypeScript identifier for self (used by
     // emit_intra_imports to avoid false self-import matches when two classes
     // share the same raw GML name).
@@ -880,8 +811,6 @@ fn emit_class_file(
         module,
         &segments,
         registry,
-        static_method_owners,
-        static_field_owners,
         global_names,
         mutable_global_names,
         module_exports,
@@ -893,7 +822,6 @@ fn emit_class_file(
         &mut out,
     );
 
-    let mut traits_buf = String::new();
     emit_class(
         group,
         module,
@@ -902,12 +830,10 @@ fn emit_class_file(
         mutable_global_names,
         &late_bound,
         short_to_qualified,
-        known_classes,
         lowering_config,
         engine,
         debug,
         &mut out,
-        &mut traits_buf,
         ts_name_override.as_deref(),
     )?;
 
@@ -917,114 +843,9 @@ fn emit_class_file(
     let path = file_dir.join(format!("{file_name}.ts"));
     fs::write(&path, &out).map_err(CoreError::Io)?;
 
-    // Write companion _traits.ts file for Flash registration calls.
-    if !traits_buf.is_empty() {
-        write_traits_file(
-            group,
-            &traits_buf,
-            &segments,
-            &short_name,
-            class_names,
-            registry,
-            module,
-            runtime_config,
-            depth,
-            &file_dir,
-        )?;
-    }
-
     // Barrel export path: relative from module_dir.
     let export_path = segments.join("/");
     barrel_exports.push(export_path);
-    if !traits_buf.is_empty() {
-        let mut traits_segments = segments.clone();
-        if let Some(last) = traits_segments.last_mut() {
-            *last = format!("{last}_traits");
-        }
-        barrel_exports.push(traits_segments.join("/"));
-    }
-    Ok(())
-}
-
-/// Write the companion `_traits.ts` file for Flash class registration calls.
-#[allow(clippy::too_many_arguments)]
-fn write_traits_file(
-    group: &ClassGroup,
-    traits_buf: &str,
-    segments: &[String],
-    short_name: &str,
-    class_names: &HashMap<String, String>,
-    registry: &ClassRegistry,
-    module: &Module,
-    runtime_config: Option<&RuntimeConfig>,
-    depth: usize,
-    file_dir: &Path,
-) -> Result<(), CoreError> {
-    let prefix = "../".repeat(depth + 1);
-    let prefix = prefix.trim_end_matches('/');
-    let mut traits_file = String::new();
-    // Import only the registration functions actually used.
-    let mut reg_names = Vec::new();
-    if traits_buf.contains("registerClass(") {
-        reg_names.push("registerClass");
-    }
-    if traits_buf.contains("registerClassTraits(") {
-        reg_names.push("registerClassTraits");
-    }
-    if traits_buf.contains("registerInterface(") {
-        reg_names.push("registerInterface");
-    }
-    if let Some(preamble) = runtime_config.and_then(|c| c.class_preamble.as_ref()) {
-        let _ = writeln!(
-            traits_file,
-            "import {{ {} }} from \"{prefix}/runtime/{}\";",
-            reg_names.join(", "),
-            preamble.path,
-        );
-    }
-    // Import the class itself (use disambiguated TS identifier, not filesystem name).
-    let qualified = qualified_class_name(&group.class_def);
-    let ts_name = class_names
-        .get(&qualified)
-        .cloned()
-        .unwrap_or_else(|| short_name.to_string());
-    let _ = writeln!(
-        traits_file,
-        "import {{ {ts_name} }} from \"./{short_name}\";"
-    );
-    // Import interface classes referenced by registerInterface.
-    let mut traits_segments = segments.to_vec();
-    if let Some(last) = traits_segments.last_mut() {
-        *last = format!("{last}_traits");
-    }
-    for iface_qualified in &group.class_def.interfaces {
-        let iface_ts = class_names
-            .get(iface_qualified.as_str())
-            .cloned()
-            .unwrap_or_else(|| {
-                let short = iface_qualified
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(iface_qualified);
-                sanitize_ident(short)
-            });
-        if let Some(entry) = registry.lookup(iface_qualified) {
-            // In-module interface — relative path.
-            let rel = relative_import_path(&traits_segments, &entry.path_segments);
-            let _ = writeln!(traits_file, "import {{ {iface_ts} }} from \"{rel}\";");
-        } else if let Some(ext) = module.external_imports.get(iface_qualified) {
-            // External runtime interface — import from runtime path.
-            let _ = writeln!(
-                traits_file,
-                "import {{ {} }} from \"{prefix}/runtime/{}\";",
-                ext.short_name, ext.module_path,
-            );
-        }
-    }
-    traits_file.push('\n');
-    traits_file.push_str(traits_buf);
-    let traits_path = file_dir.join(format!("{short_name}_traits.ts"));
-    fs::write(&traits_path, &traits_file).map_err(CoreError::Io)?;
     Ok(())
 }
 
@@ -1062,7 +883,6 @@ fn emit_runtime_functions_file(
     module_dir: &Path,
     runtime_fids: &[FuncId],
     generated_runtime_names: &BTreeSet<String>,
-    class_names: &HashMap<String, String>,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     engine: EngineKind,
@@ -1094,7 +914,6 @@ fn emit_runtime_functions_file(
     // Import any handwritten runtime functions called from within this file.
     emit_function_imports_with_prefix(&external_calls, &mut out, "..", runtime_config, module);
 
-
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
 
@@ -1103,15 +922,12 @@ fn emit_runtime_functions_file(
     // Runtime body functions are pure — no stateful names, no game free funcs.
     let no_sys_aliases = BTreeMap::new();
     let no_stateful_names = std::collections::BTreeSet::new();
-    let known_classes: HashSet<String> = class_names.values().cloned().collect();
     for &fid in runtime_fids {
         let func_name = module.name_table.func_name(fid).to_string();
         emit_function(
             &mut module.functions[fid],
             &func_name,
             &module.types,
-            class_names,
-            &known_classes,
             &HashSet::new(),
             effective_lowering_ref,
             engine,
@@ -1138,11 +954,9 @@ fn emit_free_functions_file(
     module_dir: &Path,
     free_funcs: &[FuncId],
     free_func_names: &HashSet<String>,
-    class_names: &HashMap<String, String>,
     registry: &ClassRegistry,
     global_names: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
-    known_classes: &HashSet<String>,
     module_exports: &BTreeMap<String, Vec<String>>,
     generated_runtime_names: &BTreeSet<String>,
     lowering_config: &LoweringConfig,
@@ -1156,15 +970,7 @@ fn emit_free_functions_file(
     let mut out = String::new();
     let free_fn_iter = || free_funcs.iter().map(|&fid| &module.functions[fid]);
     let all_free_systems = collect_system_names_from_funcs(free_fn_iter(), None);
-    // Flash.Memory is per-instance (accessed via _shims) — no module-level import.
-    let systems = if engine == EngineKind::Flash {
-        all_free_systems
-            .into_iter()
-            .filter(|s| s != "Flash.Memory")
-            .collect()
-    } else {
-        all_free_systems
-    };
+    let systems = all_free_systems;
     let mut _free_sys_aliases = BTreeMap::new();
     emit_runtime_imports_for(systems, &mut out, 0, runtime_config, &mut _free_sys_aliases)?;
     let func_names_free: HashMap<FuncId, String> = module
@@ -1247,8 +1053,6 @@ fn emit_free_functions_file(
             &module.types,
             registry,
             &module.external_imports,
-            &HashMap::new(),
-            &HashMap::new(),
             global_names,
             engine,
             None,
@@ -1322,8 +1126,6 @@ fn emit_free_functions_file(
                 &mut module.functions[fid],
                 &func_name,
                 &module.types,
-                class_names,
-                known_classes,
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
@@ -1440,7 +1242,6 @@ pub fn emit_module_to_dir(
         &class_groups,
         module,
         &registry,
-        &class_meta,
         &class_names,
         &global_names,
         engine,
@@ -1459,7 +1260,6 @@ pub fn emit_module_to_dir(
             &global_names,
             &mutable_global_names,
             &free_func_names,
-            &known_classes,
             &short_to_qualified,
             module_exports,
             &transitive_value_imports,
@@ -1479,11 +1279,9 @@ pub fn emit_module_to_dir(
         &module_dir,
         &free_funcs,
         &free_func_names,
-        &class_names,
         &registry,
         &global_names,
         &mutable_global_names,
-        &known_classes,
         module_exports,
         &generated_runtime_names,
         lowering_config,
@@ -1503,7 +1301,6 @@ pub fn emit_module_to_dir(
         &module_dir,
         &runtime_fids,
         &generated_runtime_names,
-        &class_names,
         lowering_config,
         runtime_config,
         engine,

@@ -11,16 +11,9 @@ use super::qualified_class_name;
 
 /// Pre-computed class hierarchy metadata used during emission.
 pub(super) struct ClassMeta {
-    pub(super) ancestor_sets: HashMap<String, HashSet<String>>,
-    pub(super) method_name_sets: HashMap<String, HashSet<String>>,
-    /// Methods visible in the PARENT class (not the class itself).
-    /// Used to determine which methods need the `override` modifier.
+    /// Members visible in the PARENT class (not the class itself).
+    /// Used to determine which members need the `override` modifier.
     pub(super) parent_method_name_sets: HashMap<String, HashSet<String>>,
-    pub(super) instance_field_sets: HashMap<String, HashSet<String>>,
-    pub(super) static_method_owner_map: HashMap<String, HashMap<String, String>>,
-    pub(super) static_field_owner_map: HashMap<String, HashMap<String, String>>,
-    /// Instance/Free method names that are bindable (excludes getters, setters, statics, constructors).
-    pub(super) bindable_method_sets: HashMap<String, HashSet<String>>,
 }
 
 impl ClassMeta {
@@ -38,13 +31,7 @@ impl ClassMeta {
             type_defs,
         );
         Self {
-            ancestor_sets: build_ancestor_sets(module, type_defs),
             parent_method_name_sets,
-            method_name_sets,
-            instance_field_sets,
-            static_method_owner_map,
-            static_field_owner_map,
-            bindable_method_sets: build_bindable_method_sets(module, type_defs),
         }
     }
 }
@@ -63,59 +50,6 @@ fn resolve_parent<'a>(
     // Fall back to short name.
     let short = sc.rsplit("::").next().unwrap_or(sc);
     class_by_short.get(short).copied()
-}
-
-/// Build a map from qualified class name to the set of ancestor short names.
-///
-/// For each class, the set includes the class's own short name and the short
-/// names of all superclasses reachable via `super_class` links within the module.
-pub(super) fn build_ancestor_sets(
-    module: &Module,
-    type_defs: &BTreeMap<String, ExternalTypeDef>,
-) -> HashMap<String, HashSet<String>> {
-    let class_by_short: HashMap<&str, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (c.name.as_str(), c))
-        .collect();
-    let class_by_qualified: HashMap<String, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (qualified_class_name(c), c))
-        .collect();
-
-    let mut result = HashMap::new();
-    for class in &module.classes {
-        let mut ancestors = HashSet::new();
-        ancestors.insert(class.name.clone());
-        let mut current = class;
-        let mut external_start: Option<&str> = None;
-        while let Some(ref sc) = current.super_class {
-            let short = sc.rsplit("::").next().unwrap_or(sc);
-            ancestors.insert(short.to_string());
-            match resolve_parent(sc, &class_by_qualified, &class_by_short) {
-                Some(parent) => current = parent,
-                None => {
-                    external_start = Some(short);
-                    break;
-                }
-            }
-        }
-        // Continue walking through external type definitions.
-        let mut ext_cur = external_start;
-        while let Some(ext_name) = ext_cur {
-            if let Some(def) = type_defs.get(ext_name) {
-                ext_cur = def.extends.as_deref();
-                if let Some(parent) = ext_cur {
-                    ancestors.insert(parent.to_string());
-                }
-            } else {
-                break;
-            }
-        }
-        result.insert(qualified_class_name(class), ancestors);
-    }
-    result
 }
 
 /// Build a mapping from qualified class name → set of all method short names
@@ -281,68 +215,6 @@ pub(super) fn build_parent_member_sets(
             HashSet::new()
         };
         result.insert(qualified, parent_members);
-    }
-    result
-}
-
-/// Build a mapping from qualified class name → set of bindable method short names.
-/// Only includes Instance and Free methods — excludes Getter, Setter, Static,
-/// and Constructor.  Does NOT include bare getter/setter property names.
-pub(super) fn build_bindable_method_sets(
-    module: &Module,
-    type_defs: &BTreeMap<String, ExternalTypeDef>,
-) -> HashMap<String, HashSet<String>> {
-    let class_by_short: HashMap<&str, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (c.name.as_str(), c))
-        .collect();
-    let class_by_qualified: HashMap<String, &ClassDef> = module
-        .classes
-        .iter()
-        .map(|c| (qualified_class_name(c), c))
-        .collect();
-
-    let mut result = HashMap::new();
-    for class in &module.classes {
-        let mut names = HashSet::new();
-        let mut current = class;
-        let mut external_parent: Option<&str> = None;
-        loop {
-            for &fid in &current.methods {
-                if let Some(f) = module.functions.get(fid) {
-                    if matches!(f.method_kind, MethodKind::Instance | MethodKind::Free) {
-                        if let Some(short) = f.name.rsplit("::").next() {
-                            names.insert(short.to_string());
-                        }
-                    }
-                }
-            }
-            match current.super_class {
-                Some(ref sc) => {
-                    let short = sc.rsplit("::").next().unwrap_or(sc);
-                    match resolve_parent(sc, &class_by_qualified, &class_by_short) {
-                        Some(parent) => current = parent,
-                        None => {
-                            external_parent = Some(short);
-                            break;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-        // Continue walking through external type definitions.
-        let mut ext_cur = external_parent;
-        while let Some(ext_name) = ext_cur {
-            if let Some(def) = type_defs.get(ext_name) {
-                names.extend(def.methods.keys().cloned());
-                ext_cur = def.extends.as_deref();
-            } else {
-                break;
-            }
-        }
-        result.insert(qualified_class_name(class), names);
     }
     result
 }

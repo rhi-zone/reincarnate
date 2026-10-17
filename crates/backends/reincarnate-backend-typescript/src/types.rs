@@ -119,7 +119,9 @@ pub fn ts_type(ty: &Type) -> String {
         Type::Instance(id) => panic!(
             "ts_type: Type::Instance({id:?}) printed without module_types; use ts_type_with_module"
         ),
-        Type::ClassRef(id) => panic!("ts_type: Type::ClassRef({id:?}) has no defined TypeScript type"),
+        Type::ClassRef(id) => {
+            panic!("ts_type: Type::ClassRef({id:?}) has no defined TypeScript type")
+        }
         Type::Function(sig) => {
             let params: Vec<_> = sig
                 .params
@@ -147,30 +149,11 @@ pub fn ts_type(ty: &Type) -> String {
             }
             parts.join(" | ")
         }
-        Type::InferVar(v) => panic!("ts_type: unresolved Type::InferVar({v:?}) reached the printer"),
+        Type::InferVar(v) => {
+            panic!("ts_type: unresolved Type::InferVar({v:?}) reached the printer")
+        }
         // The honest type of a genuinely dynamic value.
         Type::Value => "unknown".into(),
-    }
-}
-
-/// Map an IR [`Type`] to its TypeScript representation in a Flash-specific context.
-///
-/// Differs from [`ts_type`] in one way: `Map<Value, _>` → `"Dictionary"` (the
-/// Flash runtime class that wraps `Map<unknown, unknown>` with a Proxy that supports
-/// bracket-notation access).  Callers must ensure `Dictionary` is imported.
-pub fn flash_ts_type(ty: &Type) -> String {
-    match ty {
-        Type::Map(k, _) if matches!(k.as_ref(), Type::Value) => "Dictionary".into(),
-        _ => ts_type(ty),
-    }
-}
-
-/// Map an IR [`Type`] to its TypeScript representation for Flash in a context
-/// where `module_types` is available to resolve [`Type::Instance`].
-pub fn flash_ts_type_with_module(ty: &Type, module_types: &PrimaryMap<TypeId, TypeDecl>) -> String {
-    match ty {
-        Type::Map(k, _) if matches!(k.as_ref(), Type::Value) => "Dictionary".into(),
-        _ => ts_type_with_module(ty, module_types),
     }
 }
 
@@ -200,27 +183,6 @@ pub fn ts_type_with_names_and_module(
 ) -> String {
     match ty {
         Type::Instance(id) => instance_name_with_names(*id, class_names, module_types),
-        _ => ts_type_with_names(ty, class_names),
-    }
-}
-
-/// Like [`flash_ts_type_with_names`] but also resolves `Type::Instance(id)` via `module_types`.
-pub fn flash_ts_type_with_names_and_module(
-    ty: &Type,
-    class_names: &HashMap<String, String>,
-    module_types: &PrimaryMap<TypeId, TypeDecl>,
-) -> String {
-    match ty {
-        Type::Map(k, _) if matches!(k.as_ref(), Type::Value) => "Dictionary".into(),
-        Type::Instance(id) => instance_name_with_names(*id, class_names, module_types),
-        _ => flash_ts_type_with_names(ty, class_names),
-    }
-}
-
-/// Like [`flash_ts_type`] but resolves disambiguated class names from `class_names`.
-pub fn flash_ts_type_with_names(ty: &Type, class_names: &HashMap<String, String>) -> String {
-    match ty {
-        Type::Map(k, _) if matches!(k.as_ref(), Type::Value) => "Dictionary".into(),
         _ => ts_type_with_names(ty, class_names),
     }
 }

@@ -5,39 +5,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
-use reincarnate_core::entity::PrimaryMap;
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{
-    structurize, ClassDef, Constant, FieldDef, FuncId, Function, MethodKind, Module, Type, TypeId,
+    structurize, ClassDef, Constant, FieldDef, FuncId, Function, MethodKind, Module, Type,
 };
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use reincarnate_core::project::RuntimeConfig;
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
-use crate::types::{
-    find_type_id, flash_ts_type_with_names_and_module, ts_type_with_names_and_module,
-};
+use crate::types::{find_type_id, ts_type_with_names_and_module};
 
 use super::rewrites;
 use super::scaffold::ClassMeta;
 use super::{lowering_config_for_engine, qualified_class_name, sanitize_ident, EngineKind};
-
-/// Build a map from short class name → TypeId for all Object TypeDecls in `module_types`.
-///
-/// Used to populate `FlashRewriteCtx::class_type_ids` so that Flash rewrites can
-/// construct `Type::Instance(id)` casts without needing `Type::Struct(name)`.
-fn build_class_type_ids(module_types: &PrimaryMap<TypeId, TypeDecl>) -> HashMap<String, TypeId> {
-    module_types
-        .iter()
-        .filter_map(|(id, decl)| {
-            decl.name().map(|name| {
-                let short = name.rsplit("::").next().unwrap_or(name).to_string();
-                (short, id)
-            })
-        })
-        .collect()
-}
 
 pub(crate) struct ClassGroup {
     pub(crate) class_def: ClassDef,
@@ -104,8 +84,6 @@ pub(super) fn group_by_class(module: &Module) -> Result<(Vec<ClassGroup>, Vec<Fu
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_functions(
     module: &mut Module,
-    class_names: &HashMap<String, String>,
-    known_classes: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
@@ -136,8 +114,6 @@ pub(super) fn emit_functions(
                 &mut module.functions[id],
                 &func_name,
                 &module.types,
-                class_names,
-                known_classes,
                 mutable_global_names,
                 effective_lowering_ref,
                 engine,
@@ -161,8 +137,6 @@ pub(super) fn emit_function(
         reincarnate_core::ir::TypeId,
         reincarnate_core::ir::module::TypeDecl,
     >,
-    class_names: &HashMap<String, String>,
-    known_classes: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
@@ -197,38 +171,14 @@ pub(super) fn emit_function(
     };
     let js_func = crate::lower::lower_function(&ast, &ctx);
     let mut js_func = match engine {
-        EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
-            js_func,
-            closure_bodies,
-            None,
-        )?,
-        EngineKind::Flash => {
-            let class_type_ids = build_class_type_ids(module_types);
-            let rewrite_ctx = crate::rewrites::flash::FlashRewriteCtx {
-                class_names: class_names.clone(),
-                class_type_ids,
-                ancestors: HashSet::new(),
-                method_names: HashSet::new(),
-                instance_fields: HashSet::new(),
-                has_self: false,
-                suppress_super: false,
-                parent_is_runtime: false,
-                is_cinit: false,
-                is_constructor: false,
-                is_static: false,
-                static_fields: HashSet::new(),
-                static_method_owners: HashMap::new(),
-                static_field_owners: HashMap::new(),
-                const_instance_fields: HashSet::new(),
-                class_short_name: None,
-                bindable_methods: HashSet::new(),
-                closure_bodies: HashMap::new(),
-                known_classes: known_classes.clone(),
-                activation_var: None,
-                activation_slots: std::collections::HashSet::new(),
-            };
-            crate::rewrites::flash::rewrite_flash_function(js_func, &rewrite_ctx)
+        EngineKind::GameMaker => {
+            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, closure_bodies, None)?
         }
+        EngineKind::Flash => crate::rewrites::flash::rewrite_flash_function(js_func, false)
+            .map_err(|message| CoreError::UnsupportedLowering {
+                function: func_name.to_string(),
+                message,
+            })?,
         EngineKind::Twine => {
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
         }
@@ -284,12 +234,10 @@ pub(super) fn emit_class(
     mutable_global_names: &HashSet<String>,
     late_bound: &HashSet<String>,
     short_to_qualified: &HashMap<String, String>,
-    known_classes: &HashSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     debug: &DebugConfig,
     out: &mut String,
-    traits_out: &mut String,
     override_class_name: Option<&str>,
 ) -> Result<(), CoreError> {
     let qualified = qualified_class_name(&group.class_def);
@@ -331,24 +279,6 @@ pub(super) fn emit_class(
         ""
     };
     let _ = writeln!(out, "{vis}{abstract_kw}class {class_name}{extends} {{");
-    if engine == EngineKind::Flash {
-        // Add `override` when the immediate in-module parent also declares [QN_KEY].
-        // External runtime parents (Proxy, MovieClip, etc.) don't have [QN_KEY].
-        let parent_is_in_module = group
-            .class_def
-            .super_class
-            .as_deref()
-            .filter(|sc| *sc != "Object")
-            .is_some_and(|sc| {
-                let base = sc.rsplit("::").next().unwrap_or(sc);
-                module.classes.iter().any(|c| c.name == base)
-            });
-        out.push_str(&crate::emit_flash_traits::emit_flash_class_header(
-            &qualified,
-            parent_is_in_module,
-        ));
-    }
-
     // Hoist parent member set lookup so it's available for field override detection below.
     let empty_set_early: HashSet<String> = HashSet::new();
     let parent_method_names_early = class_meta
@@ -359,11 +289,7 @@ pub(super) fn emit_class(
     // Static fields from ClassDef (class-level Slot/Const + promoted instance Consts).
     for f in &group.class_def.static_fields {
         let ident = sanitize_ident(&f.name);
-        let ts = if engine == EngineKind::Flash {
-            flash_ts_type_with_names_and_module(&f.ty, class_names, &module.types)
-        } else {
-            ts_type_with_names_and_module(&f.ty, class_names, &module.types)
-        };
+        let ts = ts_type_with_names_and_module(&f.ty, class_names, &module.types);
         let ov = if parent_method_names_early.contains(f.name.as_str()) {
             "override "
         } else {
@@ -384,11 +310,7 @@ pub(super) fn emit_class(
     // Instance fields from the class's TypeDecl.
     for field in &group.fields {
         let ident = sanitize_ident(&field.name);
-        let ts = if engine == EngineKind::Flash {
-            flash_ts_type_with_names_and_module(&field.ty, class_names, &module.types)
-        } else {
-            ts_type_with_names_and_module(&field.ty, class_names, &module.types)
-        };
+        let ts = ts_type_with_names_and_module(&field.ty, class_names, &module.types);
         // A field that shadows a parent-class field/method needs `override`.
         let ov = if parent_method_names_early.contains(field.name.as_str()) {
             "override "
@@ -422,7 +344,7 @@ pub(super) fn emit_class(
     // Abstract member declarations for interface classes (getters, setters, methods
     // that have no body in the ABC and are not emitted as real methods).
     for m in &group.class_def.abstract_members {
-        emit_abstract_member(m, engine, &module.types, out)?;
+        emit_abstract_member(m, &module.types, out)?;
     }
     let has_fields = !group.fields.is_empty()
         || !group.class_def.static_fields.is_empty()
@@ -463,41 +385,10 @@ pub(super) fn emit_class(
     });
 
     let empty_set = HashSet::new();
-    let empty_map = HashMap::new();
-    let ancestors = class_meta
-        .ancestor_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set);
-    let method_names = class_meta
-        .method_name_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set);
     let parent_method_names = class_meta
         .parent_method_name_sets
         .get(&qualified)
         .unwrap_or(&empty_set);
-    let instance_fields = class_meta
-        .instance_field_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set);
-    let static_method_owners = class_meta
-        .static_method_owner_map
-        .get(&qualified)
-        .unwrap_or(&empty_map);
-    let static_field_owners = class_meta
-        .static_field_owner_map
-        .get(&qualified)
-        .unwrap_or(&empty_map);
-    let bindable_methods = class_meta
-        .bindable_method_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set);
-    let static_fields: HashSet<String> = group
-        .class_def
-        .static_fields
-        .iter()
-        .map(|f| f.name.clone())
-        .collect();
     // Const static fields with scalar defaults: their cinit assignments are redundant
     // (the default already appears on the declaration).  Only filter fields that
     // actually have a default — const fields without defaults (e.g. CockTypesEnum.HUMAN)
@@ -511,21 +402,6 @@ pub(super) fn emit_class(
         .collect();
 
     let suppress_super = extends.is_empty();
-    // True when the class extends a Flash runtime class (e.g. MovieClip, Font) that is
-    // NOT defined in the user module.  The runtime constructor doesn't accept `_shims`,
-    // so `constructSuper` must emit `super()` without injecting it.
-    let parent_is_runtime = engine == EngineKind::Flash
-        && !extends.is_empty()
-        && !group
-            .class_def
-            .super_class
-            .as_deref()
-            .filter(|sc| *sc != "Object")
-            .is_some_and(|sc| {
-                let base = sc.rsplit("::").next().unwrap_or(sc);
-                module.classes.iter().any(|c| c.name == base)
-            });
-
     // Pre-build effective lowering config with GML intrinsic_calls so that
     // Op::Call with intrinsic functions is lowered to Expr::SystemCall.
     let effective_lowering_for_class =
@@ -542,18 +418,6 @@ pub(super) fn emit_class(
         debug,
     )?;
 
-    // Detect getter overrides without matching setter overrides (TS2540 fix).
-    // Flash-specific: relies on `get_`/`set_` naming convention.
-    let forwarding_setters = if engine == EngineKind::Flash {
-        crate::emit_flash_traits::flash_forwarding_setters(
-            module,
-            &sorted_methods,
-            parent_method_names,
-        )
-    } else {
-        Vec::new()
-    };
-
     for (i, &fid) in sorted_methods.iter().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -563,24 +427,13 @@ pub(super) fn emit_class(
             &mut module.functions[fid],
             &func_name,
             &module.types,
-            class_names,
-            ancestors,
-            method_names,
             parent_method_names,
-            instance_fields,
-            &static_fields,
-            static_method_owners,
-            static_field_owners,
             suppress_super,
-            parent_is_runtime,
             &const_instance_fields,
-            &class_name,
             mutable_global_names,
             late_bound,
             short_to_qualified,
-            bindable_methods,
             &closure_bodies,
-            known_classes,
             &stateful_names,
             effective_lowering_class_ref,
             engine,
@@ -589,51 +442,12 @@ pub(super) fn emit_class(
         )?;
     }
 
-    // Emit forwarding setters for getter overrides without corresponding setter overrides.
-    for (prop, ty) in &forwarding_setters {
-        let _ = writeln!(
-            out,
-            "\n  override set {prop}(value: {ty}) {{ super.{prop} = value; }}"
-        );
-    }
-
     let _ = writeln!(out, "}}\n");
-    // Flash-specific class registration → written to traits_out for companion file split.
-    if engine == EngineKind::Flash {
-        let _ = writeln!(traits_out, "registerClass({class_name});\n");
-        // Skip registerClassTraits for interfaces (they have no runtime traits).
-        if !group.class_def.is_interface {
-            crate::emit_flash_traits::emit_class_registration(
-                group,
-                module,
-                class_names,
-                traits_out,
-            );
-        }
-        // Emit registerInterface for implementing classes.
-        if !group.class_def.interfaces.is_empty() {
-            let iface_names: Vec<String> = group
-                .class_def
-                .interfaces
-                .iter()
-                .map(|name| {
-                    let short = name.rsplit("::").next().unwrap_or(name);
-                    sanitize_ident(short)
-                })
-                .collect();
-            let _ = writeln!(
-                traits_out,
-                "registerInterface({class_name}, {});\n",
-                iface_names.join(", ")
-            );
-        }
-    }
     Ok(())
 }
 
 fn emit_abstract_member(
     m: &reincarnate_core::ir::AbstractMember,
-    engine: EngineKind,
     module_types: &reincarnate_core::entity::PrimaryMap<
         reincarnate_core::ir::TypeId,
         reincarnate_core::ir::module::TypeDecl,
@@ -642,36 +456,14 @@ fn emit_abstract_member(
 ) -> Result<(), CoreError> {
     use crate::types::ts_type_with_module;
     let ident = sanitize_ident(&m.name);
-    let ret_ts = if engine == EngineKind::Flash {
-        // flash_ts_type special-cases Map(Unknown,_) and Array; otherwise falls through.
-        // For Instance types, use ts_type_with_module which handles name lookup.
-        use crate::types::flash_ts_type;
-        match &m.return_ty {
-            reincarnate_core::ir::Type::Instance(_) => {
-                ts_type_with_module(&m.return_ty, module_types)
-            }
-            other => flash_ts_type(other),
-        }
-    } else {
-        ts_type_with_module(&m.return_ty, module_types)
-    };
+    let ret_ts = ts_type_with_module(&m.return_ty, module_types);
     match m.kind {
         MethodKind::Getter => {
             let _ = writeln!(out, "  abstract get {ident}(): {ret_ts};");
         }
         MethodKind::Setter => {
             let param_ts = if let Some(p) = m.params.first() {
-                if engine == EngineKind::Flash {
-                    use crate::types::flash_ts_type;
-                    match p {
-                        reincarnate_core::ir::Type::Instance(_) => {
-                            ts_type_with_module(p, module_types)
-                        }
-                        other => flash_ts_type(other),
-                    }
-                } else {
-                    ts_type_with_module(p, module_types)
-                }
+                ts_type_with_module(p, module_types)
             } else {
                 return Err(CoreError::Project(format!(
                     "abstract setter `{}` declares no parameter type",
@@ -687,17 +479,7 @@ fn emit_abstract_member(
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let pts = if engine == EngineKind::Flash {
-                        use crate::types::flash_ts_type;
-                        match p {
-                            reincarnate_core::ir::Type::Instance(_) => {
-                                ts_type_with_module(p, module_types)
-                            }
-                            other => flash_ts_type(other),
-                        }
-                    } else {
-                        ts_type_with_module(p, module_types)
-                    };
+                    let pts = ts_type_with_module(p, module_types);
                     format!("p{i}: {pts}")
                 })
                 .collect();
@@ -721,8 +503,8 @@ fn emit_abstract_member(
 /// Compile closure functions into JS AST form for inlining as arrow functions.
 ///
 /// Closures are lowered through the same pipeline (structurize → linear → JS lower)
-/// but WITHOUT the flash rewrite pass — that happens when the closure is inlined
-/// into its parent method via the `newFunction` SystemCall rewrite.
+/// but WITHOUT any engine rewrite pass — that happens when the closure is inlined
+/// into its parent method.
 pub(super) fn compile_closures(
     closure_fids: &[FuncId],
     module: &mut Module,
@@ -771,24 +553,13 @@ fn emit_class_method(
         reincarnate_core::ir::TypeId,
         reincarnate_core::ir::module::TypeDecl,
     >,
-    class_names: &HashMap<String, String>,
-    ancestors: &HashSet<String>,
-    method_names: &HashSet<String>,
     parent_method_names: &HashSet<String>,
-    instance_fields: &HashSet<String>,
-    static_fields: &HashSet<String>,
-    static_method_owners: &HashMap<String, String>,
-    static_field_owners: &HashMap<String, String>,
     suppress_super: bool,
-    parent_is_runtime: bool,
     const_instance_fields: &HashSet<String>,
-    class_short_name: &str,
     mutable_global_names: &HashSet<String>,
     late_bound: &HashSet<String>,
     short_to_qualified: &HashMap<String, String>,
-    bindable_methods: &HashSet<String>,
     closure_bodies: &HashMap<String, JsFunction>,
-    known_classes: &HashSet<String>,
     stateful_names: &std::collections::BTreeSet<String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
@@ -863,39 +634,12 @@ fn emit_class_method(
             Some(&raw_name),
         )?,
         EngineKind::Flash => {
-            let is_constructor = matches!(func.method_kind, MethodKind::Constructor);
-            let is_static_method = matches!(func.method_kind, MethodKind::Static);
-            let class_type_ids = build_class_type_ids(module_types);
-            let rewrite_ctx = crate::rewrites::flash::FlashRewriteCtx {
-                class_names: class_names.clone(),
-                class_type_ids,
-                ancestors: ancestors.clone(),
-                method_names: method_names.clone(),
-                instance_fields: instance_fields.clone(),
-                has_self: true,
-                suppress_super,
-                parent_is_runtime,
-                is_cinit,
-                is_constructor,
-                is_static: is_static_method,
-                static_fields: static_fields.clone(),
-                static_method_owners: static_method_owners.clone(),
-                static_field_owners: static_field_owners.clone(),
-                const_instance_fields: const_instance_fields.clone(),
-                class_short_name: Some(class_short_name.to_string()),
-                bindable_methods: if is_cinit
-                    || matches!(func.method_kind, MethodKind::Static | MethodKind::Closure)
-                {
-                    HashSet::new()
-                } else {
-                    bindable_methods.clone()
+            crate::rewrites::flash::rewrite_flash_function(js_func, !suppress_super).map_err(
+                |message| CoreError::UnsupportedLowering {
+                    function: func_name.to_string(),
+                    message,
                 },
-                closure_bodies: closure_bodies.clone(),
-                known_classes: known_classes.clone(),
-                activation_var: None,
-                activation_slots: std::collections::HashSet::new(),
-            };
-            crate::rewrites::flash::rewrite_flash_function(js_func, &rewrite_ctx)
+            )?
         }
         EngineKind::Twine => {
             crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
@@ -945,20 +689,6 @@ fn emit_class_method(
             || bare_prop_name
                 .as_deref()
                 .is_some_and(|p| parent_method_names.contains(p)));
-    // Flash constructors receive a `_shims: FlashShims` parameter so each game
-    // instance carries its own shim set.  Base classes (suppress_super = true) AND
-    // classes that extend runtime types (parent_is_runtime = true) use `readonly` to
-    // store the value as a field; user-defined-parent derived classes accept a plain
-    // param and thread it to `super(_shims, ...)`.
-    let flash_ctor_extra_param: Option<String> =
-        if engine == EngineKind::Flash && func.method_kind == MethodKind::Constructor {
-            Some(crate::emit_flash_traits::flash_ctor_shims_param(
-                suppress_super,
-                parent_is_runtime,
-            ))
-        } else {
-            None
-        };
     // Add `throw new Error("unreachable")` when the function has a non-void return type
     // but TypeScript cannot prove all paths return (e.g. exhaustive switch without default).
     // Silences TS2366 without changing observable behaviour.
@@ -983,7 +713,6 @@ fn emit_class_method(
         skip_count,
         preamble.as_deref(),
         is_override,
-        flash_ctor_extra_param.as_deref(),
         module_types,
         out,
     );

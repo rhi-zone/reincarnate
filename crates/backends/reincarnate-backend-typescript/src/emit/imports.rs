@@ -431,15 +431,6 @@ pub(super) fn warn_unmapped_reference(name: &str) {
     if ns.contains(':') {
         return;
     }
-    // Flash authoring library — not part of the runtime.
-    if crate::rewrites::flash::is_known_flash_namespace(ns) {
-        return;
-    }
-    // Flash runtime stdlib — actionable: add to runtime.
-    if let Some(pkg) = ns.strip_prefix("flash.") {
-        eprintln!("warning: flash package '{pkg}' not in runtime stdlib (referenced: {name})");
-        return;
-    }
     eprintln!("warning: unmapped external reference: {name}");
 }
 
@@ -457,8 +448,6 @@ pub(super) fn collect_class_references(
     module: &Module,
     registry: &ClassRegistry,
     external_imports: &BTreeMap<String, ExternalImport>,
-    static_method_owners: &HashMap<String, String>,
-    static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
     engine: EngineKind,
     self_ts_name: &str,
@@ -562,8 +551,6 @@ pub(super) fn collect_class_references(
             module_types,
             registry,
             external_imports,
-            static_method_owners,
-            static_field_owners,
             global_names,
             engine,
             None,
@@ -589,8 +576,6 @@ pub(super) fn collect_type_refs_from_function(
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     registry: &ClassRegistry,
     external_imports: &BTreeMap<String, ExternalImport>,
-    static_method_owners: &HashMap<String, String>,
-    static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
     engine: EngineKind,
     intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
@@ -763,22 +748,6 @@ pub(super) fn collect_type_refs_from_function(
                 args,
             } => {
                 match engine {
-                    EngineKind::Flash
-                        if system == "Flash.Scope"
-                            && (method == "findPropStrict" || method == "findProperty") =>
-                    {
-                        crate::rewrites::flash::collect_flash_scope_refs(
-                            args,
-                            &const_strings,
-                            self_name,
-                            registry,
-                            external_imports,
-                            static_method_owners,
-                            static_field_owners,
-                            global_names,
-                            refs,
-                        );
-                    }
                     // getField / setField / getOn / setOn with a const-int first arg:
                     // the rewrite resolves the integer index to a class constructor
                     // reference `ObjName` (via resolve_instance_target + strip_int_coerce).
@@ -826,8 +795,7 @@ pub(super) fn collect_type_refs_from_function(
                             }
                         }
                     }
-                    // Flash scope lookups handled above; other Flash/Twine SystemCalls
-                    // don't introduce class-constructor imports.
+                    // Flash/Twine SystemCalls don't introduce class-constructor imports.
                     EngineKind::Flash | EngineKind::Twine => {}
                     // GameMaker SystemCalls not matching the Instance guard above
                     // don't introduce class-constructor imports.
@@ -1074,34 +1042,26 @@ pub(super) fn collect_type_ref(
             );
         }
         Type::Map(k, v) => {
-            // AS3 Dictionary (Map<Unknown, _>) → Flash-specific `Dictionary` class.
-            // Register the import so flash_ts_type()'s "Dictionary" emission resolves.
-            if matches!(k.as_ref(), Type::Value)
-                && external_imports.contains_key("flash.utils::Dictionary")
-            {
-                ext_refs.insert("flash.utils::Dictionary".to_string());
-            } else {
-                collect_type_ref(
-                    k,
-                    self_name,
-                    self_ts_name,
-                    module_types,
-                    registry,
-                    external_imports,
-                    refs,
-                    ext_refs,
-                );
-                collect_type_ref(
-                    v,
-                    self_name,
-                    self_ts_name,
-                    module_types,
-                    registry,
-                    external_imports,
-                    refs,
-                    ext_refs,
-                );
-            }
+            collect_type_ref(
+                k,
+                self_name,
+                self_ts_name,
+                module_types,
+                registry,
+                external_imports,
+                refs,
+                ext_refs,
+            );
+            collect_type_ref(
+                v,
+                self_name,
+                self_ts_name,
+                module_types,
+                registry,
+                external_imports,
+                refs,
+                ext_refs,
+            );
         }
         Type::Tuple(elems) => {
             for elem in elems {
@@ -1444,8 +1404,6 @@ pub(super) fn emit_intra_imports(
     module: &Module,
     source_segments: &[String],
     registry: &ClassRegistry,
-    static_method_owners: &HashMap<String, String>,
-    static_field_owners: &HashMap<String, String>,
     global_names: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
     module_exports: &BTreeMap<String, Vec<String>>,
@@ -1461,8 +1419,6 @@ pub(super) fn emit_intra_imports(
         module,
         registry,
         &module.external_imports,
-        static_method_owners,
-        static_field_owners,
         global_names,
         engine,
         self_ts_name,

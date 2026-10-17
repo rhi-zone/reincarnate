@@ -283,11 +283,6 @@ pub fn print_function(
 }
 
 /// Print a class method.
-///
-/// `extra_first_param` is prepended to the constructor parameter list. This is
-/// used by the Flash emitter to inject `_shims: FlashShims` (or
-/// `readonly _shims: FlashShims` for base classes) as the first constructor
-/// parameter so each game instance carries its own shim set.
 #[allow(clippy::too_many_arguments)]
 pub fn print_class_method(
     js: &JsFunction,
@@ -295,7 +290,6 @@ pub fn print_class_method(
     skip_count: usize,
     preamble: Option<&str>,
     is_override: bool,
-    extra_first_param: Option<&str>,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
 ) {
@@ -325,12 +319,7 @@ pub fn print_class_method(
     let ov = if is_override { "override " } else { "" };
     match js.method_kind {
         MethodKind::Constructor => {
-            if let Some(extra) = extra_first_param {
-                let sep = if params_str.is_empty() { "" } else { ", " };
-                let _ = writeln!(out, "  constructor({extra}{sep}{params_str}) {{");
-            } else {
-                let _ = writeln!(out, "  constructor({params_str}) {{");
-            }
+            let _ = writeln!(out, "  constructor({params_str}) {{");
         }
         MethodKind::Getter => {
             let name = raw_name.strip_prefix("get_").unwrap_or(raw_name);

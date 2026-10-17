@@ -2,7 +2,7 @@ use super::*;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::{
     ClassDef, CmpKind, EnumDef, EnumVariant, FieldDef, FunctionSig, Global, Import, MethodKind,
-    StaticField, StructDef, Type, Visibility,
+    StructDef, Type, Visibility,
 };
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use std::fs;
@@ -55,7 +55,7 @@ fn simple_add_function() {
         fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
-        let sum = fb.add(a, b);
+        let sum = fb.add(a, b).unwrap();
         fb.ret(Some(sum));
         mb.add_function(fb.build());
     });
@@ -211,50 +211,6 @@ fn imports() {
 
     assert!(out.contains("import { helper } from \"./utils\";"));
     assert!(out.contains("import { add as mathAdd } from \"./math\";"));
-}
-
-#[test]
-fn system_call() {
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("init", sig, Visibility::Public);
-        let x = fb.const_int(100, 64);
-        let y = fb.const_int(200, 64);
-        fb.system_call("renderer", "clear", &[x, y], Type::Void);
-        fb.ret(None);
-        mb.add_function(fb.build());
-    });
-
-    // Auto-injected runtime import.
-    assert!(out.contains("import { renderer } from \"./runtime\";"));
-    // Constants are inlined into the system call.
-    assert!(
-        out.contains("renderer.clear(100, 200);"),
-        "Should inline consts into system call:\n{out}"
-    );
-}
-
-#[test]
-fn multiple_system_imports() {
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("tick", sig, Visibility::Public);
-        fb.system_call("audio", "play", &[], Type::Void);
-        fb.system_call("input", "update", &[], Type::Void);
-        fb.system_call("renderer", "present", &[], Type::Void);
-        fb.ret(None);
-        mb.add_function(fb.build());
-    });
-
-    assert!(out.contains("import { audio, input, renderer } from \"./runtime\";"));
 }
 
 #[test]
@@ -561,7 +517,7 @@ fn emit_for_loop() {
 
         fb.switch_to_block(body);
         let v_one = fb.const_float(1.0);
-        let v_next = fb.add(v_i, v_one);
+        let v_next = fb.add(v_i, v_one).unwrap();
         fb.br(header, &[v_next]);
 
         fb.switch_to_block(exit);
@@ -704,11 +660,10 @@ fn emit_class_with_methods() {
     );
     // Field.
     assert!(out.contains("  hp: number;"), "Should have field:\n{out}");
-    // Constructor — no `this` param; Flash injects `readonly _shims: FlashShims`.
-    // super_class = Some("Object") → suppress_super = true → base class param.
+    // Constructor — no `this` param and no injected parameter.
     assert!(
-        out.contains("  constructor(readonly _shims: FlashShims) {"),
-        "Should have constructor with FlashShims param:\n{out}"
+        out.contains("  constructor() {"),
+        "Should have a parameterless constructor:\n{out}"
     );
     // Instance method — skips `this`.
     assert!(
@@ -860,7 +815,6 @@ fn emit_nested_class_directory() {
         "Swamp".into(),
         MethodKind::Constructor,
     );
-    fb.system_call("renderer", "clear", &[], Type::Void);
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build());
 
@@ -892,14 +846,6 @@ fn emit_nested_class_directory() {
     // Check nested file exists.
     let class_file = dir.path().join("frame1/classes/Scenes/Swamp.ts");
     assert!(class_file.exists(), "Nested class file should exist");
-
-    let content = fs::read_to_string(&class_file).unwrap();
-
-    // Runtime import should go up 3 levels (2 namespace segments + 1 module dir).
-    assert!(
-        content.contains("from \"../../../runtime\""),
-        "Runtime import should use depth-relative path:\n{content}"
-    );
 
     // Barrel file should have nested re-export.
     let barrel = fs::read_to_string(dir.path().join("frame1/index.ts")).unwrap();
@@ -1001,188 +947,6 @@ fn emit_intra_module_imports() {
 }
 
 #[test]
-fn construct_super_emits_super_call() {
-    let mut mb = ModuleBuilder::new("test");
-
-    // Add Parent as a user-defined class so Child's super call gets _shims injected.
-    let type_id_parent = mb.add_struct(StructDef {
-        name: "Parent".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    mb.add_class(ClassDef {
-        name: "Parent".into(),
-        namespace: Vec::new(),
-        type_id: type_id_parent,
-        methods: vec![],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let type_id_child = mb.add_struct(StructDef {
-        name: "Child".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
-    fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
-    let this = fb.param(0);
-    fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
-    fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Child".into(),
-        namespace: Vec::new(),
-        type_id: type_id_child, // Parent is struct 0, Child is struct 1
-        methods: vec![ctor_id],
-        super_class: Some("Parent".into()),
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("super(_shims);"),
-        "constructSuper should emit super(_shims):\n{out}"
-    );
-    assert!(
-        !out.contains("constructSuper"),
-        "Should not have raw constructSuper call:\n{out}"
-    );
-}
-
-#[test]
-fn find_prop_strict_get_field_construct_emits_new() {
-    let mut mb = ModuleBuilder::new("test");
-
-    // Two classes: Container and Widget. Container constructs a Widget.
-    let type_id_container = mb.add_struct(StructDef {
-        name: "Container".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let type_id_widget = mb.add_struct(StructDef {
-        name: "Widget".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-
-    // Container constructor does findPropStrict + getField + construct.
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Container::new", sig, Visibility::Public);
-    fb.set_class(Vec::new(), "Container".into(), MethodKind::Constructor);
-    let _this = fb.param(0);
-
-    // findPropStrict("Widget")
-    let name = fb.const_string("Widget");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    // getField(scope, "Widget")
-    let ctor = fb.get_field(scope, "Widget", Type::Value);
-    // construct(ctor)
-    let obj = fb.system_call("Flash.Object", "construct", &[ctor], Type::Value);
-    // Use the result so it's not dead code.
-    fb.set_field(_this, "child", obj);
-    fb.ret(None);
-    let ctor_id = mb.add_function(fb.build());
-
-    // Widget constructor (empty).
-    let sig2 = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb2 = FunctionBuilder::new("Widget::new", sig2, Visibility::Public);
-    fb2.set_class(Vec::new(), "Widget".into(), MethodKind::Constructor);
-    fb2.ret(None);
-    let widget_ctor_id = mb.add_function(fb2.build());
-
-    mb.add_class(ClassDef {
-        name: "Container".into(),
-        namespace: Vec::new(),
-        type_id: type_id_container,
-        methods: vec![ctor_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-    mb.add_class(ClassDef {
-        name: "Widget".into(),
-        namespace: Vec::new(),
-        type_id: type_id_widget,
-        methods: vec![widget_ctor_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("new Widget(this._shims)"),
-        "Should emit new Widget(this._shims):\n{out}"
-    );
-    assert!(
-        !out.contains("Flash_Object.construct"),
-        "Should not have Flash_Object.construct call:\n{out}"
-    );
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict should be resolved away:\n{out}"
-    );
-}
-
-#[test]
 fn qualified_call_emits_method_dispatch() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
@@ -1262,481 +1026,6 @@ fn qualified_set_field_emits_short_name() {
 }
 
 #[test]
-fn find_prop_strict_resolves_to_this_for_own_class() {
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_hero = mb.add_struct(StructDef {
-        name: "Hero".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![FieldDef {
-            name: "hp".into(),
-            ty: Type::Int(32),
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
-
-    // Instance method that does findPropStrict("classes:Hero::hp") + getField.
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Value,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Hero::getHp", sig, Visibility::Public);
-    fb.set_class(vec!["classes".into()], "Hero".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let name = fb.const_string("classes:Hero::hp");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    let val = fb.get_field(scope, "classes:Hero::hp", Type::Int(32));
-    fb.ret(Some(val));
-    let method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Hero".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_hero,
-        methods: vec![method_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("this.hp"),
-        "findPropStrict for own class should resolve to this.hp:\n{out}"
-    );
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should be resolved away:\n{out}"
-    );
-}
-
-#[test]
-fn find_prop_strict_resolves_to_this_for_ancestor() {
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_base = mb.add_struct(StructDef {
-        name: "Base".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![FieldDef {
-            name: "player".into(),
-            ty: Type::Value,
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
-    let type_id_child = mb.add_struct(StructDef {
-        name: "Child".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-
-    // Child instance method does findPropStrict("classes:Base::player") + getField.
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Value,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Child::getPlayer", sig, Visibility::Public);
-    fb.set_class(vec!["classes".into()], "Child".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let name = fb.const_string("classes:Base::player");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    let val = fb.get_field(scope, "classes:Base::player", Type::Value);
-    fb.ret(Some(val));
-    let method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Base".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_base,
-        methods: vec![],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-    mb.add_class(ClassDef {
-        name: "Child".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_child,
-        methods: vec![method_id],
-        super_class: Some("classes::Base".into()),
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("this.player"),
-        "findPropStrict for ancestor class should resolve to this.player:\n{out}"
-    );
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should be resolved away:\n{out}"
-    );
-}
-
-#[test]
-fn find_prop_strict_in_free_function_resolves_to_bare_name() {
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Value,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("init", sig, Visibility::Public);
-        let name = fb.const_string("classes:Hero::hp");
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        let val = fb.get_field(scope, "classes:Hero::hp", Type::Value);
-        fb.ret(Some(val));
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should be resolved away:\n{out}"
-    );
-    assert!(
-        out.contains("hp"),
-        "Should resolve to bare field name:\n{out}"
-    );
-    assert!(
-        !out.contains("this.hp"),
-        "Free function should not resolve to this:\n{out}"
-    );
-}
-
-#[test]
-fn find_prop_strict_non_ancestor_resolves_to_bare_name() {
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_hero = mb.add_struct(StructDef {
-        name: "Hero".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let type_id_villain = mb.add_struct(StructDef {
-        name: "Villain".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![FieldDef {
-            name: "power".into(),
-            ty: Type::Int(32),
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
-
-    // Hero method does findPropStrict("classes:Villain::power") — unrelated class.
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Value,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Hero::spy", sig, Visibility::Public);
-    fb.set_class(vec!["classes".into()], "Hero".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let name = fb.const_string("classes:Villain::power");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    let val = fb.get_field(scope, "classes:Villain::power", Type::Int(32));
-    fb.ret(Some(val));
-    let method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Hero".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_hero,
-        methods: vec![method_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-    mb.add_class(ClassDef {
-        name: "Villain".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_villain,
-        methods: vec![],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        !out.contains("this.power"),
-        "Non-ancestor should not resolve to this:\n{out}"
-    );
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should be resolved to bare name:\n{out}"
-    );
-    assert!(
-        out.contains("power"),
-        "Should resolve to bare field name:\n{out}"
-    );
-}
-
-#[test]
-fn unqualified_find_prop_strict_resolves_to_bare_name() {
-    // findPropStrict("rand") + getField("rand") → rand
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![Type::Value],
-            return_ty: Type::Value,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let x = fb.param(0);
-        let name = fb.const_string("rand");
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        let rand_fn = fb.get_field(scope, "rand", Type::Value);
-        let result = fb.call_indirect(rand_fn, &[x], Type::Value);
-        fb.ret(Some(result));
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict call should be resolved away:\n{out}"
-    );
-    assert!(
-        out.contains("rand("),
-        "Should resolve to bare function call:\n{out}"
-    );
-}
-
-#[test]
-fn find_property_set_field_resolves_to_bare_assignment() {
-    // findProperty("X") + setField("X", 5) → X = 5
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let name = fb.const_string("X");
-        let scope = fb.system_call("Flash.Scope", "findProperty", &[name], Type::Value);
-        let val = fb.const_int(5, 64);
-        fb.set_field(scope, "X", val);
-        fb.ret(None);
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("Flash_Scope.findProperty"),
-        "findProperty call should be resolved away:\n{out}"
-    );
-    assert!(
-        out.contains("X = 5"),
-        "Should resolve to bare assignment:\n{out}"
-    );
-}
-
-#[test]
-fn find_property_resolves_to_this_for_ancestor() {
-    // findProperty("classes:Base::temp") in instance method → this
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_base = mb.add_struct(StructDef {
-        name: "Base".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![FieldDef {
-            name: "temp".into(),
-            ty: Type::Value,
-            default: None,
-        }],
-        visibility: Visibility::Public,
-    });
-
-    let sig = FunctionSig {
-        params: vec![Type::Value, Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Base::setTemp", sig, Visibility::Public);
-    fb.set_class(vec!["classes".into()], "Base".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let v = fb.param(1);
-    let name = fb.const_string("classes:Base::temp");
-    let scope = fb.system_call("Flash.Scope", "findProperty", &[name], Type::Value);
-    fb.set_field(scope, "classes:Base::temp", v);
-    fb.ret(None);
-    let method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Base".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_base,
-        methods: vec![method_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("this.temp = "),
-        "findProperty for own class should resolve to this.temp:\n{out}"
-    );
-    assert!(
-        !out.contains("findProperty"),
-        "findProperty should be resolved away:\n{out}"
-    );
-}
-
-#[test]
-fn qualified_find_prop_strict_non_class_resolves_to_bare_name() {
-    // findPropStrict("flash.events::Event") + getField("Event") → Event
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Value,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let name = fb.const_string("flash.events::Event");
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        let event_cls = fb.get_field(scope, "flash.events::Event", Type::Value);
-        let change = fb.get_field(event_cls, "CHANGE", Type::Value);
-        fb.ret(Some(change));
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict call should be resolved away:\n{out}"
-    );
-    assert!(out.contains("Event"), "Should resolve to Event:\n{out}");
-}
-
-#[test]
-fn call_unqualified_strips_scope_receiver() {
-    // findPropStrict("rand") + call_method(scope, "rand", [x]) → rand(x)
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![Type::Int(64)],
-            return_ty: Type::Int(64),
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let x = fb.param(0);
-        let name = fb.const_string("rand");
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        let result = fb.call_method(scope, "rand", &[x], Type::Int(64));
-        fb.ret(Some(result));
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict call should be resolved away:\n{out}"
-    );
-    assert!(
-        out.contains("rand(v0)"),
-        "Should emit rand(v0) without scope arg:\n{out}"
-    );
-}
-
-#[test]
-fn call_qualified_strips_scope_receiver() {
-    // findPropStrict("flash.net::registerClassAlias") + call_method with qualified name
-    // → registerClassAlias("Foo", Foo)
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let name = fb.const_string("flash.net::registerClassAlias");
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        let alias = fb.const_string("Foo");
-        let cls = fb.const_string("FooCls");
-        fb.call_method(scope, "registerClassAlias", &[alias, cls], Type::Void);
-        fb.ret(None);
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict call should be resolved away:\n{out}"
-    );
-    assert!(
-        out.contains("registerClassAlias("),
-        "Should emit bare registerClassAlias call:\n{out}"
-    );
-    assert!(
-        !out.contains(".registerClassAlias("),
-        "Should not emit method dispatch on scope:\n{out}"
-    );
-}
-
-#[test]
 fn call_method_emits_receiver_dot_method() {
     // MethodCall with explicit receiver → receiver.method(args).
     let out = build_and_emit(|mb| {
@@ -1756,159 +1045,6 @@ fn call_method_emits_receiver_dot_method() {
     assert!(
         out.contains("v0.add(v1)"),
         "Should emit receiver.method(args) for MethodCall:\n{out}"
-    );
-}
-
-#[test]
-fn binop_add_strips_scope_operand() {
-    // Binary add where the lhs is a scope lookup → Flash rewrite strips scope.
-    // The scope value is typed as Float(64) so that fb.add emits add_f64 (a typed
-    // binary op) rather than add_any (which now correctly emits as a function call
-    // and would not be eligible for scope-operand stripping).
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![Type::Float(64)],
-            return_ty: Type::Float(64),
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        fb.set_registry(mb.runtime_registry().clone());
-        let x = fb.param(0);
-        let name = fb.const_string("sin");
-        // Scope lookup typed as Float(64) — simulates a resolved coercion result.
-        let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Float(64));
-        let sum = fb.add(scope, x);
-        fb.ret(Some(sum));
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should not appear in function body:\n{out}"
-    );
-    // The add should collapse to just the non-scope operand.
-    assert!(
-        out.contains("return v0;"),
-        "Should resolve to x without scope operand:\n{out}"
-    );
-}
-
-#[test]
-fn standalone_scope_lookup_not_emitted() {
-    // findPropStrict("rand") with no GetField/Call use → no output
-    let out = build_and_emit(|mb| {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = FunctionBuilder::new("test_fn", sig, Visibility::Public);
-        let name = fb.const_string("rand");
-        let _scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-        fb.ret(None);
-        mb.add_function(fb.build());
-    });
-
-    assert!(
-        !out.contains("findPropStrict"),
-        "Standalone scope lookup should not emit findPropStrict:\n{out}"
-    );
-}
-
-#[test]
-fn scope_lookup_call_resolves_to_this_for_inherited_method() {
-    // In a method context, an unqualified call with scope-lookup receiver
-    // whose name matches a method in the class hierarchy should emit
-    // this.method() instead of method().
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_base = mb.add_struct(StructDef {
-        name: "Base".into(),
-        namespace: vec![],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let type_id_child = mb.add_struct(StructDef {
-        name: "Child".into(),
-        namespace: vec![],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-
-    // Base class with isNaga method.
-    let base_sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Bool,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Base::isNaga", base_sig, Visibility::Public);
-    fb.set_class(vec![], "Base".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let c = fb.const_bool(false);
-    fb.ret(Some(c));
-    let base_method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Base".into(),
-        namespace: vec![],
-        type_id: type_id_base,
-        methods: vec![base_method_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    // Child class with a method that calls isNaga via scope lookup.
-    let child_sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Bool,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Child::check", child_sig, Visibility::Public);
-    fb.set_class(vec![], "Child".into(), MethodKind::Instance);
-    let _this = fb.param(0);
-    let name = fb.const_string("isNaga");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    let result = fb.call_method(scope, "isNaga", &[], Type::Bool);
-    fb.ret(Some(result));
-    let child_method_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Child".into(),
-        namespace: vec![],
-        type_id: type_id_child,
-        methods: vec![child_method_id],
-        super_class: Some("Base".into()),
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("this.isNaga()"),
-        "Should emit this.isNaga() for inherited method call:\n{out}"
-    );
-    assert!(
-        !out.contains("findPropStrict"),
-        "findPropStrict should be resolved away:\n{out}"
     );
 }
 
@@ -1992,7 +1128,7 @@ fn cast_binding_uses_type_annotation() {
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         // Use the cast result in a non-dead side-effecting call to keep both uses alive.
-        fb.system_call("renderer", "log", &[casted], Type::Void);
+        fb.call_method(x, "log", &[casted], Type::Void);
         fb.ret(Some(casted));
         mb.add_function(fb.build());
     });
@@ -2027,7 +1163,7 @@ fn if_else_empty_else_suppressed() {
 
         // then: has a call
         fb.switch_to_block(then_block);
-        fb.system_call("renderer", "clear", &[], Type::Void);
+        fb.call_method(cond, "clear", &[], Type::Void);
         fb.br(merge, &[]);
 
         // else: empty — just branches to merge
@@ -2071,7 +1207,7 @@ fn if_else_empty_then_flips_condition() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.system_call("renderer", "clear", &[], Type::Void);
+        fb.call_method(cond, "clear", &[], Type::Void);
         fb.br(merge, &[]);
 
         fb.switch_to_block(merge);
@@ -2153,7 +1289,7 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.system_call("renderer", "clear", &[], Type::Void);
+        fb.call_method(cond, "clear", &[], Type::Void);
         fb.br(merge, &[]);
 
         fb.switch_to_block(merge);
@@ -2195,7 +1331,7 @@ fn if_else_empty_then_flips_cmp_operator() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.system_call("renderer", "clear", &[], Type::Void);
+        fb.call_method(a, "clear", &[], Type::Void);
         fb.br(merge, &[]);
 
         fb.switch_to_block(merge);
@@ -2209,77 +1345,6 @@ fn if_else_empty_then_flips_cmp_operator() {
         "Should flip Cmp(Ge) to < when then is empty:\n{out}"
     );
     assert!(!out.contains("!("), "Should not wrap with !():\n{out}");
-}
-
-#[test]
-fn cinit_scope_lookup_emits_this_dot_field() {
-    // In cinit, findPropStrict that doesn't resolve to an ancestor should
-    // still emit `this.field = value` (not bare `field = value`).
-    let mut mb = ModuleBuilder::new("test");
-
-    let type_id_settings = mb.add_struct(StructDef {
-        name: "Settings".into(),
-        namespace: vec!["classes".into()],
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-
-    // cinit: static initializer that sets a static field via scope lookup
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("Settings::cinit", sig, Visibility::Public);
-    fb.set_class(
-        vec!["classes".into()],
-        "Settings".into(),
-        MethodKind::StaticInit,
-    );
-    let _scope_param = fb.param(0);
-    let name = fb.const_string("debugBuild");
-    let scope = fb.system_call("Flash.Scope", "findPropStrict", &[name], Type::Value);
-    let val = fb.const_bool(true);
-    fb.set_field(scope, "debugBuild", val);
-    fb.ret(None);
-    let cinit_id = mb.add_function(fb.build());
-
-    mb.add_class(ClassDef {
-        name: "Settings".into(),
-        namespace: vec!["classes".into()],
-        type_id: type_id_settings,
-        methods: vec![cinit_id],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![StaticField {
-            name: "debugBuild".into(),
-            ty: Type::Bool,
-            default: None,
-            is_const: false,
-        }],
-        is_interface: false,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-    assert!(
-        out.contains("this.debugBuild = true"),
-        "cinit should emit this.field, not bare field:\n{out}"
-    );
-    assert!(
-        !out.contains("Flash_Scope.findPropStrict"),
-        "findPropStrict call should be resolved away:\n{out}"
-    );
 }
 
 #[test]
@@ -2335,90 +1400,6 @@ fn emit_interface_class() {
     assert!(
         !out.contains("constructor("),
         "Interface should not have constructor:\n{out}"
-    );
-    assert!(
-        !out.contains("registerClassTraits("),
-        "Interface should not have registerClassTraits:\n{out}"
-    );
-    assert!(
-        out.contains("registerClass(IEventListener)"),
-        "Interface should still have registerClass:\n{out}"
-    );
-}
-
-#[test]
-fn emit_class_with_interfaces() {
-    let mut mb = ModuleBuilder::new("test");
-
-    // Interface.
-    let type_id_iclickable = mb.add_struct(StructDef {
-        name: "IClickable".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let sig = FunctionSig {
-        params: vec![Type::Value],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("IClickable::new", sig.clone(), Visibility::Public);
-    fb.set_class(Vec::new(), "IClickable".into(), MethodKind::Constructor);
-    fb.ret(None);
-    let iface_ctor = mb.add_function(fb.build());
-    mb.add_class(ClassDef {
-        name: "IClickable".into(),
-        namespace: Vec::new(),
-        type_id: type_id_iclickable,
-        methods: vec![iface_ctor],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: true,
-        interfaces: vec![],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    // Implementing class.
-    let type_id_button = mb.add_struct(StructDef {
-        name: "Button".into(),
-        namespace: Vec::new(),
-        fields: vec![],
-        visibility: Visibility::Public,
-    });
-    let mut fb = FunctionBuilder::new("Button::new", sig, Visibility::Public);
-    fb.set_class(Vec::new(), "Button".into(), MethodKind::Constructor);
-    fb.ret(None);
-    let button_ctor = mb.add_function(fb.build());
-    mb.add_class(ClassDef {
-        name: "Button".into(),
-        namespace: Vec::new(),
-        type_id: type_id_button,
-        methods: vec![button_ctor],
-        super_class: None,
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        interfaces: vec!["IClickable".into()],
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    });
-
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
-
-    assert!(
-        out.contains("registerInterface(Button, IClickable)"),
-        "Implementing class should have registerInterface:\n{out}"
     );
 }
 
@@ -2626,5 +1607,101 @@ fn redundant_astype_eliminated() {
     assert!(
         !out.contains("asType"),
         "Redundant asType should be eliminated:\n{out}"
+    );
+}
+
+/// A module with one class whose constructor calls `constructSuper(this)`.
+fn construct_super_module(super_class: Option<&str>) -> Module {
+    let mut mb = ModuleBuilder::new("test");
+    let type_id = mb.add_struct(StructDef {
+        name: "Child".into(),
+        namespace: Vec::new(),
+        fields: vec![],
+        visibility: Visibility::Public,
+    });
+    let sig = FunctionSig {
+        params: vec![Type::Value],
+        return_ty: Type::Void,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("Child::new", sig, Visibility::Public);
+    fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
+    let this = fb.param(0);
+    fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
+    fb.ret(None);
+    let ctor_id = mb.add_function(fb.build());
+    mb.add_class(ClassDef {
+        name: "Child".into(),
+        namespace: Vec::new(),
+        type_id,
+        methods: vec![ctor_id],
+        super_class: super_class.map(Into::into),
+        visibility: Visibility::Public,
+        static_fields: vec![],
+        is_interface: false,
+        interfaces: vec![],
+        abstract_members: vec![],
+        is_dynamic: false,
+        zero_initialized: false,
+    });
+    mb.build()
+}
+
+#[test]
+fn construct_super_of_object_is_dropped() {
+    for super_class in [None, Some("Object")] {
+        let mut module = construct_super_module(super_class);
+        let out = emit_module_to_string(
+            &mut module,
+            &LoweringConfig::default(),
+            Some(&flash_runtime_config()),
+            &DebugConfig::none(),
+        )
+        .unwrap();
+        assert!(
+            !out.contains("constructSuper") && !out.contains("super("),
+            "constructSuper of Object should leave no call:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn construct_super_with_a_superclass_is_an_error() {
+    let mut module = construct_super_module(Some("Parent"));
+    let err = emit_module_to_string(
+        &mut module,
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("constructSuper"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn unresolved_flash_system_calls_are_errors() {
+    let mut mb = ModuleBuilder::new("test");
+    let sig = FunctionSig {
+        params: vec![],
+        return_ty: Type::Void,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public);
+    fb.system_call("renderer", "clear", &[], Type::Void);
+    fb.ret(None);
+    mb.add_function(fb.build());
+    let err = emit_module_to_string(
+        &mut mb.build(),
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("unresolved Flash system call"),
+        "unexpected error: {err}"
     );
 }
