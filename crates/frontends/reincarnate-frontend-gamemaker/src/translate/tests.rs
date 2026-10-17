@@ -1438,24 +1438,125 @@ fn popz_any() -> Instruction {
     }
 }
 
-/// Conversions to integer, boolean and string types truncate, apply truthiness
-/// and format respectively; a plain coerce does none of that.
+/// Conv to Int32 truncates a Real (GameMaker-HTML5 yyGetInt32: `~~v`), maps a
+/// Bool to 0 or 1, and leaves an Int32 or Int16 unchanged.
 #[test]
-fn test_conv_to_int_bool_string_is_an_error() {
-    for target in [
-        DataType::Int32,
-        DataType::Int16,
-        DataType::Int64,
-        DataType::Bool,
-        DataType::String,
-    ] {
-        let err = translate_expecting_error(vec![
+fn test_conv_to_int32() {
+    use reincarnate_core::ir::inst::CastKind;
+    // Double -> Int32: ToInt32, then back to the Real-typed slot.
+    let func = translate_gml(vec![
+        pushi(1),
+        conv_inst(DataType::Double, DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let casts: Vec<_> = func
+        .insts
+        .values()
+        .filter_map(|i| match &i.op {
+            Op::Cast(_, ty, CastKind::Coerce) => Some(ty.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        casts,
+        vec![
+            reincarnate_core::ir::ty::Type::Int(32),
+            reincarnate_core::ir::ty::Type::Float(64)
+        ]
+    );
+    // Bool -> Int32: 1 or 0, selected by the Bool.
+    let func = translate_gml(vec![
+        pushi(1),
+        conv_inst(DataType::Bool, DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "select");
+    assert_eq!(float_const_of(&func, calls[0].1[1]), Some(1.0));
+    assert_eq!(float_const_of(&func, calls[0].1[2]), Some(0.0));
+    // Int32 / Int16 -> Int32: no operation.
+    for from in [DataType::Int32, DataType::Int16] {
+        let func = translate_gml(vec![
             pushi(1),
-            conv_inst(DataType::Int16, target),
+            conv_inst(from, DataType::Int32),
             popz_any(),
             exit_inst(),
         ]);
-        assert!(err.contains("Conv to"), "{target:?}: {err}");
+        assert!(named_calls(&func).is_empty());
+        assert!(!func
+            .insts
+            .values()
+            .any(|i| matches!(i.op, Op::Cast(..))));
+    }
+}
+
+/// Conv to Bool: a number is true when greater than 0.5 (GameMaker-HTML5
+/// yyGetBool; the manual's `bool()`).
+#[test]
+fn test_conv_number_to_bool_is_greater_than_half() {
+    for from in [DataType::Double, DataType::Int32, DataType::Int16] {
+        let func = translate_gml(vec![
+            pushi(1),
+            conv_inst(from, DataType::Bool),
+            popz_any(),
+            exit_inst(),
+        ]);
+        let calls = named_calls(&func);
+        assert_eq!(calls.len(), 1, "{from:?}: {calls:?}");
+        assert_eq!(calls[0].0, "cmp_gt");
+        assert_eq!(float_const_of(&func, calls[0].1[1]), Some(0.5));
+    }
+}
+
+/// Conv of a whole number to String is its decimal digits.
+#[test]
+fn test_conv_whole_number_to_string() {
+    use reincarnate_core::ir::inst::CastKind;
+    for from in [DataType::Int32, DataType::Int16] {
+        let func = translate_gml(vec![
+            pushi(1),
+            conv_inst(from, DataType::String),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert!(func.insts.values().any(|i| matches!(
+            &i.op,
+            Op::Cast(_, reincarnate_core::ir::ty::Type::String, CastKind::Coerce)
+        )));
+    }
+}
+
+/// Conversions no source establishes stay refused.
+#[test]
+fn test_unestablished_conversions_are_errors() {
+    for (from, to) in [
+        (DataType::Variable, DataType::Int32),
+        (DataType::Variable, DataType::Bool),
+        (DataType::Variable, DataType::String),
+        (DataType::String, DataType::Int32),
+        (DataType::String, DataType::Bool),
+        (DataType::Int64, DataType::Int32),
+        (DataType::Int16, DataType::Int16),
+        (DataType::Double, DataType::Int16),
+        (DataType::Double, DataType::Int64),
+        (DataType::Int32, DataType::Int64),
+        (DataType::Double, DataType::String),
+        (DataType::Bool, DataType::String),
+        (DataType::Bool, DataType::Bool),
+    ] {
+        let err = translate_expecting_error(vec![
+            pushi(1),
+            conv_inst(from, to),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert!(
+            err.contains(&format!("Conv {from:?} to {to:?} is not translated")),
+            "{from:?}->{to:?}: {err}"
+        );
     }
 }
 

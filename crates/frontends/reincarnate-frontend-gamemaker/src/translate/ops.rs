@@ -1265,7 +1265,14 @@ fn translate_call_op(
 // Type conversion
 // ============================================================
 
-/// Handle Conv (type coercion).
+/// Handle Conv (type coercion): `Type1` is the type converted from (the top of
+/// the stack), `Type2` the type converted to (UndertaleModTool
+/// `UndertaleInstruction.Opcode.Conv`: `Push((Types.Second)Pop)`; Underanalyzer
+/// `BytecodeContext.ConvertDataType`).
+///
+/// Conversions to `Int32`, `Int16`, `Int64`, `Bool` and `String` are translated
+/// only for the source types whose rule the sources establish (see
+/// [`conv_refusal`] for the rest).
 fn translate_conv_op(
     inst: &Instruction,
     fb: &mut FunctionBuilder,
@@ -1282,25 +1289,81 @@ fn translate_conv_op(
         stack.push(val);
         return Ok(());
     }
-    // The VM's conversion to an integer type truncates, to Bool applies GML
-    // truthiness, to String formats the value as `string()` does. A plain
-    // `coerce` to the IR type does none of these (an Int32/Int16 target is even
-    // typed Real, see `datatype_to_ir_type`), so these conversions are not
-    // translated.
-    if matches!(
-        inst.type2,
-        DataType::Int32 | DataType::Int16 | DataType::Int64 | DataType::Bool | DataType::String
-    ) {
-        return Err(format!(
-            "{:#x}: Conv to {:?} (truncation / truthiness / string formatting) is not translated",
-            inst.offset, inst.type2
-        ));
-    }
-    let target_ty = datatype_to_ir_type(inst.type2, inst, fb)?;
-    let coerced = fb.coerce(val, target_ty);
-    gml_sizes.insert(coerced, gml_slot_units(inst.type2));
-    stack.push(coerced);
+    let source_is_whole_or_real = matches!(
+        inst.type1,
+        DataType::Double | DataType::Int32 | DataType::Int16
+    );
+    let converted = match inst.type2 {
+        // To Int32: truncation of a Real (GameMaker-HTML5 scripts/yyTypes.js
+        // `yyGetInt32`: `~~v`, i.e. ToInt32, which `Coerce` to `Int(32)` emits as
+        // `(v) | 0`); a Bool is 0 or 1 (`yyGetInt32`, boolean branch); an Int32 or
+        // Int16 is unchanged. The result stays a Real-typed slot, as every
+        // Int32 stack value is (`datatype_to_ir_type`). An out-of-range Real
+        // follows the HTML5 runner (modular); the native VM's result for one is
+        // not established (TODO.md).
+        DataType::Int32 => match inst.type1 {
+            DataType::Double => {
+                let narrow = fb.coerce(val, Type::Int(32));
+                fb.coerce(narrow, Type::Float(64))
+            }
+            DataType::Bool => {
+                let one = fb.const_float(1.0);
+                let zero = fb.const_float(0.0);
+                fb.select(val, one, zero, Type::Float(64))
+            }
+            DataType::Int32 | DataType::Int16 => val,
+            _ => return Err(conv_refusal(inst)),
+        },
+        // To Bool: a Real is true when greater than 0.5 (GameMaker-HTML5
+        // scripts/yyTypes.js `yyGetBool`, number branch; the manual's `bool()`
+        // page says the same). A whole number is true when it is at least 1.
+        DataType::Bool if source_is_whole_or_real => {
+            let half = fb.const_float(0.5);
+            fb.cmp(CmpKind::Gt, val, half)
+        }
+        // To String: a whole number is its decimal digits (GameMaker-HTML5
+        // scripts/yyTypes.js `yyGetString`, number branch, integer case). A
+        // non-whole Real is not translated: the runners' formatting of one is
+        // not established.
+        DataType::String if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
+            fb.coerce(val, Type::String)
+        }
+        DataType::Int16 | DataType::Int64 | DataType::Bool | DataType::String => {
+            return Err(conv_refusal(inst));
+        }
+        _ => {
+            let target_ty = datatype_to_ir_type(inst.type2, inst, fb)?;
+            fb.coerce(val, target_ty)
+        }
+    };
+    gml_sizes.insert(converted, gml_slot_units(inst.type2));
+    stack.push(converted);
     Ok(())
+}
+
+/// Why a conversion to Int32, Int16, Int64, Bool or String from this source
+/// type is refused.
+fn conv_refusal(inst: &Instruction) -> String {
+    let why = match (inst.type1, inst.type2) {
+        (DataType::Variable, _) => {
+            "the source type is only known at run time, and GameMaker-HTML5 (scripts/yyTypes.js yyGetInt32, yyGetBool, yyGetString) raises a GML error for values it cannot convert (a string that is not a number, an array), which the IR cannot express"
+        }
+        (_, DataType::Int16) => "no source defines a conversion to a 16-bit integer",
+        (_, DataType::Int64) => {
+            "the target represents Int64 as a double and the 64-bit bitwise operations the compiler follows it with are emitted as 32-bit"
+        }
+        (DataType::String, _) => {
+            "converting a string needs the runner's string-to-number parsing, which is specific to GameMaker-HTML5 (a prefix match of a regular expression)"
+        }
+        (DataType::Double, DataType::String) => {
+            "the formatting of a non-whole Real is not established (GameMaker-HTML5 yyGetString prints two decimals; no other source)"
+        }
+        _ => "no source establishes the conversion for this source type",
+    };
+    format!(
+        "{:#x}: Conv {:?} to {:?} is not translated: {why}",
+        inst.offset, inst.type1, inst.type2
+    )
 }
 
 // ============================================================
