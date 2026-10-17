@@ -419,7 +419,8 @@ fn try_fold(
     }
 }
 
-/// Peephole: rewrite `not_bool(cmp_*(a, b))` → `cmp_inv(a, b)`.
+/// Peephole: rewrite `not_bool(cmp_*(a, b))` → `cmp_inv(a, b)`, when the
+/// inversion is exact for the operand types ([`CmpKind::inverse_is_exact`]).
 ///
 /// This turns `!(x >= 1)` into `x < 1` at the IR level, so the emitter
 /// doesn't need to handle comparison flipping as a syntax transformation.
@@ -460,7 +461,13 @@ fn fold_not_cmp(
                 "cmp_le" => "cmp_gt",
                 _ => continue,
             };
-            if args.len() == 2 {
+            // Flipping an ordered comparison is only equivalent to negation
+            // for totally ordered operands (not NaN/undefined).
+            let exact = CmpKind::from_builtin_name(fname).is_some_and(|k| {
+                args.len() == 2
+                    && k.inverse_is_exact(&func.value_types[args[0]], &func.value_types[args[1]])
+            });
+            if exact {
                 cmp_defs.insert(result, (inv, args[0], args[1]));
             }
         }
@@ -919,6 +926,35 @@ mod tests {
             "expected cmp_lt(param, 1), got {:?}",
             inst.op
         );
+    }
+
+    /// `not_bool(cmp_ge(x, 1.0))` with a float `x` is not rewritten to
+    /// `cmp_lt(x, 1.0)`: for NaN the negation is true but `cmp_lt` is false.
+    /// `cmp_eq`/`cmp_ne` are still inverted.
+    #[test]
+    fn not_cmp_float_ordered_not_inverted() {
+        let sig = FunctionSig {
+            params: vec![Type::Float(64)],
+            return_ty: Type::Bool,
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let param = fb.param(0);
+        let one = fb.const_float(1.0);
+        let ge = fb.cmp(CmpKind::Ge, param, one);
+        let not_ge = fb.not(ge);
+        let eq = fb.cmp(CmpKind::Eq, param, one);
+        let not_eq = fb.not(eq);
+        let both = fb.bool_and(not_ge, not_eq);
+        fb.ret(Some(both));
+
+        let (func, module) = apply_fold(fb.build());
+        let name_of = |v| match &find_inst_for(&func, v).op {
+            Op::Call { func: fid, .. } => module.func_name(*fid).to_string(),
+            other => panic!("expected a call, got {other:?}"),
+        };
+        assert_eq!(name_of(not_ge), "not_bool");
+        assert_eq!(name_of(not_eq), "cmp_ne");
     }
 
     // ---- Identity & idempotency tests ----

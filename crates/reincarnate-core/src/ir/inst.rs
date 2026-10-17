@@ -49,7 +49,43 @@ pub enum CmpKind {
 }
 
 impl CmpKind {
+    /// Whether `!(a <self> b)` is equivalent to `a <self.inverse()> b` for
+    /// operands of the given types.
+    ///
+    /// Always true for `Eq`/`Ne`. For ordered comparisons it holds only when
+    /// the operands are totally ordered: both integers (`Int`/`UInt`), both
+    /// `Bool`, or both `String`. With a float, a dynamic `Value` or an
+    /// unresolved type an operand may be NaN or undefined, where every
+    /// ordered comparison is false — `!(NaN < 1)` is true but `NaN >= 1` is
+    /// false.
+    pub fn inverse_is_exact(self, lhs: &Type, rhs: &Type) -> bool {
+        match self {
+            CmpKind::Eq | CmpKind::Ne => true,
+            CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge => matches!(
+                (lhs, rhs),
+                (Type::Int(_) | Type::UInt(_), Type::Int(_) | Type::UInt(_))
+                    | (Type::Bool, Type::Bool)
+                    | (Type::String, Type::String)
+            ),
+        }
+    }
+
+    /// The comparison kind of a core `cmp_*` builtin name.
+    pub fn from_builtin_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "cmp_eq" => CmpKind::Eq,
+            "cmp_ne" => CmpKind::Ne,
+            "cmp_lt" => CmpKind::Lt,
+            "cmp_le" => CmpKind::Le,
+            "cmp_gt" => CmpKind::Gt,
+            "cmp_ge" => CmpKind::Ge,
+            _ => return None,
+        })
+    }
+
     /// Return the inverse comparison (e.g. Lt ↔ Ge, Eq ↔ Ne).
+    ///
+    /// Only equivalent to negation when [`CmpKind::inverse_is_exact`] holds.
     pub fn inverse(self) -> Self {
         match self {
             CmpKind::Eq => CmpKind::Ne,

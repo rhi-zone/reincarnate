@@ -907,9 +907,19 @@ impl<'a> EmitCtx<'a> {
                     "cmp_le" => Some("cmp_gt"),
                     _ => None,
                 };
+                // Flipping an ordered comparison is only equivalent to `!` for
+                // totally ordered operands (not NaN/undefined).
+                let exact = |a: ValueId, b: ValueId| {
+                    crate::ir::inst::CmpKind::from_builtin_name(fname).is_some_and(|k| {
+                        k.inverse_is_exact(&self.func.value_types[a], &self.func.value_types[b])
+                    })
+                };
                 if let (Some(inv_name), [a, b]) = (inv, args.as_slice()) {
                     let a = *a;
                     let b = *b;
+                    if !exact(a, b) {
+                        return Expr::Not(Box::new(self.build_val(cond)));
+                    }
                     self.pending_lazy.remove(&cond);
                     return Expr::Call {
                         func: inv_name.to_string(),
