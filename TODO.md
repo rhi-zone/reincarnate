@@ -8,7 +8,7 @@ Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill
 
 ## Type inference: implement `docs/design/type-inference.md`
 
-The design is not implemented. The old inference engine is being deleted from `crates/` (see below). Owner decisions the design leaves open are marked `OPEN (Dn)` in that document.
+The design is not implemented. The old inference engine is being deleted from `crates/` (see below). Owner answers to D1-D7 (2026-10-17) are in §10 of that document; its rule text is not yet revised to match. Only D5 (function duplication) is still marked `OPEN`.
 
 ## `Op::ArrayInit` element type has no inference rule
 
@@ -74,6 +74,26 @@ Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMak
 ## AVM2 `ifnlt` / `ifnle` refused on NaN ambiguity
 
 The AVM2 Overview is ambiguous on NaN for both (see the Flash/AVM2 section). Settle it from the Tamarin/avmplus source.
+
+## TypeScript backend branches on source engine
+
+`detect_engine` (`crates/backends/reincarnate-backend-typescript/src/emit/mod.rs`) finds GameMaker only by a `GameMaker.` system-module key prefix, which the GameMaker frontend no longer produces (per user: a dead stub prefix). A backend branching on source engine conflicts with Law 2. Undecided: delete the GameMaker backend path, or add a detection input to the IR.
+
+## Flash `Value`-operand primitives exist only in the TypeScript backend
+
+`loose_eq_val`, `lt_val`, `add_val`, ... (`crates/frontends/reincarnate-frontend-flash/src/primitives.rs`) have no IR body (ToPrimitive can run user code), so every other backend must reimplement them (M x N). Undecided.
+
+## Exception model open questions
+
+`docs/design/exceptions.md` lists open questions: reference runtime, stack traces, resource exhaustion, caught-value typing in the TypeScript and Kotlin backends.
+
+## SugarCube `clone`: undecided design
+
+Needs signature type parameters and new host primitives (see "SugarCube `clone` is refused"); neither is decided.
+
+## Code violates the builtins-as-FuncIds rule
+
+CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate path. The Flash, SugarCube and Harlowe frontends still emit string-keyed `Op::SystemCall` (`system_call` in their `translate.rs`). The rule stands; the code is wrong.
 
 ## Save editor, better than saveeditor.online (2026-10-17)
 
