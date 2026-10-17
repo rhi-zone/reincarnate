@@ -117,11 +117,10 @@ pub fn parse_expr(lexer: &mut ExprLexer) -> Expr {
 /// Parse a comma-separated argument list (for macro args).
 pub fn parse_args(lexer: &mut ExprLexer) -> Vec<Expr> {
     let mut args = Vec::new();
-    let first = parse_expr(lexer);
-    if matches!(first.kind, ExprKind::Error(_)) && lexer.peek_token().kind == TokenKind::Eof {
+    if lexer.peek_token().kind == TokenKind::Eof {
         return args;
     }
-    args.push(first);
+    args.push(parse_expr(lexer));
 
     while lexer.peek_token().kind == TokenKind::Comma {
         lexer.next_token(); // consume comma
@@ -331,30 +330,59 @@ fn maybe_distribute_comparison(left: &Expr, right: Expr) -> Expr {
 
         // Case 2: `Is`/`IsNot` distribution for bare values.
         // `$x is A or B` → `($x is A) or ($x is B)`.
-        if matches!(left_op, BinaryOp::Is | BinaryOp::IsNot)
-            && !matches!(
+        // Harlowe decides at runtime whether the right operand is a boolean (plain
+        // `and`/`or`) or not (elided comparison). That is only knowable statically for
+        // literals and for operators that always produce booleans.
+        if matches!(left_op, BinaryOp::Is | BinaryOp::IsNot) {
+            let always_boolean = matches!(
                 right.kind,
-                ExprKind::Binary {
-                    op: BinaryOp::Is
-                        | BinaryOp::IsNot
-                        | BinaryOp::Lt
-                        | BinaryOp::Lte
-                        | BinaryOp::Gt
-                        | BinaryOp::Gte
-                        | BinaryOp::Contains
-                        | BinaryOp::IsIn
-                        | BinaryOp::IsNotIn,
-                    ..
-                }
-            )
-        {
+                ExprKind::Bool(_)
+                    | ExprKind::Unary { op: UnaryOp::Not, .. }
+                    | ExprKind::Binary {
+                        op: BinaryOp::Is
+                            | BinaryOp::IsNot
+                            | BinaryOp::Lt
+                            | BinaryOp::Lte
+                            | BinaryOp::Gt
+                            | BinaryOp::Gte
+                            | BinaryOp::Contains
+                            | BinaryOp::IsIn
+                            | BinaryOp::IsNotIn
+                            | BinaryOp::IsA
+                            | BinaryOp::IsNotA
+                            | BinaryOp::And
+                            | BinaryOp::Or,
+                        ..
+                    }
+            );
+            if always_boolean {
+                return right;
+            }
+            let never_boolean = matches!(
+                right.kind,
+                ExprKind::Number(_)
+                    | ExprKind::Str(_)
+                    | ExprKind::TimeLiteral(_)
+                    | ExprKind::ColorLiteral(_)
+                    | ExprKind::Ordinal(_)
+            );
             let span = Span::new(subject.span.start, right.span.end);
+            if never_boolean {
+                return Expr {
+                    kind: ExprKind::Binary {
+                        op: *left_op,
+                        left: subject.clone(),
+                        right: Box::new(right),
+                    },
+                    span,
+                };
+            }
             return Expr {
-                kind: ExprKind::Binary {
-                    op: *left_op,
-                    left: subject.clone(),
-                    right: Box::new(right),
-                },
+                kind: ExprKind::Error(
+                    "right operand of `and`/`or` after `is`: whether it is an elided comparison \
+                     depends on its runtime type"
+                        .to_string(),
+                ),
                 span,
             };
         }
@@ -412,12 +440,11 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             }
         }
         TokenKind::HookLit(ref s) => {
-            // Hook literal `[content]` in expression position — coerced to string.
-            // Occurs when a hook is passed as a string argument, e.g. `(prompt: [label], "")`.
+            // A hook literal is a hook value, not a string; it has no lowering.
             let s = s.clone();
             lexer.next_token();
             Expr {
-                kind: ExprKind::Str(s),
+                kind: ExprKind::Error(format!("hook literal [{s}] in expression position")),
                 span: tok.span,
             }
         }

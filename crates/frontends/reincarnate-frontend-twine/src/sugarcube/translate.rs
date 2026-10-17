@@ -22,7 +22,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CaptureMode, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type,
+    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, MethodKind, Type,
     ValueId, Visibility,
 };
 
@@ -39,12 +39,17 @@ pub struct TranslateCtx {
     /// the body translation.  Arrow-function captures are built from this map
     /// only, so spuriously pre-scanned vars do not leak into closure captures.
     temp_vars: HashMap<String, ValueId>,
-    /// Pre-initialised temp vars: allocs created by the pre-scan pass
-    /// (`init_temp_vars_from_state`) that have NOT yet been genuinely accessed.
-    ///
-    /// On first genuine access (read or write) the entry is promoted into
-    /// `temp_vars`.  Closures never see this map — they only capture `temp_vars`.
-    pre_inited_temps: HashMap<String, ValueId>,
+    /// True once a (non-protocol) temp variable has been written in this function.
+    /// Temp writes are function-local; an opaque call after one could observe a
+    /// stale `State.temporary`, so that is an error.
+    temps_written: bool,
+    /// Nesting depth of closure/setter bodies being lowered. Temp variables are
+    /// not shared with closures, so any temp access inside one is an error.
+    closure_depth: usize,
+    /// True while lowering a `<<widget>>` body.
+    in_widget: bool,
+    /// Names of `<<widget>>`s defined anywhere in the story.
+    known_widgets: HashSet<String>,
     /// Map from parameter name → ValueId (for arrow function parameters).
     local_params: HashMap<String, ValueId>,
     /// Whether we're inside a `<<nobr>>` / `<<silently>>` block.
@@ -92,7 +97,10 @@ impl TranslateCtx {
         Self {
             fb,
             temp_vars: HashMap::new(),
-            pre_inited_temps: HashMap::new(),
+            temps_written: false,
+            closure_depth: 0,
+            in_widget: false,
+            known_widgets: HashSet::new(),
             local_params: HashMap::new(),
             suppress_output: false,
             suppress_line_breaks: false,
@@ -237,13 +245,14 @@ impl TranslateCtx {
 
     // ── Temp variable helpers ──────────────────────────────────────────
 
-    fn get_or_create_temp(&mut self, name: &str) -> ValueId {
+    /// Temp variables the widget-call protocol sets in `State` before the callee runs
+    /// (`SugarCube.Widget.call` sets `_args`, `content_end` sets `_contents`).
+    fn is_protocol_temp(name: &str) -> bool {
+        matches!(name, "args" | "contents")
+    }
+
+    fn alloc_temp(&mut self, name: &str) -> ValueId {
         if let Some(&alloc) = self.temp_vars.get(name) {
-            return alloc;
-        }
-        // Promote a pre-inited alloc to temp_vars on first genuine access.
-        if let Some(alloc) = self.pre_inited_temps.remove(name) {
-            self.temp_vars.insert(name.to_string(), alloc);
             return alloc;
         }
         let ty = self.fb.fresh_var();
@@ -251,6 +260,51 @@ impl TranslateCtx {
         self.fb.name_value(alloc, format!("_{name}"));
         self.temp_vars.insert(name.to_string(), alloc);
         alloc
+    }
+
+    /// The alloc for a temp variable being written.
+    fn temp_for_write(&mut self, name: &str) -> ValueId {
+        if self.closure_depth > 0 {
+            self.unhandled(format!(
+                "write to temp variable `_{name}` inside a closure or link setter \
+                 (temp variables are not shared with closures)"
+            ));
+        } else if self.in_widget && !Self::is_protocol_temp(name) {
+            self.unhandled(format!(
+                "write to temp variable `_{name}` inside a widget \
+                 (the write is not visible to the caller)"
+            ));
+        }
+        if !Self::is_protocol_temp(name) {
+            self.temps_written = true;
+        }
+        self.alloc_temp(name)
+    }
+
+    /// The alloc for a temp variable being read.
+    fn temp_for_read(&mut self, name: &str) -> ValueId {
+        if self.closure_depth > 0 {
+            self.unhandled(format!(
+                "read of temp variable `_{name}` inside a closure or link setter \
+                 (temp variables are not shared with closures)"
+            ));
+        } else if !self.temp_vars.contains_key(name) {
+            self.unhandled(format!(
+                "read of temp variable `_{name}` before any assignment in this function \
+                 (temp variables are not shared across functions)"
+            ));
+        }
+        self.alloc_temp(name)
+    }
+
+    /// Record a call that may observe `State.temporary` (widget, include, ...).
+    fn note_opaque_call(&mut self, what: &str) {
+        if self.temps_written {
+            self.unhandled(format!(
+                "{what} after a temp variable was written in this function \
+                 (temp writes are function-local and not visible to the callee)"
+            ));
+        }
     }
 
     // ── Expression lowering (oxc-based) ───────────────────────────────
@@ -271,7 +325,8 @@ impl TranslateCtx {
             CaseArg::Variable(expr) => self.lower_expr(expr),
             CaseArg::BacktickExpr(expr) => self.lower_expr(expr),
             CaseArg::StringLit(expr) => self.lower_expr(expr),
-            CaseArg::Null | CaseArg::Undefined => self.fb.const_null(),
+            CaseArg::Null => self.fb.const_null(),
+            CaseArg::Undefined => self.unhandled("`undefined` case value (the IR has no undefined constant)"),
             CaseArg::True => self.fb.const_bool(true),
             CaseArg::False => self.fb.const_bool(false),
             CaseArg::Nan => self.fb.const_float(f64::NAN),
@@ -293,7 +348,7 @@ impl TranslateCtx {
     fn lower_raw_expr_str(&mut self, text: &str) -> ValueId {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return self.fb.const_null();
+            return self.unhandled("empty expression");
         }
 
         // Preprocess SugarCube keywords → JS
@@ -306,15 +361,10 @@ impl TranslateCtx {
 
         match result {
             Ok(oxc_expr) => self.lower_oxc_expr(&oxc_expr, &pp),
-            Err(_) => {
-                eprintln!(
-                    "warning: oxc parse error in {}: {:?} (source: {})",
-                    self.func_name, &pp.js, trimmed
-                );
-                let m = self.fb.const_string(format!("parse error: {trimmed}"));
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("SugarCube.Engine", "error", &[m], ty)
-            }
+            Err(errs) => self.unhandled(format!(
+                "expression that does not parse as JavaScript: `{trimmed}` ({} error(s))",
+                errs.len()
+            )),
         }
     }
 
@@ -346,13 +396,10 @@ impl TranslateCtx {
                 self.lower_oxc_statement(stmt, &pp);
             }
         } else {
-            eprintln!(
-                "warning: oxc parse error in {}: {:?} (source: {})",
-                self.func_name, &pp.js, trimmed
-            );
-            let m = self.fb.const_string(format!("parse error: {trimmed}"));
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("SugarCube.Engine", "error", &[m], ty);
+            self.unhandled(format!(
+                "statement that does not parse as JavaScript: `{trimmed}` ({} error(s))",
+                prog_result.errors.len()
+            ));
         }
     }
 
@@ -404,7 +451,7 @@ impl TranslateCtx {
                     // Temp variable (only if followed by alphanumeric, which the
                     // identifier always is since _ alone isn't a SugarCube var)
                     if !stripped.is_empty() {
-                        let alloc = self.get_or_create_temp(stripped);
+                        let alloc = self.temp_for_read(stripped);
                         let ty = self.fb.fresh_var();
                         return self.fb.load(alloc, ty);
                     }
@@ -413,9 +460,10 @@ impl TranslateCtx {
                 if let Some(&param_val) = self.local_params.get(name) {
                     return param_val;
                 }
-                // Check for `undefined`
                 if name == "undefined" {
-                    return self.fb.const_null();
+                    return self.unhandled(
+                        "`undefined` (the IR has no undefined constant; null is a different value)",
+                    );
                 }
                 // Bare identifier — global function ref or runtime lookup
                 let n = self.fb.const_string(name);
@@ -508,6 +556,9 @@ impl TranslateCtx {
                     .iter()
                     .map(|prop| match prop {
                         js::ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.kind != js::PropertyKind::Init {
+                                self.unhandled("getter/setter in object literal");
+                            }
                             let key = self.oxc_property_key_name(&p.key, pp);
                             let val = self.lower_oxc_expr(&p.value, pp);
                             (key, val)
@@ -525,11 +576,10 @@ impl TranslateCtx {
                 self.lower_oxc_expr(&paren.expression, pp)
             }
             js::Expression::TaggedTemplateExpression(tagged) => {
-                // Lower tag(template) as a call
-                let tag = self.lower_oxc_expr(&tagged.tag, pp);
-                let tl_val = self.lower_template_literal(&tagged.quasi, pp);
-                let ty = self.fb.fresh_var();
-                self.fb.call_indirect(tag, &[tl_val], ty)
+                let _ = tagged;
+                self.unhandled(
+                    "tagged template literal (the tag receives the string parts and values separately)",
+                )
             }
             js::Expression::ChainExpression(chain) => {
                 // Optional chaining: a?.b, a?.(), a?.[b]
@@ -607,8 +657,7 @@ impl TranslateCtx {
                     .system_call("SugarCube.Engine", "typeof", &[val], Type::String)
             }
             js::UnaryOperator::Void => {
-                // void expr → evaluate for side effects, return undefined
-                self.fb.const_null()
+                self.unhandled("`void` (the IR has no undefined constant; null is a different value)")
             }
             js::UnaryOperator::Delete => {
                 self.fb
@@ -632,7 +681,7 @@ impl TranslateCtx {
                     self.fb.system_call("SugarCube.State", "get", &[n], ty)
                 } else if let Some(stripped) = name.strip_prefix('_') {
                     if !stripped.is_empty() {
-                        let alloc = self.get_or_create_temp(stripped);
+                        let alloc = self.temp_for_read(stripped);
                         let ty = self.fb.fresh_var();
                         self.fb.load(alloc, ty)
                     } else {
@@ -922,7 +971,7 @@ impl TranslateCtx {
                     self.fb.system_call("SugarCube.State", "get", &[n], ty)
                 } else if let Some(stripped) = name.strip_prefix('_') {
                     if !stripped.is_empty() {
-                        let alloc = self.get_or_create_temp(stripped);
+                        let alloc = self.temp_for_read(stripped);
                         let ty = self.fb.fresh_var();
                         self.fb.load(alloc, ty)
                     } else {
@@ -967,7 +1016,7 @@ impl TranslateCtx {
                         .system_call("SugarCube.State", "set", &[n, value], Type::Void);
                 } else if let Some(stripped) = name.strip_prefix('_') {
                     if !stripped.is_empty() {
-                        let alloc = self.get_or_create_temp(stripped);
+                        let alloc = self.temp_for_write(stripped);
                         self.fb.store(alloc, value);
                     } else {
                         self.unhandled("assignment to the bare identifier `_`");
@@ -1013,7 +1062,7 @@ impl TranslateCtx {
                         .system_call("SugarCube.State", "set", &[n, value], Type::Void);
                 } else if let Some(stripped) = name.strip_prefix('_') {
                     if !stripped.is_empty() {
-                        let alloc = self.get_or_create_temp(stripped);
+                        let alloc = self.temp_for_write(stripped);
                         self.fb.store(alloc, value);
                     } else {
                         self.unhandled("update expression on the bare identifier `_`");
@@ -1052,7 +1101,11 @@ impl TranslateCtx {
 
         for (i, quasi) in tl.quasis.iter().enumerate() {
             // String part
-            let text = quasi.value.raw.as_str();
+            let Some(cooked) = quasi.value.cooked.as_ref() else {
+                self.unhandled("template literal with an invalid escape sequence");
+                continue;
+            };
+            let text = cooked.as_str();
             if !text.is_empty() {
                 let s = self.fb.const_string(text);
                 result = Some(match result {
@@ -1100,23 +1153,13 @@ impl TranslateCtx {
             self.unhandled("arrow function rest parameter");
         }
 
-        // --- 1. Collect outer temp vars to capture by value ---
-        //
-        // Load the current value of each outer temp var in the outer builder.
-        // These loads happen at closure-creation time, producing the snapshots.
-        // The values are then passed to `Op::MakeClosure` as capture args.
-        let outer_temps: Vec<(String, ValueId)> = self
-            .temp_vars
-            .iter()
-            .map(|(name, &alloc_id)| {
-                let ty = self.fb.fresh_var();
-                let val = self.fb.load(alloc_id, ty);
-                (name.clone(), val)
-            })
-            .collect();
+        if arrow.r#async {
+            self.unhandled("async arrow function");
+        }
 
-        // Capture values: all outer temp var loads (in a stable order).
-        let capture_vals: Vec<ValueId> = outer_temps.iter().map(|(_, v)| *v).collect();
+        // Temp variables are not shared with closures (any access inside one is an
+        // error), so nothing is captured.
+        let capture_vals: Vec<ValueId> = Vec::new();
 
         // --- 2. Build the closure FunctionBuilder ---
         let param_types: Vec<Type> = (0..params.len()).map(|_| self.fb.fresh_var()).collect();
@@ -1137,38 +1180,11 @@ impl TranslateCtx {
             arrow_params.insert(name.clone(), v);
         }
 
-        // Register capture params (appended after regular params in entry block).
-        let cap_types: Vec<Type> = (0..outer_temps.len())
-            .map(|_| self.fb.fresh_var())
-            .collect();
-        let capture_spec: Vec<(String, Type, CaptureMode)> = outer_temps
-            .iter()
-            .zip(cap_types)
-            .map(|((name, _), ty)| (format!("cap_{name}"), ty, CaptureMode::ByValue))
-            .collect();
-        let cap_ids = arrow_fb.add_capture_params(capture_spec);
-
-        // Pre-populate arrow_temp_vars: for each captured outer temp, create an
-        // alloc backed by the capture param.  Mem2Reg will later promote the
-        // single-store alloc chains to direct uses of the capture param values.
-        let mut arrow_temp_vars = HashMap::new();
-        for (i, (name, _)) in outer_temps.iter().enumerate() {
-            let cap_val = cap_ids[i];
-            let ty = arrow_fb.fresh_var();
-            let alloc = arrow_fb.alloc(ty);
-            arrow_fb.store(alloc, cap_val);
-            arrow_temp_vars.insert(name.clone(), alloc);
-        }
-
         // --- 3. Lower arrow body in the closure context ---
         let saved_fb = std::mem::replace(&mut self.fb, arrow_fb);
-        let saved_temps = std::mem::replace(&mut self.temp_vars, arrow_temp_vars);
+        let saved_temps = std::mem::take(&mut self.temp_vars);
         let saved_params = std::mem::replace(&mut self.local_params, arrow_params);
-        // Clear pre_inited_temps for the closure: outer pre-scanned allocs belong
-        // to the outer builder and must not leak into the inner builder's code.
-        // Any _temp var accessed inside the closure that wasn't captured will get
-        // a fresh alloc from arrow_fb via get_or_create_temp.
-        let saved_pre_inited = std::mem::take(&mut self.pre_inited_temps);
+        self.closure_depth += 1;
 
         if arrow.expression {
             // Expression body: `() => expr`
@@ -1190,7 +1206,7 @@ impl TranslateCtx {
         let built = std::mem::replace(&mut self.fb, saved_fb);
         self.temp_vars = saved_temps;
         self.local_params = saved_params;
-        self.pre_inited_temps = saved_pre_inited;
+        self.closure_depth -= 1;
 
         let mut func = built.build();
         func.method_kind = MethodKind::Closure;
@@ -1438,6 +1454,9 @@ impl TranslateCtx {
                 self.emit_print(val);
             }
             NodeKind::Image { src, link } => {
+                if src.contains('|') {
+                    self.unhandled("`[img[title|src]]` image title (the whole text is used as the src)");
+                }
                 let src_val = self.fb.const_string(src.as_str());
                 let mut args = vec![src_val];
                 if let Some(link_target) = link {
@@ -1468,8 +1487,78 @@ impl TranslateCtx {
     }
 
     pub fn lower_nodes(&mut self, nodes: &[Node]) {
-        for node in nodes {
+        for (i, node) in nodes.iter().enumerate() {
+            if let NodeKind::Text(text) = &node.kind {
+                let line_start = i == 0 || matches!(nodes[i - 1].kind, NodeKind::LineBreak);
+                self.reject_wiki_markup(text, line_start);
+            }
             self.lower_node(node);
+        }
+    }
+
+    /// Text is emitted literally, but SugarCube wikifies it. Text containing wiki
+    /// markup is therefore not faithfully lowered.
+    fn reject_wiki_markup(&mut self, text: &str, line_start: bool) {
+        const INLINE: [&str; 9] = ["\'\'", "//", "@@", "~~", "__", "==", "^^", "{{{", "\"\"\""];
+        let scrubbed = text.replace("://", "");
+        let hit = INLINE
+            .iter()
+            .find(|m| scrubbed.contains(*m))
+            .map(|m| m.to_string())
+            .or_else(|| {
+                if text.starts_with("----") {
+                    Some("----".to_string())
+                } else if line_start {
+                    text.chars()
+                        .next()
+                        .filter(|c| matches!(c, '!' | '*' | '#' | '>' | ';' | ':' | '|'))
+                        .map(|c| c.to_string())
+                } else {
+                    None
+                }
+            });
+        if let Some(m) = hit {
+            self.unhandled(format!(
+                "wiki markup `{m}` in text `{}` (SugarCube wikifier markup is not lowered)",
+                text.trim()
+            ));
+        }
+    }
+
+    /// Bodies of deferred macros (`<<link>>`, `<<timed>>`, `<<repeat>>`, `<<type>>`,
+    /// `<<done>>`) run later in SugarCube but are lowered inline, so they are only
+    /// faithful when the body has no executable content.
+    fn require_inert_body(&mut self, mac: &MacroNode) {
+        for clause in &mac.clauses {
+            for node in &clause.body {
+                let bad: Option<String> = match &node.kind {
+                    NodeKind::Text(_)
+                    | NodeKind::LineBreak
+                    | NodeKind::Comment(_)
+                    | NodeKind::HtmlClose(_) => None,
+                    NodeKind::Image { src, .. } if !src.contains('|') => None,
+                    NodeKind::HtmlOpen { dynamic_attrs, .. }
+                    | NodeKind::HtmlVoid { dynamic_attrs, .. }
+                        if dynamic_attrs.is_empty() =>
+                    {
+                        None
+                    }
+                    NodeKind::Link(l)
+                        if l.setters.is_empty() && matches!(l.target, LinkTarget::Name(_)) =>
+                    {
+                        None
+                    }
+                    NodeKind::Macro(m) => Some(format!("`<<{}>>`", m.name)),
+                    other => Some(format!("{other:?}")),
+                };
+                if let Some(what) = bad {
+                    self.unhandled(format!(
+                        "{what} inside the deferred body of `<<{}>>` (the body runs later in \
+                         SugarCube but is lowered inline; a `<<next>>` delay would also be lost)",
+                        mac.name
+                    ));
+                }
+            }
         }
     }
 
@@ -1503,12 +1592,14 @@ impl TranslateCtx {
 
             let saved_fb = std::mem::replace(&mut self.fb, setter_fb);
             let saved_temps = std::mem::take(&mut self.temp_vars);
+            self.closure_depth += 1;
 
             for setter_expr in &link.setters {
                 self.lower_expr(setter_expr);
             }
             self.fb.ret(None);
 
+            self.closure_depth -= 1;
             let built_fb = std::mem::replace(&mut self.fb, saved_fb);
             self.temp_vars = saved_temps;
             self.setter_callbacks.push(built_fb.build());
@@ -1562,13 +1653,11 @@ impl TranslateCtx {
                     "`<<switch>>` (clause-to-body lowering was incorrect and has been removed)",
                 );
             }
-            "break" => {
-                self.fb
-                    .system_call("SugarCube.Engine", "break", &[], Type::Void);
-            }
-            "continue" => {
-                self.fb
-                    .system_call("SugarCube.Engine", "continue", &[], Type::Void);
+            "break" | "continue" => {
+                self.unhandled(format!(
+                    "`<<{}>>` (the runtime throws a sentinel that IR loops do not catch)",
+                    mac.name
+                ));
             }
 
             // Navigation
@@ -1587,14 +1676,29 @@ impl TranslateCtx {
             "nobr" => self.lower_nobr(mac),
             "silently" => self.lower_silently(mac),
 
-            // Capture
-            "capture" => self.lower_capture(mac),
+            // Capture: the captured variable list is not honoured by this lowering.
+            "capture" => {
+                self.unhandled("`<<capture>>` (the captured variables are ignored)");
+            }
+
+            // Sub-tags of `<<listbox>>`/`<<cycle>>` and `<<timed>>`: no lowering exists.
+            "option" | "optionsfrom" => {
+                self.unhandled(format!(
+                    "`<<{}>>` (listbox/cycle options have no lowering)",
+                    mac.name
+                ));
+            }
+            "next" => {
+                self.unhandled("`<<next>>` (the per-segment delay would be lost)");
+            }
 
             // Widget definition
             "widget" => self.lower_widget(mac),
 
             // Script (raw JS)
-            "script" => self.lower_script(mac),
+            "script" => {
+                self.unhandled("`<<script>>` (the script body is not lowered)");
+            }
 
             // Audio macros
             "audio" | "masteraudio" | "cacheaudio" | "waitforaudio" | "removeaudiogroup"
@@ -1628,8 +1732,15 @@ impl TranslateCtx {
                 self.unhandled("`<<stop>>` (lowering returned from the passage function)");
             }
 
-            // Unknown → widget invocation
-            _ => self.lower_unknown_macro(mac),
+            // A `<<widget>>` defined in this story.
+            name if self.known_widgets.contains(name) => self.lower_unknown_macro(mac),
+
+            other => {
+                self.unhandled(format!(
+                    "`<<{other}>>` is not a built-in macro this translator implements, a \
+                     `Macro.add` registration, or a `<<widget>>` defined in the story"
+                ));
+            }
         }
     }
 
@@ -1668,18 +1779,20 @@ impl TranslateCtx {
     fn lower_unset_expr(&mut self, expr: &Expr) {
         let src = self.source.clone();
         let text = expr.text(&src).trim();
-        if let Some(var_name) = text.strip_prefix('$') {
-            let n = self.fb.const_string(var_name);
-            self.fb
-                .system_call("SugarCube.State", "unset", &[n], Type::Void);
-        } else if let Some(stripped) = text.strip_prefix('_') {
-            if !stripped.is_empty() {
-                let alloc = self.get_or_create_temp(stripped);
-                let null = self.fb.const_null();
-                self.fb.store(alloc, null);
+        match text.strip_prefix('$') {
+            Some(var_name)
+                if !var_name.is_empty()
+                    && var_name.chars().all(|c| c.is_alphanumeric() || c == '_') =>
+            {
+                let n = self.fb.const_string(var_name);
+                self.fb
+                    .system_call("SugarCube.State", "unset", &[n], Type::Void);
             }
-        } else {
-            self.lower_expr(expr);
+            _ => {
+                self.unhandled(format!(
+                    "`<<unset {text}>>` (only a plain `$story` variable is supported)"
+                ));
+            }
         }
     }
 
@@ -1815,6 +1928,19 @@ impl TranslateCtx {
         collection: &Expr,
         clauses: &[MacroClause],
     ) {
+        let Some(value_name) = value_var.strip_prefix('_') else {
+            self.unhandled(format!(
+                "`<<for {value_var} range ...>>` (loop variable is not a `_temp` variable)"
+            ));
+            return;
+        };
+        if key_var.is_some() {
+            self.unhandled(
+                "two-variable `<<for _k, _v range ...>>` (SugarCube's first variable is the key; \
+                 the parser and lowering treat it as the value)",
+            );
+            return;
+        }
         let coll = self.lower_expr(collection);
 
         let iter_ty = self.fb.fresh_var();
@@ -1839,17 +1965,8 @@ impl TranslateCtx {
         let next_val =
             self.fb
                 .system_call("SugarCube.Engine", "iterator_next_value", &[iter], val_ty);
-        let val_alloc = self.get_or_create_temp(value_var);
+        let val_alloc = self.temp_for_write(value_name);
         self.fb.store(val_alloc, next_val);
-
-        if let Some(kv) = key_var {
-            let key_ty = self.fb.fresh_var();
-            let next_key =
-                self.fb
-                    .system_call("SugarCube.Engine", "iterator_next_key", &[iter], key_ty);
-            let key_alloc = self.get_or_create_temp(kv);
-            self.fb.store(key_alloc, next_key);
-        }
 
         for clause in clauses {
             self.lower_nodes(&clause.body);
@@ -1916,15 +2033,19 @@ impl TranslateCtx {
                 let t = self.lower_expr(expr);
                 (t, None)
             }
-            MacroArgs::Raw(s) if !s.trim().is_empty() => {
-                let t = self.fb.const_string(s.trim());
-                (t, None)
-            }
             other => {
                 let t = self.unhandled(format!("`<<{variant}>>` with arguments {other:?}"));
                 (t, None)
             }
         };
+
+        if passage_val.is_some() && matches!(variant, "linkappend" | "linkprepend" | "linkreplace")
+        {
+            self.unhandled(format!(
+                "`<<{variant}>>` second argument (a transition keyword, not a passage)"
+            ));
+        }
+        self.require_inert_body(mac);
 
         let variant_val = self.fb.const_string(variant);
         let mut args = vec![variant_val, text_val];
@@ -1944,6 +2065,7 @@ impl TranslateCtx {
     }
 
     fn lower_include(&mut self, mac: &MacroNode) {
+        self.note_opaque_call("`<<include>>`");
         match &mac.args {
             MacroArgs::Expr(expr) => {
                 let target = self.lower_expr(expr);
@@ -1979,12 +2101,6 @@ impl TranslateCtx {
         self.suppress_output = was_suppressed;
     }
 
-    fn lower_capture(&mut self, mac: &MacroNode) {
-        for clause in &mac.clauses {
-            self.lower_nodes(&clause.body);
-        }
-    }
-
     fn lower_widget(&mut self, mac: &MacroNode) {
         let args = self.primary_args(mac).clone();
         if let MacroArgs::WidgetDef { name } = &args {
@@ -1996,18 +2112,6 @@ impl TranslateCtx {
                 .push((name.clone(), body_nodes, self.source.clone()));
         } else {
             self.unhandled(format!("`<<widget>>` with arguments {args:?}"));
-        }
-    }
-
-    fn lower_script(&mut self, mac: &MacroNode) {
-        for clause in &mac.clauses {
-            for node in &clause.body {
-                if let NodeKind::Text(code) = &node.kind {
-                    let code_val = self.fb.const_string(code.as_str());
-                    self.fb
-                        .system_call("SugarCube.Engine", "eval", &[code_val], Type::Void);
-                }
-            }
         }
     }
 
@@ -2049,6 +2153,7 @@ impl TranslateCtx {
     }
 
     fn lower_timed_macro(&mut self, mac: &MacroNode) {
+        self.require_inert_body(mac);
         let method = mac.name.as_str();
         let args = self.collect_macro_args(mac);
 
@@ -2068,6 +2173,7 @@ impl TranslateCtx {
     }
 
     fn lower_done(&mut self, mac: &MacroNode) {
+        self.require_inert_body(mac);
         self.fb
             .system_call("SugarCube.Engine", "done_start", &[], Type::Void);
 
@@ -2080,6 +2186,7 @@ impl TranslateCtx {
     }
 
     fn lower_unknown_macro(&mut self, mac: &MacroNode) {
+        self.note_opaque_call(&format!("call to `<<{}>>`", mac.name));
         let name_val = self.fb.const_string(mac.name.as_str());
         let args = self.collect_macro_args(mac);
         let mut all_args = vec![name_val];
@@ -2108,8 +2215,16 @@ impl TranslateCtx {
             MacroArgs::Raw(s) => {
                 if s.trim().is_empty() {
                     vec![]
-                } else {
+                } else if is_plain_bareword(s) {
                     vec![self.fb.const_string(s.trim())]
+                } else {
+                    self.unhandled(format!(
+                        "`<<{}>>` arguments `{}` (SugarCube's argument tokenization is not modelled; \
+                         only a single bareword is passed through)",
+                        mac.name,
+                        s.trim()
+                    ));
+                    vec![]
                 }
             }
             MacroArgs::LinkArgs { text, passage } => {
@@ -2125,36 +2240,16 @@ impl TranslateCtx {
                 }
                 args
             }
-            MacroArgs::Switch(expr) => vec![self.lower_expr(expr)],
             MacroArgs::CaseValues(args) => args.iter().map(|a| self.lower_case_arg(a)).collect(),
-            MacroArgs::WidgetDef { name } => {
-                vec![self.fb.const_string(name.as_str())]
-            }
-            MacroArgs::ForCStyle { init, cond, update } => {
-                let mut args = Vec::new();
-                if let Some(i) = init {
-                    args.push(self.lower_expr(i));
-                }
-                if let Some(c) = cond {
-                    args.push(self.lower_expr(c));
-                }
-                if let Some(u) = update {
-                    args.push(self.lower_expr(u));
-                }
-                args
-            }
-            MacroArgs::ForIn {
-                value_var,
-                key_var,
-                collection,
-            } => {
-                let v = self.fb.const_string(value_var.as_str());
-                let mut args = vec![v];
-                if let Some(k) = key_var {
-                    args.push(self.fb.const_string(k.as_str()));
-                }
-                args.push(self.lower_expr(collection));
-                args
+            other @ (MacroArgs::Switch(_)
+            | MacroArgs::WidgetDef { .. }
+            | MacroArgs::ForCStyle { .. }
+            | MacroArgs::ForIn { .. }) => {
+                self.unhandled(format!(
+                    "`<<{}>>` with arguments {other:?}",
+                    mac.name
+                ));
+                vec![]
             }
         }
     }
@@ -2170,71 +2265,46 @@ pub struct TranslateResult {
     pub setter_callbacks: Vec<Function>,
 }
 
-/// Scan source text for SugarCube temp-variable names (`_identifier`).
-///
-/// Returns the bare names (without leading `_`) of every `_ident` token found.
-/// This is intentionally over-eager — false positives (e.g. inside string
-/// literals) are harmless: we emit a dead State.get() that DCE removes.
 /// Returns `true` if `expr` is exactly the bare identifier `setup` — not a
 /// `$setup` story var or a `_setup` temp var, just the SugarCube global object.
 fn is_setup_ident(expr: &js::Expression<'_>) -> bool {
     matches!(expr, js::Expression::Identifier(id) if id.name.as_str() == "setup")
 }
 
-fn scan_temp_var_names(source: &str) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut names: Vec<String> = Vec::new();
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'_' {
-            // Word boundary: previous char must NOT be alphanumeric or `_`
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-            // Next char must be alphanumeric (not `_` alone)
-            let next_ok = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
-            if prev_ok && next_ok {
-                let start = i + 1; // skip leading `_`
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                let s = source[start..end].to_string();
-                if seen.insert(s.clone()) {
-                    names.push(s);
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    names
+/// True if `s` is a single token that SugarCube's `parseArgs()` yields as a plain
+/// string (a bareword): no quoting, no variable/expression syntax, not a number or
+/// keyword literal.
+fn is_plain_bareword(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && !s.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | '[' | ']' | '(' | ')' | '{' | '}')
+        })
+        && !s.starts_with(['$', '_'])
+        && !s.starts_with("settings.")
+        && !s.starts_with("setup.")
+        && s.parse::<f64>().is_err()
+        && !matches!(
+            s,
+            "null" | "undefined" | "true" | "false" | "NaN" | "Infinity" | "-Infinity"
+        )
 }
 
-/// Emit `State.get("_name") + alloc + store` for each temp var name that is
-/// not yet initialised, operating in the current block (must be entry block).
-///
-/// Allocs are placed in `pre_inited_temps`, NOT in `temp_vars`.  They are
-/// promoted to `temp_vars` on first genuine access via `get_or_create_temp`.
-/// This prevents closures from spuriously capturing vars that were pre-scanned
-/// but never actually accessed before the closure creation point.
-fn init_temp_vars_from_state(ctx: &mut TranslateCtx, names: &[String]) {
-    for name in names {
-        if ctx.temp_vars.contains_key(name.as_str())
-            || ctx.pre_inited_temps.contains_key(name.as_str())
-        {
-            continue; // already initialised (e.g. `_args`)
+/// Collect the names of every `<<widget>>` defined in a passage AST.
+pub fn collect_widget_names(nodes: &[Node], out: &mut HashSet<String>) {
+    for node in nodes {
+        if let NodeKind::Macro(m) = &node.kind {
+            if m.name == "widget" {
+                for clause in &m.clauses {
+                    if let MacroArgs::WidgetDef { name } = &clause.args {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            for clause in &m.clauses {
+                collect_widget_names(&clause.body, out);
+            }
         }
-        let sc_name = ctx.fb.const_string(format!("_{name}"));
-        let ty = ctx.fb.fresh_var();
-        let state_val = ctx.fb.system_call("SugarCube.State", "get", &[sc_name], ty);
-        let ty = ctx.fb.fresh_var();
-        let alloc = ctx.fb.alloc(ty);
-        ctx.fb.name_value(alloc, format!("_{name}"));
-        ctx.fb.store(alloc, state_val);
-        ctx.pre_inited_temps.insert(name.clone(), alloc);
     }
 }
 
@@ -2243,17 +2313,14 @@ pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     registry: Option<&super::custom_macros::CustomMacroRegistry>,
+    widgets: &HashSet<String>,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
     let overrides = registry
         .map(|r| r.keys().cloned().collect())
         .unwrap_or_default();
     let mut ctx = TranslateCtx::new_with_overrides(&func_name, &ast.source, overrides);
-
-    // Initialise temp vars from State before body translation.
-    // We're still in block0 here so stores go into the entry block.
-    let temp_names = scan_temp_var_names(&ast.source);
-    init_temp_vars_from_state(&mut ctx, &temp_names);
+    ctx.known_widgets = widgets.clone();
 
     ctx.lower_nodes(&ast.body);
 
@@ -2276,26 +2343,27 @@ pub fn translate_widget(
     body: &[Node],
     source: &str,
     registry: Option<&super::custom_macros::CustomMacroRegistry>,
+    widgets: &HashSet<String>,
 ) -> Result<(Function, Vec<Function>), CoreError> {
     let func_name = format!("widget_{name}");
     let overrides = registry
         .map(|r| r.keys().cloned().collect())
         .unwrap_or_default();
     let mut ctx = TranslateCtx::new_with_overrides(&func_name, source, overrides);
+    ctx.known_widgets = widgets.clone();
+    ctx.in_widget = true;
 
-    // Initialize _args from State (explicit, always first)
-    let args_name = ctx.fb.const_string("_args");
-    let ty = ctx.fb.fresh_var();
-    let args_val = ctx
-        .fb
-        .system_call("SugarCube.State", "get", &[args_name], ty);
-    let alloc = ctx.get_or_create_temp("args");
-    ctx.fb.store(alloc, args_val);
-
-    // Initialise all other temp vars referenced in the body from State, while
-    // still in block0.
-    let temp_names = scan_temp_var_names(source);
-    init_temp_vars_from_state(&mut ctx, &temp_names);
+    // `_args` and `_contents` are set in State by the widget-call protocol
+    // (`SugarCube.Widget.call` / `content_end`); read them at entry.
+    for protocol in ["args", "contents"] {
+        let state_name = ctx.fb.const_string(format!("_{protocol}"));
+        let ty = ctx.fb.fresh_var();
+        let val = ctx
+            .fb
+            .system_call("SugarCube.State", "get", &[state_name], ty);
+        let alloc = ctx.alloc_temp(protocol);
+        ctx.fb.store(alloc, val);
+    }
 
     ctx.lower_nodes(body);
     ctx.fb.ret(None);
@@ -2340,7 +2408,7 @@ mod tests {
     fn translate(source: &str) -> Function {
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None).unwrap();
+        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
         result.func
     }
 
@@ -2414,7 +2482,7 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage("test", &ast, None).unwrap();
+        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2424,7 +2492,7 @@ mod tests {
         let source = "<<run [1,2].forEach((x) => x + 1)>>";
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None).unwrap();
+        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
 
         for cb in &result.setter_callbacks {
             for block in cb.blocks.values() {
@@ -2469,7 +2537,7 @@ mod tests {
         let source = "<<run [1,2].forEach(x => x + 1)>>";
         let ast = parser::parse(source, None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None).unwrap();
+        let result = translate_passage("test", &ast, None, &HashSet::new()).unwrap();
 
         let arrow_cbs: Vec<_> = result
             .setter_callbacks
@@ -2505,39 +2573,59 @@ mod tests {
         assert_eq!(passage_func_name("a-b.c"), "passage_a_b_c");
     }
 
-    /// A temp var read before any write in a widget body must be initialized
-    /// from State.get() so it picks up values set by the caller.  The alloc
-    /// should have a store of a State.get("_x") syscall as its first instruction.
+    /// A temp var read before any write is an error: temp variables are not shared
+    /// across functions, so there is nothing to read it from.
     #[test]
-    fn temp_var_read_before_write_initializes_from_state() {
-        use reincarnate_core::ir::inst::Op;
-        use reincarnate_core::ir::value::Constant;
-
-        let source = "<<widget \"myWidget\">><<print _x>><</widget>>";
-        let ast = parser::parse(source, None);
+    fn temp_var_read_before_write_is_an_error() {
+        let ast = parser::parse("<<print _x>>", None);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage("test", &ast, None).unwrap();
-        assert_eq!(result.widgets.len(), 1);
-        let (_, body_nodes, body_src) = &result.widgets[0];
-        let (widget_func, _) = translate_widget("myWidget", body_nodes, body_src, None).unwrap();
+        let err = translate_passage("test", &ast, None, &HashSet::new()).err().unwrap();
+        assert!(err.to_string().contains("before any assignment"), "{err}");
+    }
 
-        // Collect all ops in the widget function
-        let all_ops: Vec<&Op> = widget_func.insts.values().map(|inst| &inst.op).collect();
+    #[test]
+    fn undefined_is_an_error() {
+        let ast = parser::parse("<<set $x to undefined>>", None);
+        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
+    }
 
-        // There must be a Const("_x") string literal (the State.get argument)
-        let has_const_x = all_ops
-            .iter()
-            .any(|op| matches!(op, Op::Const(Constant::String(s)) if s == "_x"));
+    #[test]
+    fn capture_next_option_script_break_are_errors() {
+        for src in [
+            "<<capture _i>>x<</capture>>",
+            "<<timed 1s>>a<<next 2s>>b<</timed>>",
+            "<<listbox \"$x\">><<option \"a\">><</listbox>>",
+            "<<script>>var x = 1;<</script>>",
+            "<<for _i to 0; _i lt 3; _i to _i + 1>><<break>><</for>>",
+        ] {
+            let ast = parser::parse(src, None);
+            assert!(
+                translate_passage("test", &ast, None, &HashSet::new()).is_err(),
+                "expected a hard error for {src}"
+            );
+        }
+    }
 
-        // There must be a State.get syscall
-        let has_state_get = all_ops.iter().any(|op| {
-            matches!(op, Op::SystemCall { system, method, .. }
-                if system == "SugarCube.State" && method == "get")
-        });
+    #[test]
+    fn unknown_macro_is_an_error_unless_widget_is_defined() {
+        let ast = parser::parse("<<mystery>>", None);
+        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
+        let widgets: HashSet<String> = ["mystery".to_string()].into();
+        assert!(translate_passage("test", &ast, None, &widgets).is_ok());
+    }
 
-        assert!(
-            has_const_x && has_state_get,
-            "widget reading _x before write must emit State.get(\"_x\") initialization"
-        );
+    #[test]
+    fn temp_write_then_widget_call_is_an_error() {
+        let ast = parser::parse("<<set _x to 1>><<mystery>>", None);
+        let widgets: HashSet<String> = ["mystery".to_string()].into();
+        assert!(translate_passage("test", &ast, None, &widgets).is_err());
+    }
+
+    #[test]
+    fn deferred_body_with_macro_is_an_error() {
+        let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>", None);
+        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_err());
+        let ast = parser::parse("<<link \"go\">>plain text<</link>>", None);
+        assert!(translate_passage("test", &ast, None, &HashSet::new()).is_ok());
     }
 }

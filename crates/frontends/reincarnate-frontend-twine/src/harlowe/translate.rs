@@ -122,6 +122,34 @@ struct TranslateCtx {
     errors: Vec<String>,
 }
 
+/// Normalised macro names that `Harlowe.Engine.value_macro` dispatches, checked
+/// against `runtime/twine/ts/harlowe/engine.ts`. The runtime keys hyphenated macros by
+/// their hyphenated spelling, which the frontend's normalised names never match.
+const RUNTIME_VALUE_MACROS: &[&str] = &[
+    "str", "string", "num", "number", "random", "either", "a", "array", "dm", "datamap", "ds",
+    "dataset", "round", "floor", "ceil", "abs", "min", "max", "sqrt", "sin", "cos", "tan", "log",
+    "log10", "log2", "pow", "sign", "clamp", "lerp", "trunc", "exp", "upperfirst", "lowerfirst",
+    "trimmed", "words", "replaced", "plural", "sorted", "reversed", "rotated", "shuffled", "range",
+    "folded", "interlaced", "repeated", "joined", "subarray", "substring", "lowercase",
+    "uppercase", "count", "unique", "find", "altered", "datanames", "datavalues", "dataentries",
+    "permutations", "pass", "passage", "passages", "visited", "visits", "turns", "history",
+    "source", "metadata", "weekday", "monthday", "monthname", "yearday", "split", "splitted",
+    "cond", "nth",
+];
+
+/// Names `Harlowe.Engine.str_op` resolves (runtime `StringOps` keys / aliases).
+const RUNTIME_STR_OPS: &[&str] = &["upperfirst", "lowerfirst", "trimmed", "words", "replaced", "plural"];
+
+/// Names `Harlowe.Engine.collection_op` resolves (runtime `Collections` keys).
+const RUNTIME_COLLECTION_OPS: &[&str] = &[
+    "sorted", "reversed", "rotated", "shuffled", "count", "range", "find", "joined", "subarray",
+    "substring", "lowercase", "uppercase", "datanames", "datavalues", "dataentries", "altered",
+    "interlaced", "repeated", "folded", "pass", "permutations", "unique",
+];
+
+/// Names `Harlowe.Engine.color_op` resolves (runtime `Colors` keys).
+const RUNTIME_COLOR_OPS: &[&str] = &["rgb", "rgba", "hsl", "hsla"];
+
 /// Extract a short snippet of source text around a span for diagnostic messages.
 /// Shows up to 60 chars of context, trimming leading/trailing whitespace.
 fn source_context(source: &str, start: usize, end: usize) -> String {
@@ -526,6 +554,9 @@ impl TranslateCtx {
                 let ty = self.fb.fresh_var();
                 self.fb.system_call("Harlowe.H", "hr", &[], ty)
             }
+            "img" if attrs.iter().any(|(k, _)| k != "src") => {
+                self.unhandled("`<img>` with attributes other than `src`")
+            }
             "img" => {
                 let src = attrs
                     .iter()
@@ -754,7 +785,10 @@ impl TranslateCtx {
                     .system_call("Harlowe.Engine", "forget_visits", &[], Type::Void);
             }
             "ignore" => {
-                // No-op — deliberately discards its arguments
+                // Accepts and discards its arguments; they are still evaluated.
+                for a in &mac.args {
+                    self.lower_expr(a);
+                }
             }
 
             // Storylet system (Harlowe 3.3+)
@@ -1014,7 +1048,7 @@ impl TranslateCtx {
                 self.store_to_target(target, val);
             }
             _ => {
-                self.lower_expr(expr);
+                self.unhandled("(set:)/(put:) argument that is not an assignment");
             }
         }
     }
@@ -1032,7 +1066,7 @@ impl TranslateCtx {
             }
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_expr(property);
+                let prop = self.lower_property_key(property);
                 self.fb.system_call(
                     "Harlowe.Engine",
                     "set_property",
@@ -1041,7 +1075,7 @@ impl TranslateCtx {
                 );
             }
             _ => {
-                self.lower_expr(target);
+                self.unhandled("assignment to something that is not a variable or property");
             }
         }
     }
@@ -1654,36 +1688,9 @@ impl TranslateCtx {
             "verbatim" => "verbatim",
             "hoverstyle" => "hoverStyle",
             _ => {
-                // Unknown changer — fall back to generic styled
-                if let Some(ref hook) = mac.hook {
-                    let changer_name = self.fb.const_string(&mac.name);
-                    let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-                    let mut changer_args = vec![changer_name];
-                    changer_args.extend(args);
-                    let changer_ty = self.fb.fresh_var();
-                    let changer = self.fb.system_call(
-                        "Harlowe.Engine",
-                        "create_changer",
-                        &changer_args,
-                        changer_ty,
-                    );
-                    let children: Vec<ValueId> = self.lower_children_as_values(hook);
-                    let mut styled_args = vec![changer];
-                    styled_args.extend(children);
-                    let ty = self.fb.fresh_var();
-                    return Some(self.fb.system_call("Harlowe.H", "styled", &styled_args, ty));
-                }
-                // Changer in expression context (no hook)
-                let changer_name = self.fb.const_string(&mac.name);
-                let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-                let mut call_args = vec![changer_name];
-                call_args.extend(args);
-                let ty = self.fb.fresh_var();
-                return Some(self.fb.system_call(
-                    "Harlowe.Engine",
-                    "create_changer",
-                    &call_args,
-                    ty,
+                return Some(self.unhandled_macro(
+                    mac,
+                    "changer has no runtime builder (`Harlowe.H`) to lower to",
                 ));
             }
         };
@@ -1707,6 +1714,17 @@ impl TranslateCtx {
                 self.fb
                     .system_call("Harlowe.H", builder_name, &call_args, ty),
             )
+        } else if !matches!(
+            mac.name.as_str(),
+            "color" | "colour" | "background" | "font" | "align" | "opacity" | "css"
+                | "transition" | "collapse" | "nobr" | "hidden"
+        ) {
+            // The runtime applies a changer value by its own (hyphenated) name; only the
+            // names above are spelled identically after Harlowe name normalisation.
+            Some(self.unhandled_macro(
+                mac,
+                "changer value: the runtime does not recognise this normalised name",
+            ))
         } else {
             // Changer in expression context (no hook) → create_changer value
             let changer_name = self.fb.const_string(&mac.name);
@@ -1757,6 +1775,9 @@ impl TranslateCtx {
     }
 
     fn lower_value_macro_as_value(&mut self, mac: &MacroNode) -> ValueId {
+        if !RUNTIME_VALUE_MACROS.contains(&mac.name.as_str()) {
+            return self.unhandled_macro(mac, "has no matching case in the runtime's `value_macro`");
+        }
         let name = self.fb.const_string(&mac.name);
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
         let mut call_args = vec![name];
@@ -2326,8 +2347,10 @@ impl TranslateCtx {
                 if let Some(ref target) = self.set_target.clone() {
                     self.lower_expr(target)
                 } else {
-                    let ty = self.fb.fresh_var();
-                    self.fb.system_call("Harlowe.State", "get_it", &[], ty)
+                    self.unhandled(
+                        "`it` outside a `(set:)` target or lambda (the runtime's `get_it` is not \
+                         Harlowe's `it`)",
+                    )
                 }
             }
             ExprKind::StoryVar(name) => {
@@ -2363,7 +2386,7 @@ impl TranslateCtx {
                             self.unhandled("`pos` outside a lambda that is passed a position")
                         }
                     }
-                    _ => self.fb.const_string(name.as_str()),
+                    _ => self.unhandled(format!("bareword `{name}`")),
                 }
             }
             ExprKind::ColorLiteral(color) => self.fb.const_string(color.as_str()),
@@ -2379,14 +2402,14 @@ impl TranslateCtx {
             ExprKind::Call { name, args } => self.lower_call(name, args),
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_expr(property);
+                let prop = self.lower_property_key(property);
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
             }
             ExprKind::Of { property, object } => {
                 let obj = self.lower_expr(object);
-                let prop = self.lower_expr(property);
+                let prop = self.lower_property_key(property);
                 let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
@@ -2469,14 +2492,30 @@ impl TranslateCtx {
         }
     }
 
+    /// The property of `'s` / `of`: a bare name is the property's name as a string.
+    fn lower_property_key(&mut self, property: &Expr) -> ValueId {
+        match &property.kind {
+            ExprKind::Ident(name) => self.fb.const_string(name.as_str()),
+            _ => self.lower_expr(property),
+        }
+    }
+
+    /// Right-hand side of `is a` / `is an`: a bare name is a datatype name.
+    fn lower_datatype(&mut self, ty: &Expr) -> ValueId {
+        match &ty.kind {
+            ExprKind::Ident(name) => self.fb.const_string(name.as_str()),
+            _ => self.lower_expr(ty),
+        }
+    }
+
     fn lower_ordinal(&mut self, ord: &Ordinal) -> ValueId {
         match ord {
             // 1-based forward: runtime does `obj[prop - 1]`
-            Ordinal::Nth(n) => self.fb.const_int(*n as i64, 64),
+            Ordinal::Nth(n) => self.fb.const_float(f64::from(*n)),
             // Reverse: runtime does `obj[obj.length + prop]` (prop is negative)
-            Ordinal::NthLast(n) => self.fb.const_int(-(*n as i64), 64),
+            Ordinal::NthLast(n) => self.fb.const_float(-f64::from(*n)),
             // last = -1
-            Ordinal::Last => self.fb.const_int(-1, 64),
+            Ordinal::Last => self.fb.const_float(-1.0),
             Ordinal::Length => self.fb.const_string("length"),
             Ordinal::Range { from, to } => {
                 let from_val = self.lower_range_end(from);
@@ -2490,9 +2529,9 @@ impl TranslateCtx {
 
     fn lower_range_end(&mut self, end: &RangeEnd) -> ValueId {
         match end {
-            RangeEnd::Nth(n) => self.fb.const_int(*n as i64, 64),
-            RangeEnd::NthLast(n) => self.fb.const_int(-(*n as i64), 64),
-            RangeEnd::Last => self.fb.const_int(-1, 64),
+            RangeEnd::Nth(n) => self.fb.const_float(f64::from(*n)),
+            RangeEnd::NthLast(n) => self.fb.const_float(-f64::from(*n)),
+            RangeEnd::Last => self.fb.const_float(-1.0),
         }
     }
 
@@ -2505,7 +2544,7 @@ impl TranslateCtx {
             BinaryOp::Is | BinaryOp::IsNot if matches!(&right.kind, ExprKind::Ident(n) if n == "odd" || n == "even") =>
             {
                 let lhs = self.lower_expr(left);
-                let rhs = self.lower_expr(right);
+                let rhs = self.lower_datatype(right);
                 let is_a = self
                     .fb
                     .system_call("Harlowe.Engine", "is_a", &[lhs, rhs], Type::Bool);
@@ -2519,7 +2558,11 @@ impl TranslateCtx {
         }
 
         let lhs = self.lower_expr(left);
-        let rhs = self.lower_expr(right);
+        let rhs = if matches!(op, BinaryOp::IsA | BinaryOp::IsNotA) {
+            self.lower_datatype(right)
+        } else {
+            self.lower_expr(right)
+        };
         let ty = self.fb.fresh_var();
 
         match op {
@@ -2633,6 +2676,11 @@ impl TranslateCtx {
         // Collection ops whose first argument is a lambda.
         match name {
             "find" | "somepass" | "allpass" | "nonepass" | "count" | "altered" | "sortedby" => {
+                if !RUNTIME_COLLECTION_OPS.contains(&name) {
+                    return self.unhandled(format!(
+                        "function call `({name}:)` (no matching `Collections` entry in the runtime)"
+                    ));
+                }
                 return self.lower_predicate_collection_op(name, args);
             }
             _ => {}
@@ -2676,6 +2724,11 @@ impl TranslateCtx {
             | "words" | "strnth" | "stringnth" | "strrepeated" | "stringrepeated" | "strfind"
             | "stringfind" | "strreplaced" | "stringreplaced" | "replaced" | "digitformat"
             | "plural" => {
+                if !RUNTIME_STR_OPS.contains(&name) {
+                    return self.unhandled(format!(
+                        "function call `({name}:)` (no matching `StringOps` entry in the runtime)"
+                    ));
+                }
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
@@ -2693,10 +2746,13 @@ impl TranslateCtx {
                     "dmnames" => "datanames",
                     "dmvalues" => "datavalues",
                     "dmentries" => "dataentries",
-                    "datamapaltered" => "dmaltered",
-                    "splitted" => "split",
                     other => other,
                 };
+                if !RUNTIME_COLLECTION_OPS.contains(&canonical) {
+                    return self.unhandled(format!(
+                        "function call `({name}:)` (no matching `Collections` entry in the runtime)"
+                    ));
+                }
                 let n = self.fb.const_string(canonical);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
@@ -2725,6 +2781,11 @@ impl TranslateCtx {
                 self.fb.system_call("Harlowe.Engine", "meta", &[n], ty)
             }
             "rgb" | "rgba" | "hsl" | "hsla" | "lch" | "lcha" | "complement" | "mix" => {
+                if !RUNTIME_COLOR_OPS.contains(&name) {
+                    return self.unhandled(format!(
+                        "function call `({name}:)` (no matching `Colors` entry in the runtime)"
+                    ));
+                }
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
@@ -2736,6 +2797,15 @@ impl TranslateCtx {
             // `macro` is a `(macro:)` without a hook body.
             "macro" => self.unhandled("(macro:) without a hook body"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
+                if !matches!(
+                    name,
+                    "color" | "colour" | "background" | "font" | "align" | "opacity" | "css"
+                        | "transition" | "collapse" | "nobr" | "hidden"
+                ) {
+                    return self.unhandled(format!(
+                        "changer value `({name}:)` (the runtime does not recognise this normalised name)"
+                    ));
+                }
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
@@ -2909,7 +2979,7 @@ You're at the **plaza**
         use reincarnate_core::ir::inst::Op;
         // (color: red) + (text-style: "bold") must route through Harlowe.Engine.plus(),
         // not JS `+`. Changer composition is type-dispatched at runtime.
-        let ast = parser::parse("(set: $ch to (color: red) + (text-style: \"bold\"))");
+        let ast = parser::parse("(set: $ch to (color: red) + (background: blue))");
         let result = translate_passage("test_changer_plus", &ast, "").unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {
@@ -2922,6 +2992,27 @@ You're at the **plaza**
             has_plus,
             "changer + changer should emit Harlowe.Engine.plus(), not raw JS +"
         );
+    }
+
+    #[test]
+    fn test_unmapped_constructs_are_hard_errors() {
+        for src in [
+            "(set: $a to (text-style: \"bold\"))",
+            "(print: $x's name + undefinedword)",
+            "(print: it)",
+            "(print: [hook literal])",
+            "(set: $x to 1)(set: 5)",
+            "(print: (str-reversed: \"ab\"))",
+        ] {
+            let ast = parser::parse(src);
+            assert!(
+                translate_passage("t", &ast, src).is_err(),
+                "expected a hard error for {src}"
+            );
+        }
+        // A bare name as a property is the property's name, not a bareword.
+        let ast = parser::parse("(print: $x's name)");
+        assert!(translate_passage("t", &ast, "").is_ok());
     }
 
     #[test]

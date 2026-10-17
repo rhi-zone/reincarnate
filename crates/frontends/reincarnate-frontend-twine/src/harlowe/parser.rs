@@ -516,7 +516,7 @@ impl<'a> Parser<'a> {
         // `(macro:)` uses `type-name _param` pairs — the type annotation and the temp-var
         // name have no comma between them. Normal expression parsing consumes only the type
         // ident and drops `_param`. Scan at the byte level to collect `_varname` tokens.
-        if name == "macro" || name.starts_with('$') || name.starts_with('_') {
+        if name == "macro" {
             return scan_macro_param_names(args_text, base_offset);
         }
         let mut lexer = ExprLexer::new(args_text, base_offset);
@@ -538,9 +538,12 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.pos += 1; // skip `[`
+        let hook_start = self.pos - 1;
         let body = self.parse_body(true);
         if self.peek() == Some(b']') {
             self.pos += 1; // skip `]`
+        } else {
+            self.error(Span::new(hook_start, self.pos), "unclosed hook");
         }
         Some(body)
     }
@@ -602,10 +605,21 @@ impl<'a> Parser<'a> {
             // Close paren
             if self.peek() == Some(b')') {
                 self.pos += 1;
+            } else {
+                self.error(Span::new(saved, self.pos), format!("unclosed macro '({name}:'"));
             }
 
             // Parse hook — else-if/else always expect a hook
-            let body = self.try_parse_hook(true).unwrap_or_default();
+            let body = match self.try_parse_hook(true) {
+                Some(body) => body,
+                None => {
+                    self.error(
+                        Span::new(saved, self.pos),
+                        format!("`({name}:)` without a hook"),
+                    );
+                    Vec::new()
+                }
+            };
 
             clauses.push(IfClause {
                 kind: name,
@@ -655,6 +669,8 @@ impl<'a> Parser<'a> {
             && self.bytes[self.pos + 1] == b']'
         {
             self.pos += 2;
+        } else {
+            self.error(Span::new(start, self.pos), "unclosed link");
         }
 
         // Parse link content: `text->passage` or `passage<-text` or just `passage`
@@ -691,6 +707,8 @@ impl<'a> Parser<'a> {
         let body = self.parse_body(true);
         if self.peek() == Some(b']') {
             self.pos += 1; // consume `]`
+        } else {
+            self.error(Span::new(start, self.pos), "unclosed hook");
         }
 
         // Check for right-sided name: `<name|`
@@ -754,6 +772,8 @@ impl<'a> Parser<'a> {
             let hook = self.parse_body(true);
             if self.peek() == Some(b']') {
                 self.pos += 1;
+            } else {
+                self.error(Span::new(start, self.pos), "unclosed hook");
             }
             return Some(Node {
                 kind: NodeKind::ChangerApply {
@@ -788,6 +808,8 @@ impl<'a> Parser<'a> {
             let hook = self.parse_body(true);
             if self.peek() == Some(b']') {
                 self.pos += 1;
+            } else {
+                self.error(Span::new(start, self.pos), "unclosed hook");
             }
             return Some(Node {
                 kind: NodeKind::ChangerApply {
@@ -1102,6 +1124,8 @@ impl<'a> Parser<'a> {
         let body = self.parse_body(true);
         if !self.at_end() && self.bytes[self.pos] == b']' {
             self.pos += 1; // consume `]`
+        } else {
+            self.error(Span::new(start, self.pos), "unclosed named hook");
         }
 
         Some(Node {

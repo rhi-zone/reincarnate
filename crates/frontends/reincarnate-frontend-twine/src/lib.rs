@@ -46,6 +46,41 @@ pub(crate) fn translation_error(location: &str, errors: &[String]) -> CoreError 
     }
 }
 
+fn parse_error(input: &FrontendInput, errors: &[String]) -> CoreError {
+    CoreError::Parse {
+        file: input.source.clone(),
+        message: errors.join("\n"),
+    }
+}
+
+fn option_error(input: &FrontendInput, key: &str, what: &str) -> CoreError {
+    CoreError::Parse {
+        file: input.source.clone(),
+        message: format!("option `{key}` {what}"),
+    }
+}
+
+fn hal_error(input: &FrontendInput, passage: &str, what: &str) -> CoreError {
+    CoreError::Parse {
+        file: input.source.clone(),
+        message: format!("passage '{passage}': {what}"),
+    }
+}
+
+/// The name of the passage `startnode` refers to. A story whose start passage does
+/// not exist cannot be translated.
+fn find_start_passage(story: &extract::Story, input: &FrontendInput) -> Result<String, CoreError> {
+    story
+        .passages
+        .iter()
+        .find(|p| p.pid == story.start_pid)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| CoreError::Parse {
+            file: input.source.clone(),
+            message: format!("startnode {} matches no passage", story.start_pid),
+        })
+}
+
 /// Twine frontend — extracts stories from compiled Twine HTML files.
 ///
 /// Supports SugarCube and Harlowe story formats. The story format is
@@ -66,7 +101,7 @@ impl Frontend for TwineFrontend {
         })?;
 
         match story.format.as_str() {
-            "SugarCube" => self.extract_sugarcube(&story),
+            "SugarCube" => self.extract_sugarcube(&story, &input),
             "Harlowe" => self.extract_harlowe(&story, &input),
             other => Err(CoreError::Parse {
                 file: Default::default(),
@@ -80,17 +115,17 @@ impl Frontend for TwineFrontend {
 }
 
 impl TwineFrontend {
-    fn extract_sugarcube(&self, story: &extract::Story) -> Result<FrontendOutput, CoreError> {
+    fn extract_sugarcube(
+        &self,
+        story: &extract::Story,
+        input: &FrontendInput,
+    ) -> Result<FrontendOutput, CoreError> {
         let mut mb = ModuleBuilder::new(&story.name);
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
 
         // Find start passage name
-        let start_passage_name = story
-            .passages
-            .iter()
-            .find(|p| p.pid == story.start_pid)
-            .map(|p| p.name.clone());
+        let start_passage_name = find_start_passage(story, input)?;
 
         // Build custom macro registry from user scripts before parsing passages.
         let custom_macro_registry = story.user_scripts.iter().fold(
@@ -100,6 +135,36 @@ impl TwineFrontend {
                 reg
             },
         );
+
+        // Parse every translatable passage first: any parse error aborts translation.
+        let mut parsed = Vec::new();
+        let mut parse_errors: Vec<String> = Vec::new();
+        for passage in &story.passages {
+            if passage.tags.iter().any(|t| {
+                matches!(t.as_str(), "stylesheet" | "Twine.private" | "annotation")
+            }) {
+                continue;
+            }
+            let ast =
+                sugarcube::parse_passage_with_registry(&passage.source, &custom_macro_registry);
+            for err in &ast.errors {
+                let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
+                parse_errors.push(format!(
+                    "passage '{}': {}\n  {}",
+                    passage.name, err, snippet
+                ));
+            }
+            parsed.push((passage.name.clone(), ast));
+        }
+        if !parse_errors.is_empty() {
+            return Err(parse_error(input, &parse_errors));
+        }
+
+        // Every `<<widget>>` defined anywhere in the story.
+        let mut widget_names = std::collections::HashSet::new();
+        for (_, ast) in &parsed {
+            translate::collect_widget_names(&ast.body, &mut widget_names);
+        }
 
         // Translate each passage → Function
         for passage in &story.passages {
@@ -128,12 +193,20 @@ impl TwineFrontend {
                 continue;
             }
 
-            let ast =
-                sugarcube::parse_passage_with_registry(&passage.source, &custom_macro_registry);
+            let ast = &parsed
+                .iter()
+                .find(|(n, _)| n == &passage.name)
+                .expect("every translatable passage was parsed above")
+                .1;
 
             let func_name = translate::passage_func_name(&passage.name);
             let result =
-                translate::translate_passage(&passage.name, &ast, Some(&custom_macro_registry))?;
+                translate::translate_passage(
+                &passage.name,
+                ast,
+                Some(&custom_macro_registry),
+                &widget_names,
+            )?;
             let func_id = mb.add_function(result.func);
 
             // Register passage name → function name mapping for the passage registry
@@ -141,7 +214,7 @@ impl TwineFrontend {
             mb.add_passage_tags(passage.name.clone(), passage.tags.clone());
 
             // Track start passage
-            if Some(&passage.name) == start_passage_name.as_ref() {
+            if passage.name == start_passage_name {
                 start_func_id = Some(func_id);
             }
 
@@ -157,6 +230,7 @@ impl TwineFrontend {
                     widget_body,
                     widget_source,
                     Some(&custom_macro_registry),
+                    &widget_names,
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
@@ -192,9 +266,15 @@ impl TwineFrontend {
         }
 
         // Set entry point to the start passage
-        if let Some(fid) = start_func_id {
-            mb.set_entry_point(EntryPoint::CallFunction(fid));
-        }
+        let Some(fid) = start_func_id else {
+            return Err(CoreError::Parse {
+                file: input.source.clone(),
+                message: format!(
+                    "start passage '{start_passage_name}' is not a translatable passage"
+                ),
+            });
+        };
+        mb.set_entry_point(EntryPoint::CallFunction(fid));
 
         let module = mb.build();
 
@@ -211,52 +291,55 @@ impl TwineFrontend {
         story: &extract::Story,
         input: &FrontendInput,
     ) -> Result<FrontendOutput, CoreError> {
-        // Check if HAL audio macro translation is enabled (default: true).
-        let hal_audio = input
-            .options
-            .get("hal_audio")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        // HAL audio macro translation (default: enabled). A non-boolean value is an error.
+        let hal_audio = match input.options.get("hal_audio") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                option_error(input, "hal_audio", "must be a boolean")
+            })?,
+        };
 
-        // Parse source_strings emission mode (default: Gamewide).
+        // `source_strings` emission mode (default: gamewide). Unknown values are errors.
         let source_strings_mode = match input.options.get("source_strings") {
-            Some(v) if v.as_bool() == Some(true) => SourceStringsMode::Always,
-            Some(v) if v.as_bool() == Some(false) => SourceStringsMode::Never,
-            Some(v) => match v.as_str() {
-                Some("always") => SourceStringsMode::Always,
-                Some("gamewide") => SourceStringsMode::Gamewide,
-                Some("conservative") => SourceStringsMode::Conservative,
-                Some("never") => SourceStringsMode::Never,
-                _ => SourceStringsMode::Gamewide,
-            },
             None => SourceStringsMode::Gamewide,
+            Some(v) => match (v.as_bool(), v.as_str()) {
+                (Some(true), _) | (_, Some("always")) => SourceStringsMode::Always,
+                (Some(false), _) | (_, Some("never")) => SourceStringsMode::Never,
+                (_, Some("gamewide")) => SourceStringsMode::Gamewide,
+                (_, Some("conservative")) => SourceStringsMode::Conservative,
+                _ => {
+                    return Err(option_error(
+                        input,
+                        "source_strings",
+                        "must be a boolean or one of \"always\", \"gamewide\", \"conservative\", \"never\"",
+                    ))
+                }
+            },
         };
 
         let mut mb = ModuleBuilder::new(&story.name);
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
-        let mut parse_errors = 0;
+        let mut parse_errors: Vec<String> = Vec::new();
 
         // Collect HAL configuration from special passages (hal.tracks / hal.config).
         let mut hal_tracks: Vec<(String, Vec<String>)> = Vec::new();
         let mut hal_config: Vec<(String, String)> = Vec::new();
 
         // Find start passage name
-        let start_passage_name = story
-            .passages
-            .iter()
-            .find(|p| p.pid == story.start_pid)
-            .map(|p| p.name.clone());
+        let start_passage_name = find_start_passage(story, input)?;
 
         // Translate each passage → Function
         for passage in &story.passages {
             // Parse HAL configuration passages — skip them from normal translation.
             if hal_audio && passage.name == "hal.tracks" {
-                hal_tracks = parse_hal_tracks(&passage.source);
+                hal_tracks = parse_hal_tracks(&passage.source)
+                    .map_err(|e| hal_error(input, "hal.tracks", &e))?;
                 continue;
             }
             if hal_audio && passage.name == "hal.config" {
-                hal_config = parse_hal_config(&passage.source);
+                hal_config = parse_hal_config(&passage.source)
+                    .map_err(|e| hal_error(input, "hal.config", &e))?;
                 continue;
             }
 
@@ -271,14 +354,16 @@ impl TwineFrontend {
 
             let ast = harlowe::parse_passage(&passage.source);
 
-            // Log parse errors but continue
             for err in &ast.errors {
                 let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
-                eprintln!(
-                    "warning: parse error in passage '{}': {}\n  {}",
+                parse_errors.push(format!(
+                    "passage '{}': {}\n  {}",
                     passage.name, err, snippet
-                );
-                parse_errors += 1;
+                ));
+            }
+            if !parse_errors.is_empty() {
+                // Keep scanning remaining passages' parse errors, but do not translate.
+                continue;
             }
 
             let func_name = harlowe::translate::passage_func_name(&passage.name);
@@ -291,7 +376,7 @@ impl TwineFrontend {
             mb.add_passage_tags(passage.name.clone(), passage.tags.clone());
 
             // Track start passage
-            if Some(&passage.name) == start_passage_name.as_ref() {
+            if passage.name == start_passage_name {
                 start_func_id = Some(func_id);
             }
 
@@ -308,8 +393,8 @@ impl TwineFrontend {
             }
         }
 
-        if parse_errors > 0 {
-            eprintln!("warning: {parse_errors} parse error(s) in Harlowe story");
+        if !parse_errors.is_empty() {
+            return Err(parse_error(input, &parse_errors));
         }
 
         // Emit passage source strings according to the configured mode.
@@ -367,9 +452,15 @@ impl TwineFrontend {
         }
 
         // Set entry point to the start passage
-        if let Some(fid) = start_func_id {
-            mb.set_entry_point(EntryPoint::CallFunction(fid));
-        }
+        let Some(fid) = start_func_id else {
+            return Err(CoreError::Parse {
+                file: input.source.clone(),
+                message: format!(
+                    "start passage '{start_passage_name}' is not a translatable passage"
+                ),
+            });
+        };
+        mb.set_entry_point(EntryPoint::CallFunction(fid));
 
         let module = mb.build();
 
@@ -401,45 +492,50 @@ enum SourceStringsMode {
 // ── HAL (Harlowe Audio Library) helpers ─────────────────────────────────────
 
 /// Parse a `hal.tracks` passage: `name: url[, url2...]` one per line.
-fn parse_hal_tracks(source: &str) -> Vec<(String, Vec<String>)> {
+/// Any line that is not blank, a `#` comment, or a well-formed entry is an error.
+fn parse_hal_tracks(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut tracks = Vec::new();
     for line in source.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((name, urls_raw)) = line.split_once(':') {
-            let name = name.trim().to_string();
-            let urls: Vec<String> = urls_raw
-                .split(',')
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty())
-                .collect();
-            if !name.is_empty() && !urls.is_empty() {
-                tracks.push((name, urls));
-            }
+        let Some((name, urls_raw)) = line.split_once(':') else {
+            return Err(format!("line without `name: url`: {line:?}"));
+        };
+        let name = name.trim().to_string();
+        let urls: Vec<String> = urls_raw
+            .split(',')
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if name.is_empty() || urls.is_empty() {
+            return Err(format!("track with no name or no urls: {line:?}"));
         }
+        tracks.push((name, urls));
     }
-    tracks
+    Ok(tracks)
 }
 
 /// Parse a `hal.config` passage: `key:value` one per line.
-fn parse_hal_config(source: &str) -> Vec<(String, String)> {
+/// Any line that is not blank, a `#` comment, or a well-formed entry is an error.
+fn parse_hal_config(source: &str) -> Result<Vec<(String, String)>, String> {
     let mut config = Vec::new();
     for line in source.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((key, val)) = line.split_once(':') {
-            let key = key.trim().to_string();
-            let val = val.trim().to_string();
-            if !key.is_empty() {
-                config.push((key, val));
-            }
+        let Some((key, val)) = line.split_once(':') else {
+            return Err(format!("line without `key:value`: {line:?}"));
+        };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err(format!("entry with an empty key: {line:?}"));
         }
+        config.push((key, val.trim().to_string()));
     }
-    config
+    Ok(config)
 }
 
 /// Generate a `__user_script_hal_init` IR function that calls

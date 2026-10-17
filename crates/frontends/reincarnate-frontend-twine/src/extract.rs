@@ -57,33 +57,46 @@ pub fn extract_story(html: &str) -> Result<Story, ExtractError> {
         .next()
         .ok_or(ExtractError::NoStoryData)?;
 
-    let name = sd.attr("name").unwrap_or_default().to_string();
-    let format = sd.attr("format").unwrap_or_default().to_string();
-    let format_version = sd.attr("format-version").unwrap_or_default().to_string();
-    let ifid = sd.attr("ifid").unwrap_or_default().to_string();
-    let start_pid: u32 = sd.attr("startnode").unwrap_or("1").parse().unwrap_or(1);
+    let required = |attr: &'static str| -> Result<String, ExtractError> {
+        sd.attr(attr)
+            .map(String::from)
+            .ok_or(ExtractError::MissingStoryAttr(attr))
+    };
+    let name = required("name")?;
+    let format = required("format")?;
+    let format_version = required("format-version")?;
+    let ifid = required("ifid")?;
+    let start_pid: u32 = required("startnode")?
+        .parse()
+        .map_err(|_| ExtractError::BadNumber("startnode"))?;
 
     let pd_sel = Selector::parse("tw-passagedata").unwrap();
     let passages: Vec<Passage> = document
         .select(&pd_sel)
         .map(|pd| {
-            let pid = pd.attr("pid").unwrap_or("0").parse().unwrap_or(0);
-            let pname = pd.attr("name").unwrap_or_default().to_string();
-            let tags_str = pd.attr("tags").unwrap_or_default();
-            let tags = if tags_str.is_empty() {
-                Vec::new()
-            } else {
-                tags_str.split_whitespace().map(String::from).collect()
-            };
+            let pid = pd
+                .attr("pid")
+                .ok_or(ExtractError::MissingPassageAttr("pid"))?
+                .parse()
+                .map_err(|_| ExtractError::BadNumber("pid"))?;
+            let pname = pd
+                .attr("name")
+                .ok_or(ExtractError::MissingPassageAttr("name"))?
+                .to_string();
+            // `tags` is omitted by Twine when a passage has none.
+            let tags: Vec<String> = pd
+                .attr("tags")
+                .map(|t| t.split_whitespace().map(String::from).collect())
+                .unwrap_or_default();
             let source: String = pd.text().collect();
-            Passage {
+            Ok(Passage {
                 pid,
                 name: pname,
                 tags,
                 source,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, ExtractError>>()?;
 
     if passages.is_empty() {
         return Err(ExtractError::NoPassages);
@@ -129,6 +142,9 @@ pub fn extract_story(html: &str) -> Result<Story, ExtractError> {
 pub enum ExtractError {
     NoStoryData,
     NoPassages,
+    MissingStoryAttr(&'static str),
+    MissingPassageAttr(&'static str),
+    BadNumber(&'static str),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -136,6 +152,9 @@ impl std::fmt::Display for ExtractError {
         match self {
             Self::NoStoryData => write!(f, "no <tw-storydata> element found in HTML"),
             Self::NoPassages => write!(f, "no passages found in story data"),
+            Self::MissingStoryAttr(a) => write!(f, "<tw-storydata> has no `{a}` attribute"),
+            Self::MissingPassageAttr(a) => write!(f, "<tw-passagedata> has no `{a}` attribute"),
+            Self::BadNumber(a) => write!(f, "`{a}` attribute is not a number"),
         }
     }
 }

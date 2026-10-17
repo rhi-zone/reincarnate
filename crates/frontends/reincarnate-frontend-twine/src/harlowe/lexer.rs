@@ -641,7 +641,12 @@ impl<'a> ExprLexer<'a> {
             }
         }
         let num_str = &self.input[start..self.pos];
-        let value: f64 = num_str.parse().unwrap_or(0.0);
+        let Ok(value) = num_str.parse::<f64>() else {
+            return Token {
+                kind: TokenKind::Error(format!("invalid number: {num_str}")),
+                span: self.span(start),
+            };
+        };
 
         // Check for time suffix: `s` or `ms`
         if self.pos < self.bytes.len() {
