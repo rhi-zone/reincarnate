@@ -12,36 +12,15 @@
  * tracks open HTML elements for proper nesting of structured HTML nodes.
  */
 
-import { scheduleTimeout, cancelTimeout, scheduleInterval, cancelInterval } from "../platform";
 import type { DocumentFactory } from "../shared/render-root";
 import type { SugarCubeRuntime } from "./runtime";
 import type { PassageFn } from "./navigation";
-
-// --- Interfaces ---
-
-interface LinkBlockContext {
-  variant: "link";
-  text: string;
-  passage?: string;
-}
-
-interface TimedContext {
-  delay: number;
-}
-
-interface RepeatContext {
-  interval: number;
-}
 
 // HANDWRITTEN
 export class SCOutput {
   nobrActive = false;
   bufferStack: DocumentFragment[] = [];
   elementStack: HTMLElement[] = [];
-  private linkBlockStack: LinkBlockContext[] = [];
-  private timedStack: TimedContext[] = [];
-  private activeTimers: number[] = [];
-  private repeatStack: RepeatContext[] = [];
   /** Document factory — defaults to global document. */
   doc: DocumentFactory = document;
   /** Passages container element — defaults to document.getElementById("passages"). */
@@ -100,9 +79,9 @@ export class SCOutput {
     this.appendNode(this.doc.createTextNode(s));
   }
 
-  /** Print a value (<<print expr>>). */
-  print(v: any): void {
-    this.appendNode(this.doc.createTextNode(String(v)));
+  /** `<<print>>` and `$var` interpolation: 2.36 converts with `Util.stringFrom` and wikifies the result; neither is implemented. */
+  print(_v: unknown): never {
+    throw new Error("[output] <<print>> and variable interpolation are not supported (2.36 wikifies the stringified value)");
   }
 
   // --- Structured HTML element functions ---
@@ -131,17 +110,9 @@ export class SCOutput {
     this.appendNode(el);
   }
 
-  /** Set a dynamic attribute on the most recently opened/emitted element. */
-  set_attribute(name: string, value: any): void {
-    let el: Element | null = null;
-    if (this.elementStack.length > 0) {
-      el = this.elementStack[this.elementStack.length - 1]!;
-    } else {
-      const buf = this.currentBuffer();
-      el = buf.lastElementChild;
-    }
-    if (!el) throw new Error(`[output] set_attribute "${name}" without an element to apply it to`);
-    el.setAttribute(name, String(value));
+  /** `@attr` on an HTML tag is not supported: after a void element the element stack no longer holds the element the attribute belongs to. */
+  set_attribute(_name: string, _value: unknown): never {
+    throw new Error("[output] dynamic @attr attributes are not supported");
   }
 
   /** Emit a line break. Suppressed when nobr tag is active. */
@@ -152,20 +123,9 @@ export class SCOutput {
 
   // --- Links ---
 
-  /** Emit a simple link (no body content). */
-  link(text: string, passage?: string, setter?: PassageFn): void {
-    const a = this.doc.createElement("a");
-    a.textContent = text;
-    if (passage || setter) {
-      a.addEventListener("click", (e) => {
-        e.preventDefault();
-        if (setter) setter(this.rt);
-        if (passage) {
-          this.rt.Navigation.goto(passage);
-        }
-      });
-    }
-    this.appendNode(a);
+  /** 2.36 builds internal links with `data-passage`, `link-internal`/`link-broken`/`link-visited` classes and `ariaClick`; none is implemented. */
+  link(_text: string, _passage?: string, _setter?: PassageFn): never {
+    throw new Error("[output] links are not supported (2.36 internal links carry data-passage, link classes and ariaClick)");
   }
 
   // --- Images ---
@@ -175,87 +135,41 @@ export class SCOutput {
     if (link !== undefined) {
       throw new Error("[output] linked images are not supported (2.36 distinguishes passage and external links)");
     }
+    if (this.rt.Navigation.has(src) && this.rt.Navigation.getTags(src).includes("Twine.image")) {
+      throw new Error("[output] images sourced from a Twine.image passage are not supported");
+    }
     const img = this.doc.createElement("img") as HTMLImageElement;
     img.src = src;
     this.appendNode(img);
   }
 
-  // --- Link blocks (<<link>> with body) ---
+  // --- Link, timed and repeat blocks ---
 
-  /** Start a `<<link>>` block — push buffer for body content. Other variants differ from 2.36 and are refused. */
-  link_block_start(variant: string, text: string, passage?: string): void {
-    if (variant !== "link") {
-      throw new Error(`[output] <<${variant}>> is not supported`);
-    }
-    this.linkBlockStack.push({ variant: "link", text, ...(passage !== undefined ? { passage } : {}) });
-    this.pushBuffer();
+  /** `<<link>>` with a body: 2.36 runs the body on click and builds an `ariaClick` anchor with link classes; none is implemented. */
+  link_block_start(_variant: string, _text: string, _passage?: string): never {
+    throw new Error("[output] <<link>> blocks are not supported");
   }
 
-  /** End a `<<link>>` block. 2.36 evaluates the body on click for its effects only and discards its output. */
-  link_block_end(): void {
-    this.popBuffer();
-    const ctx = this.linkBlockStack.pop();
-    if (!ctx) throw new Error("[output] block end without a matching start");
-
-    const a = this.doc.createElement("a");
-    a.textContent = ctx.text;
-    a.addEventListener("click", (e) => {
-      e.preventDefault();
-      if (ctx.passage) {
-        this.rt.Navigation.goto(ctx.passage);
-      }
-    });
-    this.appendNode(a);
+  link_block_end(): never {
+    throw new Error("[output] <<link>> blocks are not supported");
   }
 
-  // --- Timed/Repeat blocks ---
-
-  /** Start a timed block. */
-  timed_start(delay: string, transition?: string): void {
-    if (transition !== undefined) throw new Error("[output] <<timed>> transition argument is not supported");
-    this.timedStack.push({ delay: parseDelay(delay) });
-    this.pushBuffer();
+  /** `<<timed>>`: 2.36 wikifies and inserts the content when the timer fires, with `<<next>>`, transitions and timer registration; none is implemented. */
+  timed_start(_delay: string, _transition?: string): never {
+    throw new Error("[output] <<timed>> is not supported");
   }
 
-  /** End a timed block — schedule content to appear after delay. */
-  timed_end(): void {
-    const body = this.popBuffer();
-    const ctx = this.timedStack.pop();
-    if (!ctx) throw new Error("[output] block end without a matching start");
-
-    const container = this.doc.createElement("span");
-    container.className = "macro-timed";
-    container.style.display = "none";
-    container.appendChild(body);
-    this.appendNode(container);
-
-    const id = scheduleTimeout(() => {
-      container.style.display = "";
-    }, ctx.delay);
-    this.activeTimers.push(id);
+  timed_end(): never {
+    throw new Error("[output] <<timed>> is not supported");
   }
 
-  /** Start a repeat block. */
-  repeat_start(interval: string, transition?: string): void {
-    if (transition !== undefined) throw new Error("[output] <<repeat>> transition argument is not supported");
-    this.repeatStack.push({ interval: parseDelay(interval) });
-    this.pushBuffer();
+  /** `<<repeat>>`: 2.36 wikifies the content afresh on every tick, with `<<stop>>`; not implemented. */
+  repeat_start(_interval: string, _transition?: string): never {
+    throw new Error("[output] <<repeat>> is not supported");
   }
 
-  /** End a repeat block — append content at interval. */
-  repeat_end(): void {
-    const body = this.popBuffer();
-    const ctx = this.repeatStack.pop();
-    if (!ctx) throw new Error("[output] block end without a matching start");
-
-    const container = this.doc.createElement("span");
-    container.className = "macro-repeat";
-    this.appendNode(container);
-
-    const id = scheduleInterval(() => {
-      container.appendChild(body.cloneNode(true));
-    }, ctx.interval);
-    this.activeTimers.push(id);
+  repeat_end(): never {
+    throw new Error("[output] <<repeat>> is not supported");
   }
 
   /** `<<type>>` differs from 2.36 (cursor, skip key, per-character wikification) and is refused. */
@@ -275,33 +189,14 @@ export class SCOutput {
     }
   }
 
-  /** Clear the #passages container and cancel any active timers. */
+  /** Clear the #passages container. */
   clear(): void {
     const container = this.container ?? document.getElementById("passages");
     if (!container) throw new Error("[output] no #passages container");
     while (container.firstChild) {
       container.removeChild(container.firstChild);
     }
-    for (const id of this.activeTimers) {
-      cancelTimeout(id);
-      cancelInterval(id);
-    }
-    this.activeTimers.length = 0;
     this.bufferStack.length = 0;
     this.elementStack.length = 0;
   }
-}
-
-// --- Helpers ---
-
-/** SugarCube 2.36 `Util.fromCssTime`: a CSS time (`<number>s` or `<number>ms`), at least `Engine.minDomActionDelay` (40ms) for `<<timed>>`/`<<repeat>>`. */
-const MIN_DOM_ACTION_DELAY_MS = 40;
-
-function parseDelay(value: unknown): number {
-  const m = /^([+-]?(?:\d*\.)?\d+)([Mm]?[Ss])$/.exec(String(value));
-  if (!m) throw new SyntaxError(`invalid time value syntax: "${String(value)}"`);
-  let ms = Number(m[1]);
-  if (m[2]!.length === 1) ms *= 1000;
-  if (!Number.isFinite(ms)) throw new RangeError(`invalid time value: "${String(value)}"`);
-  return Math.max(MIN_DOM_ACTION_DELAY_MS, ms);
 }

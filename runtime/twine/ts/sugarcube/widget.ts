@@ -5,38 +5,15 @@
 
 /** SugarCube widget invocation.
  *
- * Widget functions are emitted as `widget_<name>` and registered in the
- * passage registry alongside regular passages. The <<widget>> macro
- * invocation calls Widget.call(name, ...args), which looks up the
- * function and invokes it. Content blocks (`_contents`) are not implemented.
+ * Not implemented: 2.36 runs a widget with `_args` (carrying `raw`/`full`) and
+ * `$args` set and shadowed, restores the caller's `_args`/`$args`/`_contents`
+ * afterwards, and reports errors from the widget body through the macro.
+ * The previous implementation set `_args` and never restored it.
  */
-
-import type { SugarCubeRuntime } from "./runtime";
 
 // HANDWRITTEN
 export class SCWidget {
-  private rt: SugarCubeRuntime;
-
-  constructor(rt: SugarCubeRuntime) {
-    this.rt = rt;
-  }
-
-  /** Invoke a widget by name. */
-  call(name: string, ...args: any[]): void {
-    this.rt.State.set("_args", args);
-
-    const widgetFn = this.rt.Navigation.getPassage(name);
-    if (widgetFn) {
-      widgetFn(this.rt);
-      return;
-    }
-
-    const macroDef = this.rt.Macro.get(name);
-    if (macroDef) {
-      this.rt.Macro.invokeMacro(macroDef, name, args);
-      return;
-    }
-
-    throw new Error(`[widget] widget not found: "${name}"`);
+  call(name: string, ..._args: unknown[]): never {
+    throw new Error(`SugarCube widget invocation <<${name}>> is not implemented by the runtime`);
   }
 }

@@ -6,10 +6,9 @@
 /** SugarCube 2.36 Wikifier.
  *
  * Only the pieces verified against the SugarCube 2.36 source are present: the
- * parser registry, the core subWikify loop, outputText, and the `emdash`
- * parser. Every other SugarCube built-in parser and every Wikifier helper is
- * unimplemented; any attempt to wikify throws until all built-in parsers are
- * implemented (or removed by the game via Wikifier.Parser.delete).
+ * parser registry, outputText, and the `emdash` parser. `subWikify`, every
+ * other SugarCube built-in parser and every Wikifier helper is unimplemented;
+ * any attempt to wikify throws.
  */
 
 import type { SugarCubeRuntime } from "./runtime";
@@ -276,79 +275,9 @@ export class Wikifier {
     destination.appendChild(this.rt.Output.doc.createTextNode(this.source.substring(startPos, endPos)));
   }
 
-  /** Parse and render from the current position, stopping at the terminator pattern if given. */
-  subWikify(output: Node, terminator?: string | null, options?: WikifierOptions | null): void {
-    const oldOutput = this.output;
-    this.output = output;
-
-    let oldOptions: WikifierOptions | undefined;
-    if (options !== null && typeof options === "object") {
-      oldOptions = this.options;
-      this.options = Object.assign({}, this.options, options);
-    }
-
-    const profile = this._parser.getProfile(this.options.profile as string);
-    const terminatorRegExp = terminator
-      ? new RegExp(`(?:${terminator})`, this.options.ignoreTerminatorCase ? "gim" : "gm")
-      : null;
-    let terminatorMatch: RegExpExecArray | null;
-    let parserMatch: RegExpExecArray | null;
-
-    do {
-      profile.parserRegExp.lastIndex = this.nextMatch;
-      if (terminatorRegExp) {
-        terminatorRegExp.lastIndex = this.nextMatch;
-      }
-      parserMatch = profile.parserRegExp.exec(this.source);
-      terminatorMatch = terminatorRegExp ? terminatorRegExp.exec(this.source) : null;
-
-      if (terminatorMatch && (!parserMatch || terminatorMatch.index <= parserMatch.index)) {
-        if (terminatorMatch.index > this.nextMatch) {
-          this.outputText(this.output, this.nextMatch, terminatorMatch.index);
-        }
-        this.matchStart = terminatorMatch.index;
-        this.matchLength = terminatorMatch[0].length;
-        this.matchText = terminatorMatch[0];
-        this.nextMatch = terminatorRegExp!.lastIndex;
-        this.output = oldOutput;
-        if (oldOptions) {
-          this.options = oldOptions;
-        }
-        return;
-      }
-
-      if (parserMatch) {
-        if (parserMatch.index > this.nextMatch) {
-          this.outputText(this.output, this.nextMatch, parserMatch.index);
-        }
-        this.matchStart = parserMatch.index;
-        this.matchLength = parserMatch[0].length;
-        this.matchText = parserMatch[0];
-        this.nextMatch = profile.parserRegExp.lastIndex;
-
-        let matchingParser: number | undefined;
-        for (let i = 1, iend = parserMatch.length; i < iend; ++i) {
-          if (parserMatch[i]) {
-            matchingParser = i - 1;
-            break;
-          }
-        }
-        if (matchingParser === undefined) {
-          throw new Error(`Wikifier: no parser group matched ${JSON.stringify(parserMatch[0])}`);
-        }
-        const matched = profile.parsers[matchingParser]!;
-        matched.handler.call(matched, this);
-      }
-    } while (terminatorMatch || parserMatch);
-
-    if (this.nextMatch < this.source.length) {
-      this.outputText(this.output, this.nextMatch, this.source.length);
-      this.nextMatch = this.source.length;
-    }
-    this.output = oldOutput;
-    if (oldOptions) {
-      this.options = oldOptions;
-    }
+  /** 2.36 `subWikify` also applies the `Wikifier.Option` stack, stops on `TempState.break` and trims a trailing `<br>`; none is implemented, so wikifying is refused. */
+  subWikify(_output: Node, _terminator?: string | null, _options?: WikifierOptions | null): never {
+    throw new Error("Wikifier.subWikify is not implemented (Wikifier.Option stack and TempState.break are missing)");
   }
 }
 

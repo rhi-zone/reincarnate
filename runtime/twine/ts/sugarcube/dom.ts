@@ -49,8 +49,12 @@ export class SCDOM {
     this.rt = rt;
   }
 
+  /** 2.36 selects over the whole page; a restricted passage container would search a different scope. */
   private queryRoot(): ParentNode {
-    return this.rt.Output.container ?? document;
+    if (this.rt.Output.container !== null) {
+      throw new Error("[dom] DOM macro selectors search the whole page, which a custom render root does not provide");
+    }
+    return document;
   }
 
   /** Elements matching `selector`; SugarCube errors when none match. */

@@ -12,15 +12,13 @@
 import type { RenderRoot } from "../shared/render-root";
 import type { PassageFn } from "./navigation";
 import type { PersistenceOpts } from "../platform";
-import { PlatformBundle, diffHistory, snapshotHistory, localStorageBackend, debounced } from "../platform";
+import { PlatformBundle, diffHistory, snapshotHistory } from "../platform";
 import { SCState } from "./state";
 import { SCEvents } from "./events";
 import { SCOutput } from "./output";
 import { SCMacro } from "./macro";
-import { SCSettings } from "./settings";
 import { SCAudio } from "./audio";
 import { SCDOM } from "./dom";
-import { SCInput } from "./input";
 import { SCWidget } from "./widget";
 import { SCNavigation } from "./navigation";
 import { SCSetup } from "./setup";
@@ -35,10 +33,8 @@ export class SugarCubeRuntime {
   readonly Events: SCEvents;
   readonly Output: SCOutput;
   readonly Macro: SCMacro;
-  readonly Settings: SCSettings;
   readonly Audio: SCAudio;
   readonly DOM: SCDOM;
-  readonly Input: SCInput;
   readonly Widget: SCWidget;
   readonly Navigation: SCNavigation;
   readonly Engine: SCEngine;
@@ -54,13 +50,11 @@ export class SugarCubeRuntime {
     this.Events = new SCEvents();
     this.Output = new SCOutput(this);
     this.Macro = new SCMacro(this);
-    this.Settings = new SCSettings();
     this.Audio = new SCAudio();
     this.DOM = new SCDOM(this);
-    this.Input = new SCInput(this);
-    this.Widget = new SCWidget(this);
+    this.Widget = new SCWidget();
     this.Navigation = new SCNavigation(this);
-    this.Engine = new SCEngine(this);
+    this.Engine = new SCEngine();
   }
 
   /**
@@ -92,37 +86,14 @@ export class SugarCubeRuntime {
     }
 
     const p = opts?.persistence;
-
-    // Wire persistence
-    let backend = localStorageBackend();
-    if (p?.debounce_ms) {
-      backend = debounced(backend, p.debounce_ms);
+    if (p && (p.autosave === true || p.resume !== undefined || p.slot_count !== undefined || p.debounce_ms !== undefined)) {
+      throw new Error("[runtime] autosave, resume, save slots and debounce persistence options are not implemented");
     }
-    this.Platform.initSave(
-      this.State,
-      backend,
-      undefined,
-      p?.autosave,
-    );
 
     // Run StoryInit if it exists
     const storyInit = this.Navigation.passages.get("StoryInit");
     if (storyInit) {
       storyInit(this);
-    }
-    const autosave = p?.autosave !== false;
-    const resume = p?.resume ?? "auto";
-
-    // Try to resume from autosave
-    if (autosave && resume !== "ignore") {
-      const resumed = this.Platform.tryResume();
-      if (resumed) {
-        const fn = this.Navigation.passages.get(resumed);
-        if (!fn) throw new Error(`[navigation] autosave refers to unknown passage: "${resumed}"`);
-        this.Navigation.renderPassage(resumed, fn);
-        this.Events.trigger(":storyready");
-        return;
-      }
     }
 
     if (!startPassage) throw new Error("starting passage not selected");

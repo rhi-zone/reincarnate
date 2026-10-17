@@ -25,13 +25,6 @@ import {
   type AudioHandle,
 } from "../platform";
 
-// HANDWRITTEN
-export interface Playlist {
-  tracks: string[];
-  currentIndex: number;
-  loop: boolean;
-}
-
 /** 2.36 `parseFloat`s the argument and rejects NaN and non-finite values. */
 function requireFinite(what: string, value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -59,8 +52,6 @@ const OLD_FORMAT_SPEC_RE = /^format:\s*([\w-]+)\s*;\s*/i;
 
 export class SCAudio {
   readonly audioCache: Map<string, AudioHandle> = new Map();
-  readonly playlists: Map<string, Playlist> = new Map();
-  readonly audioGroups: Map<string, string[]> = new Map();
 
   /** <<cacheaudio "name" "source1" "source2" ...>> */
   cacheaudio(name: string, ...sources: string[]): void {
