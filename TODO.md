@@ -78,7 +78,7 @@ The AVM2 Overview is ambiguous on NaN for both (see the Flash/AVM2 section). Set
 ## Save editor, better than saveeditor.online (2026-10-17)
 
 General save editor supporting formats saveeditor.online lists (ren'py .save, unity .dat/.data and easy save 3 .es3, rpg maker mv .rpgsave / mz .rmmzsave / xp .rxdata / vx .rvdata / vx ace .rvdata2, wolf rpg editor .sav, naninovel .nson, tyranoscript .sav, unreal gvas .sav, twine/sugarcube .save, qsp .sav, pokémon gen 3 .sav/.srm, json and gzipped json).
-Criteria: not paywalled; editor is not just a list of fields. Repository undecided. Design and scope pending.
+Criteria: not paywalled; editor is not just a list of fields. Lives in this repo: save-format readers as independent crates; editor/website as its own crate/app in workspace with per-crate CLAUDE.md.
 
 ## Additional planned engines from ReVN (2026-10-17)
 
