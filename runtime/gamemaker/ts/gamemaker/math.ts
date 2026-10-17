@@ -45,6 +45,12 @@ export class XorGen {
   }
 }
 
+// PRNG constants (used by the random functions)
+// HANDWRITTEN
+export const _UINT32_MAX = 4294967295;
+// HANDWRITTEN
+export const _UINT32_OFFSET = 2147483648;
+
 // HANDWRITTEN
 export class MathState {
   prng = new XorGen(0);

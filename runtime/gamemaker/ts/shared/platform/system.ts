@@ -3,13 +3,7 @@
 // add new functionality here — implement it in the appropriate runtime_bodies.rs
 // (or equivalent source-engine registration file) instead.
 
-/** System queries — locale, network, clipboard. */
-
-/** Browser locale language code (e.g. "en", "fr", "de"). */
-// HANDWRITTEN
-export function systemLanguage(): string {
-  return navigator.language.split("-")[0]!.toLowerCase();
-}
+/** System queries — network, clipboard. */
 
 /** Whether the browser believes a network connection is available. */
 // HANDWRITTEN

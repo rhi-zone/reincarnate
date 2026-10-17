@@ -42,12 +42,3 @@ export const VAligns: Record<string, number> = {
   fa_middle: 1,
   fa_bottom: 2,
 };
-
-/** Convert a GML BGR color to a CSS hex string. */
-// HANDWRITTEN
-export function gmlColorToCss(color: number): string {
-  const r = color & 0xff;
-  const g = (color >> 8) & 0xff;
-  const b = color >> 16;
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
-}

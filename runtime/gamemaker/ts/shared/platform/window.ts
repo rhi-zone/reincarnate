@@ -3,30 +3,12 @@
 // add new functionality here — implement it in the appropriate runtime_bodies.rs
 // (or equivalent source-engine registration file) instead.
 
-/** Window and display platform — size, fullscreen, URL launch. */
-
-/** Visible viewport width in CSS pixels. */
-// HANDWRITTEN
-export function displayWidth(): number {
-  return window.innerWidth;
-}
-
-/** Visible viewport height in CSS pixels. */
-// HANDWRITTEN
-export function displayHeight(): number {
-  return window.innerHeight;
-}
+/** Window platform — fullscreen, title, focus, URL launch. */
 
 /** Open a URL in a new browser tab. */
 // HANDWRITTEN
 export function openUrl(url: string): void {
   window.open(url, "_blank");
-}
-
-/** Attempt to close the browser window/tab. */
-// HANDWRITTEN
-export function closeWindow(): void {
-  window.close();
 }
 
 /** Request the browser to enter fullscreen mode. */
@@ -51,15 +33,4 @@ export function setWindowTitle(title: string): void {
 // HANDWRITTEN
 export function windowHasFocus(): boolean {
   return document.hasFocus();
-}
-
-/**
- * Trigger a browser file download from a data URL.
- */
-// HANDWRITTEN
-export function downloadDataUrl(dataUrl: string, filename: string): void {
-  const a = document.createElement("a");
-  a.href = dataUrl;
-  a.download = filename;
-  a.click();
 }

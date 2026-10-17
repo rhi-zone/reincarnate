@@ -10,7 +10,7 @@
  */
 
 import type { GameRuntime } from "./runtime";
-import { ACTIVE, noop } from "./constants";
+import { noop } from "./constants";
 
 const __baseproto = Object.getPrototypeOf(class {});
 
@@ -35,7 +35,6 @@ export class GMLObject {
   persistent: number | boolean = 0;
   depth = 0;
   #alarm: number[] | null = null;
-  [ACTIVE] = false;
   visible: number | boolean = 1;
   speed = 0;
   direction = 0;
@@ -49,66 +48,27 @@ export class GMLObject {
   /** GML built-in instance variable `image_blend` — sprite tint; default -1 (c_white). */
   image_blend = -1;
 
-  // ---- GML built-in read-only instance properties (computed from sprite + transform) ----
+  // ---- GML built-in read-only instance properties that need sprite data ----
+  // The sprite, texture and font data they are computed from is not emitted, so reading one is an error.
 
   /** Number of sub-images in the assigned sprite (`sprite_get_number`). */
-  get image_number(): number { return this._rt.sprite_get_number(this.sprite_index); }
-
-  /** Sprite width scaled by `image_xscale` (`sprite_get_width * abs(image_xscale)`). */
-  get sprite_width(): number {
-    return this._rt.sprite_get_width(this.sprite_index) * Math.abs(this.image_xscale);
-  }
-  /** Sprite height scaled by `image_yscale` (`sprite_get_height * abs(image_yscale)`). */
-  get sprite_height(): number {
-    return this._rt.sprite_get_height(this.sprite_index) * Math.abs(this.image_yscale);
-  }
+  get image_number(): number { throw new Error("gamemaker runtime: image_number requires the sprite data that the frontend no longer emits"); }
+  /** Sprite width scaled by `image_xscale`. */
+  get sprite_width(): number { throw new Error("gamemaker runtime: sprite_width requires the sprite data that the frontend no longer emits"); }
+  /** Sprite height scaled by `image_yscale`. */
+  get sprite_height(): number { throw new Error("gamemaker runtime: sprite_height requires the sprite data that the frontend no longer emits"); }
   /** Sprite x-origin scaled by `image_xscale`. */
-  get sprite_xoffset(): number {
-    return this._rt.sprite_get_xoffset(this.sprite_index) * this.image_xscale;
-  }
+  get sprite_xoffset(): number { throw new Error("gamemaker runtime: sprite_xoffset requires the sprite data that the frontend no longer emits"); }
   /** Sprite y-origin scaled by `image_yscale`. */
-  get sprite_yoffset(): number {
-    return this._rt.sprite_get_yoffset(this.sprite_index) * this.image_yscale;
-  }
-
-  // Bounding box in room coordinates. World position of a local sprite coordinate is
-  // `x + (local - origin) * image_xscale`; the AABB spans the scaled bbox edges.
-  // Rotation (`image_angle`) is not applied, matching the runtime's axis-aligned
-  // collision model (see `activateMouse`, `place_meeting`).
-  private _bboxX(local: number): number {
-    return this.x + (local - this._rt.sprite_get_xoffset(this.sprite_index)) * this.image_xscale;
-  }
-  private _bboxY(local: number): number {
-    return this.y + (local - this._rt.sprite_get_yoffset(this.sprite_index)) * this.image_yscale;
-  }
-  /** Left edge of the instance bounding box, in room coordinates (read-only). */
-  get bbox_left(): number {
-    return Math.min(
-      this._bboxX(this._rt.sprite_get_bbox_left(this.sprite_index)),
-      this._bboxX(this._rt.sprite_get_bbox_right(this.sprite_index)),
-    );
-  }
-  /** Right edge of the instance bounding box, in room coordinates (read-only). */
-  get bbox_right(): number {
-    return Math.max(
-      this._bboxX(this._rt.sprite_get_bbox_left(this.sprite_index)),
-      this._bboxX(this._rt.sprite_get_bbox_right(this.sprite_index)),
-    );
-  }
-  /** Top edge of the instance bounding box, in room coordinates (read-only). */
-  get bbox_top(): number {
-    return Math.min(
-      this._bboxY(this._rt.sprite_get_bbox_top(this.sprite_index)),
-      this._bboxY(this._rt.sprite_get_bbox_bottom(this.sprite_index)),
-    );
-  }
-  /** Bottom edge of the instance bounding box, in room coordinates (read-only). */
-  get bbox_bottom(): number {
-    return Math.max(
-      this._bboxY(this._rt.sprite_get_bbox_top(this.sprite_index)),
-      this._bboxY(this._rt.sprite_get_bbox_bottom(this.sprite_index)),
-    );
-  }
+  get sprite_yoffset(): number { throw new Error("gamemaker runtime: sprite_yoffset requires the sprite data that the frontend no longer emits"); }
+  /** Left edge of the instance bounding box, in room coordinates. */
+  get bbox_left(): number { throw new Error("gamemaker runtime: bbox_left requires the sprite data that the frontend no longer emits"); }
+  /** Right edge of the instance bounding box, in room coordinates. */
+  get bbox_right(): number { throw new Error("gamemaker runtime: bbox_right requires the sprite data that the frontend no longer emits"); }
+  /** Top edge of the instance bounding box, in room coordinates. */
+  get bbox_top(): number { throw new Error("gamemaker runtime: bbox_top requires the sprite data that the frontend no longer emits"); }
+  /** Bottom edge of the instance bounding box, in room coordinates. */
+  get bbox_bottom(): number { throw new Error("gamemaker runtime: bbox_bottom requires the sprite data that the frontend no longer emits"); }
 
   // ---- GML built-in globals (shared via the runtime; readable from any instance) ----
 
@@ -132,12 +92,17 @@ export class GMLObject {
   get current_minute(): number { return this._rt.current_minute; }
   /** GML built-in global `current_second` (0-59). */
   get current_second(): number { return this._rt.current_second; }
-  /** GML built-in global `view_camera` — per-viewport camera ID array (settable). */
-  get view_camera(): number[] { return this._rt.view_camera; }
-  set view_camera(v: number[]) { this._rt.view_camera = v; }
-  /** GML built-in global `async_load` — DS Map handle during async events, else -1. */
+  /** GML built-in global `async_load` — DS Map handle during async events, else -1 (read-only). */
   get async_load(): number { return this._rt.async_load; }
-  set async_load(v: number) { this._rt.async_load = v; }
+
+  // ---- GML built-in globals whose value this runtime cannot provide: reading one is an error ----
+
+  /** GML built-in global `room` — the current room index (no room data is emitted). */
+  get room(): number { throw new Error("gamemaker runtime: room requires the room data that the frontend no longer emits"); }
+  /** GML built-in global `fps_real` — the measured frame rate (the runtime has no game loop to measure). */
+  get fps_real(): number { throw new Error("gamemaker runtime: fps_real requires a game loop that the runtime does not have"); }
+  /** GML built-in global `view_camera` — the camera ids of the room's views (no room or camera data is emitted). */
+  get view_camera(): number[] { throw new Error("gamemaker runtime: view_camera requires the room data that the frontend no longer emits"); }
 
   get alarm(): number[] {
     if (this.#alarm === null) {
@@ -151,20 +116,10 @@ export class GMLObject {
 
   get id(): GMLObject { return this; }
 
-  /** GML built-in global `room` — current room index from the runtime. */
-  get room(): number { return this._rt.room; }
-  set room(val: number) { this._rt.room_goto(val); }
-
-  /** GML built-in global `fps_real` — measured frames per second from the runtime. */
-  get fps_real(): number { return this._rt.fps_real; }
-
   create(): void {}
   destroy(): void {}
 
-  draw(): void {
-    if (this.sprite_index < 0 || !this.visible) return;
-    this._rt.drawSprite(this.sprite_index, this.image_index, this.x, this.y, this);
-  }
+  draw(): void {}
 
   mouseenter(): void {}
   mouseleave(): void {}

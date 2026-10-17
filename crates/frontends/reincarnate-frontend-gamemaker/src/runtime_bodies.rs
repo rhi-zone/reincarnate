@@ -199,7 +199,6 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_variable_struct_get(module)?;
     attach_body_variable_struct_names_count(module)?;
     attach_body_variable_struct_get_names(module)?;
-    attach_body_variable_struct_set(module)?;
     attach_body_array_sort(module)?;
     Ok(())
 }
@@ -2166,28 +2165,6 @@ fn attach_body_variable_struct_get_names(module: &mut Module) -> Result<(), Core
                 Type::Array(Box::new(Type::String)),
             )?;
             b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// variable_struct_set(struct: Unknown, name: String, val: Unknown) -> Void
-// JS emit: struct[name] = val
-// ---------------------------------------------------------------------------
-
-fn attach_body_variable_struct_set(module: &mut Module) -> Result<(), CoreError> {
-    module.attach_runtime_body(
-        "variable_struct_set",
-        &[Type::Value, Type::String, Type::Value],
-        Type::Void,
-        |b| {
-            let s = b.param(0);
-            let name = b.param(1);
-            let val = b.param(2);
-            b.try_call_named("variable_struct_set_rt", &[s, name, val], Type::Void)?;
-            b.ret(None);
             Ok(())
         },
     )?;
