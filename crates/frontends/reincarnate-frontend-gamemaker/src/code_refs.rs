@@ -15,14 +15,10 @@
 //!
 //! # Reference chains
 //!
-//! VARI and FUNC store, per variable and function, the number of instructions that
-//! reference it and the first of them ([`CodeRef`]). Each referencing instruction's
-//! operand word holds in its low 27 bits the byte distance to the next one, so the
-//! operand does not name the variable or function; only the chain does. Distances are
-//! measured in the file's address space. Root blobs of a bytecode 15+ CODE chunk are
-//! consecutive in the file (`datawin` refuses a chunk that is laid out otherwise), so
-//! that address space is the concatenation of the non-empty root blobs in entry order,
-//! and a distance that runs past the end of one blob continues in the next.
+//! VARI and FUNC list, per variable and function, the instructions that reference it
+//! ([`CodeRef`]s, in code order; `datawin` walks the chains of operand words when it
+//! parses them). The operand of a referencing instruction does not name the variable or
+//! function; only the list does.
 
 use std::collections::HashMap;
 
@@ -31,10 +27,6 @@ use datawin::bytecode::opcode::Opcode;
 use datawin::chunks::code::{Code, CodeBody, CodeRef};
 use datawin::chunks::func::Func;
 use datawin::chunks::vari::Vari;
-
-/// The low 27 bits of a variable or call operand word: the distance to the next
-/// instruction in the reference chain.
-const CHAIN_DISTANCE_MASK: u32 = 0x07FF_FFFF;
 
 /// The bytes a code entry executes, with the position of its first byte in the CODE
 /// address space of [`CodeRef`].
@@ -140,108 +132,14 @@ fn nested_body_length(blob: &[u8], offset: u32) -> Result<u32, String> {
     Ok((target - i64::from(offset)) as u32)
 }
 
-/// The CODE address space reference chains are walked in.
-struct CodeSpace<'a> {
-    code: &'a Code,
-    /// Per non-empty root blob, ascending: the entry, and the blob's start in the address
-    /// space (the sum of the lengths of the blobs before it).
-    blobs: Vec<(u32, u64)>,
-}
-
-impl<'a> CodeSpace<'a> {
-    fn new(code: &'a Code) -> Result<Self, String> {
-        let mut blobs = Vec::new();
-        let mut next = 0u64;
-        for (i, entry) in code.entries().iter().enumerate() {
-            if entry.header.is_none() {
-                return Err(format!(
-                    "CODE entry {i} is a bytecode 14 entry, whose blobs are separated by entry headers \
-                     in the file; reference chains are only resolved for bytecode 15 and later"
-                ));
-            }
-            if let CodeBody::Root(bytes) = &entry.body {
-                if !bytes.is_empty() {
-                    blobs.push((i as u32, next));
-                    next += bytes.len() as u64;
-                }
-            }
-        }
-        Ok(Self { code, blobs })
-    }
-
-    fn linear(&self, r: CodeRef) -> Option<u64> {
-        let i = self
-            .blobs
-            .binary_search_by_key(&r.entry, |&(e, _)| e)
-            .ok()?;
-        Some(self.blobs[i].1 + u64::from(r.offset))
-    }
-
-    fn locate(&self, linear: u64) -> Option<CodeRef> {
-        let i = self
-            .blobs
-            .partition_point(|&(_, start)| start <= linear)
-            .checked_sub(1)?;
-        let (entry, start) = self.blobs[i];
-        let offset = u32::try_from(linear - start).ok()?;
-        match &self.code.entries()[entry as usize].body {
-            CodeBody::Root(bytes) if (offset as usize) < bytes.len() => {
-                Some(CodeRef { entry, offset })
-            }
-            _ => None,
-        }
-    }
-
-    /// The `occurrences` instructions of the chain starting at `head`.
-    fn chain(&self, head: CodeRef, occurrences: u32) -> Result<Vec<CodeRef>, String> {
-        let mut out = Vec::with_capacity(occurrences as usize);
-        let mut cur = head;
-        for n in 1..=occurrences {
-            out.push(cur);
-            if n == occurrences {
-                break;
-            }
-            let bytes = self
-                .code
-                .at(cur)
-                .ok_or_else(|| format!("chain instruction {cur:?} is outside the CODE bytes"))?;
-            let operand = bytes
-                .get(4..8)
-                .ok_or_else(|| format!("chain instruction {cur:?} has no operand word"))?;
-            let raw = u32::from_le_bytes(operand.try_into().expect("four bytes"));
-            let distance = raw & CHAIN_DISTANCE_MASK;
-            if distance == 0 {
-                return Err(format!(
-                    "chain ends at {cur:?} after {n} of {occurrences} occurrences"
-                ));
-            }
-            let at = self
-                .linear(cur)
-                .ok_or_else(|| format!("chain instruction {cur:?} is not in a root blob"))?
-                + u64::from(distance);
-            cur = self.locate(at).ok_or_else(|| {
-                format!("chain from {cur:?} jumps {distance} bytes to an address outside the CODE bytes")
-            })?;
-        }
-        Ok(out)
-    }
-}
-
 /// Map every instruction in a chain of the FUNC chunk to the index of its function.
 ///
-/// The head of a chain is the instruction (`Call`, or the `Push` of a function
-/// reference), whatever the file stores for it; `datawin` normalises that.
-pub fn build_func_ref_map(func: &Func, code: &Code) -> Result<HashMap<CodeRef, usize>, String> {
-    let space = CodeSpace::new(code)?;
+/// A chain lists the instruction (`Call`, or the `Push` of a function reference), whatever
+/// the file stores for its head; `datawin` normalises that.
+pub fn build_func_ref_map(func: &Func) -> Result<HashMap<CodeRef, usize>, String> {
     let mut map = HashMap::new();
     for (i, entry) in func.functions().iter().enumerate() {
-        let Some(refs) = entry.references else {
-            continue;
-        };
-        let chain = space
-            .chain(refs.head, refs.occurrences)
-            .map_err(|e| format!("FUNC entry {i}: {e}"))?;
-        for at in chain {
+        for &at in &entry.references {
             if let Some(other) = map.insert(at, i) {
                 return Err(format!(
                     "FUNC entries {other} and {i} both claim the instruction at {at:?}"
@@ -253,17 +151,10 @@ pub fn build_func_ref_map(func: &Func, code: &Code) -> Result<HashMap<CodeRef, u
 }
 
 /// Map every instruction in a chain of the VARI chunk to the index of its variable.
-pub fn build_vari_ref_map(vari: &Vari, code: &Code) -> Result<HashMap<CodeRef, usize>, String> {
-    let space = CodeSpace::new(code)?;
+pub fn build_vari_ref_map(vari: &Vari) -> Result<HashMap<CodeRef, usize>, String> {
     let mut map = HashMap::new();
     for (i, entry) in vari.variables().iter().enumerate() {
-        let Some(refs) = entry.references else {
-            continue;
-        };
-        let chain = space
-            .chain(refs.head, refs.occurrences)
-            .map_err(|e| format!("VARI entry {i}: {e}"))?;
-        for at in chain {
+        for &at in &entry.references {
             if let Some(other) = map.insert(at, i) {
                 return Err(format!(
                     "VARI entries {other} and {i} both claim the instruction at {at:?}"

@@ -70,12 +70,14 @@
 //! # Instructions
 //!
 //! The bytes of a root entry stay opaque; [`crate::bytecode::decode`] and
-//! [`crate::bytecode::encode`] handle instructions separately. UMT additionally derives
-//! the next-occurrence offsets inside variable and function operands from its
-//! reference chains when writing (`SerializeReferenceChain`, UndertaleCode.cs:400-465,
-//! invoked by VARI and FUNC); here those words are part of the opaque bytes, and VARI and
-//! FUNC store the chain heads as [`CodeRef`]s into the entries' bytes, which the serializer
-//! resolves to file offsets (see [`crate::chunks::vari`]). For that, [`Code::serialize`]
+//! [`crate::bytecode::encode`] handle instructions separately. UMT derives the
+//! next-occurrence offsets inside variable and function operands from its reference
+//! chains when writing (`SerializeReferenceChain`, UndertaleCode.cs:400-465, invoked by
+//! VARI and FUNC). Here VARI and FUNC list the instructions of each chain as [`CodeRef`]s
+//! into the entries' bytes, and [`crate::writer::FormWriter::finish`] recomputes those
+//! words in the bytes [`Code::serialize`] wrote (see [`crate::reference_chain`]); the
+//! words in a [`CodeBody::Root`] value are whatever the caller or the parser left there
+//! and are overwritten for every listed instruction. For that, [`Code::serialize`]
 //! registers every root entry's bytes as a blob of the writer, indexed by entry.
 //!
 //! # Version probes
@@ -179,14 +181,15 @@ pub enum CodeBody {
 ///   [`CodeBody::Root`]) to the first byte of the instruction word. It is **not** relative
 ///   to a child's [`CodeHeader::offset`], and not to the entry header or the chunk.
 ///
-/// UMT only accepts a head that is the start of an instruction it parsed
+/// UMT only accepts an address that is the start of an instruction it parsed
 /// (`GetUndertaleObjectAtAddress<UndertaleInstruction>(addr) ?? throw`,
 /// UndertaleCode.cs:376-381), and this crate's parser refuses any other address. The
-/// serializer resolves the position to the file offset where the entry's bytes end up, so
-/// a value built from typed parts needs no file offsets, and editing CODE moves the heads
-/// with it. It checks that the offset lies inside the blob, but not that it starts an
-/// instruction: it does not decode the entry's bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// writer resolves the position to the file offset where the entry's bytes end up, so
+/// a value built from typed parts needs no file offsets, and editing CODE moves the
+/// references with it. When writing it checks that the offset starts an instruction of
+/// the written bytes and that the instruction has an operand to reference through
+/// ([`crate::reference_chain`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodeRef {
     /// Index of the root entry in [`Code::entries`].
     pub entry: u32,
@@ -773,7 +776,7 @@ fn parse_blobs(cx: &ParseCx, ptrs: &[usize], table_end: usize) -> Result<(Vec<Co
 /// Which UMT pass an instruction scan reproduces. The two passes read instruction
 /// sizes with slightly different type masks, see [`read_instruction`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
+pub(crate) enum Pass {
     /// `UndertaleInstruction.UnserializeChildObjectCount` (UndertaleCode.cs:825-921).
     Count,
     /// `UndertaleInstruction.Unserialize` (UndertaleCode.cs:649-822).
@@ -782,7 +785,7 @@ enum Pass {
 
 /// Instruction formats (`UndertaleInstruction.GetInstructionType`, UndertaleCode.cs:82-113).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
+pub(crate) enum Format {
     Single,
     Double,
     Comparison,
@@ -795,7 +798,7 @@ enum Format {
 
 const OP_DUP: u8 = 0x86;
 
-fn format_of(kind: u8) -> Result<Format> {
+pub(crate) fn format_of(kind: u8) -> Result<Format> {
     Ok(match kind {
         0x11 | 0x12 | 0x86 | 0x9C | 0x9D | 0x9E | 0x99 => Format::Single,
         0x07..=0x10 | 0x13 | 0x14 => Format::Double,
@@ -848,21 +851,21 @@ fn convert_old_kind(kind: u8) -> u8 {
 }
 
 const TYPE_DOUBLE: u8 = 0;
-const TYPE_INT32: u8 = 2;
+pub(crate) const TYPE_INT32: u8 = 2;
 const TYPE_INT64: u8 = 3;
-const TYPE_VARIABLE: u8 = 5;
+pub(crate) const TYPE_VARIABLE: u8 = 5;
 const TYPE_STRING: u8 = 6;
-const TYPE_INT16: u8 = 0x0F;
+pub(crate) const TYPE_INT16: u8 = 0x0F;
 
 /// What a scan needs to know about one instruction.
-struct Instruction {
+pub(crate) struct Instruction {
     /// The opcode, after conversion from bytecode 14 if needed.
-    kind: u8,
-    word: u32,
+    pub(crate) kind: u8,
+    pub(crate) word: u32,
     /// The Int32 argument of a `break`.
-    int_argument: Option<i32>,
+    pub(crate) int_argument: Option<i32>,
     /// Address of the next instruction.
-    end: usize,
+    pub(crate) end: usize,
 }
 
 fn word_at(file: &[u8], at: usize) -> Result<u32> {
@@ -879,7 +882,12 @@ fn word_at(file: &[u8], at: usize) -> Result<u32> {
 /// Read one instruction as UMT does in `pass`. The real pass types `push` and `break`
 /// by the whole third byte (`(DataType)b2`, UndertaleCode.cs:745, 784), the count pass
 /// by its low nibble (UndertaleCode.cs:869, 899); `pop` uses the low nibble in both.
-fn read_instruction(file: &[u8], at: usize, bc14: bool, pass: Pass) -> Result<Instruction> {
+pub(crate) fn read_instruction(
+    file: &[u8],
+    at: usize,
+    bc14: bool,
+    pass: Pass,
+) -> Result<Instruction> {
     let word = word_at(file, at)?;
     let raw_kind = (word >> 24) as u8;
     let kind = if bc14 {

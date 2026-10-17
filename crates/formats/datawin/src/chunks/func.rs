@@ -25,16 +25,17 @@
 //! # Reference chains
 //!
 //! `occurrences` and the head are a reference chain head exactly as for variables; see
-//! [`crate::chunks::vari`] for what UMT recomputes
+//! [`crate::chunks::vari`] and [`crate::reference_chain`] for what UMT recomputes
 //! (`SerializeReferenceChain`, UndertaleChunks.cs:1890, UndertaleCode.cs:400-465) and
-//! how the head is kept symbolic ([`CodeRef`]).
+//! how the chain is kept as a list of [`CodeRef`]s that the writer turns back into the
+//! count, the head and the CODE bytes' next-occurrence words.
 //!
 //! One layout difference: from 2.3 on, the word on disk points at the operand word of
 //! the instruction, 4 bytes past the instruction (`IsVersionAtLeast(2, 3)`,
-//! UndertaleFunction.cs:52-55, 68-71). [`FunctionReference::head`] is always the
-//! instruction, as UMT's `FirstAddress` object is; the serializer adds the 4 to the
-//! resolved address (the addend of [`crate::writer::Target::Blob`]) and the parser
-//! removes it, according to the version.
+//! UndertaleFunction.cs:52-55, 68-71). The first element of
+//! [`FunctionEntry::references`] is always the instruction, as UMT's `FirstAddress`
+//! object is; the serializer adds the 4 to the resolved address (the addend of
+//! [`crate::writer::Target::Blob`]) and the parser removes it, according to the version.
 //!
 //! # Version probe
 //!
@@ -46,6 +47,7 @@ use crate::chunks::code::{code_count, CodeRef};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::reference_chain::{chain_end, read_chain};
 use crate::string_table::StringRef;
 use crate::version::{FormatVersion, RuntimeVersion};
 use crate::writer::ChunkWriter;
@@ -70,24 +72,23 @@ pub struct FuncBody {
 }
 
 /// One function (`UndertaleFunction`, UndertaleFunction.cs:10-98).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionEntry {
     /// `Name`.
     pub name: StringRef,
-    /// The reference chain; `None` for a function no instruction calls, stored as
-    /// `occurrences = 0, first_address = -1` (UndertaleFunction.cs:57-58, 74-78).
-    pub references: Option<FunctionReference>,
-}
-
-/// A function's reference chain head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FunctionReference {
-    /// `Occurrences`: the length of the chain, at least 1.
-    pub occurrences: u32,
-    /// `FirstAddress`: the first instruction of the chain (the instruction, not its
-    /// operand, whatever the version stores), as a position in a root CODE entry's bytes.
-    /// See [`CodeRef`] for what the offset is relative to.
-    pub head: CodeRef,
+    /// The instructions that mention the function, in code order (ascending
+    /// [`CodeRef`]); empty for a function none mentions, stored as
+    /// `occurrences = 0, first_address = -1` (UndertaleFunction.cs:57-58, 74-78). The
+    /// on-disk `Occurrences` is the length and `FirstAddress` the first element, a
+    /// position in a root CODE entry's bytes (see [`CodeRef`]). An instruction belongs
+    /// to one variable or function.
+    pub references: Vec<CodeRef>,
+    /// `NameStringID` (UndertaleFunction.cs:26-29): the 24 bits that the last
+    /// occurrence's operand word holds, which UMT documents as the index of `name` and
+    /// reads from the file. `None` is that index; `Some` where the file holds something
+    /// else, as for a reference to a script asset by `break` (see
+    /// [`crate::reference_chain`]). Must be `None` without references.
+    pub name_string_id: Option<u32>,
 }
 
 /// The local variables of one code entry (`UndertaleCodeLocals`,
@@ -253,23 +254,15 @@ impl ChunkData for Func {
         }
         for (i, f) in body.functions.iter().enumerate() {
             w.write_string(f.name);
-            match f.references {
-                Some(r) => {
-                    if r.occurrences == 0 {
-                        return Err(parse_err(format!(
-                            "function {i}: a reference chain needs at least one occurrence"
-                        )));
-                    }
-                    w.write_u32(r.occurrences);
-                    // UndertaleFunction.cs:52-55.
-                    let addend = if points_at_operand(version) { 4 } else { 0 };
-                    w.write_blob_ref(*b"CODE", r.head.entry, r.head.offset, addend);
-                }
-                None => {
-                    w.write_u32(0);
-                    w.write_i32(-1);
-                }
-            }
+            // UndertaleFunction.cs:52-55.
+            let addend = if points_at_operand(version) { 4 } else { 0 };
+            w.write_reference_chain(
+                "function",
+                i,
+                chain_end(i, f.name, f.name_string_id, f.references.is_empty())?,
+                &f.references,
+                addend,
+            )?;
         }
         if has_code_locals(version) {
             w.write_u32(count_u32(body.code_locals.len(), "code locals")?);
@@ -295,38 +288,35 @@ fn parse_function(cx: &ParseCx, c: &mut Cursor) -> Result<FunctionEntry> {
     let name = cx.string(c.read_u32()?)?;
     let occurrences = c.read_u32()?;
     let word = c.read_u32()?;
-    let references = if occurrences > 0 {
+    let (references, name_string_id) = if occurrences > 0 {
         let first_address = if points_at_operand(cx.version()) {
             // UndertaleFunction.cs:68-69: `ReadUInt32() - 4`.
             word.checked_sub(4)
         } else {
             Some(word)
         };
-        let head = first_address
-            .ok_or_else(|| {
-                parse_err(format!(
-                    "function at {at:#x}: {occurrences} occurrences but first address word {word:#x} \
-                     is too small to point at an operand (UndertaleFunction.cs:68-69)"
-                ))
-            })
-            .and_then(|a| {
-                cx.code_ref(a).map_err(|e| match e {
-                    Error::Parse { message, .. } => parse_err(format!(
-                        "function at {at:#x}: {occurrences} occurrences, first address word {word:#x}: {message}"
-                    )),
-                    other => other,
-                })
-            })?;
-        Some(FunctionReference { occurrences, head })
+        let owner = format!(
+            "function at {at:#x} ({occurrences} occurrences, first address word {word:#x})"
+        );
+        let first = first_address.ok_or_else(|| {
+            parse_err(format!(
+                "{owner}: the word is too small to point at an operand (UndertaleFunction.cs:68-69)"
+            ))
+        })?;
+        read_chain(cx, "FUNC", &owner, name, occurrences, first)?
     } else if word == u32::MAX {
-        None
+        (Vec::new(), None)
     } else {
         // UndertaleFunction.cs:74-78.
         return Err(parse_err(format!(
             "function at {at:#x}: no occurrences, but first address is {word:#x} instead of -1"
         )));
     };
-    Ok(FunctionEntry { name, references })
+    Ok(FunctionEntry {
+        name,
+        references,
+        name_string_id,
+    })
 }
 
 /// `UndertaleChunkFUNC.CheckFor2024_8` (UndertaleChunks.cs:1831-1883), run in UMT's

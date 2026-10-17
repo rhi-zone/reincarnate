@@ -71,9 +71,9 @@ impl Frontend for GameMakerFrontend {
         // instruction refers to: the operand words of those instructions hold chain
         // links, not indices (see `code_refs`).
         let bc_version = dw.bytecode_version().map_err(parse_err)?;
-        let func_ref_map = code_refs::build_func_ref_map(func, code)
+        let func_ref_map = code_refs::build_func_ref_map(func)
             .map_err(|e| parse_failure(&input.source, format!("FUNC reference chains: {e}")))?;
-        let vari_ref_map = code_refs::build_vari_ref_map(vari, code)
+        let vari_ref_map = code_refs::build_vari_ref_map(vari)
             .map_err(|e| parse_failure(&input.source, format!("VARI reference chains: {e}")))?;
 
         // Build code_locals lookup: code entry name → CodeLocals.

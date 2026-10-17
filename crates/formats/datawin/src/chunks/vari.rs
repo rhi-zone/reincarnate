@@ -21,6 +21,7 @@
 //! `occurrences` and `first_address` describe the variable's *reference chain*: the
 //! instructions in CODE that mention the variable are linked through the low 27 bits of
 //! their operand word (the offset to the next one), and the chain's head is stored here.
+//! See [`crate::reference_chain`] for the format and for what UMT does with it.
 //!
 //! UMT does not keep these as fields: on writing, `UndertaleInstruction.SerializeReferenceChain`
 //! (UndertaleCode.cs:400-465, called at UndertaleChunks.cs:1764) recomputes `Occurrences` and
@@ -32,24 +33,21 @@
 //! UndertaleCode.cs:366-398, which fails with "Failed to find instruction" if the head
 //! or a link does not land on an instruction).
 //!
-//! This crate keeps the bytecode of CODE entries as opaque bytes (the chain words are
-//! part of those bytes), so it cannot derive the chains. [`Reference`] therefore holds the
-//! stored count and the head, and the head is symbolic: a [`CodeRef`], the root CODE entry
-//! and the byte offset of the instruction in its bytes. Parsing maps the stored absolute
-//! file offset to that, and refuses an address that is not the start of an instruction of a
-//! root entry (UMT fails there too, UndertaleCode.cs:376-381: the head has to be an
-//! `UndertaleInstruction` object it parsed). Serializing emits a relocation
-//! ([`crate::writer::Target::Blob`]) that [`crate::writer::FormWriter::finish`] resolves
-//! to the file offset where [`crate::chunks::code::Code`] put the entry's bytes, so a
-//! value needs no file offsets and moves with CODE when CODE is edited. What stays the
-//! caller's: the chain words inside the bytes and `occurrences` must agree with the
-//! heads, as UMT's recomputation would make them; nothing here recomputes them.
+//! This crate keeps the bytecode of CODE entries as opaque bytes, so the instruction to
+//! variable relation lives here instead: [`VariableEntry::references`] lists the
+//! instructions that mention the variable, as [`CodeRef`]s (the root CODE entry and the
+//! byte offset of the instruction in its bytes), in code order. Parsing walks the chain
+//! as UMT does, and refuses an address that is not the start of an instruction
+//! (UndertaleCode.cs:376-381). Serializing writes the count and the head from the list,
+//! and [`crate::writer::FormWriter::finish`] recomputes the next-occurrence words in the
+//! CODE bytes as UMT does, so a value needs neither file offsets nor chain words.
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::code::CodeRef;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::reference_chain::{chain_end, read_chain};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -88,16 +86,26 @@ pub struct VariCounts {
 }
 
 /// One variable (`UndertaleVariable`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariableEntry {
     /// `Name` (UndertaleVariable.cs:13).
     pub name: StringRef,
     /// `InstanceType` and `VarID`; `None` exactly for bytecode 14 and below
     /// (UndertaleVariable.cs:45-49, 61-65).
     pub scope: Option<VariableScope>,
-    /// The reference chain; `None` for a variable that no instruction mentions, stored
-    /// as `occurrences = 0, first_address = -1` (UndertaleVariable.cs:50-54, 66-77).
-    pub references: Option<Reference>,
+    /// The instructions that mention the variable, in code order (ascending
+    /// [`CodeRef`]); empty for a variable that none mentions, stored as
+    /// `occurrences = 0, first_address = -1` (UndertaleVariable.cs:50-54, 66-77). The
+    /// on-disk `Occurrences` is the length and `FirstAddress` the first element. Each
+    /// is the instruction word (not its operand), a position in a root CODE entry's
+    /// bytes; see [`CodeRef`] for what the offset is relative to. An instruction
+    /// belongs to one variable or function.
+    pub references: Vec<CodeRef>,
+    /// `NameStringID` (UndertaleVariable.cs:29-32): the 24 bits that the last
+    /// occurrence's operand word holds, which UMT documents as the index of `name` and
+    /// reads from the file. `None` is that index; `Some` where the file holds something
+    /// else (see [`crate::reference_chain`]). Must be `None` without references.
+    pub name_string_id: Option<u32>,
 }
 
 /// `InstanceType` and `VarID` of a variable (bytecode 15+).
@@ -112,18 +120,6 @@ pub struct VariableScope {
     pub instance_type: i16,
     /// `VarID` (UndertaleVariable.cs:23).
     pub var_id: i32,
-}
-
-/// A variable's reference chain head. See the module documentation for what UMT does
-/// with it and why it is stored here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reference {
-    /// `Occurrences`: the length of the chain, at least 1.
-    pub occurrences: u32,
-    /// `FirstAddress`: the first instruction of the chain (the instruction word, not its
-    /// operand; UndertaleVariable.cs:51-52, 66-70), as a position in a root CODE entry's
-    /// bytes. See [`CodeRef`] for what the offset is relative to.
-    pub head: CodeRef,
 }
 
 impl Vari {
@@ -227,21 +223,13 @@ impl ChunkData for Vari {
                     )));
                 }
             }
-            match v.references {
-                Some(r) => {
-                    if r.occurrences == 0 {
-                        return Err(parse_err(format!(
-                            "variable {i}: a reference chain needs at least one occurrence"
-                        )));
-                    }
-                    w.write_u32(r.occurrences);
-                    w.write_blob_ref(*b"CODE", r.head.entry, r.head.offset, 0);
-                }
-                None => {
-                    w.write_u32(0);
-                    w.write_i32(-1);
-                }
-            }
+            w.write_reference_chain(
+                "variable",
+                i,
+                chain_end(i, v.name, v.name_string_id, v.references.is_empty())?,
+                &v.references,
+                0,
+            )?;
         }
         Ok(())
     }
@@ -266,16 +254,17 @@ fn parse_variable(cx: &ParseCx, c: &mut Cursor, has_scope: bool) -> Result<Varia
     };
     let occurrences = c.read_u32()?;
     let first = c.read_u32()?;
-    let references = if occurrences > 0 {
-        let head = cx.code_ref(first).map_err(|e| match e {
-            Error::Parse { message, .. } => parse_err(format!(
-                "variable at {at:#x}: {occurrences} occurrences, first address {first:#x}: {message}"
-            )),
-            other => other,
-        })?;
-        Some(Reference { occurrences, head })
+    let (references, name_string_id) = if occurrences > 0 {
+        read_chain(
+            cx,
+            "VARI",
+            &format!("variable at {at:#x} ({occurrences} occurrences, first address {first:#x})"),
+            name,
+            occurrences,
+            first,
+        )?
     } else if first == u32::MAX {
-        None
+        (Vec::new(), None)
     } else {
         // UndertaleVariable.cs:74-75.
         return Err(parse_err(format!(
@@ -286,5 +275,6 @@ fn parse_variable(cx: &ParseCx, c: &mut Cursor, has_scope: bool) -> Result<Varia
         name,
         scope,
         references,
+        name_string_id,
     })
 }

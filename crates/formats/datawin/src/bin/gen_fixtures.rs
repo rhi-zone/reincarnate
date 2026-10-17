@@ -51,9 +51,7 @@ use datawin::chunks::extn::{
 };
 use datawin::chunks::feat::Feat;
 use datawin::chunks::font::{Font, FontEntry, FontSize, Glyph};
-use datawin::chunks::func::{
-    CodeLocals, Func, FuncBody, FunctionEntry, FunctionReference, LocalVar,
-};
+use datawin::chunks::func::{CodeLocals, Func, FuncBody, FunctionEntry, LocalVar};
 use datawin::chunks::gen8::{FunctionClassification, Gen8, Gms2Info, InfoFlags};
 use datawin::chunks::glob::{Glob, GlobalInit};
 use datawin::chunks::lang::{Lang, Language};
@@ -68,7 +66,7 @@ use datawin::chunks::sprt::{SepMaskType, SpriteBody, SpriteEntry, SpriteFrames, 
 use datawin::chunks::strg::Strg;
 use datawin::chunks::tpag::{TexturePageItem, Tpag};
 use datawin::chunks::txtr::{EmbeddedTexture, TextureData, TextureImage, Txtr};
-use datawin::chunks::vari::{Reference, Vari, VariBody, VariCounts, VariableEntry, VariableScope};
+use datawin::chunks::vari::{Vari, VariBody, VariCounts, VariableEntry, VariableScope};
 use datawin::form::Form;
 use datawin::reader::ChunkIndex;
 use datawin::version::{Branch, BytecodeVersion, FormatVersion, RuntimeVersion};
@@ -517,7 +515,9 @@ fn code_of(entries: Vec<CodeEntry>) -> Code {
     }
 }
 
-/// A variable operand: the chain word is the distance to the next occurrence, 0 for the last.
+/// A variable operand with the given operand word. For an instruction that VARI or FUNC lists
+/// in a reference chain the word is derived: the writer overwrites it with the distance to
+/// the next occurrence, or with the name's string id for the last one.
 fn variable(next_occurrence: u32, instance: i16) -> Operand {
     Operand::Variable {
         var_ref: VariableRef {
@@ -760,16 +760,13 @@ fn v14_minimal() -> Res<Built> {
                 argc: 0,
             },
         ),
-        ins(8, Opcode::Push, DataType::Variable, variable(8, -1)),
+        ins(8, Opcode::Push, DataType::Variable, variable(0, -1)),
         ins(16, Opcode::Push, DataType::Variable, variable(0, -1)),
         ins(24, Opcode::Push, DataType::Variable, variable(0, -1)),
         ret(32),
     ])?;
     let bc_len = bytecode.len();
-    let reference = |occurrences, offset| Reference {
-        occurrences,
-        head: CodeRef { entry: 0, offset },
-    };
+    let at = |offset| CodeRef { entry: 0, offset };
     let mut form = form_with_head(gms1(14, 0), st, [0, 0, 1, 1]);
     form.push(Code {
         entries: Some(vec![CodeEntry {
@@ -785,12 +782,14 @@ fn v14_minimal() -> Res<Built> {
                 VariableEntry {
                     name: x,
                     scope: None,
-                    references: Some(reference(2, 8)),
+                    references: vec![at(8), at(16)],
+                    name_string_id: None,
                 },
                 VariableEntry {
                     name: y,
                     scope: None,
-                    references: Some(reference(1, 24)),
+                    references: vec![at(24)],
+                    name_string_id: None,
                 },
             ],
         }),
@@ -799,13 +798,11 @@ fn v14_minimal() -> Res<Built> {
         body: Some(FuncBody {
             functions: vec![FunctionEntry {
                 name: init,
-                references: Some(FunctionReference {
-                    occurrences: 1,
-                    head: CodeRef {
-                        entry: 0,
-                        offset: 0,
-                    },
-                }),
+                references: vec![CodeRef {
+                    entry: 0,
+                    offset: 0,
+                }],
+                name_string_id: None,
             }],
             code_locals: Vec::new(),
         }),
@@ -917,13 +914,11 @@ fn v15_vari_func() -> Res<Built> {
                     instance_type: -1,
                     var_id: 0,
                 }),
-                references: Some(Reference {
-                    occurrences: 1,
-                    head: CodeRef {
-                        entry: 0,
-                        offset: 12,
-                    },
-                }),
+                references: vec![CodeRef {
+                    entry: 0,
+                    offset: 12,
+                }],
+                name_string_id: None,
             }],
         }),
     });
@@ -931,13 +926,11 @@ fn v15_vari_func() -> Res<Built> {
         body: Some(FuncBody {
             functions: vec![FunctionEntry {
                 name: my_func,
-                references: Some(FunctionReference {
-                    occurrences: 1,
-                    head: CodeRef {
-                        entry: 0,
-                        offset: 0,
-                    },
-                }),
+                references: vec![CodeRef {
+                    entry: 0,
+                    offset: 0,
+                }],
+                name_string_id: None,
             }],
             code_locals: vec![CodeLocals {
                 name: script,

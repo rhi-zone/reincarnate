@@ -95,7 +95,7 @@ fn bounty_code_vari_func_values() {
         assert_eq!(func.code_locals().len(), 197);
         let f0 = &func.functions()[0];
         assert_eq!(dw.string(f0.name).unwrap(), "mouse_check_button_pressed");
-        assert_eq!(f0.references.unwrap().occurrences, 2);
+        assert_eq!(f0.references.len(), 2);
         let cl0 = &func.code_locals()[0];
         assert_eq!(dw.string(cl0.name).unwrap(), "gml_Script_button_click");
         assert_eq!(cl0.locals.len(), 1);
@@ -181,31 +181,40 @@ fn bytecode_decode_encode_round_trip_undertale() {
     on_corpus("undertale", decode_encode_round_trip);
 }
 
-/// UMT's `ParseReferenceChain` (UndertaleCode.cs:366-398): from the head, `occurrences`
-/// times, require an instruction at the address and advance by the low 27 bits of its
-/// operand word (:389). The head is symbolic here, so this checks that every `CodeRef`
-/// is in a root entry's bytes, resolves back to an address the file could store, and that
-/// every hop of every chain lands on an instruction start.
+/// UMT's `ParseReferenceChain` (UndertaleCode.cs:366-398), checked against the raw file: the
+/// parsed list of every chain is in code order, every element is an instruction of a root
+/// entry's bytes whose address the file could store, and each element's operand word holds the
+/// distance to the next one in its low 27 bits (:389). The last element's word is the
+/// `NameStringID` (:393); it is the owner's name except where the entry says otherwise.
 fn reference_chains(dw: &DataWin) -> Result<String, String> {
     let cx = dw.cx().map_err(|e| e.to_string())?;
     let code = dw.code().map_err(|e| e.to_string())?;
     let file = dw.data();
     let version = dw.version().map_err(|e| e.to_string())?;
-    let mut heads = Vec::new();
+    let mut chains = Vec::new();
     for v in dw.vari().map_err(|e| e.to_string())?.variables() {
-        if let Some(r) = v.references {
-            heads.push(("variable", r.occurrences, r.head));
-        }
+        chains.push(("variable", v.name.0, v.name_string_id, &v.references));
     }
     for f in dw.func().map_err(|e| e.to_string())?.functions() {
-        if let Some(r) = f.references {
-            heads.push(("function", r.occurrences, r.head));
-        }
+        chains.push(("function", f.name.0, f.name_string_id, &f.references));
     }
     let entries = code.entries();
-    let mut hops = 0usize;
-    let mut in_parents = 0usize;
-    for (what, occurrences, head) in &heads {
+    let word_of = |addr: u32| -> Result<u32, String> {
+        let at = addr as usize + 4;
+        file.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| format!("operand at {at:#x} is outside the file"))
+    };
+    let (mut hops, mut in_parents, mut overridden, mut owners) = (0usize, 0usize, 0usize, 0usize);
+    for (what, name, name_string_id, refs) in &chains {
+        if refs.is_empty() {
+            if name_string_id.is_some() {
+                return Err(format!("{what} without references has a name_string_id"));
+            }
+            continue;
+        }
+        owners += 1;
+        let head = refs[0];
         let Some(CodeBody::Root(_)) = entries.get(head.entry as usize).map(|e| &e.body) else {
             return Err(format!("{what} head {head:?} is not in a root entry"));
         };
@@ -215,28 +224,50 @@ fn reference_chains(dw: &DataWin) -> Result<String, String> {
         ) {
             in_parents += 1;
         }
-        if code.at(*head).is_none() {
-            return Err(format!("{what} head {head:?} is outside its entry's bytes"));
-        }
-        let mut addr = cx.code_address(*head).map_err(|e| e.to_string())?;
-        for hop in 0..*occurrences {
-            let at = cx
+        let mut addrs = Vec::with_capacity(refs.len());
+        for (i, r) in refs.iter().enumerate() {
+            if i > 0 && *r <= refs[i - 1] {
+                return Err(format!(
+                    "{what} {head:?}: {r:?} is not after {:?}",
+                    refs[i - 1]
+                ));
+            }
+            if code.at(*r).is_none() {
+                return Err(format!(
+                    "{what} {head:?}: {r:?} is outside its entry's bytes"
+                ));
+            }
+            let addr = cx.code_address(*r).map_err(|e| e.to_string())?;
+            let back = cx
                 .code_ref(addr)
-                .map_err(|e| format!("{what} {head:?} hop {hop}: {e}"))?;
-            let word_at = addr as usize + 4;
-            let word = file
-                .get(word_at..word_at + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .ok_or_else(|| {
-                    format!("{what} {head:?} hop {hop} ({at:?}): operand outside the file")
-                })?;
-            addr += word & 0x07FF_FFFF;
-            hops += 1;
+                .map_err(|e| format!("{what} {head:?} hop {i}: {e}"))?;
+            if back != *r {
+                return Err(format!("{what} {head:?}: {r:?} resolves back to {back:?}"));
+            }
+            addrs.push(addr);
         }
+        for (i, pair) in addrs.windows(2).enumerate() {
+            let word = word_of(pair[0])?;
+            if word & 0x07FF_FFFF != pair[1] - pair[0] {
+                return Err(format!(
+                    "{what} {head:?} hop {i}: operand {word:#010x} is not the distance {}",
+                    pair[1] - pair[0]
+                ));
+            }
+        }
+        let last = word_of(*addrs.last().expect("non-empty"))? & 0x00FF_FFFF;
+        if last != name_string_id.unwrap_or(*name) {
+            return Err(format!(
+                "{what} {head:?}: last operand holds {last}, entry says {:?} / name {name}",
+                name_string_id
+            ));
+        }
+        overridden += usize::from(name_string_id.is_some());
+        hops += addrs.len();
     }
     Ok(format!(
-        "{} chains, {hops} hops, {in_parents} heads in roots that have children, runtime {}.{}.{}.{}",
-        heads.len(),
+        "{owners} chains, {hops} hops, {in_parents} heads in roots that have children, \
+         {overridden} with a name_string_id other than the name, runtime {}.{}.{}.{}",
         version.runtime.major,
         version.runtime.minor,
         version.runtime.release,

@@ -16,6 +16,7 @@ pub mod error;
 pub mod form;
 pub(crate) mod layout;
 pub mod reader;
+pub mod reference_chain;
 pub mod roundtrip;
 pub mod string_table;
 pub mod version;

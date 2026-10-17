@@ -684,28 +684,14 @@ fn v14_vari() {
     let (x, y) = (&vari.variables()[0], &vari.variables()[1]);
     assert_eq!(dw.string(x.name).unwrap(), "x");
     assert!(x.scope.is_none());
-    let rx = x.references.unwrap();
-    assert_eq!(rx.occurrences, 2);
-    assert_eq!(
-        rx.head,
-        CodeRef {
-            entry: 0,
-            offset: 8
-        }
-    );
+    let at = |offset| CodeRef { entry: 0, offset };
+    assert_eq!(x.references, vec![at(8), at(16)]);
     assert_eq!(dw.string(y.name).unwrap(), "y");
-    let ry = y.references.unwrap();
-    assert_eq!(ry.occurrences, 1);
-    assert_eq!(
-        ry.head,
-        CodeRef {
-            entry: 0,
-            offset: 24
-        }
-    );
+    assert_eq!(y.references, vec![at(24)]);
 
     // The chain: the first push of x names the second as the next occurrence (8 bytes on),
-    // the second ends the chain with 0, y's one push ends its own.
+    // the second ends the chain with x's name (string 3), y's one push ends its own with y's
+    // name (string 4); the writer derived these (`SerializeReferenceChain`).
     let code = dw.code().unwrap();
     let word_after = |at: u32| {
         let bytes = &code
@@ -717,8 +703,8 @@ fn v14_vari() {
         u32::from_le_bytes(bytes.try_into().unwrap())
     };
     assert_eq!(word_after(8), 8);
-    assert_eq!(word_after(16), 0);
-    assert_eq!(word_after(24), 0);
+    assert_eq!(word_after(16), 3);
+    assert_eq!(word_after(24), 4);
 
     assert_eq!(fx.u64("/vari/count"), 2);
     assert_eq!(fx.u64("/vari/entries/0/occurrences"), 2);
@@ -734,14 +720,12 @@ fn v14_func() {
     assert_eq!(func.functions().len(), 1);
     let f = &func.functions()[0];
     assert_eq!(dw.string(f.name).unwrap(), "gml_Script_init");
-    let r = f.references.unwrap();
-    assert_eq!(r.occurrences, 1);
     assert_eq!(
-        r.head,
-        CodeRef {
+        f.references,
+        vec![CodeRef {
             entry: 0,
             offset: 0
-        }
+        }]
     );
     assert!(func.code_locals().is_empty());
 }
@@ -765,14 +749,12 @@ fn vari_func_vari_v15() {
     let scope = v.scope.unwrap();
     assert_eq!(scope.instance_type, -1); // Own
     assert_eq!(scope.var_id, 0);
-    let r = v.references.unwrap();
-    assert_eq!(r.occurrences, 1);
     assert_eq!(
-        r.head,
-        CodeRef {
+        v.references,
+        vec![CodeRef {
             entry: 0,
             offset: 12
-        }
+        }]
     );
 }
 
@@ -785,14 +767,12 @@ fn vari_func_func_v15() {
     assert_eq!(func.functions().len(), 1);
     let f = &func.functions()[0];
     assert_eq!(dw.string(f.name).unwrap(), "my_func");
-    let r = f.references.unwrap();
-    assert_eq!(r.occurrences, 1);
     assert_eq!(
-        r.head,
-        CodeRef {
+        f.references,
+        vec![CodeRef {
             entry: 0,
             offset: 0
-        }
+        }]
     );
 
     assert_eq!(func.code_locals().len(), 1);
@@ -814,10 +794,12 @@ fn vari_func_heads_are_the_referencing_instructions() {
 
     let call = at(0);
     assert_eq!(call.opcode, Opcode::Call);
+    // The operand is the last (here the only) link of the function's chain: the writer put
+    // the function's name, string 4, in it.
     assert!(matches!(
         call.operand,
         Operand::Call {
-            function_id: 0,
+            function_id: 4,
             argc: 0
         }
     ));
@@ -826,8 +808,8 @@ fn vari_func_heads_are_the_referencing_instructions() {
     assert_eq!(push.type1, DataType::Variable);
 
     let cx = dw.cx().unwrap();
-    let func_head = dw.func().unwrap().functions()[0].references.unwrap().head;
-    let vari_head = dw.vari().unwrap().variables()[0].references.unwrap().head;
+    let func_head = dw.func().unwrap().functions()[0].references[0];
+    let vari_head = dw.vari().unwrap().variables()[0].references[0];
     let blob = cx
         .code_address(CodeRef {
             entry: 0,

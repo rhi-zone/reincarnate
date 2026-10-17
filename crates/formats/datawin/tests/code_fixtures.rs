@@ -21,11 +21,9 @@
 
 use datawin::chunk::{ChunkData, ChunkSlice};
 use datawin::chunks::code::{Code, CodeBody, CodeEntry, CodeHeader, CodeRef};
-use datawin::chunks::func::{
-    CodeLocals, Func, FuncBody, FunctionEntry, FunctionReference, LocalVar,
-};
+use datawin::chunks::func::{CodeLocals, Func, FuncBody, FunctionEntry, LocalVar};
 use datawin::chunks::strg::Strg;
-use datawin::chunks::vari::{Reference, Vari, VariBody, VariCounts, VariableEntry, VariableScope};
+use datawin::chunks::vari::{Vari, VariBody, VariCounts, VariableEntry, VariableScope};
 use datawin::context::ParseCx;
 use datawin::writer::{assemble_form, FormWriter, OutputChunk};
 use datawin::{
@@ -762,8 +760,9 @@ fn code_probe_on_yyc_chunk_and_unknown_opcode() {
 // CODE the reference chains of VARI and FUNC point into
 // ---------------------------------------------------------------------------------
 //
-// VARI and FUNC heads are `CodeRef`s (root entry index, byte offset in its bytes) that the
-// writer resolves to file offsets, so the tests below always lay out a CODE chunk first.
+// VARI and FUNC list the instructions of a chain as `CodeRef`s (root entry index, byte offset
+// in its bytes); the writer resolves the head to a file offset and recomputes the chain words
+// in the CODE bytes, so the tests below always lay out a CODE chunk first.
 // The instructions are real (UndertaleInstruction.GetInstructionType, UndertaleCode.cs:82-113):
 //
 //   push.v   0xC005FFFF + operand   8 bytes   (type1 Variable = 5, instance self = -1)
@@ -772,13 +771,14 @@ fn code_probe_on_yyc_chunk_and_unknown_opcode() {
 //
 // and the operand words of the chains are the ones `SerializeReferenceChain` writes
 // (UndertaleCode.cs:439-444): the distance between the two instructions' operand
-// addresses, i.e. between the instructions, in the low 27 bits, and 0 for the last
-// occurrence. The chains are:
+// addresses, i.e. between the instructions, in the low 27 bits, and for the last
+// occurrence the index of the owner's name (`NameStringID`, UndertaleCode.cs:543-587;
+// the owners are named below). The chains are:
 //
-//   variable A (push.v): entry0 @0 -> entry1 @8        (occurrences 2)
-//   variable B (push.v): entry1 @16                    (occurrences 1)
-//   function X (call):   entry0 @8                     (occurrences 1)
-//   function Y (call):   entry1 @0                     (occurrences 1)
+//   variable A (push.v): entry0 @0 -> entry1 @8        (occurrences 2, name "a" = 0)
+//   variable B (push.v): entry1 @16                    (occurrences 1, name "ccc" = 2)
+//   function X (call):   entry0 @8                     (occurrences 1, name "a" = 0)
+//   function Y (call):   entry1 @0                     (occurrences 1, name "bb" = 1)
 
 const HEAD_A: CodeRef = CodeRef {
     entry: 0,
@@ -795,6 +795,11 @@ const HEAD_X: CodeRef = CodeRef {
 const HEAD_Y: CodeRef = CodeRef {
     entry: 1,
     offset: 0,
+};
+/// The last occurrence of variable A.
+const LAST_A: CodeRef = CodeRef {
+    entry: 1,
+    offset: 8,
 };
 
 const PUSH_V: u32 = 0xC005_FFFF;
@@ -823,7 +828,7 @@ fn refs_code() -> (Code, Vec<u8>) {
             CodeEntry {
                 name: BB,
                 header: header(0, 0, false, 0),
-                body: root(&words(&[CALL_2, 0, PUSH_V, 0, PUSH_V, 0])),
+                body: root(&words(&[CALL_2, 1, PUSH_V, 0, PUSH_V, 2])),
             },
         ]),
     };
@@ -837,11 +842,11 @@ fn refs_code() -> (Code, Vec<u8>) {
         0,
         POPZ_V, //
         CALL_2,
-        0,
+        1,
         PUSH_V,
         0,
         PUSH_V,
-        0, //
+        2, //
         P_A,
         20,
         0,
@@ -875,7 +880,7 @@ fn refs_code_grown() -> (Code, Vec<u8>) {
             CodeEntry {
                 name: BB,
                 header: header(0, 0, false, 0),
-                body: root(&words(&[CALL_2, 0, PUSH_V, 0, PUSH_V, 0])),
+                body: root(&words(&[CALL_2, 1, PUSH_V, 0, PUSH_V, 2])),
             },
         ]),
     };
@@ -890,11 +895,11 @@ fn refs_code_grown() -> (Code, Vec<u8>) {
         POPZ_V,
         POPZ_V, //
         CALL_2,
-        0,
+        1,
         PUSH_V,
         0,
         PUSH_V,
-        0, //
+        2, //
         P_A,
         24,
         0,
@@ -1169,10 +1174,8 @@ fn vari_v15() -> (Vari, Vec<u8>) {
                         instance_type: -1,
                         var_id: 5,
                     }),
-                    references: Some(Reference {
-                        occurrences: 2,
-                        head: HEAD_A,
-                    }),
+                    references: vec![HEAD_A, LAST_A],
+                    name_string_id: None,
                 },
                 VariableEntry {
                     name: BB,
@@ -1180,7 +1183,8 @@ fn vari_v15() -> (Vari, Vec<u8>) {
                         instance_type: -7,
                         var_id: 0,
                     }),
-                    references: None,
+                    references: vec![],
+                    name_string_id: None,
                 },
                 VariableEntry {
                     name: CCC,
@@ -1188,10 +1192,8 @@ fn vari_v15() -> (Vari, Vec<u8>) {
                         instance_type: -1,
                         var_id: 6,
                     }),
-                    references: Some(Reference {
-                        occurrences: 1,
-                        head: HEAD_B,
-                    }),
+                    references: vec![HEAD_B],
+                    name_string_id: None,
                 },
             ],
         }),
@@ -1247,15 +1249,20 @@ fn vari_bytecode_14() {
                 VariableEntry {
                     name: A,
                     scope: None,
-                    references: Some(Reference {
-                        occurrences: 2,
-                        head: HEAD_A,
-                    }),
+                    references: vec![
+                        HEAD_A,
+                        CodeRef {
+                            entry: 1,
+                            offset: 0,
+                        },
+                    ],
+                    name_string_id: None,
                 },
                 VariableEntry {
                     name: BB,
                     scope: None,
-                    references: None,
+                    references: vec![],
+                    name_string_id: None,
                 },
             ],
         }),
@@ -1356,6 +1363,47 @@ fn vari_parse_errors() {
     );
 }
 
+/// What `ParseReferenceChain` (UndertaleCode.cs:366-398) accepts but UMT would not write back
+/// the same, which the parser refuses instead of dropping: a chain that does not run in code
+/// order, a last word that is not what `SerializeReferenceChain` derives from the name, a link
+/// onto an instruction that has no operand. The words of `refs_code()`: blob0 starts at content
+/// offset 12 (push.v A, operand at 16), blob1 at 32 (its push.v A at 40, operand at 44).
+#[test]
+fn vari_parse_refuses_chains_umt_would_rewrite() {
+    let (_, vari_golden) = vari_v15();
+    let (_, code_golden) = refs_code();
+    let with_code_word = |at: usize, v: u32| {
+        let mut b = code_golden.clone();
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let p = |code: Vec<u8>| parse_after_code::<Vari>(v15(), &code, vari_golden.clone());
+    // The link of A's first occurrence goes nowhere: it lands on itself.
+    let err = p(with_code_word(16, 0)).unwrap_err();
+    assert!(is_unsupported(&err), "{err}");
+    assert!(err.to_string().contains("not after"), "{err}");
+    // It lands on `popz.v`, which has no operand to reference through.
+    let text = error_text(p(with_code_word(16, 16)));
+    assert!(text.contains("without an operand"), "{text}");
+    // A last word with a bit that `NameStringID` (24 bits) does not hold.
+    let err = p(with_code_word(44, 0x0100_0000)).unwrap_err();
+    assert!(is_unsupported(&err), "{err}");
+    assert!(err.to_string().contains("would not round trip"), "{err}");
+    // A last word that is another string: that is the `NameStringID`, not an error
+    // (UMT keeps what the file holds), and it comes back out.
+    let parsed = p(with_code_word(44, 3)).unwrap();
+    assert_eq!(parsed.variables()[0].name_string_id, Some(3));
+    assert_eq!(parsed.variables()[2].name_string_id, None);
+    let mut value = parsed;
+    value.body.as_mut().unwrap().variables[0].name_string_id = Some(3);
+    let (code, _) = refs_code();
+    let mut code = code;
+    code.entries.as_mut().unwrap()[1].body = root(&words(&[CALL_2, 1, PUSH_V, 3, PUSH_V, 2]));
+    let (code_bytes, bytes, _) = serialize_after_code(v15(), &code, &value).unwrap();
+    assert_eq!(code_bytes[44..48], 3u32.to_le_bytes());
+    assert_eq!(bytes, vari_golden);
+}
+
 #[test]
 fn vari_serialize_refusals() {
     let (value, _) = vari_v15();
@@ -1370,14 +1418,53 @@ fn vari_serialize_refusals() {
     let mut scopeless = value.clone();
     scopeless.body.as_mut().unwrap().variables[0].scope = None;
     assert!(serialize_after_code(v15(), &refs.0, &scopeless).is_err());
-    // A chain of length 0.
-    let mut zero = value.clone();
-    zero.body.as_mut().unwrap().variables[0].references = Some(Reference {
-        occurrences: 0,
-        head: HEAD_A,
-    });
-    let text = error_text(serialize_after_code(v15(), &refs.0, &zero));
-    assert!(text.contains("at least one occurrence"), "{text}");
+    // A variable without references has nothing on disk that could hold a name string id.
+    let mut orphan = value.clone();
+    orphan.body.as_mut().unwrap().variables[1].name_string_id = Some(3);
+    let text = error_text(serialize_after_code(v15(), &refs.0, &orphan));
+    assert!(text.contains("nothing on disk holds it"), "{text}");
+    // A name string id that UMT could not read back (24 bits, UndertaleCode.cs:393).
+    let mut wide = value.clone();
+    wide.body.as_mut().unwrap().variables[0].name_string_id = Some(0x100_0000);
+    let text = error_text(serialize_after_code(v15(), &refs.0, &wide));
+    assert!(text.contains("24 bits"), "{text}");
+    // Chains the writer cannot recompute the way UMT does.
+    let with = |i: usize, refs: Vec<CodeRef>| {
+        let mut v = value.clone();
+        v.body.as_mut().unwrap().variables[i].references = refs;
+        v
+    };
+    let refused = |v: Vari, want: &str| {
+        let text = error_text(serialize_after_code(v15(), &refs.0, &v));
+        assert!(text.contains(want), "{want}: {text}");
+    };
+    // Out of code order, repeated.
+    refused(with(0, vec![LAST_A, HEAD_A]), "is not after");
+    refused(with(0, vec![HEAD_A, HEAD_A]), "is not after");
+    // One instruction in two chains (variable 2 is B at entry1 @16).
+    refused(with(0, vec![HEAD_A, HEAD_B]), "both reference");
+    // Inside an instruction (the operand of the push.v), and an instruction without an
+    // operand (the popz.v at entry0 @16).
+    refused(
+        with(
+            0,
+            vec![CodeRef {
+                entry: 0,
+                offset: 4,
+            }],
+        ),
+        "not the start of an instruction",
+    );
+    refused(
+        with(
+            0,
+            vec![CodeRef {
+                entry: 0,
+                offset: 16,
+            }],
+        ),
+        "without an operand",
+    );
     let err = serialize_after_code(version(18, (1, 0, 0, 0)), &refs.0, &value).unwrap_err();
     assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
 }
@@ -1389,12 +1476,8 @@ fn vari_heads_that_resolve_to_nothing_are_refused() {
     let (value, _) = vari_v15();
     let with_head = |head: CodeRef| {
         let mut v = value.clone();
-        for i in [0, 2] {
-            v.body.as_mut().unwrap().variables[i].references = Some(Reference {
-                occurrences: 1,
-                head,
-            });
-        }
+        v.body.as_mut().unwrap().variables[0].references = vec![head];
+        v.body.as_mut().unwrap().variables[2].references = vec![];
         v
     };
     let refs = refs_code().0;
@@ -1458,21 +1541,18 @@ fn func_value(with_locals: bool) -> Func {
             functions: vec![
                 FunctionEntry {
                     name: A,
-                    references: Some(FunctionReference {
-                        occurrences: 1,
-                        head: HEAD_X,
-                    }),
+                    references: vec![HEAD_X],
+                    name_string_id: None,
                 },
                 FunctionEntry {
                     name: BB,
-                    references: Some(FunctionReference {
-                        occurrences: 1,
-                        head: HEAD_Y,
-                    }),
+                    references: vec![HEAD_Y],
+                    name_string_id: None,
                 },
                 FunctionEntry {
                     name: CCC,
-                    references: None,
+                    references: vec![],
+                    name_string_id: None,
                 },
             ],
             code_locals: if with_locals {
@@ -1541,10 +1621,8 @@ fn func_head_in_child_code_names_the_root() {
         body: Some(FuncBody {
             functions: vec![FunctionEntry {
                 name: A,
-                references: Some(FunctionReference {
-                    occurrences: 1,
-                    head: HEAD_X,
-                }),
+                references: vec![HEAD_X],
+                name_string_id: None,
             }],
             code_locals: vec![],
         }),
@@ -1599,14 +1677,13 @@ fn func_bytecode_14_flat_list() {
             functions: vec![
                 FunctionEntry {
                     name: A,
-                    references: Some(FunctionReference {
-                        occurrences: 1,
-                        head: HEAD_X,
-                    }),
+                    references: vec![HEAD_X],
+                    name_string_id: None,
                 },
                 FunctionEntry {
                     name: BB,
-                    references: None,
+                    references: vec![],
+                    name_string_id: None,
                 },
             ],
             code_locals: vec![],
@@ -1679,8 +1756,14 @@ fn func_parse_errors() {
     assert!(p(v15(), set(12, 156)).is_ok());
     let text = error_text(p(v15(), set(12, 160)));
     assert!(text.contains("not the start of an instruction"), "{text}");
-    assert!(p(v17_2_3(), set(12, 160)).is_ok());
-    let text = error_text(p(v17_2_3(), set(12, 156)));
+    let golden_2_3 = func_golden(160, 172, true);
+    let set_2_3 = |at: usize, v: u32| {
+        let mut b = golden_2_3.clone();
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    assert!(p(v17_2_3(), golden_2_3.clone()).is_ok());
+    let text = error_text(p(v17_2_3(), set_2_3(12, 156)));
     assert!(text.contains("not the start of an instruction"), "{text}");
     // A function count larger than the chunk.
     assert!(p(v15(), set(0, 1000)).is_err());
@@ -1697,33 +1780,32 @@ fn func_parse_errors() {
 #[test]
 fn func_serialize_refusals() {
     let refs = refs_code().0;
-    let mut zero = func_value(true);
-    zero.body.as_mut().unwrap().functions[0].references = Some(FunctionReference {
-        occurrences: 0,
-        head: HEAD_X,
-    });
-    let text = error_text(serialize_after_code(v15(), &refs, &zero));
-    assert!(text.contains("at least one occurrence"), "{text}");
     // The addend of 2.3 does not make an out-of-range head acceptable, nor is it checked
-    // as an offset: the last byte of the blob is the limit for the head itself.
+    // as an offset: the blob's end is the limit for the head itself.
     let mut last = func_value(true);
-    last.body.as_mut().unwrap().functions[1].references = Some(FunctionReference {
-        occurrences: 1,
-        head: CodeRef {
-            entry: 1,
-            offset: 23,
-        },
-    });
-    assert!(serialize_after_code(v17_2_3(), &refs, &last).is_ok());
-    last.body.as_mut().unwrap().functions[1].references = Some(FunctionReference {
-        occurrences: 1,
-        head: CodeRef {
-            entry: 1,
-            offset: 24,
-        },
-    });
+    last.body.as_mut().unwrap().functions[1].references = vec![CodeRef {
+        entry: 1,
+        offset: 24,
+    }];
     let text = error_text(serialize_after_code(v17_2_3(), &refs, &last));
     assert!(text.contains("outside the 24-byte blob"), "{text}");
+    // The last byte of the blob is inside it but starts no instruction.
+    last.body.as_mut().unwrap().functions[1].references = vec![CodeRef {
+        entry: 1,
+        offset: 23,
+    }];
+    let text = error_text(serialize_after_code(v17_2_3(), &refs, &last));
+    assert!(text.contains("not the start of an instruction"), "{text}");
+    // A variable and a function cannot share an instruction either.
+    let mut shared = func_value(true);
+    shared.body.as_mut().unwrap().functions[0].references = vec![LAST_A];
+    let mut w = FormWriter::new(v17_2_3(), 1);
+    w.push(&strg()).unwrap();
+    w.push(&refs).unwrap();
+    w.push(&vari_v15().0).unwrap();
+    w.push(&shared).unwrap();
+    let text = error_text(w.finish());
+    assert!(text.contains("both reference"), "{text}");
 }
 
 /// A complete file from typed values only: STRG, CODE, VARI and FUNC pushed to a

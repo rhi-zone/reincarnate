@@ -295,9 +295,9 @@ pub(crate) fn cmd_disasm(manifest_path: &Path, function_filter: Option<&str>) ->
     // Build the reference-chain maps that name the variable or function each
     // instruction refers to: the operand words of those instructions hold chain
     // links, not indices.
-    let vari_ref_map = code_refs::build_vari_ref_map(vari, code)
+    let vari_ref_map = code_refs::build_vari_ref_map(vari)
         .map_err(|e| anyhow::anyhow!("VARI reference chains: {e}"))?;
-    let func_ref_map = code_refs::build_func_ref_map(func, code)
+    let func_ref_map = code_refs::build_func_ref_map(func)
         .map_err(|e| anyhow::anyhow!("FUNC reference chains: {e}"))?;
 
     // Collect all CODE entry names.

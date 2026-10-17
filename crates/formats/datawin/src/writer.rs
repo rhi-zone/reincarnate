@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use crate::chunk::ChunkData;
+use crate::chunks::code::CodeRef;
 use crate::cursor::{check_resource_id, Writer};
 use crate::error::{Error, Result, Site};
 use crate::reader::ChunkIndex;
+pub use crate::reference_chain::ChainDef;
 use crate::string_table::StringRef;
 use crate::version::FormatVersion;
 
@@ -130,6 +132,7 @@ pub struct ChunkWriter {
     relocs: Vec<Reloc>,
     defs: Vec<(u32, u32)>,
     blobs: Vec<(u32, BlobDef)>,
+    chains: Vec<ChainDef>,
 }
 
 /// A byte run registered with [`ChunkWriter::define_blob`].
@@ -150,6 +153,8 @@ pub struct ChunkOutput {
     pub defs: Vec<(u32, u32)>,
     /// (blob index, blob) for every blob the chunk defined.
     pub blobs: Vec<(u32, BlobDef)>,
+    /// The reference chains the chunk wrote with [`ChunkWriter::write_reference_chain`].
+    pub chains: Vec<ChainDef>,
 }
 
 impl ChunkWriter {
@@ -163,6 +168,7 @@ impl ChunkWriter {
             relocs: Vec::new(),
             defs: Vec::new(),
             blobs: Vec::new(),
+            chains: Vec::new(),
         }
     }
 
@@ -260,6 +266,44 @@ impl ChunkWriter {
             offset,
             addend,
         });
+    }
+
+    /// A reference chain's head: the occurrence count and the pointer to the first
+    /// instruction (`Occurrences` and `FirstAddress`, UndertaleVariable.cs:51-55,
+    /// UndertaleFunction.cs:49-58), or `0` and `-1` for no instructions. `refs` lists
+    /// the instructions that mention the owner, in code order; `name_string_id` is what
+    /// the last one's operand word holds (see [`ChainDef::name_string_id`]);
+    /// `head_addend` is added to the head's address as for
+    /// [`ChunkWriter::write_blob_ref`].
+    ///
+    /// The chain itself, the next-occurrence words in the CODE bytes, is not written
+    /// here: [`FormWriter::finish`] recomputes it from `refs`, as UndertaleModTool does
+    /// when writing (`SerializeReferenceChain`, UndertaleCode.cs:400-465).
+    /// `what` and `index` name the owner in error messages.
+    pub fn write_reference_chain(
+        &mut self,
+        what: &'static str,
+        index: usize,
+        name_string_id: u32,
+        refs: &[CodeRef],
+        head_addend: u32,
+    ) -> Result<()> {
+        let count = u32::try_from(refs.len()).map_err(|_| Error::Parse {
+            context: "ChunkWriter",
+            message: format!("{what} {index}: occurrence count does not fit in u32"),
+        })?;
+        self.w.write_u32(count);
+        match refs.first() {
+            Some(head) => self.write_blob_ref(*b"CODE", head.entry, head.offset, head_addend),
+            None => self.w.write_i32(-1),
+        }
+        self.chains.push(ChainDef {
+            what,
+            index,
+            name_string_id,
+            refs: refs.to_vec(),
+        });
+        Ok(())
     }
 
     fn reloc(&mut self, target: Target) {
@@ -523,12 +567,14 @@ impl ChunkWriter {
             relocs: self.relocs,
             defs: self.defs,
             blobs: self.blobs,
+            chains: self.chains,
         }
     }
 }
 
 /// Assembles a FORM file from typed chunks: lays chunks out in the order pushed,
-/// pads them, and resolves every cross-chunk pointer.
+/// pads them, resolves every cross-chunk pointer, and recomputes the reference chains of
+/// VARI and FUNC in the CODE bytes (see [`crate::reference_chain`]).
 ///
 /// Chunk padding (`UndertaleChunk.Serialize`, `UndertaleChunkTypes.cs:31-47`):
 /// when the format pads (GMS2+), every chunk but the last is zero-padded so the
@@ -543,6 +589,7 @@ pub struct FormWriter {
     pending: Vec<(usize, Target)>,
     defs: HashMap<([u8; 4], u32), u32>,
     blobs: HashMap<([u8; 4], u32), BlobDef>,
+    chains: Vec<ChainDef>,
 }
 
 impl FormWriter {
@@ -560,6 +607,7 @@ impl FormWriter {
             pending: Vec::new(),
             defs: HashMap::new(),
             blobs: HashMap::new(),
+            chains: Vec::new(),
         }
     }
 
@@ -602,6 +650,7 @@ impl FormWriter {
         for (index, blob) in out.blobs {
             self.blobs.insert((out.magic, index), blob);
         }
+        self.chains.extend(out.chains);
         self.open_chunk = Some((size_at, content_start));
         Ok(())
     }
@@ -661,6 +710,8 @@ impl FormWriter {
             };
             self.buf.patch_u32(at, addr)?;
         }
+        // The next-occurrence words of the chains, in the CODE bytes laid out above.
+        crate::reference_chain::patch(&mut self.buf, self.version, &self.blobs, &self.chains)?;
         let total = self.buf.position();
         let form_size = u32::try_from(total - 8).map_err(|_| Error::Parse {
             context: "FormWriter",
