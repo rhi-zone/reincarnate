@@ -327,9 +327,9 @@ fn unusable_references_are_refused() {
     // Not an instruction start (inside the first push.v).
     let t = text(build(with_x(vec![at(0, 4)]), func()));
     assert!(t.contains("not the start of an instruction"), "{t}");
-    // An instruction with no operand (the ret).
+    // An instruction this crate does not chain through (the ret).
     let t = text(build(with_x(vec![at(0, 32)]), func()));
-    assert!(t.contains("without an operand"), "{t}");
+    assert!(t.contains("unsourced restriction"), "{t}");
     // An instruction that both a variable and a function claim.
     let mut func_claims = func();
     func_claims.body.as_mut().unwrap().functions[1].references = vec![at(0, 0)];

@@ -187,8 +187,8 @@ pub enum CodeBody {
 /// writer resolves the position to the file offset where the entry's bytes end up, so
 /// a value built from typed parts needs no file offsets, and editing CODE moves the
 /// references with it. When writing it checks that the offset starts an instruction of
-/// the written bytes and that the instruction has an operand to reference through
-/// ([`crate::reference_chain`]).
+/// the written bytes and is one this crate lets a chain run through, a restriction that
+/// UndertaleModTool does not have ([`crate::reference_chain`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodeRef {
     /// Index of the root entry in [`Code::entries`].

@@ -1382,9 +1382,9 @@ fn vari_parse_refuses_chains_umt_would_rewrite() {
     let err = p(with_code_word(16, 0)).unwrap_err();
     assert!(is_unsupported(&err), "{err}");
     assert!(err.to_string().contains("not after"), "{err}");
-    // It lands on `popz.v`, which has no operand to reference through.
+    // It lands on `popz.v`, an instruction this crate does not chain through.
     let text = error_text(p(with_code_word(16, 16)));
-    assert!(text.contains("without an operand"), "{text}");
+    assert!(text.contains("unsourced restriction"), "{text}");
     // A last word with a bit that `NameStringID` (24 bits) does not hold.
     let err = p(with_code_word(44, 0x0100_0000)).unwrap_err();
     assert!(is_unsupported(&err), "{err}");
@@ -1463,7 +1463,7 @@ fn vari_serialize_refusals() {
                 offset: 16,
             }],
         ),
-        "without an operand",
+        "unsourced restriction",
     );
     let err = serialize_after_code(version(18, (1, 0, 0, 0)), &refs.0, &value).unwrap_err();
     assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");

@@ -86,10 +86,20 @@ fn err(context: &'static str, message: String) -> Error {
     Error::Parse { context, message }
 }
 
-/// Whether the instruction has an operand word that a chain can run through, as one of
-/// the instructions whose serialization writes the owner there: `pop` to a variable,
-/// `push` of an Int32 or a variable, `call`, `break` with an Int32 argument
-/// (UndertaleCode.cs:540-545, 549-590, 595-617, 619-639).
+/// Whether this crate lets a chain run through the instruction: `pop` to a variable, `push`
+/// of an Int32 or a variable, `call`, `break` with an Int32 argument.
+///
+/// **This is an unsourced restriction.** UndertaleModTool has no such check: its reader
+/// attaches the owner to whatever instruction the chain lands on (`ParseReferenceChain`,
+/// UndertaleCode.cs:366-398) and its writer counts and patches any instruction that has an
+/// owner (`SerializeReferenceChain`, :400-465), at the address of the opcode word plus 4,
+/// whether or not the instruction has an operand there. The set above is only the
+/// instructions whose own serialization puts the owner's name into the operand word
+/// (UndertaleCode.cs:540-545, 549-590, 595-617, 619-639), and even that depends on the
+/// owner's kind (`pop` and `push.v` write `ValueVariable`, `call` and `break` write
+/// `ValueFunction`, `push.i` either). Nothing in UndertaleModTool says a chain may not run
+/// through another instruction, or through these with the other kind of owner. The refusal
+/// stays so that this crate never patches a word it cannot show is an operand; see TODO.md.
 fn carries_reference(ins: &Instruction) -> Result<bool> {
     let b2 = ((ins.word >> 16) & 0xFF) as u8;
     Ok(match format_of(ins.kind)? {
@@ -168,7 +178,7 @@ fn word_at(file: &[u8], at: usize) -> Option<u32> {
 ///
 /// Returns the instructions, and the `NameStringID` of the last occurrence's word, `None`
 /// where it is `name`'s index. Refuses what [`patch`] would not reproduce: a chain that
-/// is not ascending, an instruction that cannot carry a reference, and a last word that is
+/// is not ascending, an instruction outside the unsourced set of `carries_reference`, and a last word that is
 /// not the one UMT's serialization derives from the `NameStringID`.
 pub(crate) fn read_chain(
     cx: &ParseCx,
@@ -209,8 +219,10 @@ pub(crate) fn read_chain(
             return Err(err(
                 context,
                 format!(
-                    "{owner}: hop {hop} lands on {at:?}, an instruction without an operand to \
-                     reference through (opcode {:#04x})",
+                    "{owner}: hop {hop} lands on {at:?}, an instruction (opcode {:#04x}) that this \
+                     crate does not chain through. This is an unsourced restriction: \
+                     UndertaleModTool has no such check (UndertaleCode.cs:366-398, 400-465); \
+                     see TODO.md",
                     ins.kind
                 ),
             ));
@@ -323,8 +335,9 @@ pub(crate) fn patch(
                 return Err(err(
                     CONTEXT,
                     format!(
-                        "{owner}: {:?} is an instruction without an operand to reference through \
-                         (opcode {:#04x})",
+                        "{owner}: {:?} is an instruction (opcode {:#04x}) that this crate does \
+                         not chain through. This is an unsourced restriction: UndertaleModTool \
+                         has no such check (UndertaleCode.cs:366-398, 400-465); see TODO.md",
                         chain.refs[i], ins.kind
                     ),
                 ));
