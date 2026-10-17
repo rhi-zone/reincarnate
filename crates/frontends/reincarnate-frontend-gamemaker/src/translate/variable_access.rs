@@ -116,7 +116,7 @@ pub(super) fn translate_push_variable(
     // the "self" pattern — resolve to the self parameter directly.
     if is_stacktop_ref(var_ref, instance) {
         let raw_target = pop(stack, inst)?;
-        // param 0 is _rt; param 1 is self (only when has_self).
+        // the self parameter, only when has_self.
         let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
         if self_param == Some(target) {
             let ty = fb.fresh_var();
@@ -234,10 +234,12 @@ pub(super) fn translate_push_variable(
                     let ty = fb.fresh_var();
                     stack.push(fb.load(slot, ty));
                 } else {
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    let param = fb.param(param_offset + n);
+                    let param = ctx.argument_param(fb, n).ok_or_else(|| {
+                        format!(
+                            "{:#x}: read of argument[{n}], which the function does not declare",
+                            inst.offset
+                        )
+                    })?;
                     stack.push(param);
                 }
             } else {
@@ -279,8 +281,7 @@ pub(super) fn translate_push_variable(
                         stack.push(indexed);
                     }
                 } else if ctx.has_self {
-                    // param 0 is _rt; param 1 is self.
-                    let self_param = fb.param(1);
+                    let self_param = ctx.self_param(fb);
                     if is_scalar {
                         let ty = fb.fresh_var();
                         let field_val = fb.get_field(self_param, &var_name, ty);
@@ -360,7 +361,7 @@ pub(super) fn translate_push_variable(
     // parent's index) as the instance type for self-references instead of -1
     // (Own). Normalize here.
     //
-    // Exception: inside a with-body closure, param(0) is the iteration target
+    // Exception: inside a with-body closure, the self parameter is the iteration target
     // (_self), NOT the outer object. A cross-object access to the outer object
     // (instance == outer_obj_idx) must NOT be normalized to Own here — it
     // belongs to the outer instance and should go through the setOn/getOn path.
@@ -426,10 +427,12 @@ pub(super) fn translate_push_variable(
                     let ty = fb.fresh_var();
                     stack.push(fb.load(slot, ty));
                 } else {
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    let param = fb.param(param_offset + arg_idx);
+                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
+                        format!(
+                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
+                            inst.offset
+                        )
+                    })?;
                     stack.push(param);
                 }
             } else if is_pointer_constant(&var_name) {
@@ -452,8 +455,7 @@ pub(super) fn translate_push_variable(
                     let ty = fb.fresh_var();
                     fb.load(slot, ty)
                 } else {
-                    // param 0 is _rt; param 1 is self.
-                    fb.param(1)
+                    ctx.self_param(fb)
                 };
                 let ty = fb.fresh_var();
                 let val = fb.get_field(self_val, &var_name, ty);
@@ -474,10 +476,12 @@ pub(super) fn translate_push_variable(
             // entry.  Rewrite to use the formal param directly.
             if global_arg_count > 0 {
                 if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    let param = fb.param(param_offset + arg_idx);
+                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
+                        format!(
+                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
+                            inst.offset
+                        )
+                    })?;
                     stack.push(param);
                     return Ok(());
                 }
@@ -491,9 +495,7 @@ pub(super) fn translate_push_variable(
         }
         Some(InstanceType::Other) => {
             if ctx.has_other {
-                // +1 for _rt at param 0; then +1 if has_self (self is before other).
-                let other_idx = 1 + if ctx.has_self { 1 } else { 0 };
-                let other_param = fb.param(other_idx);
+                let other_param = ctx.other_param(fb);
                 let ty = fb.fresh_var();
                 let val = fb.get_field(other_param, &var_name, ty);
                 stack.push(val);
@@ -525,15 +527,17 @@ pub(super) fn translate_push_variable(
             // In GMS2.3+ struct methods, `Push Int32(-9)` followed by a Stacktop
             // variable access is the "push current struct self" pattern.
             // Resolve to self parameter instead of emitting the literal -9.
-            // param 0 is _rt; param 1 is self.
+            // the self parameter, only when has_self.
             let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
             if var_name == "argument" {
                 // argument[N] → function parameter access
                 if let Some(idx) = fb.try_get_const(target).and_then(const_as_i64) {
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    let param = fb.param(param_offset + idx as usize);
+                    let param = ctx.argument_param(fb, idx as usize).ok_or_else(|| {
+                        format!(
+                            "{:#x}: read of argument[{idx}], which the function does not declare",
+                            inst.offset
+                        )
+                    })?;
                     stack.push(param);
                 } else if let Some(&rest_id) = locals.get("_args") {
                     // Unknown index with rest param — `argument[expr]` → `args[expr]`.
@@ -600,22 +604,18 @@ pub(super) fn translate_push_variable(
                     let ty = fb.fresh_var();
                     stack.push(fb.load(slot, ty));
                 } else {
-                    // +1 for _rt at param 0.
-                    let param_offset =
-                        1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
-                    let idx = param_offset + arg_idx;
-                    if idx >= fb.param_count() {
-                        return Err(format!(
+                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
+                        format!(
                             "{:#x}: read of argument{arg_idx}, which the function does not declare",
                             inst.offset
-                        ));
-                    }
-                    stack.push(fb.param(idx));
+                        )
+                    })?;
+                    stack.push(param);
                 }
             } else if ctx.has_self {
                 // Haxe-emitted `argument.field` read on a struct constructor's
-                // class descriptor: route to self-field read on param(1) (after _rt).
-                let self_param = fb.param(1);
+                // class descriptor: route to self-field read.
+                let self_param = ctx.self_param(fb);
                 let ty = fb.fresh_var();
                 let val = fb.get_field(self_param, &var_name, ty);
                 stack.push(val);
@@ -655,11 +655,12 @@ pub(super) fn translate_push_variable(
                     }
                     // Direct function: rewrite to formal param.
                     if global_arg_count > 0 {
-                        // +1 for _rt at param 0.
-                        let param_offset = 1
-                            + if ctx.has_self { 1 } else { 0 }
-                            + if ctx.has_other { 1 } else { 0 };
-                        let param = fb.param(param_offset + arg_idx);
+                        let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
+                            format!(
+                                "{:#x}: read of argument{arg_idx}, which the function does not declare",
+                                inst.offset
+                            )
+                        })?;
                         stack.push(param);
                         return Ok(());
                     }
@@ -761,7 +762,7 @@ pub(super) fn translate_pop(
         if is_stacktop_ref(var_ref, *instance) {
             let raw_target = pop(stack, inst)?; // instance (top of stack)
             let value = pop(stack, inst)?; // value to store (below)
-                                           // param 0 is _rt; param 1 is self (only when has_self).
+                                           // the self parameter, only when has_self.
             let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
             if self_param == Some(target) {
                 fb.set_field(target, &var_name, value);
@@ -857,8 +858,7 @@ pub(super) fn translate_pop(
                             fb.set_index(arr, dim1, value);
                         }
                     } else if ctx.has_self {
-                        // param 0 is _rt; param 1 is self.
-                        let self_param = fb.param(1);
+                        let self_param = ctx.self_param(fb);
                         if is_scalar {
                             fb.set_field(self_param, &var_name, value);
                         } else {
@@ -929,9 +929,9 @@ pub(super) fn translate_pop(
         let value = pop(stack, inst)?;
 
         // Normalize self-referencing instance types (see translate_push_variable).
-        // Not applied inside with-body closures: param(1) there is the iteration
+        // Not applied inside with-body closures: the self parameter there is the iteration
         // target, not the outer object. Cross-object writes to the outer object
-        // must go through setOn, not set_field(param(1)).
+        // must go through setOn, not set_field(self parameter).
         let instance = if *instance >= 0
             && ctx.has_self
             && !ctx.is_with_body
@@ -964,8 +964,7 @@ pub(super) fn translate_pop(
                         let ty = fb.fresh_var();
                         fb.load(slot, ty)
                     } else {
-                        // param 0 is _rt; param 1 is self.
-                        fb.param(1)
+                        ctx.self_param(fb)
                     };
                     fb.set_field(self_val, &var_name, value);
                 } else {
@@ -983,8 +982,8 @@ pub(super) fn translate_pop(
                     return Err(argument_write_error(inst, &var_name));
                 } else if ctx.has_self {
                     // Haxe-emitted `argument.field = ...` write on a struct
-                    // constructor's class descriptor: self-field write on param(1) (after _rt).
-                    let self_param = fb.param(1);
+                    // constructor's class descriptor: self-field write.
+                    let self_param = ctx.self_param(fb);
                     fb.set_field(self_param, &var_name, value);
                 } else {
                     let name_val = fb.const_string(&var_name);
@@ -1012,8 +1011,7 @@ pub(super) fn translate_pop(
             Some(InstanceType::Other) => {
                 if ctx.has_other {
                     // +1 for _rt at param 0; then +1 if has_self.
-                    let other_idx = 1 + if ctx.has_self { 1 } else { 0 };
-                    let other_param = fb.param(other_idx);
+                    let other_param = ctx.other_param(fb);
                     fb.set_field(other_param, &var_name, value);
                 } else if let Some(&slot) = locals.get("__with_other__") {
                     let obj_ty = fb.fresh_var();
@@ -1041,7 +1039,7 @@ pub(super) fn translate_pop(
             Some(InstanceType::Stacktop) => {
                 let raw_target = pop(stack, inst)?;
                 // In GMS2.3+ struct methods, -9 is the self-reference sentinel.
-                // param 0 is _rt; param 1 is self.
+                // the self parameter, only when has_self.
                 let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
                 if var_name == "argument" {
                     return Err(argument_write_error(inst, "argument[]"));
@@ -1143,7 +1141,7 @@ fn resolve_stacktop_target(
     if !ctx.has_self {
         return (raw_target, None);
     }
-    let self_param = fb.param(1);
+    let self_param = ctx.self_param(fb);
     let is_self_sentinel = fb
         .try_resolve_const(raw_target)
         .and_then(|c| const_as_i64(&c))

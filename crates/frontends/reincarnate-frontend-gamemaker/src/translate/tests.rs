@@ -1981,3 +1981,80 @@ fn test_runtime_single_precision_builtins_match_the_translator_list() {
         "constants.ts SINGLE_PRECISION_BUILTINS differs from the translator's list"
     );
 }
+
+// -----------------------------------------------------------------------
+// with-body closure parameter layout
+// -----------------------------------------------------------------------
+
+/// Inside a `with` body, a self-field read (`hp`) reads the iteration target,
+/// which is the closure's first parameter (`_self`), not the `_rt` capture.
+///
+/// Bytecode layout:
+///   offset  0: PushI 5                  -- with target
+///   offset  4: PushEnv -> 24
+///   offset  8: PushI -1, offset 12: PushI -1, offset 16: Push.v.v hp (self)
+///   offset 24: Popz
+///   offset 28: PopEnv -> 8
+///   offset 32: Exit
+/// (the body is instructions 8..28; PopEnv is at 28)
+#[test]
+fn test_with_body_self_field_read_uses_iteration_target() {
+    let branch = |opcode, byte_offset| Instruction {
+        offset: 0,
+        opcode,
+        type1: DataType::Double,
+        type2: DataType::Double,
+        operand: Operand::Branch(byte_offset),
+    };
+    let instructions = vec![
+        pushi(5),
+        branch(Opcode::PushEnv, 24),
+        pushi(-1),
+        pushi(-1),
+        push_var(0, 0),
+        popz_any(),
+        branch(Opcode::PopEnv, -20),
+        exit_inst(),
+    ];
+    let bytecode = encode(&instructions).expect("encode");
+    let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
+    let vari_ref_map: HashMap<usize, usize> = [(16, 0)].into_iter().collect();
+    let fn_names: HashMap<u32, String> = HashMap::new();
+    let func_ref_map: HashMap<usize, usize> = HashMap::new();
+    let obj_names: Vec<String> = vec![];
+    let script_names: HashSet<String> = HashSet::new();
+    let ctx = make_ctx(
+        true,
+        0,
+        &vars,
+        &vari_ref_map,
+        &func_ref_map,
+        &obj_names,
+        &fn_names,
+        &script_names,
+        &GML_MODULE.runtime_registry,
+    );
+    let (_, extra) = translate_code_entry(&bytecode, "test_with_self", &ctx)
+        .expect("translation failed");
+    assert_eq!(extra.len(), 1, "expected the with-body closure");
+    let body = &extra[0];
+    let object = body
+        .insts
+        .values()
+        .find_map(|i| match &i.op {
+            Op::GetField { object, field } if field == "hp" => Some(*object),
+            _ => None,
+        })
+        .expect("the with-body must read self.hp");
+    let self_param = body.blocks[body.entry].params[0].value;
+    assert_eq!(
+        body.value_names.get(&self_param).map(String::as_str),
+        Some("_self"),
+        "param 0 of a with-body closure is _self"
+    );
+    assert_eq!(
+        object, self_param,
+        "self.hp inside a with-body must read the iteration target (param 0, _self), not {:?}",
+        body.value_names.get(&object)
+    );
+}

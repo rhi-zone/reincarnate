@@ -139,6 +139,54 @@ pub struct TranslateCtx<'a> {
     pub gms23_constructor_names: &'a HashSet<String>,
 }
 
+impl TranslateCtx<'_> {
+    /// The entry-block parameter that holds `self`.
+    ///
+    /// This is the single definition of the translated parameter layout:
+    ///
+    /// - An ordinary function is `(_rt, self?, other?, argument0.., rest?)`.
+    /// - A `with` body closure is `(_self)` followed by the captures
+    ///   `(_rt, _other?, _argumentN..)`; `_self` is the iteration target, and
+    ///   `_rt` is a capture, not parameter 0.
+    ///
+    /// Every read of `self`, `other` or an argument goes through this method,
+    /// `other_param` or `argument_param`, never a literal index.
+    ///
+    /// # Panics
+    /// Panics if the code has no `self` (`has_self` is false).
+    pub(super) fn self_param(&self, fb: &FunctionBuilder) -> ValueId {
+        assert!(self.has_self, "self_param: this code has no self");
+        fb.param(if self.is_with_body { 0 } else { 1 })
+    }
+
+    /// The entry-block parameter that holds `other`. See [`Self::self_param`].
+    ///
+    /// # Panics
+    /// Panics if the code has no `other` (`has_other` is false).
+    pub(super) fn other_param(&self, fb: &FunctionBuilder) -> ValueId {
+        assert!(self.has_other, "other_param: this code has no other");
+        // Ordinary: after `_rt` and `self?`. With body: the capture after `_rt`,
+        // which follows the single `_self` parameter.
+        let idx = if self.is_with_body {
+            2
+        } else {
+            1 + usize::from(self.has_self)
+        };
+        fb.param(idx)
+    }
+
+    /// The entry-block parameter holding `argumentN`, or `None` when this code
+    /// has no such parameter. A `with` body has no argument parameters: the
+    /// arguments it reads are captured into `_argumentN` local slots.
+    pub(super) fn argument_param(&self, fb: &FunctionBuilder, n: usize) -> Option<ValueId> {
+        if self.is_with_body {
+            return None;
+        }
+        let idx = 1 + usize::from(self.has_self) + usize::from(self.has_other) + n;
+        (idx < fb.param_count()).then(|| fb.param(idx))
+    }
+}
+
 /// Translate a single code entry's bytecode into an IR Function.
 ///
 /// Returns `(main_func, extra_funcs)` where `extra_funcs` are closure
@@ -879,8 +927,8 @@ fn run_translation_loop(
                             .unwrap_or_else(|| fb.fresh_var());
                         let other_slot = fb.alloc(outer_self_ty);
                         fb.name_value(other_slot, "_with_other".to_string());
-                        // param 0 is _rt; param 1 is self (has_self is true here).
-                        fb.store(other_slot, fb.param(1));
+                        let outer_self = ctx.self_param(fb);
+                        fb.store(other_slot, outer_self);
                         locals.insert("__with_other__".to_string(), other_slot);
                     }
 
@@ -977,8 +1025,8 @@ fn run_translation_loop(
                             .unwrap_or_else(|| fb.fresh_var());
                         let other_slot = fb.alloc(outer_self_ty);
                         fb.name_value(other_slot, "_with_other".to_string());
-                        // param 0 is _rt; param 1 is self (has_self is true here).
-                        fb.store(other_slot, fb.param(1));
+                        let outer_self = ctx.self_param(fb);
+                        fb.store(other_slot, outer_self);
                         locals.insert("__with_other__".to_string(), other_slot);
                     }
 
@@ -1022,17 +1070,11 @@ fn run_translation_loop(
                 let mut capture_vals: Vec<ValueId> = vec![rt_val];
                 if has_outer_self {
                     captured_names.push("_other".to_string());
-                    // Outer self is param 1 (after _rt at param 0). In nested with-bodies
-                    // where the outer function already has _rt as param 0, param 1 is still
-                    // the first real GML param (self or _self for with-body closures).
-                    capture_vals.push(fb.param(1));
+                    capture_vals.push(ctx.self_param(fb));
                 }
                 // Capture any argument[N] variables the with-body reads from the outer
                 // function.  The inner closure has no argument params of its own, so
                 // each outer argument[N] must be passed in as a named capture.
-                // +1 for _rt param 0; then +has_self + has_other for the GML params.
-                let outer_arg_offset =
-                    1 + if ctx.has_self { 1 } else { 0 } + if ctx.has_other { 1 } else { 0 };
                 for n in scan_body_argument_indices(body_insts, ctx)? {
                     let captured_key = format!("_argument{n}");
                     // In a nested with-body, the outer argument is already in
@@ -1043,15 +1085,14 @@ fn run_translation_loop(
                         capture_vals.push(fb.load(slot, ty));
                     } else {
                         // Top-level: argument is a formal param of the outer function.
-                        let outer_idx = outer_arg_offset + n;
-                        if outer_idx >= fb.param_count() {
+                        let Some(outer_param) = ctx.argument_param(fb, n) else {
                             return Err(format!(
                                 "{func_name}: with-body at {:#x} reads argument{n}, which the enclosing function does not declare",
                                 inst.offset
                             ));
-                        }
+                        };
                         captured_names.push(captured_key);
-                        capture_vals.push(fb.param(outer_idx));
+                        capture_vals.push(outer_param);
                     }
                 }
                 for name in &scanned_names {

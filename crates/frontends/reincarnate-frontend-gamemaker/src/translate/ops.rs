@@ -949,8 +949,7 @@ fn translate_call_op(
                         let ty = fb.fresh_var();
                         fb.load(slot, ty)
                     } else if ctx.has_self {
-                        // param 0 is _rt; param 1 is self.
-                        fb.param(1)
+                        ctx.self_param(fb)
                     } else {
                         return Err(format!(
                             "{:#x}: @@This@@ in code that has no self",
@@ -1194,8 +1193,7 @@ fn translate_call_op(
                         let ty = fb.fresh_var();
                         fb.load(slot, ty)
                     } else if ctx.has_self {
-                        // param 0 is _rt; param 1 is self.
-                        fb.param(1)
+                        ctx.self_param(fb)
                     } else {
                         return Err(format!(
                             "{:#x}: call to script {func_name} needs the caller's self, but this code has no self",
@@ -1211,8 +1209,7 @@ fn translate_call_op(
                         let ty = fb.fresh_var();
                         fb.load(slot, ty)
                     } else if ctx.has_self {
-                        // param 0 is _rt; param 1 is self.
-                        fb.param(1)
+                        ctx.self_param(fb)
                     } else {
                         return Err(format!(
                             "{:#x}: instance_destroy() destroys the calling instance, but this code has no self",
