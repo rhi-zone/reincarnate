@@ -235,7 +235,7 @@ fn minimal_bytecode_round_trip() {
 fn minimal_file_round_trip() {
     let index = ChunkIndex::parse(MINIMAL).unwrap();
     let chunks = extract_chunks(&index, MINIMAL).unwrap();
-    let reassembled = assemble_form(&chunks);
+    let reassembled = assemble_form(&chunks).unwrap();
     assert_eq!(MINIMAL, reassembled.as_slice());
 }
 

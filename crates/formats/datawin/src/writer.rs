@@ -12,22 +12,35 @@ pub struct OutputChunk {
 
 /// Assemble a FORM file from a list of chunks.
 ///
-/// Returns the complete file bytes including the FORM envelope.
-pub fn assemble_form(chunks: &[OutputChunk]) -> Vec<u8> {
+/// Returns the complete file bytes including the FORM envelope, or an error if a size does not fit its u32 field.
+pub fn assemble_form(chunks: &[OutputChunk]) -> Result<Vec<u8>> {
+    let too_large = |what: &str| Error::Parse {
+        context: "assemble_form",
+        message: format!("{what} does not fit in a u32 size field"),
+    };
+
     // Calculate total FORM content size
-    let content_size: usize = chunks.iter().map(|c| 8 + c.data.len()).sum();
+    let mut content_size: usize = 0;
+    for c in chunks {
+        content_size = content_size
+            .checked_add(8)
+            .and_then(|n| n.checked_add(c.data.len()))
+            .ok_or_else(|| too_large("FORM content"))?;
+    }
+    let form_size = u32::try_from(content_size).map_err(|_| too_large("FORM content"))?;
 
     let mut w = Writer::with_capacity(8 + content_size);
     w.write_magic(b"FORM");
-    w.write_u32(content_size as u32);
+    w.write_u32(form_size);
 
     for chunk in chunks {
+        let chunk_size = u32::try_from(chunk.data.len()).map_err(|_| too_large("chunk content"))?;
         w.write_magic(&chunk.magic);
-        w.write_u32(chunk.data.len() as u32);
+        w.write_u32(chunk_size);
         w.write_bytes(&chunk.data);
     }
 
-    w.into_bytes()
+    Ok(w.into_bytes())
 }
 
 /// Extract all chunks from a parsed file as `OutputChunk`s.

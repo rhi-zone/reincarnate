@@ -103,8 +103,9 @@ fn build_strg(strings: &[&str], chunk_data_abs: usize) -> Vec<u8> {
 
     for (i, s) in strings.iter().enumerate() {
         let abs = (chunk_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
-        w.write_gm_string(s);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
+        w.write_gm_string(s).expect("fixture string too long");
     }
 
     w.into_bytes()
@@ -188,7 +189,8 @@ fn build_code_v15(entries: &[(u32, &[u8])], code_data_abs: usize) -> Vec<u8> {
 
     for (i, (name_ref, bytecode)) in entries.iter().enumerate() {
         let abs = (code_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
 
         w.write_u32(*name_ref);
         w.write_u32(bytecode.len() as u32);
@@ -217,7 +219,8 @@ fn build_code_v15_with_meta(
     w.write_u32(0); // ptr[0]
 
     let abs = (code_data_abs + w.position()) as u32;
-    w.patch_u32(ptr_pos, abs);
+    w.patch_u32(ptr_pos, abs)
+        .expect("fixture backpatch out of range");
 
     w.write_u32(name_ref);
     w.write_u32(bytecode.len() as u32);
@@ -253,7 +256,8 @@ fn build_code_v15_shared_blob(
     // Entry 0 (parent): starts at position 12 within the data.
     let entry0_pos = w.position(); // = 12
     let abs0 = (code_data_abs + entry0_pos) as u32;
-    w.patch_u32(ptr_base, abs0);
+    w.patch_u32(ptr_base, abs0)
+        .expect("fixture backpatch out of range");
 
     // The shared blob begins immediately after the 20-byte entry-0 header.
     let blob_abs = code_data_abs + entry0_pos + 20;
@@ -272,7 +276,8 @@ fn build_code_v15_shared_blob(
     // Entry 1 (child): starts after the blob.
     let entry1_pos = w.position();
     let abs1 = (code_data_abs + entry1_pos) as u32;
-    w.patch_u32(ptr_base + 4, abs1);
+    w.patch_u32(ptr_base + 4, abs1)
+        .expect("fixture backpatch out of range");
 
     w.write_u32(child_name_ref);
     w.write_u32(total_blob_len); // same blob_length
@@ -300,7 +305,8 @@ fn build_code_v14(entries: &[(u32, &[u8])], code_data_abs: usize) -> Vec<u8> {
 
     for (i, (name_ref, bytecode)) in entries.iter().enumerate() {
         let abs = (code_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
         w.write_u32(*name_ref); // name
         w.write_u32(bytecode.len() as u32); // length
         w.write_bytes(bytecode); // inline bytecode (bc_abs = ptr + 8)
@@ -402,7 +408,8 @@ fn build_scpt(entries: &[(u32, u32)], scpt_data_abs: usize) -> Vec<u8> {
 
     for (i, (name_ref, code_id)) in entries.iter().enumerate() {
         let abs = (scpt_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
         w.write_u32(*name_ref);
         w.write_u32(*code_id);
     }
@@ -469,7 +476,8 @@ pub fn build_v15_minimal() -> (Vec<u8>, String) {
             magic: *b"CODE",
             data: code_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -648,7 +656,8 @@ pub fn build_v15_bytecode_variety() -> (Vec<u8>, String) {
             magic: *b"CODE",
             data: code_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -790,7 +799,8 @@ pub fn build_v15_break_signals() -> (Vec<u8>, String) {
             magic: *b"CODE",
             data: code_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -921,7 +931,8 @@ pub fn build_v14_minimal() -> (Vec<u8>, String) {
             magic: *b"FUNC",
             data: func_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1081,7 +1092,8 @@ pub fn build_v15_vari_func() -> (Vec<u8>, String) {
             magic: *b"FUNC",
             data: func_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1308,7 +1320,8 @@ pub fn build_v15_more_opcodes() -> (Vec<u8>, String) {
             magic: *b"CODE",
             data: code_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1440,7 +1453,8 @@ pub fn build_v15_scpt() -> (Vec<u8>, String) {
             magic: *b"SCPT",
             data: scpt_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1581,7 +1595,8 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
             magic: *b"CODE",
             data: code_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1666,7 +1681,8 @@ fn build_name_ptr_list_chunk(name_refs: &[u32], chunk_data_abs: usize) -> Vec<u8
     }
     for (i, &nr) in name_refs.iter().enumerate() {
         let abs = (chunk_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
         w.write_u32(nr);
     }
     w.into_bytes()
@@ -1701,7 +1717,8 @@ fn build_seqn_chunk(version: u32, name_refs: &[u32], chunk_data_abs: usize) -> V
     }
     for (i, &nr) in name_refs.iter().enumerate() {
         let abs = (chunk_data_abs + w.position()) as u32;
-        w.patch_u32(ptr_base + i * 4, abs);
+        w.patch_u32(ptr_base + i * 4, abs)
+            .expect("fixture backpatch out of range");
         w.write_u32(nr);
     }
     w.into_bytes()
@@ -1829,7 +1846,8 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
             magic: *b"SEQN",
             data: seqn_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -1971,7 +1989,8 @@ pub fn build_v15_sond_audo() -> (Vec<u8>, String) {
             magic: *b"AUDO",
             data: audo_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2151,7 +2170,8 @@ pub fn build_v15_sprt_tpag_txtr() -> (Vec<u8>, String) {
             magic: *b"SPRT",
             data: sprt_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2277,7 +2297,8 @@ pub fn build_v15_optn() -> (Vec<u8>, String) {
             magic: *b"OPTN",
             data: optn_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2405,7 +2426,8 @@ pub fn build_v15_font() -> (Vec<u8>, String) {
             magic: *b"FONT",
             data: font_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2544,7 +2566,8 @@ pub fn build_v15_objt() -> (Vec<u8>, String) {
             magic: *b"OBJT",
             data: objt_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2690,7 +2713,8 @@ pub fn build_v15_room() -> (Vec<u8>, String) {
             magic: *b"ROOM",
             data: room_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{
@@ -2837,7 +2861,8 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
 
     // Extension entry.
     let e = abs(&w);
-    w.patch_u32(ext_ptr_at, e);
+    w.patch_u32(ext_ptr_at, e)
+        .expect("fixture backpatch out of range");
     w.write_u32(s(0)); // folder name ""
     w.write_u32(s(2)); // name "MyExt"
     let inc_ptr_at;
@@ -2849,12 +2874,14 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
         let options_ptr_at = w.position();
         w.write_u32(0);
         let includes = abs(&w);
-        w.patch_u32(includes_ptr_at, includes);
+        w.patch_u32(includes_ptr_at, includes)
+            .expect("fixture backpatch out of range");
         w.write_u32(1); // include count
         inc_ptr_at = w.position();
         w.write_u32(0);
         let options = abs(&w);
-        w.patch_u32(options_ptr_at, options);
+        w.patch_u32(options_ptr_at, options)
+            .expect("fixture backpatch out of range");
         w.write_u32(0); // option count
     } else {
         w.write_u32(s(0)); // class_name ""
@@ -2865,7 +2892,8 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
 
     // Include file.
     let i = abs(&w);
-    w.patch_u32(inc_ptr_at, i);
+    w.patch_u32(inc_ptr_at, i)
+        .expect("fixture backpatch out of range");
     w.write_u32(s(4)); // filename "my.dll"
     w.write_u32(s(0)); // final_fn ""
     w.write_u32(s(0)); // init_fn ""
@@ -2876,7 +2904,8 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
 
     // Function.
     let f = abs(&w);
-    w.patch_u32(fn_ptr_at, f);
+    w.patch_u32(fn_ptr_at, f)
+        .expect("fixture backpatch out of range");
     w.write_u32(s(5)); // name "my_fn"
     w.write_i32(1); // id
     w.write_i32(11); // kind
@@ -2900,7 +2929,8 @@ pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
             magic: *b"EXTN",
             data: extn_data,
         },
-    ]);
+    ])
+    .expect("fixture assembly failed");
 
     let json = format!(
         r#"{{

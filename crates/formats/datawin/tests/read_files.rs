@@ -1076,7 +1076,7 @@ fn bounty_round_trip() {
     };
     let index = ChunkIndex::parse(&data).unwrap();
     let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
-    let reassembled = datawin::writer::assemble_form(&chunks);
+    let reassembled = datawin::writer::assemble_form(&chunks).unwrap();
 
     assert_eq!(
         data.len(),
@@ -1097,7 +1097,7 @@ fn undertale_round_trip() {
     };
     let index = ChunkIndex::parse(&data).unwrap();
     let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
-    let reassembled = datawin::writer::assemble_form(&chunks);
+    let reassembled = datawin::writer::assemble_form(&chunks).unwrap();
 
     assert_eq!(data.len(), reassembled.len(), "round-trip size mismatch");
     assert_eq!(data, reassembled, "round-trip byte mismatch");
@@ -1112,7 +1112,7 @@ fn chronicon_round_trip() {
     };
     let index = ChunkIndex::parse(&data).unwrap();
     let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
-    let reassembled = datawin::writer::assemble_form(&chunks);
+    let reassembled = datawin::writer::assemble_form(&chunks).unwrap();
 
     assert_eq!(data.len(), reassembled.len(), "round-trip size mismatch");
     assert_eq!(data, reassembled, "round-trip byte mismatch");

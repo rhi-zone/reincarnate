@@ -236,16 +236,30 @@ impl Writer {
     }
 
     /// Write a GameMaker string: u32 length + bytes + null terminator.
-    pub fn write_gm_string(&mut self, s: &str) {
-        self.write_u32(s.len() as u32);
+    pub fn write_gm_string(&mut self, s: &str) -> Result<()> {
+        let len = u32::try_from(s.len()).map_err(|_| Error::Parse {
+            context: "write_gm_string",
+            message: format!("string length {} does not fit in u32", s.len()),
+        })?;
+        self.write_u32(len);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
+        Ok(())
     }
 
     /// Patch a u32 at a specific position (for backpatching sizes).
-    pub fn patch_u32(&mut self, pos: usize, v: u32) {
-        let bytes = v.to_le_bytes();
-        self.buf[pos..pos + 4].copy_from_slice(&bytes);
+    pub fn patch_u32(&mut self, pos: usize, v: u32) -> Result<()> {
+        let len = self.buf.len();
+        let dest = pos
+            .checked_add(4)
+            .and_then(|end| self.buf.get_mut(pos..end))
+            .ok_or(Error::UnexpectedEof {
+                offset: pos,
+                need: 4,
+                have: len.saturating_sub(pos),
+            })?;
+        dest.copy_from_slice(&v.to_le_bytes());
+        Ok(())
     }
 
     /// Pad to 4-byte alignment.

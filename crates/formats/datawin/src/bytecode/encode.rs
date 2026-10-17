@@ -21,6 +21,15 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
     let opcode = inst.opcode as u8;
     let type1 = inst.type1.as_u8();
     let type2 = inst.type2.as_u8();
+    if type1 > 0xF || type2 > 0xF {
+        return Err(Error::Parse {
+            context: "bytecode encode",
+            message: format!(
+                "type nibbles {type1:#x}/{type2:#x} do not fit in 4 bits (opcode {:?})",
+                inst.opcode
+            ),
+        });
+    }
 
     // Build the primary 32-bit word.
     // Layout: [bits 31-24: opcode] [bits 23-20: type2] [bits 19-16: type1] [bits 15-0: val16]
@@ -224,6 +233,14 @@ mod tests {
     fn unrepresentable_branch_offset_is_refused() {
         let err = encode(&[branch(Opcode::B, 0x40_0000 * 4)]).unwrap_err();
         assert!(err.to_string().contains("does not fit in 23 signed bits"));
+    }
+
+    #[test]
+    fn oversized_type_nibble_is_refused() {
+        let mut inst = branch(Opcode::B, 4);
+        inst.type1 = DataType::Raw(0x10);
+        let err = encode(&[inst]).unwrap_err();
+        assert!(err.to_string().contains("do not fit in 4 bits"));
     }
 
     #[test]
