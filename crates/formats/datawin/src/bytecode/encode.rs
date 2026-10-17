@@ -1,5 +1,6 @@
 use crate::bytecode::decode::{Instruction, Operand};
 use crate::bytecode::opcode::Opcode;
+use crate::bytecode::types::DataType;
 use crate::error::{Error, Result};
 
 /// Encode a list of instructions back into bytecode.
@@ -31,7 +32,13 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
         });
     }
 
-    crate::bytecode::refuse_push_float_or_bool(inst.opcode, inst.type1, "bytecode encode", None)?;
+    crate::bytecode::refuse_push_without_agreed_size(
+        inst.opcode,
+        inst.type1,
+        "bytecode encode",
+        None,
+    )?;
+    check_push_operand(inst)?;
 
     // Build the primary 32-bit word.
     // Layout: [bits 31-24: opcode] [bits 23-20: type2] [bits 19-16: type1] [bits 15-0: val16]
@@ -156,20 +163,6 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
             out.extend_from_slice(&v.to_le_bytes());
         }
 
-        // Their size is unestablished (see `refuse_push_float_or_bool`), and the opcode
-        // is not necessarily a push, so refuse here as well.
-        Operand::Float(_) | Operand::Bool(_) => {
-            return Err(Error::Parse {
-                context: "bytecode encode",
-                message: format!(
-                    "{:?} with a Float or Boolean operand: the operand size is unestablished \
-                     (UndertaleModTool f43e12c4 contradicts itself, UndertaleCode.cs:742-770 \
-                     against :1165-1185; TODO.md)",
-                    inst.opcode
-                ),
-            });
-        }
-
         Operand::StringIndex(idx) => {
             let word = ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16);
             out.extend_from_slice(&word.to_le_bytes());
@@ -177,6 +170,41 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// For a push (any of the five push opcodes, which UndertaleModTool writes through one
+/// `PushInstruction` case, UndertaleCode.cs:105-107, 549-599), require the operand its data
+/// type is written with: Double a double, Int32 a 32-bit integer, Int64 a 64-bit integer,
+/// Variable a variable, String a string index, Int16 the inline 16-bit value
+/// (UndertaleCode.cs:562-596). Float, Boolean and an unknown nibble are refused by
+/// [`crate::bytecode::refuse_push_without_agreed_size`] before this runs.
+fn check_push_operand(inst: &Instruction) -> Result<()> {
+    if !matches!(
+        inst.opcode,
+        Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI
+    ) {
+        return Ok(());
+    }
+    let ok = matches!(
+        (inst.type1, &inst.operand),
+        (DataType::Double, Operand::Double(_))
+            | (DataType::Int32, Operand::Int32(_))
+            | (DataType::Int64, Operand::Int64(_))
+            | (DataType::Variable, Operand::Variable { .. })
+            | (DataType::String, Operand::StringIndex(_))
+            | (DataType::Int16, Operand::Int16(_))
+    );
+    if ok {
+        return Ok(());
+    }
+    Err(Error::Parse {
+        context: "bytecode encode",
+        message: format!(
+            "{:?} with data type {:?} cannot be written with operand {:?}: UndertaleModTool \
+             writes the operand its data type selects (UndertaleCode.cs:562-596)",
+            inst.opcode, inst.type1, inst.operand
+        ),
+    })
 }
 
 /// Verify that encoding instructions produces the original bytecode.
@@ -191,7 +219,6 @@ pub fn verify_round_trip(original: &[u8], instructions: &[Instruction]) -> Resul
 mod tests {
     use super::*;
     use crate::bytecode::decode::decode;
-    use crate::bytecode::types::DataType;
 
     fn branch(opcode: Opcode, byte_offset: i32) -> Instruction {
         // Unrelated type nibbles: the offset operand alone must determine the

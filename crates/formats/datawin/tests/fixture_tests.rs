@@ -898,7 +898,8 @@ fn more_opcodes_round_trip() {
 /// `Push.Float` and `Push.Bool` are refused by `decode` and `encode`: UndertaleModTool's
 /// reader reads no operand for them (UndertaleCode.cs:742-770) while its
 /// `CalculateInstructionSize` counts two words (UndertaleCode.cs:1165-1185), so their size
-/// is unestablished and neither is picked (TODO.md).
+/// is unestablished and neither is picked (TODO.md). So is a type nibble that is no data
+/// type (`Raw`), for the same reason.
 #[test]
 fn push_float_and_bool_are_refused() {
     for (opcode, type1) in [
@@ -908,9 +909,12 @@ fn push_float_and_bool_are_refused() {
         (Opcode::PushGlb, DataType::Bool),
         (Opcode::PushBltn, DataType::Float),
         (Opcode::PushI, DataType::Bool),
+        (Opcode::PushI, DataType::Float),
+        (Opcode::PushI, DataType::Raw(0x7)),
+        (Opcode::Push, DataType::Raw(0xE)),
     ] {
         // Encode refuses whatever the operand is, including none.
-        for operand in [Operand::Float(2.5), Operand::Bool(true), Operand::None] {
+        for operand in [Operand::Double(2.5), Operand::Int16(1), Operand::None] {
             let inst = Instruction {
                 offset: 0,
                 opcode,
@@ -934,6 +938,60 @@ fn push_float_and_bool_are_refused() {
             "{opcode:?}.{type1:?}: {err}"
         );
     }
+}
+
+/// `PushI` is read and written like the other four push opcodes, by data type
+/// (UndertaleCode.cs:105-107; reader :742-770, writer :549-599, size :1165-1185, which
+/// agree for these types): Int16 has no operand word, Int32, Variable and String one,
+/// Double and Int64 two.
+#[test]
+fn push_i_operand_by_type_round_trips() {
+    let word = |type1: DataType, low: u16| {
+        (((Opcode::PushI as u32) << 24) | ((type1.as_u8() as u32) << 16) | low as u32)
+            .to_le_bytes()
+            .to_vec()
+    };
+    let with = |type1: DataType, low: u16, extra: &[u8]| {
+        let mut b = word(type1, low);
+        b.extend_from_slice(extra);
+        b
+    };
+    let cases: Vec<(Vec<u8>, usize)> = vec![
+        (word(DataType::Int16, 0xFFFE), 4),
+        (with(DataType::Int32, 0, &(-7i32).to_le_bytes()), 8),
+        (with(DataType::Int64, 0, &(-9i64).to_le_bytes()), 12),
+        (with(DataType::Double, 0, &2.5f64.to_le_bytes()), 12),
+        (with(DataType::String, 0, &3u32.to_le_bytes()), 8),
+        (
+            with(DataType::Variable, 0xFFFF, &0x0800_0010u32.to_le_bytes()),
+            8,
+        ),
+    ];
+    for (bytes, len) in cases {
+        assert_eq!(bytes.len(), len);
+        let decoded = decode::decode(&bytes).unwrap();
+        assert_eq!(decoded.len(), 1, "{bytes:02x?}");
+        assert_eq!(decoded[0].opcode, Opcode::PushI);
+        assert_eq!(encode::encode(&decoded).unwrap(), bytes);
+    }
+    let int64 = decode::decode(&with(DataType::Int64, 0, &(-9i64).to_le_bytes())).unwrap();
+    assert!(matches!(int64[0].operand, Operand::Int64(-9)));
+    let double = decode::decode(&with(DataType::Double, 0, &2.5f64.to_le_bytes())).unwrap();
+    assert!(matches!(double[0].operand, Operand::Double(v) if v == 2.5));
+}
+
+/// Encoding a push with an operand that its data type is not written with is refused.
+#[test]
+fn push_with_operand_of_another_type_is_refused() {
+    let inst = Instruction {
+        offset: 0,
+        opcode: Opcode::PushI,
+        type1: DataType::Double,
+        type2: DataType::Double,
+        operand: Operand::Int16(1),
+    };
+    let err = encode::encode(&[inst]).unwrap_err().to_string();
+    assert!(err.contains("562-596"), "{err}");
 }
 
 // ── v15_scpt ──────────────────────────────────────────────────────────────────

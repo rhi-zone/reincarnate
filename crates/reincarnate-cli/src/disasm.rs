@@ -144,8 +144,6 @@ fn format_instruction(
         Operand::Int32(v) => format!("{v}"),
         Operand::Int64(v) => format!("{v}"),
         Operand::Double(v) => format!("{v}"),
-        Operand::Float(v) => format!("{v}"),
-        Operand::Bool(v) => format!("{v}"),
         Operand::StringIndex(idx) => {
             let s = dw
                 .string(datawin::StringRef(*idx))

@@ -30,12 +30,6 @@ pub enum Operand {
     Int64(i64),
     /// 64-bit float value.
     Double(f64),
-    /// 32-bit float value. [`decode`] never produces it and [`crate::bytecode::encode`]
-    /// refuses it: the operand size of a push of this type is unestablished (see
-    /// `bytecode::push_float_or_bool`).
-    Float(f32),
-    /// Boolean value. Same as [`Operand::Float`].
-    Bool(bool),
     /// String reference (index into STRG).
     StringIndex(u32),
     /// Variable reference.
@@ -98,7 +92,12 @@ pub fn decode(bytecode: &[u8]) -> Result<Vec<Instruction>> {
         let type1 = DataType::from_u8(type1_raw);
         let type2 = DataType::from_u8(type2_raw);
 
-        crate::bytecode::refuse_push_float_or_bool(opcode, type1, "bytecode", Some(inst_offset))?;
+        crate::bytecode::refuse_push_without_agreed_size(
+            opcode,
+            type1,
+            "bytecode",
+            Some(inst_offset),
+        )?;
         let operand = decode_operand(opcode, type1, type2, val16, word, bytecode, &mut pos)?;
 
         instructions.push(Instruction {
@@ -186,16 +185,12 @@ fn decode_operand(
     pos: &mut usize,
 ) -> Result<Operand> {
     match opcode {
-        // Push variants: read operand based on type1
-        Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn => {
+        // Push variants: read operand based on type1. UndertaleModTool reads all five
+        // push opcodes, `PushI` included, through one `PushInstruction` case
+        // (UndertaleCode.cs:105-107, 742-770).
+        Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn | Opcode::PushI => {
             decode_push_operand(opcode, type1, val16, bytecode, pos)
         }
-
-        Opcode::PushI => match type1 {
-            DataType::Int16 => Ok(Operand::Int16(val16 as i16)),
-            DataType::Int32 => Ok(Operand::Int32(read_i32(bytecode, pos)?)),
-            _ => Ok(Operand::Int16(val16 as i16)),
-        },
 
         // Pop: type1 determines if we read a variable ref
         Opcode::Pop => {
@@ -273,10 +268,6 @@ fn decode_push_operand(
 ) -> Result<Operand> {
     match type1 {
         DataType::Double => Ok(Operand::Double(read_f64(bytecode, pos)?)),
-        DataType::Float | DataType::Bool => Err(crate::bytecode::push_float_or_bool(
-            opcode, type1, "bytecode", None,
-        )
-        .expect("the type is Float or Boolean")),
         DataType::Int32 => Ok(Operand::Int32(read_i32(bytecode, pos)?)),
         DataType::Int64 => Ok(Operand::Int64(read_i64(bytecode, pos)?)),
         DataType::String => Ok(Operand::StringIndex(read_u32(bytecode, pos)?)),
@@ -289,9 +280,11 @@ fn decode_push_operand(
             })
         }
         DataType::Int16 => Ok(Operand::Int16(val16 as i16)),
-        DataType::Raw(v) => Err(Error::Parse {
-            context: "bytecode",
-            message: format!("unknown push data type {v:#x}"),
-        }),
+        // Float, Boolean and an unknown nibble have no agreed size; `decode` has already
+        // refused them (`refuse_push_without_agreed_size`).
+        DataType::Float | DataType::Bool | DataType::Raw(_) => Err(
+            crate::bytecode::push_without_agreed_size(opcode, type1, "bytecode", None)
+                .expect("the type has no agreed size"),
+        ),
     }
 }
