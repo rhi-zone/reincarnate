@@ -453,11 +453,6 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
                 default: None,
             },
             FieldDef {
-                name: "z".to_string(),
-                ty: Type::fresh_var(),
-                default: None,
-            },
-            FieldDef {
                 name: "xprevious".to_string(),
                 ty: Type::Float(64),
                 default: None,

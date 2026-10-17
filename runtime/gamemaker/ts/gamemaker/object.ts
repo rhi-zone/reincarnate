@@ -20,7 +20,6 @@ export class GMLObject {
   _rt!: GameRuntime;
   declare x: number;
   declare y: number;
-  declare z: number;
   declare xstart: number;
   declare ystart: number;
   declare xprevious: number;
@@ -139,7 +138,7 @@ export class GMLObject {
 // The manual states no initial value for these builtin instance variables, so reading one
 // before it is set is an error. The first write defines an ordinary own property.
 for (const name of [
-  "x", "y", "z", "xstart", "ystart", "xprevious", "yprevious", "image_xscale", "image_yscale",
+  "x", "y", "xstart", "ystart", "xprevious", "yprevious", "image_xscale", "image_yscale",
   "object_index", "sprite_index", "image_index", "image_alpha", "mask_index", "persistent", "depth",
   "visible", "speed", "direction", "hspeed", "vspeed", "friction", "gravity_direction", "image_angle",
 ]) {
