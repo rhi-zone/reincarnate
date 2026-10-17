@@ -20,7 +20,5 @@ names?", 2026-02-16).
   DOM nodes and append them to the current container immediately.
 - Nesting is by argument or callback: `el(tag, ...children)` accepts child DOM
   nodes, strings, and `() => void` callbacks.
-- `h.get`, `h.set` and `h.goto` give passage code access to state and
-  navigation.
 - Navigation constructs the `HarloweContext`, calls the passage function, and
   calls `h.closeAll()` in a `finally` block.
