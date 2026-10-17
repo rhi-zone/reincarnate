@@ -555,7 +555,7 @@ fn translate_op(
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
             let a = fb.coerce(a, Type::Float(64));
             let b = fb.coerce(b, Type::Float(64));
-            let v = fb.sub(a, b);
+            let v = fb.sub(a, b).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::SubtractI => {
@@ -568,7 +568,7 @@ fn translate_op(
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
             let a = fb.coerce(a, Type::Float(64));
             let b = fb.coerce(b, Type::Float(64));
-            let v = fb.mul(a, b);
+            let v = fb.mul(a, b).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::MultiplyI => {
@@ -581,20 +581,20 @@ fn translate_op(
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
             let a = fb.coerce(a, Type::Float(64));
             let b = fb.coerce(b, Type::Float(64));
-            let v = fb.div(a, b);
+            let v = fb.div(a, b).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::Modulo => {
             let (b, a) = (pop1(stack, loc)?, pop1(stack, loc)?);
             let a = fb.coerce(a, Type::Float(64));
             let b = fb.coerce(b, Type::Float(64));
-            let v = fb.rem(a, b);
+            let v = fb.rem(a, b).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::Negate => {
             let a = pop1(stack, loc)?;
             let a = fb.coerce(a, Type::Float(64));
-            let v = fb.neg(a);
+            let v = fb.neg(a).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::NegateI => {
@@ -607,7 +607,7 @@ fn translate_op(
             let a = pop1(stack, loc)?;
             let a = fb.coerce(a, Type::Float(64));
             let one = fb.const_float(1.0);
-            let v = fb.add(a, one);
+            let v = fb.add(a, one).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::IncrementI => {
@@ -620,7 +620,7 @@ fn translate_op(
             let a = pop1(stack, loc)?;
             let a = fb.coerce(a, Type::Float(64));
             let one = fb.const_float(1.0);
-            let v = fb.sub(a, one);
+            let v = fb.sub(a, one).map_err(|e| e.to_string())?;
             stack.push(v);
         }
         Op::DecrementI => {
@@ -637,7 +637,7 @@ fn translate_op(
             let val = fb.load(locals[idx], ty);
             let val = fb.coerce(val, Type::Float(64));
             let one = fb.const_float(1.0);
-            let inc = fb.add(val, one);
+            let inc = fb.add(val, one).map_err(|e| e.to_string())?;
             fb.store(locals[idx], inc);
         }
         Op::IncLocalI { .. } => {
@@ -654,7 +654,7 @@ fn translate_op(
             let val = fb.load(locals[idx], ty);
             let val = fb.coerce(val, Type::Float(64));
             let one = fb.const_float(1.0);
-            let dec = fb.sub(val, one);
+            let dec = fb.sub(val, one).map_err(|e| e.to_string())?;
             fb.store(locals[idx], dec);
         }
         Op::DecLocalI { .. } => {

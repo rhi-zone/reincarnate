@@ -18,12 +18,9 @@ use crate::transforms::{
 
 /// Arithmetic-compatible types for functions that use `fb.add` / `fb.sub` etc.
 ///
-/// Only the Float variants have core arithmetic builtins.
+/// Only `Float(64)` has core arithmetic builtins.
 /// `Int`, `Bool`, `String`, and `Value` are not valid arithmetic operand types.
-const ARITH_TYPES: &[Type] = &[
-    Type::Float(64),
-    Type::Float(32),
-];
+const ARITH_TYPES: &[Type] = &[Type::Float(64)];
 
 /// All concrete types for non-arithmetic tests (cast chains, alloc patterns, etc.).
 const TYPES: &[Type] = &[
@@ -349,7 +346,7 @@ fn stress_full_pipeline_varied_shapes() {
     let config = PassConfig::default();
     let shapes: Vec<crate::ir::Function> = vec![
         build_linear_chain(1, Type::Float(64)),
-        build_linear_chain(10, Type::Float(32)),
+        build_linear_chain(10, Type::Float(64)),
         build_diamond(Type::Float(64)),
         build_loop(Type::Float(64)),
         build_alloc_pattern(Type::Int(64)),

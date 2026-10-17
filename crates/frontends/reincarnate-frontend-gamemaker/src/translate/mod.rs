@@ -1163,7 +1163,7 @@ fn run_translation_loop(
                 if inst_idx == meta.popenv_idx {
                     let i = fb.load(meta.counter_slot, Type::Float(64));
                     let one = fb.const_float(1.0);
-                    let i_next = fb.add(i, one);
+                    let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
                     fb.store(meta.counter_slot, i_next);
                     fb.br(meta.loop_header, &[]);
                     terminated = true;
@@ -1180,7 +1180,7 @@ fn run_translation_loop(
                 if inst_idx == meta.popenv_idx {
                     let i = fb.load(meta.counter_slot, Type::Float(64));
                     let one = fb.const_float(1.0);
-                    let i_next = fb.add(i, one);
+                    let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
                     fb.store(meta.counter_slot, i_next);
                     fb.br(meta.loop_header, &[]);
                     terminated = true;

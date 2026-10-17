@@ -130,9 +130,9 @@ fn constants_identical(a: &Constant, b: &Constant) -> bool {
 /// Try to fold a binary `f64` arithmetic operation on two constants.
 ///
 /// Only `Float` constants fold, and only for the `_f64` builtins: IEEE 754
-/// double arithmetic is exactly Rust's `f64`. Integer-typed builtins and
-/// `_f32` builtins are not folded, since a fold here would have to reproduce
-/// their width-specific wrapping/rounding.
+/// double arithmetic is exactly Rust's `f64`. Integer-typed builtins are not
+/// folded, since a fold here would have to reproduce their width-specific
+/// wrapping.
 fn fold_binary_arith(op_name: &str, a: &Constant, b: &Constant) -> Option<Constant> {
     match (op_name, a, b) {
         ("add", Constant::Float(x), Constant::Float(y)) => Some(Constant::Float(x + y)),

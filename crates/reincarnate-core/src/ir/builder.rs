@@ -407,54 +407,48 @@ impl FunctionBuilder {
         }
     }
 
-    /// Emit a binary arithmetic builtin call, selecting the builtin from the
-    /// type of the first operand.  Only `Float(64)` and `Float(32)` have core
+    /// Emit a binary arithmetic builtin call.  Only `Float(64)` has core
     /// builtins; any other operand type is an error.
     fn arith_bin(
         &mut self,
         op: &str,
         a: ValueId,
         b: ValueId,
-        pick: impl Fn(&CoreFuncs) -> (FuncId, FuncId),
+        func: FuncId,
     ) -> Result<ValueId, crate::error::CoreError> {
         let ty = self.value_type(a);
-        let (f64_fid, f32_fid) = pick(core_funcs());
-        let func = match ty {
-            Type::Float(64) => f64_fid,
-            Type::Float(32) => f32_fid,
-            _ => return Err(self.unsupported_operand(op, &ty)),
-        };
+        if ty != Type::Float(64) {
+            return Err(self.unsupported_operand(op, &ty));
+        }
         Ok(self.emit(Op::Call { func, args: vec![a, b] }, ty))
     }
 
     pub fn add(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
-        self.arith_bin("add", a, b, |c| (c.add_f64, c.add_f32))
+        self.arith_bin("add", a, b, core_funcs().add_f64)
     }
 
     pub fn sub(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
-        self.arith_bin("sub", a, b, |c| (c.sub_f64, c.sub_f32))
+        self.arith_bin("sub", a, b, core_funcs().sub_f64)
     }
 
     pub fn mul(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
-        self.arith_bin("mul", a, b, |c| (c.mul_f64, c.mul_f32))
+        self.arith_bin("mul", a, b, core_funcs().mul_f64)
     }
 
     pub fn div(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
-        self.arith_bin("div", a, b, |c| (c.div_f64, c.div_f32))
+        self.arith_bin("div", a, b, core_funcs().div_f64)
     }
 
     pub fn rem(&mut self, a: ValueId, b: ValueId) -> Result<ValueId, crate::error::CoreError> {
-        self.arith_bin("rem", a, b, |c| (c.rem_f64, c.rem_f32))
+        self.arith_bin("rem", a, b, core_funcs().rem_f64)
     }
 
     pub fn neg(&mut self, a: ValueId) -> Result<ValueId, crate::error::CoreError> {
         let ty = self.value_type(a);
-        let core = core_funcs();
-        let func = match ty {
-            Type::Float(64) => core.neg_f64,
-            Type::Float(32) => core.neg_f32,
-            _ => return Err(self.unsupported_operand("neg", &ty)),
-        };
+        if ty != Type::Float(64) {
+            return Err(self.unsupported_operand("neg", &ty));
+        }
+        let func = core_funcs().neg_f64;
         Ok(self.emit(Op::Call { func, args: vec![a] }, ty))
     }
 

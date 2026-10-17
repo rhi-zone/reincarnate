@@ -607,20 +607,21 @@ impl Module {
     /// add a single user function and then retrieve it by index should use
     /// `FuncId::new(Self::NUM_CORE_BUILTINS)` instead of `FuncId::new(0)`.
     ///
-    /// Breakdown: 5 arith ops × 2 types (f64, f32) = 10, add_i32 = 1, concat_str = 1,
-    /// neg × 2 = 2, not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 24.
-    /// Math single-arg f64 = 16, math binary f64 = 5, string ops = 10, array ops = 3
-    /// (array_length_arr, array_contains_arr, string_join_arr) → 58,
-    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 63.
+    /// Breakdown: 5 arith ops (f64) = 5, add_i32 = 1, concat_str = 1,
+    /// neg_f64 = 1, not/and/or bool = 3, 6 bitwise ops × 1 type (i32) = 6, bitnot × 1 = 1 → 18.
+    /// Math single-arg f64 = 16, math binary f64 = 5 → 39, string ops = 2
+    /// (string_split_str, string_repeat_str), array ops = 3
+    /// (array_length_arr, array_contains_arr, string_join_arr) → 44,
+    /// coercion ops = 5 (to_number_unknown, to_number_str, to_string_unknown, to_i32_f64, to_u32_f64) → 49.
     /// `is_array_unknown` was removed: array membership is expressed as
     /// `Op::TypeCheck(x, Type::Array(...))`, which the TypeScript backend lowers
     /// to `Array.isArray(x)`.  Naming a named builtin for what the IR already
     /// expresses structurally is a Law 2 violation.
-    /// select = 1 (select) → 64.
-    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 70.
+    /// select = 1 (select) → 50.
+    /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 56.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 70;
+    pub const NUM_CORE_BUILTINS: u32 = 56;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -672,33 +673,27 @@ impl Module {
             ..Default::default()
         };
         let f64t = Type::Float(64);
-        let f32t = Type::Float(32);
         let reg = |m: &mut Self, name: &str, sig: FunctionSig| -> FuncId {
             let fid = m.register_runtime(name, sig);
             m.core_builtin_fids.insert(fid);
             fid
         };
 
-        // Arithmetic: add, sub, mul, div, rem — f64 and f32.
+        // Arithmetic: add, sub, mul, div, rem — f64 only (no source's f32 arithmetic is
+        // representable as a plain f64 operation).
         let add_f64 = reg(self, "add_f64", bin(f64t.clone()));
-        let add_f32 = reg(self, "add_f32", bin(f32t.clone()));
         let sub_f64 = reg(self, "sub_f64", bin(f64t.clone()));
-        let sub_f32 = reg(self, "sub_f32", bin(f32t.clone()));
         let mul_f64 = reg(self, "mul_f64", bin(f64t.clone()));
-        let mul_f32 = reg(self, "mul_f32", bin(f32t.clone()));
         let div_f64 = reg(self, "div_f64", bin(f64t.clone()));
-        let div_f32 = reg(self, "div_f32", bin(f32t.clone()));
         let rem_f64 = reg(self, "rem_f64", bin(f64t.clone()));
-        let rem_f32 = reg(self, "rem_f32", bin(f32t.clone()));
         // Wrapping 32-bit addition: only called explicitly by name (the
         // arithmetic helpers refuse Int(32) operands).
         reg(self, "add_i32", bin(Type::Int(32)));
         // String concatenation
         reg(self, "concat_str", bin(Type::String));
 
-        // Negation: neg — f64, f32
+        // Negation: neg — f64
         let neg_f64 = reg(self, "neg_f64", un(f64t.clone()));
-        let neg_f32 = reg(self, "neg_f32", un(f32t.clone()));
 
         // Boolean
         let not_bool = reg(self, "not_bool", un(Type::Bool));
@@ -734,54 +729,6 @@ impl Module {
             self.core_builtin_fids.insert(fid);
         }
 
-        // String operations.
-        let fid = self.register_runtime(
-            "string_length_str",
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        let fid = self.register_runtime(
-            "string_upper_str",
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        let fid = self.register_runtime(
-            "string_lower_str",
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // string_char_at: (String, Float(64)) -> String  [s, 1-based-index]
-        let fid = self.register_runtime(
-            "string_char_at_str",
-            FunctionSig {
-                params: vec![Type::String, Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // string_slice: (String, Float(64), Float(64)) -> String  [s, start, end] 0-based JS slice
-        let fid = self.register_runtime(
-            "string_slice_str",
-            FunctionSig {
-                params: vec![Type::String, Type::Float(64), Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
         // string_split: (String, String) -> Array(String)  [s, sep]
         let fid = self.register_runtime(
             "string_split_str",
@@ -792,41 +739,11 @@ impl Module {
             },
         );
         self.core_builtin_fids.insert(fid);
-        // string_char_code_at: (String, Float(64)) -> Float(64)  [s, 0-based-index]
-        let fid = self.register_runtime(
-            "string_char_code_at_str",
-            FunctionSig {
-                params: vec![Type::String, Type::Float(64)],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // chr: (Float(64)) -> String  — emit as String.fromCharCode(n)
-        let fid = self.register_runtime(
-            "chr_f64",
-            FunctionSig {
-                params: vec![Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
         // string_repeat: (String, Float(64)) -> String
         let fid = self.register_runtime(
             "string_repeat_str",
             FunctionSig {
                 params: vec![Type::String, Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        );
-        self.core_builtin_fids.insert(fid);
-        // string_replace_first: (String, String, String) -> String  [s, find, replace]
-        let fid = self.register_runtime(
-            "string_replace_first_str",
-            FunctionSig {
-                params: vec![Type::String, Type::String, Type::String],
                 return_ty: Type::String,
                 ..Default::default()
             },
@@ -940,17 +857,11 @@ impl Module {
 
         CoreFuncs {
             add_f64,
-            add_f32,
             sub_f64,
-            sub_f32,
             mul_f64,
-            mul_f32,
             div_f64,
-            div_f32,
             rem_f64,
-            rem_f32,
             neg_f64,
-            neg_f32,
             not_bool,
             and_bool,
             or_bool,
@@ -1119,17 +1030,11 @@ impl Module {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CoreFuncs {
     pub add_f64: FuncId,
-    pub add_f32: FuncId,
     pub sub_f64: FuncId,
-    pub sub_f32: FuncId,
     pub mul_f64: FuncId,
-    pub mul_f32: FuncId,
     pub div_f64: FuncId,
-    pub div_f32: FuncId,
     pub rem_f64: FuncId,
-    pub rem_f32: FuncId,
     pub neg_f64: FuncId,
-    pub neg_f32: FuncId,
     pub not_bool: FuncId,
     pub and_bool: FuncId,
     pub or_bool: FuncId,

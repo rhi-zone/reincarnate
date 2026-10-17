@@ -480,11 +480,20 @@ fn method_call(
 fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsExpr> {
     match op_name {
         // --- Arithmetic binary ---
-        "add_f64" | "add_f32" | "add_i32" | "concat_str" => Some(bin_op(BinOp::Add, args, ctx)),
-        "sub_f64" | "sub_f32" => Some(bin_op(BinOp::Sub, args, ctx)),
-        "mul_f64" | "mul_f32" => Some(bin_op(BinOp::Mul, args, ctx)),
-        "div_f64" | "div_f32" => Some(bin_op(BinOp::Div, args, ctx)),
-        "rem_f64" | "rem_f32" | "rem_i32" => Some(bin_op(BinOp::Rem, args, ctx)),
+        "add_f64" | "concat_str" => Some(bin_op(BinOp::Add, args, ctx)),
+        // Wrapping 32-bit addition: the exact double sum of two int32 values
+        // wrapped back to int32 by ToInt32.
+        "add_i32" => Some(JsExpr::Binary {
+            op: BinOp::BitOr,
+            lhs: Box::new(bin_op(BinOp::Add, args, ctx)),
+            rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(
+                0,
+            ))),
+        }),
+        "sub_f64" => Some(bin_op(BinOp::Sub, args, ctx)),
+        "mul_f64" => Some(bin_op(BinOp::Mul, args, ctx)),
+        "div_f64" => Some(bin_op(BinOp::Div, args, ctx)),
+        "rem_f64" => Some(bin_op(BinOp::Rem, args, ctx)),
 
         // --- Bitwise binary ---
         "shl_i32" => Some(bin_op(BinOp::Shl, args, ctx)),
@@ -495,7 +504,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         "bitxor_i32" => Some(bin_op(BinOp::BitXor, args, ctx)),
 
         // --- Unary ops ---
-        "neg_f64" | "neg_f32" => Some(unary_op(UnaryOp::Neg, args, ctx)),
+        "neg_f64" => Some(unary_op(UnaryOp::Neg, args, ctx)),
         "bitnot_i32" => Some(unary_op(UnaryOp::BitNot, args, ctx)),
 
         // --- Boolean NOT ---
