@@ -2,7 +2,7 @@ use std::f64::consts::PI;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::FunctionBuilder;
-use reincarnate_core::ir::func::Visibility;
+use reincarnate_core::ir::func::{FuncId, Visibility};
 use reincarnate_core::ir::inst::CmpKind;
 use reincarnate_core::ir::module::{FieldDef, Module, TypeDecl};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
@@ -17,6 +17,20 @@ use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId};
 ///
 /// The bodies use only `*_f64` builtin calls and `Const(Float)` values, so they
 /// are legal IR for any pipeline stage that runs after registration.
+/// The `FuncId` of a registered runtime stub; a missing stub is an error.
+fn runtime_fid(module: &Module, name: &str) -> Result<FuncId, CoreError> {
+    module.lookup_runtime(name).ok_or_else(|| {
+        CoreError::Project(format!("runtime bodies: '{name}' not in runtime registry"))
+    })
+}
+
+/// Register `alias` as another name for the registered runtime function
+/// `target`; a missing target is an error.
+fn register_alias(module: &mut Module, alias: &str, target: &str) -> Result<(), CoreError> {
+    let fid = runtime_fid(module, target)?;
+    module.register_alias(alias, fid)
+}
+
 pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     // Register XorGen type: { x: Array<i32>, i: i32 }
     let xorgen_type_id = module.types.push(TypeDecl::Object {
@@ -130,45 +144,18 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_dot_product(module)?;
     attach_body_dot_product_3d(module)?;
     attach_body_color_get_red(module)?;
-    module.register_alias(
-        "colour_get_red",
-        module.lookup_runtime("color_get_red").unwrap(),
-    );
+    register_alias(module, "colour_get_red", "color_get_red")?;
     attach_body_color_get_green(module)?;
-    module.register_alias(
-        "colour_get_green",
-        module.lookup_runtime("color_get_green").unwrap(),
-    );
+    register_alias(module, "colour_get_green", "color_get_green")?;
     attach_body_color_get_blue(module)?;
-    module.register_alias(
-        "colour_get_blue",
-        module.lookup_runtime("color_get_blue").unwrap(),
-    );
+    register_alias(module, "colour_get_blue", "color_get_blue")?;
     attach_body_make_color_rgb(module)?;
-    module.register_alias(
-        "make_colour_rgb",
-        module.lookup_runtime("make_color_rgb").unwrap(),
-    );
-    module.register_alias(
-        "merge_colour",
-        module.lookup_runtime("merge_color").unwrap(),
-    );
-    module.register_alias(
-        "colour_get_value",
-        module.lookup_runtime("color_get_value").unwrap(),
-    );
-    module.register_alias(
-        "colour_get_saturation",
-        module.lookup_runtime("color_get_saturation").unwrap(),
-    );
-    module.register_alias(
-        "colour_get_hue",
-        module.lookup_runtime("color_get_hue").unwrap(),
-    );
-    module.register_alias(
-        "make_colour_hsv",
-        module.lookup_runtime("make_color_hsv").unwrap(),
-    );
+    register_alias(module, "make_colour_rgb", "make_color_rgb")?;
+    register_alias(module, "merge_colour", "merge_color")?;
+    register_alias(module, "colour_get_value", "color_get_value")?;
+    register_alias(module, "colour_get_saturation", "color_get_saturation")?;
+    register_alias(module, "colour_get_hue", "color_get_hue")?;
+    register_alias(module, "make_colour_hsv", "make_color_hsv")?;
     attach_body_string_hash_to_newline(module)?;
     attach_body_array_length(module)?;
     attach_body_array_length_1d(module)?;
@@ -291,12 +278,12 @@ fn attach_body_point_in_circle(module: &mut Module) -> Result<(), CoreError> {
             let cy = b.param(3);
             let radius = b.param(4);
 
-            let dx = b.sub(px, cx);
-            let dy = b.sub(py, cy);
-            let dx2 = b.mul(dx, dx);
-            let dy2 = b.mul(dy, dy);
-            let dist2 = b.add(dx2, dy2);
-            let r2 = b.mul(radius, radius);
+            let dx = b.sub(px, cx)?;
+            let dy = b.sub(py, cy)?;
+            let dx2 = b.mul(dx, dx)?;
+            let dy2 = b.mul(dy, dy)?;
+            let dist2 = b.add(dx2, dy2)?;
+            let r2 = b.mul(radius, radius)?;
             let result = b.cmp(CmpKind::Le, dist2, r2);
             b.ret(Some(result));
             Ok(())
@@ -319,9 +306,9 @@ fn attach_body_lengthdir_x(module: &mut Module) -> Result<(), CoreError> {
             let dir = b.param(1);
 
             let pi_over_180 = b.const_float(PI / 180.0);
-            let dir_rad = b.mul(dir, pi_over_180);
+            let dir_rad = b.mul(dir, pi_over_180)?;
             let cos_val = b.try_call_named("cos_f64", &[dir_rad], Type::Float(64))?;
-            let result = b.mul(len, cos_val);
+            let result = b.mul(len, cos_val)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -348,10 +335,10 @@ fn attach_body_lengthdir_y(module: &mut Module) -> Result<(), CoreError> {
             let dir = b.param(1);
 
             let pi_over_180 = b.const_float(PI / 180.0);
-            let dir_rad = b.mul(dir, pi_over_180);
+            let dir_rad = b.mul(dir, pi_over_180)?;
             let sin_val = b.try_call_named("sin_f64", &[dir_rad], Type::Float(64))?;
-            let neg_sin = b.neg(sin_val);
-            let result = b.mul(len, neg_sin);
+            let neg_sin = b.neg(sin_val)?;
+            let result = b.mul(len, neg_sin)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -379,8 +366,8 @@ fn attach_body_point_distance(module: &mut Module) -> Result<(), CoreError> {
             let x2 = b.param(2);
             let y2 = b.param(3);
 
-            let dx = b.sub(x2, x1);
-            let dy = b.sub(y2, y1);
+            let dx = b.sub(x2, x1)?;
+            let dy = b.sub(y2, y1)?;
             let result = b.try_call_named("hypot_f64", &[dx, dy], Type::Float(64))?;
             b.ret(Some(result));
             Ok(())
@@ -414,14 +401,14 @@ fn attach_body_point_distance_3d(module: &mut Module) -> Result<(), CoreError> {
             let y2 = b.param(4);
             let z2 = b.param(5);
 
-            let dx = b.sub(x2, x1);
-            let dy = b.sub(y2, y1);
-            let dz = b.sub(z2, z1);
-            let dx2 = b.mul(dx, dx);
-            let dy2 = b.mul(dy, dy);
-            let dz2 = b.mul(dz, dz);
-            let xy = b.add(dx2, dy2);
-            let sum = b.add(xy, dz2);
+            let dx = b.sub(x2, x1)?;
+            let dy = b.sub(y2, y1)?;
+            let dz = b.sub(z2, z1)?;
+            let dx2 = b.mul(dx, dx)?;
+            let dy2 = b.mul(dy, dy)?;
+            let dz2 = b.mul(dz, dz)?;
+            let xy = b.add(dx2, dy2)?;
+            let sum = b.add(xy, dz2)?;
             let result = b.try_call_named("sqrt_f64", &[sum], Type::Float(64))?;
             b.ret(Some(result));
             Ok(())
@@ -438,7 +425,7 @@ fn attach_body_degtorad(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("degtorad", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let factor = b.const_float(PI / 180.0);
-        let result = b.mul(x, factor);
+        let result = b.mul(x, factor)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -453,7 +440,7 @@ fn attach_body_radtodeg(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("radtodeg", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let factor = b.const_float(180.0 / PI);
-        let result = b.mul(x, factor);
+        let result = b.mul(x, factor)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -468,7 +455,7 @@ fn attach_body_dsin(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("dsin", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let factor = b.const_float(PI / 180.0);
-        let rad = b.mul(x, factor);
+        let rad = b.mul(x, factor)?;
         let result = b.try_call_named("sin_f64", &[rad], Type::Float(64))?;
         b.ret(Some(result));
         Ok(())
@@ -484,7 +471,7 @@ fn attach_body_dcos(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("dcos", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let factor = b.const_float(PI / 180.0);
-        let rad = b.mul(x, factor);
+        let rad = b.mul(x, factor)?;
         let result = b.try_call_named("cos_f64", &[rad], Type::Float(64))?;
         b.ret(Some(result));
         Ok(())
@@ -500,7 +487,7 @@ fn attach_body_dtan(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("dtan", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let factor = b.const_float(PI / 180.0);
-        let rad = b.mul(x, factor);
+        let rad = b.mul(x, factor)?;
         let result = b.try_call_named("tan_f64", &[rad], Type::Float(64))?;
         b.ret(Some(result));
         Ok(())
@@ -517,7 +504,7 @@ fn attach_body_darcsin(module: &mut Module) -> Result<(), CoreError> {
         let x = b.param(0);
         let asin_val = b.try_call_named("asin_f64", &[x], Type::Float(64))?;
         let factor = b.const_float(180.0 / PI);
-        let result = b.mul(asin_val, factor);
+        let result = b.mul(asin_val, factor)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -533,7 +520,7 @@ fn attach_body_darccos(module: &mut Module) -> Result<(), CoreError> {
         let x = b.param(0);
         let acos_val = b.try_call_named("acos_f64", &[x], Type::Float(64))?;
         let factor = b.const_float(180.0 / PI);
-        let result = b.mul(acos_val, factor);
+        let result = b.mul(acos_val, factor)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -549,7 +536,7 @@ fn attach_body_darctan(module: &mut Module) -> Result<(), CoreError> {
         let x = b.param(0);
         let atan_val = b.try_call_named("atan_f64", &[x], Type::Float(64))?;
         let factor = b.const_float(180.0 / PI);
-        let result = b.mul(atan_val, factor);
+        let result = b.mul(atan_val, factor)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -570,7 +557,7 @@ fn attach_body_darctan2(module: &mut Module) -> Result<(), CoreError> {
             let x = b.param(1);
             let atan2_val = b.try_call_named("atan2_f64", &[y, x], Type::Float(64))?;
             let factor = b.const_float(180.0 / PI);
-            let result = b.mul(atan2_val, factor);
+            let result = b.mul(atan2_val, factor)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -623,11 +610,11 @@ fn attach_body_point_direction(module: &mut Module) -> Result<(), CoreError> {
             let x2 = b.param(2);
             let y2 = b.param(3);
 
-            let dy = b.sub(y1, y2);
-            let dx = b.sub(x2, x1);
+            let dy = b.sub(y1, y2)?;
+            let dx = b.sub(x2, x1)?;
             let atan2_val = b.try_call_named("atan2_f64", &[dy, dx], Type::Float(64))?;
             let factor = b.const_float(180.0 / PI);
-            let result = b.mul(atan2_val, factor);
+            let result = b.mul(atan2_val, factor)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -642,7 +629,7 @@ fn attach_body_point_direction(module: &mut Module) -> Result<(), CoreError> {
 fn attach_body_sqr(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("sqr", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
-        let result = b.mul(x, x);
+        let result = b.mul(x, x)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -683,7 +670,7 @@ fn attach_body_logn(module: &mut Module) -> Result<(), CoreError> {
             let val = b.param(1);
             let ln_val = b.try_call_named("ln_f64", &[val], Type::Float(64))?;
             let ln_n = b.try_call_named("ln_f64", &[n], Type::Float(64))?;
-            let result = b.div(ln_val, ln_n);
+            let result = b.div(ln_val, ln_n)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -771,10 +758,10 @@ fn attach_body_lerp(module: &mut Module) -> Result<(), CoreError> {
 
             // a * (1 - amt) + b * amt
             let one = b.const_float(1.0);
-            let one_minus_amt = b.sub(one, amt);
-            let a_part = b.mul(a, one_minus_amt);
-            let b_part = b.mul(bv, amt);
-            let result = b.add(a_part, b_part);
+            let one_minus_amt = b.sub(one, amt)?;
+            let a_part = b.mul(a, one_minus_amt)?;
+            let b_part = b.mul(bv, amt)?;
+            let result = b.add(a_part, b_part)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -877,7 +864,7 @@ fn attach_body_frac(module: &mut Module) -> Result<(), CoreError> {
     module.attach_runtime_body("frac", &[Type::Float(64)], Type::Float(64), |b| {
         let x = b.param(0);
         let trunc_val = b.try_call_named("trunc_f64", &[x], Type::Float(64))?;
-        let result = b.sub(x, trunc_val);
+        let result = b.sub(x, trunc_val)?;
         b.ret(Some(result));
         Ok(())
     })?;
@@ -904,9 +891,9 @@ fn attach_body_dot_product(module: &mut Module) -> Result<(), CoreError> {
             let x2 = b.param(2);
             let y2 = b.param(3);
 
-            let x_term = b.mul(x1, x2);
-            let y_term = b.mul(y1, y2);
-            let result = b.add(x_term, y_term);
+            let x_term = b.mul(x1, x2)?;
+            let y_term = b.mul(y1, y2)?;
+            let result = b.add(x_term, y_term)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -938,11 +925,11 @@ fn attach_body_dot_product_3d(module: &mut Module) -> Result<(), CoreError> {
             let y2 = b.param(4);
             let z2 = b.param(5);
 
-            let x_term = b.mul(x1, x2);
-            let y_term = b.mul(y1, y2);
-            let z_term = b.mul(z1, z2);
-            let xy = b.add(x_term, y_term);
-            let result = b.add(xy, z_term);
+            let x_term = b.mul(x1, x2)?;
+            let y_term = b.mul(y1, y2)?;
+            let z_term = b.mul(z1, z2)?;
+            let xy = b.add(x_term, y_term)?;
+            let result = b.add(xy, z_term)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -1462,13 +1449,13 @@ fn attach_body_approach(module: &mut Module) -> Result<(), CoreError> {
 
             // value < target: min(value + amount, target)
             b.switch_to_block(lt_block);
-            let added = b.add(value, amount);
+            let added = b.add(value, amount)?;
             let clamped_up = b.try_call_named("min_f64", &[added, target], Type::Float(64))?;
             b.br(merge_block, &[clamped_up]);
 
             // value >= target: max(value - amount, target)
             b.switch_to_block(ge_block);
-            let subbed = b.sub(value, amount);
+            let subbed = b.sub(value, amount)?;
             let clamped_down = b.try_call_named("max_f64", &[subbed, target], Type::Float(64))?;
             b.br(merge_block, &[clamped_down]);
 
@@ -1496,11 +1483,11 @@ fn attach_body_angle_difference(module: &mut Module) -> Result<(), CoreError> {
             let c360 = b.const_float(360.0);
             let c540 = b.const_float(540.0);
             let c180 = b.const_float(180.0);
-            let diff = b.sub(a, bv);
-            let mod1 = b.rem(diff, c360);
-            let plus540 = b.add(mod1, c540);
-            let mod2 = b.rem(plus540, c360);
-            let result = b.sub(mod2, c180);
+            let diff = b.sub(a, bv)?;
+            let mod1 = b.rem(diff, c360)?;
+            let plus540 = b.add(mod1, c540)?;
+            let mod2 = b.rem(plus540, c360)?;
+            let result = b.sub(mod2, c180)?;
             b.ret(Some(result));
             Ok(())
         },
@@ -1619,9 +1606,9 @@ fn attach_body_matrix_build(module: &mut Module) -> Result<(), CoreError> {
 
             let pi_over_180 = b.const_float(PI / 180.0);
 
-            let xrad = b.mul(xrotation, pi_over_180);
-            let yrad = b.mul(yrotation, pi_over_180);
-            let zrad = b.mul(zrotation, pi_over_180);
+            let xrad = b.mul(xrotation, pi_over_180)?;
+            let yrad = b.mul(yrotation, pi_over_180)?;
+            let zrad = b.mul(zrotation, pi_over_180)?;
 
             let cx = b.try_call_named("cos_f64", &[xrad], Type::Float(64))?;
             let sx = b.try_call_named("sin_f64", &[xrad], Type::Float(64))?;
@@ -1631,40 +1618,40 @@ fn attach_body_matrix_build(module: &mut Module) -> Result<(), CoreError> {
             let sz = b.try_call_named("sin_f64", &[zrad], Type::Float(64))?;
 
             // Row 0: cy*cz*xscale, cy*sz*xscale, -sy*xscale, 0
-            let cy_cz = b.mul(cy, cz);
-            let r00 = b.mul(cy_cz, xscale);
-            let cy_sz = b.mul(cy, sz);
-            let r01 = b.mul(cy_sz, xscale);
-            let neg_sy = b.neg(sy);
-            let r02 = b.mul(neg_sy, xscale);
+            let cy_cz = b.mul(cy, cz)?;
+            let r00 = b.mul(cy_cz, xscale)?;
+            let cy_sz = b.mul(cy, sz)?;
+            let r01 = b.mul(cy_sz, xscale)?;
+            let neg_sy = b.neg(sy)?;
+            let r02 = b.mul(neg_sy, xscale)?;
             let r03 = b.const_float(0.0);
 
             // Row 1: (sx*sy*cz - cx*sz)*yscale, (sx*sy*sz + cx*cz)*yscale, sx*cy*yscale, 0
-            let sx_sy = b.mul(sx, sy);
-            let sx_sy_cz = b.mul(sx_sy, cz);
-            let cx_sz = b.mul(cx, sz);
-            let r10_inner = b.sub(sx_sy_cz, cx_sz);
-            let r10 = b.mul(r10_inner, yscale);
-            let sx_sy_sz = b.mul(sx_sy, sz);
-            let cx_cz = b.mul(cx, cz);
-            let r11_inner = b.add(sx_sy_sz, cx_cz);
-            let r11 = b.mul(r11_inner, yscale);
-            let sx_cy = b.mul(sx, cy);
-            let r12 = b.mul(sx_cy, yscale);
+            let sx_sy = b.mul(sx, sy)?;
+            let sx_sy_cz = b.mul(sx_sy, cz)?;
+            let cx_sz = b.mul(cx, sz)?;
+            let r10_inner = b.sub(sx_sy_cz, cx_sz)?;
+            let r10 = b.mul(r10_inner, yscale)?;
+            let sx_sy_sz = b.mul(sx_sy, sz)?;
+            let cx_cz = b.mul(cx, cz)?;
+            let r11_inner = b.add(sx_sy_sz, cx_cz)?;
+            let r11 = b.mul(r11_inner, yscale)?;
+            let sx_cy = b.mul(sx, cy)?;
+            let r12 = b.mul(sx_cy, yscale)?;
             let r13 = b.const_float(0.0);
 
             // Row 2: (cx*sy*cz + sx*sz)*zscale, (cx*sy*sz - sx*cz)*zscale, cx*cy*zscale, 0
-            let cx_sy = b.mul(cx, sy);
-            let cx_sy_cz = b.mul(cx_sy, cz);
-            let sx_sz = b.mul(sx, sz);
-            let r20_inner = b.add(cx_sy_cz, sx_sz);
-            let r20 = b.mul(r20_inner, zscale);
-            let cx_sy_sz = b.mul(cx_sy, sz);
-            let sx_cz = b.mul(sx, cz);
-            let r21_inner = b.sub(cx_sy_sz, sx_cz);
-            let r21 = b.mul(r21_inner, zscale);
-            let cx_cy = b.mul(cx, cy);
-            let r22 = b.mul(cx_cy, zscale);
+            let cx_sy = b.mul(cx, sy)?;
+            let cx_sy_cz = b.mul(cx_sy, cz)?;
+            let sx_sz = b.mul(sx, sz)?;
+            let r20_inner = b.add(cx_sy_cz, sx_sz)?;
+            let r20 = b.mul(r20_inner, zscale)?;
+            let cx_sy_sz = b.mul(cx_sy, sz)?;
+            let sx_cz = b.mul(sx, cz)?;
+            let r21_inner = b.sub(cx_sy_sz, sx_cz)?;
+            let r21 = b.mul(r21_inner, zscale)?;
+            let cx_cy = b.mul(cx, cy)?;
+            let r22 = b.mul(cx_cy, zscale)?;
             let r23 = b.const_float(0.0);
 
             // Row 3: x, y, z, 1
@@ -1724,11 +1711,11 @@ fn attach_body_array_copy(module: &mut Module) -> Result<(), CoreError> {
 
             // body: dest[destIndex + i] = src[srcIndex + i]; i += 1 → header
             b.switch_to_block(body_block);
-            let di = b.add(dest_index, i);
-            let si = b.add(src_index, i);
+            let di = b.add(dest_index, i)?;
+            let si = b.add(src_index, i)?;
             let val = b.get_index(src, si, Type::Value);
             b.set_index(dest, di, val);
-            let next_i = b.add(i, one);
+            let next_i = b.add(i, one)?;
             b.br(header_block, &[next_i]);
 
             b.switch_to_block(exit_block);
@@ -1788,7 +1775,7 @@ fn attach_body_array_equals(module: &mut Module) -> Result<(), CoreError> {
             let ai = b.get_index(a, i, Type::Value);
             let bi = b.get_index(bv, i, Type::Value);
             let ne = b.cmp(CmpKind::Ne, ai, bi);
-            let next_i = b.add(i, one);
+            let next_i = b.add(i, one)?;
             b.br_if(ne, ret_false_block, &[], header_block, &[next_i]);
 
             b.switch_to_block(ret_true_block);
@@ -2000,11 +1987,7 @@ fn attach_body_array_get_index(module: &mut Module) -> Result<(), CoreError> {
 // ---------------------------------------------------------------------------
 
 fn attach_body_point_in_triangle(module: &mut Module) -> Result<(), CoreError> {
-    let fid = module
-        .lookup_runtime("point_in_triangle")
-        .unwrap_or_else(|| {
-            panic!("attach_runtime_body: 'point_in_triangle' not in runtime registry")
-        });
+    let fid = runtime_fid(module, "point_in_triangle")?;
     let sig = FunctionSig {
         params: vec![
             Type::Float(64),
@@ -2032,35 +2015,35 @@ fn attach_body_point_in_triangle(module: &mut Module) -> Result<(), CoreError> {
     let y3 = b.param(7);
 
     // d = (y2-y3)*(x1-x3) + (x3-x2)*(y1-y3)
-    let y2_y3 = b.sub(y2, y3);
-    let x1_x3 = b.sub(x1, x3);
-    let x3_x2 = b.sub(x3, x2);
-    let y1_y3 = b.sub(y1, y3);
-    let d_left = b.mul(y2_y3, x1_x3);
-    let d_right = b.mul(x3_x2, y1_y3);
-    let d = b.add(d_left, d_right);
+    let y2_y3 = b.sub(y2, y3)?;
+    let x1_x3 = b.sub(x1, x3)?;
+    let x3_x2 = b.sub(x3, x2)?;
+    let y1_y3 = b.sub(y1, y3)?;
+    let d_left = b.mul(y2_y3, x1_x3)?;
+    let d_right = b.mul(x3_x2, y1_y3)?;
+    let d = b.add(d_left, d_right)?;
 
     // px-x3, py-y3
-    let px_x3 = b.sub(px, x3);
-    let py_y3 = b.sub(py, y3);
+    let px_x3 = b.sub(px, x3)?;
+    let py_y3 = b.sub(py, y3)?;
 
     // a = ((y2-y3)*(px-x3) + (x3-x2)*(py-y3)) / d
-    let a_left = b.mul(y2_y3, px_x3);
-    let a_right = b.mul(x3_x2, py_y3);
-    let a_num = b.add(a_left, a_right);
-    let a = b.div(a_num, d);
+    let a_left = b.mul(y2_y3, px_x3)?;
+    let a_right = b.mul(x3_x2, py_y3)?;
+    let a_num = b.add(a_left, a_right)?;
+    let a = b.div(a_num, d)?;
 
     // bv = ((y3-y1)*(px-x3) + (x1-x3)*(py-y3)) / d
-    let y3_y1 = b.sub(y3, y1);
-    let bv_left = b.mul(y3_y1, px_x3);
-    let bv_right = b.mul(x1_x3, py_y3);
-    let bv_num = b.add(bv_left, bv_right);
-    let bv = b.div(bv_num, d);
+    let y3_y1 = b.sub(y3, y1)?;
+    let bv_left = b.mul(y3_y1, px_x3)?;
+    let bv_right = b.mul(x1_x3, py_y3)?;
+    let bv_num = b.add(bv_left, bv_right)?;
+    let bv = b.div(bv_num, d)?;
 
     // c = 1 - a - bv
     let one = b.const_float(1.0);
-    let one_minus_a = b.sub(one, a);
-    let c = b.sub(one_minus_a, bv);
+    let one_minus_a = b.sub(one, a)?;
+    let c = b.sub(one_minus_a, bv)?;
 
     let zero = b.const_float(0.0);
     let a_ge_0 = b.cmp(CmpKind::Ge, a, zero);
@@ -2292,7 +2275,7 @@ fn attach_body_xorgen_next(module: &mut Module, xorgen_type_id: TypeId) -> Resul
     b.ret(Some(v));
 
     let built = b.build();
-    let fid = module.lookup_runtime("xorgen_next").unwrap();
+    let fid = runtime_fid(module, "xorgen_next")?;
     let stub = &mut module.functions[fid];
     stub.blocks = built.blocks;
     stub.insts = built.insts;
@@ -2312,7 +2295,9 @@ fn attach_body_random(
     xorgen_type_id: TypeId,
     math_state_type_id: TypeId,
 ) -> Result<(), CoreError> {
-    let rt_type_id = module.runtime_type_id.unwrap();
+    let rt_type_id = module.runtime_type_id.ok_or_else(|| {
+        CoreError::Project("runtime bodies: module has no runtime type".to_string())
+    })?;
     let rt_ty = Type::Instance(rt_type_id);
     let sig = FunctionSig {
         params: vec![rt_ty, Type::Float(64)],
@@ -2341,7 +2326,7 @@ fn attach_body_random(
     b.ret(Some(result));
 
     let built = b.build();
-    let fid = module.lookup_runtime("random").unwrap();
+    let fid = runtime_fid(module, "random")?;
     let stub = &mut module.functions[fid];
     stub.blocks = built.blocks;
     stub.insts = built.insts;
@@ -2357,7 +2342,9 @@ fn attach_body_random(
 // ---------------------------------------------------------------------------
 
 fn attach_body_random_range(module: &mut Module) -> Result<(), CoreError> {
-    let rt_type_id = module.runtime_type_id.unwrap();
+    let rt_type_id = module.runtime_type_id.ok_or_else(|| {
+        CoreError::Project("runtime bodies: module has no runtime type".to_string())
+    })?;
     let rt_ty = Type::Instance(rt_type_id);
     let sig = FunctionSig {
         params: vec![rt_ty, Type::Float(64), Type::Float(64)],
@@ -2378,7 +2365,7 @@ fn attach_body_random_range(module: &mut Module) -> Result<(), CoreError> {
     b.ret(Some(result));
 
     let built = b.build();
-    let fid = module.lookup_runtime("random_range").unwrap();
+    let fid = runtime_fid(module, "random_range")?;
     let stub = &mut module.functions[fid];
     stub.blocks = built.blocks;
     stub.insts = built.insts;

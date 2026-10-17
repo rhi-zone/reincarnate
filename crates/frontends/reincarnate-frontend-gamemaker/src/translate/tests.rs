@@ -208,7 +208,7 @@ fn test_2d_array_write_nonscalar_emits_set_index() {
         pop_var(3, 0), // ref_type=0, instance>=0 → 2D array
         exit_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("myarray".into(), -1)];
     // Pop.v.v is at decoded offset 12 (4+4+4 bytes before it).
@@ -265,7 +265,7 @@ fn test_2d_array_write_scalar_emits_set_field() {
         pop_var(3, 0),
         exit_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("myfield".into(), -1)];
     let vari_ref_map: HashMap<usize, usize> = [(12, 0)].into_iter().collect();
@@ -370,7 +370,7 @@ fn test_2d_array_compound_write_uses_correct_operands() {
         pop_var(3, 0),                // 2D VARI write (same variable)
         exit_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("myarray".into(), -1)];
     // Push.v.v is at offset 12, Pop.v.v is at offset 28.
@@ -492,7 +492,7 @@ fn test_popenv_fall_through_reaches_post_with_code() {
             operand: Operand::None,
         },
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -579,7 +579,7 @@ fn test_argument_2d_array_push_maps_to_param() {
         push_var(0, 0), // ref_type=0, instance=0 → 2D array
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("argument".into(), -2)]; // -2 = Builtin
                                                                   // Push.v.v is at decoded offset 8.
@@ -637,7 +637,7 @@ fn test_self_field_read_emits_get_field() {
         push_var(0, 0), // ref_type=0, instance=0 → 2D array
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
     let vari_ref_map: HashMap<usize, usize> = [(8, 0)].into_iter().collect();
@@ -684,7 +684,7 @@ fn test_self_field_read_emits_get_field() {
 #[test]
 fn test_self_field_write_emits_set_field() {
     let instructions = vec![pushi(100), pushi(-1), pushi(-1), pop_var(0, 0), exit_inst()];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
     let vari_ref_map: HashMap<usize, usize> = [(12, 0)].into_iter().collect();
@@ -745,7 +745,7 @@ fn test_call_opcode_emits_ir_call() {
         },
         exit_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -834,7 +834,7 @@ fn test_arithmetic_add_sub_mul() {
         add_inst(DataType::Double),
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -904,7 +904,7 @@ fn test_cmp_equal_emits_cmp_eq() {
         },
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -967,7 +967,7 @@ fn test_bf_produces_br_if() {
         pushi(20),                   // offset 20: else value
         ret_inst(),                  // offset 24: return from else
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -1025,7 +1025,7 @@ fn test_push_string_constant() {
         },
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -1078,7 +1078,7 @@ fn test_push_double_constant() {
         },
         ret_inst(),
     ];
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
@@ -1117,7 +1117,7 @@ fn test_push_double_constant() {
 
 /// Translate `instructions` as a self-less script and return the error.
 fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<usize, usize> = HashMap::new();
     let fn_names: HashMap<u32, String> = HashMap::new();
@@ -1218,7 +1218,7 @@ fn translate_tables_expecting_error(
     fn_names: &HashMap<u32, String>,
     func_ref_map: &HashMap<usize, usize>,
 ) -> String {
-    let bytecode = encode(&instructions);
+    let bytecode = encode(&instructions).expect("encode");
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
     let ctx = make_ctx(

@@ -1378,10 +1378,7 @@ fn extract_script_owner<'a>(code_name: &'a str, obj_names: &HashSet<&str>) -> Op
 /// its meaning depends on the layout.
 ///
 /// Returns a map of `(type_tag << 24) | asset_index → raw GML asset name`.
-fn build_asset_ref_names(
-    dw: &DataWin,
-    source: &Path,
-) -> Result<HashMap<u32, String>, CoreError> {
+fn build_asset_ref_names(dw: &DataWin, source: &Path) -> Result<HashMap<u32, String>, CoreError> {
     let mut map = HashMap::new();
     let chunk_err = |magic: &str, e: datawin::Error| parse_failure(source, format!("{magic}: {e}"));
 
@@ -1391,7 +1388,10 @@ fn build_asset_ref_names(
         if let Some(prev) = map.insert(key, name) {
             return Err(parse_failure(
                 source,
-                format!("asset reference key {key:#x} registered twice (`{prev}`, then `{}`)", map[&key]),
+                format!(
+                    "asset reference key {key:#x} registered twice (`{prev}`, then `{}`)",
+                    map[&key]
+                ),
             ));
         }
         Ok(())
@@ -1582,16 +1582,6 @@ fn register_gml_backend_primitives(module: &mut Module) -> Vec<FuncId> {
         "string_letters_rt",
         FunctionSig {
             params: vec![Type::String],
-            return_ty: Type::String,
-            ..Default::default()
-        },
-    );
-    // string_format_rt: (Float64, Float64, Float64) -> String
-    // Emitted as: (s => s.length < tot ? s.padStart(tot) : s)(n.toFixed(dec))
-    module.register_runtime(
-        "string_format_rt",
-        FunctionSig {
-            params: vec![Type::Float(64), Type::Float(64), Type::Float(64)],
             return_ty: Type::String,
             ..Default::default()
         },
