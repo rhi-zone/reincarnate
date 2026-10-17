@@ -5759,7 +5759,7 @@ fn never_panics<T: ChunkData>(file: &[u8], version: FormatVersion) {
     let index = ChunkIndex::parse(file).unwrap();
     let slice = slice_of(&index, &T::MAGIC);
     for at in slice.start..slice.end {
-        if at - slice.start >= 256 && (at - slice.start) % 5 != 0 {
+        if at - slice.start >= 256 && !(at - slice.start).is_multiple_of(5) {
             continue;
         }
         for value in [0x00u8, 0xFF, 0x80] {
