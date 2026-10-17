@@ -51,6 +51,31 @@ The design is not implemented. The old inference engine is being deleted from `c
 
 - Rule 2 does not specify how declaration evidence is weighed against other evidence (open).
 
+### `Type::Instance` type arguments have no declared arity
+
+`Type::Instance(TypeId, Vec<Type>)` carries the type arguments of a generic class (`docs/design/type-inference.md` §3, written `Instance(TypeId, [args])`). No `TypeDecl`, `StructDef` or `ClassDef` declares type parameters, so nothing checks an argument list against an arity, and the TypeScript class emitter prints `class Box` without `<T>` while a use site prints `Box<number>` (a TypeScript error). No frontend produces arguments, so no emitted output is affected today. Where a class declares its parameters, how a method refers to them, and how a generic `parent` is written are undecided (see the type-parameter entry below).
+
+### Runtime checks against a generic `Instance`
+
+`Op::TypeCheck` and the `NullableCoerce` form of `Op::Cast` print `instanceof` / `asType` against the class only; the arguments of a generic class are erased at run time, so no emitted code can verify them. `reject_erased_args` (`crates/backends/reincarnate-backend-typescript/src/ast_printer.rs`) fails the print with an error when the target has arguments rather than testing the class and dropping them. What the IR means by such an op (forbidden by a core check, allowed and class-only, or something else) is undecided.
+
+### Type parameters are not represented
+
+`FunctionSig` has no type parameters and `Type` has no variable bound by one, so a parametric function (`docs/design/type-inference.md` §4.6) cannot be written in the IR. This also blocks SugarCube `clone` (see below). The representation was not implemented because it depends on points the document does not settle: how a parameter reference is bound (an id unique within the module, or a position within its declaring item), whether a method sees its class's parameters implicitly or re-declares them, whether parameters carry bounds, variance of class arguments, whether a parameter carries a source name, and alpha-equivalence of generic function types. `Type::Function(FunctionSig)` shares the signature type, so those points apply to generic function values too. Equality on `FunctionSig` is structural.
+
+### Stale `CLAUDE.md` Goal / Law citations
+
+`CLAUDE.md` no longer has a Goal or numbered Laws. These sites still cite them: `docs/design/type-inference.md:21` (Goal), `:34` (Law 3), `:82` (Law 4); `docs/design/exceptions.md:17`, `:129`, `:133`, `:213`, `:361`, `:442`, `:506`, `:580`; `CONTEXT.md:19`; `TODO.md:13` (heading), `:247`; `crates/backends/reincarnate-backend-typescript/src/rewrites/gamemaker.rs:305`; `crates/reincarnate-core/src/ir/module.rs:625`; `crates/reincarnate-core/src/pipeline/transform.rs:70`; `crates/reincarnate-core/src/pipeline/frontend.rs:40`; `crates/frontends/reincarnate-frontend-gamemaker/src/translate/variable_access.rs:683`; `tools/gen-gml-builtins/src/main.rs:100`. The quoted rule behind each citation is not in `CLAUDE.md` now; which rules they stood for is UNVERIFIED.
+
+### `ts_type_with_names_and_module` resolves only a top-level `Instance`
+
+`crates/backends/reincarnate-backend-typescript/src/types.rs`: for any type that is not itself `Instance` it calls `ts_type_with_names`, which calls `ts_type`, which fails on an `Instance` nested in `Array`, `Map`, `Option`, `Tuple`, `Union` or `Function`. By reading, not by running a case. Instance arguments are printed through the function recursively, so they are not affected.
+
+### Repository formatting and hooks
+
+- At HEAD, `cargo fmt --all` rewrites `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs`, `crates/frontends/reincarnate-frontend-gamemaker/src/translate/tests.rs` and `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs` without any edit to them, so the tree is not rustfmt-clean.
+- `.git/hooks/pre-commit` says the live hook is `.githooks/pre-commit`, and `.githooks/` does not exist, so no pre-commit hook runs.
+
 ### `Op::ArrayInit` element type has no inference rule
 
 The GameMaker translator lowers `@@NewGMLArray@@` (array literal) to `Op::ArrayInit` typed `Array(InferVar)`, as the Twine frontend does for JS array literals. `docs/design/type-inference.md` does not yet state a rule joining the elements' types into that element variable. Until the solver exists, every such literal ends as an unresolved `InferVar` and stops the pipeline at `ValidateNoEscapedTypeVars` (`CoreError::UnresolvedInference`, `crates/reincarnate-core/src/error.rs:23`).
