@@ -227,14 +227,14 @@ fn minimal_bytecode_round_trip() {
 
     let bc = code.entry_bytecode(0, MINIMAL).unwrap();
     let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions);
+    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
     assert_eq!(bc, reencoded.as_slice());
 }
 
 #[test]
 fn minimal_file_round_trip() {
     let index = ChunkIndex::parse(MINIMAL).unwrap();
-    let chunks = extract_chunks(&index, MINIMAL);
+    let chunks = extract_chunks(&index, MINIMAL).unwrap();
     let reassembled = assemble_form(&chunks);
     assert_eq!(MINIMAL, reassembled.as_slice());
 }
@@ -326,7 +326,7 @@ fn variety_bytecode_round_trip() {
 
     let bc = code.entry_bytecode(0, VARIETY).unwrap();
     let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions);
+    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
     assert_eq!(bc, reencoded.as_slice());
 }
 
@@ -411,7 +411,7 @@ fn break_signals_round_trip() {
 
     let bc = code.entry_bytecode(0, BREAK_SIGNALS).unwrap();
     let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions);
+    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
     assert_eq!(bc, reencoded.as_slice());
 }
 
@@ -691,7 +691,7 @@ fn more_opcodes_round_trip() {
 
     let bc = code.entry_bytecode(0, MORE_OPCODES).unwrap();
     let instructions = decode::decode(bc).unwrap();
-    let reencoded = datawin::bytecode::encode::encode(&instructions);
+    let reencoded = datawin::bytecode::encode::encode(&instructions).unwrap();
     assert_eq!(bc, reencoded.as_slice());
 }
 
@@ -815,9 +815,9 @@ fn shared_blob_bytecode_decode() {
     assert_eq!(child_bc, &parent_bc[4..8]);
 
     // Round-trips
-    let re_parent = datawin::bytecode::encode::encode(&parent_instrs);
+    let re_parent = datawin::bytecode::encode::encode(&parent_instrs).unwrap();
     assert_eq!(parent_bc, re_parent.as_slice());
-    let re_child = datawin::bytecode::encode::encode(&child_instrs);
+    let re_child = datawin::bytecode::encode::encode(&child_instrs).unwrap();
     assert_eq!(child_bc, re_child.as_slice());
 }
 

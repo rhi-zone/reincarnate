@@ -1,22 +1,23 @@
 use crate::bytecode::decode::{Instruction, Operand};
 use crate::bytecode::opcode::Opcode;
+use crate::error::{Error, Result};
 
 /// Encode a list of instructions back into bytecode.
 ///
 /// This is the inverse of `decode::decode`. Each instruction is encoded as
 /// a 32-bit primary word (opcode + types + inline data) followed by zero
 /// or more 32-bit operand words.
-pub fn encode(instructions: &[Instruction]) -> Vec<u8> {
+pub fn encode(instructions: &[Instruction]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
 
     for inst in instructions {
-        encode_instruction(inst, &mut out);
+        encode_instruction(inst, &mut out)?;
     }
 
-    out
+    Ok(out)
 }
 
-fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) {
+fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
     let opcode = inst.opcode as u8;
     let type1 = inst.type1.as_u8();
     let type2 = inst.type2.as_u8();
@@ -35,15 +36,19 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) {
             // authoritative for bits 0-22. Bit 23 is not part of the offset; it
             // is carried only by the high bit of type2 (e.g. the PopEnv exit
             // flag) and is preserved from there.
-            assert!(
-                byte_offset % 4 == 0,
-                "branch offset {byte_offset} is not a multiple of 4 bytes"
-            );
+            if byte_offset % 4 != 0 {
+                return Err(Error::Parse {
+                    context: "bytecode encode",
+                    message: format!("branch offset {byte_offset} is not a multiple of 4 bytes"),
+                });
+            }
             let offset_words = byte_offset / 4;
-            assert!(
-                (-0x40_0000..0x40_0000).contains(&offset_words),
-                "branch offset {byte_offset} does not fit in 23 signed bits of 4-byte words"
-            );
+            if !(-0x40_0000..0x40_0000).contains(&offset_words) {
+                return Err(Error::Parse {
+                    context: "bytecode encode",
+                    message: format!("branch offset {byte_offset} does not fit in 23 signed bits of 4-byte words"),
+                });
+            }
             let flag23 = ((type2 as u32) & 0x8) << 20;
             let word = ((opcode as u32) << 24) | flag23 | ((offset_words as u32) & 0x007F_FFFF);
             out.extend_from_slice(&word.to_le_bytes());
@@ -159,14 +164,15 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) {
             out.extend_from_slice(&idx.to_le_bytes());
         }
     }
+    Ok(())
 }
 
 /// Verify that encoding instructions produces the original bytecode.
 ///
-/// Returns `true` if the round-trip is byte-identical.
-pub fn verify_round_trip(original: &[u8], instructions: &[Instruction]) -> bool {
-    let encoded = encode(instructions);
-    original == encoded.as_slice()
+/// Returns `Ok(true)` if the round-trip is byte-identical, or the encode error.
+pub fn verify_round_trip(original: &[u8], instructions: &[Instruction]) -> Result<bool> {
+    let encoded = encode(instructions)?;
+    Ok(original == encoded.as_slice())
 }
 
 #[cfg(test)]
@@ -197,7 +203,7 @@ mod tests {
             Opcode::PopEnv,
         ] {
             for off in [-4, -8, -60, -0x1_0000 * 4, -0x40_0000 * 4, 0x3F_FFFF * 4] {
-                let bytes = encode(&[branch(opcode, off)]);
+                let bytes = encode(&[branch(opcode, off)]).unwrap();
                 let decoded = decode(&bytes).unwrap();
                 assert!(matches!(decoded[0].operand, Operand::Branch(o) if o == off));
             }
@@ -210,19 +216,19 @@ mod tests {
         let real = 0xb67f_ff22u32.to_le_bytes();
         let decoded = decode(&real).unwrap();
         assert!(matches!(decoded[0].operand, Operand::Branch(-888)));
-        assert_eq!(encode(&decoded), real);
-        assert_eq!(encode(&[branch(Opcode::B, -0xDE * 4)]), real);
+        assert_eq!(encode(&decoded).unwrap(), real);
+        assert_eq!(encode(&[branch(Opcode::B, -0xDE * 4)]).unwrap(), real);
     }
 
     #[test]
-    #[should_panic(expected = "does not fit in 23 signed bits")]
     fn unrepresentable_branch_offset_is_refused() {
-        encode(&[branch(Opcode::B, 0x40_0000 * 4)]);
+        let err = encode(&[branch(Opcode::B, 0x40_0000 * 4)]).unwrap_err();
+        assert!(err.to_string().contains("does not fit in 23 signed bits"));
     }
 
     #[test]
-    #[should_panic(expected = "not a multiple of 4")]
     fn misaligned_branch_offset_is_refused() {
-        encode(&[branch(Opcode::B, 6)]);
+        let err = encode(&[branch(Opcode::B, 6)]).unwrap_err();
+        assert!(err.to_string().contains("not a multiple of 4"));
     }
 }

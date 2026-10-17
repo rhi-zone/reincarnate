@@ -1,4 +1,5 @@
 use crate::cursor::Writer;
+use crate::error::{Error, Result};
 use crate::reader::ChunkIndex;
 
 /// A chunk to be written, either from raw bytes or serialized data.
@@ -32,17 +33,24 @@ pub fn assemble_form(chunks: &[OutputChunk]) -> Vec<u8> {
 /// Extract all chunks from a parsed file as `OutputChunk`s.
 ///
 /// This enables a raw round-trip: read → extract → assemble → identical bytes.
-pub fn extract_chunks(index: &ChunkIndex, data: &[u8]) -> Vec<OutputChunk> {
+pub fn extract_chunks(index: &ChunkIndex, data: &[u8]) -> Result<Vec<OutputChunk>> {
     index
         .chunks()
         .iter()
         .map(|entry| {
             let start = entry.data_offset();
-            let end = start + entry.size;
-            OutputChunk {
+            let bytes = start
+                .checked_add(entry.size)
+                .and_then(|end| data.get(start..end))
+                .ok_or(Error::UnexpectedEof {
+                    offset: start,
+                    need: entry.size,
+                    have: data.len().saturating_sub(start),
+                })?;
+            Ok(OutputChunk {
                 magic: entry.magic,
-                data: data[start..end].to_vec(),
-            }
+                data: bytes.to_vec(),
+            })
         })
         .collect()
 }

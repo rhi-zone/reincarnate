@@ -1075,7 +1075,7 @@ fn bounty_round_trip() {
         return;
     };
     let index = ChunkIndex::parse(&data).unwrap();
-    let chunks = datawin::writer::extract_chunks(&index, &data);
+    let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
     let reassembled = datawin::writer::assemble_form(&chunks);
 
     assert_eq!(
@@ -1096,7 +1096,7 @@ fn undertale_round_trip() {
         return;
     };
     let index = ChunkIndex::parse(&data).unwrap();
-    let chunks = datawin::writer::extract_chunks(&index, &data);
+    let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
     let reassembled = datawin::writer::assemble_form(&chunks);
 
     assert_eq!(data.len(), reassembled.len(), "round-trip size mismatch");
@@ -1111,7 +1111,7 @@ fn chronicon_round_trip() {
         return;
     };
     let index = ChunkIndex::parse(&data).unwrap();
-    let chunks = datawin::writer::extract_chunks(&index, &data);
+    let chunks = datawin::writer::extract_chunks(&index, &data).unwrap();
     let reassembled = datawin::writer::assemble_form(&chunks);
 
     assert_eq!(data.len(), reassembled.len(), "round-trip size mismatch");
@@ -1134,7 +1134,7 @@ fn bounty_bytecode_round_trip() {
     for (i, entry) in code.entries.iter().enumerate() {
         let bc = code.entry_bytecode(i, &data).unwrap();
         let instructions = decode::decode(bc).unwrap();
-        let encoded = encode::encode(&instructions);
+        let encoded = encode::encode(&instructions).unwrap();
 
         total += 1;
         if bc == encoded.as_slice() {
@@ -1182,7 +1182,7 @@ fn undertale_bytecode_round_trip() {
     for (i, entry) in code.entries.iter().enumerate() {
         let bc = code.entry_bytecode(i, &data).unwrap();
         let instructions = decode::decode(bc).unwrap();
-        let encoded = encode::encode(&instructions);
+        let encoded = encode::encode(&instructions).unwrap();
 
         total += 1;
         if bc == encoded.as_slice() {

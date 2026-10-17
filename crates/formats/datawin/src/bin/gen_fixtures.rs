@@ -2779,7 +2779,7 @@ fn backward_branch_instr(offset: usize, opcode: Opcode, byte_offset: i32) -> Ins
 }
 
 fn encode_instructions(instructions: &[Instruction]) -> Vec<u8> {
-    let encoded = encode::encode(instructions);
+    let encoded = encode::encode(instructions).expect("fixture bytecode failed to encode");
     let decoded = decode::decode(&encoded).expect("fixture bytecode failed to decode");
     assert_eq!(
         decoded.len(),
