@@ -148,7 +148,10 @@ open_enum! {
 }
 
 open_enum! {
-    /// `AnimSpeedType` (Models/UndertaleSprite.cs:14-18).
+    /// `AnimSpeedType` (Models/UndertaleSprite.cs:14-18): the unit of a playback
+    /// speed, both a sequence's and a sprite's (`GMS2PlaybackSpeedType`,
+    /// Models/UndertaleSprite.cs:146, :620, cast from the raw word without
+    /// validation).
     AnimSpeedType(u32) {
         FRAMES_PER_SECOND = 0,
         FRAMES_PER_GAME_FRAME = 1,
@@ -239,8 +242,8 @@ impl Sequence {
             w.write_f32(s.width);
             w.write_f32(s.height);
         }
-        write_list(w, &self.broadcast_messages, |w, k| k.write(w))?;
-        write_list(w, &self.tracks, |w, t| t.write(w))?;
+        w.write_simple_list(&self.broadcast_messages, |w, k| k.write(w))?;
+        w.write_simple_list(&self.tracks, |w, t| t.write(w))?;
         let n = i32::try_from(self.function_ids.len())
             .map_err(|_| parse_err("SEQN", "function id count does not fit in i32"))?;
         w.write_i32(n);
@@ -248,7 +251,7 @@ impl Sequence {
             w.write_i32(f.id);
             w.write_opt_string(f.function_name);
         }
-        write_list(w, &self.moments, |w, k| k.write(w))
+        w.write_simple_list(&self.moments, |w, k| k.write(w))
     }
 
     fn read(r: &mut Rd) -> Result<Self> {
@@ -362,18 +365,6 @@ impl<'f> Rd<'_, 'f> {
     }
 }
 
-fn write_list<T>(
-    w: &mut ChunkWriter,
-    items: &[T],
-    mut f: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
-) -> Result<()> {
-    w.write_count(items.len(), "SEQN")?;
-    for item in items {
-        f(w, item)?;
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Keyframes.
 // ---------------------------------------------------------------------------
@@ -441,7 +432,7 @@ impl<T> Keyframe<T> {
         w.write_f32(self.length);
         w.write_bool32(self.stretch);
         w.write_bool32(self.disabled);
-        write_list(w, &self.channels, |w, ch| {
+        w.write_simple_list(&self.channels, |w, ch| {
             w.write_i32(ch.channel);
             ch.value.write(w)
         })
@@ -698,7 +689,7 @@ impl CurveRef {
             if r.c.read_i32()? != -1 {
                 return Err(parse_err(
                     "SEQN",
-                    "expected -1 before an embedded curve (:1058)",
+                    "expected -1 before an embedded animation curve (:1058)",
                 ));
             }
             Ok(Self::Embedded(AnimationCurve::read(
@@ -792,7 +783,7 @@ impl<T> Keyframes<T> {
         T: ChannelValue,
     {
         w.align(4);
-        write_list(w, &self.keyframes, |w, k| k.write(w))
+        w.write_simple_list(&self.keyframes, |w, k| k.write(w))
     }
 }
 
@@ -823,7 +814,7 @@ impl<T> CurveKeyframes<T> {
     {
         w.align(4);
         w.write_i32(self.interpolation);
-        write_list(w, &self.keyframes, |w, k| k.write(w))
+        w.write_simple_list(&self.keyframes, |w, k| k.write(w))
     }
 }
 

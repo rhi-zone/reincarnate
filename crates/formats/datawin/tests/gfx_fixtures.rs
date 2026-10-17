@@ -3082,8 +3082,8 @@ fn txtr_null_entry_pointer_means_2024_11_in_the_probe() {
 // ===========================================================================
 
 use datawin::chunks::sprt::{
-    AnimSpeedType, NineSlice, Playback, SepMaskType, SpecialSprite, SpinePage, SpinePageData,
-    SpinePages, SpineSprite, SpriteBody, SpriteEntry, SpriteFrames, SpriteKind, Sprt, TileMode,
+    NineSlice, Playback, SepMaskType, SpecialSprite, SpinePage, SpinePageData, SpinePages,
+    SpineSprite, SpriteBody, SpriteEntry, SpriteFrames, SpriteKind, Sprt, TileMode,
 };
 
 fn sprite(
@@ -3324,7 +3324,7 @@ fn nine_bytes(b: B, n: &NineSlice) -> B {
 fn special_head(b: B, sp: &SpecialSprite, type_code: u32, nine_at: u32) -> B {
     let mut b = b.i32(-1).u32(sp.version).u32(type_code);
     if let Some(p) = &sp.playback {
-        b = b.f32(p.speed).u32(p.speed_type as u32);
+        b = b.f32(p.speed).u32(p.speed_type.0);
         if sp.version >= 2 {
             b = b.u32(0); // sequence offset
             if sp.version >= 3 {
@@ -3333,6 +3333,30 @@ fn special_head(b: B, sp: &SpecialSprite, type_code: u32, nine_at: u32) -> B {
         }
     }
     b
+}
+
+#[test]
+fn sprt_keeps_an_animation_speed_type_outside_the_declared_names() {
+    // UndertaleModTool casts the word to its enum without validating it
+    // (UndertaleSprite.cs:620), so an undeclared value is data that must survive a
+    // round trip, not an error.
+    let v = gm((2023, 2, 0, 0));
+    let a = sprite(
+        0,
+        (16, 16),
+        (0, 15, 15, 0),
+        special(
+            1,
+            Some((15.0, AnimSpeedType(2))),
+            SpriteKind::Normal(frames(&[Some(1), Some(0)], &[mask(32, 1)])),
+            None,
+        ),
+    );
+    let value = Sprt {
+        sprites: vec![Some(a)],
+    };
+    let (f, _) = typed_file(v, 16, 2, &value);
+    assert_eq!(parse::<Sprt>(&f, v).unwrap(), value);
 }
 
 #[test]
@@ -3348,7 +3372,7 @@ fn sprt_special_normal_sprite_in_gms2() {
             (0, 15, 15, 0),
             special(
                 version,
-                Some((15.0, AnimSpeedType::FramesPerSecond)),
+                Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
                 SpriteKind::Normal(frames(&[Some(1), Some(0)], &[mask(32, 1)])),
                 nine_slice,
             ),
@@ -3426,7 +3450,7 @@ fn sprt_nine_slice_offset_zero_means_none() {
         (0, 7, 7, 0),
         special(
             3,
-            Some((30.0, AnimSpeedType::FramesPerGameFrame)),
+            Some((30.0, AnimSpeedType::FRAMES_PER_GAME_FRAME)),
             SpriteKind::Normal(frames(&[], &[])),
             None,
         ),
@@ -3471,7 +3495,7 @@ fn spine_sprite_value(
         (0, 15, 15, 0),
         special(
             sprite_version,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Spine(SpineSprite {
                 textures,
                 json: SPINE_JSON.into(),
@@ -4017,7 +4041,7 @@ fn swf_sprite_value(swf_version: i32, inline_bitmap: bool) -> SpriteEntry {
         (0, 15, 15, 0),
         special(
             2,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Swf(SwfSprite {
                 swf_version,
                 textures: (swf_version == 8).then(|| vec![Some(0)]),
@@ -4075,7 +4099,7 @@ fn sprt_swf_refusals() {
             version: 2,
             playback: Some(Playback {
                 speed: 15.0,
-                speed_type: AnimSpeedType::FramesPerSecond,
+                speed_type: AnimSpeedType::FRAMES_PER_SECOND,
             }),
             kind: SpriteKind::Normal(frames(&[], &[])),
             sequence: None,
@@ -4276,7 +4300,7 @@ fn vector_sprite_value(version: i32) -> SpriteEntry {
         (0, 15, 15, 0),
         special(
             2,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Vector(VectorSprite {
                 textures: vec![Some(1)],
                 frame_to_shape_map: (version >= 4).then(|| vec![0, 1, 0]),
@@ -4533,16 +4557,6 @@ fn sprt_refusals_when_parsing() {
         )
     });
     assert_parse_error(&e, "unknown separation mask type 3");
-    // An unknown animation speed type.
-    let e = parse_raw_err::<Sprt>(v, 16, 0, |l| {
-        sprt_golden(
-            l,
-            &[Some(&|b: B| {
-                sprite_head(b, l, &a).i32(-1).u32(1).u32(0).f32(15.0).u32(2)
-            })],
-        )
-    });
-    assert_parse_error(&e, "unknown animation speed type 2");
     // Non-zero mask padding: one 6-byte mask is padded with 2 bytes.
     let small = sprite(
         0,
@@ -4617,7 +4631,7 @@ fn sprt_serialize_refuses_what_the_version_does_not_store() {
             (0, 7, 7, 0),
             special(
                 sv,
-                playback.then_some((15.0, AnimSpeedType::FramesPerSecond)),
+                playback.then_some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
                 SpriteKind::Normal(frames(&[], &[])),
                 nine,
             ),
@@ -4651,7 +4665,7 @@ fn probe_a(len: usize, masks: usize, nine_slice: bool, sprite_version: u32) -> S
         (2, 9, 7, 1),
         special(
             sprite_version,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Normal(frames(
                 &[Some(0)],
                 &(0..masks).map(|i| mask(len, i as u8)).collect::<Vec<_>>(),
@@ -4744,7 +4758,7 @@ fn sprt_probe_2024_6_ignores_what_cannot_decide() {
         (0, 15, 15, 0),
         special(
             3,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Normal(frames(&[Some(0)], &[mask(32, 0)])),
             None,
         ),
@@ -4766,7 +4780,7 @@ fn sprt_probe_2024_6_ignores_what_cannot_decide() {
         (0, 15, 15, 0),
         special(
             3,
-            Some((15.0, AnimSpeedType::FramesPerSecond)),
+            Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
             SpriteKind::Normal(frames(&[Some(0)], &[mask(32, 0)])),
             None,
         ),
@@ -4842,7 +4856,7 @@ fn sprt_probe_detects_2_3_2_from_sprite_version_3() {
                     (0, 7, 7, 0),
                     special(
                         n,
-                        Some((15.0, AnimSpeedType::FramesPerSecond)),
+                        Some((15.0, AnimSpeedType::FRAMES_PER_SECOND)),
                         SpriteKind::Normal(frames(&[Some(0)], &[mask(8, 1)])),
                         None,
                     ),
@@ -4921,10 +4935,14 @@ fn sprt_null_sprite_means_2024_11() {
 
 // --- embedded sequences (UndertaleSequence.cs, UndertaleAnimationCurve.cs) ----
 
-use datawin::chunks::sprt::sequence::{
-    AnimationCurve, AudioData, BroadcastMessage, CurveChannel, CurveInt, CurvePoint, CurveReal,
-    CurveRef, FunctionId, IntValue, Keyframe, KeyframeChannel, Moment, OwnedCurve, PlaybackType,
-    ResourceId, Sequence, StringValue, TextData, Track, TrackKeyframes,
+use datawin::chunks::acrv::{
+    AnimationCurve, BezierHandles, CurveChannel, CurveGraphType, CurvePoint, CurveType,
+};
+use datawin::chunks::seqn::{
+    AnimSpeedType, AudioData, BroadcastMessage, CurveKeyframes, CurveRef, FunctionIdEntry, IntData,
+    Keyframe, KeyframeChannel, Keyframes, Moment, OwnedCurve, PlaybackType, RealData, ResourceData,
+    Sequence, SequenceSize, SimpleIntData, SoundMode, StringData, TextData, TextOrigin,
+    TextWrapMode, TextWrapOrigin, Track, TrackBuiltinName, TrackKind, TrackTraits,
 };
 
 /// Which version-dependent parts a sequence layout has.
@@ -4978,32 +4996,42 @@ fn kf<T>(key: f32, length: f32, flags: (bool, bool), channels: Vec<(i32, T)>) ->
     }
 }
 
-fn plain_track(model: u32, name: u32, keyframes: Option<TrackKeyframes>) -> Track {
+fn kfs<T>(keyframes: Vec<Keyframe<T>>) -> Keyframes<T> {
+    Keyframes { keyframes }
+}
+
+fn plain_track(model: u32, name: u32, kind: TrackKind) -> Track {
     Track {
         model_name: StringRef(model),
-        name: StringRef(name),
-        builtin_name: 0,
-        traits: 0,
+        name: Some(StringRef(name)),
+        builtin_name: TrackBuiltinName(0),
+        traits: TrackTraits(0),
         is_creation_track: false,
         tags: vec![],
-        owned_resources: vec![],
+        owned_curves: vec![],
         tracks: vec![],
-        keyframes,
+        kind,
     }
 }
 
 fn curve(fl: SeqFl, points: usize) -> AnimationCurve {
     AnimationCurve {
-        graph_type: 1,
+        name: None,
+        graph_type: CurveGraphType(1),
         channels: vec![CurveChannel {
-            name: StringRef(7),
-            curve: 2,
+            name: Some(StringRef(7)),
+            curve: CurveType(2),
             iterations: 8,
             points: (0..points)
                 .map(|i| CurvePoint {
                     x: i as f32,
                     value: 1.0 + i as f32,
-                    bezier: fl.bezier.then_some([0.1, 0.2, 0.3, 0.4 + i as f32]),
+                    bezier: fl.bezier.then_some(BezierHandles {
+                        x0: 0.1,
+                        y0: 0.2,
+                        x1: 0.3,
+                        y1: 0.4 + i as f32,
+                    }),
                 })
                 .collect(),
         }],
@@ -5012,28 +5040,28 @@ fn curve(fl: SeqFl, points: usize) -> AnimationCurve {
 
 /// A sequence with one track of every keyframe kind.
 fn sample_sequence(fl: SeqFl) -> Sequence {
-    let mut group = plain_track(8, 3, None);
+    let mut group = plain_track(8, 3, TrackKind::NoKeyframes);
     let mut graphic = plain_track(
         10,
         4,
-        Some(TrackKeyframes::Graphic(vec![kf(
+        TrackKind::Graphic(kfs(vec![kf(
             0.0,
             4.0,
             (true, false),
-            vec![(0, ResourceId(3))],
+            vec![(0, ResourceData { resource: 3 })],
         )])),
     );
-    graphic.traits = 1;
+    graphic.traits = TrackTraits(1);
     graphic.is_creation_track = true;
     graphic.tags = vec![5, 6];
     let frames_track = plain_track(
         11,
         5,
-        Some(TrackKeyframes::SpriteFrames(vec![kf(
+        TrackKind::SpriteFrames(kfs(vec![kf(
             1.0,
             1.0,
             (false, false),
-            vec![(0, IntValue(2))],
+            vec![(0, SimpleIntData { value: 2 })],
         )])),
     );
     group.tracks = vec![graphic, frames_track];
@@ -5041,7 +5069,7 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
     let mut real = plain_track(
         9,
         5,
-        Some(TrackKeyframes::Real {
+        TrackKind::Real(CurveKeyframes {
             interpolation: 1,
             keyframes: vec![kf(
                 0.0,
@@ -5050,14 +5078,14 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
                 vec![
                     (
                         0,
-                        CurveReal {
+                        RealData {
                             value: 2.5,
                             curve: CurveRef::Asset(4),
                         },
                     ),
                     (
                         1,
-                        CurveReal {
+                        RealData {
                             value: 3.5,
                             curve: CurveRef::Embedded(curve(fl, 2)),
                         },
@@ -5066,16 +5094,17 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
             )],
         }),
     );
-    real.builtin_name = 14;
-    real.owned_resources = vec![OwnedCurve {
+    real.builtin_name = TrackBuiltinName(14);
+    let mut owned = curve(fl, 1);
+    owned.name = Some(StringRef(6));
+    real.owned_curves = vec![OwnedCurve {
         type_name: StringRef(12),
-        name: StringRef(6),
-        curve: curve(fl, 1),
+        curve: owned,
     }];
     let colour = plain_track(
         14,
         6,
-        Some(TrackKeyframes::Colour {
+        TrackKind::Colour(CurveKeyframes {
             interpolation: 0,
             keyframes: vec![kf(
                 0.0,
@@ -5083,7 +5112,7 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
                 (false, true),
                 vec![(
                     0,
-                    CurveInt {
+                    IntData {
                         value: 0x00FF00,
                         curve: CurveRef::Asset(-1),
                     },
@@ -5094,72 +5123,83 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
     let audio = plain_track(
         15,
         7,
-        Some(TrackKeyframes::Audio(vec![kf(
+        TrackKind::Audio(kfs(vec![kf(
             0.5,
             1.5,
             (false, false),
-            vec![(0, AudioData { sound: 2, mode: 1 })],
+            vec![(
+                0,
+                AudioData {
+                    resource: 2,
+                    mode: SoundMode(1),
+                },
+            )],
         )])),
     );
     let boolean = plain_track(
         16,
         0,
-        Some(TrackKeyframes::Bool(vec![kf(
+        TrackKind::Bool(kfs(vec![kf(
             0.0,
             1.0,
             (false, false),
-            vec![(0, IntValue(1))],
+            vec![(0, SimpleIntData { value: 1 })],
         )])),
     );
     let string = plain_track(
         17,
         1,
-        Some(TrackKeyframes::String(vec![kf(
+        TrackKind::String(kfs(vec![kf(
             0.0,
             1.0,
             (false, false),
-            vec![(0, StringValue(StringRef(2)))],
+            vec![(
+                0,
+                StringData {
+                    value: Some(StringRef(2)),
+                },
+            )],
         )])),
     );
     let instance = plain_track(
         18,
         2,
-        Some(TrackKeyframes::Instance(vec![kf(
+        TrackKind::Instance(kfs(vec![kf(
             0.0,
             1.0,
             (false, false),
-            vec![(0, ResourceId(9))],
+            vec![(0, ResourceData { resource: 9 })],
         )])),
     );
     let sequence = plain_track(
         19,
         3,
-        Some(TrackKeyframes::Sequence(vec![kf(
+        TrackKind::Sequence(kfs(vec![kf(
             0.0,
             1.0,
             (false, false),
-            vec![(0, ResourceId(-1))],
+            vec![(0, ResourceData { resource: -1 })],
         )])),
     );
     let particle = plain_track(
         20,
         4,
-        Some(TrackKeyframes::Particle(vec![kf(
+        TrackKind::Particle(kfs(vec![kf(
             0.0,
             1.0,
             (false, false),
-            vec![(0, ResourceId(0))],
+            vec![(0, ResourceData { resource: 0 })],
         )])),
     );
     let effect = plain_track(
         21,
         5,
-        Some(TrackKeyframes::Real {
+        TrackKind::AudioEffect(CurveKeyframes {
             interpolation: 0,
             keyframes: vec![],
         }),
     );
-    let clip = plain_track(22, 6, None);
+    let clip = plain_track(22, 6, TrackKind::NoKeyframes);
     let mut tracks = vec![
         group, real, colour, audio, boolean, string, instance, sequence, particle, effect, clip,
     ];
@@ -5167,33 +5207,39 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
         tracks.push(plain_track(
             13,
             7,
-            Some(TrackKeyframes::Text(vec![kf(
+            TrackKind::Text(kfs(vec![kf(
                 0.0,
                 3.0,
                 (false, false),
                 vec![(
                     0,
                     TextData {
-                        text: StringRef(1),
+                        text: Some(StringRef(1)),
                         wrap: true,
                         alignment: 0x0102,
                         font_index: 3,
-                        wrap_mode_and_origin: fl.text24.then_some((1, 4)),
+                        wrap_origin: fl.text24.then_some(TextWrapOrigin {
+                            wrap_mode: TextWrapMode(1),
+                            origin: TextOrigin(4),
+                        }),
                     },
                 )],
             )])),
         ));
     }
     Sequence {
-        name: StringRef(0),
-        playback: PlaybackType::Loop,
+        name: Some(StringRef(0)),
+        playback: PlaybackType::LOOP,
         playback_speed: 25.0,
-        playback_speed_type: AnimSpeedType::FramesPerSecond,
+        playback_speed_type: AnimSpeedType::FRAMES_PER_SECOND,
         length: 24.0,
         origin_x: 10,
         origin_y: -20,
         volume: 1.0,
-        size: fl.size.then_some((640.0, 480.0)),
+        size: fl.size.then_some(SequenceSize {
+            width: 640.0,
+            height: 480.0,
+        }),
         broadcast_messages: vec![kf(
             20.0,
             1.0,
@@ -5201,19 +5247,19 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
             vec![(
                 0,
                 BroadcastMessage {
-                    messages: vec![StringRef(1), StringRef(2)],
+                    messages: vec![Some(StringRef(1)), Some(StringRef(2))],
                 },
             )],
         )],
         tracks,
         function_ids: vec![
-            FunctionId {
+            FunctionIdEntry {
                 id: 1,
-                name: StringRef(2),
+                function_name: Some(StringRef(2)),
             },
-            FunctionId {
+            FunctionIdEntry {
                 id: 2,
-                name: StringRef(3),
+                function_name: Some(StringRef(3)),
             },
         ],
         moments: vec![kf(
@@ -5223,7 +5269,7 @@ fn sample_sequence(fl: SeqFl) -> Sequence {
             vec![(
                 0,
                 Moment {
-                    events: vec![StringRef(4)],
+                    events: vec![Some(StringRef(4))],
                 },
             )],
         )],
@@ -5248,21 +5294,26 @@ fn g_kf<T>(b: B, list: &[Keyframe<T>], val: &dyn Fn(B, &T) -> B) -> B {
     b
 }
 
+/// The address word of an optional string reference.
+fn g_str(l: &Layout, s: Option<StringRef>) -> u32 {
+    s.map_or(0, |s| l.s(s.0 as usize))
+}
+
 /// An animation curve's graph type and channels (UndertaleAnimationCurve.cs:54-60, :164-171,
 /// :266-280): a point is x, value and either four Bezier floats or
 /// one zero word.
 fn g_curve(b: B, l: &Layout, c: &AnimationCurve) -> B {
-    let mut b = b.u32(c.graph_type).u32(c.channels.len() as u32);
+    let mut b = b.u32(c.graph_type.0).u32(c.channels.len() as u32);
     for ch in &c.channels {
         b = b
-            .u32(l.s(ch.name.0 as usize))
-            .u32(ch.curve)
+            .u32(g_str(l, ch.name))
+            .u32(ch.curve.0)
             .u32(ch.iterations)
             .u32(ch.points.len() as u32);
         for p in &ch.points {
             b = b.f32(p.x).f32(p.value);
             b = match p.bezier {
-                Some(h) => b.f32(h[0]).f32(h[1]).f32(h[2]).f32(h[3]),
+                Some(h) => b.f32(h.x0).f32(h.y0).f32(h.x1).f32(h.y1),
                 None => b.u32(0),
             };
         }
@@ -5280,20 +5331,20 @@ fn g_curve_ref(b: B, l: &Layout, c: &CurveRef) -> B {
 fn g_track(b: B, l: &Layout, t: &Track) -> B {
     let mut b = b
         .u32(l.s(t.model_name.0 as usize))
-        .u32(l.s(t.name.0 as usize))
-        .i32(t.builtin_name)
-        .i32(t.traits)
+        .u32(g_str(l, t.name))
+        .i32(t.builtin_name.0)
+        .i32(t.traits.0)
         .u32(t.is_creation_track as u32)
         .i32(t.tags.len() as i32)
-        .i32(t.owned_resources.len() as i32)
+        .i32(t.owned_curves.len() as i32)
         .i32(t.tracks.len() as i32);
     for &tag in &t.tags {
         b = b.i32(tag);
     }
-    for o in &t.owned_resources {
+    for o in &t.owned_curves {
         b = g_curve(
             b.u32(l.s(o.type_name.0 as usize))
-                .u32(l.s(o.name.0 as usize)),
+                .u32(g_str(l, o.curve.name)),
             l,
             &o.curve,
         );
@@ -5301,47 +5352,39 @@ fn g_track(b: B, l: &Layout, t: &Track) -> B {
     for sub in &t.tracks {
         b = g_track(b, l, sub);
     }
-    let res = |b: B, v: &ResourceId| b.i32(v.0);
-    let int = |b: B, v: &IntValue| b.i32(v.0);
-    match &t.keyframes {
-        None => b,
-        Some(TrackKeyframes::Audio(k)) => g_kf(b.align(4), k, &|b, v: &AudioData| {
-            b.i32(v.sound).i32(0).i32(v.mode)
+    let res = |b: B, v: &ResourceData| b.i32(v.resource);
+    let int = |b: B, v: &SimpleIntData| b.i32(v.value);
+    match &t.kind {
+        TrackKind::NoKeyframes => b,
+        TrackKind::Audio(k) => g_kf(b.align(4), &k.keyframes, &|b, v: &AudioData| {
+            b.i32(v.resource).i32(0).i32(v.mode.0)
         }),
-        Some(TrackKeyframes::Instance(k))
-        | Some(TrackKeyframes::Graphic(k))
-        | Some(TrackKeyframes::Sequence(k))
-        | Some(TrackKeyframes::Particle(k)) => g_kf(b.align(4), k, &res),
-        Some(TrackKeyframes::SpriteFrames(k)) | Some(TrackKeyframes::Bool(k)) => {
-            g_kf(b.align(4), k, &int)
-        }
-        Some(TrackKeyframes::String(k)) => g_kf(b.align(4), k, &|b, v: &StringValue| {
-            b.u32(l.s(v.0 .0 as usize))
+        TrackKind::Instance(k)
+        | TrackKind::Graphic(k)
+        | TrackKind::Sequence(k)
+        | TrackKind::Particle(k) => g_kf(b.align(4), &k.keyframes, &res),
+        TrackKind::SpriteFrames(k) | TrackKind::Bool(k) => g_kf(b.align(4), &k.keyframes, &int),
+        TrackKind::String(k) => g_kf(b.align(4), &k.keyframes, &|b, v: &StringData| {
+            b.u32(g_str(l, v.value))
         }),
-        Some(TrackKeyframes::Colour {
-            interpolation,
-            keyframes,
-        }) => g_kf(
-            b.align(4).i32(*interpolation),
-            keyframes,
-            &|b, v: &CurveInt| g_curve_ref(b.i32(v.value), l, &v.curve),
+        TrackKind::Colour(k) => g_kf(
+            b.align(4).i32(k.interpolation),
+            &k.keyframes,
+            &|b, v: &IntData| g_curve_ref(b.i32(v.value), l, &v.curve),
         ),
-        Some(TrackKeyframes::Real {
-            interpolation,
-            keyframes,
-        }) => g_kf(
-            b.align(4).i32(*interpolation),
-            keyframes,
-            &|b, v: &CurveReal| g_curve_ref(b.f32(v.value), l, &v.curve),
+        TrackKind::Real(k) | TrackKind::AudioEffect(k) => g_kf(
+            b.align(4).i32(k.interpolation),
+            &k.keyframes,
+            &|b, v: &RealData| g_curve_ref(b.f32(v.value), l, &v.curve),
         ),
-        Some(TrackKeyframes::Text(k)) => g_kf(b.align(4), k, &|b, v: &TextData| {
+        TrackKind::Text(k) => g_kf(b.align(4), &k.keyframes, &|b, v: &TextData| {
             let b = b
-                .u32(l.s(v.text.0 as usize))
+                .u32(g_str(l, v.text))
                 .u32(v.wrap as u32)
                 .i32(v.alignment)
                 .i32(v.font_index);
-            match v.wrap_mode_and_origin {
-                Some((mode, origin)) => b.i32(mode).i32(origin),
+            match v.wrap_origin {
+                Some(t) => b.i32(t.wrap_mode.0).i32(t.origin.0),
                 None => b,
             }
         }),
@@ -5351,21 +5394,21 @@ fn g_track(b: B, l: &Layout, t: &Track) -> B {
 /// UndertaleSequence.Serialize (UndertaleSequence.cs:108-135).
 fn g_seq(b: B, l: &Layout, s: &Sequence) -> B {
     let mut b = b
-        .u32(l.s(s.name.0 as usize))
-        .u32(s.playback as u32)
+        .u32(g_str(l, s.name))
+        .u32(s.playback.0)
         .f32(s.playback_speed)
-        .u32(s.playback_speed_type as u32)
+        .u32(s.playback_speed_type.0)
         .f32(s.length)
         .i32(s.origin_x)
         .i32(s.origin_y)
         .f32(s.volume);
-    if let Some((w, h)) = s.size {
-        b = b.f32(w).f32(h);
+    if let Some(size) = s.size {
+        b = b.f32(size.width).f32(size.height);
     }
     b = g_kf(b, &s.broadcast_messages, &|b, v: &BroadcastMessage| {
         let mut b = b.u32(v.messages.len() as u32);
         for m in &v.messages {
-            b = b.u32(l.s(m.0 as usize));
+            b = b.u32(g_str(l, *m));
         }
         b
     });
@@ -5375,12 +5418,12 @@ fn g_seq(b: B, l: &Layout, s: &Sequence) -> B {
     }
     b = b.i32(s.function_ids.len() as i32);
     for f in &s.function_ids {
-        b = b.i32(f.id).u32(l.s(f.name.0 as usize));
+        b = b.i32(f.id).u32(g_str(l, f.function_name));
     }
     g_kf(b, &s.moments, &|b, v: &Moment| {
         let mut b = b.u32(v.events.len() as u32);
         for e in &v.events {
-            b = b.u32(l.s(e.0 as usize));
+            b = b.u32(g_str(l, *e));
         }
         b
     })
@@ -5397,7 +5440,7 @@ fn seq_sprite(sprite_version: u32, seq: Sequence) -> SpriteEntry {
             version: sprite_version,
             playback: Some(Playback {
                 speed: 15.0,
-                speed_type: AnimSpeedType::FramesPerSecond,
+                speed_type: AnimSpeedType::FRAMES_PER_SECOND,
             }),
             kind: SpriteKind::Normal(frames(&[Some(0)], &[mask(8, 1)])),
             sequence: Some(seq),
@@ -5435,7 +5478,7 @@ fn seq_sprite_bytes(b: B, l: &Layout, a: &SpriteEntry) -> B {
 fn special_head2(b: B, sp: &SpecialSprite, type_code: u32, seq_at: u32, nine_at: u32) -> B {
     let mut b = b.i32(-1).u32(sp.version).u32(type_code);
     if let Some(p) = &sp.playback {
-        b = b.f32(p.speed).u32(p.speed_type as u32);
+        b = b.f32(p.speed).u32(p.speed_type.0);
         if sp.version >= 2 {
             b = b.u32(seq_at);
             if sp.version >= 3 {
@@ -5447,7 +5490,11 @@ fn special_head2(b: B, sp: &SpecialSprite, type_code: u32, seq_at: u32, nine_at:
 }
 
 fn check_seq_sprite(v: FormatVersion, sprite_version: u32, fl: SeqFl) {
-    let a = seq_sprite(sprite_version, sample_sequence(fl));
+    check_seq_value(v, sprite_version, sample_sequence(fl));
+}
+
+fn check_seq_value(v: FormatVersion, sprite_version: u32, seq: Sequence) {
+    let a = seq_sprite(sprite_version, seq);
     let value = Sprt {
         sprites: vec![Some(a.clone())],
     };
@@ -5474,6 +5521,17 @@ fn sprt_sequence_layout_changes_with_the_version() {
 }
 
 #[test]
+fn sprt_sequence_keeps_values_outside_the_declared_enumerations() {
+    // UndertaleModTool casts the playback type and the speed type to their enums
+    // without validating them (Models/UndertaleSequence.cs:141, :143), so an
+    // undeclared value is data that must survive a round trip, not an error.
+    let mut seq = sample_sequence(SEQ_2023);
+    seq.playback = PlaybackType(7);
+    seq.playback_speed_type = AnimSpeedType(9);
+    check_seq_value(gm((2023, 2, 0, 0)), 3, seq);
+}
+
+#[test]
 fn sprt_sequence_refusals_when_writing() {
     let w = |v: FormatVersion, a: SpriteEntry| {
         let mut w = FormWriter::new(v, 16);
@@ -5495,23 +5553,26 @@ fn sprt_sequence_refusals_when_writing() {
         gm((2023, 2, 0, 0)),
         seq_sprite(3, sample_sequence(SEQ_2024_14)),
     );
-    assert_parse_error(&e, "width and height are stored exactly from 2024.13");
+    assert_parse_error(&e, "sequence width/height (2024.13+)");
     let e = w(
         gm((2024, 14, 0, 0)),
         seq_sprite(3, sample_sequence(SEQ_2023)),
     );
-    assert_parse_error(&e, "width and height are stored exactly from 2024.13");
+    assert_parse_error(&e, "sequence width/height (2024.13+)");
     // Bezier handles belong to 2.3.1.
     let e = w(
         gms2_old((2, 3, 0, 0)),
         seq_sprite(3, sample_sequence(SEQ_2023)),
     );
-    assert_parse_error(&e, "Bezier handles are stored exactly from 2.3.1");
+    assert_parse_error(&e, "curve point Bezier handles (2.3.1+)");
     // Text wrap mode and origin belong to 2024.14.
     let mut seq = sample_sequence(SEQ_2023);
-    seq.size = Some((1.0, 1.0));
+    seq.size = Some(SequenceSize {
+        width: 1.0,
+        height: 1.0,
+    });
     let e = w(gm((2024, 14, 0, 0)), seq_sprite(3, seq));
-    assert_parse_error(&e, "wrap mode and origin are stored exactly from 2024.14");
+    assert_parse_error(&e, "text keyframe wrap mode/origin (2024.14+)");
 }
 
 // --- malformed sequences ------------------------------------------------------
@@ -5530,7 +5591,7 @@ fn raw_seq_error(one: bool, body: impl Fn(B, &Layout) -> B) -> Error {
                     version: 2,
                     playback: Some(Playback {
                         speed: 15.0,
-                        speed_type: AnimSpeedType::FramesPerSecond,
+                        speed_type: AnimSpeedType::FRAMES_PER_SECOND,
                     }),
                     kind: SpriteKind::Normal(frames(&[], &[])),
                     sequence: None,
@@ -5552,9 +5613,6 @@ fn sprt_sequence_refusals_when_parsing() {
     // The word before the sequence must be 1.
     let e = raw_seq_error(false, |b, _| b);
     assert_parse_error(&e, "expected 1");
-    // An unknown playback type.
-    let e = raw_seq_error(true, |b, l| b.u32(l.s(0)).u32(7));
-    assert_parse_error(&e, "unknown sequence playback type 7");
     // A track whose model is GMAssetTrack: UndertaleModTool throws.
     let header = |b: B, l: &Layout| {
         b.u32(l.s(0))
@@ -5675,11 +5733,8 @@ fn sprt_probe_detects_2_3_1_from_curve_points_in_embedded_sequences() {
     let mut seq = sample_sequence(SEQ_2_3_0);
     // Give the first (owned) curve two points so that the word after the first
     // point is the second point's x (1.0).
-    if let Some(Track {
-        owned_resources, ..
-    }) = seq.tracks.get_mut(1)
-    {
-        owned_resources[0].curve.channels[0].points = (0..2)
+    if let Some(Track { owned_curves, .. }) = seq.tracks.get_mut(1) {
+        owned_curves[0].curve.channels[0].points = (0..2)
             .map(|i| CurvePoint {
                 x: 1.0 + i as f32,
                 value: 1.0,
@@ -5702,18 +5757,18 @@ fn sprt_probe_detects_2022_2_from_a_text_track() {
     let text = plain_track(
         13,
         7,
-        Some(TrackKeyframes::Text(vec![kf(
+        TrackKind::Text(kfs(vec![kf(
             0.0,
             3.0,
             (false, false),
             vec![(
                 0,
                 TextData {
-                    text: StringRef(1),
+                    text: Some(StringRef(1)),
                     wrap: false,
                     alignment: 0,
                     font_index: 0,
-                    wrap_mode_and_origin: None,
+                    wrap_origin: None,
                 },
             )],
         )])),
