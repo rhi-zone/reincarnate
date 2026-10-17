@@ -111,7 +111,7 @@ pub(super) fn emit_runtime_imports(
         .collect();
     let systems = collect_runtime_system_names(all_funcs(), engine);
     emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases)?;
-    let calls = collect_call_names_from_funcs(all_funcs(), engine, &func_names);
+    let calls = collect_call_names_from_funcs(all_funcs(), engine, &func_names)?;
     emit_function_imports_with_prefix(&calls, out, ".", runtime_config, module);
     Ok(())
 }
@@ -246,7 +246,7 @@ pub(super) fn collect_call_names_from_funcs<'a>(
     funcs: impl Iterator<Item = &'a Function>,
     engine: EngineKind,
     func_names: &HashMap<FuncId, String>,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, CoreError> {
     let mut used = BTreeSet::new();
     for func in funcs {
         for (_inst_id, inst) in func.insts.iter() {
@@ -256,10 +256,12 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 } => {
                     // Sanitize the raw IR name (e.g. `@@SetStatic@@` → `__SetStatic__`)
                     // so it matches the sanitized names stored in runtime.json.
-                    let fname = func_names.get(callee_fid).map(|s| s.as_str()).unwrap_or("");
-                    if !fname.is_empty() {
-                        used.insert(sanitize_ident(fname));
-                    }
+                    let fname = func_names.get(callee_fid).ok_or_else(|| {
+                        CoreError::Project(format!(
+                            "call to {callee_fid:?}, which has no function name in the module"
+                        ))
+                    })?;
+                    used.insert(sanitize_ident(fname));
                 }
                 Op::SystemCall { system, method, .. } if engine == EngineKind::Twine => {
                     for name in crate::rewrites::twine::rewrite_introduced_calls(system, method) {
@@ -317,7 +319,7 @@ pub(super) fn collect_call_names_from_funcs<'a>(
             }
         }
     }
-    used
+    Ok(used)
 }
 
 /// Emit import statements for runtime-provided free functions.
@@ -430,21 +432,44 @@ pub(super) fn emit_free_function_imports(
 // Intra-module imports (class-to-class references)
 // ---------------------------------------------------------------------------
 
-/// Emit a categorized warning for an unmapped external reference, filtering
-/// out known false positives (private/protected namespace accesses, `fl.*`
-/// authoring library types).
-pub(super) fn warn_unmapped_reference(name: &str) {
-    let (ns, _short) = name.rsplit_once("::").unwrap_or(("", name));
-    // No namespace at all — bare name, not a qualified reference.
-    if ns.is_empty() {
-        return;
+/// The error for a reference that is neither an intra-module class nor a
+/// mapped external import.
+fn unresolved_reference(self_name: &str, name: &str) -> CoreError {
+    CoreError::UnresolvedImport {
+        module: self_name.to_string(),
+        name: name.to_string(),
     }
-    // Private/protected namespace member access (e.g. "classes:Monster::consumables").
-    // These contain a colon within the namespace portion.
-    if ns.contains(':') {
-        return;
+}
+
+/// Look up a class the reference collector already resolved through the registry.
+pub(super) fn registry_entry<'a>(
+    registry: &'a ClassRegistry,
+    self_ts_name: &str,
+    short_name: &str,
+) -> Result<&'a super::ClassEntry, CoreError> {
+    registry.classes.get(short_name).ok_or_else(|| {
+        CoreError::Project(format!(
+            "{self_ts_name}: referenced class '{short_name}' is not in the class registry"
+        ))
+    })
+}
+
+fn invalid_type_id(self_name: &str, id: TypeId) -> CoreError {
+    CoreError::Project(format!(
+        "{self_name}: type reference to {id:?}, which is not in the module type table"
+    ))
+}
+
+/// Whether a `GetField` field name has the shape of a package-qualified class
+/// reference (`pkg.sub::Name`). Bare names and names in a private/protected
+/// namespace (`classes:Monster::consumables`, a colon inside the namespace
+/// part) are member accesses on an instance, never class references, so an
+/// absent registry/import entry for them is the normal case.
+fn is_package_qualified(field: &str) -> bool {
+    match field.rsplit_once("::") {
+        Some((ns, _)) => !ns.is_empty() && !ns.contains(':'),
+        None => false,
     }
-    eprintln!("warning: unmapped external reference: {name}");
 }
 
 /// Collect type names referenced by a class group, split into value and type-only refs.
@@ -464,7 +489,7 @@ pub(super) fn collect_class_references(
     global_names: &HashSet<String>,
     engine: EngineKind,
     self_ts_name: &str,
-) -> RefSets {
+) -> Result<RefSets, CoreError> {
     let module_types = &module.types;
     let self_name = &group.class_def.name;
     let mut refs = RefSets::default();
@@ -477,6 +502,10 @@ pub(super) fn collect_class_references(
                 refs.value_refs.insert(entry.short_name.clone());
             } else if external_imports.contains_key(sc) {
                 refs.ext_value_refs.insert(sc.to_string());
+            } else if short != "Object" {
+                // `extends Object` is omitted from the emitted class (every
+                // class is an Object), so it needs no import.
+                return Err(unresolved_reference(self_name, sc));
             }
         }
     }
@@ -489,6 +518,8 @@ pub(super) fn collect_class_references(
                 refs.value_refs.insert(entry.short_name.clone());
             } else if external_imports.contains_key(iface.as_str()) {
                 refs.ext_value_refs.insert(iface.to_string());
+            } else {
+                return Err(unresolved_reference(self_name, iface));
             }
         }
     }
@@ -504,7 +535,7 @@ pub(super) fn collect_class_references(
             external_imports,
             &mut refs.type_refs,
             &mut refs.ext_type_refs,
-        );
+        )?;
     }
 
     // Static fields — type-only (e.g. `static BEEHONY: Consumable` needs Consumable imported).
@@ -518,7 +549,7 @@ pub(super) fn collect_class_references(
             external_imports,
             &mut refs.type_refs,
             &mut refs.ext_type_refs,
-        );
+        )?;
     }
 
     // Abstract member signatures — type-only.
@@ -534,7 +565,7 @@ pub(super) fn collect_class_references(
             external_imports,
             &mut refs.type_refs,
             &mut refs.ext_type_refs,
-        );
+        )?;
         for param_ty in &m.params {
             collect_type_ref(
                 param_ty,
@@ -545,7 +576,7 @@ pub(super) fn collect_class_references(
                 external_imports,
                 &mut refs.type_refs,
                 &mut refs.ext_type_refs,
-            );
+            )?;
         }
     }
 
@@ -569,10 +600,10 @@ pub(super) fn collect_class_references(
             None,
             Some(&func_names),
             &mut refs,
-        );
+        )?;
     }
 
-    refs
+    Ok(refs)
 }
 
 /// Scan a function's instructions and signature for type references.
@@ -594,7 +625,7 @@ pub(super) fn collect_type_refs_from_function(
     intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
     func_names: Option<&HashMap<FuncId, String>>,
     refs: &mut RefSets,
-) {
+) -> Result<(), CoreError> {
     use reincarnate_core::ir::Constant;
 
     // Return type and param types — type-only.
@@ -607,7 +638,7 @@ pub(super) fn collect_type_refs_from_function(
         external_imports,
         &mut refs.type_refs,
         &mut refs.ext_type_refs,
-    );
+    )?;
     for ty in &func.sig.params {
         collect_type_ref(
             ty,
@@ -618,7 +649,7 @@ pub(super) fn collect_type_refs_from_function(
             external_imports,
             &mut refs.type_refs,
             &mut refs.ext_type_refs,
-        );
+        )?;
     }
 
     // Build ValueId → &str map for const strings (to resolve SystemCall args).
@@ -676,7 +707,7 @@ pub(super) fn collect_type_refs_from_function(
                         external_imports,
                         &mut refs.typecheck_value_refs,
                         &mut refs.ext_value_refs,
-                    );
+                    )?;
                 } else {
                     collect_type_ref(
                         ty,
@@ -687,7 +718,7 @@ pub(super) fn collect_type_refs_from_function(
                         external_imports,
                         &mut refs.value_refs,
                         &mut refs.ext_value_refs,
-                    );
+                    )?;
                 }
             }
             // Alloc is type-only. Cast with Instance/Enum: NullableCoerce needs runtime value, Coerce is type-only.
@@ -701,7 +732,7 @@ pub(super) fn collect_type_refs_from_function(
                     external_imports,
                     &mut refs.type_refs,
                     &mut refs.ext_type_refs,
-                );
+                )?;
             }
             Op::Cast(_, ty, kind) => {
                 let is_struct_or_enum = matches!(ty, Type::Instance(_) | Type::ClassRef(_));
@@ -717,7 +748,7 @@ pub(super) fn collect_type_refs_from_function(
                         external_imports,
                         &mut refs.typecheck_value_refs,
                         &mut refs.ext_value_refs,
-                    );
+                    )?;
                 } else {
                     collect_type_ref(
                         ty,
@@ -728,7 +759,7 @@ pub(super) fn collect_type_refs_from_function(
                         external_imports,
                         &mut refs.type_refs,
                         &mut refs.ext_type_refs,
-                    );
+                    )?;
                 }
             }
             // GetField with a class name → runtime value reference (used with `new`).
@@ -742,14 +773,14 @@ pub(super) fn collect_type_refs_from_function(
                         external_imports,
                         &mut refs.value_refs,
                         &mut refs.ext_value_refs,
-                    );
+                    )?;
                 } else {
                     let short = field.rsplit("::").next().unwrap_or(field);
                     if short != self_name {
                         if external_imports.contains_key(field.as_str()) {
                             refs.ext_value_refs.insert(field.to_string());
-                        } else {
-                            warn_unmapped_reference(field);
+                        } else if is_package_qualified(field) {
+                            return Err(unresolved_reference(self_name, field));
                         }
                     }
                 }
@@ -789,7 +820,7 @@ pub(super) fn collect_type_refs_from_function(
                                 registry,
                                 external_imports,
                                 refs,
-                            );
+                            )?;
                         }
                     }
                     // GameMaker.Global.get/set → globals_used (the GML rewriter turns
@@ -841,7 +872,7 @@ pub(super) fn collect_type_refs_from_function(
                                 registry,
                                 external_imports,
                                 refs,
-                            );
+                            )?;
                         }
                     }
                     EngineKind::GameMaker
@@ -869,7 +900,7 @@ pub(super) fn collect_type_refs_from_function(
                     external_imports,
                     &mut refs.value_refs,
                     &mut refs.ext_value_refs,
-                );
+                )?;
             }
             // GlobalRef to a non-class name — no type reference to collect.
             Op::GlobalRef(_) => {}
@@ -884,7 +915,11 @@ pub(super) fn collect_type_refs_from_function(
                 let fname = func_names
                     .and_then(|m| m.get(callee_fid))
                     .map(|s| s.as_str())
-                    .unwrap_or("");
+                    .ok_or_else(|| {
+                        CoreError::Project(format!(
+                            "{self_name}: call to {callee_fid:?}, which has no function name in the module"
+                        ))
+                    })?;
                 match fname {
                     name if name.starts_with("GameMaker.Instance.")
                         && (name == "GameMaker.Instance.getField"
@@ -908,7 +943,7 @@ pub(super) fn collect_type_refs_from_function(
                                 registry,
                                 external_imports,
                                 refs,
-                            );
+                            )?;
                         }
                     }
                     "GameMaker.Global.get" | "GameMaker.Global.set" if args.len() >= 2 => {
@@ -955,8 +990,9 @@ pub(super) fn collect_type_refs_from_function(
             external_imports,
             &mut refs.type_refs,
             &mut refs.ext_type_refs,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Look up a named type (by string name) and add its import reference.
@@ -972,7 +1008,7 @@ fn collect_named_type_ref(
     external_imports: &BTreeMap<String, ExternalImport>,
     refs: &mut BTreeSet<String>,
     ext_refs: &mut BTreeSet<String>,
-) {
+) -> Result<(), CoreError> {
     let short = name.rsplit("::").next().unwrap_or(name);
     if let Some(entry) = registry.lookup(name) {
         // Skip self-imports: compare ts_names so that two classes with
@@ -985,9 +1021,10 @@ fn collect_named_type_ref(
         if external_imports.contains_key(name) {
             ext_refs.insert(name.to_string());
         } else {
-            warn_unmapped_reference(name);
+            return Err(unresolved_reference(self_name, name));
         }
     }
+    Ok(())
 }
 
 /// If a type references a class in the registry, add its short name.
@@ -1007,39 +1044,41 @@ pub(super) fn collect_type_ref(
     external_imports: &BTreeMap<String, ExternalImport>,
     refs: &mut BTreeSet<String>,
     ext_refs: &mut BTreeSet<String>,
-) {
+) -> Result<(), CoreError> {
     match ty {
         // Instance(id) is the canonical IR form after normalize_struct_types.
         // Look up the name directly without constructing an intermediate Struct.
         Type::Instance(id) => {
-            if let Some(named) = module_types.get(*id) {
-                if let Some(name) = named.name() {
-                    collect_named_type_ref(
-                        name,
-                        self_name,
-                        self_ts_name,
-                        registry,
-                        external_imports,
-                        refs,
-                        ext_refs,
-                    );
-                }
+            let named = module_types
+                .get(*id)
+                .ok_or_else(|| invalid_type_id(self_name, *id))?;
+            if let Some(name) = named.name() {
+                collect_named_type_ref(
+                    name,
+                    self_name,
+                    self_ts_name,
+                    registry,
+                    external_imports,
+                    refs,
+                    ext_refs,
+                )?;
             }
         }
         // ClassRef(id) — the class constructor. Look up the name directly.
         Type::ClassRef(id) => {
-            if let Some(named) = module_types.get(*id) {
-                if let Some(name) = named.name() {
-                    collect_named_type_ref(
-                        name,
-                        self_name,
-                        self_ts_name,
-                        registry,
-                        external_imports,
-                        refs,
-                        ext_refs,
-                    );
-                }
+            let named = module_types
+                .get(*id)
+                .ok_or_else(|| invalid_type_id(self_name, *id))?;
+            if let Some(name) = named.name() {
+                collect_named_type_ref(
+                    name,
+                    self_name,
+                    self_ts_name,
+                    registry,
+                    external_imports,
+                    refs,
+                    ext_refs,
+                )?;
             }
         }
         Type::Array(inner) | Type::Option(inner) => {
@@ -1052,7 +1091,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
         }
         Type::Map(k, v) => {
             collect_type_ref(
@@ -1064,7 +1103,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
             collect_type_ref(
                 v,
                 self_name,
@@ -1074,7 +1113,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
         }
         Type::Tuple(elems) => {
             for elem in elems {
@@ -1087,7 +1126,7 @@ pub(super) fn collect_type_ref(
                     external_imports,
                     refs,
                     ext_refs,
-                );
+                )?;
             }
         }
         Type::Function(sig) => {
@@ -1100,7 +1139,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
             for p in &sig.params {
                 collect_type_ref(
                     p,
@@ -1111,7 +1150,7 @@ pub(super) fn collect_type_ref(
                     external_imports,
                     refs,
                     ext_refs,
-                );
+                )?;
             }
         }
         Type::Coroutine {
@@ -1127,7 +1166,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
             collect_type_ref(
                 return_ty,
                 self_name,
@@ -1137,7 +1176,7 @@ pub(super) fn collect_type_ref(
                 external_imports,
                 refs,
                 ext_refs,
-            );
+            )?;
         }
         Type::Union(types) => {
             for t in types {
@@ -1150,7 +1189,7 @@ pub(super) fn collect_type_ref(
                     external_imports,
                     refs,
                     ext_refs,
-                );
+                )?;
             }
         }
         // Primitive and leaf types — no type references to collect.
@@ -1163,6 +1202,7 @@ pub(super) fn collect_type_ref(
         | Type::InferVar(_)
         | Type::Value => {}
     }
+    Ok(())
 }
 
 /// Collect short names of intra-module classes referenced by a type (for globals).
@@ -1292,21 +1332,30 @@ pub(super) fn emit_external_imports(
     module_exports: &BTreeMap<String, Vec<String>>,
     prefix: &str,
     out: &mut String,
-) {
+) -> Result<(), CoreError> {
     if ext_value_refs.is_empty() && ext_type_refs.is_empty() {
-        return;
+        return Ok(());
     }
     // Group value refs by module_path, resolving qualified → short names.
     // Validate each name against module_exports.
+    let resolve = |name: &String| {
+        external_imports
+            .get(name.as_str())
+            .ok_or_else(|| CoreError::UnresolvedImport {
+                module: "<external imports>".to_string(),
+                name: name.clone(),
+            })
+    };
     let mut val_by_mod: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut val_short_names: HashSet<&str> = HashSet::new();
     for name in ext_value_refs {
-        if let Some(imp) = external_imports.get(name.as_str()) {
-            validate_module_export(&imp.short_name, &imp.module_path, module_exports);
-            val_by_mod
-                .entry(&imp.module_path)
-                .or_default()
-                .push(&imp.short_name);
-        }
+        let imp = resolve(name)?;
+        validate_module_export(&imp.short_name, &imp.module_path, module_exports)?;
+        val_by_mod
+            .entry(&imp.module_path)
+            .or_default()
+            .push(&imp.short_name);
+        val_short_names.insert(imp.short_name.as_str());
     }
     for (module_path, names) in &val_by_mod {
         let _ = writeln!(
@@ -1315,26 +1364,16 @@ pub(super) fn emit_external_imports(
             names.join(", ")
         );
     }
-    // Collect resolved short names from value refs for dedup.
-    let val_short_names: HashSet<&str> = ext_value_refs
-        .iter()
-        .filter_map(|n| {
-            external_imports
-                .get(n.as_str())
-                .map(|i| i.short_name.as_str())
-        })
-        .collect();
     // Type-only imports (not already covered by value imports).
     let mut type_by_mod: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for name in ext_type_refs {
-        if let Some(imp) = external_imports.get(name.as_str()) {
-            if !val_short_names.contains(imp.short_name.as_str()) {
-                validate_module_export(&imp.short_name, &imp.module_path, module_exports);
-                type_by_mod
-                    .entry(&imp.module_path)
-                    .or_default()
-                    .push(&imp.short_name);
-            }
+        let imp = resolve(name)?;
+        if !val_short_names.contains(imp.short_name.as_str()) {
+            validate_module_export(&imp.short_name, &imp.module_path, module_exports)?;
+            type_by_mod
+                .entry(&imp.module_path)
+                .or_default()
+                .push(&imp.short_name);
         }
     }
     for (module_path, names) in &type_by_mod {
@@ -1344,32 +1383,32 @@ pub(super) fn emit_external_imports(
             names.join(", ")
         );
     }
+    Ok(())
 }
 
-/// Warn if a short name is not listed in `module_exports` for the given module path.
+/// Fail if a short name is not listed in `module_exports` for the given module path.
 fn validate_module_export(
     short_name: &str,
     module_path: &str,
     module_exports: &BTreeMap<String, Vec<String>>,
-) {
-    if module_exports.is_empty() {
-        return;
-    }
+) -> Result<(), CoreError> {
     match module_exports.get(module_path) {
         Some(exports) => {
             if !exports.iter().any(|e| e == short_name) {
-                eprintln!(
-                    "warning: '{short_name}' is not exported from runtime module '{module_path}'"
-                );
+                return Err(CoreError::UnresolvedImport {
+                    module: module_path.to_string(),
+                    name: short_name.to_string(),
+                });
             }
         }
         None => {
-            eprintln!(
-                "warning: runtime module '{module_path}' has no declared exports \
+            return Err(CoreError::Project(format!(
+                "runtime module '{module_path}' has no declared exports \
                  (referenced: {short_name})"
-            );
+            )));
         }
     }
+    Ok(())
 }
 
 /// Compute the transitive closure of the value-import graph.
@@ -1426,7 +1465,7 @@ pub(super) fn emit_intra_imports(
     engine: EngineKind,
     self_ts_name: &str,
     out: &mut String,
-) -> HashSet<String> {
+) -> Result<HashMap<String, String>, CoreError> {
     let refs = collect_class_references(
         group,
         module,
@@ -1435,14 +1474,14 @@ pub(super) fn emit_intra_imports(
         global_names,
         engine,
         self_ts_name,
-    );
+    )?;
 
     // Compute late-bound set: typecheck refs whose targets transitively import
     // this class (i.e. adding a static import would create a cycle), and that
     // are NOT also referenced as regular value refs (e.g. `new X()` or `extends X`).
     // Use self_ts_name for cycle detection since transitive_value_imports is keyed
     // by disambiguated TypeScript identifier.
-    let mut late_bound: HashSet<String> = HashSet::new();
+    let mut late_bound: HashMap<String, String> = HashMap::new();
     for name in &refs.typecheck_value_refs {
         if !refs.value_refs.contains(name) {
             // Target T transitively imports self → adding self→T would be circular.
@@ -1450,10 +1489,13 @@ pub(super) fn emit_intra_imports(
                 .get(name.as_str())
                 .is_some_and(|reachable| reachable.contains(self_ts_name));
             if target_imports_self {
-                // Only late-bind if we have a qualified name to resolve at runtime.
-                if short_to_qualified.contains_key(name.as_str()) {
-                    late_bound.insert(name.clone());
-                }
+                // Late-binding resolves the class by qualified name at runtime.
+                let qualified = short_to_qualified.get(name.as_str()).ok_or_else(|| {
+                    CoreError::Project(format!(
+                        "{self_ts_name}: circular type-check reference to '{name}', which has no qualified class name to late-bind"
+                    ))
+                })?;
+                late_bound.insert(name.clone(), qualified.clone());
             }
         }
     }
@@ -1461,7 +1503,7 @@ pub(super) fn emit_intra_imports(
     // Merge non-late-bound typecheck refs back into value_refs for import generation.
     let mut effective_value_refs = refs.value_refs.clone();
     for name in &refs.typecheck_value_refs {
-        if !late_bound.contains(name) {
+        if !late_bound.contains_key(name) {
             effective_value_refs.insert(name.clone());
         }
     }
@@ -1470,7 +1512,7 @@ pub(super) fn emit_intra_imports(
     let has_ext = !refs.ext_value_refs.is_empty() || !refs.ext_type_refs.is_empty();
     let has_globals = !refs.globals_used.is_empty();
     if !has_intra && !has_ext && !has_globals {
-        return late_bound;
+        return Ok(late_bound);
     }
 
     // External runtime imports — grouped by sub-module.
@@ -1484,25 +1526,23 @@ pub(super) fn emit_intra_imports(
             module_exports,
             prefix,
             out,
-        );
+        )?;
     }
 
     // Intra-module value imports.
     for short_name in &effective_value_refs {
-        if let Some(entry) = registry.classes.get(short_name) {
-            let rel = relative_import_path(source_segments, &entry.path_segments);
-            let _ = writeln!(out, "import {{ {short_name} }} from \"{rel}\";");
-        }
+        let entry = registry_entry(registry, self_ts_name, short_name)?;
+        let rel = relative_import_path(source_segments, &entry.path_segments);
+        let _ = writeln!(out, "import {{ {short_name} }} from \"{rel}\";");
     }
     // Intra-module type-only imports (names not already in value_refs).
     for short_name in &refs.type_refs {
         if effective_value_refs.contains(short_name) {
             continue;
         }
-        if let Some(entry) = registry.classes.get(short_name) {
-            let rel = relative_import_path(source_segments, &entry.path_segments);
-            let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
-        }
+        let entry = registry_entry(registry, self_ts_name, short_name)?;
+        let rel = relative_import_path(source_segments, &entry.path_segments);
+        let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
     }
     // Module-level globals.
     if has_globals {
@@ -1527,7 +1567,7 @@ pub(super) fn emit_intra_imports(
         );
     }
     out.push('\n');
-    late_bound
+    Ok(late_bound)
 }
 
 /// Emit IR-level imports (Module.imports).

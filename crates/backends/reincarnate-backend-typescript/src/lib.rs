@@ -61,8 +61,11 @@ impl Backend for TypeScriptBackend {
 
         // Write extracted assets to disk.
         for asset in &input.assets.assets {
-            if asset.data.is_empty() {
-                continue;
+            if asset.data.is_empty() && asset.size != 0 {
+                return Err(CoreError::Project(format!(
+                    "asset `{}` ({} bytes) has no data in memory to write",
+                    asset.id, asset.size
+                )));
             }
             let path = input.output_dir.join(&asset.path);
             if let Some(parent) = path.parent() {

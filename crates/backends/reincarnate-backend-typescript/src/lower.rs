@@ -5,6 +5,7 @@
 //! resolution, SystemCall → native JS constructs, etc.) are handled by a
 //! separate post-lowering rewrite pass (e.g. `rewrites::flash`).
 
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::ast::{AstFunction, Expr, Stmt};
 use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::{CmpKind, Type};
@@ -55,10 +56,10 @@ pub struct LowerCtx {
 // ---------------------------------------------------------------------------
 
 /// Lower an entire function from core AST to JS AST.
-pub fn lower_function(ast: &AstFunction, ctx: &LowerCtx) -> JsFunction {
-    let body = lower_stmts(&ast.body, ctx);
+pub fn lower_function(ast: &AstFunction, ctx: &LowerCtx) -> Result<JsFunction, CoreError> {
+    let body = lower_stmts(&ast.body, ctx)?;
 
-    JsFunction {
+    Ok(JsFunction {
         name: ast.name.clone(),
         params: ast.params.clone(),
         param_defaults: ast.param_defaults.clone(),
@@ -70,20 +71,20 @@ pub fn lower_function(ast: &AstFunction, ctx: &LowerCtx) -> JsFunction {
         has_rest_param: ast.has_rest_param,
         num_capture_params: ast.num_capture_params,
         capture_modes: ast.capture_modes.clone(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Statement lowering
 // ---------------------------------------------------------------------------
 
-fn lower_stmts(stmts: &[Stmt], ctx: &LowerCtx) -> Vec<JsStmt> {
+fn lower_stmts(stmts: &[Stmt], ctx: &LowerCtx) -> Result<Vec<JsStmt>, CoreError> {
     stmts.iter().map(|s| lower_stmt(s, ctx)).collect()
 }
 
 /// Lower a single statement.
-fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
-    match stmt {
+fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> Result<JsStmt, CoreError> {
+    Ok(match stmt {
         Stmt::VarDecl {
             name,
             ty,
@@ -92,30 +93,30 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
         } => JsStmt::VarDecl {
             name: name.clone(),
             ty: ty.clone(),
-            init: init.as_ref().map(|e| lower_expr(e, ctx)),
+            init: init.as_ref().map(|e| lower_expr(e, ctx)).transpose()?,
             mutable: *mutable,
         },
 
         Stmt::Assign { target, value } => JsStmt::Assign {
-            target: lower_expr(target, ctx),
-            value: lower_expr(value, ctx),
+            target: lower_expr(target, ctx)?,
+            value: lower_expr(value, ctx)?,
         },
 
-        Stmt::Expr(expr) => JsStmt::Expr(lower_expr(expr, ctx)),
+        Stmt::Expr(expr) => JsStmt::Expr(lower_expr(expr, ctx)?),
 
         Stmt::If {
             cond,
             then_body,
             else_body,
         } => JsStmt::If {
-            cond: lower_expr(cond, ctx),
-            then_body: lower_stmts(then_body, ctx),
-            else_body: lower_stmts(else_body, ctx),
+            cond: lower_expr(cond, ctx)?,
+            then_body: lower_stmts(then_body, ctx)?,
+            else_body: lower_stmts(else_body, ctx)?,
         },
 
         Stmt::While { cond, body } => JsStmt::While {
-            cond: lower_expr(cond, ctx),
-            body: lower_stmts(body, ctx),
+            cond: lower_expr(cond, ctx)?,
+            body: lower_stmts(body, ctx)?,
         },
 
         Stmt::For {
@@ -124,14 +125,14 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
             update,
             body,
         } => JsStmt::For {
-            init: lower_stmts(init, ctx),
-            cond: lower_expr(cond, ctx),
-            update: lower_stmts(update, ctx),
-            body: lower_stmts(body, ctx),
+            init: lower_stmts(init, ctx)?,
+            cond: lower_expr(cond, ctx)?,
+            update: lower_stmts(update, ctx)?,
+            body: lower_stmts(body, ctx)?,
         },
 
         Stmt::Loop { body } => JsStmt::Loop {
-            body: lower_stmts(body, ctx),
+            body: lower_stmts(body, ctx)?,
         },
 
         Stmt::ForOf {
@@ -144,11 +145,13 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
             binding: binding.clone(),
             declare: *declare,
             binding_ty: binding_ty.clone(),
-            iterable: lower_expr(iterable, ctx),
-            body: lower_stmts(body, ctx),
+            iterable: lower_expr(iterable, ctx)?,
+            body: lower_stmts(body, ctx)?,
         },
 
-        Stmt::Return(expr) => JsStmt::Return(expr.as_ref().map(|e| lower_expr(e, ctx))),
+        Stmt::Return(expr) => {
+            JsStmt::Return(expr.as_ref().map(|e| lower_expr(e, ctx)).transpose()?)
+        }
         Stmt::Break => JsStmt::Break,
         Stmt::Continue => JsStmt::Continue,
         Stmt::LabeledBreak { depth } => JsStmt::LabeledBreak { depth: *depth },
@@ -158,14 +161,14 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
             cases,
             default_body,
         } => JsStmt::Switch {
-            value: lower_expr(value, ctx),
+            value: lower_expr(value, ctx)?,
             cases: cases
                 .iter()
-                .map(|(c, stmts)| (JsExpr::Literal(c.clone()), lower_stmts(stmts, ctx)))
-                .collect(),
-            default_body: lower_stmts(default_body, ctx),
+                .map(|(c, stmts)| Ok((JsExpr::Literal(c.clone()), lower_stmts(stmts, ctx)?)))
+                .collect::<Result<_, CoreError>>()?,
+            default_body: lower_stmts(default_body, ctx)?,
         },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -173,46 +176,46 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> JsStmt {
 // ---------------------------------------------------------------------------
 
 /// Lower a single expression from core AST to JS AST.
-fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
-    match expr {
+fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
+    Ok(match expr {
         Expr::Literal(c) => JsExpr::Literal(c.clone()),
 
         Expr::Var(name) => {
             if let Some(ref self_name) = ctx.self_param_name {
                 if name == self_name {
-                    return JsExpr::This;
+                    return Ok(JsExpr::This);
                 }
             }
             // Class methods carry the runtime as an instance field rather than
             // a JS parameter, so the IR `_rt` value must be lowered as
             // `this._rt` to keep the reference well-formed.
             if ctx.rt_via_this && name == "_rt" {
-                return JsExpr::Field {
+                return Ok(JsExpr::Field {
                     object: Box::new(JsExpr::This),
                     field: "_rt".to_string(),
-                };
+                });
             }
             JsExpr::Var(name.clone())
         }
 
         Expr::Cmp { kind, lhs, rhs } => JsExpr::Cmp {
             kind: *kind,
-            lhs: Box::new(lower_expr(lhs, ctx)),
-            rhs: Box::new(lower_expr(rhs, ctx)),
+            lhs: Box::new(lower_expr(lhs, ctx)?),
+            rhs: Box::new(lower_expr(rhs, ctx)?),
         },
 
-        Expr::Field { object, field } => lower_field(object, field, ctx),
+        Expr::Field { object, field } => lower_field(object, field, ctx)?,
 
         Expr::Index { collection, index } => JsExpr::Index {
-            collection: Box::new(lower_expr(collection, ctx)),
-            index: Box::new(lower_expr(index, ctx)),
+            collection: Box::new(lower_expr(collection, ctx)?),
+            index: Box::new(lower_expr(index, ctx)?),
         },
 
-        Expr::Call { func: fname, args } => lower_call(fname, args, ctx),
+        Expr::Call { func: fname, args } => lower_call(fname, args, ctx)?,
 
         Expr::CallIndirect { callee, args } => JsExpr::Call {
-            callee: Box::new(lower_expr(callee, ctx)),
-            args: lower_exprs(args, ctx),
+            callee: Box::new(lower_expr(callee, ctx)?),
+            args: lower_exprs(args, ctx)?,
         },
 
         Expr::SystemCall {
@@ -222,7 +225,7 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
         } => JsExpr::SystemCall {
             system: system.clone(),
             method: method.clone(),
-            args: lower_exprs(args, ctx),
+            args: lower_exprs(args, ctx)?,
         },
 
         Expr::MethodCall {
@@ -230,8 +233,8 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
             method,
             args,
         } => JsExpr::Call {
-            callee: Box::new(lower_field(receiver, method, ctx)),
-            args: lower_exprs(args, ctx),
+            callee: Box::new(lower_field(receiver, method, ctx)?),
+            args: lower_exprs(args, ctx)?,
         },
 
         Expr::Ternary {
@@ -239,19 +242,19 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
             then_val,
             else_val,
         } => JsExpr::Ternary {
-            cond: Box::new(lower_expr(cond, ctx)),
-            then_val: Box::new(lower_expr(then_val, ctx)),
-            else_val: Box::new(lower_expr(else_val, ctx)),
+            cond: Box::new(lower_expr(cond, ctx)?),
+            then_val: Box::new(lower_expr(then_val, ctx)?),
+            else_val: Box::new(lower_expr(else_val, ctx)?),
         },
 
         Expr::LogicalOr { lhs, rhs } => JsExpr::LogicalOr {
-            lhs: Box::new(lower_expr(lhs, ctx)),
-            rhs: Box::new(lower_expr(rhs, ctx)),
+            lhs: Box::new(lower_expr(lhs, ctx)?),
+            rhs: Box::new(lower_expr(rhs, ctx)?),
         },
 
         Expr::LogicalAnd { lhs, rhs } => JsExpr::LogicalAnd {
-            lhs: Box::new(lower_expr(lhs, ctx)),
-            rhs: Box::new(lower_expr(rhs, ctx)),
+            lhs: Box::new(lower_expr(lhs, ctx)?),
+            rhs: Box::new(lower_expr(rhs, ctx)?),
         },
 
         Expr::Cast {
@@ -259,45 +262,49 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
             ty,
             kind,
         } => JsExpr::Cast {
-            expr: Box::new(lower_expr(inner, ctx)),
+            expr: Box::new(lower_expr(inner, ctx)?),
             ty: ty.clone(),
             kind: *kind,
         },
 
         Expr::TypeCheck { expr: inner, ty } => JsExpr::TypeCheck {
-            expr: Box::new(lower_expr(inner, ctx)),
+            expr: Box::new(lower_expr(inner, ctx)?),
             ty: ty.clone(),
             use_instanceof: false,
         },
 
-        Expr::ArrayInit(elems) => JsExpr::ArrayInit(lower_exprs(elems, ctx)),
+        Expr::ArrayInit(elems) => JsExpr::ArrayInit(lower_exprs(elems, ctx)?),
 
         Expr::StructInit { name: _, fields } => {
             let pairs: Vec<(String, JsExpr)> = fields
                 .iter()
-                .map(|(name, val)| (name.clone(), lower_expr(val, ctx)))
-                .collect();
+                .map(|(name, val)| Ok((name.clone(), lower_expr(val, ctx)?)))
+                .collect::<Result<_, CoreError>>()?;
             JsExpr::ObjectInit(pairs)
         }
 
-        Expr::TupleInit(elems) => JsExpr::TupleInit(lower_exprs(elems, ctx)),
+        Expr::TupleInit(elems) => JsExpr::TupleInit(lower_exprs(elems, ctx)?),
 
         Expr::GlobalRef(name) => JsExpr::Var(name.clone()),
 
         Expr::CoroutineCreate { func: fname, args } => JsExpr::GeneratorCreate {
             func: fname.clone(),
-            args: lower_exprs(args, ctx),
+            args: lower_exprs(args, ctx)?,
         },
 
-        Expr::CoroutineResume(inner) => JsExpr::GeneratorResume(Box::new(lower_expr(inner, ctx))),
+        Expr::CoroutineResume(inner) => JsExpr::GeneratorResume(Box::new(lower_expr(inner, ctx)?)),
 
-        Expr::Yield(v) => JsExpr::Yield(v.as_ref().map(|e| Box::new(lower_expr(e, ctx)))),
+        Expr::Yield(v) => JsExpr::Yield(
+            v.as_ref()
+                .map(|e| lower_expr(e, ctx).map(Box::new))
+                .transpose()?,
+        ),
 
-        Expr::Not(inner) => JsExpr::Not(Box::new(lower_expr(inner, ctx))),
+        Expr::Not(inner) => JsExpr::Not(Box::new(lower_expr(inner, ctx)?)),
 
-        Expr::PostIncrement(inner) => JsExpr::PostIncrement(Box::new(lower_expr(inner, ctx))),
+        Expr::PostIncrement(inner) => JsExpr::PostIncrement(Box::new(lower_expr(inner, ctx)?)),
 
-        Expr::Spread(inner) => JsExpr::Spread(Box::new(lower_expr(inner, ctx))),
+        Expr::Spread(inner) => JsExpr::Spread(Box::new(lower_expr(inner, ctx)?)),
 
         Expr::MakeClosure { func, captures } => {
             // Lower to a SugarCube.Engine.closure syscall with the function name
@@ -308,18 +315,18 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> JsExpr {
             args.push(JsExpr::Literal(
                 reincarnate_core::ir::value::Constant::String(func.clone()),
             ));
-            args.extend(lower_exprs(captures, ctx));
+            args.extend(lower_exprs(captures, ctx)?);
             JsExpr::SystemCall {
                 system: "SugarCube.Engine".to_string(),
                 method: "closure".to_string(),
                 args,
             }
         }
-    }
+    })
 }
 
 /// Lower a slice of expressions.
-fn lower_exprs(exprs: &[Expr], ctx: &LowerCtx) -> Vec<JsExpr> {
+fn lower_exprs(exprs: &[Expr], ctx: &LowerCtx) -> Result<Vec<JsExpr>, CoreError> {
     exprs.iter().map(|e| lower_expr(e, ctx)).collect()
 }
 
@@ -328,17 +335,17 @@ fn lower_exprs(exprs: &[Expr], ctx: &LowerCtx) -> Vec<JsExpr> {
 // ---------------------------------------------------------------------------
 
 /// Lower a field access with `::` namespace stripping (IR convention).
-fn lower_field(object: &Expr, field: &str, ctx: &LowerCtx) -> JsExpr {
+fn lower_field(object: &Expr, field: &str, ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
     let effective = if field.contains("::") {
         field.rsplit("::").next().unwrap_or(field)
     } else {
         field
     };
 
-    JsExpr::Field {
-        object: Box::new(lower_expr(object, ctx)),
+    Ok(JsExpr::Field {
+        object: Box::new(lower_expr(object, ctx)?),
         field: effective.to_string(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -346,48 +353,52 @@ fn lower_field(object: &Expr, field: &str, ctx: &LowerCtx) -> JsExpr {
 // ---------------------------------------------------------------------------
 
 /// Lower a Call expression, handling dotted paths and free function calls.
-fn lower_call(fname: &str, args: &[Expr], ctx: &LowerCtx) -> JsExpr {
+fn lower_call(fname: &str, args: &[Expr], ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
     // Core builtin operator expansion — try direct name dispatch first.
-    if let Some(expr) = lower_builtin_opt(fname, args, ctx) {
-        return expr;
+    if let Some(expr) = lower_builtin_opt(fname, args, ctx)? {
+        return Ok(expr);
     }
 
     // Stateful runtime call — emit as `arg0.fname(rest_args)`.
     // The frontend prepends the runtime handle (`_rt` or `this._rt`) as the
     // first IR argument for these calls; we surface that as the JS receiver.
     if ctx.stateful_names.contains(fname) {
-        let mut lowered_args = lower_exprs(args, ctx);
-        if !lowered_args.is_empty() {
-            let receiver = lowered_args.remove(0);
-            return JsExpr::Call {
-                callee: Box::new(JsExpr::Field {
-                    object: Box::new(receiver),
-                    field: fname.to_string(),
-                }),
-                args: lowered_args,
-            };
+        let mut lowered_args = lower_exprs(args, ctx)?;
+        if lowered_args.is_empty() {
+            return Err(CoreError::Project(format!(
+                "call to stateful runtime function `{fname}` has no runtime-handle argument"
+            )));
         }
+        let receiver = lowered_args.remove(0);
+        return Ok(JsExpr::Call {
+            callee: Box::new(JsExpr::Field {
+                object: Box::new(receiver),
+                field: fname.to_string(),
+            }),
+            args: lowered_args,
+        });
     }
 
     // Dotted name (e.g. Math.max) → global function call.
     if fname.contains('.') {
-        return JsExpr::Call {
+        return Ok(JsExpr::Call {
             callee: Box::new(build_dotted_path(fname)),
-            args: lower_exprs(args, ctx),
-        };
+            args: lower_exprs(args, ctx)?,
+        });
     }
 
     // Free function call.
-    JsExpr::Call {
+    Ok(JsExpr::Call {
         callee: Box::new(JsExpr::Var(fname.to_string())),
-        args: lower_exprs(args, ctx),
-    }
+        args: lower_exprs(args, ctx)?,
+    })
 }
 
 /// Build a JsExpr for a dotted path like `"Math.max"` → `Field(Var("Math"), "max")`.
 fn build_dotted_path(name: &str) -> JsExpr {
     let mut parts = name.split('.');
-    let first = parts.next().unwrap();
+    // `split` always yields at least one item.
+    let first = parts.next().unwrap_or(name);
     let mut expr = JsExpr::Var(first.to_string());
     for part in parts {
         expr = JsExpr::Field {
@@ -402,166 +413,206 @@ fn build_dotted_path(name: &str) -> JsExpr {
 // Builtin operator expansion
 // ---------------------------------------------------------------------------
 
+/// The `i`th argument of builtin `op`; a call with too few arguments is malformed IR.
+fn arg<'a>(op: &str, args: &'a [Expr], i: usize) -> Result<&'a Expr, CoreError> {
+    args.get(i).ok_or_else(|| {
+        CoreError::Project(format!(
+            "builtin `{op}` called with {} argument(s); argument {i} is missing",
+            args.len()
+        ))
+    })
+}
+
 /// Helper: binary op from two args.
-fn bin_op(op: BinOp, args: &[Expr], ctx: &LowerCtx) -> JsExpr {
-    JsExpr::Binary {
+fn bin_op(op_name: &str, op: BinOp, args: &[Expr], ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
+    Ok(JsExpr::Binary {
         op,
-        lhs: Box::new(lower_expr(&args[0], ctx)),
-        rhs: Box::new(lower_expr(&args[1], ctx)),
-    }
+        lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+        rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+    })
 }
 
 /// Helper: unary op from one arg.
-fn unary_op(op: UnaryOp, args: &[Expr], ctx: &LowerCtx) -> JsExpr {
-    JsExpr::Unary {
+fn unary_op(
+    op_name: &str,
+    op: UnaryOp,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<JsExpr, CoreError> {
+    Ok(JsExpr::Unary {
         op,
-        expr: Box::new(lower_expr(&args[0], ctx)),
-    }
+        expr: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+    })
 }
 
 /// Helper: `Math.method(arg0)`.
-fn math_call_1(method: &str, args: &[Expr], ctx: &LowerCtx) -> JsExpr {
-    JsExpr::Call {
+fn math_call_1(
+    op_name: &str,
+    method: &str,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<JsExpr, CoreError> {
+    Ok(JsExpr::Call {
         callee: Box::new(build_dotted_path(&format!("Math.{method}"))),
-        args: vec![lower_expr(&args[0], ctx)],
-    }
+        args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+    })
 }
 
 /// Helper: `Math.method(arg0, arg1)`.
-fn math_call_2(method: &str, args: &[Expr], ctx: &LowerCtx) -> JsExpr {
-    JsExpr::Call {
+fn math_call_2(
+    op_name: &str,
+    method: &str,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<JsExpr, CoreError> {
+    Ok(JsExpr::Call {
         callee: Box::new(build_dotted_path(&format!("Math.{method}"))),
-        args: vec![lower_expr(&args[0], ctx), lower_expr(&args[1], ctx)],
-    }
+        args: vec![
+            lower_expr(arg(op_name, args, 0)?, ctx)?,
+            lower_expr(arg(op_name, args, 1)?, ctx)?,
+        ],
+    })
 }
 
 /// Recursively collect args for chained calls of `func_name`, flattening them
 /// into a single flat argument list.  For example, `max_f64(max_f64(a, b), c)`
 /// becomes `[a, b, c]` so the backend can emit `Math.max(a, b, c)`.
-fn collect_chained_args(func_name: &str, args: &[Expr], ctx: &LowerCtx) -> Vec<JsExpr> {
+fn collect_chained_args(
+    func_name: &str,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<Vec<JsExpr>, CoreError> {
     let mut result = Vec::new();
     for arg in args {
         if let Expr::Call { func, args: inner } = arg {
             if func == func_name {
-                result.extend(collect_chained_args(func_name, inner, ctx));
+                result.extend(collect_chained_args(func_name, inner, ctx)?);
                 continue;
             }
         }
-        result.push(lower_expr(arg, ctx));
+        result.push(lower_expr(arg, ctx)?);
     }
-    result
+    Ok(result)
 }
 
 /// Helper: `receiver.method(call_args...)` where receiver and call_args are
 /// selected from the lowered args by index.
 fn method_call(
+    op_name: &str,
     receiver_idx: usize,
     method: &str,
     arg_indices: &[usize],
     args: &[Expr],
     ctx: &LowerCtx,
-) -> JsExpr {
-    let receiver = lower_expr(&args[receiver_idx], ctx);
+) -> Result<JsExpr, CoreError> {
+    let receiver = lower_expr(arg(op_name, args, receiver_idx)?, ctx)?;
     let call_args: Vec<JsExpr> = arg_indices
         .iter()
-        .map(|&i| lower_expr(&args[i], ctx))
-        .collect();
-    JsExpr::Call {
+        .map(|&i| lower_expr(arg(op_name, args, i)?, ctx))
+        .collect::<Result<_, CoreError>>()?;
+    Ok(JsExpr::Call {
         callee: Box::new(JsExpr::Field {
             object: Box::new(receiver),
             field: method.to_string(),
         }),
         args: call_args,
-    }
+    })
 }
 
 /// Try to expand a core builtin name into the appropriate `JsExpr`.
 /// Returns `None` if the name is not a known core builtin.
-fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsExpr> {
-    match op_name {
+fn lower_builtin_opt(
+    op_name: &str,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<Option<JsExpr>, CoreError> {
+    Ok(match op_name {
         // --- Arithmetic binary ---
-        "add_f64" | "concat_str" => Some(bin_op(BinOp::Add, args, ctx)),
+        "add_f64" | "concat_str" => Some(bin_op(op_name, BinOp::Add, args, ctx)?),
         // Wrapping 32-bit addition: the exact double sum of two int32 values
         // wrapped back to int32 by ToInt32.
         "add_i32" => Some(JsExpr::Binary {
             op: BinOp::BitOr,
-            lhs: Box::new(bin_op(BinOp::Add, args, ctx)),
+            lhs: Box::new(bin_op(op_name, BinOp::Add, args, ctx)?),
             rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(
                 0,
             ))),
         }),
-        "sub_f64" => Some(bin_op(BinOp::Sub, args, ctx)),
-        "mul_f64" => Some(bin_op(BinOp::Mul, args, ctx)),
-        "div_f64" => Some(bin_op(BinOp::Div, args, ctx)),
-        "rem_f64" => Some(bin_op(BinOp::Rem, args, ctx)),
+        "sub_f64" => Some(bin_op(op_name, BinOp::Sub, args, ctx)?),
+        "mul_f64" => Some(bin_op(op_name, BinOp::Mul, args, ctx)?),
+        "div_f64" => Some(bin_op(op_name, BinOp::Div, args, ctx)?),
+        "rem_f64" => Some(bin_op(op_name, BinOp::Rem, args, ctx)?),
 
         // --- Bitwise binary ---
-        "shl_i32" => Some(bin_op(BinOp::Shl, args, ctx)),
-        "shr_i32" => Some(bin_op(BinOp::Shr, args, ctx)),
-        "lshr_i32" => Some(bin_op(BinOp::Ushr, args, ctx)),
-        "bitand_i32" => Some(bin_op(BinOp::BitAnd, args, ctx)),
-        "bitor_i32" => Some(bin_op(BinOp::BitOr, args, ctx)),
-        "bitxor_i32" => Some(bin_op(BinOp::BitXor, args, ctx)),
+        "shl_i32" => Some(bin_op(op_name, BinOp::Shl, args, ctx)?),
+        "shr_i32" => Some(bin_op(op_name, BinOp::Shr, args, ctx)?),
+        "lshr_i32" => Some(bin_op(op_name, BinOp::Ushr, args, ctx)?),
+        "bitand_i32" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
+        "bitor_i32" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
+        "bitxor_i32" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
 
         // --- Unary ops ---
-        "neg_f64" => Some(unary_op(UnaryOp::Neg, args, ctx)),
-        "bitnot_i32" => Some(unary_op(UnaryOp::BitNot, args, ctx)),
+        "neg_f64" => Some(unary_op(op_name, UnaryOp::Neg, args, ctx)?),
+        "bitnot_i32" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),
 
         // --- Boolean NOT ---
-        "not_bool" => Some(JsExpr::Not(Box::new(lower_expr(&args[0], ctx)))),
+        "not_bool" => Some(JsExpr::Not(Box::new(lower_expr(
+            arg(op_name, args, 0)?,
+            ctx,
+        )?))),
 
         // --- Math 1-arg ---
-        "sin_f64" => Some(math_call_1("sin", args, ctx)),
-        "cos_f64" => Some(math_call_1("cos", args, ctx)),
-        "tan_f64" => Some(math_call_1("tan", args, ctx)),
-        "asin_f64" => Some(math_call_1("asin", args, ctx)),
-        "acos_f64" => Some(math_call_1("acos", args, ctx)),
-        "atan_f64" => Some(math_call_1("atan", args, ctx)),
-        "sqrt_f64" => Some(math_call_1("sqrt", args, ctx)),
-        "exp_f64" => Some(math_call_1("exp", args, ctx)),
-        "ln_f64" => Some(math_call_1("log", args, ctx)),
-        "log2_f64" => Some(math_call_1("log2", args, ctx)),
-        "log10_f64" => Some(math_call_1("log10", args, ctx)),
-        "abs_f64" => Some(math_call_1("abs", args, ctx)),
-        "floor_f64" => Some(math_call_1("floor", args, ctx)),
-        "ceil_f64" => Some(math_call_1("ceil", args, ctx)),
-        "trunc_f64" => Some(math_call_1("trunc", args, ctx)),
-        "sign_f64" => Some(math_call_1("sign", args, ctx)),
+        "sin_f64" => Some(math_call_1(op_name, "sin", args, ctx)?),
+        "cos_f64" => Some(math_call_1(op_name, "cos", args, ctx)?),
+        "tan_f64" => Some(math_call_1(op_name, "tan", args, ctx)?),
+        "asin_f64" => Some(math_call_1(op_name, "asin", args, ctx)?),
+        "acos_f64" => Some(math_call_1(op_name, "acos", args, ctx)?),
+        "atan_f64" => Some(math_call_1(op_name, "atan", args, ctx)?),
+        "sqrt_f64" => Some(math_call_1(op_name, "sqrt", args, ctx)?),
+        "exp_f64" => Some(math_call_1(op_name, "exp", args, ctx)?),
+        "ln_f64" => Some(math_call_1(op_name, "log", args, ctx)?),
+        "log2_f64" => Some(math_call_1(op_name, "log2", args, ctx)?),
+        "log10_f64" => Some(math_call_1(op_name, "log10", args, ctx)?),
+        "abs_f64" => Some(math_call_1(op_name, "abs", args, ctx)?),
+        "floor_f64" => Some(math_call_1(op_name, "floor", args, ctx)?),
+        "ceil_f64" => Some(math_call_1(op_name, "ceil", args, ctx)?),
+        "trunc_f64" => Some(math_call_1(op_name, "trunc", args, ctx)?),
+        "sign_f64" => Some(math_call_1(op_name, "sign", args, ctx)?),
 
         // --- Math 2-arg ---
-        "atan2_f64" => Some(math_call_2("atan2", args, ctx)),
-        "pow_f64" => Some(math_call_2("pow", args, ctx)),
-        "hypot_f64" => Some(math_call_2("hypot", args, ctx)),
+        "atan2_f64" => Some(math_call_2(op_name, "atan2", args, ctx)?),
+        "pow_f64" => Some(math_call_2(op_name, "pow", args, ctx)?),
+        "hypot_f64" => Some(math_call_2(op_name, "hypot", args, ctx)?),
         "min_f64" => Some(JsExpr::Call {
             callee: Box::new(build_dotted_path("Math.min")),
-            args: collect_chained_args("min_f64", args, ctx),
+            args: collect_chained_args("min_f64", args, ctx)?,
         }),
         "max_f64" => Some(JsExpr::Call {
             callee: Box::new(build_dotted_path("Math.max")),
-            args: collect_chained_args("max_f64", args, ctx),
+            args: collect_chained_args("max_f64", args, ctx)?,
         }),
 
         // --- String operations ---
-        "string_split_str" => Some(method_call(0, "split", &[1], args, ctx)),
-        "string_join_arr" => Some(method_call(0, "join", &[1], args, ctx)),
-        "string_repeat_str" => Some(method_call(0, "repeat", &[1], args, ctx)),
+        "string_split_str" => Some(method_call(op_name, 0, "split", &[1], args, ctx)?),
+        "string_join_arr" => Some(method_call(op_name, 0, "join", &[1], args, ctx)?),
+        "string_repeat_str" => Some(method_call(op_name, 0, "repeat", &[1], args, ctx)?),
 
         // --- Array operations ---
         "array_length_arr" => Some(JsExpr::Field {
-            object: Box::new(lower_expr(&args[0], ctx)),
+            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
             field: "length".to_string(),
         }),
-        "array_contains_arr" => Some(method_call(0, "includes", &[1], args, ctx)),
+        "array_contains_arr" => Some(method_call(op_name, 0, "includes", &[1], args, ctx)?),
         // array_pop_arr(arr) -> arr.pop()
-        "array_pop_arr" => Some(method_call(0, "pop", &[], args, ctx)),
+        "array_pop_arr" => Some(method_call(op_name, 0, "pop", &[], args, ctx)?),
         // array_delete_arr(arr, index, count) -> arr.splice(index, count)
-        "array_delete_arr" => Some(method_call(0, "splice", &[1, 2], args, ctx)),
+        "array_delete_arr" => Some(method_call(op_name, 0, "splice", &[1, 2], args, ctx)?),
         // array_insert_arr(arr, index, val) -> arr.splice(index, 0, val)
         "array_insert_arr" => {
-            let receiver = lower_expr(&args[0], ctx);
-            let index = lower_expr(&args[1], ctx);
+            let receiver = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let index = lower_expr(arg(op_name, args, 1)?, ctx)?;
             let zero = JsExpr::Literal(reincarnate_core::ir::value::Constant::Float(0.0));
-            let val = lower_expr(&args[2], ctx);
+            let val = lower_expr(arg(op_name, args, 2)?, ctx)?;
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Field {
                     object: Box::new(receiver),
@@ -573,32 +624,32 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // array_resize_arr(arr, newSize) -> arr.length = newSize
         "array_resize_arr" => Some(JsExpr::Assign {
             lhs: Box::new(JsExpr::Field {
-                object: Box::new(lower_expr(&args[0], ctx)),
+                object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
                 field: "length".to_string(),
             }),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
-        "array_get_index_arr" => Some(method_call(0, "indexOf", &[1], args, ctx)),
+        "array_get_index_arr" => Some(method_call(op_name, 0, "indexOf", &[1], args, ctx)?),
         // --- Other ---
         "to_number_unknown" | "to_number_str" => Some(JsExpr::Call {
             callee: Box::new(JsExpr::Var("Number".to_string())),
-            args: vec![lower_expr(&args[0], ctx)],
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
         }),
         "to_string_unknown" => Some(JsExpr::Call {
             callee: Box::new(JsExpr::Var("String".to_string())),
-            args: vec![lower_expr(&args[0], ctx)],
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
         }),
         "to_i32_f64" => Some(JsExpr::Binary {
             op: BinOp::BitOr,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
             rhs: Box::new(JsExpr::Literal(
                 reincarnate_core::ir::value::Constant::Float(0.0),
             )),
         }),
         "to_u32_f64" => Some(JsExpr::Binary {
             op: BinOp::Ushr,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
             rhs: Box::new(JsExpr::Literal(
                 reincarnate_core::ir::value::Constant::Float(0.0),
             )),
@@ -607,8 +658,8 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // variable_struct_exists_rt: (Unknown, String) -> Bool
         // emit as: struct != null && Object.prototype.hasOwnProperty.call(struct, name)
         "variable_struct_exists_rt" => {
-            let s = lower_expr(&args[0], ctx);
-            let name = lower_expr(&args[1], ctx);
+            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
             let not_null = JsExpr::LooseNe {
                 lhs: Box::new(s.clone()),
                 rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
@@ -626,8 +677,8 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // variable_struct_get_rt: (Unknown, String) -> Unknown
         // emit as: struct != null ? struct[name] : undefined
         "variable_struct_get_rt" => {
-            let s = lower_expr(&args[0], ctx);
-            let name = lower_expr(&args[1], ctx);
+            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
             let not_null = JsExpr::LooseNe {
                 lhs: Box::new(s.clone()),
                 rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
@@ -646,7 +697,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // variable_struct_names_count_rt: (Unknown) -> Float64
         // emit as: struct != null ? Object.keys(struct).length : 0
         "variable_struct_names_count_rt" => {
-            let s = lower_expr(&args[0], ctx);
+            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
             let not_null = JsExpr::LooseNe {
                 lhs: Box::new(s.clone()),
                 rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
@@ -671,7 +722,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // variable_struct_get_names_rt: (Unknown) -> Array<String>
         // emit as: struct != null ? Object.keys(struct) : []
         "variable_struct_get_names_rt" => {
-            let s = lower_expr(&args[0], ctx);
+            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
             let not_null = JsExpr::LooseNe {
                 lhs: Box::new(s.clone()),
                 rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Null)),
@@ -690,9 +741,9 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // variable_struct_set_rt: (Unknown, String, Unknown) -> Void
         // emit as: struct[name] = val
         "variable_struct_set_rt" => {
-            let s = lower_expr(&args[0], ctx);
-            let name = lower_expr(&args[1], ctx);
-            let val = lower_expr(&args[2], ctx);
+            let s = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let name = lower_expr(arg(op_name, args, 1)?, ctx)?;
+            let val = lower_expr(arg(op_name, args, 2)?, ctx)?;
             Some(JsExpr::Assign {
                 lhs: Box::new(JsExpr::Index {
                     collection: Box::new(s),
@@ -705,7 +756,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // string_digits_rt(str) -> str.replace(/\D/g, "")
         "string_digits_rt" => Some(JsExpr::Call {
             callee: Box::new(JsExpr::Field {
-                object: Box::new(lower_expr(&args[0], ctx)),
+                object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
                 field: "replace".to_string(),
             }),
             args: vec![
@@ -717,7 +768,7 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // string_letters_rt(str) -> str.replace(/[^a-zA-Z]/g, "")
         "string_letters_rt" => Some(JsExpr::Call {
             callee: Box::new(JsExpr::Field {
-                object: Box::new(lower_expr(&args[0], ctx)),
+                object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
                 field: "replace".to_string(),
             }),
             args: vec![
@@ -729,36 +780,36 @@ fn lower_builtin_opt(op_name: &str, args: &[Expr], ctx: &LowerCtx) -> Option<JsE
         // --- Comparison builtins ---
         "cmp_eq" => Some(JsExpr::Cmp {
             kind: CmpKind::Eq,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         "cmp_ne" => Some(JsExpr::Cmp {
             kind: CmpKind::Ne,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         "cmp_lt" => Some(JsExpr::Cmp {
             kind: CmpKind::Lt,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         "cmp_le" => Some(JsExpr::Cmp {
             kind: CmpKind::Le,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         "cmp_ge" => Some(JsExpr::Cmp {
             kind: CmpKind::Ge,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
         "cmp_gt" => Some(JsExpr::Cmp {
             kind: CmpKind::Gt,
-            lhs: Box::new(lower_expr(&args[0], ctx)),
-            rhs: Box::new(lower_expr(&args[1], ctx)),
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
 
         // --- Not a core builtin ---
         _ => None,
-    }
+    })
 }

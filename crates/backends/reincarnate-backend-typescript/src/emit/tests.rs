@@ -1609,6 +1609,29 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
         fields: vec![],
         visibility: Visibility::Public,
     });
+    // A named superclass other than `Object` must itself be a declared class.
+    if let Some(parent) = super_class.filter(|sc| *sc != "Object") {
+        let parent_type_id = mb.add_struct(StructDef {
+            name: parent.into(),
+            namespace: Vec::new(),
+            fields: vec![],
+            visibility: Visibility::Public,
+        });
+        mb.add_class(ClassDef {
+            name: parent.into(),
+            namespace: Vec::new(),
+            type_id: parent_type_id,
+            methods: vec![],
+            super_class: None,
+            visibility: Visibility::Public,
+            static_fields: vec![],
+            is_interface: false,
+            interfaces: vec![],
+            abstract_members: vec![],
+            is_dynamic: false,
+            zero_initialized: false,
+        });
+    }
     let sig = FunctionSig {
         params: vec![Type::Value],
         return_ty: Type::Void,

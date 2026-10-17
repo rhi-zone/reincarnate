@@ -169,7 +169,7 @@ pub(super) fn emit_function(
         stateful_names: stateful_names.clone(),
         rt_via_this: false,
     };
-    let js_func = crate::lower::lower_function(&ast, &ctx);
+    let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {
         EngineKind::GameMaker => {
             crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, closure_bodies, None)?
@@ -180,7 +180,7 @@ pub(super) fn emit_function(
                 message,
             })?,
         EngineKind::Twine => {
-            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
+            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
         }
     };
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
@@ -224,6 +224,22 @@ pub(super) fn emit_function(
 // Class emission
 // ---------------------------------------------------------------------------
 
+/// The members visible in `qualified`'s parent class. `ClassMeta::build`
+/// computes an entry for every class in the module.
+fn parent_member_set<'a>(
+    class_meta: &'a ClassMeta,
+    qualified: &str,
+) -> Result<&'a HashSet<String>, CoreError> {
+    class_meta
+        .parent_method_name_sets
+        .get(qualified)
+        .ok_or_else(|| {
+            CoreError::Project(format!(
+                "class '{qualified}' has no computed parent member set"
+            ))
+        })
+}
+
 /// Emit a TypeScript class from a `ClassGroup`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_class(
@@ -232,8 +248,7 @@ pub(super) fn emit_class(
     class_names: &HashMap<String, String>,
     class_meta: &ClassMeta,
     mutable_global_names: &HashSet<String>,
-    late_bound: &HashSet<String>,
-    short_to_qualified: &HashMap<String, String>,
+    late_bound: &HashMap<String, String>,
     lowering_config: &LoweringConfig,
     engine: EngineKind,
     debug: &DebugConfig,
@@ -245,14 +260,10 @@ pub(super) fn emit_class(
     // `override_class_name` is set when two classes in the same namespace share
     // the same sanitized name — the second one gets a unique suffix assigned by
     // the caller.
-    let class_name = override_class_name
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            class_names
-                .get(&qualified)
-                .cloned()
-                .unwrap_or_else(|| sanitize_ident(&group.class_def.name))
-        });
+    let class_name = match override_class_name {
+        Some(name) => name.to_string(),
+        None => super::class_ts_name(class_names, &group.class_def)?.clone(),
+    };
     let vis = rewrites::visibility_prefix(group.class_def.visibility);
 
     let extends = match &group.class_def.super_class {
@@ -280,11 +291,7 @@ pub(super) fn emit_class(
     };
     let _ = writeln!(out, "{vis}{abstract_kw}class {class_name}{extends} {{");
     // Hoist parent member set lookup so it's available for field override detection below.
-    let empty_set_early: HashSet<String> = HashSet::new();
-    let parent_method_names_early = class_meta
-        .parent_method_name_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set_early);
+    let parent_method_names_early = parent_member_set(class_meta, &qualified)?;
 
     // Static fields from ClassDef (class-level Slot/Const + promoted instance Consts).
     for f in &group.class_def.static_fields {
@@ -384,11 +391,7 @@ pub(super) fn emit_class(
         MethodKind::Closure => 6,
     });
 
-    let empty_set = HashSet::new();
-    let parent_method_names = class_meta
-        .parent_method_name_sets
-        .get(&qualified)
-        .unwrap_or(&empty_set);
+    let parent_method_names = parent_member_set(class_meta, &qualified)?;
     // Const static fields with scalar defaults: their cinit assignments are redundant
     // (the default already appears on the declaration).  Only filter fields that
     // actually have a default — const fields without defaults (e.g. CockTypesEnum.HUMAN)
@@ -432,7 +435,6 @@ pub(super) fn emit_class(
             &const_instance_fields,
             mutable_global_names,
             late_bound,
-            short_to_qualified,
             &closure_bodies,
             &stateful_names,
             effective_lowering_class_ref,
@@ -539,8 +541,12 @@ pub(super) fn compile_closures(
             stateful_names: crate::lower::collect_stateful_runtime_names(module),
             rt_via_this: false,
         };
-        let js_func = crate::lower::lower_function(&ast, &ctx);
-        result.insert(short, js_func);
+        let js_func = crate::lower::lower_function(&ast, &ctx)?;
+        if result.insert(short.clone(), js_func).is_some() {
+            return Err(CoreError::Project(format!(
+                "two closures share the short name `{short}` (`{name}`); closure bodies are inlined by short name"
+            )));
+        }
     }
     Ok(result)
 }
@@ -557,8 +563,7 @@ fn emit_class_method(
     suppress_super: bool,
     const_instance_fields: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
-    late_bound: &HashSet<String>,
-    short_to_qualified: &HashMap<String, String>,
+    late_bound: &HashMap<String, String>,
     closure_bodies: &HashMap<String, JsFunction>,
     stateful_names: &std::collections::BTreeSet<String>,
     lowering_config: &LoweringConfig,
@@ -612,10 +617,14 @@ fn emit_class_method(
     } else {
         0
     };
-    let self_param_name = if is_cinit {
-        ast.params.get(self_param_idx).map(|(n, _)| n.clone())
-    } else if has_self && ast.params.len() > self_param_idx {
-        Some(ast.params[self_param_idx].0.clone())
+    let self_param_name = if is_cinit || has_self {
+        let (name, _) = ast.params.get(self_param_idx).ok_or_else(|| {
+            CoreError::Project(format!(
+                "`{func_name}` is a {:?} method but declares no self parameter",
+                func.method_kind
+            ))
+        })?;
+        Some(name.clone())
     } else {
         None
     };
@@ -626,7 +635,7 @@ fn emit_class_method(
         // Class methods access the runtime via `this._rt`, not a JS parameter.
         rt_via_this: true,
     };
-    let js_func = crate::lower::lower_function(&ast, &ctx);
+    let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {
         EngineKind::GameMaker => crate::rewrites::gamemaker::rewrite_gamemaker_function(
             js_func,
@@ -642,11 +651,11 @@ fn emit_class_method(
             )?
         }
         EngineKind::Twine => {
-            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)
+            crate::rewrites::twine::rewrite_twine_function(js_func, closure_bodies)?
         }
     };
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
-    rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound, short_to_qualified);
+    rewrites::rewrite_late_bound_types(&mut js_func.body, late_bound);
     // Filter cinit: remove assignments that duplicate static readonly field defaults,
     // and skip emitting entirely if the body is empty after filtering.
     if is_cinit {

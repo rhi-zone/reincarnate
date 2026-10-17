@@ -397,11 +397,12 @@ fn rewrite_expr(
                     // literals (TODO.md item 8), and substituting
                     // `new GMLObject()` would drop the constructor and its
                     // arguments.
-                    panic!(
+                    return Err(CoreError::Project(
                         "@@NewGMLObject@@ with no resolved constructor reference \
                          (anonymous GMS2.3+ struct literal): the frontend must \
                          thread the constructor FuncId through (TODO.md item 8)"
-                    );
+                            .into(),
+                    ));
                 }
                 // @@Global@@() → _rt.global  (or this._rt.global in class context)
                 "@@Global@@" if args.is_empty() => {
@@ -428,6 +429,9 @@ fn rewrite_expr(
                         };
                         return Ok(());
                     }
+                    return Err(CoreError::Project(
+                        "event_inherited() outside an event handler has no event to inherit".into(),
+                    ));
                 }
                 // array_length(arr) → arr.length
                 "array_length" if args.len() == 1 => {
@@ -686,8 +690,8 @@ fn try_rewrite_system_call(
     args: &mut Vec<JsExpr>,
     closure_bodies: &HashMap<String, JsFunction>,
     event_name: Option<&str>,
-) -> Option<JsExpr> {
-    match (system, method) {
+) -> Result<Option<JsExpr>, CoreError> {
+    Ok(match (system, method) {
         // SugarCube.Engine.closure(name[, cap0, cap1, ...]) → arrow function or IIFE
         //
         // This is the IR encoding emitted by lower.rs for Op::MakeClosure.
@@ -695,23 +699,27 @@ fn try_rewrite_system_call(
         // the capture case produces ((cap0, ...) => (_self) => body)(cap_val0, ...).
         ("SugarCube.Engine", "closure") if !args.is_empty() => {
             let JsExpr::Literal(Constant::String(ref name)) = args[0] else {
-                return None;
+                return Err(CoreError::Project(
+                    "closure reference whose first operand is not a string literal".into(),
+                ));
             };
             let short_name = name.rsplit("::").next().unwrap_or(name.as_str());
-            let closure_func = closure_bodies.get(short_name).cloned()?;
+            let closure_func = closure_bodies.get(short_name).cloned().ok_or_else(|| {
+                CoreError::Project(format!("closure `{name}` has no compiled body to inline"))
+            })?;
             let n_cap = closure_func.num_capture_params;
             let n_total = closure_func.params.len();
             let n_reg = n_total.saturating_sub(n_cap);
             if n_cap == 0 || args.len() == 1 {
                 // No captures: plain arrow function.
-                return Some(JsExpr::ArrowFunction {
+                return Ok(Some(JsExpr::ArrowFunction {
                     params: closure_func.params,
                     return_ty: closure_func.return_ty,
                     body: closure_func.body,
                     has_rest_param: closure_func.has_rest_param,
                     cast_as: None,
                     infer_param_types: false,
-                });
+                }));
             }
 
             // Check if all captures are ByRef (future: GML ByRef capture
@@ -732,14 +740,14 @@ fn try_rewrite_system_call(
                 let mut all_params = closure_func.params;
                 all_params.truncate(n_reg);
                 args.drain(1..);
-                return Some(JsExpr::ArrowFunction {
+                return Ok(Some(JsExpr::ArrowFunction {
                     params: all_params,
                     return_ty: closure_func.return_ty,
                     body: closure_func.body,
                     has_rest_param: closure_func.has_rest_param,
                     cast_as: None,
                     infer_param_types: false,
-                });
+                }));
             }
 
             // IIFE for ByValue captures: ((cap0, ...) => (_self) => body)(cap_val0, ...)
@@ -787,8 +795,8 @@ fn try_rewrite_system_call(
         // At this point the closure arg has already been rewritten (children-first)
         // from SugarCube.Engine.closure(...) → ArrowFunction.
         ("GameMaker.Instance", "withInstances") if args.len() == 2 => {
-            let callback = take_arg(args, "GameMaker.Instance.withInstances");
-            let target = take_arg(args, "GameMaker.Instance.withInstances");
+            let callback = take_arg(args, "GameMaker.Instance.withInstances")?;
+            let target = take_arg(args, "GameMaker.Instance.withInstances")?;
             Some(rt_call(
                 "withInstances",
                 vec![target, callback],
@@ -799,8 +807,8 @@ fn try_rewrite_system_call(
         // Constant-key sets are intercepted at statement level (→ global.name = val).
         // This handles the expression-position fallback and dynamic keys.
         ("GameMaker.Global", "set") if args.len() == 2 => {
-            let val = take_arg(args, "GameMaker.Global.set");
-            let name = take_arg(args, "GameMaker.Global.set");
+            let val = take_arg(args, "GameMaker.Global.set")?;
+            let name = take_arg(args, "GameMaker.Global.set")?;
             Some(rt_call(
                 "variable_global_set",
                 vec![name, val],
@@ -810,7 +818,7 @@ fn try_rewrite_system_call(
         // GameMaker.Global.get(name) → global.name (constant key)
         // or variable_global_get(name) (dynamic key fallback)
         ("GameMaker.Global", "get") if args.len() == 1 => {
-            let name = take_arg(args, "GameMaker.Global.get");
+            let name = take_arg(args, "GameMaker.Global.get")?;
             if let JsExpr::Literal(Constant::String(field_name)) = name {
                 Some(JsExpr::Field {
                     object: Box::new(rt_field("global", event_name.is_some())),
@@ -829,7 +837,7 @@ fn try_rewrite_system_call(
         // `other` is a stateful field on the runtime (set by withInstances), not
         // a local param — it must be reached through the runtime handle.
         ("GameMaker.Instance", "getOther") if args.len() == 1 => {
-            let field = take_arg(args, "GameMaker.Instance.getOther");
+            let field = take_arg(args, "GameMaker.Instance.getOther")?;
             Some(JsExpr::Index {
                 collection: Box::new(rt_field("other", event_name.is_some())),
                 index: Box::new(field),
@@ -837,8 +845,8 @@ fn try_rewrite_system_call(
         }
         // GameMaker.Instance.setOther(field, val) → _rt.setOtherField(_rt.other, field, val)
         ("GameMaker.Instance", "setOther") if args.len() == 2 => {
-            let val = take_arg(args, "GameMaker.Instance.setOther");
-            let field = take_arg(args, "GameMaker.Instance.setOther");
+            let val = take_arg(args, "GameMaker.Instance.setOther")?;
+            let field = take_arg(args, "GameMaker.Instance.setOther")?;
             Some(rt_call(
                 "setOtherField",
                 vec![rt_field("other", event_name.is_some()), field, val],
@@ -847,13 +855,13 @@ fn try_rewrite_system_call(
         }
         // GameMaker.Instance.getAll(field) → _rt.getAllField(field)
         ("GameMaker.Instance", "getAll") if args.len() == 1 => {
-            let field = take_arg(args, "GameMaker.Instance.getAll");
+            let field = take_arg(args, "GameMaker.Instance.getAll")?;
             Some(rt_call("getAllField", vec![field], event_name.is_some()))
         }
         // GameMaker.Instance.setAll(field, val) → _rt.setAllField(field, val)
         ("GameMaker.Instance", "setAll") if args.len() == 2 => {
-            let val = take_arg(args, "GameMaker.Instance.setAll");
-            let field = take_arg(args, "GameMaker.Instance.setAll");
+            let val = take_arg(args, "GameMaker.Instance.setAll")?;
+            let field = take_arg(args, "GameMaker.Instance.setAll")?;
             Some(rt_call(
                 "setAllField",
                 vec![field, val],
@@ -861,7 +869,7 @@ fn try_rewrite_system_call(
             ))
         }
         _ => None,
-    }
+    })
 }
 
 /// Dispatch a GameMaker SystemCall: instance-target accesses first (these can
@@ -876,13 +884,7 @@ fn rewrite_system_call(
     if let Some(e) = try_rewrite_instance_target_call(system, method, args, event_name)? {
         return Ok(Some(e));
     }
-    Ok(try_rewrite_system_call(
-        system,
-        method,
-        args,
-        closure_bodies,
-        event_name,
-    ))
+    try_rewrite_system_call(system, method, args, closure_bodies, event_name)
 }
 
 /// Rewrite `GameMaker.Instance` getOn/setOn/getField/setField, whose first
@@ -910,8 +912,8 @@ fn try_rewrite_instance_target_call(
         // getOn(objName, field) → ObjName.instances[0]!.field
         // getOn(objId,   field) → getInstanceField(objId, field)
         ("GameMaker.Instance", "getOn") if args.len() == 2 => {
-            let field = take_arg(args, "GameMaker.Instance.getOn");
-            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
+            let field = take_arg(args, "GameMaker.Instance.getOn")?;
+            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn")?);
             match get_instances_0(&obj_id) {
                 Some(base) => named_field(base, field),
                 None => rt_call(
@@ -924,9 +926,9 @@ fn try_rewrite_instance_target_call(
         // getOn(objName, field, index) → ObjName.instances[0]!.field[index]
         // getOn(objId,   field, index) → getInstanceField(objId, field)[index]
         ("GameMaker.Instance", "getOn") if args.len() == 3 => {
-            let index = take_arg(args, "GameMaker.Instance.getOn");
-            let field = take_arg(args, "GameMaker.Instance.getOn");
-            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn"));
+            let index = take_arg(args, "GameMaker.Instance.getOn")?;
+            let field = take_arg(args, "GameMaker.Instance.getOn")?;
+            let obj_id = strip_int_coerce(take_arg(args, "GameMaker.Instance.getOn")?);
             let base = match get_instances_0(&obj_id) {
                 Some(base) => named_field(base, field),
                 None => rt_call(
@@ -943,20 +945,20 @@ fn try_rewrite_instance_target_call(
         // setOn(objId, field, val) → setInstanceField(objId, field, val)
         // Named object+field case is handled at statement level (→ assignment).
         ("GameMaker.Instance", "setOn") if args.len() == 3 => {
-            let val = take_arg(args, "GameMaker.Instance.setOn");
-            let field = take_arg(args, "GameMaker.Instance.setOn");
+            let val = take_arg(args, "GameMaker.Instance.setOn")?;
+            let field = take_arg(args, "GameMaker.Instance.setOn")?;
             let obj_id =
-                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")))?;
+                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")?))?;
             rt_call("setInstanceField", vec![obj_id, field, val], in_class)
         }
         // setOn(objId, field, index, val) → setInstanceFieldIndex(objId, field, index, val)
         // Named object+field case is handled at statement level (→ indexed assignment).
         ("GameMaker.Instance", "setOn") if args.len() == 4 => {
-            let val = take_arg(args, "GameMaker.Instance.setOn");
-            let index = take_arg(args, "GameMaker.Instance.setOn");
-            let field = take_arg(args, "GameMaker.Instance.setOn");
+            let val = take_arg(args, "GameMaker.Instance.setOn")?;
+            let index = take_arg(args, "GameMaker.Instance.setOn")?;
+            let field = take_arg(args, "GameMaker.Instance.setOn")?;
             let obj_id =
-                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")))?;
+                resolve_instance_target(strip_int_coerce(take_arg(args, "GameMaker.Instance.setOn")?))?;
             rt_call(
                 "setInstanceFieldIndex",
                 vec![obj_id, field, index, val],
@@ -965,21 +967,21 @@ fn try_rewrite_instance_target_call(
         }
         // getField(target, field) → getInstanceField(target, field)
         ("GameMaker.Instance", "getField") if args.len() == 2 => {
-            let field = take_arg(args, "GameMaker.Instance.getField");
+            let field = take_arg(args, "GameMaker.Instance.getField")?;
             let target = resolve_instance_target(strip_int_coerce(take_arg(
                 args,
                 "GameMaker.Instance.getField",
-            )))?;
+            )?))?;
             rt_call("getInstanceField", vec![target, field], in_class)
         }
         // setField(target, field, val) → setInstanceField(target, field, val)
         ("GameMaker.Instance", "setField") if args.len() == 3 => {
-            let val = take_arg(args, "GameMaker.Instance.setField");
-            let field = take_arg(args, "GameMaker.Instance.setField");
+            let val = take_arg(args, "GameMaker.Instance.setField")?;
+            let field = take_arg(args, "GameMaker.Instance.setField")?;
             let target = resolve_instance_target(strip_int_coerce(take_arg(
                 args,
                 "GameMaker.Instance.setField",
-            )))?;
+            )?))?;
             rt_call("setInstanceField", vec![target, field, val], in_class)
         }
         _ => return Ok(None),
@@ -1004,14 +1006,22 @@ pub(crate) fn collect_gamemaker_instance_refs(
     registry: &ClassRegistry,
     external_imports: &BTreeMap<String, ExternalImport>,
     refs: &mut RefSets,
-) {
+) -> Result<(), CoreError> {
     if let Some(&obj_name) = args.first().and_then(|v| const_strings.get(v)) {
         if let Some(entry) = registry.lookup(obj_name) {
             if entry.short_name != self_ts_name {
                 refs.value_refs.insert(entry.short_name.clone());
             }
-        } else if obj_name != self_name && external_imports.contains_key(obj_name) {
+        } else if obj_name == self_name {
+            // Self reference: no import.
+        } else if external_imports.contains_key(obj_name) {
             refs.ext_value_refs.insert(obj_name.to_string());
+        } else {
+            return Err(CoreError::UnresolvedImport {
+                module: self_name.to_string(),
+                name: obj_name.to_string(),
+            });
         }
     }
+    Ok(())
 }

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use crate::js_ast::{JsExpr, JsFunction};
 use crate::rewrites::take_arg;
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::value::Constant;
 
 /// Returns the bare function/namespace names that a `Harlowe.Engine` rewrite
@@ -33,26 +34,26 @@ pub(super) fn try_rewrite(
     method: &str,
     args: &mut Vec<JsExpr>,
     closures: &HashMap<String, JsFunction>,
-) -> Option<JsExpr> {
+) -> Result<Option<JsExpr>, CoreError> {
     match method {
-        "not" => try_rewrite_not(args),
+        "not" => try_rewrite_not(args).map(Some),
         "math" => try_rewrite_math(args),
-        "color_op" => try_rewrite_color_op(args),
-        "collection_op" => try_rewrite_collection_op(args, closures),
-        "str_op" => try_rewrite_str_op(args),
-        _ => None,
+        "color_op" => Ok(try_rewrite_color_op(args)),
+        "collection_op" => Ok(try_rewrite_collection_op(args, closures)),
+        "str_op" => Ok(try_rewrite_str_op(args)),
+        _ => Ok(None),
     }
 }
 
 /// `not(x)` → `!x`
-fn try_rewrite_not(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
+fn try_rewrite_not(args: &mut Vec<JsExpr>) -> Result<JsExpr, CoreError> {
     if args.len() != 1 {
-        panic!(
+        return Err(CoreError::Project(format!(
             "Harlowe.Engine.not: expected exactly 1 argument, got {}",
             args.len()
-        );
+        )));
     }
-    Some(JsExpr::Not(Box::new(take_arg(args, "Harlowe.Engine.not"))))
+    Ok(JsExpr::Not(Box::new(take_arg(args, "Harlowe.Engine.not")?)))
 }
 
 /// Extract the first argument as a string literal, returning the string
@@ -83,26 +84,30 @@ fn math_call(method: &str, args: Vec<JsExpr>) -> JsExpr {
 }
 
 /// `math("round", x)` → `Math.round(x)`, etc.
-fn try_rewrite_math(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
-    let name = extract_dispatch_name(args)?;
+fn try_rewrite_math(args: &mut Vec<JsExpr>) -> Result<Option<JsExpr>, CoreError> {
+    let Some(name) = extract_dispatch_name(args) else {
+        return Ok(None);
+    };
     let remaining = std::mem::take(args);
 
     match name.as_str() {
         // Single-arg Math methods
         "round" | "floor" | "ceil" | "abs" | "sqrt" | "sin" | "cos" | "tan" | "log" | "log10"
-        | "log2" | "exp" | "sign" | "trunc" => Some(math_call(&name, remaining)),
+        | "log2" | "exp" | "sign" | "trunc" => Ok(Some(math_call(&name, remaining))),
         // Two-arg: Math.pow(a, b)
-        "pow" => Some(math_call("pow", remaining)),
+        "pow" => Ok(Some(math_call("pow", remaining))),
         // Variadic: Math.min(...) / Math.max(...)
-        "min" | "max" => Some(math_call(&name, remaining)),
+        "min" | "max" => Ok(Some(math_call(&name, remaining))),
         // clamp(x, lo, hi) → Math.min(Math.max(x, lo), hi)
         "clamp" if remaining.len() == 3 => {
             let mut it = remaining.into_iter();
-            let x = it.next().unwrap();
-            let lo = it.next().unwrap();
-            let hi = it.next().unwrap();
+            let (Some(x), Some(lo), Some(hi)) = (it.next(), it.next(), it.next()) else {
+                return Err(CoreError::Project(
+                    "Harlowe.Engine.math clamp: three arguments vanished".into(),
+                ));
+            };
             let inner = math_call("max", vec![x, lo]);
-            Some(math_call("min", vec![inner, hi]))
+            Ok(Some(math_call("min", vec![inner, hi])))
         }
         // lerp → leave as SystemCall (can't inline without duplicating `a`).
         // clamp with a wrong argument count is left to the runtime `math()`.
@@ -112,9 +117,11 @@ fn try_rewrite_math(args: &mut Vec<JsExpr>) -> Option<JsExpr> {
             let mut restored = vec![JsExpr::Literal(Constant::String(name))];
             restored.extend(remaining);
             *args = restored;
-            None
+            Ok(None)
         }
-        other => panic!("Harlowe.Engine.math: unhandled math function `{other}`"),
+        other => Err(CoreError::Project(format!(
+            "Harlowe.Engine.math: unhandled math function `{other}`"
+        ))),
     }
 }
 
@@ -326,7 +333,8 @@ mod tests {
     #[test]
     fn rewrite_not() {
         let expr = engine_call("not", vec![var("x")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Not(inner) => {
                 assert!(matches!(inner.as_ref(), JsExpr::Var(n) if n == "x"));
@@ -338,7 +346,8 @@ mod tests {
     #[test]
     fn rewrite_math_round() {
         let expr = engine_call("math", vec![str_lit("round"), var("x")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -358,7 +367,8 @@ mod tests {
     #[test]
     fn rewrite_math_min() {
         let expr = engine_call("math", vec![str_lit("min"), var("a"), var("b")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -380,7 +390,8 @@ mod tests {
             "math",
             vec![str_lit("clamp"), var("x"), var("lo"), var("hi")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         // clamp(x, lo, hi) → Math.min(Math.max(x, lo), hi)
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
@@ -409,7 +420,8 @@ mod tests {
     #[test]
     fn rewrite_math_lerp_passthrough() {
         let expr = engine_call("math", vec![str_lit("lerp"), var("a"), var("b"), var("t")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         // lerp should NOT be rewritten — stays as SystemCall
         match extract_expr(&func) {
             JsExpr::SystemCall { system, method, .. } => {
@@ -421,10 +433,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "unhandled math function")]
     fn unknown_math_is_a_hard_error() {
         let expr = engine_call("math", vec![str_lit("??"), var("x")]);
-        super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let err =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap_err();
+        assert!(
+            err.to_string().contains("unhandled math function"),
+            "unexpected error: {err}"
+        );
     }
 
     // --- Phase 2: color_op ---
@@ -435,7 +451,8 @@ mod tests {
             "color_op",
             vec![str_lit("rgb"), var("r"), var("g"), var("b")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -456,7 +473,8 @@ mod tests {
     #[test]
     fn rewrite_collection_op_sorted() {
         let expr = engine_call("collection_op", vec![str_lit("sorted"), var("a"), var("b")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -487,7 +505,8 @@ mod tests {
             "collection_op",
             vec![str_lit("sorted"), arrow, var("a"), var("b")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -511,7 +530,8 @@ mod tests {
             "collection_op",
             vec![str_lit("sorted"), var("a"), var("b"), var("c")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -534,7 +554,8 @@ mod tests {
             "collection_op",
             vec![str_lit("somepass"), var("pred"), var("a")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -553,7 +574,8 @@ mod tests {
     #[test]
     fn rewrite_math_trunc() {
         let expr = engine_call("math", vec![str_lit("trunc"), var("x")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 match callee.as_ref() {
@@ -593,35 +615,40 @@ mod tests {
     #[test]
     fn rewrite_str_op_upperfirst() {
         let expr = engine_call("str_op", vec![str_lit("upperfirst"), var("s")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         assert_stringops_call(&func, "upperfirst", 1);
     }
 
     #[test]
     fn rewrite_str_op_trimmed() {
         let expr = engine_call("str_op", vec![str_lit("trimmed"), var("s")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         assert_stringops_call(&func, "trimmed", 1);
     }
 
     #[test]
     fn rewrite_str_op_str_reversed() {
         let expr = engine_call("str_op", vec![str_lit("strreversed"), var("s")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         assert_stringops_call(&func, "strReversed", 1);
     }
 
     #[test]
     fn rewrite_str_op_string_reversed_alias() {
         let expr = engine_call("str_op", vec![str_lit("stringreversed"), var("s")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         assert_stringops_call(&func, "strReversed", 1);
     }
 
     #[test]
     fn rewrite_str_op_digit_format() {
         let expr = engine_call("str_op", vec![str_lit("digitformat"), var("fmt"), var("n")]);
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         assert_stringops_call(&func, "digitFormat", 2);
     }
 
@@ -666,7 +693,7 @@ mod tests {
             "collection_op",
             vec![str_lit("find"), var(pred_name), var("arr")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &closures);
+        let func = super::super::rewrite_twine_function(func_with_expr(expr), &closures).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { callee, args } => {
                 // Callee is Collections.find
@@ -710,7 +737,8 @@ mod tests {
             "collection_op",
             vec![str_lit("find"), var("myPred"), var("arr")],
         );
-        let func = super::super::rewrite_twine_function(func_with_expr(expr), &no_closures());
+        let func =
+            super::super::rewrite_twine_function(func_with_expr(expr), &no_closures()).unwrap();
         match extract_expr(&func) {
             JsExpr::Call { args, .. } => {
                 assert!(matches!(&args[0], JsExpr::Var(n) if n == "myPred"));

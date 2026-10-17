@@ -9,7 +9,7 @@ use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{EntryPoint, FuncId, MethodKind, Module, Visibility};
 use reincarnate_core::project::{AssetCatalog, AssetKind, PersistenceConfig, RuntimeConfig};
 
-use crate::emit::{build_class_names, qualified_class_name, sanitize_ident};
+use crate::emit::{build_class_names, class_ts_name, sanitize_ident};
 
 /// Write all scaffold files into `output_dir`.
 pub fn emit_scaffold(
@@ -21,9 +21,9 @@ pub fn emit_scaffold(
     favicon: Option<&str>,
 ) -> Result<(), CoreError> {
     let html = if is_twine(modules) {
-        generate_twine_index_html(modules, assets, favicon)
+        generate_twine_index_html(modules, assets, favicon)?
     } else {
-        generate_index_html(modules, favicon)
+        generate_index_html(modules, favicon)?
     };
     fs::write(output_dir.join("index.html"), html)?;
     fs::write(output_dir.join("tsconfig.json"), TSCONFIG)?;
@@ -33,7 +33,7 @@ pub fn emit_scaffold(
     )?;
     fs::write(
         output_dir.join("package.json"),
-        generate_package_json(runtime_config),
+        generate_package_json(runtime_config)?,
     )?;
     Ok(())
 }
@@ -43,17 +43,23 @@ fn is_twine(modules: &[Module]) -> bool {
     modules.iter().any(|m| !m.passage_names.is_empty())
 }
 
-fn generate_index_html(modules: &[Module], favicon: Option<&str>) -> String {
-    let title = modules
+/// The page title: the name of the first module. A project with no module has
+/// nothing to scaffold.
+fn page_title(modules: &[Module]) -> Result<&str, CoreError> {
+    modules
         .first()
         .map(|m| m.name.as_str())
-        .unwrap_or("Reincarnate App");
+        .ok_or_else(|| CoreError::Project("cannot scaffold a project with no modules".into()))
+}
+
+fn generate_index_html(modules: &[Module], favicon: Option<&str>) -> Result<String, CoreError> {
+    let title = page_title(modules)?;
 
     let favicon_link = favicon
         .map(|f| format!("  <link rel=\"icon\" href=\"./{f}\">\n"))
         .unwrap_or_default();
 
-    format!(
+    Ok(format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -80,18 +86,15 @@ fn generate_index_html(modules: &[Module], favicon: Option<&str>) -> String {
 </body>
 </html>
 "#
-    )
+    ))
 }
 
 fn generate_twine_index_html(
     modules: &[Module],
     assets: &AssetCatalog,
     favicon: Option<&str>,
-) -> String {
-    let title = modules
-        .first()
-        .map(|m| m.name.as_str())
-        .unwrap_or("Reincarnate App");
+) -> Result<String, CoreError> {
+    let title = page_title(modules)?;
 
     // Detect Harlowe by presence of format CSS asset (SugarCube has none)
     let is_harlowe = assets
@@ -105,13 +108,13 @@ fn generate_twine_index_html(
         let _ = writeln!(style_links, "  <link rel=\"icon\" href=\"./{f}\">");
     }
     for asset in &assets.assets {
-        if asset.kind == AssetKind::Stylesheet && !asset.data.is_empty() {
+        if asset.kind == AssetKind::Stylesheet {
             let path = asset.path.display();
             let _ = writeln!(style_links, "  <link rel=\"stylesheet\" href=\"./{path}\">");
         }
     }
 
-    if is_harlowe {
+    Ok(if is_harlowe {
         // Harlowe: minimal reset, format CSS handles all styling via <tw-story>
         format!(
             r#"<!DOCTYPE html>
@@ -191,7 +194,7 @@ fn generate_twine_index_html(
 </html>
 "#
         )
-    }
+    })
 }
 
 /// Build passage map entries: `"Name": func_name` for each passage.
@@ -401,7 +404,7 @@ struct PackageScripts {
 }
 
 /// Generate `package.json` from runtime config dependencies.
-fn generate_package_json(runtime_config: Option<&RuntimeConfig>) -> String {
+fn generate_package_json(runtime_config: Option<&RuntimeConfig>) -> Result<String, CoreError> {
     let dependencies = runtime_config
         .map(|c| c.scaffold.dependencies.clone())
         .unwrap_or_default();
@@ -433,9 +436,10 @@ fn generate_package_json(runtime_config: Option<&RuntimeConfig>) -> String {
         peer_dependencies: BTreeMap::new(),
     };
 
-    let mut json = serde_json::to_string_pretty(&pkg).unwrap();
+    let mut json = serde_json::to_string_pretty(&pkg)
+        .map_err(|e| CoreError::Project(format!("cannot serialize package.json: {e}")))?;
     json.push('\n');
-    json
+    Ok(json)
 }
 
 /// Generate `main.ts` — imports all modules and calls the entry point in a
@@ -461,33 +465,8 @@ fn generate_main(
     // Collect imports for all modules.
     let mut class_names: Vec<String> = Vec::new();
     for module in modules {
-        emit_module_imports(module, &mut out);
-        // Collect all public class names for the {classes} placeholder.
-        // Use the same collision-resolution logic as emit_class_file: when two
-        // classes in the same namespace share the same sanitized name they both
-        // map to the same qualified_class_name key, so the map only stores one
-        // entry.  Track seen ts_names and apply a numeric suffix (_2, _3, …)
-        // for subsequent collisions, mirroring the file-name dedup in the emitter.
-        let class_name_map = build_class_names(module);
-        let mut seen_ts_names: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for class in &module.classes {
-            if class.visibility == Visibility::Public {
-                let qualified = qualified_class_name(class);
-                let base_ts = class_name_map
-                    .get(&qualified)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_ident(&class.name));
-                let count = seen_ts_names.entry(base_ts.clone()).or_insert(0);
-                *count += 1;
-                let ts_name = if *count > 1 {
-                    format!("{base_ts}_{count}")
-                } else {
-                    base_ts
-                };
-                class_names.push(ts_name);
-            }
-        }
+        emit_module_imports(module, &mut out)?;
+        class_names.extend(public_class_ts_names(module)?);
     }
 
     out.push('\n');
@@ -509,9 +488,12 @@ fn generate_main(
         } else {
             String::new()
         };
-        let persistence_json = persistence
-            .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "{}".into()))
-            .unwrap_or_else(|| "undefined".into());
+        let persistence_json = match persistence {
+            Some(p) => serde_json::to_string(p).map_err(|e| {
+                CoreError::Project(format!("cannot serialize persistence config: {e}"))
+            })?,
+            None => "undefined".to_string(),
+        };
         let storylet_conditions = build_storylet_conditions(modules);
         let expanded = entry
             .replace("{classes}", &class_list)
@@ -537,7 +519,7 @@ fn generate_main(
 }
 
 /// Emit import statements for a single module.
-fn emit_module_imports(module: &Module, out: &mut String) {
+fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreError> {
     // Runtime stubs (registered via Module::register_runtime) are IR-only entries
     // — they are never emitted as TypeScript declarations and must not appear in
     // import lists.
@@ -558,7 +540,7 @@ fn emit_module_imports(module: &Module, out: &mut String) {
             .map(|(_, f)| f)
             .collect();
         if public_funcs.is_empty() {
-            return;
+            return Ok(());
         }
         let sanitized: Vec<String> = public_funcs
             .iter()
@@ -572,30 +554,7 @@ fn emit_module_imports(module: &Module, out: &mut String) {
         );
     } else {
         // Class-based module — import from barrel file.
-        // Apply the same collision-resolution logic as the emitter: when two
-        // classes share the same qualified_class_name (same namespace + sanitized
-        // name), the second one gets a numeric suffix (_2, _3, …).
-        let class_name_map = build_class_names(module);
-        let mut imports = Vec::new();
-        let mut seen_ts_names: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for class in &module.classes {
-            if class.visibility == Visibility::Public {
-                let qualified = qualified_class_name(class);
-                let base_ts = class_name_map
-                    .get(&qualified)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_ident(&class.name));
-                let count = seen_ts_names.entry(base_ts.clone()).or_insert(0);
-                *count += 1;
-                let ts_name = if *count > 1 {
-                    format!("{base_ts}_{count}")
-                } else {
-                    base_ts
-                };
-                imports.push(ts_name);
-            }
-        }
+        let mut imports = public_class_ts_names(module)?;
         // Also import free (non-class) public functions.
         let class_methods: std::collections::HashSet<_> = module
             .classes
@@ -620,6 +579,31 @@ fn emit_module_imports(module: &Module, out: &mut String) {
             );
         }
     }
+    Ok(())
+}
+
+/// The TypeScript identifiers of a module's public classes, as exported by the
+/// module's barrel file. Classes that share a qualified name get a numeric
+/// suffix (`_2`, `_3`, …) after the first, mirroring the file-name dedup in
+/// `emit_class_file`.
+fn public_class_ts_names(module: &Module) -> Result<Vec<String>, CoreError> {
+    let class_names = build_class_names(module);
+    let mut seen_ts_names: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut names = Vec::new();
+    for class in &module.classes {
+        if class.visibility == Visibility::Public {
+            let base_ts = class_ts_name(&class_names, class)?;
+            let count = seen_ts_names.entry(base_ts.clone()).or_insert(0);
+            *count += 1;
+            names.push(if *count > 1 {
+                format!("{base_ts}_{count}")
+            } else {
+                base_ts.clone()
+            });
+        }
+    }
+    Ok(names)
 }
 
 /// Build entry-point code from module metadata (entry_point).
@@ -870,7 +854,7 @@ mod tests {
         let mb = ModuleBuilder::new("my_game");
         let module = mb.build();
 
-        let html = generate_index_html(&[module], None);
+        let html = generate_index_html(&[module], None).unwrap();
         assert!(html.contains("reincarnate-canvas"));
         assert!(html.contains("<title>my_game</title>"));
         assert!(html.contains("dist/bundle.js"));
@@ -882,7 +866,7 @@ mod tests {
         let mb = ModuleBuilder::new("my_game");
         let module = mb.build();
 
-        let html = generate_index_html(&[module], Some("favicon.png"));
+        let html = generate_index_html(&[module], Some("favicon.png")).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"./favicon.png\">"));
     }
 }

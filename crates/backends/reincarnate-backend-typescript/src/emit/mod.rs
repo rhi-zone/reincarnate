@@ -30,7 +30,7 @@ use imports::{
     collect_global_type_imports, collect_runtime_system_names, collect_type_refs_from_function,
     compute_transitive_value_imports, emit_external_imports, emit_free_function_imports,
     emit_function_imports_with_prefix, emit_imports, emit_intra_imports, emit_runtime_imports,
-    emit_runtime_imports_for, relative_import_path, strip_unused_namespace_imports,
+    emit_runtime_imports_for, registry_entry, relative_import_path, strip_unused_namespace_imports,
 };
 use rewrites::visibility_prefix;
 use sanitize::{rename_colliding_free_funcs, rename_shadowing_locals};
@@ -169,7 +169,7 @@ pub fn emit_module_to_string(
     let type_defs = runtime_config
         .map(|c| &c.type_definitions)
         .unwrap_or(&empty_type_defs);
-    let class_meta = ClassMeta::build(module, type_defs);
+    let class_meta = ClassMeta::build(module, type_defs)?;
 
     let engine = detect_engine(runtime_config);
     let mut stateful_system_aliases = BTreeMap::new();
@@ -220,8 +220,7 @@ pub fn emit_module_to_string(
         )?;
     } else {
         // Single-file mode: no circular imports (all classes in one scope).
-        let no_late_bound = HashSet::new();
-        let no_short_to_qualified = HashMap::new();
+        let no_late_bound = HashMap::new();
         let (class_groups, free_funcs) = group_by_class(module)?;
         let no_sys_aliases = BTreeMap::new();
         for group in &class_groups {
@@ -232,7 +231,6 @@ pub fn emit_module_to_string(
                 &class_meta,
                 &no_mutable_globals,
                 &no_late_bound,
-                &no_short_to_qualified,
                 lowering_config,
                 engine,
                 debug,
@@ -293,16 +291,16 @@ impl ClassRegistry {
     ///
     /// `class_names` is the output of [`build_class_names`] — it maps qualified
     /// class names to their (possibly disambiguated) TypeScript identifiers.
-    fn from_module(module: &Module, class_names: &HashMap<String, String>) -> Self {
+    fn from_module(
+        module: &Module,
+        class_names: &HashMap<String, String>,
+    ) -> Result<Self, CoreError> {
         let mut classes = HashMap::new();
         for class in &module.classes {
             let base_short = sanitize_ident(&class.name);
             let qualified = qualified_class_name(class);
             // Use the disambiguated TypeScript identifier as the short_name.
-            let ts_name = class_names
-                .get(&qualified)
-                .cloned()
-                .unwrap_or_else(|| base_short.clone());
+            let ts_name = class_ts_name(class_names, class)?.clone();
 
             // Path segments use the BASE file-system name (not the TS identifier),
             // since the file on disk is still named after the original short name.
@@ -333,7 +331,7 @@ impl ClassRegistry {
                 path_segments: segments,
             });
         }
-        Self { classes }
+        Ok(Self { classes })
     }
 
     pub(crate) fn lookup(&self, name: &str) -> Option<&ClassEntry> {
@@ -388,6 +386,23 @@ pub(crate) fn build_class_names(module: &Module) -> HashMap<String, String> {
             (qualified_class_name(c), ts_name)
         })
         .collect()
+}
+
+/// The TypeScript identifier of a module class. `build_class_names` covers every
+/// class in the module, so a missing entry means `class_names` was built from a
+/// different module.
+pub(crate) fn class_ts_name<'a>(
+    class_names: &'a HashMap<String, String>,
+    class: &ClassDef,
+) -> Result<&'a String, CoreError> {
+    class_names
+        .get(&qualified_class_name(class))
+        .ok_or_else(|| {
+            CoreError::Project(format!(
+                "class '{}' has no TypeScript name",
+                qualified_class_name(class)
+            ))
+        })
 }
 
 pub(crate) fn qualified_class_name(class: &ClassDef) -> String {
@@ -567,11 +582,10 @@ fn emit_globals_file(
         }
     }
     for short_name in &type_imports {
-        if let Some(entry) = registry.classes.get(short_name) {
-            let rel = format!("./{}", entry.path_segments.join("/"));
-            let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
-            any_import = true;
-        }
+        let entry = registry_entry(registry, "_globals", short_name)?;
+        let rel = format!("./{}", entry.path_segments.join("/"));
+        let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
+        any_import = true;
     }
     if any_import {
         out.push('\n');
@@ -618,14 +632,10 @@ fn collect_transitive_imports(
     class_names: &HashMap<String, String>,
     global_names: &HashSet<String>,
     engine: EngineKind,
-) -> HashMap<String, HashSet<String>> {
+) -> Result<HashMap<String, HashSet<String>>, CoreError> {
     let mut direct_value_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
     for group in class_groups {
-        let qualified = qualified_class_name(&group.class_def);
-        let ts_name = class_names
-            .get(&qualified)
-            .cloned()
-            .unwrap_or_else(|| sanitize_ident(&group.class_def.name));
+        let ts_name = class_ts_name(class_names, &group.class_def)?.clone();
         let refs = collect_class_references(
             group,
             module,
@@ -634,10 +644,10 @@ fn collect_transitive_imports(
             global_names,
             engine,
             &ts_name,
-        );
+        )?;
         direct_value_imports.insert(ts_name, refs.value_refs);
     }
-    compute_transitive_value_imports(&direct_value_imports)
+    Ok(compute_transitive_value_imports(&direct_value_imports))
 }
 
 /// Emit a single class file (and optional companion `_traits.ts` file).
@@ -688,11 +698,7 @@ fn emit_class_file(
     let ts_name_override: Option<String>;
     if collision_n > 1 {
         // Derive the ts_name from class_names (same qualified key, first one wins).
-        let qualified = qualified_class_name(class_def);
-        let base_ts = class_names
-            .get(&qualified)
-            .cloned()
-            .unwrap_or_else(|| short_name.clone());
+        let base_ts = class_ts_name(class_names, class_def)?;
         let unique_suffix = format!("{base_ts}_{collision_n}");
         if let Some(last) = segments.last_mut() {
             *last = format!("{last}_{collision_n}");
@@ -728,7 +734,7 @@ fn emit_class_file(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(class_funcs(), engine, &func_names_class);
+    let calls = collect_call_names_from_funcs(class_funcs(), engine, &func_names_class)?;
     let func_prefix = "../".repeat(depth + 1);
     let func_prefix = func_prefix.trim_end_matches('/');
     // Game-defined scripts shadow runtime functions with the same name.
@@ -791,7 +797,6 @@ fn emit_class_file(
         );
         out.push('\n');
     }
-    let qualified = qualified_class_name(&group.class_def);
     // Compute the disambiguated TypeScript identifier for self (used by
     // emit_intra_imports to avoid false self-import matches when two classes
     // share the same raw GML name).
@@ -799,10 +804,7 @@ fn emit_class_file(
     let self_ts_name = if let Some(ov) = ts_name_override.as_deref() {
         ov
     } else {
-        self_ts_name_owned = class_names
-            .get(&qualified)
-            .cloned()
-            .unwrap_or_else(|| short_name.clone());
+        self_ts_name_owned = class_ts_name(class_names, &group.class_def)?.clone();
         &self_ts_name_owned
     };
     let late_bound = emit_intra_imports(
@@ -819,7 +821,7 @@ fn emit_class_file(
         engine,
         self_ts_name,
         &mut out,
-    );
+    )?;
 
     emit_class(
         group,
@@ -828,7 +830,6 @@ fn emit_class_file(
         class_meta,
         mutable_global_names,
         &late_bound,
-        short_to_qualified,
         lowering_config,
         engine,
         debug,
@@ -838,7 +839,10 @@ fn emit_class_file(
 
     strip_unused_namespace_imports(&mut out);
     // File name: use the last segment of `segments` (may have a collision suffix).
-    let file_name = segments.last().map(|s| s.as_str()).unwrap_or(&short_name);
+    // `segments` always ends with the class's own file-name segment.
+    let file_name = segments
+        .last()
+        .ok_or_else(|| CoreError::Project(format!("class '{short_name}' has no path segments")))?;
     let path = file_dir.join(format!("{file_name}.ts"));
     fs::write(&path, &out).map_err(CoreError::Io)?;
 
@@ -899,7 +903,7 @@ fn emit_runtime_functions_file(
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
     let rt_fn_iter = || runtime_fids.iter().map(|&fid| &module.functions[fid]);
-    let calls = collect_call_names_from_funcs(rt_fn_iter(), engine, &func_names_rt);
+    let calls = collect_call_names_from_funcs(rt_fn_iter(), engine, &func_names_rt)?;
 
     // Functions in `_runtime.ts` that call other functions also in `_runtime.ts`
     // don't need imports — they're in the same file. Only functions calling
@@ -976,7 +980,7 @@ fn emit_free_functions_file(
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let calls = collect_call_names_from_funcs(free_fn_iter(), engine, &func_names_free);
+    let calls = collect_call_names_from_funcs(free_fn_iter(), engine, &func_names_free)?;
     // Game-defined free functions shadow runtime functions with the same name.
     // Only pass runtime calls (names not defined in this file) to the prefix emitter.
     let free_runtime_calls: BTreeSet<String> = calls
@@ -1056,7 +1060,7 @@ fn emit_free_functions_file(
             None,
             Some(&free_fid_names),
             &mut refs,
-        );
+        )?;
     }
     emit_external_imports(
         &refs.ext_value_refs,
@@ -1065,24 +1069,22 @@ fn emit_free_functions_file(
         module_exports,
         "..",
         &mut out,
-    );
+    )?;
 
     // Intra-module class imports for free functions.
     let init_segments = vec!["_init".to_string()];
     for short_name in &refs.value_refs {
-        if let Some(entry) = registry.classes.get(short_name) {
-            let rel = relative_import_path(&init_segments, &entry.path_segments);
-            let _ = writeln!(out, "import {{ {short_name} }} from \"{rel}\";");
-        }
+        let entry = registry_entry(registry, "_init", short_name)?;
+        let rel = relative_import_path(&init_segments, &entry.path_segments);
+        let _ = writeln!(out, "import {{ {short_name} }} from \"{rel}\";");
     }
     for short_name in &refs.type_refs {
         if refs.value_refs.contains(short_name) {
             continue;
         }
-        if let Some(entry) = registry.classes.get(short_name) {
-            let rel = relative_import_path(&init_segments, &entry.path_segments);
-            let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
-        }
+        let entry = registry_entry(registry, "_init", short_name)?;
+        let rel = relative_import_path(&init_segments, &entry.path_segments);
+        let _ = writeln!(out, "import type {{ {short_name} }} from \"{rel}\";");
     }
 
     // Globals imports for free functions.
@@ -1166,7 +1168,7 @@ pub fn emit_module_to_dir(
 
     let (class_groups, free_funcs) = group_by_class(module)?;
     let class_names = build_class_names(module);
-    let registry = ClassRegistry::from_module(module, &class_names);
+    let registry = ClassRegistry::from_module(module, &class_names)?;
     let empty_type_defs = BTreeMap::new();
     let type_defs = runtime_config
         .map(|c| &c.type_definitions)
@@ -1175,7 +1177,7 @@ pub fn emit_module_to_dir(
     let module_exports = runtime_config
         .map(|c| &c.module_exports)
         .unwrap_or(&empty_mod_exports);
-    let class_meta = ClassMeta::build(module, type_defs);
+    let class_meta = ClassMeta::build(module, type_defs)?;
     let global_names: HashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
     let mutable_global_names: HashSet<String> = module
         .globals
@@ -1204,7 +1206,7 @@ pub fn emit_module_to_dir(
         .map(|(name, &fid)| (fid, name.clone()))
         .collect();
     let imported_names =
-        collect_call_names_from_funcs(module.functions.values(), engine, &func_names_global);
+        collect_call_names_from_funcs(module.functions.values(), engine, &func_names_global)?;
     rename_shadowing_locals(module, &imported_names);
 
     // Rebuild free_func_names after potential renames.
@@ -1243,7 +1245,7 @@ pub fn emit_module_to_dir(
         &class_names,
         &global_names,
         engine,
-    );
+    )?;
 
     // Emit one .ts file per class.
     let mut seen_paths: HashMap<String, usize> = HashMap::new();
