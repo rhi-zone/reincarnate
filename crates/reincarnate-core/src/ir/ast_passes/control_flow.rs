@@ -5,7 +5,7 @@ use super::super::ast::{Expr, Stmt};
 use super::super::inst::CmpKind;
 use super::super::ty::Type;
 use super::super::value::Constant;
-use super::recurse_into_stmt;
+use super::{expr_has_side_effects, recurse_into_stmt};
 
 // ---------------------------------------------------------------------------
 // Lower synthetic output SystemCalls to native AST nodes
@@ -218,6 +218,16 @@ fn match_ternary(cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Option<
     };
 
     if then_target != else_target {
+        return None;
+    }
+
+    // `T = c ? a : b` evaluates T's subexpressions and c in an order the
+    // if/else form does not (target-language dependent). Only rewrite when
+    // that order cannot matter: a plain variable target, or a side-effect-free
+    // target and condition.
+    if !matches!(then_target, Expr::Var(_))
+        && (expr_has_side_effects(then_target) || expr_has_side_effects(cond))
+    {
         return None;
     }
 
@@ -622,6 +632,17 @@ fn try_rewrite_foreach(stmt: &Stmt, iterator_system: &str) -> Option<Stmt> {
         args: vec![obj_expr.clone()],
     };
 
+    // Statements before the hasNext2 call run at the top of every iteration.
+    // Only uninitialized declarations are supported there; they are kept at
+    // the top of the for-of body. Anything else blocks the rewrite.
+    let prefix = &loop_body[..hn2_idx];
+    if !prefix
+        .iter()
+        .all(|s| matches!(s, Stmt::VarDecl { init: None, .. }))
+    {
+        return None;
+    }
+
     let mut new_body: Vec<Stmt> = remaining.to_vec();
     let (binding, declare) = extract_binding_and_replace(
         &mut new_body,
@@ -631,12 +652,14 @@ fn try_rewrite_foreach(stmt: &Stmt, iterator_system: &str) -> Option<Stmt> {
         iterator_system,
     )?;
 
+    let mut body = prefix.to_vec();
+    body.extend(new_body);
     Some(Stmt::ForOf {
         binding,
         declare,
         binding_ty: Some(Type::Value),
         iterable,
-        body: new_body,
+        body,
     })
 }
 
@@ -998,6 +1021,42 @@ mod tests {
 
     fn str_lit(s: &str) -> Expr {
         Expr::Literal(Constant::String(s.to_string()))
+    }
+
+    fn call(name: &str) -> Expr {
+        Expr::Call {
+            func: name.to_string(),
+            args: vec![],
+        }
+    }
+
+    /// A non-variable target with a side-effecting index or condition is
+    /// not rewritten (evaluation order of target vs condition would change).
+    #[test]
+    fn ternary_no_rewrite_effectful_complex_target() {
+        let target = Expr::Index {
+            collection: Box::new(var("a")),
+            index: Box::new(call("g")),
+        };
+        let mut body = vec![Stmt::If {
+            cond: var("c"),
+            then_body: vec![assign(target.clone(), int(1))],
+            else_body: vec![assign(target, int(2))],
+        }];
+        rewrite_ternary(&mut body);
+        assert!(matches!(body[0], Stmt::If { .. }));
+
+        let target = Expr::Field {
+            object: Box::new(var("o")),
+            field: "f".to_string(),
+        };
+        let mut body = vec![Stmt::If {
+            cond: call("f"),
+            then_body: vec![assign(target.clone(), int(1))],
+            else_body: vec![assign(target, int(2))],
+        }];
+        rewrite_ternary(&mut body);
+        assert!(matches!(body[0], Stmt::If { .. }));
     }
 
     #[test]

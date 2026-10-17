@@ -1375,15 +1375,13 @@ fn switch_se_inline_flushed_to_outer_scope() {
         debug_body(&ast.body)
     );
 
-    // Key invariant: "foo_call" must not appear as an undeclared Var reference
-    // inside any case body.  There are two valid post-AST-pass shapes:
+    // Key invariant: `foo()` runs before the switch on every path, so it must
+    // stay declared in the outer scope (`const foo_call = foo()`), with the
+    // case body referencing Var("foo_call").
     //
-    //  (a) `foo()` was inlined at the use site by fold_single_use_consts
-    //      -> no Var("foo_call") anywhere                  (after fix + fold)
-    //  (b) Var("foo_call") exists in a case body AND a VarDecl for it
-    //      exists in the outer scope                       (after fix, no fold)
-    //
-    //  The bug (before fix) produces:
+    //  Wrong shapes:
+    //  (a) `foo()` inlined into the case body by fold_single_use_consts — the
+    //      call becomes conditional on the switch value.
     //  (c) Var("foo_call") inside a case body with NO outer-scope VarDecl
     //      — the declaration was materialised inside case0's scope, then
     //      stripped as dead (0 uses in case0) leaving an undeclared ref
@@ -1392,6 +1390,11 @@ fn switch_se_inline_flushed_to_outer_scope() {
         .body
         .iter()
         .any(|s| matches!(s, Stmt::VarDecl { name, .. } if name == "foo_call"));
+    assert!(
+        has_outer_decl,
+        "foo() must stay declared before the switch: {}",
+        debug_body(&ast.body)
+    );
     let has_orphan_ref = if let Some(Stmt::Switch {
         cases,
         default_body,

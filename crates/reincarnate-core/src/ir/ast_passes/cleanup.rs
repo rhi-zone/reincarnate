@@ -4,8 +4,8 @@
 use super::super::ast::{Expr, Stmt};
 use super::super::value::Constant;
 use super::{
-    body_always_exits, count_var_reads_in_stmt, expr_has_side_effects, negate_expr,
-    stmt_references_var,
+    body_always_exits, count_var_reads_in_stmt, expr_has_side_effects, expr_references_var,
+    negate_expr, stmt_references_var,
 };
 
 // ---------------------------------------------------------------------------
@@ -303,11 +303,24 @@ pub fn eliminate_self_assigns(body: &mut Vec<Stmt>) {
         }
     }
 
-    // Remove fully-empty if/else statements (both branches empty after cleanup).
-    body.retain(|stmt| {
-        !matches!(stmt, Stmt::If { then_body, else_body, .. }
-            if then_body.is_empty() && else_body.is_empty())
-    });
+    // Remove fully-empty if/else statements (both branches empty after
+    // cleanup). A side-effecting condition is still evaluated: it is kept as
+    // an expression statement.
+    let old_body = std::mem::take(body);
+    for stmt in old_body {
+        match stmt {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } if then_body.is_empty() && else_body.is_empty() => {
+                if expr_has_side_effects(&cond) {
+                    body.push(Stmt::Expr(cond));
+                }
+            }
+            other => body.push(other),
+        }
+    }
 }
 
 fn is_self_assign(stmt: &Stmt) -> bool {
@@ -319,6 +332,10 @@ fn is_self_assign(stmt: &Stmt) -> bool {
 /// Structurizer duplicate edges emit the same phi-assignment in both arms of a
 /// diamond that converge to the same merge block. After ternary/other rewrites
 /// these can end up adjacent. Recurses into nested bodies.
+///
+/// Only applies when the second assignment is a no-op: the target is a plain
+/// variable, the value has no side effects, and the value does not read the
+/// target (`x = add(x, 1); x = add(x, 1)` is not a duplicate).
 pub fn eliminate_duplicate_assigns(body: &mut Vec<Stmt>) {
     for stmt in body.iter_mut() {
         match stmt {
@@ -372,7 +389,12 @@ pub fn eliminate_duplicate_assigns(body: &mut Vec<Stmt>) {
                     target: t2,
                     value: v2,
                 },
-            ) => t1 == t2 && v1 == v2,
+            ) => {
+                t1 == t2
+                    && v1 == v2
+                    && matches!(t1, Expr::Var(name)
+                        if !expr_has_side_effects(v1) && !expr_references_var(v1, name))
+            }
             _ => false,
         };
         if is_dup {
@@ -591,7 +613,7 @@ pub fn absorb_phi_condition(body: &mut Vec<Stmt>) {
 }
 
 fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
-    use super::{count_var_reads_in_expr, substitute_var_in_expr};
+    use super::substitute_var_in_expr;
 
     for i in 0..body.len().saturating_sub(1) {
         // Match: if (C) { ...; vN = E; } else { B; }
@@ -653,8 +675,27 @@ fn try_absorb_phi_condition(body: &mut Vec<Stmt>) -> bool {
             _ => continue,
         };
 
-        // use_cond must reference vN exactly once.
-        if count_var_reads_in_expr(use_cond, &var_name) != 1 {
+        // use_cond must be exactly `vN`: on the path where vN is unassigned
+        // the rewrite assumes the use-site `if` takes its else branch, which
+        // only holds for the bare variable (`!vN` would take the then branch),
+        // and any other part of use_cond would no longer be evaluated there.
+        if !matches!(use_cond, Expr::Var(v) if *v == var_name) {
+            continue;
+        }
+
+        // vN's declaration is removed, so vN must not be referenced anywhere
+        // else: not earlier in the outer then-branch, and not in either branch
+        // of the use-site `if` (which moves inside the outer then-branch).
+        let then_prefix_refs = match &body[i] {
+            Stmt::If { then_body, .. } => then_body[..then_body.len() - 1]
+                .iter()
+                .any(|s| stmt_references_var(s, &var_name)),
+            _ => unreachable!(),
+        };
+        if then_prefix_refs
+            || use_then.iter().any(|s| stmt_references_var(s, &var_name))
+            || use_else.iter().any(|s| stmt_references_var(s, &var_name))
+        {
             continue;
         }
 
@@ -776,6 +817,99 @@ mod tests {
             func: "br".to_string(),
             args: vec![],
         }
+    }
+
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            func: name.to_string(),
+            args,
+        }
+    }
+
+    /// `x = add(x, 1); x = add(x, 1)` and `x = f(); x = f()` are not
+    /// duplicates: the second statement is not a no-op.
+    #[test]
+    fn duplicate_assigns_keep_non_idempotent_values() {
+        let incr = assign(var("x"), call("add_f64", vec![var("x"), int(1)]));
+        let mut body = vec![incr.clone(), incr.clone()];
+        eliminate_duplicate_assigns(&mut body);
+        assert_eq!(body.len(), 2, "self-referencing assign must be kept");
+
+        let callv = assign(var("x"), call("f", vec![]));
+        let mut body = vec![callv.clone(), callv];
+        eliminate_duplicate_assigns(&mut body);
+        assert_eq!(body.len(), 2, "side-effecting assign must be kept");
+
+        let mut body = vec![assign(var("x"), var("y")), assign(var("x"), var("y"))];
+        eliminate_duplicate_assigns(&mut body);
+        assert_eq!(body.len(), 1, "a true duplicate copy is removed");
+    }
+
+    /// Removing an `if (c) {} else {}` keeps a side-effecting condition.
+    #[test]
+    fn empty_if_keeps_side_effecting_condition() {
+        let mut body = vec![Stmt::If {
+            cond: call("f", vec![]),
+            then_body: vec![],
+            else_body: vec![],
+        }];
+        eliminate_self_assigns(&mut body);
+        assert_eq!(
+            format!("{body:?}"),
+            format!("{:?}", vec![Stmt::Expr(call("f", vec![]))])
+        );
+
+        let mut body = vec![Stmt::If {
+            cond: var("c"),
+            then_body: vec![],
+            else_body: vec![],
+        }];
+        eliminate_self_assigns(&mut body);
+        assert!(body.is_empty());
+    }
+
+    /// `if (!vN)` is not absorbed: when vN is unassigned the use-site `if`
+    /// would take its then branch, which absorption drops.
+    #[test]
+    fn absorb_phi_requires_bare_var_condition() {
+        let mut body = vec![
+            uninit_decl("v1"),
+            Stmt::If {
+                cond: var("c"),
+                then_body: vec![assign(var("v1"), var("e"))],
+                else_body: vec![],
+            },
+            Stmt::If {
+                cond: Expr::Not(Box::new(var("v1"))),
+                then_body: vec![side_effect_call()],
+                else_body: vec![],
+            },
+        ];
+        let before = format!("{body:?}");
+        absorb_phi_condition(&mut body);
+        assert_eq!(format!("{body:?}"), before);
+    }
+
+    /// vN read inside the use-site then-branch blocks absorption (its
+    /// declaration would be removed).
+    #[test]
+    fn absorb_phi_requires_no_other_refs() {
+        let mut body = vec![
+            uninit_decl("v1"),
+            Stmt::If {
+                cond: var("c"),
+                then_body: vec![assign(var("v1"), var("e"))],
+                else_body: vec![],
+            },
+            Stmt::If {
+                cond: var("v1"),
+                then_body: vec![Stmt::Expr(call("use", vec![var("v1")]))],
+                else_body: vec![],
+            },
+        ];
+        let before = format!("{body:?}");
+        absorb_phi_condition(&mut body);
+        assert_eq!(format!("{body:?}"), before);
     }
 
     // Regression: 2a0a15a -- eliminate_duplicate_assigns removes consecutive

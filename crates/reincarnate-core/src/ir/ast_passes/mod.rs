@@ -400,6 +400,12 @@ fn stmt_reassigns_var(stmt: &Stmt, name: &str) -> bool {
             target: Expr::Var(v),
             ..
         } if v == name => true,
+        // `for (name of ...)` without a declaration writes `name` each iteration.
+        Stmt::ForOf {
+            binding,
+            declare: false,
+            ..
+        } if binding == name => true,
         // Recurse into nested bodies.
         Stmt::If {
             then_body,
@@ -1060,11 +1066,203 @@ pub(crate) fn is_stable_path(expr: &Expr) -> bool {
 /// `this.foo` is a prefix of `this.foo` and `this.foo.bar`, but not of
 /// `this.baz` or `this.foo_other`. A prefix assignment would change what
 /// the path evaluates to, making it unsafe to sink past.
+///
+/// Conservative: an assignment whose target or value has side effects, an
+/// assignment to `x.f` where `f` is one of the path's field names (`x` may
+/// alias a path prefix), an assignment to an index, and any control-flow
+/// statement (its bodies may assign) all count.
 pub(crate) fn stmt_assigns_to_prefix_of(stmt: &Stmt, path: &Expr) -> bool {
     match stmt {
-        Stmt::Assign { target, .. } => expr_is_prefix_of(target, path),
-        // Other statement types (calls, control flow) are conservatively unsafe.
-        _ => stmt_has_side_effects(stmt),
+        Stmt::Assign { target, value } => {
+            expr_has_side_effects(target)
+                || expr_has_side_effects(value)
+                || expr_is_prefix_of(target, path)
+                || match target {
+                    Expr::Var(_) => false,
+                    Expr::Field { field, .. } => path_has_field(path, field),
+                    _ => true,
+                }
+        }
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_side_effects),
+        Stmt::Expr(e) => expr_has_side_effects(e),
+        _ => true,
+    }
+}
+
+/// Whether `path` (a `Var`/`Field` chain) accesses a field named `field`.
+fn path_has_field(path: &Expr, field: &str) -> bool {
+    match path {
+        Expr::Field { object, field: f } => f == field || path_has_field(object, field),
+        _ => false,
+    }
+}
+
+/// Whether executing `stmt` may change the value `expr` evaluates to.
+///
+/// If `expr` only reads local variables ([`expr_is_local_pure`]), only a
+/// write to one of those variables can change it: an assignment to it, a
+/// redeclaration, or a post-increment of it. Calls cannot (closures capture
+/// by value via `MakeClosure::captures`). Otherwise any side effect, any
+/// field/index write (possible aliasing) and any control-flow statement
+/// counts (conservative).
+pub(crate) fn stmt_may_clobber(stmt: &Stmt, expr: &Expr) -> bool {
+    if expr_is_local_pure(expr) {
+        return match stmt {
+            Stmt::Assign { target, value } => {
+                matches!(target, Expr::Var(t) if expr_references_var(expr, t))
+                    || expr_increments_var_of(target, expr)
+                    || expr_increments_var_of(value, expr)
+            }
+            Stmt::VarDecl { name, init, .. } => {
+                expr_references_var(expr, name)
+                    || init
+                        .as_ref()
+                        .is_some_and(|e| expr_increments_var_of(e, expr))
+            }
+            Stmt::Expr(e) => expr_increments_var_of(e, expr),
+            Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
+            _ => true,
+        };
+    }
+    match stmt {
+        Stmt::Assign { target, value } => {
+            expr_has_side_effects(target)
+                || expr_has_side_effects(value)
+                || match target {
+                    Expr::Var(t) => expr_references_var(expr, t),
+                    _ => expr_reads_memory(expr),
+                }
+        }
+        Stmt::VarDecl { name, init, .. } => {
+            init.as_ref().is_some_and(expr_has_side_effects) || expr_references_var(expr, name)
+        }
+        Stmt::Expr(e) => expr_has_side_effects(e),
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether `expr` has no side effects and reads no field, index or global —
+/// its value depends only on local variables.
+pub(crate) fn expr_is_local_pure(expr: &Expr) -> bool {
+    !expr_has_side_effects(expr) && !expr_reads_memory(expr)
+}
+
+/// Whether `e` contains a post-increment of a variable `reader` references.
+fn expr_increments_var_of(e: &Expr, reader: &Expr) -> bool {
+    let mut found = false;
+    visit_post_increments(e, &mut |target| {
+        if let Expr::Var(n) = target {
+            if expr_references_var(reader, n) {
+                found = true;
+            }
+        } else {
+            // A post-increment of a field/index cannot change a local read.
+        }
+    });
+    found
+}
+
+fn visit_post_increments(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    if let Expr::PostIncrement(inner) = e {
+        f(inner);
+    }
+    match e {
+        Expr::Literal(_) | Expr::Var(_) | Expr::GlobalRef(_) => {}
+        Expr::Cmp { lhs, rhs, .. }
+        | Expr::LogicalOr { lhs, rhs }
+        | Expr::LogicalAnd { lhs, rhs } => {
+            visit_post_increments(lhs, f);
+            visit_post_increments(rhs, f);
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::TypeCheck { expr: inner, .. }
+        | Expr::Not(inner)
+        | Expr::CoroutineResume(inner)
+        | Expr::PostIncrement(inner)
+        | Expr::Spread(inner) => visit_post_increments(inner, f),
+        Expr::Field { object, .. } => visit_post_increments(object, f),
+        Expr::Index { collection, index } => {
+            visit_post_increments(collection, f);
+            visit_post_increments(index, f);
+        }
+        Expr::Call { args, .. }
+        | Expr::CoroutineCreate { args, .. }
+        | Expr::SystemCall { args, .. }
+        | Expr::ArrayInit(args)
+        | Expr::TupleInit(args)
+        | Expr::MakeClosure { captures: args, .. } => {
+            for a in args {
+                visit_post_increments(a, f);
+            }
+        }
+        Expr::CallIndirect { callee, args } => {
+            visit_post_increments(callee, f);
+            for a in args {
+                visit_post_increments(a, f);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            visit_post_increments(receiver, f);
+            for a in args {
+                visit_post_increments(a, f);
+            }
+        }
+        Expr::Ternary {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            visit_post_increments(cond, f);
+            visit_post_increments(then_val, f);
+            visit_post_increments(else_val, f);
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                visit_post_increments(v, f);
+            }
+        }
+        Expr::Yield(v) => {
+            if let Some(v) = v {
+                visit_post_increments(v, f);
+            }
+        }
+    }
+}
+
+/// Whether `expr` reads a field, an index or a global (state a store through
+/// another name can change).
+fn expr_reads_memory(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field { .. } | Expr::Index { .. } | Expr::GlobalRef(_) => true,
+        Expr::Literal(_) | Expr::Var(_) => false,
+        Expr::Cmp { lhs, rhs, .. }
+        | Expr::LogicalOr { lhs, rhs }
+        | Expr::LogicalAnd { lhs, rhs } => expr_reads_memory(lhs) || expr_reads_memory(rhs),
+        Expr::Cast { expr: inner, .. }
+        | Expr::TypeCheck { expr: inner, .. }
+        | Expr::Not(inner)
+        | Expr::CoroutineResume(inner)
+        | Expr::PostIncrement(inner)
+        | Expr::Spread(inner) => expr_reads_memory(inner),
+        Expr::Call { args, .. }
+        | Expr::CoroutineCreate { args, .. }
+        | Expr::SystemCall { args, .. } => args.iter().any(expr_reads_memory),
+        Expr::CallIndirect { callee, args } => {
+            expr_reads_memory(callee) || args.iter().any(expr_reads_memory)
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_reads_memory(receiver) || args.iter().any(expr_reads_memory)
+        }
+        Expr::Ternary {
+            cond,
+            then_val,
+            else_val,
+        } => expr_reads_memory(cond) || expr_reads_memory(then_val) || expr_reads_memory(else_val),
+        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => elems.iter().any(expr_reads_memory),
+        Expr::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_reads_memory(v)),
+        Expr::Yield(v) => v.as_ref().is_some_and(|e| expr_reads_memory(e)),
+        Expr::MakeClosure { captures, .. } => captures.iter().any(expr_reads_memory),
     }
 }
 
@@ -1084,40 +1282,102 @@ fn expr_is_prefix_of(prefix: &Expr, path: &Expr) -> bool {
     }
 }
 
-/// Count reads of `name` that are in **unconditional** (guaranteed-to-execute)
-/// positions within a statement. Reads inside if/loop/switch bodies are
-/// conditional and not counted.
+/// Count reads of `name` that are evaluated **exactly once, unconditionally**
+/// when the statement executes. Reads inside if/loop/switch bodies, in
+/// `while`/`for` conditions (re-evaluated every iteration), on the right of
+/// `&&`/`||`, and in ternary arms are not counted.
 pub(crate) fn count_unconditional_reads(stmt: &Stmt, name: &str) -> usize {
+    let expr = |e: &Expr| count_unconditional_reads_in_expr(e, name);
     match stmt {
         Stmt::VarDecl { name: n, init, .. } => {
-            usize::from(n == name)
-                + init
-                    .as_ref()
-                    .map_or(0, |e| count_var_reads_in_expr(e, name))
+            usize::from(n == name) + init.as_ref().map_or(0, expr)
         }
         Stmt::Assign { target, value } => {
             let t = if matches!(target, Expr::Var(_)) {
                 0
             } else {
-                count_var_reads_in_expr(target, name)
+                expr(target)
             };
-            t + count_var_reads_in_expr(value, name)
+            t + expr(value)
         }
-        Stmt::Expr(e) => count_var_reads_in_expr(e, name),
-        Stmt::Return(e) => e.as_ref().map_or(0, |e| count_var_reads_in_expr(e, name)),
+        Stmt::Expr(e) => expr(e),
+        Stmt::Return(e) => e.as_ref().map_or(0, expr),
         // Only the condition is unconditional; bodies are conditional.
-        Stmt::If { cond, .. } => count_var_reads_in_expr(cond, name),
-        Stmt::While { cond, .. } => count_var_reads_in_expr(cond, name),
-        Stmt::For { init, cond, .. } => {
-            init.iter()
-                .map(|s| count_unconditional_reads(s, name))
-                .sum::<usize>()
-                + count_var_reads_in_expr(cond, name)
-        }
-        Stmt::ForOf { iterable, .. } => count_var_reads_in_expr(iterable, name),
-        Stmt::Switch { value, .. } => count_var_reads_in_expr(value, name),
+        Stmt::If { cond, .. } => expr(cond),
+        // Loop conditions run once per iteration.
+        Stmt::While { .. } => 0,
+        Stmt::For { init, .. } => init
+            .iter()
+            .map(|s| count_unconditional_reads(s, name))
+            .sum::<usize>(),
+        Stmt::ForOf { iterable, .. } => expr(iterable),
+        Stmt::Switch { value, .. } => expr(value),
         Stmt::Loop { .. } | Stmt::Dispatch { .. } => 0,
         Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => 0,
+    }
+}
+
+/// Count reads of `name` in `expr` that are always evaluated exactly once
+/// when `expr` is: the right operand of `&&`/`||` and the arms of a ternary
+/// are excluded.
+pub(crate) fn count_unconditional_reads_in_expr(expr: &Expr, name: &str) -> usize {
+    match expr {
+        Expr::LogicalOr { lhs, .. } | Expr::LogicalAnd { lhs, .. } => {
+            count_unconditional_reads_in_expr(lhs, name)
+        }
+        Expr::Ternary { cond, .. } => count_unconditional_reads_in_expr(cond, name),
+        Expr::Var(n) => usize::from(n == name),
+        Expr::Literal(_) | Expr::GlobalRef(_) => 0,
+        Expr::Cmp { lhs, rhs, .. } => {
+            count_unconditional_reads_in_expr(lhs, name)
+                + count_unconditional_reads_in_expr(rhs, name)
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::TypeCheck { expr: inner, .. }
+        | Expr::Not(inner)
+        | Expr::CoroutineResume(inner)
+        | Expr::PostIncrement(inner)
+        | Expr::Spread(inner) => count_unconditional_reads_in_expr(inner, name),
+        Expr::Field { object, .. } => count_unconditional_reads_in_expr(object, name),
+        Expr::Index { collection, index } => {
+            count_unconditional_reads_in_expr(collection, name)
+                + count_unconditional_reads_in_expr(index, name)
+        }
+        Expr::Call { args, .. }
+        | Expr::CoroutineCreate { args, .. }
+        | Expr::SystemCall { args, .. } => args
+            .iter()
+            .map(|a| count_unconditional_reads_in_expr(a, name))
+            .sum(),
+        Expr::CallIndirect { callee, args } => {
+            count_unconditional_reads_in_expr(callee, name)
+                + args
+                    .iter()
+                    .map(|a| count_unconditional_reads_in_expr(a, name))
+                    .sum::<usize>()
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            count_unconditional_reads_in_expr(receiver, name)
+                + args
+                    .iter()
+                    .map(|a| count_unconditional_reads_in_expr(a, name))
+                    .sum::<usize>()
+        }
+        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => elems
+            .iter()
+            .map(|e| count_unconditional_reads_in_expr(e, name))
+            .sum(),
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| count_unconditional_reads_in_expr(v, name))
+            .sum(),
+        Expr::Yield(v) => v
+            .as_ref()
+            .map_or(0, |e| count_unconditional_reads_in_expr(e, name)),
+        Expr::MakeClosure { captures, .. } => captures
+            .iter()
+            .map(|c| count_unconditional_reads_in_expr(c, name))
+            .sum(),
     }
 }
 
