@@ -288,11 +288,18 @@ def check_font(font_kaitai, exp_font):
         prefix = f"font.entries[{i}]"
         for field in ("_name", "_display_name", "size", "bold", "italic",
                       "range_start", "charset", "antialias", "range_end",
-                      "tpag_index", "scale_x", "scale_y", "glyph_count"):
+                      "tpag_ptr", "scale_x", "scale_y", "glyph_count"):
             if field in exp_entry:
                 print(f"  {SKIP}  {prefix}.{field} (pointer-based entry — Kaitai limitation)")
         for j, _ in enumerate(exp_entry.get("glyphs", [])):
             print(f"  {SKIP}  {prefix}.glyphs[{j}] (pointer-based glyph — Kaitai limitation)")
+
+
+def check_extn(extn_kaitai, exp_extn):
+    """Validate EXTN chunk entry count (entries are pointer-based)."""
+    check("extn.count", extn_kaitai.extensions.count, exp_extn["count"])
+    for i, _ in enumerate(exp_extn.get("_entries", [])):
+        print(f"  {SKIP}  extn.entries[{i}] (pointer-based, BC-conditional layout — Kaitai limitation)")
 
 
 def check_objt(objt_kaitai, exp_objt):
@@ -403,6 +410,9 @@ def validate_fixture(fixture_name, gmd_mod, KaitaiStream, BytesIO):
     if "font" in exp and "FONT" in chunk_map:
         check_font(chunk_map["FONT"].body, exp["font"])
 
+    if "extn" in exp and "EXTN" in chunk_map:
+        check_extn(chunk_map["EXTN"].body, exp["extn"])
+
     if "objt" in exp and "OBJT" in chunk_map:
         check_objt(chunk_map["OBJT"].body, exp["objt"])
 
@@ -428,6 +438,8 @@ FIXTURES = [
     "v15_font",
     "v15_objt",
     "v15_room",
+    "v15_extn",
+    "v17_extn",
 ]
 
 

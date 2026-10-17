@@ -1,6 +1,7 @@
 use crate::cursor::Cursor;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::string_table::StringRef;
+use crate::version::BytecodeVersion;
 
 /// A glyph entry within a font.
 #[derive(Debug, Clone)]
@@ -42,8 +43,9 @@ pub struct FontEntry {
     pub antialias: u8,
     /// Last character code in the range.
     pub range_end: u32,
-    /// Texture page item index for this font's texture.
-    pub tpag_index: u32,
+    /// Absolute file offset of the TPAG entry holding this font's texture
+    /// (verified to be an entry of the TPAG pointer list in every corpus).
+    pub tpag_ptr: u32,
     /// Scale factors (x, y). Both typically 1.0.
     pub scale_x: f32,
     pub scale_y: f32,
@@ -61,22 +63,51 @@ pub struct Font {
 impl Font {
     /// Parse the FONT chunk.
     ///
-    /// `chunk_data` is the raw chunk content (after the 8-byte header).
-    /// `data` is the full file data (for following absolute pointers).
-    pub fn parse(chunk_data: &[u8], data: &[u8]) -> Result<Self> {
+    /// `chunk_data` is the raw chunk content (after the 8-byte header) and
+    /// `chunk_data_offset` its absolute file offset. `data` is the full file
+    /// data (for following absolute pointers).
+    ///
+    /// Entry layout is verified for bytecode versions 15 and 16 (glyph list
+    /// directly after `scale_y`) and 17 (four extra words between `scale_y`
+    /// and the glyph list, not read); entries under any other version are an
+    /// error. Every glyph pointer must lie inside the chunk.
+    pub fn parse(
+        chunk_data: &[u8],
+        chunk_data_offset: usize,
+        data: &[u8],
+        version: BytecodeVersion,
+    ) -> Result<Self> {
         let mut c = Cursor::new(chunk_data);
         let pointers = c.read_pointer_list()?;
 
+        let extra_words = match version.0 {
+            15 | 16 => 0,
+            17 => 4,
+            _ if pointers.is_empty() => 0,
+            v => {
+                return Err(Error::Parse {
+                    context: "FONT",
+                    message: format!("font entry layout is unverified for bytecode version {v}"),
+                })
+            }
+        };
+        let chunk = chunk_data_offset..chunk_data_offset + chunk_data.len();
+
         let mut fonts = Vec::with_capacity(pointers.len());
         for ptr in pointers {
-            let font = Self::parse_font(data, ptr as usize)?;
+            let font = Self::parse_font(data, ptr as usize, extra_words, &chunk)?;
             fonts.push(font);
         }
 
         Ok(Self { fonts })
     }
 
-    fn parse_font(data: &[u8], offset: usize) -> Result<FontEntry> {
+    fn parse_font(
+        data: &[u8],
+        offset: usize,
+        extra_words: usize,
+        chunk: &std::ops::Range<usize>,
+    ) -> Result<FontEntry> {
         let mut c = Cursor::new(data);
         c.seek(offset);
 
@@ -89,14 +120,25 @@ impl Font {
         let charset = c.read_u8()?;
         let antialias = c.read_u8()?;
         let range_end = c.read_u32()?;
-        let tpag_index = c.read_u32()?;
+        let tpag_ptr = c.read_u32()?;
         let scale_x = c.read_f32()?;
         let scale_y = c.read_f32()?;
+
+        // Words between scale_y and the glyph list (BC17 only); meaning unverified.
+        c.skip(4 * extra_words)?;
 
         // Glyph pointer list
         let glyph_ptrs = c.read_pointer_list()?;
         let mut glyphs = Vec::with_capacity(glyph_ptrs.len());
         for gp in glyph_ptrs {
+            if !chunk.contains(&(gp as usize)) {
+                return Err(Error::Parse {
+                    context: "FONT",
+                    message: format!(
+                        "glyph pointer {gp:#x} of the font at {offset:#x} lies outside the FONT chunk; entry layout does not match"
+                    ),
+                });
+            }
             let mut gc = Cursor::new(data);
             gc.seek(gp as usize);
             let character = gc.read_u16()?;
@@ -127,7 +169,7 @@ impl Font {
             charset,
             antialias,
             range_end,
-            tpag_index,
+            tpag_ptr,
             scale_x,
             scale_y,
             glyphs,

@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-
+use crate::bytecode::decode::{decode, Operand};
+use crate::bytecode::opcode::Opcode;
 use crate::cursor::Cursor;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::string_table::StringRef;
 use crate::version::BytecodeVersion;
 
@@ -10,7 +10,9 @@ use crate::version::BytecodeVersion;
 pub struct CodeEntry {
     /// Reference to the entry's name string (e.g., "gml_Script_foo").
     pub name: StringRef,
-    /// Length of bytecode in bytes.
+    /// Length of bytecode in bytes. For a GMS2.3+ parent entry this is the
+    /// whole blob, including the bodies of nested functions (which the
+    /// parent's code branches over).
     pub length: u32,
     /// Number of local variables (BC >= 15).
     pub locals_count: u16,
@@ -24,6 +26,59 @@ pub struct CodeEntry {
 #[derive(Debug)]
 pub struct Code {
     pub entries: Vec<CodeEntry>,
+}
+
+/// Byte length of the nested function body starting at `offset_in_blob`
+/// inside the blob at absolute address `blob_abs`.
+///
+/// The body is immediately preceded by the `b` instruction (at
+/// `offset_in_blob - 4`) that the parent executes to skip it; that branch's
+/// target is the first byte after the body.
+fn nested_body_length(
+    chunk_data: &[u8],
+    chunk_data_offset: usize,
+    blob_abs: usize,
+    blob_length: u32,
+    offset_in_blob: u32,
+) -> Result<u32> {
+    let err = |message: String| Error::Parse {
+        context: "CODE",
+        message,
+    };
+    if offset_in_blob < 4 || !offset_in_blob.is_multiple_of(4) || offset_in_blob >= blob_length {
+        return Err(err(format!(
+            "nested body offset {offset_in_blob} is not a valid position in a blob of length {blob_length}"
+        )));
+    }
+    let skip_abs = blob_abs + offset_in_blob as usize - 4;
+    let word = skip_abs
+        .checked_sub(chunk_data_offset)
+        .and_then(|rel| chunk_data.get(rel..rel.checked_add(4)?))
+        .ok_or_else(|| {
+            err(format!(
+                "branch before nested body at {skip_abs:#x} lies outside the CODE chunk"
+            ))
+        })?;
+    let skip = decode(word)?
+        .pop()
+        .filter(|i| i.opcode == Opcode::B)
+        .ok_or_else(|| {
+            err(format!(
+                "nested body at blob offset {offset_in_blob} (blob {blob_abs:#x}) is not preceded by a `b` instruction"
+            ))
+        })?;
+    let Operand::Branch(delta) = skip.operand else {
+        unreachable!("decode yields Operand::Branch for Opcode::B");
+    };
+    // The branch is at `offset_in_blob - 4`; its target is relative to itself.
+    let target = i64::from(offset_in_blob) - 4 + i64::from(delta);
+    if target <= i64::from(offset_in_blob) || target > i64::from(blob_length) {
+        return Err(err(format!(
+            "branch before nested body at blob offset {offset_in_blob} targets {target}, \
+             outside ({offset_in_blob}, {blob_length}]"
+        )));
+    }
+    Ok((target - i64::from(offset_in_blob)) as u32)
 }
 
 impl Code {
@@ -52,29 +107,24 @@ impl Code {
         if version.has_extended_code_entries() {
             // BC >= 15: extended format with locals, args, bytecode offset.
             //
-            // In GMS2.3+, child functions (lambdas, struct constructors) share
-            // a bytecode blob with their parent. Each entry has:
-            //   - `length`: the TOTAL blob length (same for parent + all children)
-            //   - `offset_in_blob`: where this entry's code starts within the blob
+            // In GMS2.3+, functions nested in a parent code entry (lambdas,
+            // struct constructors) live INSIDE the parent's bytecode blob.
+            // Every entry carries `blob_length`, the length of the whole
+            // blob (identical for the parent and all its children), and
+            // `offset_in_blob`, where its own code starts.
             //
-            // To compute each entry's actual bytecode length, we:
-            // 1. Collect all entries with their blob start address and offset
-            // 2. Group entries by blob address
-            // 3. Sort each group by offset
-            // 4. Compute each entry's length as the gap to the next entry's offset
-            //    (or blob_length - offset for the last entry in the group)
-
-            // First pass: parse all entry headers.
-            struct RawEntry {
-                name: StringRef,
-                blob_length: u32,
-                locals_count: u16,
-                args_count: u16,
-                bc_blob: usize,
-                offset_in_blob: u32,
-            }
-
-            let mut raw_entries = Vec::with_capacity(ptrs.len());
+            // Layout of a blob, verified against real GMS2.3+ data.win files:
+            //   - The parent (`offset_in_blob == 0`) spans the entire blob.
+            //     Nested function bodies are part of the parent's byte range;
+            //     the parent's code skips over each one with a `b` branch.
+            //   - A nested function at offset `o` is immediately preceded by
+            //     that skip: a `b` instruction at `o - 4` whose target is the
+            //     first byte after the nested body. Its range is `[o, target)`.
+            //     Bodies may contain further nested bodies, so ranges nest.
+            //
+            // So a parent's length is `blob_length` and a child's length is
+            // read from the branch that skips it. Anything that does not match
+            // this layout is a hard error.
             for &ptr in &ptrs {
                 let rel = ptr as usize - chunk_data_offset;
                 let mut ec = Cursor::new(chunk_data);
@@ -91,55 +141,24 @@ impl Code {
                 // The field is at ptr + 12 (after name:4 + length:4 + locals:2 + args:2).
                 let bc_blob = (ptr as i64 + 12 + bc_rel_addr as i64) as usize;
 
-                raw_entries.push(RawEntry {
-                    name,
-                    blob_length,
-                    locals_count,
-                    args_count,
-                    bc_blob,
-                    offset_in_blob,
-                });
-            }
-
-            // Second pass: group entries by blob address and compute per-entry lengths.
-            // Map: blob_address → sorted list of (offset_in_blob, blob_length)
-            let mut blob_groups: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
-            for raw in &raw_entries {
-                blob_groups
-                    .entry(raw.bc_blob)
-                    .or_default()
-                    .push((raw.offset_in_blob, raw.blob_length));
-            }
-            // Sort each group by offset and build a lookup: (blob, offset) → actual length
-            let mut length_map: HashMap<(usize, u32), u32> = HashMap::new();
-            for (&blob, offsets) in &mut blob_groups {
-                offsets.sort_unstable();
-                offsets.dedup();
-                for i in 0..offsets.len() {
-                    let (offset, blob_length) = offsets[i];
-                    let end = if i + 1 < offsets.len() {
-                        offsets[i + 1].0
-                    } else {
-                        blob_length
-                    };
-                    length_map.insert((blob, offset), end - offset);
-                }
-            }
-
-            // Third pass: build final entries with correct lengths.
-            for raw in raw_entries {
-                let bc_abs = raw.bc_blob + raw.offset_in_blob as usize;
-                let child_length = length_map
-                    .get(&(raw.bc_blob, raw.offset_in_blob))
-                    .copied()
-                    .unwrap_or(raw.blob_length - raw.offset_in_blob);
+                let length = if offset_in_blob == 0 {
+                    blob_length
+                } else {
+                    nested_body_length(
+                        chunk_data,
+                        chunk_data_offset,
+                        bc_blob,
+                        blob_length,
+                        offset_in_blob,
+                    )?
+                };
 
                 entries.push(CodeEntry {
-                    name: raw.name,
-                    length: child_length,
-                    locals_count: raw.locals_count,
-                    args_count: raw.args_count,
-                    bytecode_offset: bc_abs,
+                    name,
+                    length,
+                    locals_count,
+                    args_count,
+                    bytecode_offset: bc_blob + offset_in_blob as usize,
                 });
             }
         } else {

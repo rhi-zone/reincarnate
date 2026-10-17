@@ -699,7 +699,13 @@ fn bounty_font() {
     };
     let index = ChunkIndex::parse(&data).unwrap();
     let font_data = index.chunk_data(&data, b"FONT").unwrap();
-    let font = Font::parse(font_data, &data).unwrap();
+    let font = Font::parse(
+        font_data,
+        index.find(b"FONT").unwrap().data_offset(),
+        &data,
+        BytecodeVersion(15),
+    )
+    .unwrap();
 
     assert_eq!(font.fonts.len(), 3);
 
@@ -862,7 +868,13 @@ fn undertale_font() {
     };
     let index = ChunkIndex::parse(&data).unwrap();
     let font_data = index.chunk_data(&data, b"FONT").unwrap();
-    let font = Font::parse(font_data, &data).unwrap();
+    let font = Font::parse(
+        font_data,
+        index.find(b"FONT").unwrap().data_offset(),
+        &data,
+        BytecodeVersion(16),
+    )
+    .unwrap();
 
     assert_eq!(font.fonts.len(), 20);
     eprintln!("Undertale: {} fonts", font.fonts.len());

@@ -123,6 +123,7 @@ types:
             '"OPTN"': optn_body
             '"GLOB"': glob_body
             '"LANG"': lang_body
+            '"EXTN"': extn_body
 
   # ---------------------------------------------------------------------------
   # Shared primitives
@@ -290,20 +291,24 @@ types:
                   args + bc_rel_addr + offset_in_blob)
 
       GMS2.3+ SHARED BYTECODE BLOBS (ide_version_major >= 2):
-        Child functions (lambdas, struct constructors) share a single bytecode
-        blob with their parent function. Each entry's blob_length is the TOTAL
-        blob size (same value for parent and all its children).
+        Functions nested in a parent code entry (lambdas, struct
+        constructors) live INSIDE the parent's bytecode blob. Every entry's
+        blob_length is the length of the WHOLE blob (same value for the parent
+        and all its children); offset_in_blob is where the entry starts.
 
-        The actual per-entry bytecode length is NOT stored directly and must
-        be computed by post-processing:
-          1. Group entries by absolute blob address:
-             blob_addr = (file_offset_of_bc_rel_addr_field) + bc_rel_addr
-          2. Sort each group by offset_in_blob ascending.
-          3. Each entry's length = next_entry.offset_in_blob - this.offset_in_blob
-             (or blob_length - offset_in_blob for the last entry in the group).
-
-        This gap-based computation is intentional; there is no stored length
-        field that gives individual child function sizes.
+        Verified against real GMS2.3+ data.win files:
+          - The parent (offset_in_blob == 0) spans the entire blob, nested
+            bodies included; its code jumps over each nested body with a `b`.
+          - A nested function at offset o is immediately preceded by that
+            skip: a `b` instruction at o - 4 whose target is the first byte
+            after the body. The body's range is [o, target). Bodies may nest.
+          - Entries are grouped by blob address:
+              blob_addr = (file_offset_of_bc_rel_addr_field) + bc_rel_addr
+        Per-entry length is therefore blob_length for the parent and
+        (target of the preceding `b`) - offset_in_blob for a nested entry.
+        It is NOT the gap to the next entry's offset (that truncates the
+        parent after its first nested function). A nested entry not preceded
+        by such a `b` is invalid.
     seq:
       - id: entries
         type: pointer_list
@@ -332,7 +337,7 @@ types:
       bc_rel_addr field is at: (entry pointer) + 12
         (after name:4 + blob_length:4 + locals_count:2 + args_count:2).
       Actual bytecode for this entry starts at blob_addr + offset_in_blob.
-      See code_body doc for shared blob length computation.
+      See code_body doc for shared blob layout and per-entry lengths.
     seq:
       - id: name
         type: u4
@@ -1027,6 +1032,11 @@ types:
         doc: count + count × absolute pointers to font_entry structs.
 
   font_entry:
+    doc: |
+      Layout verified for BC15/16 (glyph list directly after scale_y) and BC17
+      (four u4 words, meaning unverified, between scale_y and the glyph list).
+      Kaitai cannot express the BC-conditional word count (needs
+      GEN8.bytecode_version), so `glyphs` below is the BC15/16 layout.
     seq:
       - id: name
         type: u4
@@ -1066,7 +1076,9 @@ types:
         doc: Vertical scale factor applied when rendering (typically 1.0).
       - id: glyphs
         type: pointer_list
-        doc: count + count × absolute pointers to glyph structs (14 bytes each).
+        doc: |
+          count + count × absolute pointers to glyph structs (14 bytes each).
+          Every pointer lies inside the FONT chunk; none are null.
 
   glyph:
     doc: Per-character rendering data. Located via absolute pointer from font_entry.glyphs.
@@ -1228,30 +1240,161 @@ types:
           the corresponding SOND entry's flags and type_name fields.
 
   # ---------------------------------------------------------------------------
+  # EXTN — Extensions
+  # ---------------------------------------------------------------------------
+
+  extn_body:
+    doc: |
+      Extension definitions. The entry layout depends on GEN8.bytecode_version
+      and is verified against real bytes for BC15 and BC17 only:
+        BC15: extn_entry_bc15 (include pointer list inline)
+        BC17: extn_entry_bc17 (include and option lists reached via pointers)
+      Kaitai cannot express the BC-conditional entry type (needs GEN8).
+    seq:
+      - id: extensions
+        type: pointer_list
+        doc: count + count × absolute pointers to extension entries.
+
+  extn_entry_bc15:
+    seq:
+      - id: folder_name
+        type: u4
+        doc: StringRef — "" in every corpus.
+      - id: name
+        type: u4
+        doc: StringRef — extension name (e.g. "GMFileSystem").
+      - id: class_name
+        type: u4
+        doc: StringRef.
+      - id: includes
+        type: pointer_list
+        doc: Pointers to extn_include structs.
+
+  extn_entry_bc17:
+    seq:
+      - id: folder_name
+        type: u4
+        doc: StringRef — "" in every corpus.
+      - id: name
+        type: u4
+        doc: StringRef — extension name (e.g. "Steamworks").
+      - id: version
+        type: u4
+        doc: StringRef — extension version (e.g. "2.0.0").
+      - id: class_name
+        type: u4
+        doc: StringRef.
+      - id: includes_ptr
+        type: u4
+        doc: Absolute offset of a pointer_list of extn_include structs.
+      - id: options_ptr
+        type: u4
+        doc: Absolute offset of a pointer_list of extn_option structs.
+
+  extn_option:
+    doc: BC17 extension option. Located via extn_entry_bc17.options_ptr.
+    seq:
+      - id: name
+        type: u4
+        doc: StringRef — option name (e.g. "appID").
+      - id: value
+        type: u4
+        doc: StringRef — option value (base64 in every corpus).
+      - id: kind
+        type: u4
+
+  extn_include:
+    doc: Include file of an extension (same layout in BC15 and BC17).
+    seq:
+      - id: filename
+        type: u4
+        doc: StringRef (e.g. "Steamworks_x64.dll").
+      - id: final_fn
+        type: u4
+        doc: StringRef — cleanup function name.
+      - id: init_fn
+        type: u4
+        doc: StringRef — init function name.
+      - id: kind
+        type: u4
+      - id: functions
+        type: pointer_list
+        doc: Pointers to extn_function structs.
+
+  extn_function:
+    doc: Exported extension function (same layout in BC15 and BC17).
+    seq:
+      - id: name
+        type: u4
+        doc: StringRef — GML-side name.
+      - id: id
+        type: s4
+      - id: kind
+        type: s4
+      - id: return_type
+        type: s4
+        doc: 1 = string, 2 = real (the only tags in any corpus).
+      - id: external_name
+        type: u4
+        doc: StringRef — native symbol name.
+      - id: arg_count
+        type: u4
+      - id: args
+        type: s4
+        repeat: expr
+        repeat-expr: arg_count
+        doc: Argument type tags (1 = string, 2 = real).
+
+  # ---------------------------------------------------------------------------
   # SHDR — Shader definitions
   # ---------------------------------------------------------------------------
 
   shdr_body:
     doc: |
-      Shader asset definitions. Each entry stores a name followed by
-      GLSL vertex and fragment shader source strings (and HLSL equivalents
-      for Windows targets). The source string layout varies by GM version
-      and is not fully parsed here.
+      Shader asset definitions. Each present entry stores a name, a kind word
+      and six shader source strings (GLSL ES, GLSL and HLSL9, vertex then
+      fragment), followed by further words that are not parsed.
+
+      A pointer-list entry may be null (0): that shader id has no data (e.g.
+      stripped from the build; Max Manos has 3 null slots out of 3, Max Manos
+      2 has 3 of 6, MINDWAVE 3 of 50). Null slots keep their index.
+
+      Entry layout is verified against real bytes for BC15 and BC17 only.
     seq:
       - id: shaders
         type: pointer_list
-        doc: count + count × absolute pointers to shdr_entry structs.
+        doc: count + count × absolute pointers to shdr_entry structs (0 = no entry).
 
   shdr_entry:
     doc: |
-      Shader entry. Accessed via absolute pointer.
-      Entry size is not stored; compute from pointer spacing if needed.
-      After name: GLSL vertex + fragment source strings and HLSL equivalents,
-      stored as inline gm_strings (length-prefixed). Layout varies by GM version.
+      Shader entry. Accessed via absolute pointer. Entry size is not stored.
+      Words after hlsl9_fragment (HLSL11 data offsets, vertex attribute
+      names, ...) are not described here.
     seq:
       - id: name
         type: u4
         doc: StringRef — shader asset name (e.g. "shd_Edge").
+      - id: kind
+        type: u4
+        doc: Raw kind word; 0x80000001 on every shader in every verified corpus.
+      - id: glsl_es_vertex
+        type: u4
+        doc: StringRef — GLSL ES vertex shader source.
+      - id: glsl_es_fragment
+        type: u4
+        doc: StringRef — GLSL ES fragment shader source.
+      - id: glsl_vertex
+        type: u4
+        doc: StringRef — GLSL (#version 120) vertex shader source.
+      - id: glsl_fragment
+        type: u4
+        doc: StringRef — GLSL (#version 120) fragment shader source.
+      - id: hlsl9_vertex
+        type: u4
+        doc: StringRef — HLSL9 vertex shader source.
+      - id: hlsl9_fragment
+        type: u4
+        doc: StringRef — HLSL9 fragment shader source.
 
   # ---------------------------------------------------------------------------
   # SEQN — Sequence definitions (GMS2.3+ only)

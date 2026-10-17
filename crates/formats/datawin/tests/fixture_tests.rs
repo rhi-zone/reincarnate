@@ -746,11 +746,11 @@ fn shared_blob_json_file_size() {
     check_json_file_size(JSON_SHARED_BLOB, SHARED_BLOB, "v15_shared_blob");
 }
 
-/// GMS2.3+ shared blob: two CODE entries decode with correct separate lengths.
+/// GMS2.3+ shared blob: a child body nested inside its parent's blob.
 ///
-/// The two-pass gap algorithm must compute:
-///   - parent: length = 8 bytes (PushI + Ret)
-///   - child:  length = 4 bytes (Ret)
+/// Blob layout: `B +8`, `Exit` (child), `PushI`, `Ret`.
+///   - parent: spans the whole blob = 16 bytes (the child body is inside it)
+///   - child:  starts at blob offset 4, length 4 (target of the preceding `B`)
 #[test]
 fn shared_blob_code_entries() {
     let index = ChunkIndex::parse(SHARED_BLOB).unwrap();
@@ -770,17 +770,17 @@ fn shared_blob_code_entries() {
         parent.name.resolve(SHARED_BLOB).unwrap(),
         "gml_Script_parent"
     );
-    assert_eq!(parent.length, 8); // PushI + Ret = 8 bytes
+    assert_eq!(parent.length, 16); // whole blob, child body included
     assert_eq!(parent.locals_count, 0);
 
     let child = &code.entries[1];
     assert_eq!(child.name.resolve(SHARED_BLOB).unwrap(), "gml_Script_child");
-    assert_eq!(child.length, 4); // Ret = 4 bytes
+    assert_eq!(child.length, 4); // Exit = 4 bytes
     assert_eq!(child.locals_count, 0);
 
     // Parent and child have different bytecode offsets but the same blob.
     assert_ne!(parent.bytecode_offset, child.bytecode_offset);
-    assert_eq!(child.bytecode_offset, parent.bytecode_offset + 8);
+    assert_eq!(child.bytecode_offset, parent.bytecode_offset + 4);
 }
 
 /// Both shared-blob entries decode and round-trip correctly.
@@ -796,19 +796,23 @@ fn shared_blob_bytecode_decode() {
     )
     .unwrap();
 
-    // Parent: PushI Int16(1) + Ret
+    // Parent: B +8, Exit (nested child body), PushI Int16(1), Ret
     let parent_bc = code.entry_bytecode(0, SHARED_BLOB).unwrap();
     let parent_instrs = decode::decode(parent_bc).unwrap();
-    assert_eq!(parent_instrs.len(), 2);
-    assert_eq!(parent_instrs[0].opcode, Opcode::PushI);
-    assert!(matches!(parent_instrs[0].operand, Operand::Int16(1)));
-    assert_eq!(parent_instrs[1].opcode, Opcode::Ret);
+    assert_eq!(parent_instrs.len(), 4);
+    assert_eq!(parent_instrs[0].opcode, Opcode::B);
+    assert!(matches!(parent_instrs[0].operand, Operand::Branch(8)));
+    assert_eq!(parent_instrs[1].opcode, Opcode::Exit);
+    assert_eq!(parent_instrs[2].opcode, Opcode::PushI);
+    assert!(matches!(parent_instrs[2].operand, Operand::Int16(1)));
+    assert_eq!(parent_instrs[3].opcode, Opcode::Ret);
 
-    // Child: Ret
+    // Child: Exit (the parent's branch skips exactly this range)
     let child_bc = code.entry_bytecode(1, SHARED_BLOB).unwrap();
     let child_instrs = decode::decode(child_bc).unwrap();
     assert_eq!(child_instrs.len(), 1);
-    assert_eq!(child_instrs[0].opcode, Opcode::Ret);
+    assert_eq!(child_instrs[0].opcode, Opcode::Exit);
+    assert_eq!(child_bc, &parent_bc[4..8]);
 
     // Round-trips
     let re_parent = datawin::bytecode::encode::encode(&parent_instrs);
@@ -864,13 +868,30 @@ fn simple_chunks_shdr() {
     let shdr = Shdr::parse(
         &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size],
         SIMPLE_CHUNKS,
+        BytecodeVersion(15),
     )
     .unwrap();
     assert_eq!(shdr.shaders.len(), 1);
-    assert_eq!(
-        shdr.shaders[0].name.resolve(SIMPLE_CHUNKS).unwrap(),
-        "shader_name"
-    );
+    let s = shdr.shaders[0].as_ref().unwrap();
+    let r = |x: datawin::string_table::StringRef| x.resolve(SIMPLE_CHUNKS).unwrap();
+    assert_eq!(r(s.name), "shader_name");
+    assert_eq!(s.kind, 0x8000_0001);
+    assert_eq!(r(s.glsl_es_vertex), "glsl_es_vs");
+    assert_eq!(r(s.glsl_es_fragment), "glsl_es_fs");
+    assert_eq!(r(s.glsl_vertex), "glsl_vs");
+    assert_eq!(r(s.glsl_fragment), "glsl_fs");
+    assert_eq!(r(s.hlsl9_vertex), "hlsl9_vs");
+    assert_eq!(r(s.hlsl9_fragment), "hlsl9_fs");
+}
+
+/// Shader entries under a bytecode version whose layout is unverified are an error.
+#[test]
+fn shdr_unverified_version_is_error() {
+    let index = ChunkIndex::parse(SIMPLE_CHUNKS).unwrap();
+    let entry = index.find(b"SHDR").unwrap();
+    let chunk = &SIMPLE_CHUNKS[entry.data_offset()..entry.data_offset() + entry.size];
+    let err = Shdr::parse(chunk, SIMPLE_CHUNKS, BytecodeVersion(16)).unwrap_err();
+    assert!(err.to_string().contains("unverified"), "{err}");
 }
 
 #[test]
@@ -1088,7 +1109,9 @@ fn font_parse() {
     let entry = index.find(b"FONT").unwrap();
     let font = Font::parse(
         &FONT_FIXTURE[entry.data_offset()..entry.data_offset() + entry.size],
+        entry.data_offset(),
         FONT_FIXTURE,
+        BytecodeVersion(15),
     )
     .unwrap();
 
@@ -1103,7 +1126,7 @@ fn font_parse() {
     assert_eq!(f.charset, 0);
     assert_eq!(f.antialias, 2);
     assert_eq!(f.range_end, 127);
-    assert_eq!(f.tpag_index, 0);
+    assert_eq!(f.tpag_ptr, 0);
     assert!((f.scale_x - 1.0).abs() < 1e-6);
     assert!((f.scale_y - 1.0).abs() < 1e-6);
 
@@ -1205,4 +1228,92 @@ fn room_parse() {
     assert_eq!(json_u64(&v, "/room/entries/0/height"), 480);
     assert_eq!(json_u64(&v, "/room/entries/0/speed"), 60);
     assert_eq!(json_u64(&v, "/room/entries/0/object_count"), 0);
+}
+
+/// A nested body not preceded by a `b` instruction is a hard error, not a guess.
+#[test]
+fn shared_blob_child_without_skip_branch_is_error() {
+    let mut bin = SHARED_BLOB.to_vec();
+    let index = ChunkIndex::parse(&bin).unwrap();
+    let entry = index.find(b"CODE").unwrap();
+    let code_abs = entry.data_offset();
+    let size = entry.size;
+    // Entry 0's blob starts right after the 4+2*4 byte list and 20-byte header.
+    let blob = code_abs + 12 + 20;
+    bin[blob + 3] = Opcode::Exit as u8; // overwrite the `B` at blob offset 0
+    let err = Code::parse(
+        &bin[code_abs..code_abs + size],
+        code_abs,
+        BytecodeVersion(15),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not preceded by a `b`"), "{err}");
+}
+
+/// A null entry in a non-nullable pointer list is a hard error, not an entry at offset 0.
+#[test]
+fn pointer_list_null_entry_is_error() {
+    let bytes: Vec<u8> = [2u32, 0x20, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let err = datawin::cursor::Cursor::new(&bytes)
+        .read_pointer_list()
+        .unwrap_err();
+    assert!(err.to_string().contains("entry 1"), "{err}");
+}
+
+static EXTN_V15: &[u8] = include_bytes!("fixtures/v15_extn.bin");
+static EXTN_V17: &[u8] = include_bytes!("fixtures/v17_extn.bin");
+static JSON_EXTN_V15: &str = include_str!("fixtures/v15_extn.json");
+static JSON_EXTN_V17: &str = include_str!("fixtures/v17_extn.json");
+
+fn parse_extn_fixture(bin: &[u8], bc: u8) -> datawin::Result<datawin::chunks::extn::Extn> {
+    let index = ChunkIndex::parse(bin).unwrap();
+    let entry = index.find(b"EXTN").unwrap();
+    let off = entry.data_offset();
+    datawin::chunks::extn::Extn::parse(&bin[off..off + entry.size], off, bin, BytecodeVersion(bc))
+}
+
+#[test]
+fn extn_json_file_sizes() {
+    check_json_file_size(JSON_EXTN_V15, EXTN_V15, "v15_extn");
+    check_json_file_size(JSON_EXTN_V17, EXTN_V17, "v17_extn");
+}
+
+/// Both verified entry layouts decode to the same extension.
+#[test]
+fn extn_parse_both_layouts() {
+    use datawin::chunks::extn::ExtArgType;
+    for (bin, bc) in [(EXTN_V15, 15), (EXTN_V17, 17)] {
+        let extn = parse_extn_fixture(bin, bc).unwrap();
+        assert_eq!(extn.extensions.len(), 1);
+        let e = &extn.extensions[0];
+        assert_eq!(e.name.resolve(bin).unwrap(), "MyExt");
+        assert_eq!(e.class_name.resolve(bin).unwrap(), "");
+        assert_eq!(e.includes.len(), 1);
+        let inc = &e.includes[0];
+        assert_eq!(inc.filename.resolve(bin).unwrap(), "my.dll");
+        assert_eq!(inc.kind, 1);
+        assert_eq!(inc.functions.len(), 1);
+        let f = &inc.functions[0];
+        assert_eq!(f.name.resolve(bin).unwrap(), "my_fn");
+        assert_eq!(f.external_name.resolve(bin).unwrap(), "my_native");
+        assert_eq!(f.return_type, ExtArgType::Real);
+        assert_eq!(f.args, vec![ExtArgType::String]);
+    }
+}
+
+/// Decoding one layout's bytes as the other is caught, not silently accepted.
+#[test]
+fn extn_wrong_layout_is_error() {
+    assert!(parse_extn_fixture(EXTN_V17, 15).is_err());
+    assert!(parse_extn_fixture(EXTN_V15, 17).is_err());
+}
+
+/// Entries under a bytecode version whose layout is unverified are an error.
+#[test]
+fn extn_unverified_version_is_error() {
+    let err = parse_extn_fixture(EXTN_V15, 16).unwrap_err();
+    assert!(err.to_string().contains("unverified"), "{err}");
 }

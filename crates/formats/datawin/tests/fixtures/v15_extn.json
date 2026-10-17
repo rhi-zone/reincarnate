@@ -1,0 +1,46 @@
+{
+  "_kaitai_limitations": [
+    "push_body: 'size: 0' placeholder — type1-conditional operand length is not declaratively expressible in Kaitai 0.11",
+    "vari_body / func_body in game_maker_data.ksy: stored as raw size-eos blob — version-conditional layout requires cross-chunk GEN8.bytecode_version",
+    "string_ref resolution: Kaitai can read the raw u32 offset but cannot follow the STRG pointer without _root._io seek",
+    "shared_blob per-entry length: parent length is blob_length; a nested child's length is the target of the `b` preceding it — requires decoding bytecode, not expressible in Kaitai",
+    "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
+  ],
+  "fixture": "v15_extn",
+  "description": "EXTN (BC15 entry layout): one extension, one include, one function with one argument",
+  "file_size": 350,
+  "chunks": [
+    {"magic": "GEN8", "data_size": 132},
+    {"magic": "STRG", "data_size": 106},
+    {"magic": "EXTN", "data_size": 80}
+  ],
+  "gen8": {
+    "bytecode_version": 15,
+    "is_debug_disabled": false,
+    "game_id": 1,
+    "major": 1,
+    "minor": 0,
+    "room_count": 0
+  },
+  "strg": {
+    "count": 7,
+    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native"]
+  },
+  "extn": {
+    "count": 1,
+    "_entries": [
+      {
+        "_name": "MyExt",
+        "_includes": [
+          {
+            "_filename": "my.dll",
+            "kind": 1,
+            "_functions": [
+              {"_name": "my_fn", "_external_name": "my_native", "return_type": 2, "args": [1]}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

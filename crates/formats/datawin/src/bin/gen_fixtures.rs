@@ -46,8 +46,8 @@ const KAITAI_LIMITATIONS: &str = r#"[
     "push_body: 'size: 0' placeholder — type1-conditional operand length is not declaratively expressible in Kaitai 0.11",
     "vari_body / func_body in game_maker_data.ksy: stored as raw size-eos blob — version-conditional layout requires cross-chunk GEN8.bytecode_version",
     "string_ref resolution: Kaitai can read the raw u32 offset but cannot follow the STRG pointer without _root._io seek",
-    "shared_blob per-entry length: requires two-pass gap algorithm (sort offsets, compute gaps) — not expressible in Kaitai",
-    "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
+    "shared_blob per-entry length: parent length is blob_length; a nested child's length is the target of the `b` preceding it — requires decoding bytecode, not expressible in Kaitai",
+    "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ]"#;
 
 fn main() -> std::io::Result<()> {
@@ -68,6 +68,8 @@ fn main() -> std::io::Result<()> {
     write_fixture("v15_font", build_v15_font())?;
     write_fixture("v15_objt", build_v15_objt())?;
     write_fixture("v15_room", build_v15_room())?;
+    write_fixture("v15_extn", build_extn(15))?;
+    write_fixture("v17_extn", build_extn(17))?;
 
     Ok(())
 }
@@ -230,19 +232,16 @@ fn build_code_v15_with_meta(
 
 /// Build a BC >= 15 CODE chunk with a GMS2.3+ shared blob (two entries).
 ///
-/// Parent and child share one blob; parent's code starts at offset 0, child's
-/// at offset `parent_bc.len()`. The two-pass length algorithm in the parser
-/// correctly splits the blob.
+/// The parent spans the whole `blob` (offset 0, length `blob.len()`); the
+/// child is nested inside it at `child_offset`, with its own `offset_in_blob`.
 fn build_code_v15_shared_blob(
     parent_name_ref: u32,
-    parent_bc: &[u8],
+    blob: &[u8],
     child_name_ref: u32,
-    child_bc: &[u8],
+    child_offset: u32,
     code_data_abs: usize,
 ) -> Vec<u8> {
-    let parent_len = parent_bc.len() as u32;
-    let child_len = child_bc.len() as u32;
-    let total_blob_len = parent_len + child_len;
+    let total_blob_len = blob.len() as u32;
 
     let mut w = Writer::new();
 
@@ -260,16 +259,15 @@ fn build_code_v15_shared_blob(
     let blob_abs = code_data_abs + entry0_pos + 20;
 
     w.write_u32(parent_name_ref);
-    w.write_u32(total_blob_len); // blob_length = total (both entries share it)
+    w.write_u32(total_blob_len); // blob_length = whole blob (both entries share it)
     w.write_u16(0); // locals_count
     w.write_u16(0); // args_count
                     // bc_rel_addr field is at entry0 + 12; blob is at entry0 + 20 → rel = 8.
     w.write_i32(8);
-    w.write_u32(0); // offset_in_blob = 0 (parent starts at blob[0])
+    w.write_u32(0); // offset_in_blob = 0 (parent starts at blob[0], spans the blob)
 
-    // Write the shared blob (parent bytecode followed by child bytecode).
-    w.write_bytes(parent_bc);
-    w.write_bytes(child_bc);
+    // Write the shared blob (parent code with the child body nested inside).
+    w.write_bytes(blob);
 
     // Entry 1 (child): starts after the blob.
     let entry1_pos = w.position();
@@ -284,7 +282,7 @@ fn build_code_v15_shared_blob(
     let bc_rel_addr_abs = code_data_abs + entry1_pos + 12;
     let rel1 = blob_abs as i64 - bc_rel_addr_abs as i64;
     w.write_i32(rel1 as i32);
-    w.write_u32(parent_len); // offset_in_blob = parent_len (child starts after parent)
+    w.write_u32(child_offset); // offset_in_blob: child body nested inside the parent
 
     w.into_bytes()
 }
@@ -1498,7 +1496,8 @@ pub fn build_v15_scpt() -> (Vec<u8>, String) {
 /// GMS2.3+ shared blob: two CODE entries (parent + child) sharing one
 /// bytecode blob at different `offset_in_blob` values.
 ///
-/// Tests the two-pass gap-based length computation in `Code::parse`.
+/// Tests the nested-body length model in `Code::parse`: the parent spans the whole
+/// blob and the child's length is read from the `b` that skips it.
 pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
     const FORM_HDR: usize = 8;
     const CHUNK_HDR: usize = 8;
@@ -1520,40 +1519,51 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
         str_ref(1, strings, strg_data_abs),
     );
 
-    // Parent: PushI Int16(1) + Ret = 8 bytes.
-    let parent_bc = encode_instructions(&[
+    // Blob (16 bytes), as the GMS2.3+ compiler lays out a nested function:
+    //   0: B +8      parent skips the nested body
+    //   4: Exit      nested body (child)
+    //   8: PushI 1   parent continues
+    //  12: Ret
+    let blob = encode_instructions(&[
         instr(
             0,
+            Opcode::B,
+            DataType::Double,
+            DataType::Double,
+            Operand::Branch(8),
+        ),
+        instr(
+            4,
+            Opcode::Exit,
+            DataType::Double,
+            DataType::Double,
+            Operand::None,
+        ),
+        instr(
+            8,
             Opcode::PushI,
             DataType::Int16,
             DataType::Double,
             Operand::Int16(1),
         ),
         instr(
-            4,
+            12,
             Opcode::Ret,
             DataType::Double,
             DataType::Double,
             Operand::None,
         ),
     ]);
-    // Child: Ret = 4 bytes.
-    let child_bc = encode_instructions(&[instr(
-        0,
-        Opcode::Ret,
-        DataType::Double,
-        DataType::Double,
-        Operand::None,
-    )]);
 
-    let parent_len = parent_bc.len();
-    let child_len = child_bc.len();
+    let parent_len = blob.len();
+    let child_offset = 4;
+    let child_len = 4;
 
     let code_data = build_code_v15_shared_blob(
         str_ref(2, strings, strg_data_abs),
-        &parent_bc,
+        &blob,
         str_ref(3, strings, strg_data_abs),
-        &child_bc,
+        child_offset as u32,
         code_data_abs,
     );
     let code_size = code_data.len();
@@ -1577,7 +1587,7 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
         r#"{{
   "_kaitai_limitations": {limitations},
   "fixture": "v15_shared_blob",
-  "description": "GMS2.3+ shared blob: parent + child share one bytecode blob; two-pass gap algorithm splits lengths",
+  "description": "GMS2.3+ shared blob: child body nested inside the parent's blob; parent spans the whole blob, child length from the skipping branch",
   "file_size": {file_size},
   "chunks": [
     {{"magic": "GEN8", "data_size": {gen8_size}}},
@@ -1599,7 +1609,7 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
   }},
   "code": {{
     "count": 2,
-    "_note": "Both entries have blob_length={total_blob} (total); actual per-entry lengths are computed by the two-pass gap algorithm.",
+    "_note": "Both entries have blob_length={total_blob} (whole blob). The parent spans the whole blob; the child is nested at offset {child_offset} and its length is read from the preceding B instruction.",
     "entries": [
       {{
         "_name": "gml_Script_parent",
@@ -1608,6 +1618,8 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
         "_offset_in_blob": 0,
         "_actual_bc_bytes": {parent_len},
         "_instructions": [
+          {{"opcode": "B", "_branch_bytes": 8}},
+          {{"opcode": "Exit"}},
           {{"opcode": "PushI", "type1": "Int16", "_value_i16": 1}},
           {{"opcode": "Ret"}}
         ]
@@ -1616,10 +1628,10 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
         "_name": "gml_Script_child",
         "locals_count": 0,
         "args_count": 0,
-        "_offset_in_blob": {parent_len},
+        "_offset_in_blob": {child_offset},
         "_actual_bc_bytes": {child_len},
         "_instructions": [
-          {{"opcode": "Ret"}}
+          {{"opcode": "Exit"}}
         ]
       }}
     ]
@@ -1630,7 +1642,8 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
         gen8_size = GEN8_SIZE,
         strg_size = strg_size,
         code_size = code_size,
-        total_blob = parent_len + child_len,
+        total_blob = parent_len,
+        child_offset = child_offset,
         parent_len = parent_len,
         child_len = child_len,
     );
@@ -1642,7 +1655,7 @@ pub fn build_v15_shared_blob() -> (Vec<u8>, String) {
 
 /// Build a pointer-list chunk where each entry is a single StringRef (u32).
 ///
-/// Used by SHDR and BGND: `count(u32) + ptrs[n](u32) + entries[n](name_ref u32 each)`.
+/// Used by BGND: `count(u32) + ptrs[n](u32) + entries[n](name_ref u32 each)`.
 fn build_name_ptr_list_chunk(name_refs: &[u32], chunk_data_abs: usize) -> Vec<u8> {
     let n = name_refs.len();
     let mut w = Writer::new();
@@ -1655,6 +1668,20 @@ fn build_name_ptr_list_chunk(name_refs: &[u32], chunk_data_abs: usize) -> Vec<u8
         let abs = (chunk_data_abs + w.position()) as u32;
         w.patch_u32(ptr_base + i * 4, abs);
         w.write_u32(nr);
+    }
+    w.into_bytes()
+}
+
+/// Build a one-entry SHDR chunk: `count(u32) + ptr(u32) + entry`, where the entry is
+/// `name, kind (0x80000001), glsl_es_vs, glsl_es_fs, glsl_vs, glsl_fs, hlsl9_vs, hlsl9_fs`.
+fn build_shdr_chunk(name_ref: u32, source_refs: [u32; 6], chunk_data_abs: usize) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u32(1);
+    w.write_u32((chunk_data_abs + 8) as u32);
+    w.write_u32(name_ref);
+    w.write_u32(0x8000_0001);
+    for r in source_refs {
+        w.write_u32(r);
     }
     w.into_bytes()
 }
@@ -1686,7 +1713,8 @@ fn build_seqn_chunk(version: u32, name_refs: &[u32], chunk_data_abs: usize) -> V
 ///
 /// - GLOB: flat count + script_ids[] array (no pointer list).
 /// - LANG: flat entry_count + count2 + entries[](name, region StringRef pairs).
-/// - SHDR / BGND: pointer-list → per-entry name StringRef.
+/// - SHDR: pointer-list → entry (name, kind, six source StringRefs).
+/// - BGND: pointer-list → per-entry name StringRef.
 /// - SEQN: version(u32) prefix before the pointer list + per-entry name StringRef.
 pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
     const FORM_HDR: usize = 8;
@@ -1694,7 +1722,7 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
     const GEN8_SIZE: usize = 132;
     const GLOB_SIZE: usize = 8; // count(4) + 1 × script_id(4)
     const LANG_SIZE: usize = 16; // entry_count(4) + count2(4) + 1 × (name+region)(8)
-    const SHDR_SIZE: usize = 12; // count(4) + ptr(4) + entry(4)
+    const SHDR_SIZE: usize = 8 + 32; // count(4) + ptr(4) + entry(name + kind + 6 sources)
     const BGND_SIZE: usize = 12;
     const SEQN_SIZE: usize = 16; // version(4) + count(4) + ptr(4) + entry(4)
 
@@ -1707,6 +1735,12 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
         "sequence_name",
         "English",
         "en",
+        "glsl_es_vs",
+        "glsl_es_fs",
+        "glsl_vs",
+        "glsl_fs",
+        "hlsl9_vs",
+        "hlsl9_fs",
     ];
 
     let gen8_data_abs = FORM_HDR + CHUNK_HDR;
@@ -1743,9 +1777,10 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
     let lang_data = w.into_bytes();
     assert_eq!(lang_data.len(), LANG_SIZE);
 
-    // SHDR: pointer-list + single name_ref per entry.
-    let shdr_data = build_name_ptr_list_chunk(
-        &[str_ref(2, strings, strg_data_abs)], // "shader_name"
+    // SHDR: pointer-list + one full entry (name, kind, six sources).
+    let shdr_data = build_shdr_chunk(
+        str_ref(2, strings, strg_data_abs), // "shader_name"
+        [6, 7, 8, 9, 10, 11].map(|i| str_ref(i, strings, strg_data_abs)),
         shdr_data_abs,
     );
     assert_eq!(shdr_data.len(), SHDR_SIZE);
@@ -1820,8 +1855,8 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
     "room_count": 0
   }},
   "strg": {{
-    "count": 6,
-    "_strings": ["", "bg_name", "shader_name", "sequence_name", "English", "en"]
+    "count": 12,
+    "_strings": ["", "bg_name", "shader_name", "sequence_name", "English", "en", "glsl_es_vs", "glsl_es_fs", "glsl_vs", "glsl_fs", "hlsl9_vs", "hlsl9_fs"]
   }},
   "glob": {{
     "count": 1,
@@ -1836,7 +1871,7 @@ pub fn build_v15_simple_chunks() -> (Vec<u8>, String) {
   }},
   "shdr": {{
     "count": 1,
-    "_entries": [{{"_name": "shader_name"}}]
+    "_entries": [{{"_name": "shader_name", "_kind": 2147483649, "_glsl_es_vertex": "glsl_es_vs", "_glsl_es_fragment": "glsl_es_fs", "_glsl_vertex": "glsl_vs", "_glsl_fragment": "glsl_fs", "_hlsl9_vertex": "hlsl9_vs", "_hlsl9_fragment": "hlsl9_fs"}}]
   }},
   "bgnd": {{
     "count": 1,
@@ -2290,7 +2325,7 @@ pub fn build_v15_optn() -> (Vec<u8>, String) {
 /// Covers FONT (pointer-list → 40-byte entry header + nested glyph pointer list).
 ///
 /// Entry layout: name(4)+display_name(4)+size(4)+bold(4)+italic(4)+range_start(2)
-///   +charset(1)+antialias(1)+range_end(4)+tpag_index(4)+scale_x(4)+scale_y(4) = 40 bytes,
+///   +charset(1)+antialias(1)+range_end(4)+tpag_ptr(4)+scale_x(4)+scale_y(4) = 40 bytes,
 /// followed by a glyph pointer list (count=1, 1 ptr) and 1 glyph entry (14 bytes).
 pub fn build_v15_font() -> (Vec<u8>, String) {
     const FORM_HDR: usize = 8;
@@ -2340,7 +2375,7 @@ pub fn build_v15_font() -> (Vec<u8>, String) {
     w.write_u8(0); // charset = 0
     w.write_u8(2); // antialias = 2
     w.write_u32(127); // range_end = 127
-    w.write_u32(0); // tpag_index = 0
+    w.write_u32(0); // tpag_ptr (synthetic fixture has no TPAG chunk)
     w.write_f32(1.0_f32); // scale_x
     w.write_f32(1.0_f32); // scale_y
                           // Glyph pointer list (inline after header)
@@ -2408,7 +2443,7 @@ pub fn build_v15_font() -> (Vec<u8>, String) {
         "charset": 0,
         "antialias": 2,
         "range_end": 127,
-        "tpag_index": 0,
+        "tpag_ptr": 0,
         "scale_x": 1.0,
         "scale_y": 1.0,
         "glyph_count": 1,
@@ -2763,4 +2798,159 @@ fn encode_instructions(instructions: &[Instruction]) -> Vec<u8> {
         );
     }
     encoded
+}
+
+// ── Fixtures: v15_extn / v17_extn ────────────────────────────────────────────
+
+/// EXTN with one extension, one include file and one function (one argument).
+///
+/// BC15 entry: `folder, name, class_name`, include pointer list inline.
+/// BC17 entry: `folder, name, version, class_name, includes_ptr, options_ptr`;
+/// both pointers address pointer lists elsewhere in the chunk (options empty).
+/// Include: `filename, final_fn, init_fn, kind`, function pointer list inline.
+/// Function: `name, id, kind, return_type, external_name`, arg type list inline.
+pub fn build_extn(bc: u8) -> (Vec<u8>, String) {
+    const FORM_HDR: usize = 8;
+    const CHUNK_HDR: usize = 8;
+    const GEN8_SIZE: usize = 132;
+
+    let strings: &[&str] = &[
+        "",
+        "extn_game",
+        "MyExt",
+        "1.0.0",
+        "my.dll",
+        "my_fn",
+        "my_native",
+    ];
+
+    let gen8_data_abs = FORM_HDR + CHUNK_HDR;
+    let strg_data_abs = gen8_data_abs + GEN8_SIZE + CHUNK_HDR;
+    let strg_data = build_strg(strings, strg_data_abs);
+    let strg_size = strg_data.len();
+    let extn_data_abs = strg_data_abs + strg_size + CHUNK_HDR;
+    let s = |i| str_ref(i, strings, strg_data_abs);
+
+    let gen8_data = build_gen8(bc, s(0), s(0), s(1), s(1));
+
+    let abs = |w: &Writer| (extn_data_abs + w.position()) as u32;
+    let mut w = Writer::new();
+    w.write_u32(1); // extension count
+    let ext_ptr_at = w.position();
+    w.write_u32(0);
+
+    // Extension entry.
+    let e = abs(&w);
+    w.patch_u32(ext_ptr_at, e);
+    w.write_u32(s(0)); // folder name ""
+    w.write_u32(s(2)); // name "MyExt"
+    let inc_ptr_at;
+    if bc >= 17 {
+        w.write_u32(s(3)); // version "1.0.0"
+        w.write_u32(s(0)); // class_name ""
+        let includes_ptr_at = w.position();
+        w.write_u32(0);
+        let options_ptr_at = w.position();
+        w.write_u32(0);
+        let includes = abs(&w);
+        w.patch_u32(includes_ptr_at, includes);
+        w.write_u32(1); // include count
+        inc_ptr_at = w.position();
+        w.write_u32(0);
+        let options = abs(&w);
+        w.patch_u32(options_ptr_at, options);
+        w.write_u32(0); // option count
+    } else {
+        w.write_u32(s(0)); // class_name ""
+        w.write_u32(1); // include count
+        inc_ptr_at = w.position();
+        w.write_u32(0);
+    }
+
+    // Include file.
+    let i = abs(&w);
+    w.patch_u32(inc_ptr_at, i);
+    w.write_u32(s(4)); // filename "my.dll"
+    w.write_u32(s(0)); // final_fn ""
+    w.write_u32(s(0)); // init_fn ""
+    w.write_u32(1); // kind = DLL
+    w.write_u32(1); // function count
+    let fn_ptr_at = w.position();
+    w.write_u32(0);
+
+    // Function.
+    let f = abs(&w);
+    w.patch_u32(fn_ptr_at, f);
+    w.write_u32(s(5)); // name "my_fn"
+    w.write_i32(1); // id
+    w.write_i32(11); // kind
+    w.write_i32(2); // return_type = real
+    w.write_u32(s(6)); // external_name "my_native"
+    w.write_u32(1); // arg count
+    w.write_i32(1); // arg[0] = string
+    let extn_data = w.into_bytes();
+    let extn_size = extn_data.len();
+
+    let bin = assemble_form(&[
+        OutputChunk {
+            magic: *b"GEN8",
+            data: gen8_data,
+        },
+        OutputChunk {
+            magic: *b"STRG",
+            data: strg_data,
+        },
+        OutputChunk {
+            magic: *b"EXTN",
+            data: extn_data,
+        },
+    ]);
+
+    let json = format!(
+        r#"{{
+  "_kaitai_limitations": {limitations},
+  "fixture": "v{bc}_extn",
+  "description": "EXTN (BC{bc} entry layout): one extension, one include, one function with one argument",
+  "file_size": {file_size},
+  "chunks": [
+    {{"magic": "GEN8", "data_size": {gen8_size}}},
+    {{"magic": "STRG", "data_size": {strg_size}}},
+    {{"magic": "EXTN", "data_size": {extn_size}}}
+  ],
+  "gen8": {{
+    "bytecode_version": {bc},
+    "is_debug_disabled": false,
+    "game_id": 1,
+    "major": 1,
+    "minor": 0,
+    "room_count": 0
+  }},
+  "strg": {{
+    "count": 7,
+    "_strings": ["", "extn_game", "MyExt", "1.0.0", "my.dll", "my_fn", "my_native"]
+  }},
+  "extn": {{
+    "count": 1,
+    "_entries": [
+      {{
+        "_name": "MyExt",
+        "_includes": [
+          {{
+            "_filename": "my.dll",
+            "kind": 1,
+            "_functions": [
+              {{"_name": "my_fn", "_external_name": "my_native", "return_type": 2, "args": [1]}}
+            ]
+          }}
+        ]
+      }}
+    ]
+  }}
+}}"#,
+        limitations = KAITAI_LIMITATIONS,
+        file_size = bin.len(),
+        gen8_size = GEN8_SIZE,
+    );
+
+    (bin, json)
 }

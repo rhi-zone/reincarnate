@@ -123,12 +123,37 @@ impl<'a> Cursor<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|e| Error::InvalidString { offset, source: e })
     }
 
-    /// Read a pointer list: u32 count, then count × u32 absolute offsets.
+    /// Read a pointer list whose entries are all present: u32 count, then
+    /// count × u32 absolute offsets.
+    ///
+    /// A null (0) entry is a hard error: no corpus data.win has one in these
+    /// lists, so how a null slot would be meant is unverified. Lists known to
+    /// contain null slots use [`Cursor::read_nullable_pointer_list`].
     pub fn read_pointer_list(&mut self) -> Result<Vec<u32>> {
+        let at = self.pos;
+        self.read_nullable_pointer_list()?
+            .into_iter()
+            .enumerate()
+            .map(|(i, ptr)| {
+                ptr.ok_or_else(|| Error::Parse {
+                    context: "pointer list",
+                    message: format!("entry {i} of the list at offset {at:#x} is null"),
+                })
+            })
+            .collect()
+    }
+
+    /// Read a pointer list that may contain null slots: u32 count, then
+    /// count × u32 absolute offsets, where 0 is `None` (an empty slot that
+    /// still occupies its index).
+    pub fn read_nullable_pointer_list(&mut self) -> Result<Vec<Option<u32>>> {
         let count = self.read_u32()? as usize;
         let mut offsets = Vec::with_capacity(count);
         for _ in 0..count {
-            offsets.push(self.read_u32()?);
+            offsets.push(match self.read_u32()? {
+                0 => None,
+                ptr => Some(ptr),
+            });
         }
         Ok(offsets)
     }

@@ -210,8 +210,13 @@ impl DataWin {
             return Ok(None);
         }
         self.get_or_parse(b"EXTN", || {
+            let entry = self
+                .index
+                .find(b"EXTN")
+                .ok_or(Error::ChunkNotFound { magic: *b"EXTN" })?;
             let chunk_data = self.index.chunk_data(&self.data, b"EXTN")?;
-            Extn::parse(chunk_data, &self.data)
+            let version = self.gen8()?.bytecode_version;
+            Extn::parse(chunk_data, entry.data_offset(), &self.data, version)
         })?;
         Ok(Some(self.cached(b"EXTN")))
     }
@@ -259,7 +264,8 @@ impl DataWin {
     pub fn shdr(&self) -> Result<&Shdr> {
         self.get_or_parse(b"SHDR", || {
             let chunk_data = self.index.chunk_data(&self.data, b"SHDR")?;
-            Shdr::parse(chunk_data, &self.data)
+            let version = self.gen8()?.bytecode_version;
+            Shdr::parse(chunk_data, &self.data, version)
         })?;
         Ok(self.cached(b"SHDR"))
     }
@@ -298,8 +304,13 @@ impl DataWin {
     /// FONT chunk (font definitions).
     pub fn font(&self) -> Result<&Font> {
         self.get_or_parse(b"FONT", || {
+            let entry = self
+                .index
+                .find(b"FONT")
+                .ok_or(Error::ChunkNotFound { magic: *b"FONT" })?;
             let chunk_data = self.index.chunk_data(&self.data, b"FONT")?;
-            Font::parse(chunk_data, &self.data)
+            let version = self.gen8()?.bytecode_version;
+            Font::parse(chunk_data, entry.data_offset(), &self.data, version)
         })?;
         Ok(self.cached(b"FONT"))
     }

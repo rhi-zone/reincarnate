@@ -3,16 +3,16 @@
     "push_body: 'size: 0' placeholder — type1-conditional operand length is not declaratively expressible in Kaitai 0.11",
     "vari_body / func_body in game_maker_data.ksy: stored as raw size-eos blob — version-conditional layout requires cross-chunk GEN8.bytecode_version",
     "string_ref resolution: Kaitai can read the raw u32 offset but cannot follow the STRG pointer without _root._io seek",
-    "shared_blob per-entry length: requires two-pass gap algorithm (sort offsets, compute gaps) — not expressible in Kaitai",
-    "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
+    "shared_blob per-entry length: parent length is blob_length; a nested child's length is the target of the `b` preceding it — requires decoding bytecode, not expressible in Kaitai",
+    "pointer_list entries: code/scpt/font/room/sprt/tpag/txtr/sond/audo/shdr/bgnd/objt/extn entries require absolute seek — Kaitai stores only count+offset array, not parsed entry structs"
   ],
   "fixture": "v15_shared_blob",
-  "description": "GMS2.3+ shared blob: parent + child share one bytecode blob; two-pass gap algorithm splits lengths",
-  "file_size": 312,
+  "description": "GMS2.3+ shared blob: child body nested inside the parent's blob; parent spans the whole blob, child length from the skipping branch",
+  "file_size": 316,
   "chunks": [
     {"magic": "GEN8", "data_size": 132},
     {"magic": "STRG", "data_size": 84},
-    {"magic": "CODE", "data_size": 64}
+    {"magic": "CODE", "data_size": 68}
   ],
   "gen8": {
     "bytecode_version": 15,
@@ -29,15 +29,17 @@
   },
   "code": {
     "count": 2,
-    "_note": "Both entries have blob_length=12 (total); actual per-entry lengths are computed by the two-pass gap algorithm.",
+    "_note": "Both entries have blob_length=16 (whole blob). The parent spans the whole blob; the child is nested at offset 4 and its length is read from the preceding B instruction.",
     "entries": [
       {
         "_name": "gml_Script_parent",
         "locals_count": 0,
         "args_count": 0,
         "_offset_in_blob": 0,
-        "_actual_bc_bytes": 8,
+        "_actual_bc_bytes": 16,
         "_instructions": [
+          {"opcode": "B", "_branch_bytes": 8},
+          {"opcode": "Exit"},
           {"opcode": "PushI", "type1": "Int16", "_value_i16": 1},
           {"opcode": "Ret"}
         ]
@@ -46,10 +48,10 @@
         "_name": "gml_Script_child",
         "locals_count": 0,
         "args_count": 0,
-        "_offset_in_blob": 8,
+        "_offset_in_blob": 4,
         "_actual_bc_bytes": 4,
         "_instructions": [
-          {"opcode": "Ret"}
+          {"opcode": "Exit"}
         ]
       }
     ]
