@@ -19,9 +19,8 @@ export function isNetworkConnected(): boolean {
 
 /**
  * Write text to the system clipboard asynchronously.
- * No-op if the Clipboard API is unavailable (e.g. non-secure context).
  */
 // HANDWRITTEN
 export function writeClipboard(text: string): void {
-  navigator.clipboard?.writeText(text);
+  void navigator.clipboard.writeText(text);
 }

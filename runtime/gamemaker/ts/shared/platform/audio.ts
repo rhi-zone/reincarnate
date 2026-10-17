@@ -135,24 +135,12 @@ export async function loadAudio(
     });
   }
 
+  if (!url) throw new Error("loadAudio: empty url");
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`loadAudio: fetch of "${url}" failed with status ${res.status}`);
+  const decoded = await state.ctx.decodeAudioData(await res.arrayBuffer());
   const bufferId = state.buffers.length;
-
-  if (!url) {
-    state.buffers.push(null);
-    return bufferId;
-  }
-
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      state.buffers.push(null);
-      return bufferId;
-    }
-    state.buffers.push(await state.ctx.decodeAudioData(await res.arrayBuffer()));
-  } catch {
-    state.buffers.push(null);
-  }
-
+  state.buffers.push(decoded);
   return bufferId;
 }
 
@@ -226,17 +214,19 @@ export function createNode(state: AudioState, kind: NodeKind): NodeHandle {
 export function connect(state: AudioState, from: NodeHandle, to: NodeHandle): void {
   const fromNode = state.nodes.get(from);
   const toNode = state.nodes.get(to);
-  if (!fromNode || !toNode) return;
+  if (!fromNode) throw new Error(`connect: unknown source node ${from}`);
+  if (!toNode) throw new Error(`connect: unknown destination node ${to}`);
   fromNode.outputNode.connect(toNode.inputNode);
 }
 
-/** Remove a directed edge. Safe to call if not connected. */
+/** Remove a directed edge. */
 // HANDWRITTEN
 export function disconnect(state: AudioState, from: NodeHandle, to: NodeHandle): void {
   const fromNode = state.nodes.get(from);
   const toNode = state.nodes.get(to);
-  if (!fromNode || !toNode) return;
-  try { fromNode.outputNode.disconnect(toNode.inputNode); } catch { /* not connected */ }
+  if (!fromNode) throw new Error(`disconnect: unknown source node ${from}`);
+  if (!toNode) throw new Error(`disconnect: unknown destination node ${to}`);
+  fromNode.outputNode.disconnect(toNode.inputNode);
 }
 
 /**
@@ -257,22 +247,32 @@ export function setNodeParam(state: AudioState, nodeId: NodeHandle, kind: ParamK
   }
 }
 
-/** Get the current value of a node parameter. Returns 0 if node or param not found. */
+/** Get the current value of a node parameter. Throws if node or param not found. */
 // HANDWRITTEN
 export function getNodeParam(state: AudioState, nodeId: NodeHandle, kind: ParamKind): number {
-  return state.nodes.get(nodeId)?.audioParams.get(kind)?.value ?? 0;
+  const node = state.nodes.get(nodeId);
+  if (!node) throw new Error(`getNodeParam: unknown node ${nodeId}`);
+  const ap = node.audioParams.get(kind);
+  if (ap === undefined) throw new Error(`getNodeParam: node kind "${node.kind}" does not support param "${kind}"`);
+  return ap.value;
 }
 
 /** Disconnect and remove a node from the graph. */
 // HANDWRITTEN
 export function destroyNode(state: AudioState, nodeId: NodeHandle): void {
   const node = state.nodes.get(nodeId);
-  if (!node) return;
-  try { node.inputNode.disconnect(); } catch {}
+  if (!node) throw new Error(`destroyNode: unknown node ${nodeId}`);
+  node.inputNode.disconnect();
   state.nodes.delete(nodeId);
 }
 
 // ---- Internal voice helper ----
+
+function requireVoice(state: AudioState, fn: string, voiceId: VoiceHandle): PlayingVoice {
+  const v = state.voices.get(voiceId);
+  if (!v) throw new Error(`${fn}: unknown voice ${voiceId}`);
+  return v;
+}
 
 function _makeSource(
   state: AudioState,
@@ -347,7 +347,7 @@ export function stop(state: AudioState, voiceId: VoiceHandle): void {
   const v = state.voices.get(voiceId);
   if (!v) return;
   v.stoppedProgrammatically = true;
-  try { v.source.stop(); } catch { /* already ended */ }
+  v.source.stop();
   state.voices.delete(voiceId);
 }
 
@@ -363,7 +363,7 @@ export function pause(state: AudioState, voiceId: VoiceHandle): void {
   v.pauseOffset = state.ctx.currentTime - v.startTime;
   v.paused = true;
   v.stoppedProgrammatically = true;
-  try { v.source.stop(); } catch { /* already ended */ }
+  v.source.stop();
 }
 
 // HANDWRITTEN
@@ -396,7 +396,7 @@ export function isPlaying(state: AudioState, voiceId: VoiceHandle): boolean {
 
 // HANDWRITTEN
 export function isPaused(state: AudioState, voiceId: VoiceHandle): boolean {
-  return state.voices.get(voiceId)?.paused ?? false;
+  return requireVoice(state, "isPaused", voiceId).paused;
 }
 
 /** Register a callback for natural completion of a voice (not triggered by stop/pause/stopAll/stopGroup/stopNode). */
@@ -421,7 +421,7 @@ export function setVoiceGain(state: AudioState, voiceId: VoiceHandle, gain: numb
 
 // HANDWRITTEN
 export function getVoiceGain(state: AudioState, voiceId: VoiceHandle): number {
-  return state.voices.get(voiceId)?.gainNode.gain.value ?? 0;
+  return requireVoice(state, "getVoiceGain", voiceId).gainNode.gain.value;
 }
 
 // HANDWRITTEN
@@ -438,7 +438,7 @@ export function setVoicePitch(state: AudioState, voiceId: VoiceHandle, pitch: nu
 
 // HANDWRITTEN
 export function getVoicePitch(state: AudioState, voiceId: VoiceHandle): number {
-  return state.voices.get(voiceId)?.pitch ?? 1;
+  return requireVoice(state, "getVoicePitch", voiceId).pitch;
 }
 
 // HANDWRITTEN
@@ -451,7 +451,7 @@ export function setVoicePan(state: AudioState, voiceId: VoiceHandle, pan: number
 
 // HANDWRITTEN
 export function getVoicePan(state: AudioState, voiceId: VoiceHandle): number {
-  return state.voices.get(voiceId)?.pan ?? 0;
+  return requireVoice(state, "getVoicePan", voiceId).pan;
 }
 
 /** Convenience: set master gain (equivalent to setNodeParam(state, 0, "gain", gain)). */
@@ -488,10 +488,12 @@ export function setPosition(state: AudioState, voiceId: VoiceHandle, pos: number
   });
 }
 
-/** Returns the duration in seconds of the decoded buffer, or 0 if not found. */
+/** Returns the duration in seconds of the decoded buffer. Throws if the buffer is unknown or freed. */
 // HANDWRITTEN
 export function bufferDuration(state: AudioState, bufferId: BufferHandle): number {
-  return state.buffers[bufferId]?.duration ?? 0;
+  const buffer = state.buffers[bufferId];
+  if (!buffer) throw new Error(`bufferDuration: unknown or freed buffer ${bufferId}`);
+  return buffer.duration;
 }
 
 /** Free a decoded buffer. Does not affect voices already playing from it. */

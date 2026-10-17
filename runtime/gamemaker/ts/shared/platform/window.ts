@@ -23,22 +23,22 @@ export function openUrl(url: string): void {
   window.open(url, "_blank");
 }
 
-/** Attempt to close the browser window/tab. May be a no-op in most browsers. */
+/** Attempt to close the browser window/tab. */
 // HANDWRITTEN
 export function closeWindow(): void {
-  try { window.close(); } catch { /* not permitted in most browsers */ }
+  window.close();
 }
 
-/** Request the browser to enter fullscreen mode. No-op if unsupported. */
+/** Request the browser to enter fullscreen mode. */
 // HANDWRITTEN
 export function requestFullscreen(): void {
-  document.documentElement.requestFullscreen?.();
+  void document.documentElement.requestFullscreen();
 }
 
-/** Exit fullscreen mode. No-op if not currently fullscreen. */
+/** Exit fullscreen mode. */
 // HANDWRITTEN
 export function exitFullscreen(): void {
-  document.exitFullscreen?.();
+  void document.exitFullscreen();
 }
 
 /** Set the browser tab/window title. */
@@ -55,14 +55,11 @@ export function windowHasFocus(): boolean {
 
 /**
  * Trigger a browser file download from a data URL.
- * No-op if the Anchor/click API is unavailable (e.g. non-browser context).
  */
 // HANDWRITTEN
 export function downloadDataUrl(dataUrl: string, filename: string): void {
-  try {
-    const a = document.createElement("a");
-    a.href = dataUrl;
-    a.download = filename;
-    a.click();
-  } catch { /* ignore: may fail in non-browser environments */ }
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = filename;
+  a.click();
 }

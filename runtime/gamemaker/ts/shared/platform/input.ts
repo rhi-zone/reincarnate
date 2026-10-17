@@ -253,6 +253,12 @@ export function onTouchEnd(
   });
 }
 
+function requireTouch(state: InputState, fn: string, id: number): { x: number; y: number } {
+  const t = state.touches.get(id);
+  if (t === undefined) throw new Error(`${fn}: unknown touch ${id}`);
+  return t;
+}
+
 // HANDWRITTEN
 export function touchCount(state: InputState, _device: number): number {
   return state.touches.size;
@@ -260,15 +266,27 @@ export function touchCount(state: InputState, _device: number): number {
 
 // HANDWRITTEN
 export function touchX(state: InputState, _device: number, id: number): number {
-  return state.touches.get(id)?.x ?? 0;
+  return requireTouch(state, "touchX", id).x;
 }
 
 // HANDWRITTEN
 export function touchY(state: InputState, _device: number, id: number): number {
-  return state.touches.get(id)?.y ?? 0;
+  return requireTouch(state, "touchY", id).y;
 }
 
 // --- Gamepad ---
+
+function requireGamepad(fn: string, device: number): Gamepad {
+  const gp = navigator.getGamepads()[device];
+  if (!gp) throw new Error(`${fn}: no gamepad in slot ${device}`);
+  return gp;
+}
+
+function requireGamepadButton(fn: string, device: number, button: number): GamepadButton {
+  const b = requireGamepad(fn, device).buttons[button];
+  if (b === undefined) throw new Error(`${fn}: gamepad ${device} has no button ${button}`);
+  return b;
+}
 
 // HANDWRITTEN
 export function deviceAxis(
@@ -276,7 +294,9 @@ export function deviceAxis(
   device: number,
   axis: number,
 ): number {
-  return navigator.getGamepads()[device]?.axes[axis] ?? 0;
+  const v = requireGamepad("deviceAxis", device).axes[axis];
+  if (v === undefined) throw new Error(`deviceAxis: gamepad ${device} has no axis ${axis}`);
+  return v;
 }
 
 // HANDWRITTEN
@@ -285,7 +305,7 @@ export function deviceButtonPressed(
   device: number,
   button: number,
 ): boolean {
-  return navigator.getGamepads()[device]?.buttons[button]?.pressed ?? false;
+  return requireGamepadButton("deviceButtonPressed", device, button).pressed;
 }
 
 // HANDWRITTEN
@@ -294,7 +314,7 @@ export function deviceButtonValue(
   device: number,
   button: number,
 ): number {
-  return navigator.getGamepads()[device]?.buttons[button]?.value ?? 0;
+  return requireGamepadButton("deviceButtonValue", device, button).value;
 }
 
 // HANDWRITTEN
@@ -302,7 +322,8 @@ export function deviceConnected(
   _state: InputState,
   device: number,
 ): boolean {
-  return navigator.getGamepads()[device]?.connected ?? false;
+  const gp = navigator.getGamepads()[device];
+  return gp != null && gp.connected;
 }
 
 // HANDWRITTEN
@@ -310,7 +331,7 @@ export function deviceDescription(
   _state: InputState,
   device: number,
 ): string {
-  return navigator.getGamepads()[device]?.id ?? "";
+  return requireGamepad("deviceDescription", device).id;
 }
 
 // HANDWRITTEN
@@ -321,8 +342,7 @@ export function deviceCount(_state: InputState): number {
 /** Snapshot the pressed state of all buttons for a gamepad (for pressed/released edge detection). */
 // HANDWRITTEN
 export function snapshotGamepadButtons(_state: InputState, device: number): boolean[] {
-  const gp = navigator.getGamepads()[device];
-  return gp ? gp.buttons.map(b => b.pressed) : [];
+  return requireGamepad("snapshotGamepadButtons", device).buttons.map(b => b.pressed);
 }
 
 /** Return the number of gamepad slots (including disconnected). */

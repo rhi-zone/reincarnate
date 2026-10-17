@@ -11,6 +11,14 @@ import { ACTIVE, noop } from "./constants";
 
 interface ButtonState { pressed: boolean; released: boolean; held: boolean; }
 
+/** Look up a GML mouse button (1-based). Throws for buttons that are not tracked. */
+// HANDWRITTEN
+export function mouseButton(input: InputState, button: number): ButtonState {
+  const b = input.mouse.buttons[button - 1];
+  if (b === undefined) throw new Error(`mouse button ${button} is not tracked`);
+  return b;
+}
+
 // HANDWRITTEN
 export class InputState {
   mouse = {
@@ -41,15 +49,15 @@ export function createInputAPI(rt: GameRuntime) {
   function mouse_wheel_down(): boolean { return input.mouse.wheelDown; }
 
   function mouse_check_button(button: number): boolean {
-    return input.mouse.buttons[button - 1]?.held ?? false;
+    return mouseButton(input, button).held;
   }
 
   function mouse_check_button_pressed(button: number): boolean {
-    return input.mouse.buttons[button - 1]?.pressed ?? false;
+    return mouseButton(input, button).pressed;
   }
 
   function mouse_check_button_released(button: number): boolean {
-    return input.mouse.buttons[button - 1]?.released ?? false;
+    return mouseButton(input, button).released;
   }
 
   function keyboard_check(key: number): boolean {

@@ -22,7 +22,7 @@ import { displayWidth, displayHeight, openUrl, closeWindow, requestFullscreen, e
 import { PersistenceState, initPersistence, storePersistence, fetchPersistence, removePersistence, listPersistenceKeys } from "../shared/platform/persistence";
 import type { RenderRoot } from "../shared/render-root";
 import { DrawState } from "./draw";
-import { InputState } from "./input";
+import { InputState, mouseButton } from "./input";
 import { InputState as PlatformInputState, onMouseMove, onMouseDown, onMouseUp, onKeyDown, onKeyUp, onScroll, deviceAxis, deviceButtonPressed, deviceConnected, deviceDescription, deviceCount, snapshotGamepadButtons, gamepadSlotCount } from "../shared/platform";
 import { Colors, HAligns, VAligns, gmlColorToCss } from "./color";
 import { StorageState } from "./storage";
@@ -195,7 +195,6 @@ export class GameRuntime {
   async_load = -1;
   roomVariables: GMLObject[] = [];
   classes: (typeof GMLObject)[] = [];
-  roomCreationCode: (((_rt: GameRuntime) => void) | undefined)[] = [];
   textureSheets: HTMLImageElement[] = [];
   _classesEnum: Record<string, number> = {};
   _roomInstances: GMLRoom[] = [];
@@ -472,15 +471,15 @@ export class GameRuntime {
   mouse_wheel_down(): boolean { return this._input.mouse.wheelDown; }
 
   mouse_check_button(button: number): boolean {
-    return this._input.mouse.buttons[button - 1]?.held ?? false;
+    return mouseButton(this._input, button).held;
   }
 
   mouse_check_button_pressed(button: number): boolean {
-    return this._input.mouse.buttons[button - 1]?.pressed ?? false;
+    return mouseButton(this._input, button).pressed;
   }
 
   mouse_check_button_released(button: number): boolean {
-    return this._input.mouse.buttons[button - 1]?.released ?? false;
+    return mouseButton(this._input, button).released;
   }
 
   keyboard_check(key: number): boolean {
@@ -587,7 +586,7 @@ export class GameRuntime {
     const sectionList = str.split(/\s+(?=\[[^\]]+\])/g);
     for (const sectionStr of sectionList) {
       const m = sectionStr.match(/^(?:\[([^\]]+)\])([\s\S]+)/);
-      if (!m) continue;
+      if (!m) throw new Error(`ini_open_from_string: malformed section "${sectionStr}"`);
       const [, name, contents] = m;
       const section: Record<string, string> = {};
       const keyList = contents!.trim().split(/\s+(?=.+=.+)/g);
@@ -933,7 +932,9 @@ export class GameRuntime {
     if (this._self) this._self.alarm[alarm] = steps;
   }
   alarm_get(inst: any, alarm: number): number {
-    return inst?.alarm?.[alarm] ?? -1;
+    if (inst == null) throw new Error("alarm_get: no instance");
+    // -1 is the GML value of an alarm that is not running.
+    return inst.alarm[alarm] ?? -1;
   }
 
   // ---- Misc pure utility ----
@@ -1018,8 +1019,7 @@ export class GameRuntime {
   surface_exists(surf: number): boolean { return this._surfaces.has(surf); }
   surface_free(surf: number): void { this._surfaces.delete(surf); }
   surface_set_target(surf: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return;
+    const canvas = this._surface(surf);
     this._surfaceCtxStack.push(this._gfx.ctx);
     this._surfaceIdStack.push(surf);
     this._gfx.ctx = canvas.getContext("2d")!;
@@ -1029,22 +1029,19 @@ export class GameRuntime {
     this._surfaceIdStack.pop();
     if (prev !== undefined) this._gfx.ctx = prev;
   }
-  surface_get_width(surf: number): number { return this._surfaces.get(surf)?.width ?? 0; }
-  surface_get_height(surf: number): number { return this._surfaces.get(surf)?.height ?? 0; }
+  surface_get_width(surf: number): number { return this._surface(surf).width; }
+  surface_get_height(surf: number): number { return this._surface(surf).height; }
   surface_getpixel(surf: number, x: number, y: number): number {
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return 0;
+    const canvas = this._surface(surf);
     const ctx = canvas.getContext("2d")!;
     const px = ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
     return px[0]! | (px[1]! << 8) | (px[2]! << 16);  // GML BGR color
   }
   draw_surface(surf: number, x: number, y: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (canvas) this._gfx.ctx.drawImage(canvas, x, y);
+    this._gfx.ctx.drawImage(this._surface(surf), x, y);
   }
   draw_surface_ext(surf: number, x: number, y: number, xs: number, ys: number, rot: number, _col: number, alpha: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return;
+    const canvas = this._surface(surf);
     const ctx = this._gfx.ctx;
     ctx.save();
     ctx.translate(x, y);
@@ -1055,8 +1052,7 @@ export class GameRuntime {
     ctx.restore();
   }
   draw_surface_part(surf: number, left: number, top: number, w: number, h: number, x: number, y: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (canvas) this._gfx.ctx.drawImage(canvas, left, top, w, h, x, y, w, h);
+    this._gfx.ctx.drawImage(this._surface(surf), left, top, w, h, x, y, w, h);
   }
 
   // ---- Shader API (WebGL2 post-process) ----
@@ -1160,7 +1156,7 @@ export class GameRuntime {
 
   shader_set_uniform_f(handle: number, ...vals: number[]): void {
     const gl = this._gfx.gl; if (!gl) return;
-    const info = this._uniformHandleToName.get(handle); if (!info) return;
+    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
     const prog = this._shaderCache.get(info.sh); if (!prog) return;
     let loc = prog.uniformLocations.get(info.name);
     if (!loc) {
@@ -1177,7 +1173,7 @@ export class GameRuntime {
 
   shader_set_uniform_i(handle: number, ...vals: number[]): void {
     const gl = this._gfx.gl; if (!gl) return;
-    const info = this._uniformHandleToName.get(handle); if (!info) return;
+    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
     const prog = this._shaderCache.get(info.sh); if (!prog) return;
     let loc = prog.uniformLocations.get(info.name);
     if (!loc) {
@@ -1194,7 +1190,7 @@ export class GameRuntime {
 
   shader_set_uniform_f_array(handle: number, arr: number[]): void {
     const gl = this._gfx.gl; if (!gl) return;
-    const info = this._uniformHandleToName.get(handle); if (!info) return;
+    const info = this._need(this._uniformHandleToName, "uniformHandleToName", handle);
     const prog = this._shaderCache.get(info.sh); if (!prog) return;
     let loc = prog.uniformLocations.get(info.name);
     if (!loc) {
@@ -1291,16 +1287,16 @@ export class GameRuntime {
   audio_emitter_free(id: number): void { this._audioEmitters.delete(id); }
   audio_emitter_exists(id: number): boolean { return this._audioEmitters.has(id); }
   audio_emitter_position(id: number, x: number, y: number, z: number): void {
-    const e = this._audioEmitters.get(id);
-    if (e) { e.x = x; e.y = y; e.z = z; }
+    const e = this._need(this._audioEmitters, "audioEmitters", id);
+    e.x = x; e.y = y; e.z = z;
   }
   audio_emitter_velocity(id: number, vx: number, vy: number, vz: number): void {
-    const e = this._audioEmitters.get(id);
-    if (e) { e.vx = vx; e.vy = vy; e.vz = vz; }
+    const e = this._need(this._audioEmitters, "audioEmitters", id);
+    e.vx = vx; e.vy = vy; e.vz = vz;
   }
   audio_emitter_falloff(id: number, falloff_ref: number, falloff_max: number, falloff_factor: number): void {
-    const e = this._audioEmitters.get(id);
-    if (e) { e.falloff_ref = falloff_ref; e.falloff_max = falloff_max; e.falloff_factor = falloff_factor; }
+    const e = this._need(this._audioEmitters, "audioEmitters", id);
+    e.falloff_ref = falloff_ref; e.falloff_max = falloff_max; e.falloff_factor = falloff_factor;
   }
   audio_play_sound_on(emitter: number, sound: number, loop: boolean, priority: number): number {
     // Emitter-based spatial audio — play without spatial positioning until WebAudio panner is wired up
@@ -1319,13 +1315,13 @@ export class GameRuntime {
   }
   part_system_destroy(sys: number): void { this._partSystems.delete(sys); }
   part_system_exists(sys: number): boolean { return this._partSystems.has(sys); }
-  part_system_position(sys: number, x: number, y: number): void { const s = this._partSystems.get(sys); if (s) s.pos = [x, y]; }
-  part_system_draw_order(sys: number, order: boolean): void { const s = this._partSystems.get(sys); if (s) s.drawOrder = order; }
-  part_system_automatic_draw(sys: number, on: boolean): void { const s = this._partSystems.get(sys); if (s) s.autoDraw = on; }
-  part_system_automatic_update(sys: number, on: boolean): void { const s = this._partSystems.get(sys); if (s) s.autoUpdate = on; }
-  part_system_depth(sys: number, depth: number): void { const s = this._partSystems.get(sys); if (s) s.depth = depth; }
-  part_system_drawit(sys: number): void { const s = this._partSystems.get(sys); if (s) this._partDraw(s); }
-  part_system_clear(sys: number): void { const s = this._partSystems.get(sys); if (s) s.particles = []; }
+  part_system_position(sys: number, x: number, y: number): void { const s = this._need(this._partSystems, "partSystems", sys); s.pos = [x, y]; }
+  part_system_draw_order(sys: number, order: boolean): void { const s = this._need(this._partSystems, "partSystems", sys); s.drawOrder = order; }
+  part_system_automatic_draw(sys: number, on: boolean): void { const s = this._need(this._partSystems, "partSystems", sys); s.autoDraw = on; }
+  part_system_automatic_update(sys: number, on: boolean): void { const s = this._need(this._partSystems, "partSystems", sys); s.autoUpdate = on; }
+  part_system_depth(sys: number, depth: number): void { const s = this._need(this._partSystems, "partSystems", sys); s.depth = depth; }
+  part_system_drawit(sys: number): void { const s = this._need(this._partSystems, "partSystems", sys); this._partDraw(s); }
+  part_system_clear(sys: number): void { const s = this._need(this._partSystems, "partSystems", sys); s.particles = []; }
   part_type_create(): number {
     const id = this._nextPartId++;
     this._partTypes.set(id, defaultPartType());
@@ -1333,53 +1329,54 @@ export class GameRuntime {
   }
   part_type_destroy(type: number): void { this._partTypes.delete(type); }
   part_type_exists(type: number): boolean { return this._partTypes.has(type); }
-  part_type_clear(type: number): void { const t = this._partTypes.get(type); if (t) Object.assign(t, defaultPartType()); }
-  part_type_life(type: number, min: number, max: number): void { const t = this._partTypes.get(type); if (t) t.life = [min, max]; }
-  part_type_direction(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._partTypes.get(type); if (t) t.direction = [min, max, inc, wiggle]; }
-  part_type_speed(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._partTypes.get(type); if (t) t.speed = [min, max, inc, wiggle]; }
-  part_type_sprite(type: number, spr: number, anim: boolean, stretch: boolean, random: boolean): void { const t = this._partTypes.get(type); if (t) t.sprite = { spr, anim, stretch, random }; }
-  part_type_color1(type: number, col: number): void { const t = this._partTypes.get(type); if (t) t.colors = [col]; }
-  part_type_colour2(type: number, col1: number, col2: number): void { const t = this._partTypes.get(type); if (t) t.colors = [col1, col2]; }
-  part_type_colour3(type: number, col1: number, col2: number, col3: number): void { const t = this._partTypes.get(type); if (t) t.colors = [col1, col2, col3]; }
+  part_type_clear(type: number): void { const t = this._need(this._partTypes, "partTypes", type); Object.assign(t, defaultPartType()); }
+  part_type_life(type: number, min: number, max: number): void { const t = this._need(this._partTypes, "partTypes", type); t.life = [min, max]; }
+  part_type_direction(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.direction = [min, max, inc, wiggle]; }
+  part_type_speed(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.speed = [min, max, inc, wiggle]; }
+  part_type_sprite(type: number, spr: number, anim: boolean, stretch: boolean, random: boolean): void { const t = this._need(this._partTypes, "partTypes", type); t.sprite = { spr, anim, stretch, random }; }
+  part_type_color1(type: number, col: number): void { const t = this._need(this._partTypes, "partTypes", type); t.colors = [col]; }
+  part_type_colour2(type: number, col1: number, col2: number): void { const t = this._need(this._partTypes, "partTypes", type); t.colors = [col1, col2]; }
+  part_type_colour3(type: number, col1: number, col2: number, col3: number): void { const t = this._need(this._partTypes, "partTypes", type); t.colors = [col1, col2, col3]; }
   part_type_colour_hsv(type: number, hmin: number, hmax: number, smin: number, smax: number, vmin: number, vmax: number): void {
-    const t = this._partTypes.get(type); if (!t) return;
+    const t = this._need(this._partTypes, "partTypes", type);
     // Store ranges; randomized per-particle at spawn time in _spawnParticle.
     t.hsvRange = { h1: hmin, h2: hmax, s1: smin, s2: smax, v1: vmin, v2: vmax };
     t.colors = [];
   }
-  part_type_alpha1(type: number, a: number): void { const t = this._partTypes.get(type); if (t) t.alphas = [a]; }
-  part_type_alpha2(type: number, a1: number, a2: number): void { const t = this._partTypes.get(type); if (t) t.alphas = [a1, a2]; }
-  part_type_alpha3(type: number, a1: number, a2: number, a3: number): void { const t = this._partTypes.get(type); if (t) t.alphas = [a1, a2, a3]; }
-  part_type_scale(type: number, xs: number, ys: number): void { const t = this._partTypes.get(type); if (t) t.scale = [xs, ys]; }
-  part_type_size(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._partTypes.get(type); if (t) t.size = [min, max, inc, wiggle]; }
-  part_type_size_x(type: number, xmin: number, xmax: number, xinc: number, xwiggle: number): void { const t = this._partTypes.get(type); if (t) t.sizeX = [xmin, xmax, xinc, xwiggle]; }
-  part_type_size_y(type: number, ymin: number, ymax: number, yinc: number, ywiggle: number): void { const t = this._partTypes.get(type); if (t) t.sizeY = [ymin, ymax, yinc, ywiggle]; }
-  part_type_orientation(type: number, min: number, max: number, inc: number, wiggle: number, relative: boolean): void { const t = this._partTypes.get(type); if (t) t.orientation = [min, max, inc, wiggle, relative]; }
-  part_type_shape(type: number, shape: number): void { const t = this._partTypes.get(type); if (t) t.shape = shape; }
+  part_type_alpha1(type: number, a: number): void { const t = this._need(this._partTypes, "partTypes", type); t.alphas = [a]; }
+  part_type_alpha2(type: number, a1: number, a2: number): void { const t = this._need(this._partTypes, "partTypes", type); t.alphas = [a1, a2]; }
+  part_type_alpha3(type: number, a1: number, a2: number, a3: number): void { const t = this._need(this._partTypes, "partTypes", type); t.alphas = [a1, a2, a3]; }
+  part_type_scale(type: number, xs: number, ys: number): void { const t = this._need(this._partTypes, "partTypes", type); t.scale = [xs, ys]; }
+  part_type_size(type: number, min: number, max: number, inc: number, wiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.size = [min, max, inc, wiggle]; }
+  part_type_size_x(type: number, xmin: number, xmax: number, xinc: number, xwiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.sizeX = [xmin, xmax, xinc, xwiggle]; }
+  part_type_size_y(type: number, ymin: number, ymax: number, yinc: number, ywiggle: number): void { const t = this._need(this._partTypes, "partTypes", type); t.sizeY = [ymin, ymax, yinc, ywiggle]; }
+  part_type_orientation(type: number, min: number, max: number, inc: number, wiggle: number, relative: boolean): void { const t = this._need(this._partTypes, "partTypes", type); t.orientation = [min, max, inc, wiggle, relative]; }
+  part_type_shape(type: number, shape: number): void { const t = this._need(this._partTypes, "partTypes", type); t.shape = shape; }
   part_type_death(_type: number, _kind: number, _step: number): void { /* no-op: on-death particle spawning not implemented */ }
-  part_type_gravity(type: number, gx: number, gy: number): void { const t = this._partTypes.get(type); if (t) t.gravity = [gx, gy]; }
+  part_type_gravity(type: number, gx: number, gy: number): void { const t = this._need(this._partTypes, "partTypes", type); t.gravity = [gx, gy]; }
   part_particles_create(sys: number, x: number, y: number, typeId: number, count: number): void {
-    const s = this._partSystems.get(sys); if (!s) return;
+    const s = this._need(this._partSystems, "partSystems", sys);
     for (let i = 0; i < count; i++) this._spawnParticle(s, x, y, typeId, null);
   }
   part_particles_create_color(sys: number, x: number, y: number, typeId: number, color: number, count: number): void {
-    const s = this._partSystems.get(sys); if (!s) return;
+    const s = this._need(this._partSystems, "partSystems", sys);
     for (let i = 0; i < count; i++) this._spawnParticle(s, x, y, typeId, color);
   }
-  part_particles_clear(sys: number): void { const s = this._partSystems.get(sys); if (s) s.particles = []; }
+  part_particles_clear(sys: number): void { const s = this._need(this._partSystems, "partSystems", sys); s.particles = []; }
   part_emitter_create(sys: number): number {
-    const s = this._partSystems.get(sys); if (!s) return -1;
+    const s = this._need(this._partSystems, "partSystems", sys);
     const id = s.nextEmitId++;
     s.emitters.set(id, { x1: 0, y1: 0, x2: 64, y2: 64, shape: 0, dist: 0 });
     return id;
   }
-  part_emitter_destroy(sys: number, emit: number): void { this._partSystems.get(sys)?.emitters.delete(emit); }
+  part_emitter_destroy(sys: number, emit: number): void { this._need(this._partSystems, "partSystems", sys).emitters.delete(emit); }
   part_emitter_region(sys: number, emit: number, x1: number, y1: number, x2: number, y2: number, shape: number, dist: number): void {
-    const e = this._partSystems.get(sys)?.emitters.get(emit); if (e) Object.assign(e, { x1, y1, x2, y2, shape, dist });
+    const e = this._need(this._need(this._partSystems, "partSystems", sys).emitters, "emitters", emit);
+    Object.assign(e, { x1, y1, x2, y2, shape, dist });
   }
   part_emitter_burst(sys: number, emit: number, typeId: number, count: number): void {
-    const s = this._partSystems.get(sys); if (!s) return;
-    const e = s.emitters.get(emit); if (!e) return;
+    const s = this._need(this._partSystems, "partSystems", sys);
+    const e = this._need(s.emitters, "emitters", emit);
     for (let i = 0; i < count; i++) {
       const [px, py] = this._emitterPoint(e);
       this._spawnParticle(s, px, py, typeId, null);
@@ -1388,13 +1385,13 @@ export class GameRuntime {
   part_emitter_stream(sys: number, emit: number, typeId: number, num: number): void {
     // Called each step (auto-update); we handle it inside _partUpdate instead.
     // Store stream config on the emitter.
-    const e = this._partSystems.get(sys)?.emitters.get(emit); if (!e) return;
+    const e = this._need(this._need(this._partSystems, "partSystems", sys).emitters, "emitters", emit);
     e.stream = { typeId, num };
   }
 
   // ---- Particle internals ----
   private _spawnParticle(s: PartSystem, x: number, y: number, typeId: number, colorOverride: number | null): void {
-    const t = this._partTypes.get(typeId); if (!t) return;
+    const t = this._need(this._partTypes, "partTypes", typeId);
     const life = Math.round(randf(t.life[0], t.life[1])); if (life <= 0) return;
     const spd = randf(t.speed[0], t.speed[1]);
     const dir = randf(t.direction[0], t.direction[1]) * Math.PI / 180;
@@ -1441,8 +1438,8 @@ export class GameRuntime {
     // Update particles
     for (let i = s.particles.length - 1; i >= 0; i--) {
       const p = s.particles[i]!;
-      const t = this._partTypes.get(p.typeId);
-      const [gx, gy] = t?.gravity ?? [0, 0];
+      const t = this._need(this._partTypes, "partTypes", p.typeId);
+      const [gx, gy] = t.gravity;
       p.vx += gx + randf(-p.speedWiggle, p.speedWiggle);
       p.vy += gy + randf(-p.speedWiggle, p.speedWiggle);
       if (p.speedInc !== 0) { const spd = Math.hypot(p.vx, p.vy); if (spd > 0) { const ns = spd + p.speedInc; p.vx = p.vx / spd * ns; p.vy = p.vy / spd * ns; } }
@@ -1475,19 +1472,18 @@ export class GameRuntime {
 
   ds_list_create(): number { const id = this._dsNextId++; this._dsLists.set(id, []); return id; }
   ds_list_destroy(list: number): void { this._dsLists.delete(list); }
-  ds_list_add(list: number, ...vals: any[]): void { this._dsLists.get(list)?.push(...vals); }
-  ds_list_size(list: number): number { return this._dsLists.get(list)?.length ?? 0; }
-  ds_list_find_value(list: number, pos: number): any { return this._dsLists.get(list)?.[pos]; }
-  ds_list_set(list: number, pos: number, val: any): void { const l = this._dsLists.get(list); if (l) l[pos] = val; }
-  ds_list_delete(list: number, pos: number): void { this._dsLists.get(list)?.splice(pos, 1); }
-  ds_list_clear(list: number): void { const l = this._dsLists.get(list); if (l) l.length = 0; }
+  ds_list_add(list: number, ...vals: any[]): void { this._list(list).push(...vals); }
+  ds_list_size(list: number): number { return this._list(list).length; }
+  ds_list_find_value(list: number, pos: number): any { return this._list(list)[pos]; }
+  ds_list_set(list: number, pos: number, val: any): void { this._list(list)[pos] = val; }
+  ds_list_delete(list: number, pos: number): void { this._list(list).splice(pos, 1); }
+  ds_list_clear(list: number): void { this._list(list).length = 0; }
   ds_list_exists(list: number): boolean { return this._dsLists.has(list); }
-  ds_list_find_index(list: number, val: any): number { return this._dsLists.get(list)?.indexOf(val) ?? -1; }
-  ds_list_insert(list: number, pos: number, val: any): void { const l = this._dsLists.get(list); if (l) l.splice(pos, 0, val); }
-  ds_list_sort(list: number, ascending: boolean): void { this._dsLists.get(list)?.sort((a, b) => ascending ? a - b : b - a); }
+  ds_list_find_index(list: number, val: any): number { return this._list(list).indexOf(val); }
+  ds_list_insert(list: number, pos: number, val: any): void { this._list(list).splice(pos, 0, val); }
+  ds_list_sort(list: number, ascending: boolean): void { this._list(list).sort((a, b) => ascending ? a - b : b - a); }
   ds_list_shuffle(list: number): void {
-    const l = this._dsLists.get(list);
-    if (!l) return;
+    const l = this._list(list);
     for (let i = l.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [l[i], l[j]] = [l[j], l[i]];
@@ -1497,23 +1493,22 @@ export class GameRuntime {
   ds_map_create(): number { const id = this._dsNextId++; this._dsMaps.set(id, new Map()); return id; }
   ds_map_destroy(map: number): void { this._dsMaps.delete(map); }
   ds_map_add(map: number, key: any, val: any): boolean {
-    const m = this._dsMaps.get(map);
-    if (!m || m.has(key)) return false;
+    const m = this._map(map);
+    if (m.has(key)) return false;
     m.set(key, val);
     return true;
   }
-  ds_map_set(map: number, key: any, val: any): void { this._dsMaps.get(map)?.set(key, val); }
-  ds_map_set_post(map: number, key: any, val: any): void { this._dsMaps.get(map)?.set(key, val); }
-  ds_map_find_value(map: number, key: any): any { return this._dsMaps.get(map)?.get(key); }
-  ds_map_exists(map: number, key: any): boolean { return this._dsMaps.get(map)?.has(key) ?? false; }
-  ds_map_delete(map: number, key: any): void { this._dsMaps.get(map)?.delete(key); }
-  ds_map_size(map: number): number { return this._dsMaps.get(map)?.size ?? 0; }
-  ds_map_clear(map: number): void { this._dsMaps.get(map)?.clear(); }
+  ds_map_set(map: number, key: any, val: any): void { this._map(map).set(key, val); }
+  ds_map_set_post(map: number, key: any, val: any): void { this._map(map).set(key, val); }
+  ds_map_find_value(map: number, key: any): any { return this._map(map).get(key); }
+  ds_map_exists(map: number, key: any): boolean { return this._map(map).has(key); }
+  ds_map_delete(map: number, key: any): void { this._map(map).delete(key); }
+  ds_map_size(map: number): number { return this._map(map).size; }
+  ds_map_clear(map: number): void { this._map(map).clear(); }
   ds_map_is_map(map: number): boolean { return this._dsMaps.has(map); }
-  ds_map_find_first(map: number): any { return this._dsMaps.get(map)?.keys().next().value; }
+  ds_map_find_first(map: number): any { return this._map(map).keys().next().value; }
   ds_map_find_next(map: number, key: any): any {
-    const m = this._dsMaps.get(map);
-    if (!m) return undefined;
+    const m = this._map(map);
     let found = false;
     for (const k of m.keys()) { if (found) return k; if (k === key) found = true; }
     return undefined;
@@ -1526,36 +1521,86 @@ export class GameRuntime {
   }
   ds_grid_destroy(grid: number): void { this._dsGrids.delete(grid); }
   ds_grid_get(grid: number, x: number, y: number): any {
-    const g = this._dsGrids.get(grid);
-    return g ? g.data[y * g.w + x] : undefined;
+    const g = this._grid(grid);
+    return g.data[y * g.w + x];
   }
   ds_grid_set(grid: number, x: number, y: number, val: any): void {
-    const g = this._dsGrids.get(grid);
-    if (g) g.data[y * g.w + x] = val;
+    const g = this._grid(grid);
+    g.data[y * g.w + x] = val;
   }
-  ds_grid_width(grid: number): number { return this._dsGrids.get(grid)?.w ?? 0; }
-  ds_grid_height(grid: number): number { return this._dsGrids.get(grid)?.h ?? 0; }
-  ds_grid_clear(grid: number, val: any): void { const g = this._dsGrids.get(grid); if (g) g.data.fill(val); }
+  ds_grid_width(grid: number): number { return this._grid(grid).w; }
+  ds_grid_height(grid: number): number { return this._grid(grid).h; }
+  ds_grid_clear(grid: number, val: any): void { this._grid(grid).data.fill(val); }
   ds_grid_add(grid: number, x: number, y: number, val: any): void {
-    const g = this._dsGrids.get(grid);
-    if (g) g.data[y * g.w + x] = (g.data[y * g.w + x] ?? 0) + val;
+    const g = this._grid(grid);
+    g.data[y * g.w + x] = g.data[y * g.w + x] + val;
   }
 
   ds_stack_create(): number { const id = this._dsNextId++; this._dsStacks.set(id, []); return id; }
   ds_stack_destroy(stack: number): void { this._dsStacks.delete(stack); }
-  ds_stack_push(stack: number, val: any): void { this._dsStacks.get(stack)?.push(val); }
-  ds_stack_pop(stack: number): any { return this._dsStacks.get(stack)?.pop(); }
-  ds_stack_top(stack: number): any { const s = this._dsStacks.get(stack); return s?.[s.length - 1]; }
-  ds_stack_size(stack: number): number { return this._dsStacks.get(stack)?.length ?? 0; }
-  ds_stack_empty(stack: number): boolean { return (this._dsStacks.get(stack)?.length ?? 0) === 0; }
+  ds_stack_push(stack: number, val: any): void { this._stack(stack).push(val); }
+  ds_stack_pop(stack: number): any { return this._stack(stack).pop(); }
+  ds_stack_top(stack: number): any { const s = this._stack(stack); return s[s.length - 1]; }
+  ds_stack_size(stack: number): number { return this._stack(stack).length; }
+  ds_stack_empty(stack: number): boolean { return this._stack(stack).length === 0; }
 
   ds_queue_create(): number { const id = this._dsNextId++; this._dsQueues.set(id, []); return id; }
   ds_queue_destroy(queue: number): void { this._dsQueues.delete(queue); }
-  ds_queue_enqueue(queue: number, val: any): void { this._dsQueues.get(queue)?.push(val); }
-  ds_queue_dequeue(queue: number): any { return this._dsQueues.get(queue)?.shift(); }
-  ds_queue_head(queue: number): any { return this._dsQueues.get(queue)?.[0]; }
-  ds_queue_size(queue: number): number { return this._dsQueues.get(queue)?.length ?? 0; }
-  ds_queue_empty(queue: number): boolean { return (this._dsQueues.get(queue)?.length ?? 0) === 0; }
+  ds_queue_enqueue(queue: number, val: any): void { this._queue(queue).push(val); }
+  ds_queue_dequeue(queue: number): any { return this._queue(queue).shift(); }
+  ds_queue_head(queue: number): any { return this._queue(queue)[0]; }
+  ds_queue_size(queue: number): number { return this._queue(queue).length; }
+  private _dsGet<T>(table: Map<number, T>, kind: string, id: number): T {
+    const v = table.get(id);
+    if (v === undefined) throw new Error(`${kind}: unknown data structure id ${id}`);
+    return v;
+  }
+  private _list(id: number): any[] { return this._dsGet(this._dsLists, "ds_list", id); }
+  private _map(id: number): Map<any, any> { return this._dsGet(this._dsMaps, "ds_map", id); }
+  private _grid(id: number): { w: number; h: number; data: any[] } { return this._dsGet(this._dsGrids, "ds_grid", id); }
+  private _stack(id: number): any[] { return this._dsGet(this._dsStacks, "ds_stack", id); }
+  private _queue(id: number): any[] { return this._dsGet(this._dsQueues, "ds_queue", id); }
+  private _buffer(id: number): { data: Uint8Array; pos: number; kind: number; align: number } {
+    const b = this._buffers.get(id);
+    if (b === undefined) throw new Error(`unknown buffer id ${id}`);
+    return b;
+  }
+  private _surface(id: number): OffscreenCanvas {
+    const c = this._surfaces.get(id);
+    if (c === undefined) throw new Error(`unknown surface id ${id}`);
+    return c;
+  }
+  private _camera(id: number): { x: number; y: number; w: number; h: number } {
+    const c = this._cameras.get(id);
+    if (c === undefined) throw new Error(`unknown camera id ${id}`);
+    return c;
+  }
+  private _layerBackground(id: number): number {
+    const v = this._layerBackgroundSprites.get(id);
+    if (v === undefined) throw new Error(`unknown layer background id ${id}`);
+    return v;
+  }
+  private _gamepadPrevButton(fn: string, device: number, button: number): boolean {
+    const prev = this._gamepadPrev.get(device)?.[button];
+    if (prev === undefined) throw new Error(`${fn}: no previous-frame state for gamepad ${device} button ${button}`);
+    return prev;
+  }
+  private _need<T>(table: Map<number, T>, kind: string, id: number): T {
+    const v = table.get(id);
+    if (v === undefined) throw new Error(`unknown ${kind} id ${id}`);
+    return v;
+  }
+  private _textFile(fn: string, id: number, mode: 'r' | 'w'): { path: string; content: string; pos: number; mode: 'r' | 'w' } {
+    const f = this._need(this._textFiles, "textFiles", id);
+    if (f.mode !== mode) throw new Error(`${fn}: text file ${id} is not open for ${mode === 'r' ? "reading" : "writing"}`);
+    return f;
+  }
+  private _recordingVbuf(fn: string, id: number): { floats: number[]; count: number; fmt: number; glBuf: WebGLBuffer | null; recording: boolean } {
+    const b = this._need(this._vbufs, "vbufs", id);
+    if (!b.recording) throw new Error(`${fn}: vertex buffer ${id} is not recording`);
+    return b;
+  }
+  ds_queue_empty(queue: number): boolean { return this._queue(queue).length === 0; }
 
   // ---- GML static-variable housekeeping (no-ops in TypeScript) ----
   // GMS2.3+ emits __SetStatic__() / __CopyStatic__(n) calls to manage per-function
@@ -1743,18 +1788,18 @@ export class GameRuntime {
   font_exists(font: number): boolean { throw new Error("gamemaker runtime: font_exists requires the sprite/texture/font/room data that the frontend no longer emits"); }
 
   // ---- Camera API ----
-  camera_get_view_x(cam: number): number { return this._cameras.get(cam)?.x ?? 0; }
-  camera_get_view_y(cam: number): number { return this._cameras.get(cam)?.y ?? 0; }
-  camera_set_view_pos(cam: number, x: number, y: number): void { const c = this._cameras.get(cam); if (c) { c.x = x; c.y = y; } }
-  camera_set_view_size(cam: number, w: number, h: number): void { const c = this._cameras.get(cam); if (c) { c.w = w; c.h = h; } }
-  camera_get_view_width(cam: number): number { return this._cameras.get(cam)?.w ?? 0; }
-  camera_get_view_height(cam: number): number { return this._cameras.get(cam)?.h ?? 0; }
+  camera_get_view_x(cam: number): number { return this._camera(cam).x; }
+  camera_get_view_y(cam: number): number { return this._camera(cam).y; }
+  camera_set_view_pos(cam: number, x: number, y: number): void { const c = this._camera(cam); c.x = x; c.y = y; }
+  camera_set_view_size(cam: number, w: number, h: number): void { const c = this._camera(cam); c.w = w; c.h = h; }
+  camera_get_view_width(cam: number): number { return this._camera(cam).w; }
+  camera_get_view_height(cam: number): number { return this._camera(cam).h; }
 
   // ---- Layer API ----
   // Layers are not parsed from the data file — layer_get_id returns a stable hash-based handle.
   // Background element IDs use a derived handle (layerId | 0x80000000 pattern).
   layer_background_get_id(layer: any): number { return (typeof layer === "number" ? layer : this.layer_get_id(String(layer))) | 0x80000000; }
-  layer_background_get_sprite(id: number): number { return this._layerBackgroundSprites.get(id) ?? -1; }
+  layer_background_get_sprite(id: number): number { return this._layerBackground(id); }
   layer_background_set_sprite(id: number, spr: number): void { this._layerBackgroundSprites.set(id, spr); }
 
   // ---- Keyboard (implemented in Input API section above) ----
@@ -1933,8 +1978,7 @@ export class GameRuntime {
 
   // ---- Surface API (stubs — requires WebGL offscreen rendering) ----
   surface_resize(surf: number, w: number, h: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return;
+    const canvas = this._surface(surf);
     const newCanvas = new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
     newCanvas.getContext("2d")!.drawImage(canvas, 0, 0);
     this._surfaces.set(surf, newCanvas);
@@ -1954,7 +1998,7 @@ export class GameRuntime {
   }
 
   // ---- Misc ----
-  show_error(str: string, _abort: boolean): void { console.error("GML show_error:", str); }
+  show_error(str: string, _abort: boolean): void { throw new Error(`GML show_error: ${str}`); }
   show_debug_message(msg: any): void { console.log(msg); }
   event_user(n: number): void {
     if (!this._self) return;
@@ -2008,8 +2052,7 @@ export class GameRuntime {
   }
 
   buffer_write(bufId: number, type: number, value: any): void {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return;
+    const buf = this._buffer(bufId);
     if (type === 14 || type === 15) {  // string types
       const str = String(value ?? "");
       const encoded = new TextEncoder().encode(str);
@@ -2037,7 +2080,7 @@ export class GameRuntime {
       case 7:  view.setFloat32(buf.pos, value as number, true); break;
       case 8:  view.setFloat64(buf.pos, value as number, true); break;
       case 13: view.setUint8(buf.pos, value ? 1 : 0); break;
-      case 16: try { view.setBigUint64(buf.pos, BigInt(Math.trunc(value as number)), true); } catch { view.setUint32(buf.pos, (value as number) >>> 0, true); } break;
+      case 16: view.setBigUint64(buf.pos, BigInt(Math.trunc(value as number)), true); break;
     }
     buf.pos += sz;
     // buffer_wrap (kind=2): wrap position circularly so the buffer acts as a ring.
@@ -2045,9 +2088,8 @@ export class GameRuntime {
   }
 
   buffer_read(bufId: number, type: number): any {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return 0;
-    if (typeof type !== 'number') return 0;  // guard against non-type args
+    const buf = this._buffer(bufId);
+    if (typeof type !== 'number') throw new Error(`buffer_read: type must be a number, got ${typeof type}`);
     if (type === 14) {  // buffer_string: read until null terminator
       let end = buf.pos;
       while (end < buf.data.length && buf.data[end] !== 0) end++;
@@ -2076,7 +2118,7 @@ export class GameRuntime {
       case 7:  result = view.getFloat32(buf.pos, true); break;
       case 8:  result = view.getFloat64(buf.pos, true); break;
       case 13: result = view.getUint8(buf.pos) !== 0; break;
-      case 16: try { result = Number(view.getBigUint64(buf.pos, true)); } catch { result = view.getUint32(buf.pos, true); } break;
+      case 16: result = Number(view.getBigUint64(buf.pos, true)); break;
       default: return 0;
     }
     buf.pos += sz;
@@ -2092,14 +2134,14 @@ export class GameRuntime {
   // ---- File API (persistence-backed text file simulation) ----
   private _fileKey(path: string): string { return `gml_file:${path}`; }
   file_text_write_string(file: number, str: string): void {
-    const f = this._textFiles.get(file); if (f && f.mode === 'w') f.content += str;
+    this._textFile("file_text_write_string", file, 'w').content += str;
   }
   file_text_writeln(file: number): void {
-    const f = this._textFiles.get(file); if (f && f.mode === 'w') f.content += "\n";
+    this._textFile("file_text_writeln", file, 'w').content += "\n";
   }
   file_text_close(file: number): void {
-    const f = this._textFiles.get(file);
-    if (f && f.mode === 'w') {
+    const f = this._need(this._textFiles, "textFiles", file);
+    if (f.mode === 'w') {
       storePersistence(this._persistence, this._fileKey(f.path), new TextEncoder().encode(f.content));
     }
     this._textFiles.delete(file);
@@ -2269,8 +2311,7 @@ export class GameRuntime {
   draw_sprite_pos(spr: number, sub: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number, alpha: number): void { throw new Error("gamemaker runtime: draw_sprite_pos requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_sprite_tiled(spr: number, sub: number, x: number, y: number): void { throw new Error("gamemaker runtime: draw_sprite_tiled requires the sprite/texture/font/room data that the frontend no longer emits"); }
   draw_surface_stretched_ext(surf: number, x: number, y: number, w: number, h: number, _col: number, alpha: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return;
+    const canvas = this._surface(surf);
     const ctx = this._gfx.ctx;
     if (alpha !== 1) { ctx.save(); ctx.globalAlpha = alpha; }
     ctx.drawImage(canvas, x, y, w, h);
@@ -2280,52 +2321,46 @@ export class GameRuntime {
 
   // ---- DS extras ----
   ds_grid_read(grid: number, str: string): void {
-    const g = this._dsGrids.get(grid);
-    if (!g) return;
-    try {
-      const obj = JSON.parse(str) as { w: number; h: number; data: any[] };
-      if (obj.w === g.w && obj.h === g.h) {
-        for (let i = 0; i < g.data.length; i++) g.data[i] = obj.data[i];
-      }
-    } catch { /* ignore */ }
+    const g = this._grid(grid);
+    const obj = JSON.parse(str) as { w: number; h: number; data: any[] };
+    if (obj.w !== g.w || obj.h !== g.h) throw new Error(`ds_grid_read: serialized grid is ${obj.w}x${obj.h}, grid ${grid} is ${g.w}x${g.h}`);
+    for (let i = 0; i < g.data.length; i++) g.data[i] = obj.data[i];
   }
   ds_grid_value_exists(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): boolean {
-    const g = this._dsGrids.get(grid);
-    if (!g) return false;
+    const g = this._grid(grid);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return true;
     return false;
   }
   ds_grid_value_x(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): number {
-    const g = this._dsGrids.get(grid);
-    if (!g) return -1;
+    const g = this._grid(grid);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return x;
     return -1;
   }
   ds_grid_value_y(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): number {
-    const g = this._dsGrids.get(grid);
-    if (!g) return -1;
+    const g = this._grid(grid);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) if (g.data[y * g.w + x] === val) return y;
     return -1;
   }
   ds_list_copy(dst: number, src: number): void {
-    const s = this._dsLists.get(src);
-    if (s) this._dsLists.set(dst, [...s]);
+    const s = this._list(src);
+    this._list(dst);
+    this._dsLists.set(dst, [...s]);
   }
-  ds_list_empty(list: number): boolean { return (this._dsLists.get(list)?.length ?? 0) === 0; }
+  ds_list_empty(list: number): boolean { return this._list(list).length === 0; }
   ds_list_replace(list: number, index: number, val: any): void {
-    const l = this._dsLists.get(list);
-    if (l) l[index] = val;
+    this._list(list)[index] = val;
   }
   ds_map_read(map: number, str: string): void {
-    const m = this._dsMaps.get(map);
-    if (!m) return;
-    try { const obj = JSON.parse(str); m.clear(); for (const [k, v] of Object.entries(obj)) m.set(k, v); } catch { /* ignore */ }
+    const m = this._map(map);
+    const obj = JSON.parse(str);
+    m.clear();
+    for (const [k, v] of Object.entries(obj)) m.set(k, v);
   }
   ds_map_secure_load(_filename: string): number { return this.ds_map_create(); }
-  ds_priority_clear(id: number): void { this._dsMaps.get(id)?.clear(); }
+  ds_priority_clear(id: number): void { this._map(id).clear(); }
   ds_priority_delete_max(id: number): void {
-    const m = this._dsMaps.get(id);
-    if (!m || m.size === 0) return;
+    const m = this._map(id);
+    if (m.size === 0) return;
     let bestKey: any, bestPri = -Infinity;
     for (const [k, v] of m) { if (v > bestPri) { bestPri = v; bestKey = k; } }
     if (bestKey !== undefined) m.delete(bestKey);
@@ -2340,24 +2375,26 @@ export class GameRuntime {
     return id;
   }
   file_text_read_real(file: number): number {
-    const f = this._textFiles.get(file); if (!f || f.mode !== 'r') return 0;
+    const f = this._textFile("file_text_read_real", file, 'r');
     const nl = f.content.indexOf('\n', f.pos);
     const line = nl === -1 ? f.content.slice(f.pos) : f.content.slice(f.pos, nl);
     f.pos = nl === -1 ? f.content.length : nl + 1;
-    return parseFloat(line) || 0;
+    const v = parseFloat(line);
+    if (Number.isNaN(v)) throw new Error(`file_text_read_real: "${line}" is not a number`);
+    return v;
   }
   file_text_write_real(file: number, val: number): void {
-    const f = this._textFiles.get(file); if (f && f.mode === 'w') f.content += String(val);
+    this._textFile("file_text_write_real", file, 'w').content += String(val);
   }
   file_text_read_string(file: number): string {
-    const f = this._textFiles.get(file); if (!f || f.mode !== 'r') return "";
+    const f = this._textFile("file_text_read_string", file, 'r');
     const nl = f.content.indexOf('\n', f.pos);
     const line = nl === -1 ? f.content.slice(f.pos) : f.content.slice(f.pos, nl);
     f.pos = nl === -1 ? f.content.length : nl + 1;
     return line;
   }
   file_text_eof(file: number): boolean {
-    const f = this._textFiles.get(file); return !f || f.pos >= f.content.length;
+    const f = this._need(this._textFiles, "textFiles", file); return f.pos >= f.content.length;
   }
   file_delete(path: string): boolean {
     const key = this._fileKey(path);
@@ -2384,8 +2421,7 @@ export class GameRuntime {
     return id;
   }
   buffer_base64_encode(bufId: number, offset: number, size: number): string {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return "";
+    const buf = this._buffer(bufId);
     const slice = buf.data.subarray(offset, offset + size);
     let binary = "";
     for (const byte of slice) binary += String.fromCharCode(byte);
@@ -2395,7 +2431,7 @@ export class GameRuntime {
     const data = fetchPersistence(this._persistence, this._fileKey(filename));
     if (!data) return -1;
     if (buf !== -1) {
-      const b = this._buffers.get(buf); if (!b) return -1;
+      const b = this._buffer(buf);
       const end = offset + data.length;
       if (end > b.data.length) this._bufferGrow(b, end);
       b.data.set(data, offset);
@@ -2406,7 +2442,7 @@ export class GameRuntime {
     return id;
   }
   buffer_save(buf: number, filename: string): void {
-    const b = this._buffers.get(buf); if (!b) return;
+    const b = this._buffer(buf);
     storePersistence(this._persistence, this._fileKey(filename), b.data);
   }
   buffer_load_async(buf: number, path: string, offset: number, size: number): number {
@@ -2414,35 +2450,32 @@ export class GameRuntime {
     // Returns a request handle (reuse nextBufferId counter as a request ID).
     const reqId = this._nextBufferId++;
     fetch(path).then(async (r) => {
-      if (!r.ok) return;
+      if (!r.ok) throw new Error(`buffer_load_async: fetch of "${path}" failed with status ${r.status}`);
       const data = new Uint8Array(await r.arrayBuffer());
       const slice = size > 0 ? data.slice(offset, offset + size) : data.slice(offset);
       if (buf !== -1) {
-        const b = this._buffers.get(buf);
-        if (b) { if (offset + slice.length > b.data.length) this._bufferGrow(b, offset + slice.length); b.data.set(slice, offset); }
+        const b = this._buffer(buf);
+        if (offset + slice.length > b.data.length) this._bufferGrow(b, offset + slice.length);
+        b.data.set(slice, offset);
       }
       // GML fires an Async - Load event; we approximate by setting global.async_load.
       this.global.async_load = reqId;
-    }).catch(() => { this.global.async_load = -1; });
+    });
     return reqId;
   }
   buffer_save_async(bufId: number, path: string, offset: number, size: number): number {
-    const b = this._buffers.get(bufId); if (!b) return -1;
+    const b = this._buffer(bufId);
     const reqId = this._nextBufferId++;
     const slice = size > 0 ? b.data.slice(offset, offset + size) : b.data.slice(offset);
-    try {
-      storePersistence(this._persistence, this._fileKey(path), slice);
-      // Fire async_load on next tick to match GML semantics.
-      setTimeout(() => { this.global.async_load = reqId; }, 0);
-    } catch (e) { console.warn("buffer_save_async: failed", e); this.global.async_load = -1; }
+    storePersistence(this._persistence, this._fileKey(path), slice);
+    // Fire async_load on next tick to match GML semantics.
+    setTimeout(() => { this.global.async_load = reqId; }, 0);
     return reqId;
   }
   buffer_set_surface(bufId: number, surf: number, offset: number): void {
     // Copy surface RGBA pixels into buffer at given offset (BGRA → RGBA conversion).
-    const canvas = this._surfaces.get(surf);
-    if (!canvas) return;
-    const buf = this._buffers.get(bufId);
-    if (!buf) return;
+    const canvas = this._surface(surf);
+    const buf = this._buffer(bufId);
     const ctx = canvas.getContext("2d")!;
     const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     const needed = offset + px.length;
@@ -2490,9 +2523,9 @@ export class GameRuntime {
 
   // ---- Surface extras ----
   surface_copy(dest: number, x: number, y: number, src: number): void {
-    const srcCanvas = this._surfaces.get(src);
-    const destCanvas = this._surfaces.get(dest);
-    if (srcCanvas && destCanvas) destCanvas.getContext("2d")!.drawImage(srcCanvas, x, y);
+    const srcCanvas = this._surface(src);
+    const destCanvas = this._surface(dest);
+    destCanvas.getContext("2d")!.drawImage(srcCanvas, x, y);
   }
 
   // ---- Tags / misc ----
@@ -2557,8 +2590,7 @@ export class GameRuntime {
     return id;
   }
   buffer_seek(bufId: number, base: number, offset: number): void {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return;
+    const buf = this._buffer(bufId);
     // base: 0=buffer_seek_start, 1=buffer_seek_relative, 2=buffer_seek_end
     switch (base) {
       case 0: buf.pos = offset; break;
@@ -2579,8 +2611,11 @@ export class GameRuntime {
   __throw__(msg: any): never { throw new Error(String(msg)); }
 
   // ---- Array helpers ----
-  array_length(arr: any[]): number { return arr?.length ?? 0; }
-  array_length_1d(arr: any): number { return Array.isArray(arr) ? arr.length : 0; }
+  array_length(arr: any[]): number { return arr.length; }
+  array_length_1d(arr: any): number {
+    if (!Array.isArray(arr)) throw new Error("array_length_1d: argument is not an array");
+    return arr.length;
+  }
   array_height_2d(arr: unknown[]): number { return arr.length; }
   array_length_2d(arr: any, n: number): number {
     if (!Array.isArray(arr)) return 0;
@@ -2616,7 +2651,8 @@ export class GameRuntime {
   }
   object_get_sprite(cls: typeof GMLObject): number {
     const inst = this._getInstances(cls)[0];
-    return inst?.sprite_index ?? -1;
+    if (inst === undefined) throw new Error("object_get_sprite: no instance of the object exists to read the sprite from");
+    return inst.sprite_index;
   }
   room_duplicate(_room: number): number { return _room; /* shallow alias — creating separate room instances not yet supported */ }
   room_set_persistent(_room: number, _persistent: boolean): void { /* no-op: persistence state not tracked per-room */ }
@@ -2641,17 +2677,18 @@ export class GameRuntime {
   gamepad_get_device_count(): number { return deviceCount(this._platformInput); }
   gamepad_axis_value(device: number, axis: number): number {
     const raw = deviceAxis(this._platformInput, device, axis);
-    const dz = this._gamepadDeadzones.get(device) ?? 0;
+    const dz = this._gamepadDeadzones.get(device);
+    if (dz === undefined) throw new Error(`gamepad_axis_value: no axis deadzone set for device ${device}`);
     return Math.abs(raw) < dz ? 0 : raw;
   }
   gamepad_button_check_pressed(device: number, button: number): boolean {
     const curr = deviceButtonPressed(this._platformInput, device, button);
-    const prev = this._gamepadPrev.get(device)?.[button] ?? false;
+    const prev = this._gamepadPrevButton("gamepad_button_check_pressed", device, button);
     return curr && !prev;
   }
   gamepad_button_check_released(device: number, button: number): boolean {
     const curr = deviceButtonPressed(this._platformInput, device, button);
-    const prev = this._gamepadPrev.get(device)?.[button] ?? false;
+    const prev = this._gamepadPrevButton("gamepad_button_check_released", device, button);
     return !curr && prev;
   }
   gamepad_button_check(device: number, button: number): boolean { return deviceButtonPressed(this._platformInput, device, button); }
@@ -2668,8 +2705,7 @@ export class GameRuntime {
 
   // ---- More draw functions ----
   draw_surface_stretched(surf: number, x: number, y: number, w: number, h: number): void {
-    const canvas = this._surfaces.get(surf);
-    if (canvas) this._gfx.ctx.drawImage(canvas, x, y, w, h);
+    this._gfx.ctx.drawImage(this._surface(surf), x, y, w, h);
   }
   draw_circle_colour(x: number, y: number, r: number, col1: number, col2: number, outline: boolean): void {
     const ctx = this._gfx.ctx;
@@ -2686,7 +2722,7 @@ export class GameRuntime {
 
   // ---- More buffer functions ----
   buffer_get_size(bufId: number): number {
-    return this._buffers.get(bufId)?.data.length ?? 0;
+    return this._buffer(bufId).data.length;
   }
   buffer_exists(bufId: number): boolean { return this._buffers.has(bufId); }
 
@@ -2824,7 +2860,7 @@ export class GameRuntime {
   }
 
   // ---- More string ----
-  string_width_ext(_str: string, _sep: number, _w: number): number { return (_str?.length ?? 0) * 8; }
+  string_width_ext(_str: string, _sep: number, _w: number): number { return _str.length * 8; }
   string_replace(str: string, sub: string, rep: string): string {
     return str.replace(sub, rep);
   }
@@ -2866,7 +2902,7 @@ export class GameRuntime {
 
   // ---- JSON legacy names ----
   json_encode(val: any): string { return JSON.stringify(val) ?? "undefined"; }
-  json_decode(str: string): any { try { return JSON.parse(str); } catch { return undefined; } }
+  json_decode(str: string): any { return JSON.parse(str); }
 
   // ---- Game lifecycle ----
   parameter_count(): number { throw new Error("parameter_count: not yet implemented"); }
@@ -2884,40 +2920,41 @@ export class GameRuntime {
   // ---- DS extras ----
   ds_priority_create(): number { const id = this._dsNextId++; this._dsMaps.set(id, new Map()); return id; }
   ds_priority_find_max(id: number): any {
-    const m = this._dsMaps.get(id);
-    if (!m || m.size === 0) return undefined;
+    const m = this._map(id);
+    if (m.size === 0) return undefined;
     let best: any, bestPri = -Infinity;
     for (const [k, v] of m) { if (v > bestPri) { bestPri = v; best = k; } }
     return best;
   }
-  ds_priority_add(id: number, val: any, pri: number): void { this._dsMaps.get(id)?.set(val, pri); }
-  ds_priority_delete_value(id: number, val: any): void { this._dsMaps.get(id)?.delete(val); }
-  ds_priority_size(id: number): number { return this._dsMaps.get(id)?.size ?? 0; }
-  ds_priority_empty(id: number): boolean { return (this._dsMaps.get(id)?.size ?? 0) === 0; }
+  ds_priority_add(id: number, val: any, pri: number): void { this._map(id).set(val, pri); }
+  ds_priority_delete_value(id: number, val: any): void { this._map(id).delete(val); }
+  ds_priority_size(id: number): number { return this._map(id).size; }
+  ds_priority_empty(id: number): boolean { return this._map(id).size === 0; }
   ds_priority_destroy(id: number): void { this._dsMaps.delete(id); }
-  ds_map_write(map: number): string { const m = this._dsMaps.get(map); return m ? JSON.stringify(Object.fromEntries(m)) : "{}"; }
-  ds_map_keys_to_array(map: number): any[] { return [...(this._dsMaps.get(map)?.keys() ?? [])]; }
+  ds_map_write(map: number): string { return JSON.stringify(Object.fromEntries(this._map(map))); }
+  ds_map_keys_to_array(map: number): any[] { return [...this._map(map).keys()]; }
   ds_map_replace(map: number, key: any, val: any): boolean {
-    const m = this._dsMaps.get(map);
-    if (!m) return false;
+    const m = this._map(map);
     const existed = m.has(key);
     m.set(key, val);
     return existed;
   }
   ds_map_secure_save(map: number, filename: string): void {
     // "Secure" save in GML just writes an encoded file — use same persistence approach as ds_map_write.
-    const m = this._dsMaps.get(map); if (!m) return;
+    const m = this._map(map);
     const json = JSON.stringify(Object.fromEntries(m));
     storePersistence(this._persistence, this._fileKey(filename), new TextEncoder().encode(json));
   }
-  ds_map_values_to_array(map: number): any[] { return [...(this._dsMaps.get(map)?.values() ?? [])]; }
+  ds_map_values_to_array(map: number): any[] { return [...this._map(map).values()]; }
   ds_list_read(list: number, str: string): void {
-    const l = this._dsLists.get(list);
-    if (!l) return;
-    try { const arr = JSON.parse(str); if (Array.isArray(arr)) { l.length = 0; l.push(...arr); } } catch { /* ignore */ }
+    const l = this._list(list);
+    const arr = JSON.parse(str);
+    if (!Array.isArray(arr)) throw new Error("ds_list_read: serialized value is not an array");
+    l.length = 0;
+    l.push(...arr);
   }
-  ds_list_write(list: number): string { return JSON.stringify(this._dsLists.get(list) ?? []); }
-  ds_grid_write(grid: number): string { const g = this._dsGrids.get(grid); return g ? JSON.stringify({ w: g.w, h: g.h, data: g.data }) : "{}"; }
+  ds_list_write(list: number): string { return JSON.stringify(this._list(list)); }
+  ds_grid_write(grid: number): string { const g = this._grid(grid); return JSON.stringify({ w: g.w, h: g.h, data: g.data }); }
 
   // ---- Instance extras ----
   method_get_self(func: any): any { return func?._self ?? null; }
@@ -2934,7 +2971,7 @@ export class GameRuntime {
   layer_vspeed(_layer: any, _speed?: number): any { if (_speed !== undefined) return; throw new Error("layer_vspeed: not yet implemented"); }
   layer_background_sprite(_bg: number, _spr?: number): any { if (_spr !== undefined) return; throw new Error("layer_background_sprite: not yet implemented"); }
   layer_background_index(_bg: number, _sprite: number): void { /* no-op */ }
-  layer_background_get_index(bg: number): number { return this._layerBackgroundSprites.get(bg) ?? -1; }
+  layer_background_get_index(bg: number): number { return this._layerBackground(bg); }
 
   // ---- GPU extras ----
   gpu_set_texfilter(enable: boolean): void { this._gfx.ctx.imageSmoothingEnabled = enable; }
@@ -2975,30 +3012,33 @@ export class GameRuntime {
     return id;
   }
   vertex_delete_buffer(buf: number): void {
-    const b = this._vbufs.get(buf);
-    if (b?.glBuf) this._gfx.gl?.deleteBuffer(b.glBuf);
+    const b = this._need(this._vbufs, "vbufs", buf);
+    if (b.glBuf) this._gfx.gl?.deleteBuffer(b.glBuf);
     this._vbufs.delete(buf);
   }
   vertex_begin(buf: number, format: number): void {
-    const b = this._vbufs.get(buf); if (!b) return;
+    const b = this._need(this._vbufs, "vbufs", buf);
     b.floats = []; b.count = 0; b.fmt = format; b.recording = true;
     this._vbufCurrent = buf;
     this._draw._vbufColor = this._draw.config.color;
     this._draw._vbufAlpha = this._draw.alpha;
   }
   vertex_end(buf: number): void {
-    const b = this._vbufs.get(buf); if (!b) return;
+    const b = this._need(this._vbufs, "vbufs", buf);
     b.recording = false; if (this._vbufCurrent === buf) this._vbufCurrent = -1;
   }
   vertex_freeze(_buf: number): void { /* no-op: WebGL buffers don't need explicit freeze */ }
   vertex_submit(buf: number, prim: number, _tex: number): void {
-    const b = this._vbufs.get(buf); if (!b || b.count === 0) return;
+    const b = this._need(this._vbufs, "vbufs", buf);
+    if (b.count === 0) return;
     const gl = this._gfx.gl;
     const fmt = this._vertexFmts.get(b.fmt);
-    if (gl && this._activeShader !== null && fmt) {
+    if (fmt === undefined) throw new Error(`vertex_submit: unknown vertex format ${b.fmt}`);
+    if (gl && this._activeShader !== null) {
       // WebGL2 path: upload to GPU and draw.
       const glPrim = [gl.POINTS, gl.LINES, gl.LINE_STRIP, gl.LINE_LOOP,
-                       gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][prim] ?? gl.TRIANGLES;
+                       gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][prim];
+      if (glPrim === undefined) throw new Error(`vertex_submit: unknown primitive type ${prim}`);
       if (!b.glBuf) b.glBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, b.glBuf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(b.floats), gl.DYNAMIC_DRAW);
@@ -3011,8 +3051,9 @@ export class GameRuntime {
       };
       const prog = this._shaderCache.get(this._activeShader);
       for (const attr of fmt.attrs) {
-        const locIdx = attrNames[attr.kind] ?? -1;
-        if (locIdx >= 0 && prog) {
+        const locIdx = attrNames[attr.kind];
+        if (locIdx === undefined) throw new Error(`vertex_submit: unknown vertex attribute kind "${attr.kind}"`);
+        if (prog) {
           gl.enableVertexAttribArray(locIdx);
           gl.vertexAttribPointer(locIdx, attr.size, gl.FLOAT, false, stride, offset);
         }
@@ -3022,12 +3063,12 @@ export class GameRuntime {
     } else {
       // Canvas 2D fallback: replay as draw_primitive.
       this.draw_primitive_begin(prim);
-      const fmt2 = fmt ?? { attrs: [{ kind: 'pos2', size: 2 }], stride: 2 };
+      const fmt2 = fmt;
       let fi = 0;
       for (let vi = 0; vi < b.count; vi++) {
         let x = 0, y = 0;
         for (const attr of fmt2.attrs) {
-          if (attr.kind === 'pos2' || attr.kind === 'pos3') { x = b.floats[fi] ?? 0; y = b.floats[fi + 1] ?? 0; }
+          if (attr.kind === 'pos2' || attr.kind === 'pos3') { x = b.floats[fi]!; y = b.floats[fi + 1]!; }
           fi += attr.size;
         }
         this._primVerts.push({ x, y });
@@ -3036,15 +3077,16 @@ export class GameRuntime {
     }
   }
   vertex_position(buf: number, x: number, y: number, _z: number = 0): void {
-    const b = this._vbufs.get(buf); if (!b || !b.recording) return;
+    const b = this._recordingVbuf("vertex", buf);
     const fmt = this._vertexFmts.get(b.fmt);
-    const posAttr = fmt?.attrs.find(a => a.kind === 'pos2' || a.kind === 'pos3');
+    if (fmt === undefined) throw new Error(`vertex_position: unknown vertex format ${b.fmt}`);
+    const posAttr = fmt.attrs.find(a => a.kind === 'pos2' || a.kind === 'pos3');
     if (posAttr?.kind === 'pos3') { b.floats.push(x, y, _z); }
     else { b.floats.push(x, y); }
     b.count++;
   }
   vertex_colour(buf: number, col: number, alpha: number): void {
-    const b = this._vbufs.get(buf); if (!b || !b.recording) return;
+    const b = this._recordingVbuf("vertex", buf);
     this._draw._vbufColor = col; this._draw._vbufAlpha = alpha;
     // Push RGBA floats for colour attribute.
     const r = ((col >> 16) & 0xFF) / 255;
@@ -3054,11 +3096,11 @@ export class GameRuntime {
   }
   vertex_color(buf: number, col: number, alpha: number): void { this.vertex_colour(buf, col, alpha); }
   vertex_normal(buf: number, nx: number, ny: number, nz: number): void {
-    const b = this._vbufs.get(buf); if (!b || !b.recording) return;
+    const b = this._recordingVbuf("vertex", buf);
     b.floats.push(nx, ny, nz);
   }
   vertex_texcoord(buf: number, u: number, v: number): void {
-    const b = this._vbufs.get(buf); if (!b || !b.recording) return;
+    const b = this._recordingVbuf("vertex", buf);
     b.floats.push(u, v);
   }
 
@@ -3087,10 +3129,14 @@ export class GameRuntime {
     if (this._video.paused) return 2; // video_status_paused
     return 1; // video_status_playing
   }
-  video_get_duration(): number { return this._video?.duration ?? 0; }
-  video_seek_to(time: number): void { if (this._video) this._video.currentTime = time; }
-  video_get_position(): number { return this._video?.currentTime ?? 0; }
-  video_set_volume(vol: number): void { if (this._video) this._video.volume = Math.max(0, Math.min(1, vol)); }
+  private _requireVideo(fn: string): HTMLVideoElement {
+    if (!this._video) throw new Error(`${fn}: no video is open`);
+    return this._video;
+  }
+  video_get_duration(): number { return this._requireVideo("video_get_duration").duration; }
+  video_seek_to(time: number): void { this._requireVideo("video_seek_to").currentTime = time; }
+  video_get_position(): number { return this._requireVideo("video_get_position").currentTime; }
+  video_set_volume(vol: number): void { this._requireVideo("video_set_volume").volume = Math.max(0, Math.min(1, vol)); }
 
 
   // ---- struct alias ----
@@ -3118,7 +3164,12 @@ export class GameRuntime {
   }
 
   // ---- Dialogs ----
-  get_integer(message: string, defaultVal: number): number { const r = prompt(message, String(defaultVal)); return r != null ? parseInt(r, 10) || 0 : defaultVal; }
+  get_integer(message: string, defaultVal: number): number { const r = prompt(message, String(defaultVal));
+    if (r == null) return defaultVal;
+    const v = parseInt(r, 10);
+    if (Number.isNaN(v)) throw new Error(`get_integer: "${r}" is not an integer`);
+    return v;
+  }
   get_integer_async(_message: string, _default: number): number { return _default; }
   show_message(_str: string): void { console.log("GML show_message:", _str); }
 
@@ -3127,8 +3178,7 @@ export class GameRuntime {
 
   // ---- More buffer ----
   buffer_peek(bufId: number, offset: number, type: number): any {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return 0;
+    const buf = this._buffer(bufId);
     // Read at absolute offset without moving pos
     const savedPos = buf.pos;
     buf.pos = offset;
@@ -3137,20 +3187,18 @@ export class GameRuntime {
     return result;
   }
   buffer_poke(bufId: number, offset: number, type: number, value: any): void {
-    const buf = this._buffers.get(bufId);
-    if (!buf) return;
+    const buf = this._buffer(bufId);
     const savedPos = buf.pos;
     buf.pos = offset;
     this.buffer_write(bufId, type, value);
     buf.pos = savedPos;
   }
   buffer_tell(bufId: number): number {
-    return this._buffers.get(bufId)?.pos ?? 0;
+    return this._buffer(bufId).pos;
   }
   buffer_copy(src: number, srcOff: number, size: number, dest: number, destOff: number): void {
-    const srcBuf = this._buffers.get(src);
-    const destBuf = this._buffers.get(dest);
-    if (!srcBuf || !destBuf) return;
+    const srcBuf = this._buffer(src);
+    const destBuf = this._buffer(dest);
     const slice = srcBuf.data.subarray(srcOff, srcOff + size);
     this._bufferGrow(destBuf, destOff + size);
     if (destOff + size <= destBuf.data.length) destBuf.data.set(slice, destOff);
@@ -3235,7 +3283,7 @@ export class GameRuntime {
   steam_file_read_buffer(path: string): number {
     const data = fetchPersistence(this._persistence, this._steamCloudKey(path)); if (!data) return -1;
     const id = this.buffer_create(data.length, 0, 1);
-    const b = this._buffers.get(id)!;
+    const b = this._buffer(id);
     b.data.set(data, 0);
     return id;
   }
@@ -3267,7 +3315,11 @@ export class GameRuntime {
   }
 
   // ---- ord / chr extras ----
-  ord(char: string): number { return char.charCodeAt(0) || 0; }
+  ord(char: string): number {
+    const c = char.charCodeAt(0);
+    if (Number.isNaN(c)) throw new Error("ord: empty string");
+    return c;
+  }
 
   // ---- Type checks ----
   is_struct(_val: any): boolean { throw new Error("gamemaker runtime: is_struct is not implemented"); }
@@ -3393,7 +3445,7 @@ export class GameRuntime {
   }
   mp_grid_destroy(id: number): void { this._mpGrids.delete(id); }
   mp_grid_add_rectangle(id: number, x1: number, y1: number, x2: number, y2: number): void {
-    const g = this._mpGrids.get(id); if (!g) return;
+    const g = this._need(this._mpGrids, "mpGrids", id);
     const cx1 = Math.max(0, Math.floor((x1 - g.left) / g.cellw));
     const cy1 = Math.max(0, Math.floor((y1 - g.top) / g.cellh));
     const cx2 = Math.min(g.hcells - 1, Math.floor((x2 - g.left) / g.cellw));
@@ -3401,15 +3453,15 @@ export class GameRuntime {
     for (let cy = cy1; cy <= cy2; cy++) for (let cx = cx1; cx <= cx2; cx++) g.blocked[cy * g.hcells + cx] = 1;
   }
   mp_grid_add_instances(id: number, cls: typeof GMLObject | GMLObject | -1, _prec: boolean): void {
-    const g = this._mpGrids.get(id); if (!g) return;
+    const g = this._need(this._mpGrids, "mpGrids", id);
     for (const inst of this._getCandidates(cls, false)) {
       const bb = this._getBBox(inst); if (!bb) continue;
       this.mp_grid_add_rectangle(id, bb.x1, bb.y1, bb.x2, bb.y2);
     }
   }
-  mp_grid_clear_all(id: number): void { const g = this._mpGrids.get(id); if (g) g.blocked.fill(0); }
+  mp_grid_clear_all(id: number): void { const g = this._need(this._mpGrids, "mpGrids", id); g.blocked.fill(0); }
   mp_grid_clear_rectangle(id: number, x1: number, y1: number, x2: number, y2: number): void {
-    const g = this._mpGrids.get(id); if (!g) return;
+    const g = this._need(this._mpGrids, "mpGrids", id);
     const cx1 = Math.max(0, Math.floor((x1 - g.left) / g.cellw));
     const cy1 = Math.max(0, Math.floor((y1 - g.top) / g.cellh));
     const cx2 = Math.min(g.hcells - 1, Math.floor((x2 - g.left) / g.cellw));
@@ -3417,7 +3469,7 @@ export class GameRuntime {
     for (let cy = cy1; cy <= cy2; cy++) for (let cx = cx1; cx <= cx2; cx++) g.blocked[cy * g.hcells + cx] = 0;
   }
   mp_grid_draw(id: number): void {
-    const g = this._mpGrids.get(id); if (!g) return;
+    const g = this._need(this._mpGrids, "mpGrids", id);
     const ctx = this._gfx.ctx;
     ctx.strokeStyle = "rgba(255,0,0,0.4)";
     for (let cy = 0; cy < g.vcells; cy++) for (let cx = 0; cx < g.hcells; cx++) {
@@ -3431,7 +3483,7 @@ export class GameRuntime {
     return this._mpGridAstar(gridId, pathId, xstart, ystart, xgoal, ygoal, allowDiag);
   }
   private _mpGridAstar(gridId: number, pathId: number, xstart: number, ystart: number, xgoal: number, ygoal: number, allowDiag: boolean): boolean {
-    const g = this._mpGrids.get(gridId)!;
+    const g = this._need(this._mpGrids, "mpGrids", gridId);
     const toCell = (wx: number, wy: number): [number, number] => [
       Math.max(0, Math.min(g.hcells - 1, Math.floor((wx - g.left) / g.cellw))),
       Math.max(0, Math.min(g.vcells - 1, Math.floor((wy - g.top) / g.cellh))),
@@ -3497,7 +3549,8 @@ export class GameRuntime {
   // ---- Path extras ----
   path_add(): number { const id = this._nextPathId++; this._paths.set(id, { points: [] }); return id; }
   path_get_length(pathId: number): number {
-    const p = this._paths.get(pathId); if (!p || p.points.length < 2) return 0;
+    const p = this._need(this._paths, "paths", pathId);
+    if (p.points.length < 2) return 0;
     let len = 0;
     for (let i = 1; i < p.points.length; i++) len += Math.hypot(p.points[i]!.x - p.points[i-1]!.x, p.points[i]!.y - p.points[i-1]!.y);
     return len;
@@ -3529,10 +3582,8 @@ export class GameRuntime {
     const gameName = this._storage.gameName;
     const raw = fetchPersistence(this._persistence, "__psn_trophy_" + gameName);
     if (raw) {
-      try {
-        const ids: number[] = JSON.parse(new TextDecoder().decode(raw));
-        for (const id of ids) this._psnTrophies.add(id);
-      } catch { /* corrupt data — start fresh */ }
+      const ids: number[] = JSON.parse(new TextDecoder().decode(raw));
+      for (const id of ids) this._psnTrophies.add(id);
     }
   }
 
@@ -3570,7 +3621,7 @@ export class GameRuntime {
   private _steamCloudIndex(): string[] {
     const raw = fetchPersistence(this._persistence, "__steam_cloud_" + this._storage.gameName + "__index");
     if (!raw) return [];
-    try { return JSON.parse(new TextDecoder().decode(raw)) as string[]; } catch { return []; }
+    return JSON.parse(new TextDecoder().decode(raw)) as string[];
   }
   private _steamCloudAddToIndex(path: string): void {
     const idx = this._steamCloudIndex();
@@ -3586,7 +3637,7 @@ export class GameRuntime {
   private _steamAchSet(): Set<string> {
     const raw = fetchPersistence(this._persistence, "__steam_ach_" + this._storage.gameName);
     if (!raw) return new Set();
-    try { return new Set(JSON.parse(new TextDecoder().decode(raw)) as string[]); } catch { return new Set(); }
+    return new Set(JSON.parse(new TextDecoder().decode(raw)) as string[]);
   }
   private _steamAchSave(set: Set<string>): void {
     storePersistence(this._persistence, "__steam_ach_" + this._storage.gameName, new TextEncoder().encode(JSON.stringify([...set])));
@@ -3611,13 +3662,17 @@ export class GameRuntime {
   steam_file_get_list(): any[] {
     return this._steamCloudIndex().map(name => ({
       file_name: name,
-      file_size: (fetchPersistence(this._persistence, this._steamCloudKey(name)) ?? "").length,
+      file_size: this.steam_file_size(name),
     }));
   }
   steam_file_share(_path: string): void { throw new Error("steam_file_share: not yet implemented"); }
-  steam_file_size(_path: string): number { return (fetchPersistence(this._persistence, this._steamCloudKey(_path)) ?? "").length; }
+  steam_file_size(_path: string): number {
+    const data = fetchPersistence(this._persistence, this._steamCloudKey(_path));
+    if (data === null) throw new Error(`steam_file_size: no cloud file "${_path}"`);
+    return data.length;
+  }
   steam_file_write_buffer(path: string, buf: number, size?: number): boolean {
-    const b = this._buffers.get(buf); if (!b) return false;
+    const b = this._buffer(buf);
     const len = size ?? b.data.length;
     const bytes = b.data.slice(0, len);
     storePersistence(this._persistence, this._steamCloudKey(path), bytes);
@@ -3708,7 +3763,8 @@ export class GameRuntime {
     // so pressed/released queries compare last-frame vs current-frame.
     const slotCount = gamepadSlotCount(this._platformInput);
     for (let i = 0; i < slotCount; i++) {
-      this._gamepadPrev.set(i, snapshotGamepadButtons(this._platformInput, i));
+      if (deviceConnected(this._platformInput, i)) this._gamepadPrev.set(i, snapshotGamepadButtons(this._platformInput, i));
+      else this._gamepadPrev.delete(i);
     }
 
     const now = currentTimeMs();
@@ -4033,7 +4089,7 @@ export class GameRuntime {
 
   // ---- File extras (batch 2) ----
   file_text_readln(file: number): string {
-    const f = this._textFiles.get(file); if (!f || f.mode !== 'r') return "";
+    const f = this._textFile("file_text_readln", file, 'r');
     const nl = f.content.indexOf('\n', f.pos);
     const line = nl === -1 ? f.content.slice(f.pos) : f.content.slice(f.pos, nl);
     f.pos = nl === -1 ? f.content.length : nl + 1;
@@ -4086,7 +4142,11 @@ export class GameRuntime {
   // ---- OS extras ----
   os_is_paused(): boolean { return false; }
   os_get_language(): string { return navigator?.language?.split("-")[0] ?? "en"; }
-  os_get_region(): string { return navigator?.language?.split("-")[1]?.toUpperCase() ?? "US"; }
+  os_get_region(): string {
+    const region = navigator.language.split("-")[1];
+    if (region === undefined) throw new Error(`os_get_region: navigator.language "${navigator.language}" has no region subtag`);
+    return region.toUpperCase();
+  }
   extension_stubfunc_real(..._args: any[]): number { throw new Error("extension_stubfunc_real: not yet implemented"); }
   extension_stubfunc_string(..._args: any[]): string { throw new Error("extension_stubfunc_string: not yet implemented"); }
 
@@ -4103,8 +4163,7 @@ export class GameRuntime {
 
   // ---- DS grid extras ----
   ds_grid_resize(grid: number, w: number, h: number): void {
-    const g = this._dsGrids.get(grid);
-    if (!g) return;
+    const g = this._grid(grid);
     const newData = new Array(w * h).fill(0);
     for (let y = 0; y < Math.min(g.h, h); y++)
       for (let x = 0; x < Math.min(g.w, w); x++)
@@ -4112,52 +4171,46 @@ export class GameRuntime {
     g.w = w; g.h = h; g.data = newData;
   }
   ds_grid_set_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
-    const g = this._dsGrids.get(grid);
-    if (!g) return;
+    const g = this._grid(grid);
     for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = val;
   }
   ds_grid_set_grid_region(grid: number, src: number, x1: number, y1: number, x2: number, y2: number, xpos: number, ypos: number): void {
-    const g = this._dsGrids.get(grid);
-    const s = this._dsGrids.get(src);
-    if (!g || !s) return;
+    const g = this._grid(grid);
+    const s = this._grid(src);
     for (let dy = 0; dy <= y2 - y1; dy++)
       for (let dx = 0; dx <= x2 - x1; dx++)
         g.data[(ypos + dy) * g.w + (xpos + dx)] = s.data[(y1 + dy) * s.w + (x1 + dx)];
   }
   ds_grid_add_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
-    const g = this._dsGrids.get(grid);
-    if (!g) return;
-    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = (g.data[y * g.w + x] ?? 0) + val;
+    const g = this._grid(grid);
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = g.data[y * g.w + x] + val;
   }
   ds_grid_multiply_region(grid: number, x1: number, y1: number, x2: number, y2: number, val: any): void {
-    const g = this._dsGrids.get(grid);
-    if (!g) return;
-    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = (g.data[y * g.w + x] ?? 0) * val;
+    const g = this._grid(grid);
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) g.data[y * g.w + x] = g.data[y * g.w + x] * val;
   }
   ds_grid_get_max(grid: number, x1: number, y1: number, x2: number, y2: number): number {
-    const g = this._dsGrids.get(grid);
-    if (!g) return 0;
+    const g = this._grid(grid);
     let max = -Infinity;
-    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x] ?? 0; if (v > max) max = v; }
-    return max === -Infinity ? 0 : max;
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x]; if (v > max) max = v; }
+    if (max === -Infinity) throw new Error("ds_grid_get_max: empty region");
+    return max;
   }
   ds_grid_get_min(grid: number, x1: number, y1: number, x2: number, y2: number): number {
-    const g = this._dsGrids.get(grid);
-    if (!g) return 0;
+    const g = this._grid(grid);
     let min = Infinity;
-    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x] ?? 0; if (v < min) min = v; }
-    return min === Infinity ? 0 : min;
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) { const v = g.data[y * g.w + x]; if (v < min) min = v; }
+    if (min === Infinity) throw new Error("ds_grid_get_min: empty region");
+    return min;
   }
   ds_grid_get_sum(grid: number, x1: number, y1: number, x2: number, y2: number): number {
-    const g = this._dsGrids.get(grid);
-    if (!g) return 0;
+    const g = this._grid(grid);
     let sum = 0;
-    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) sum += g.data[y * g.w + x] ?? 0;
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) sum += g.data[y * g.w + x];
     return sum;
   }
   ds_grid_copy(grid: number, src: number): void {
-    const s = this._dsGrids.get(src);
-    if (!s) return;
+    const s = this._grid(src);
     this._dsGrids.set(grid, { w: s.w, h: s.h, data: [...s.data] });
   }
 
@@ -4231,13 +4284,14 @@ export class GameRuntime {
 
   // ---- Buffer save/load ext ----
   buffer_save_ext(buf: number, fname: string, offset: number, size: number): void {
-    const b = this._buffers.get(buf); if (!b) return;
+    const b = this._buffer(buf);
     const slice = size > 0 ? b.data.slice(offset, offset + size) : b.data.slice(offset);
     storePersistence(this._persistence, this._fileKey(fname), slice);
   }
   buffer_load_ext(buf: number, fname: string, offset: number): void {
-    const b = this._buffers.get(buf); if (!b) return;
-    const src = fetchPersistence(this._persistence, this._fileKey(fname)); if (!src) return;
+    const b = this._buffer(buf);
+    const src = fetchPersistence(this._persistence, this._fileKey(fname));
+    if (!src) throw new Error(`buffer_load_ext: no saved file "${fname}"`);
     if (offset + src.length > b.data.length) this._bufferGrow(b, offset + src.length);
     b.data.set(src, offset);
   }
@@ -4286,34 +4340,34 @@ export class GameRuntime {
   gamepad_set_button_threshold(_device: number, _threshold: number): void { /* no-op */ }
 
   // ---- Data structures ----
-  ds_map_empty(map: number): boolean { const m = this._dsMaps.get(map); return !m || m.size === 0; }
+  ds_map_empty(map: number): boolean { return this._map(map).size === 0; }
   ds_map_copy(dest: number, src: number): void {
-    const s = this._dsMaps.get(src);
-    const d = this._dsMaps.get(dest);
-    if (s && d) { d.clear(); for (const [k, v] of s) d.set(k, v); }
+    const s = this._map(src);
+    const d = this._map(dest);
+    d.clear();
+    for (const [k, v] of s) d.set(k, v);
   }
   ds_grid_add_grid_region(id: number, src: number, x1: number, y1: number, x2: number, y2: number, xpos: number, ypos: number): void {
-    const g = this._dsGrids.get(id);
-    const s = this._dsGrids.get(src);
-    if (!g || !s) return;
+    const g = this._grid(id);
+    const s = this._grid(src);
     for (let yy = y1; yy <= y2; yy++) for (let xx = x1; xx <= x2; xx++) {
       const dx = xpos + (xx - x1), dy = ypos + (yy - y1);
       if (dx >= 0 && dx < g.w && dy >= 0 && dy < g.h && xx >= 0 && xx < s.w && yy >= 0 && yy < s.h) {
-        g.data[dy * g.w + dx] = (g.data[dy * g.w + dx] || 0) + (s.data[yy * s.w + xx] || 0);
+        g.data[dy * g.w + dx] = g.data[dy * g.w + dx] + s.data[yy * s.w + xx];
       }
     }
   }
   ds_priority_delete_min(id: number): any {
-    const m = this._dsMaps.get(id);
-    if (!m || m.size === 0) return undefined;
+    const m = this._map(id);
+    if (m.size === 0) return undefined;
     let worst: any, worstPri = Infinity;
     for (const [k, v] of m) { if (v < worstPri) { worstPri = v; worst = k; } }
     m.delete(worst);
     return worst;
   }
   mp_grid_add_cell(id: number, x: number, y: number): void {
-    const g = this._mpGrids.get(id);
-    if (g && x >= 0 && x < g.hcells && y >= 0 && y < g.vcells) g.blocked[y * g.hcells + x] = 1;
+    const g = this._need(this._mpGrids, "mpGrids", id);
+    if (x >= 0 && x < g.hcells && y >= 0 && y < g.vcells) g.blocked[y * g.hcells + x] = 1;
   }
   mp_grid_to_ds_grid(_mpId: number, _dsId: number): void { throw new Error("mp_grid_to_ds_grid: not yet implemented"); }
 
@@ -4364,8 +4418,8 @@ export class GameRuntime {
   camera_set_view_target(_cam: number, _target: any): void { /* no-op */ }
 
   // ---- View (GMS1 legacy) ----
-  view_get_wport(_view: number): number { return this._gfx?.canvas?.width ?? 1024; }
-  view_get_hport(_view: number): number { return this._gfx?.canvas?.height ?? 768; }
+  view_get_wport(_view: number): number { return this._gfx.canvas.width; }
+  view_get_hport(_view: number): number { return this._gfx.canvas.height; }
   view_get_xport(_view: number): number { return 0; }
   view_get_yport(_view: number): number { return 0; }
   view_set_xport(_view: number, _val: number): void { /* no-op */ }
@@ -4398,8 +4452,7 @@ export class GameRuntime {
 
   // ---- Buffer ----
   buffer_resize(buf: number, newSize: number): void {
-    const b = this._buffers.get(buf);
-    if (!b) return;
+    const b = this._buffer(buf);
     const nb = new Uint8Array(newSize);
     nb.set(b.data.subarray(0, Math.min(b.data.length, newSize)));
     b.data = nb;
