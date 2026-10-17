@@ -136,6 +136,28 @@ fn intern_runtime_types(module: &mut Module, runtime_config: Option<&RuntimeConf
     }
 }
 
+/// A `Closure`-kind function is a lifted function body that a `MakeClosure` reference
+/// would have to bind to its captures. The backend has no lowering for that reference
+/// (`lower_expr` refuses it), so no closure is both referenced and lowered; emitting a
+/// module that contains one would silently drop its body.
+fn refuse_closure_functions(module: &Module) -> Result<(), CoreError> {
+    let closures: Vec<&str> = module
+        .functions
+        .iter()
+        .filter(|(_, f)| f.method_kind == MethodKind::Closure)
+        .map(|(fid, _)| module.name_table.func_name(fid))
+        .collect();
+    if closures.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::Project(format!(
+        "module `{}` contains {} closure function(s) ({}); the backend has no lowering for a closure, so its body would be dropped",
+        module.name,
+        closures.len(),
+        closures.join(", ")
+    )))
+}
+
 /// Emit a single module into `output_dir`.
 ///
 /// If the module has classes, emits a directory with one file per class plus
@@ -173,6 +195,7 @@ pub fn emit_module_to_string(
         .unwrap_or(&empty_type_defs);
     let class_meta = ClassMeta::build(module, type_defs)?;
 
+    refuse_closure_functions(module)?;
     check_declared_names(module)?;
     let engine = detect_engine(runtime_config);
     {
@@ -260,22 +283,20 @@ pub fn emit_module_to_string(
         }
         let call_names = crate::lower::collect_call_names(module);
         for &fid in &free_funcs {
-            if module.functions[fid].method_kind != MethodKind::Closure {
-                let func_name = module.name_table.func_name(fid).to_string();
-                emit_function(
-                    &mut module.functions[fid],
-                    &func_name,
-                    &module.types,
-                    &no_mutable_globals,
-                    lowering_config,
-                    engine,
-                    &no_sys_aliases,
-                    &call_names,
-                    runtime_config,
-                    debug,
-                    &mut out,
-                )?;
-            }
+            let func_name = module.name_table.func_name(fid).to_string();
+            emit_function(
+                &mut module.functions[fid],
+                &func_name,
+                &module.types,
+                &no_mutable_globals,
+                lowering_config,
+                engine,
+                &no_sys_aliases,
+                &call_names,
+                runtime_config,
+                debug,
+                &mut out,
+            )?;
         }
     }
 
@@ -1178,22 +1199,20 @@ fn emit_free_functions_file(
     let call_names = crate::lower::collect_call_names(module);
     let no_sys_aliases = BTreeMap::new();
     for &fid in free_funcs {
-        if module.functions[fid].method_kind != MethodKind::Closure {
-            let func_name = module.name_table.func_name(fid).to_string();
-            emit_function(
-                &mut module.functions[fid],
-                &func_name,
-                &module.types,
-                mutable_global_names,
-                effective_lowering_ref,
-                engine,
-                &no_sys_aliases,
-                &call_names,
-                runtime_config,
-                debug,
-                &mut out,
-            )?;
-        }
+        let func_name = module.name_table.func_name(fid).to_string();
+        emit_function(
+            &mut module.functions[fid],
+            &func_name,
+            &module.types,
+            mutable_global_names,
+            effective_lowering_ref,
+            engine,
+            &no_sys_aliases,
+            &call_names,
+            runtime_config,
+            debug,
+            &mut out,
+        )?;
     }
     strip_unused_namespace_imports(&mut out);
     let path = module_dir.join("_init.ts");
@@ -1260,6 +1279,7 @@ pub fn emit_module_to_dir(
     let imported_names =
         collect_call_names_from_funcs(module.functions.values(), &func_names_global)?;
     rename_shadowing_locals(module, &imported_names);
+    refuse_closure_functions(module)?;
     check_declared_names(module)?;
 
     // Rebuild free_func_names after potential renames.

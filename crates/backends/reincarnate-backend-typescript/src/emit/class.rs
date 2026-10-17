@@ -101,22 +101,20 @@ pub(super) fn emit_functions(
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
     let call_names = crate::lower::collect_call_names(module);
     for id in all_ids {
-        if module.functions[id].method_kind != MethodKind::Closure {
-            let func_name = module.name_table.func_name(id).to_string();
-            emit_function(
-                &mut module.functions[id],
-                &func_name,
-                &module.types,
-                mutable_global_names,
-                effective_lowering_ref,
-                engine,
-                stateful_system_aliases,
-                &call_names,
-                runtime_config,
-                debug,
-                out,
-            )?;
-        }
+        let func_name = module.name_table.func_name(id).to_string();
+        emit_function(
+            &mut module.functions[id],
+            &func_name,
+            &module.types,
+            mutable_global_names,
+            effective_lowering_ref,
+            engine,
+            stateful_system_aliases,
+            &call_names,
+            runtime_config,
+            debug,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -343,17 +341,13 @@ pub(super) fn emit_class(
 
     // Methods — sorted: constructor first, then instance, static, getters, setters.
     // For interfaces, skip the constructor (AS3 interfaces have no constructor bodies).
-    // Closures are separated and compiled for inlining as arrow functions.
     let mut sorted_methods: Vec<FuncId> = group
         .methods
         .iter()
         .copied()
         .filter(|&fid| {
             let mk = module.functions[fid].method_kind;
-            if group.class_def.is_interface && mk == MethodKind::Constructor {
-                return false;
-            }
-            mk != MethodKind::Closure
+            !(group.class_def.is_interface && mk == MethodKind::Constructor)
         })
         .collect();
     sorted_methods.sort_by_key(|&fid| match module.functions[fid].method_kind {

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::{EntryPoint, FuncId, MethodKind, Module, Visibility};
+use reincarnate_core::ir::{EntryPoint, FuncId, Module, Visibility};
 use reincarnate_core::project::{AssetCatalog, AssetKind, RuntimeConfig};
 
 use crate::emit::{build_class_names, class_ts_name, sanitize_ident};
@@ -479,16 +479,10 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
         module.runtime_registry.values().copied().collect();
     if module.classes.is_empty() {
         // Flat module — import public functions directly.
-        // Skip closures: they're inlined at their call site and not emitted as
-        // top-level exports.
         let public_funcs: Vec<_> = module
             .functions
             .iter()
-            .filter(|(fid, f)| {
-                !runtime_ids.contains(fid)
-                    && f.visibility == Visibility::Public
-                    && f.method_kind != MethodKind::Closure
-            })
+            .filter(|(fid, f)| !runtime_ids.contains(fid) && f.visibility == Visibility::Public)
             .map(|(_, f)| f)
             .collect();
         if public_funcs.is_empty() {
@@ -517,7 +511,6 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
             if !class_methods.contains(&fid)
                 && !runtime_ids.contains(&fid)
                 && func.visibility == Visibility::Public
-                && func.method_kind != MethodKind::Closure
             {
                 imports.push(sanitize_ident(&func.name)?);
             }
@@ -654,7 +647,7 @@ fn func_call_name(module: &Module, fid: FuncId) -> Result<String, CoreError> {
 mod tests {
     use super::*;
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
-    use reincarnate_core::ir::{FunctionSig, Type};
+    use reincarnate_core::ir::{FunctionSig, MethodKind, Type};
 
     #[test]
     fn main_without_entry_point_is_error() {
