@@ -22,8 +22,9 @@ Law 3]. The sources differ in six respects [source]:
   - Explicit raise restricted to a type: Java and CLI (`Throwable`/object).
   - Runtime faults, for example:
     - GML: a string operand to `-`, `/` or `mod`; `mod 0`; `div 0`; an array
-      read out of bounds (GameMaker-HTML5 `Function_Maths.js`,
-      `yyVariable.js`).
+      read out of bounds (secondary evidence: GameMaker-HTML5
+      `Function_Maths.js`, `yyVariable.js`; the VM's behaviour is what
+      bytecode input determines, see §4 item 1).
     - AVM2: TypeError #1009 and #1034, ReferenceError, Vector RangeError.
     - Java and CLI: NPE, integer divide by zero, a failed cast.
     - VB6: errors 6, 9, 11, 13 and 91.
@@ -339,110 +340,76 @@ universal exception type.
 
 ## 4. Open questions
 
-These cannot be derived from the requirements.
-
-For each question, the findings ask whether a most-general answer exists: one
-that subsumes every alternative, so that choosing it loses nothing any
-alternative keeps. Sources read for them:
+Items 2 to 4 cannot be derived from the requirements. Item 1 records what the
+input determines. For items 2 to 4, the findings ask whether a most-general
+answer exists: one that subsumes every alternative, so that choosing it loses
+nothing any alternative keeps. Sources read:
 
 - avmplus `858d034a` (paths below are relative to its root);
 - the AVM2 overview, via the Wayback copy (the adobe.com link returns 404);
 - the Adobe AS3 reference, read through a summarising fetch, so its quoted
   wording is close but not exact;
-- GameMaker-HTML5 `60e51be5` (`scripts/…`), the GameMaker manual, and the GM8
-  manual PDF;
+- the GameMaker manual and the GM8 manual PDF;
+- GameMaker-HTML5 `60e51be5` (`scripts/…`), as secondary evidence only (item
+  1);
 - sugarcube-2 `develop` `ba17b123` (`src/…`) and Harlowe `v3.3.8` (`js/…`).
 
 avmplus is not Flash Player. The handlers for stack overflow, timeouts,
 uncaught errors and out-of-memory are host code, and the Player's host code is
 not public.
 
-1. **Which runtime is the reference when one engine has several.** The answer
-   cannot be derived from the game file alone:
-   - AVM2: the release player strips error messages, and the debugger player
-     shows a dialog. Stack-trace availability is partly derivable from the SWF
-     version (`bugzilla619148`, `ErrorClass.cpp:36-46`), but which player was
-     used is not in the file.
-   - GameMaker: the VM, YYC and HTML5 runners differ (HTML5 `show_error` only
-     calls `alert()`).
-   - GM8: "abort on all error messages" is a game setting, so it can be
-     derived.
-   - SugarCube and Harlowe: the text shown for a native JS error is the
-     browser's own:
-     - SugarCube puts `ex.message` verbatim into inline errors
+1. **Which runtime's behaviour the input determines.** Law 3 says "the
+   source runtime". What the input determines:
+
+   - **GameMaker bytecode input: the VM runner.**
+     - The manual: "The VM (Virtual Machine) target uses a generic runner for
+       each platform and then interprets the code for your game", while YYC
+       "generates C++ code from your GML code, before using the target's C++
+       compiler to compile it into native code" (manual, *Compiling*). YYC
+       packages "use machine code instead of interpreted code and a runner
+       (which is what the GameMaker VM compile uses)" (manual, *YoYo
+       Compiler*).
+     - YYC builds have an empty CODE chunk. A corpus scan found this for
+       riskofrain and momodora, and the datawin crate reads a zero-size CODE
+       chunk as YYC (`crates/formats/datawin/src/chunks/code.rs:95`).
+     - So a `data.win` whose CODE chunk holds bytecode is VM input, and
+       neither YYC nor HTML5 is a candidate [derived]. No primary source
+       states in one sentence that the data file carries the VM's bytecode;
+       that wording comes from TCRF, a secondary source [unverified].
+     - The HTML5 runner source stays as secondary evidence only. Where this
+       document cites it for GML behaviour, the VM's behaviour is the fact
+       that matters, and it may differ.
+     - Exact VM error strings have no primary source. The manual lists the
+       struct fields (`message`, `longMessage`, `script`, `stacktrace`, and
+       `line` in current versions), not their formats. The examples in a
+       third-party README (KeeVeeGames/Exception.gml) are [unverified].
+   - **GM8:** "Abort on all error messages" is a game setting (GM8 manual,
+     *Error options*), so it can be derived from the input.
+   - **Twine: the browser's JS engine is the environment.**
+     - SugarCube expressions are JS, and a native JS error's text reaches the
+       player. SugarCube puts `ex.message` verbatim into inline errors
        (`macro/macros/script.js:31-36`, `markup/parserlib.js:249-254`).
-     - Harlowe puts `String(e)` into the explanation of a `<script>` error
-       (`section.js:1543-1561`).
-     - In both, the alerts for uncaught errors include `error.stack`, whose
-       format is engine-specific (SugarCube `lib/alert.js:82-99`; Harlowe
+       Harlowe puts `String(e)` into the explanation of a `<script>` error
+       (`section.js:1543-1561`). In both, the alerts for uncaught errors
+       include `error.stack` (SugarCube `lib/alert.js:82-99`; Harlowe
        `harlowe.js:20-66`).
-
-   Law 3 says "the source runtime", but there is more than one, so the choice
-   is external, per project or per manifest.
-
-   **Findings: no most-general reference exists.** The runtimes give
-   conflicting observable output for the same program, and one output cannot
-   be equivalent to two conflicting ones [derived]. Examples [source]:
-   - AVM2 messages:
-     - A release build's `message` is `"Error #1009"`.
-     - A debugger build appends `": "` and localized text in the player's
-       language (`AvmCore::getErrorMessage`, `core/AvmCore.cpp:1815-1843`;
-       `formatErrorMessageV`, `:1998-2032`).
-   - AVM2 stack traces:
-     - Whether `getStackTrace()` returns a trace depends on the SWF version of
-       the running code: the flag `bugzilla619148` is set for SWF ≥ 18
-       (`core/AvmCore.cpp:5995-5998`). Without the flag it returns null
-       unless the build is a debugger build with a debugger attached
-       (`core/ErrorClass.cpp:49-72`).
-     - Adobe's reference instead states the gate by player version (11.4 and
-       earlier return null in release players). Which gate the shipping
-       Player uses is [unverified].
-     - `[file:line]` appears only with a debugger attached
-       (`core/Interpreter.cpp:1087-1110`).
-   - GameMaker HTML5:
-     - `yyError` throws a `YYErrorObject` whose `message` equals its
-       `longMessage` and whose `line` is -1
-       (`scripts/functions/Function_Debug.js:138-144`).
-     - Its `stacktrace` walks the JS caller chain, giving entries such as
-       `"function yyfdiv(5, 0)\n"` (`:1172-1207`).
-     - Its message texts are the runner's own: `"divide by zero"`
-       (`Function_Maths.js:2047`), `"unable to mod with zero"` (`:2021`).
-   - GameMaker VM vs YYC [unverified]: for the same uncaught
-     `throw "X"`, the VM's unhandled-exception handler receives a struct and
-     YYC's receives the raw string. The only evidence is a third-party README
-     (KeeVeeGames/Exception.gml).
-
-   A most-general *mechanism* exists: parameterise the runtime by variant, so
-   that a fixed reference is the special case of one variant [derived]. It
-   moves the choice into configuration; it does not remove it. Its costs:
-   - **Per-variant runtime code** for every behaviour that differs.
-   - **Undocumented variants cannot be implemented.** No primary source gives
-     exact VM or YYC error strings. The manual lists the struct fields
-     (`message`, `longMessage`, `script`, `stacktrace`, and `line` in current
-     versions), not their formats.
-   - **Some variants are families of runtimes:**
-     - If GML `catch` in HTML5 receives native JS errors, the browser is part
-       of the reference. The runner's `__yy__processException`
-       (`Function_Debug.js:115-131`) converts a JS `Error`, keeping its
-       browser-specific `message` and `stack`. Only compiler-emitted code
-       calls it; the compiler is closed source. That the emitted `catch`
-       calls it rests on a third-party decompiler [speculation].
-     - SugarCube and Harlowe already depend on the browser, as listed above.
-     - A TS target delegates this to whatever browser runs it. A native target
-       has to pin one browser's text [derived].
-   - **Further external axes:**
-     - the AVM2 debugger locale (`determineLanguage()`);
-     - the avmplus host setting `config.methodNames`, which changes frame
-       names (`core/MethodInfo.cpp:975-1053`).
-
-   Trade-off between selection points:
-   - Selecting at compile time emits one variant per build.
-   - Dispatching at run time keeps every variant in one output, at the cost of
-     branches a human port would not contain.
+     - That text is a function of the JS engine running the story, and stack
+       formats differ by engine (SugarCube `lib/alert.js:1-17` lists five).
+       The source's behaviour is therefore the behaviour under whichever
+       engine runs it [derived].
+     - On a TS target in a browser, the same engine exists at run time. The
+       emitted program gets that engine's text only where it performs the
+       same native operation, on values and names the message includes, as
+       the source did [derived]. §2.1 instead routes every fault through an
+       engine-op check and leaves none to a target-native fault. A check
+       that raises keeps the engine's text only if it obtains that text from
+       the engine.
+     - On a native target there is no JS engine. The text has to be
+       reproduced, and each JS engine has its own [derived].
 
 2. **How stack data is produced.** Several sources put source script names and
    lines into observable values:
-   - GMS `longMessage` and `stacktrace`, and AVM2 debugger `getStackTrace()`;
+   - GMS `longMessage` and `stacktrace`, and AVM2 `getStackTrace()`;
    - any print of a caught error, `string(e)` included.
 
    Law 3 requires real stack data wherever a raised value that carries it can
@@ -469,7 +436,6 @@ not public.
        only from a third-party README [unverified].
      - AVM2 initializer frames, printed as `Type$init` and `Typecinit`
        (`core/MethodInfo.cpp:506-511`).
-     - HTML5's runner-internal frames with their argument values (Q1).
    - **Source limits and timing:**
      - AVM2 shows at most 64 frames (`core/StackTrace.h:285`).
      - AVM2 captures the trace at construction (`core/ErrorClass.cpp:36-46`).
@@ -494,11 +460,9 @@ not public.
      SugarCube's `window.onerror` alert, which shows `error.stack`
      (`lib/alert.js:82-99`). Whether such displays count is a scope decision.
 
-   Q2 depends on Q1:
-   - Under AVM2 release with SWF < 18, `getStackTrace()` is null, so nothing
-     needs tracking.
-   - Under HTML5, the data to reproduce is the runner's JS caller chain, not
-     source frames.
+   For GameMaker bytecode input (the VM, item 1), `stacktrace` and
+   `longMessage` carry script names and lines; their exact format has no
+   primary source.
 
    The trade-off is fidelity everywhere with (a), against no added code with
    (b) on targets where (b) is exact. Whether any target is exact for (b) is
@@ -549,10 +513,8 @@ not public.
      - The hashtable case is deterministic [derived].
    - **GameMaker.**
      - The manual lists stack overflow as an engine error that results in a
-       program crash (Runner Errors page). Whether VM or YYC can catch it is
-       [unverified].
-     - On HTML5 it is a JS `RangeError`, which a GML `catch` may receive
-       (Q1) [speculation].
+       program crash (Runner Errors page). Whether the VM lets a GML `catch`
+       receive it is [unverified].
 
    Because the source's own behaviour is a set (depth by mode, timing by
    machine), equivalence needs a definition for this case. This document has
@@ -657,9 +619,12 @@ not public.
 7. **Target-native faults as source behaviour.**
    - §2.4 assumes the raised values are exactly those from `Raise` and from
      declared `raises`.
-   - If HTML5 is the reference and its `catch` converts native JS errors
-     (Q1) [speculation], native faults are catchable GML values.
-   - The set of such faults is the browser's, not the program's [derived].
+   - In SugarCube, expressions are JS, so a native JS error (a `TypeError`
+     from a property read on `undefined`, for example) is source behaviour.
+     SugarCube's macro handler catches it and shows its text inline (item 1),
+     and story JS can catch it with `try`/`catch`.
+   - The set of such faults, and their text, is the JS engine's, not the
+     program's (item 1) [derived].
 
 8. **Raising into a coroutine.**
    - Only `CoroutineResume` raising outward is modelled (§2.5). A raise
