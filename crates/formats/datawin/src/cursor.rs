@@ -1,10 +1,33 @@
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
 
 /// Read cursor over a byte slice. All reads are little-endian.
 #[derive(Clone)]
 pub struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+}
+
+/// A resource id as `UndertaleResourceById.UnserializeById` accepts it
+/// (UndertaleIO.cs:103-109): -1 is "none", anything below is invalid. The error
+/// names the kind of resource the site's `what` stands for, if it has one
+/// ("invalid code resource id -2").
+pub fn check_resource_id(id: i32, site: impl Into<Site>) -> Result<i32> {
+    if id < -1 {
+        let site = site.into();
+        let kind = if site.what.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", site.what)
+        };
+        return Err(Error::Parse {
+            context: site.chunk,
+            message: format!(
+                "invalid {kind}resource id {id} (UndertaleResourceById.UnserializeById, \
+                 UndertaleIO.cs:103-109)"
+            ),
+        });
+    }
+    Ok(id)
 }
 
 /// Convert an absolute file offset to an offset relative to the start of the
@@ -134,21 +157,104 @@ impl<'a> Cursor<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|e| Error::InvalidString { offset, source: e })
     }
 
+    /// Read a boolean stored as a 32-bit word that must be 0 or 1
+    /// (`UndertaleReader.ReadBoolean`, UndertaleIO.cs:366-375); any other value
+    /// is an error.
+    pub fn read_bool32(&mut self, site: impl Into<Site>) -> Result<bool> {
+        let at = self.pos;
+        match self.read_u32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(site.into().err(format!(
+                "invalid boolean value {v}: the boolean field is {v}, not 0 or 1 (offset \
+                 {at:#x}; UndertaleModTool accepts only 0 and 1, UndertaleIO.cs:366-375)"
+            ))),
+        }
+    }
+
+    /// Read a resource id (`UndertaleResourceById.UnserializeById`,
+    /// UndertaleIO.cs:103-109): -1 is "none", anything below is invalid.
+    pub fn read_resource_id(&mut self, site: impl Into<Site>) -> Result<i32> {
+        let id = self.read_i32()?;
+        check_resource_id(id, site)
+    }
+
+    /// Skip zero bytes until the absolute position is a multiple of `align`
+    /// (`UndertaleReader.Align`, UndertaleIO.cs:745-754); a non-zero byte is an
+    /// error ("Invalid alignment padding").
+    pub fn skip_zero_padding(&mut self, align: usize, site: impl Into<Site>) -> Result<()> {
+        while !self.pos.is_multiple_of(align) {
+            let at = self.pos;
+            if self.read_u8()? != 0 {
+                return Err(site.into().err(format!(
+                    "non-zero alignment padding byte at {at:#x} (UndertaleModTool throws \
+                     \"Invalid alignment padding\", UndertaleIO.cs:745-754, or \"Padding \
+                     error!\" in the chunk code, for example UndertaleChunks.cs:2562)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Require that `count` elements of at least `elem_bytes` bytes each fit in
+    /// the rest of the data, so that a corrupt count fails instead of allocating.
+    pub fn check_room(&self, count: usize, elem_bytes: usize, site: impl Into<Site>) -> Result<()> {
+        match count.checked_mul(elem_bytes) {
+            Some(n) if n <= self.remaining() => Ok(()),
+            _ => Err(site.into().err(format!(
+                "count {count} of {elem_bytes}-byte elements exceeds the {} bytes left in the file",
+                self.remaining()
+            ))),
+        }
+    }
+
+    /// Read a `u32` count of elements of at least `elem_bytes` bytes each and
+    /// check (see [`Cursor::check_room`]) that they fit in the rest of the data.
+    pub fn read_count(&mut self, elem_bytes: usize, site: impl Into<Site>) -> Result<usize> {
+        let count = self.read_u32()? as usize;
+        self.check_room(count, elem_bytes, site)?;
+        Ok(count)
+    }
+
+    /// The cursor must stand exactly where pointer `ptr` says the next object of
+    /// a pointer list starts. UndertaleModTool reads the objects of a pointer list
+    /// one after another and, when a pointer disagrees with the position it
+    /// reaches, realigns (with a warning, or refuses: "Reading misaligned",
+    /// UndertaleIO.cs:641-660), which can lose data; the writer lays the objects
+    /// out back to back (UndertaleLists.cs:422-490), so a file where a pointer
+    /// disagrees is not one this crate can reproduce.
+    pub fn expect_object_at(&self, ptr: u32, site: impl Into<Site>) -> Result<()> {
+        if ptr as usize == self.pos {
+            return Ok(());
+        }
+        let site = site.into();
+        Err(Error::Parse {
+            context: site.chunk,
+            message: format!(
+                "{} pointer {ptr:#x} does not point at the next object ({:#x}); UndertaleModTool \
+                 realigns here (UndertaleIO.cs:641-660), which can lose data, and the gap cannot \
+                 be reproduced",
+                site.label(),
+                self.pos
+            ),
+        })
+    }
+
     /// Read a pointer list whose entries are all present: u32 count, then
     /// count × u32 absolute offsets.
     ///
     /// A null (0) entry is a hard error: no corpus data.win has one in these
     /// lists, so how a null slot would be meant is unverified. Lists known to
     /// contain null slots use [`Cursor::read_nullable_pointer_list`].
-    pub fn read_pointer_list(&mut self) -> Result<Vec<u32>> {
+    pub fn read_pointer_list(&mut self, site: impl Into<Site>) -> Result<Vec<u32>> {
+        let site = site.into();
         let at = self.pos;
-        self.read_nullable_pointer_list()?
+        self.read_nullable_pointer_list(site)?
             .into_iter()
             .enumerate()
             .map(|(i, ptr)| {
-                ptr.ok_or_else(|| Error::Parse {
-                    context: "pointer list",
-                    message: format!("entry {i} of the list at offset {at:#x} is null"),
+                ptr.ok_or_else(|| {
+                    site.err(format!("entry {i} of the list at offset {at:#x} is null"))
                 })
             })
             .collect()
@@ -157,8 +263,11 @@ impl<'a> Cursor<'a> {
     /// Read a pointer list that may contain null slots: u32 count, then
     /// count × u32 absolute offsets, where 0 is `None` (an empty slot that
     /// still occupies its index).
-    pub fn read_nullable_pointer_list(&mut self) -> Result<Vec<Option<u32>>> {
-        let count = self.read_u32()? as usize;
+    pub fn read_nullable_pointer_list(
+        &mut self,
+        site: impl Into<Site>,
+    ) -> Result<Vec<Option<u32>>> {
+        let count = self.read_count(4, site)?;
         let mut offsets = Vec::with_capacity(count);
         for _ in 0..count {
             offsets.push(match self.read_u32()? {

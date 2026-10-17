@@ -20,13 +20,10 @@
 //! module here.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_bool32, read_pointer_list, set_gms2_version, skip_alignment,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, parse_err};
 use crate::string_table::StringRef;
 use crate::version::{FormatVersion, RuntimeVersion};
 use crate::writer::ChunkWriter;
@@ -52,7 +49,7 @@ impl SepMaskType {
             0 => Ok(Self::AxisAlignedRect),
             1 => Ok(Self::Precise),
             2 => Ok(Self::RotatedRect),
-            v => Err(parse_error(
+            v => Err(parse_err(
                 "SPRT",
                 format!("unknown separation mask type {v} (UndertaleSprite.cs:303-308)"),
             )),
@@ -74,7 +71,7 @@ impl AnimSpeedType {
         match v {
             0 => Ok(Self::FramesPerSecond),
             1 => Ok(Self::FramesPerGameFrame),
-            v => Err(parse_error(
+            v => Err(parse_err(
                 "SPRT",
                 format!("unknown animation speed type {v} (UndertaleSprite.cs:14-18)"),
             )),
@@ -115,7 +112,7 @@ impl TileMode {
             2 => Ok(Self::Mirror),
             3 => Ok(Self::BlankRepeat),
             4 => Ok(Self::Hide),
-            v => Err(parse_error(
+            v => Err(parse_err(
                 "SPRT",
                 format!("unknown nine-slice tile mode {v} (UndertaleSprite.cs:1046-1053)"),
             )),
@@ -703,18 +700,13 @@ struct Raised {
 impl Rd<'_, '_> {
     fn count(&mut self, min_elem: usize) -> Result<usize> {
         let n = self.c.read_i32()?;
-        let n =
-            usize::try_from(n).map_err(|_| parse_error("SPRT", format!("negative count {n}")))?;
-        checked_count(
-            self.cx,
-            u32::try_from(n).expect("i32 fits"),
-            min_elem,
-            "SPRT",
-        )
+        let n = usize::try_from(n).map_err(|_| parse_err("SPRT", format!("negative count {n}")))?;
+        self.c.check_room(n, min_elem, "SPRT")?;
+        Ok(n)
     }
 
     fn texture_list(&mut self) -> Result<Vec<Option<u32>>> {
-        let n = checked_count(self.cx, self.c.read_u32()?, 4, "SPRT")?;
+        let n = self.c.read_count(4, "SPRT")?;
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(self.cx.opt_object_index(b"TPAG", self.c.read_u32()?)?);
@@ -743,7 +735,7 @@ impl Rd<'_, '_> {
     }
 
     fn align4(&mut self) -> Result<()> {
-        skip_alignment(&mut self.c, 4, "SPRT")
+        self.c.skip_zero_padding(4, "SPRT")
     }
 
     fn rgba(&mut self) -> Result<Rgba> {
@@ -807,7 +799,7 @@ impl MaskDims {
         };
         let len = (w + 7) / 8 * h;
         usize::try_from(len).map_err(|_| {
-            parse_error(
+            parse_err(
                 "SPRT",
                 format!("collision mask dimensions {w}x{h} give a negative mask size"),
             )
@@ -821,7 +813,7 @@ fn read_frames(r: &mut Rd, dims: &MaskDims) -> Result<SpriteFrames> {
     let mask_count = r.c.read_u32()? as usize;
     let len = dims.mask_len(r.v)?;
     if mask_count > r.cx.file().len() || len.saturating_mul(mask_count) > r.cx.file().len() {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
             format!("{mask_count} masks of {len} bytes cannot fit in the file"),
         ));
@@ -834,9 +826,9 @@ fn read_frames(r: &mut Rd, dims: &MaskDims) -> Result<SpriteFrames> {
     let total = len * mask_count;
     for _ in 0..(4 - total % 4) % 4 {
         if r.c.read_u8()? != 0 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SPRT",
-                "mask padding is not zero (UndertaleSprite.cs:965-972)".into(),
+                "mask padding is not zero (UndertaleSprite.cs:965-972)",
             ));
         }
     }
@@ -868,7 +860,7 @@ fn encode_spine_blob(mut blob: Vec<u8>) -> Vec<u8> {
 
 fn spine_text(blob: Vec<u8>, what: &str) -> Result<String> {
     String::from_utf8(decode_spine_blob(blob)).map_err(|_| {
-        parse_error(
+        parse_err(
             "SPRT",
             format!("Spine {what} is not valid UTF-8; UndertaleModTool would convert it lossily (UndertaleSprite.cs:687-688)"),
         )
@@ -884,7 +876,7 @@ fn read_spine(r: &mut Rd) -> Result<SpineSprite> {
     };
     let spine_version = r.c.read_i32()?;
     if !(1..=3).contains(&spine_version) {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
             format!("invalid Spine format version number, expected 3, 2 or 1, got {spine_version}"),
         ));
@@ -892,7 +884,7 @@ fn read_spine(r: &mut Rd) -> Result<SpineSprite> {
     if spine_version >= 3 {
         let cache = r.c.read_i32()?;
         if cache != 1 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SPRT",
                 format!("invalid Spine cache format version number, expected 1, got {cache}"),
             ));
@@ -909,7 +901,7 @@ fn read_spine(r: &mut Rd) -> Result<SpineSprite> {
             let json = spine_text(r.bytes(json_len)?, "JSON")?;
             let atlas = spine_text(r.bytes(atlas_len)?, "atlas")?;
             let tex_len = usize::try_from(textures_field)
-                .map_err(|_| parse_error("SPRT", "negative Spine texture size".into()))?;
+                .map_err(|_| parse_err("SPRT", "negative Spine texture size"))?;
             let tex_blob = r.bytes(tex_len)?;
             (
                 json,
@@ -925,8 +917,8 @@ fn read_spine(r: &mut Rd) -> Result<SpineSprite> {
             let json = spine_text(r.bytes(json_len)?, "JSON")?;
             let atlas = spine_text(r.bytes(atlas_len)?, "atlas")?;
             let n = usize::try_from(textures_field)
-                .map_err(|_| parse_error("SPRT", "negative Spine texture count".into()))?;
-            let n = checked_count(r.cx, u32::try_from(n).expect("i32 fits"), 8, "SPRT")?;
+                .map_err(|_| parse_err("SPRT", "negative Spine texture count"))?;
+            r.c.check_room(n, 8, "SPRT")?;
             let mut pages = Vec::with_capacity(n);
             for _ in 0..n {
                 let page_width = r.c.read_i32()?;
@@ -997,12 +989,7 @@ fn read_fill(r: &mut Rd) -> Result<FillStyle> {
             let kind = match r.c.read_i32()? {
                 0 => GradientFillType::Linear,
                 1 => GradientFillType::Radial,
-                v => {
-                    return Err(parse_error(
-                        "SPRT",
-                        format!("unknown gradient fill type {v}"),
-                    ))
-                }
+                v => return Err(parse_err("SPRT", format!("unknown gradient fill type {v}"))),
             };
             let tpe_index = if r.v.is_at_least(2022, 1, 0, 0) {
                 Some(r.c.read_i32()?)
@@ -1030,7 +1017,7 @@ fn read_fill(r: &mut Rd) -> Result<FillStyle> {
                 1 => BitmapFillType::Clamp,
                 2 => BitmapFillType::RepeatPoint,
                 3 => BitmapFillType::ClampPoint,
-                v => return Err(parse_error("SPRT", format!("unknown bitmap fill type {v}"))),
+                v => return Err(parse_err("SPRT", format!("unknown bitmap fill type {v}"))),
             };
             Ok(FillStyle::Bitmap {
                 kind,
@@ -1055,12 +1042,12 @@ fn read_swf_sub_shape(r: &mut Rd) -> Result<SwfSubShape> {
     let triangles = r
         .count(12)?
         .checked_mul(3)
-        .ok_or_else(|| parse_error("SPRT", "triangle count overflows".into()))?;
+        .ok_or_else(|| parse_err("SPRT", "triangle count overflows"))?;
     let line_points = r.count(8)?;
     let line_triangles = r
         .count(12)?
         .checked_mul(3)
-        .ok_or_else(|| parse_error("SPRT", "triangle count overflows".into()))?;
+        .ok_or_else(|| parse_err("SPRT", "triangle count overflows"))?;
     let aa_lines = r.count(8)?;
     let aa_vectors = r.count(8)?;
     let line_aa_lines = r.count(8)?;
@@ -1093,12 +1080,7 @@ fn read_swf_bitmap(r: &mut Rd) -> Result<SwfBitmap> {
         7 => SwfBitmapType::Lossless24bit,
         8 => SwfBitmapType::Lossless8bitA,
         9 => SwfBitmapType::Lossless32bit,
-        v => {
-            return Err(parse_error(
-                "SPRT",
-                format!("unknown YYSWF bitmap type {v}"),
-            ))
-        }
+        v => return Err(parse_err("SPRT", format!("unknown YYSWF bitmap type {v}"))),
     };
     let width = r.c.read_i32()?;
     let height = r.c.read_i32()?;
@@ -1112,10 +1094,7 @@ fn read_swf_bitmap(r: &mut Rd) -> Result<SwfBitmap> {
         // not occur in what UndertaleModTool writes back.
         let part = |r: &mut Rd, len: i32| -> Result<Vec<u8>> {
             if len < 0 {
-                return Err(parse_error(
-                    "SPRT",
-                    "negative YYSWF bitmap data length".into(),
-                ));
+                return Err(parse_err("SPRT", "negative YYSWF bitmap data length"));
             }
             r.bytes(len as usize)
         };
@@ -1141,15 +1120,15 @@ fn read_yyswf(r: &mut Rd) -> Result<Yyswf> {
     r.align4()?;
     let word = r.c.read_i32()?;
     if word >= 0 {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
-            "the YYSWF JPEG table length lacks bit 31, which UndertaleModTool always writes (UndertaleSprite.cs:2291)".into(),
+            "the YYSWF JPEG table length lacks bit 31, which UndertaleModTool always writes (UndertaleSprite.cs:2291)",
         ));
     }
     let jpeg_len = (word & i32::MAX) as usize;
     let version = r.c.read_i32()?;
     if version != 7 && version != 8 {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
             format!("invalid YYSWF version data, expected 7 or 8, got {version}"),
         ));
@@ -1260,7 +1239,7 @@ fn read_vector_sub_shape(r: &mut Rd) -> Result<VectorSubShape> {
     let triangles = r
         .count(12)?
         .checked_mul(3)
-        .ok_or_else(|| parse_error("SPRT", "triangle count overflows".into()))?;
+        .ok_or_else(|| parse_err("SPRT", "triangle count overflows"))?;
     let dropped_b = r.c.read_i32()?;
     let dropped_c = r.c.read_i32()?;
     let aa_lines = r.count(8)?;
@@ -1291,7 +1270,7 @@ fn read_vector_shape(r: &mut Rd) -> Result<VectorShape> {
     r.align4()?;
     let version = r.c.read_i32()?;
     if version != 3 && version != 4 {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
             format!("invalid shape format version number, expected 3 or 4, got {version}"),
         ));
@@ -1305,7 +1284,7 @@ fn read_vector_shape(r: &mut Rd) -> Result<VectorShape> {
 fn read_vector(r: &mut Rd) -> Result<VectorSprite> {
     let version = r.c.read_i32()?;
     if version != 3 && version != 4 {
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
             format!("invalid vector format version number, expected 3 or 4, got {version}"),
         ));
@@ -1325,7 +1304,7 @@ fn read_vector(r: &mut Rd) -> Result<VectorSprite> {
     };
     let mask_count = if version >= 4 {
         r.count(4)?
-    } else if read_bool32(&mut r.c, "SPRT")? {
+    } else if r.c.read_bool32("SPRT")? {
         1
     } else {
         0
@@ -1356,16 +1335,16 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
         v,
         raised: Raised::default(),
     };
-    let name = cx.string(r.c.read_u32()?)?;
+    let name = cx.read_string(&mut r.c)?;
     let width = r.c.read_u32()?;
     let height = r.c.read_u32()?;
     let bbox_left = r.c.read_i32()?;
     let bbox_right = r.c.read_i32()?;
     let bbox_bottom = r.c.read_i32()?;
     let bbox_top = r.c.read_i32()?;
-    let transparent = read_bool32(&mut r.c, "SPRT")?;
-    let smooth = read_bool32(&mut r.c, "SPRT")?;
-    let preload = read_bool32(&mut r.c, "SPRT")?;
+    let transparent = r.c.read_bool32("SPRT")?;
+    let smooth = r.c.read_bool32("SPRT")?;
+    let preload = r.c.read_bool32("SPRT")?;
     let bbox_mode = r.c.read_u32()?;
     let sep_masks = SepMaskType::from_u32(r.c.read_u32()?)?;
     let origin_x = r.c.read_i32()?;
@@ -1401,7 +1380,7 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
             1 => {
                 let swf_version = r.c.read_i32()?;
                 if swf_version != 7 && swf_version != 8 {
-                    return Err(parse_error("SPRT", format!("invalid SWF sprite format, expected 7 or 8, got {swf_version}")));
+                    return Err(parse_err("SPRT", format!("invalid SWF sprite format, expected 7 or 8, got {swf_version}")));
                 }
                 let textures = if swf_version == 8 { Some(r.texture_list()?) } else { None };
                 SpriteKind::Swf(SwfSprite { swf_version, textures, yyswf: read_yyswf(&mut r)? })
@@ -1416,12 +1395,14 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
             }
         };
         let sequence = if sequence_offset != 0 {
-            expect_object_at(&r.c, sequence_offset as u32, "SPRT sequence", 0)?;
+            r.c.expect_object_at(
+                sequence_offset as u32,
+                Site::new("SPRT", "SPRT sequence object").at(0),
+            )?;
             if r.c.read_i32()? != 1 {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "sequence data unserialization error - expected 1 (UndertaleSprite.cs:764-765)"
-                        .into(),
+                    "sequence data unserialization error - expected 1 (UndertaleSprite.cs:764-765)",
                 ));
             }
             Some(sequence::read_sequence(&mut r)?)
@@ -1429,9 +1410,12 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
             None
         };
         let nine_slice = if nine_slice_offset != 0 {
-            expect_object_at(&r.c, nine_slice_offset as u32, "SPRT nine-slice", 0)?;
+            r.c.expect_object_at(
+                nine_slice_offset as u32,
+                Site::new("SPRT", "SPRT nine-slice object").at(0),
+            )?;
             let [left, top, right, bottom] = r.i32s::<4>()?;
-            let enabled = read_bool32(&mut r.c, "SPRT")?;
+            let enabled = r.c.read_bool32("SPRT")?;
             let modes = r.i32s::<5>()?;
             let mut tile_modes = [TileMode::Stretch; 5];
             for (m, &raw) in tile_modes.iter_mut().zip(&modes) {
@@ -1487,15 +1471,8 @@ fn read_sprite(cx: &ParseCx, c: Cursor, v: FormatVersion) -> Result<(SpriteEntry
 // Writing
 // ---------------------------------------------------------------------------
 
-fn put_len(w: &mut ChunkWriter, n: usize, what: &str) -> Result<()> {
-    let n =
-        u32::try_from(n).map_err(|_| parse_error("SPRT", format!("{what} does not fit in u32")))?;
-    w.write_u32(n);
-    Ok(())
-}
-
 fn put_texture_list(w: &mut ChunkWriter, list: &[Option<u32>]) -> Result<()> {
-    put_len(w, list.len(), "texture count")?;
+    w.write_count(list.len(), Site::new("SPRT", "texture count"))?;
     for &t in list {
         w.write_opt_object_ref(*b"TPAG", t);
     }
@@ -1504,11 +1481,11 @@ fn put_texture_list(w: &mut ChunkWriter, list: &[Option<u32>]) -> Result<()> {
 
 fn write_frames(w: &mut ChunkWriter, f: &SpriteFrames, dims: &MaskDims) -> Result<()> {
     put_texture_list(w, &f.tpag_indices)?;
-    put_len(w, f.masks.len(), "mask count")?;
+    w.write_count(f.masks.len(), Site::new("SPRT", "mask count"))?;
     let len = dims.mask_len(w.version())?;
     for (i, m) in f.masks.iter().enumerate() {
         if m.len() != len {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SPRT",
                 format!("mask {i} has {} bytes but the sprite's mask size is {len} (UndertaleSprite.cs:564-565)", m.len()),
             ));
@@ -1526,16 +1503,15 @@ fn write_spine(w: &mut ChunkWriter, s: &SpineSprite) -> Result<()> {
     w.align(4);
     let in_sprite = v.is_non_lts_at_least(2023, 1, 0, 0);
     if s.textures.is_some() != in_sprite {
-        return Err(parse_error("SPRT", "the Spine sprite's texture list must be present exactly from non-LTS 2023.1 (UndertaleSprite.cs:431)".into()));
+        return Err(parse_err("SPRT", "the Spine sprite's texture list must be present exactly from non-LTS 2023.1 (UndertaleSprite.cs:431)"));
     }
     if let Some(t) = &s.textures {
         put_texture_list(w, t)?;
     }
     let json = encode_spine_blob(s.json.clone().into_bytes());
     let atlas = encode_spine_blob(s.atlas.clone().into_bytes());
-    let i32_len = |n: usize| {
-        i32::try_from(n).map_err(|_| parse_error("SPRT", "length does not fit in i32".into()))
-    };
+    let i32_len =
+        |n: usize| i32::try_from(n).map_err(|_| parse_err("SPRT", "length does not fit in i32"));
     match &s.pages {
         SpinePages::V1 {
             page_width,
@@ -1577,7 +1553,7 @@ fn write_spine(w: &mut ChunkWriter, s: &SpineSprite) -> Result<()> {
                         w.write_bytes(b);
                     }
                     _ => {
-                        return Err(parse_error("SPRT", "a Spine page stores an entry length exactly from non-LTS 2023.1 and a blob before (UndertaleSprite.cs:1114-1122)".into()))
+                        return Err(parse_err("SPRT", "a Spine page stores an entry length exactly from non-LTS 2023.1 and a blob before (UndertaleSprite.cs:1114-1122)"))
                     }
                 }
             }
@@ -1609,18 +1585,11 @@ fn put_vec2i(w: &mut ChunkWriter, p: &Vec2I) {
     w.write_i32(p.y);
 }
 
-fn put_i32_len(w: &mut ChunkWriter, n: usize) -> Result<()> {
-    w.write_i32(
-        i32::try_from(n).map_err(|_| parse_error("SPRT", "count does not fit in i32".into()))?,
-    );
-    Ok(())
-}
-
 fn put_tri_count(w: &mut ChunkWriter, indices: &[i32]) -> Result<()> {
     if !indices.len().is_multiple_of(3) {
-        return Err(parse_error("SPRT", "a triangle index list must have a multiple of 3 entries (UndertaleSprite.cs:1692, :1842)".into()));
+        return Err(parse_err("SPRT", "a triangle index list must have a multiple of 3 entries (UndertaleSprite.cs:1692, :1842)"));
     }
-    put_i32_len(w, indices.len() / 3)
+    w.write_count_i32(indices.len() / 3, "SPRT")
 }
 
 fn write_fill(w: &mut ChunkWriter, f: &FillStyle) -> Result<()> {
@@ -1638,13 +1607,13 @@ fn write_fill(w: &mut ChunkWriter, f: &FillStyle) -> Result<()> {
             w.write_i32(2);
             w.write_i32(*kind as i32);
             if tpe_index.is_some() != w.version().is_at_least(2022, 1, 0, 0) {
-                return Err(parse_error("SPRT", "a gradient fill's TPEIndex must be present exactly from 2022.1 (UndertaleSprite.cs:1451)".into()));
+                return Err(parse_err("SPRT", "a gradient fill's TPEIndex must be present exactly from 2022.1 (UndertaleSprite.cs:1451)"));
             }
             if let Some(i) = tpe_index {
                 w.write_i32(*i);
             }
             put_matrix(w, transformation_matrix);
-            put_i32_len(w, records.len())?;
+            w.write_count_i32(records.len(), "SPRT")?;
             for r in records {
                 w.write_i32(r.ratio);
                 put_rgba(w, r.color);
@@ -1673,11 +1642,11 @@ fn write_shape<T>(
     w.write_f32(s.max_x);
     w.write_f32(s.min_y);
     w.write_f32(s.max_y);
-    put_i32_len(w, s.style_groups.len())?;
+    w.write_count_i32(s.style_groups.len(), "SPRT")?;
     for g in &s.style_groups {
-        put_i32_len(w, g.fill_styles.len())?;
-        put_i32_len(w, g.line_styles.len())?;
-        put_i32_len(w, g.subshapes.len())?;
+        w.write_count_i32(g.fill_styles.len(), "SPRT")?;
+        w.write_count_i32(g.line_styles.len(), "SPRT")?;
+        w.write_count_i32(g.subshapes.len(), "SPRT")?;
         for f in &g.fill_styles {
             write_fill(w, f)?;
         }
@@ -1695,15 +1664,15 @@ fn write_swf_sub_shape(w: &mut ChunkWriter, s: &SwfSubShape) -> Result<()> {
     w.write_i32(s.fill_style_one);
     w.write_i32(s.fill_style_two);
     w.write_i32(s.line_style);
-    put_i32_len(w, s.points.len())?;
-    put_i32_len(w, s.lines.len())?;
+    w.write_count_i32(s.points.len(), "SPRT")?;
+    w.write_count_i32(s.lines.len(), "SPRT")?;
     put_tri_count(w, &s.triangles)?;
-    put_i32_len(w, s.line_points.len())?;
+    w.write_count_i32(s.line_points.len(), "SPRT")?;
     put_tri_count(w, &s.line_triangles)?;
-    put_i32_len(w, s.aa_lines.len())?;
-    put_i32_len(w, s.aa_vectors.len())?;
-    put_i32_len(w, s.line_aa_lines.len())?;
-    put_i32_len(w, s.line_aa_vectors.len())?;
+    w.write_count_i32(s.aa_lines.len(), "SPRT")?;
+    w.write_count_i32(s.aa_vectors.len(), "SPRT")?;
+    w.write_count_i32(s.line_aa_lines.len(), "SPRT")?;
+    w.write_count_i32(s.line_aa_vectors.len(), "SPRT")?;
     s.points.iter().for_each(|p| put_vec2f(w, p));
     s.lines.iter().for_each(|p| put_vec2i(w, p));
     s.triangles.iter().for_each(|&t| w.write_i32(t));
@@ -1720,14 +1689,14 @@ fn write_vector_sub_shape(w: &mut ChunkWriter, s: &VectorSubShape) -> Result<()>
     w.write_i32(s.fill_style_one);
     w.write_i32(s.fill_style_two);
     w.write_i32(s.line_style);
-    put_i32_len(w, s.points.len())?;
-    put_i32_len(w, s.point_colors.len())?;
+    w.write_count_i32(s.points.len(), "SPRT")?;
+    w.write_count_i32(s.point_colors.len(), "SPRT")?;
     w.write_i32(0);
     put_tri_count(w, &s.triangles)?;
     w.write_i32(0);
     w.write_i32(0);
-    put_i32_len(w, s.aa_lines.len())?;
-    put_i32_len(w, s.aa_vectors.len())?;
+    w.write_count_i32(s.aa_lines.len(), "SPRT")?;
+    w.write_count_i32(s.aa_vectors.len(), "SPRT")?;
     w.write_i32(0);
     w.write_i32(0);
     s.points.iter().for_each(|p| put_vec2f(w, p));
@@ -1745,16 +1714,16 @@ fn write_swf_bitmap(w: &mut ChunkWriter, b: &SwfBitmap) -> Result<()> {
     match (&b.storage, w.version().is_at_least(2022, 1, 0, 0)) {
         (SwfBitmapStorage::TpeIndex(i), true) => w.write_i32(*i),
         (SwfBitmapStorage::Inline { image, alpha, color_palette }, false) => {
-            put_i32_len(w, image.len())?;
-            put_i32_len(w, alpha.len())?;
-            put_i32_len(w, color_palette.len())?;
+            w.write_count_i32(image.len(), "SPRT")?;
+            w.write_count_i32(alpha.len(), "SPRT")?;
+            w.write_count_i32(color_palette.len(), "SPRT")?;
             w.write_bytes(image);
             w.write_bytes(alpha);
             w.write_bytes(color_palette);
             w.align(4);
         }
         _ => {
-            return Err(parse_error("SPRT", "a YYSWF bitmap stores a TPE index exactly from 2022.1 and inline data before (UndertaleSprite.cs:2108-2126)".into()))
+            return Err(parse_err("SPRT", "a YYSWF bitmap stores a TPE index exactly from 2022.1 and inline data before (UndertaleSprite.cs:2108-2126)"))
         }
     }
     Ok(())
@@ -1763,13 +1732,13 @@ fn write_swf_bitmap(w: &mut ChunkWriter, b: &SwfBitmap) -> Result<()> {
 fn write_yyswf(w: &mut ChunkWriter, s: &Yyswf) -> Result<()> {
     w.align(4);
     let len = i32::try_from(s.jpeg_table.len())
-        .map_err(|_| parse_error("SPRT", "JPEG table does not fit in i32".into()))?;
+        .map_err(|_| parse_err("SPRT", "JPEG table does not fit in i32"))?;
     w.write_i32(len | i32::MIN);
     w.write_i32(s.version);
     w.write_bytes(&s.jpeg_table);
     w.align(4);
     let t = &s.timeline;
-    put_i32_len(w, t.used_items.len())?;
+    w.write_count_i32(t.used_items.len(), "SPRT")?;
     for item in &t.used_items {
         match item {
             SwfItem::Shape { id, shape } => {
@@ -1785,16 +1754,16 @@ fn write_yyswf(w: &mut ChunkWriter, s: &Yyswf) -> Result<()> {
         }
     }
     w.write_i32(t.framerate);
-    put_i32_len(w, t.frames.len())?;
+    w.write_count_i32(t.frames.len(), "SPRT")?;
     w.write_f32(t.min_x);
     w.write_f32(t.max_x);
     w.write_f32(t.min_y);
     w.write_f32(t.max_y);
-    put_i32_len(w, t.collision_masks.len())?;
+    w.write_count_i32(t.collision_masks.len(), "SPRT")?;
     w.write_i32(t.mask_width);
     w.write_i32(t.mask_height);
     for f in &t.frames {
-        put_i32_len(w, f.objects.len())?;
+        w.write_count_i32(f.objects.len(), "SPRT")?;
         w.write_f32(f.min_x);
         w.write_f32(f.max_x);
         w.write_f32(f.min_y);
@@ -1814,7 +1783,7 @@ fn write_yyswf(w: &mut ChunkWriter, s: &Yyswf) -> Result<()> {
         }
     }
     for m in &t.collision_masks {
-        put_i32_len(w, m.len())?;
+        w.write_count_i32(m.len(), "SPRT")?;
         w.write_bytes(m);
         w.align(4);
     }
@@ -1826,31 +1795,31 @@ fn write_vector(w: &mut ChunkWriter, s: &VectorSprite) -> Result<()> {
     put_texture_list(w, &s.textures)?;
     if s.version >= 4 {
         let map = s.frame_to_shape_map.as_ref().ok_or_else(|| {
-            parse_error(
+            parse_err(
                 "SPRT",
-                "vector version 4 stores a frame-to-shape map (UndertaleSprite.cs:483-490)".into(),
+                "vector version 4 stores a frame-to-shape map (UndertaleSprite.cs:483-490)",
             )
         })?;
-        put_i32_len(w, map.len())?;
+        w.write_count_i32(map.len(), "SPRT")?;
         map.iter().for_each(|&n| w.write_i32(n));
-        put_i32_len(w, s.shapes.len())?;
+        w.write_count_i32(s.shapes.len(), "SPRT")?;
         for sh in &s.shapes {
             write_vector_shape(w, sh)?;
         }
     } else {
         if s.frame_to_shape_map.is_some() || s.shapes.len() != 1 {
-            return Err(parse_error("SPRT", "before vector version 4 there is exactly one shape and no frame-to-shape map (UndertaleSprite.cs:496-499)".into()));
+            return Err(parse_err("SPRT", "before vector version 4 there is exactly one shape and no frame-to-shape map (UndertaleSprite.cs:496-499)"));
         }
         write_vector_shape(w, &s.shapes[0])?;
         if s.collision_mask_rle.len() > 1 {
-            return Err(parse_error("SPRT", "before vector version 4 there is at most one collision mask (UndertaleSprite.cs:507-510)".into()));
+            return Err(parse_err("SPRT", "before vector version 4 there is at most one collision mask (UndertaleSprite.cs:507-510)"));
         }
     }
-    put_i32_len(w, s.collision_mask_rle.len())?;
+    w.write_count_i32(s.collision_mask_rle.len(), "SPRT")?;
     w.write_i32(s.collision_mask_width);
     w.write_i32(s.collision_mask_height);
     for m in &s.collision_mask_rle {
-        put_i32_len(w, m.len())?;
+        w.write_count_i32(m.len(), "SPRT")?;
         w.write_bytes(m);
         w.align(4);
     }
@@ -1900,10 +1869,9 @@ fn write_sprite(w: &mut ChunkWriter, s: &SpriteEntry) -> Result<()> {
             };
             w.write_u32(type_code);
             if sp.playback.is_some() != v.is_gms2() {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "the playback speed is stored exactly in GMS2 files (UndertaleSprite.cs:398)"
-                        .into(),
+                    "the playback speed is stored exactly in GMS2 files (UndertaleSprite.cs:398)",
                 ));
             }
             let mut sequence_slot = None;
@@ -1919,17 +1887,15 @@ fn write_sprite(w: &mut ChunkWriter, s: &SpriteEntry) -> Result<()> {
                 }
             }
             if sp.sequence.is_some() && sequence_slot.is_none() {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "a sequence needs a GMS2 sprite of SVersion 2+ (UndertaleSprite.cs:402-405)"
-                        .into(),
+                    "a sequence needs a GMS2 sprite of SVersion 2+ (UndertaleSprite.cs:402-405)",
                 ));
             }
             if sp.nine_slice.is_some() && nine_slot.is_none() {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "a nine-slice needs a GMS2 sprite of SVersion 3+ (UndertaleSprite.cs:406-409)"
-                        .into(),
+                    "a nine-slice needs a GMS2 sprite of SVersion 3+ (UndertaleSprite.cs:406-409)",
                 ));
             }
             match &sp.kind {
@@ -1937,7 +1903,7 @@ fn write_sprite(w: &mut ChunkWriter, s: &SpriteEntry) -> Result<()> {
                 SpriteKind::Swf(swf) => {
                     w.write_i32(swf.swf_version);
                     if swf.textures.is_some() != (swf.swf_version == 8) {
-                        return Err(parse_error("SPRT", "a SWF sprite stores its textures exactly for SWF version 8 (UndertaleSprite.cs:422)".into()));
+                        return Err(parse_err("SPRT", "a SWF sprite stores its textures exactly for SWF version 8 (UndertaleSprite.cs:422)"));
                     }
                     if let Some(t) = &swf.textures {
                         put_texture_list(w, t)?;
@@ -1980,7 +1946,7 @@ impl ChunkData for Sprt {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let v = cx.version();
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
+        let pointers = c.read_nullable_pointer_list("SPRT")?;
         let mut sprites = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -1988,8 +1954,8 @@ impl ChunkData for Sprt {
                 continue;
             };
             // PrePaddedObject.UnserializePrePadding (UndertaleSprite.cs:1027-1031).
-            skip_alignment(&mut c, 4, "SPRT")?;
-            expect_object_at(&c, ptr, "SPRT", i)?;
+            c.skip_zero_padding(4, "SPRT")?;
+            c.expect_object_at(ptr, Site::new("SPRT", "SPRT object").at(i))?;
             let (sprite, end) = read_sprite(cx, c.clone(), v)?;
             c.seek(end);
             sprites.push(Some(sprite));
@@ -1999,7 +1965,7 @@ impl ChunkData for Sprt {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        put_len(w, self.sprites.len(), "sprite count")?;
+        w.write_count(self.sprites.len(), Site::new("SPRT", "sprite count"))?;
         let slots = w.reserve_slots(self.sprites.len());
         for (i, s) in self.sprites.iter().enumerate() {
             let Some(s) = s else { continue };
@@ -2023,11 +1989,10 @@ impl ChunkData for Sprt {
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         check_for_2024_6(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
-        note_null_pointers(cx, &pointers)?;
+        let pointers = cx.scan_pointer_list(&mut c)?;
         let mut vector_4 = false;
         let mut sequences = Vec::new();
-        for ptr in pointers.into_iter().flatten() {
+        for ptr in pointers {
             // Sprite header: name, width, height, 4 margins, 3 booleans, bbox
             // mode, separation mask, origin x/y (14 words), then the marker.
             let mut c = cx.cursor_at(ptr as usize + 56);
@@ -2042,7 +2007,7 @@ impl ChunkData for Sprt {
                     let sequence_offset = c.read_i32()?;
                     if sequence_offset != 0 {
                         sequences.push(usize::try_from(sequence_offset).map_err(|_| {
-                            parse_error(
+                            parse_err(
                                 "SPRT",
                                 format!("negative sequence offset {sequence_offset}"),
                             )
@@ -2050,7 +2015,7 @@ impl ChunkData for Sprt {
                     }
                     if sprite_version >= 3 {
                         if !cx.version().is_at_least(2, 3, 2, 0) {
-                            set_gms2_version(cx, (2, 3, 2, 0), None)?;
+                            cx.set_gms2_version(2, 3, 2, 0)?;
                         }
                         c.skip(4)?; // nine-slice offset
                     }
@@ -2073,23 +2038,22 @@ impl ChunkData for Sprt {
                 raised: Raised::default(),
             };
             if r.c.read_i32()? != 1 {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "sequence data count unserialization error - expected 1 (UndertaleSprite.cs:895-896)"
-                        .into(),
+                    "sequence data count unserialization error - expected 1 (UndertaleSprite.cs:895-896)",
                 ));
             }
             sequence::read_sequence(&mut r)?;
             if r.raised.v2_3_1 && !cx.version().is_at_least(2, 3, 1, 0) {
-                set_gms2_version(cx, (2, 3, 1, 0), None)?;
+                cx.set_gms2_version(2, 3, 1, 0)?;
             }
             text_track |= r.raised.v2022_2;
         }
         if text_track && !cx.version().is_at_least(2022, 2, 0, 0) {
-            set_gms2_version(cx, (2022, 2, 0, 0), None)?;
+            cx.set_gms2_version(2022, 2, 0, 0)?;
         }
         if vector_4 && !cx.version().is_at_least(2024, 14, 0, 0) {
-            set_gms2_version(cx, (2024, 14, 0, 0), None)?;
+            cx.set_gms2_version(2024, 14, 0, 0)?;
         }
         Ok(())
     }
@@ -2139,9 +2103,9 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
 
         c.skip(28)?;
         if c.read_i32()? != -1 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SPRT",
-                "expected special sprite type (UndertaleChunks.cs:645)".into(),
+                "expected special sprite type (UndertaleChunks.cs:645)",
             ));
         }
         let s_version = c.read_u32()?;
@@ -2152,9 +2116,9 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         }
         c.skip(8)?; // playback speed values
         if s_version != 3 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SPRT",
-                "expected sprite version 3 (UndertaleChunks.cs:661)".into(),
+                "expected sprite version 3 (UndertaleChunks.cs:661)",
             ));
         }
         let sequence_offset = c.read_u32()?;
@@ -2215,20 +2179,20 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let bbox_end_pos = c.position() as i64 + i64::from(bbox_length);
         if bbox_end_pos == expected_end_offset {
             // "Bbox" mask data is valid.
-            set_gms2_version(cx, (2024, 6, 0, 0), None)?;
+            cx.set_gms2_version(2024, 6, 0, 0)?;
             break;
         }
         if end_offset_lenient
             && bbox_end_pos % 16 != 0
             && bbox_end_pos + (16 - bbox_end_pos % 16) == expected_end_offset
         {
-            set_gms2_version(cx, (2024, 6, 0, 0), None)?;
+            cx.set_gms2_version(2024, 6, 0, 0)?;
             break;
         }
         // Neither option seems to have worked...
-        return Err(parse_error(
+        return Err(parse_err(
             "SPRT",
-            "failed to detect mask type in 2024.6 detection (UndertaleChunks.cs:737)".into(),
+            "failed to detect mask type in 2024.6 detection (UndertaleChunks.cs:737)",
         ));
     }
     Ok(())
@@ -2264,7 +2228,7 @@ pub mod sequence {
                 0 => Ok(Self::Oneshot),
                 1 => Ok(Self::Loop),
                 2 => Ok(Self::Pingpong),
-                v => Err(parse_error(
+                v => Err(parse_err(
                     "SPRT",
                     format!("unknown sequence playback type {v} (UndertaleSequence.cs:16-32)"),
                 )),
@@ -2540,12 +2504,11 @@ pub mod sequence {
             .checked_sub(4)
             .and_then(|p| file.get(p..at))
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
-            .ok_or_else(|| parse_error("SPRT", "string pointer outside the file".into()))?;
+            .ok_or_else(|| parse_err("SPRT", "string pointer outside the file"))?;
         let bytes = file
             .get(at..at + len)
-            .ok_or_else(|| parse_error("SPRT", "string runs past the file".into()))?;
-        std::str::from_utf8(bytes)
-            .map_err(|_| parse_error("SPRT", "track model name is not UTF-8".into()))
+            .ok_or_else(|| parse_err("SPRT", "string runs past the file"))?;
+        std::str::from_utf8(bytes).map_err(|_| parse_err("SPRT", "track model name is not UTF-8"))
     }
 
     trait KeyframeValue: Sized {
@@ -2554,12 +2517,12 @@ pub mod sequence {
     }
 
     fn read_string_list(r: &mut Rd) -> Result<Vec<StringRef>> {
-        let n = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+        let n = r.c.read_count(4, "SPRT")?;
         r.list(n, |r| r.cx.string(r.c.read_u32()?))
     }
 
     fn write_string_list(w: &mut ChunkWriter, list: &[StringRef]) -> Result<()> {
-        put_len(w, list.len(), "string list length")?;
+        w.write_count(list.len(), Site::new("SPRT", "string list length"))?;
         list.iter().for_each(|&s| w.write_string(s));
         Ok(())
     }
@@ -2591,14 +2554,14 @@ pub mod sequence {
     fn read_resource_id(r: &mut Rd) -> Result<i32> {
         let id = r.c.read_i32()?;
         if id < -1 {
-            return Err(parse_error("SPRT", format!("invalid resource id {id}")));
+            return Err(parse_err("SPRT", format!("invalid resource id {id}")));
         }
         Ok(id)
     }
 
     fn write_resource_id(w: &mut ChunkWriter, id: i32) -> Result<()> {
         if id < -1 {
-            return Err(parse_error("SPRT", format!("invalid resource id {id}")));
+            return Err(parse_err("SPRT", format!("invalid resource id {id}")));
         }
         w.write_i32(id);
         Ok(())
@@ -2608,9 +2571,9 @@ pub mod sequence {
         fn read(r: &mut Rd) -> Result<Self> {
             let sound = read_resource_id(r)?;
             if r.c.read_u32()? != 0 {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "expected 0 in Audio keyframe (UndertaleSequence.cs:914-915)".into(),
+                    "expected 0 in Audio keyframe (UndertaleSequence.cs:914-915)",
                 ));
             }
             Ok(Self {
@@ -2684,7 +2647,7 @@ pub mod sequence {
     impl KeyframeValue for TextData {
         fn read(r: &mut Rd) -> Result<Self> {
             let text = r.cx.string(r.c.read_u32()?)?;
-            let wrap = read_bool32(&mut r.c, "SPRT")?;
+            let wrap = r.c.read_bool32("SPRT")?;
             let alignment = r.c.read_i32()?;
             let font_index = r.c.read_i32()?;
             let wrap_mode_and_origin = if r.v.is_at_least(2024, 14, 0, 0) {
@@ -2706,7 +2669,7 @@ pub mod sequence {
             w.write_i32(self.alignment);
             w.write_i32(self.font_index);
             if self.wrap_mode_and_origin.is_some() != w.version().is_at_least(2024, 14, 0, 0) {
-                return Err(parse_error("SPRT", "text keyframe wrap mode and origin are stored exactly from 2024.14 (UndertaleSequence.cs:1319)".into()));
+                return Err(parse_err("SPRT", "text keyframe wrap mode and origin are stored exactly from 2024.14 (UndertaleSequence.cs:1319)"));
             }
             if let Some((mode, origin)) = self.wrap_mode_and_origin {
                 w.write_i32(mode);
@@ -2717,10 +2680,10 @@ pub mod sequence {
     }
 
     fn read_curve_ref(r: &mut Rd) -> Result<CurveRef> {
-        if read_bool32(&mut r.c, "SPRT")? {
+        if r.c.read_bool32("SPRT")? {
             // The curve data is embedded here.
             if r.c.read_i32()? != -1 {
-                return Err(parse_error("SPRT", "expected -1 before an embedded animation curve (UndertaleSequence.cs:1057-1058)".into()));
+                return Err(parse_err("SPRT", "expected -1 before an embedded animation curve (UndertaleSequence.cs:1057-1058)"));
             }
             Ok(CurveRef::Embedded(read_curve(r)?))
         } else {
@@ -2746,7 +2709,7 @@ pub mod sequence {
     /// (UndertaleAnimationCurve.cs:73-79) and its channels.
     fn read_curve(r: &mut Rd) -> Result<AnimationCurve> {
         let graph_type = r.c.read_u32()?;
-        let n = checked_count(r.cx, r.c.read_u32()?, 16, "SPRT")?;
+        let n = r.c.read_count(16, "SPRT")?;
         let channels = r.list(n, read_channel)?;
         Ok(AnimationCurve {
             graph_type,
@@ -2756,19 +2719,19 @@ pub mod sequence {
 
     fn write_curve(w: &mut ChunkWriter, c: &AnimationCurve) -> Result<()> {
         w.write_u32(c.graph_type);
-        put_len(w, c.channels.len(), "channel count")?;
+        w.write_count(c.channels.len(), Site::new("SPRT", "channel count"))?;
         for ch in &c.channels {
             w.write_string(ch.name);
             w.write_u32(ch.curve);
             w.write_u32(ch.iterations);
-            put_len(w, ch.points.len(), "point count")?;
+            w.write_count(ch.points.len(), Site::new("SPRT", "point count"))?;
             for p in &ch.points {
                 w.write_f32(p.x);
                 w.write_f32(p.value);
                 // From 2.3.1 four Bezier floats, before it a zero word
                 // (UndertaleAnimationCurve.cs:266-280).
                 if p.bezier.is_some() != w.version().is_at_least(2, 3, 1, 0) {
-                    return Err(parse_error("SPRT", "curve point Bezier handles are stored exactly from 2.3.1 (UndertaleAnimationCurve.cs:271)".into()));
+                    return Err(parse_err("SPRT", "curve point Bezier handles are stored exactly from 2.3.1 (UndertaleAnimationCurve.cs:271)"));
                 }
                 match p.bezier {
                     Some(b) => b.iter().for_each(|&x| w.write_f32(x)),
@@ -2795,7 +2758,8 @@ pub mod sequence {
                 r.raised.v2_3_1 = true;
             }
         }
-        let n = checked_count(r.cx, n, 12, "SPRT")?;
+        let n = n as usize;
+        r.c.check_room(n, 12, "SPRT")?;
         let has_bezier = r.v.is_at_least(2, 3, 1, 0);
         let points = r.list(n, |r| {
             let x = r.c.read_f32()?;
@@ -2822,13 +2786,13 @@ pub mod sequence {
     }
 
     fn read_keyframes<T: KeyframeValue>(r: &mut Rd) -> Result<Vec<Keyframe<T>>> {
-        let n = checked_count(r.cx, r.c.read_u32()?, 20, "SPRT")?;
+        let n = r.c.read_count(20, "SPRT")?;
         r.list(n, |r| {
             let key = r.c.read_f32()?;
             let length = r.c.read_f32()?;
-            let stretch = read_bool32(&mut r.c, "SPRT")?;
-            let disabled = read_bool32(&mut r.c, "SPRT")?;
-            let m = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+            let stretch = r.c.read_bool32("SPRT")?;
+            let disabled = r.c.read_bool32("SPRT")?;
+            let m = r.c.read_count(4, "SPRT")?;
             let channels = r.list(m, |r| {
                 Ok(KeyframeChannel {
                     channel: r.c.read_i32()?,
@@ -2846,13 +2810,13 @@ pub mod sequence {
     }
 
     fn write_keyframes<T: KeyframeValue>(w: &mut ChunkWriter, list: &[Keyframe<T>]) -> Result<()> {
-        put_len(w, list.len(), "keyframe count")?;
+        w.write_count(list.len(), Site::new("SPRT", "keyframe count"))?;
         for k in list {
             w.write_f32(k.key);
             w.write_f32(k.length);
             w.write_bool32(k.stretch);
             w.write_bool32(k.disabled);
-            put_len(w, k.channels.len(), "channel count")?;
+            w.write_count(k.channels.len(), Site::new("SPRT", "channel count"))?;
             for ch in &k.channels {
                 w.write_i32(ch.channel);
                 ch.value.write(w)?;
@@ -2874,7 +2838,7 @@ pub mod sequence {
         let name = r.cx.string(r.c.read_u32()?)?;
         let builtin_name = r.c.read_i32()?;
         let traits = r.c.read_i32()?;
-        let is_creation_track = read_bool32(&mut r.c, "SPRT")?;
+        let is_creation_track = r.c.read_bool32("SPRT")?;
         let tag_count = r.count(4)?;
         let owned_count = r.count(4)?;
         let track_count = r.count(4)?;
@@ -2883,9 +2847,9 @@ pub mod sequence {
             let ptr = r.c.read_u32()?;
             let type_name = r.cx.string(ptr)?;
             if string_text(r, ptr)? != "GMAnimCurve" {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SPRT",
-                    "expected GMAnimCurve (UndertaleSequence.cs:622-623)".into(),
+                    "expected GMAnimCurve (UndertaleSequence.cs:622-623)",
                 ));
             }
             let name = r.cx.string(r.c.read_u32()?)?;
@@ -2951,9 +2915,9 @@ pub mod sequence {
         w.write_i32(t.builtin_name);
         w.write_i32(t.traits);
         w.write_bool32(t.is_creation_track);
-        put_i32_len(w, t.tags.len())?;
-        put_i32_len(w, t.owned_resources.len())?;
-        put_i32_len(w, t.tracks.len())?;
+        w.write_count_i32(t.tags.len(), "SPRT")?;
+        w.write_count_i32(t.owned_resources.len(), "SPRT")?;
+        w.write_count_i32(t.tracks.len(), "SPRT")?;
         t.tags.iter().for_each(|&i| w.write_i32(i));
         for o in &t.owned_resources {
             w.write_string(o.type_name);
@@ -3024,7 +2988,7 @@ pub mod sequence {
             None
         };
         let broadcast_messages = read_keyframes(r)?;
-        let n = checked_count(r.cx, r.c.read_u32()?, 4, "SPRT")?;
+        let n = r.c.read_count(4, "SPRT")?;
         let tracks = r.list(n, read_track)?;
         let n = r.count(8)?;
         let function_ids = r.list(n, |r| {
@@ -3061,18 +3025,18 @@ pub mod sequence {
         w.write_i32(s.origin_y);
         w.write_f32(s.volume);
         if s.size.is_some() != w.version().is_at_least(2024, 13, 0, 0) {
-            return Err(parse_error("SPRT", "a sequence's width and height are stored exactly from 2024.13 (UndertaleSequence.cs:118)".into()));
+            return Err(parse_err("SPRT", "a sequence's width and height are stored exactly from 2024.13 (UndertaleSequence.cs:118)"));
         }
         if let Some((width, height)) = s.size {
             w.write_f32(width);
             w.write_f32(height);
         }
         write_keyframes(w, &s.broadcast_messages)?;
-        put_len(w, s.tracks.len(), "track count")?;
+        w.write_count(s.tracks.len(), Site::new("SPRT", "track count"))?;
         for t in &s.tracks {
             write_track(w, t)?;
         }
-        put_i32_len(w, s.function_ids.len())?;
+        w.write_count_i32(s.function_ids.len(), "SPRT")?;
         for f in &s.function_ids {
             w.write_i32(f.id);
             w.write_string(f.name);

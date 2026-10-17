@@ -16,366 +16,19 @@
 //! written once only (`objectPool.Add` throws on a second write), so no sub-object
 //! of this chunk is shared between owners and a tree of owned values round-trips.
 //!
-//! The helpers at the top (`pub(crate)`) are shared by the OBJT and UILR modules.
-//!
 //! UndertaleModTool citations in this crate refer to commit
 //! f43e12c445c37d50dc6244caa12ccab232983f3f of UnderminersTeam/UndertaleModTool.
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{
+    expect_zero_tail, gated, int_enum, read_nullable_ptr_list, read_ptr_list, read_simple_list,
+};
 use crate::string_table::StringRef;
-use crate::version::{FormatVersion, RuntimeVersion};
+use crate::version::FormatVersion;
 use crate::writer::ChunkWriter;
-
-// ---------------------------------------------------------------------------
-// Shared reading and writing helpers (also used by objt.rs and uilr.rs)
-// ---------------------------------------------------------------------------
-
-/// Where a list or field lives, for error messages.
-#[derive(Clone, Copy)]
-pub(crate) struct Site {
-    pub chunk: &'static str,
-    pub what: &'static str,
-}
-
-fn parse_err(site: Site, message: String) -> Error {
-    Error::Parse {
-        context: site.chunk,
-        message: format!("{}: {message}", site.what),
-    }
-}
-
-/// Define an enum over an integer field that UndertaleModTool casts without
-/// validating (`(Enum)reader.ReadInt32()`); an undefined value is refused when
-/// parsing instead of being invented as a variant.
-macro_rules! int_enum {
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident : $repr:ty {
-            $( $(#[$vmeta:meta])* $variant:ident = $value:expr ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        $vis enum $name {
-            $( $(#[$vmeta])* $variant ),+
-        }
-
-        impl $name {
-            /// The variant for a raw field value; an undefined value is an error.
-            pub(crate) fn from_raw(raw: $repr, site: $crate::chunks::room::Site) -> $crate::error::Result<Self> {
-                match raw {
-                    $( $value => Ok(Self::$variant), )+
-                    other => Err($crate::error::Error::Parse {
-                        context: site.chunk,
-                        message: format!(
-                            "{}: {other} is not a defined {} value",
-                            site.what,
-                            stringify!($name)
-                        ),
-                    }),
-                }
-            }
-
-            /// The raw field value.
-            pub fn to_raw(self) -> $repr {
-                match self {
-                    $( Self::$variant => $value ),+
-                }
-            }
-        }
-    };
-}
-pub(crate) use int_enum;
-
-/// A boolean field: a u32 that must be 0 or 1 (`UndertaleReader.ReadBoolean`,
-/// UndertaleIO.cs:366-375).
-pub(crate) fn read_bool(c: &mut Cursor, site: Site) -> Result<bool> {
-    match c.read_u32()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(parse_err(
-            site,
-            format!("boolean field holds {other}; UndertaleModTool accepts only 0 and 1"),
-        )),
-    }
-}
-
-/// A resource id (`UndertaleResourceById.UnserializeById`, UndertaleIO.cs:103-109):
-/// -1 is "none", anything below is invalid.
-pub(crate) fn read_id(c: &mut Cursor, site: Site) -> Result<i32> {
-    let id = c.read_i32()?;
-    if id < -1 {
-        return Err(parse_err(
-            site,
-            format!("resource id {id} is invalid (UndertaleIO.cs:105-106)"),
-        ));
-    }
-    Ok(id)
-}
-
-pub(crate) fn write_id(w: &mut ChunkWriter, id: i32, site: Site) -> Result<()> {
-    if id < -1 {
-        return Err(parse_err(
-            site,
-            format!("resource id {id} is invalid (UndertaleIO.cs:105-106)"),
-        ));
-    }
-    w.write_i32(id);
-    Ok(())
-}
-
-/// A string reference that must not be null.
-pub(crate) fn read_str(cx: &ParseCx, c: &mut Cursor) -> Result<StringRef> {
-    cx.string(c.read_u32()?)
-}
-
-/// A string reference where 0 is "no string".
-pub(crate) fn read_opt_str(cx: &ParseCx, c: &mut Cursor) -> Result<Option<StringRef>> {
-    cx.opt_string(c.read_u32()?)
-}
-
-/// A count of `elem_bytes`-sized elements that must fit in the rest of the file.
-pub(crate) fn read_count(c: &mut Cursor, elem_bytes: usize, site: Site) -> Result<usize> {
-    let count = c.read_u32()? as usize;
-    match count.checked_mul(elem_bytes) {
-        Some(n) if n <= c.remaining() => Ok(count),
-        _ => Err(parse_err(
-            site,
-            format!(
-                "count {count} of {elem_bytes}-byte elements exceeds the {} bytes left in the file",
-                c.remaining()
-            ),
-        )),
-    }
-}
-
-/// The pointer `ptr` must be where the next object starts.
-pub(crate) fn expect_at(c: &Cursor, ptr: u32, site: Site) -> Result<()> {
-    if ptr as usize != c.position() {
-        return Err(parse_err(
-            site,
-            format!(
-                "pointer {ptr:#x} does not point at the next object ({:#x}); UndertaleModTool \
-                 would realign (UndertaleIO.cs:648-652), which can lose data",
-                c.position()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Read an `UndertalePointerList` (UndertaleLists.cs:493-585) whose slots are all
-/// present: `u32 count`, the pointers, then the objects back to back.
-///
-/// A null slot in a nested list is refused: UndertaleModTool reads it as a null
-/// object but then dereferences the elements unconditionally (for example
-/// UndertaleRoom.cs:405-412, 512-518, UndertaleGameObject.cs:275-285), so such a
-/// file is not one it can process; no source establishes what the slot would mean.
-pub(crate) fn read_ptr_list<T>(
-    c: &mut Cursor,
-    site: Site,
-    mut f: impl FnMut(&mut Cursor) -> Result<T>,
-) -> Result<Vec<T>> {
-    let count = read_count(c, 4, site)?;
-    let mut ptrs = Vec::with_capacity(count);
-    for _ in 0..count {
-        ptrs.push(c.read_u32()?);
-    }
-    let mut out = Vec::with_capacity(count);
-    for (i, &p) in ptrs.iter().enumerate() {
-        if p == 0 {
-            return Err(Error::Unsupported {
-                chunk: site.chunk,
-                message: format!(
-                    "{}: null pointer in slot {i} of a nested pointer list; UndertaleModTool \
-                     dereferences list elements without a null check, and no source says what a \
-                     removed element would mean here",
-                    site.what
-                ),
-            });
-        }
-        expect_at(c, p, site)?;
-        out.push(f(c)?);
-    }
-    Ok(out)
-}
-
-/// Read an `UndertalePointerList` that may contain null slots (removed objects,
-/// 2024.11+; UndertaleLists.cs:504-523). A null slot is `None` and writes no object.
-pub(crate) fn read_nullable_ptr_list<T>(
-    c: &mut Cursor,
-    site: Site,
-    mut f: impl FnMut(&mut Cursor) -> Result<T>,
-) -> Result<Vec<Option<T>>> {
-    let count = read_count(c, 4, site)?;
-    let mut ptrs = Vec::with_capacity(count);
-    for _ in 0..count {
-        ptrs.push(c.read_u32()?);
-    }
-    let mut out = Vec::with_capacity(count);
-    for &p in &ptrs {
-        if p == 0 {
-            out.push(None);
-        } else {
-            expect_at(c, p, site)?;
-            out.push(Some(f(c)?));
-        }
-    }
-    Ok(out)
-}
-
-/// Read an `UndertaleSimpleList` (UndertaleLists.cs:127-147): `u32 count`, then the
-/// elements inline.
-pub(crate) fn read_simple_list<T>(
-    c: &mut Cursor,
-    elem_bytes: usize,
-    site: Site,
-    mut f: impl FnMut(&mut Cursor) -> Result<T>,
-) -> Result<Vec<T>> {
-    let count = read_count(c, elem_bytes, site)?;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(f(c)?);
-    }
-    Ok(out)
-}
-
-/// Write a nested `UndertalePointerList` (UndertaleLists.cs:422-490): count, one
-/// pointer slot per element, then the elements back to back.
-pub(crate) fn write_ptr_list<T>(
-    w: &mut ChunkWriter,
-    items: &[T],
-    mut f: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
-) -> Result<()> {
-    w.write_u32(list_len(items.len())?);
-    let slots = w.reserve_slots(items.len());
-    for (i, item) in items.iter().enumerate() {
-        w.patch_slot_here(slots, i)?;
-        f(w, item)?;
-    }
-    Ok(())
-}
-
-/// Write an `UndertaleSimpleList` (UndertaleLists.cs:105-124).
-pub(crate) fn write_simple_list<T>(
-    w: &mut ChunkWriter,
-    items: &[T],
-    mut f: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
-) -> Result<()> {
-    w.write_u32(list_len(items.len())?);
-    for item in items {
-        f(w, item)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn list_len(n: usize) -> Result<u32> {
-    u32::try_from(n).map_err(|_| Error::Parse {
-        context: "list",
-        message: format!("list length {n} does not fit in u32"),
-    })
-}
-
-/// Whether a version-gated field must be present; refuse a value whose presence
-/// disagrees with the version it is being written under.
-pub(crate) fn gated<T>(
-    field: &Option<T>,
-    required: bool,
-    site: Site,
-    version: FormatVersion,
-) -> Result<Option<&T>> {
-    match (field, required) {
-        (Some(v), true) => Ok(Some(v)),
-        (None, false) => Ok(None),
-        (None, true) => Err(parse_err(
-            site,
-            format!(
-                "the field exists in this version ({:?}) and must be set",
-                version.runtime
-            ),
-        )),
-        (Some(_), false) => Err(parse_err(
-            site,
-            format!(
-                "the field does not exist in this version ({:?}) and must be unset",
-                version.runtime
-            ),
-        )),
-    }
-}
-
-/// After the last object of a list chunk, only zero padding may remain.
-pub(crate) fn finish_chunk(
-    cx: &ParseCx,
-    c: &Cursor,
-    chunk: ChunkSlice,
-    name: &'static str,
-) -> Result<()> {
-    let pos = c.position();
-    if pos > chunk.end {
-        return Err(Error::Parse {
-            context: name,
-            message: format!(
-                "objects extend to {pos:#x}, past the chunk end {:#x}",
-                chunk.end
-            ),
-        });
-    }
-    if let Some(i) = cx.file()[pos..chunk.end].iter().position(|&b| b != 0) {
-        return Err(Error::Parse {
-            context: name,
-            message: format!(
-                "non-zero byte {:#04x} at {:#x}, after the last object (which ends at {pos:#x})",
-                cx.file()[pos + i],
-                pos + i
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// `SetGMS2Version(major, minor, release, build)` (UndertaleData.cs:532-546): sets
-/// the runtime version exactly; the branch is left alone.
-pub(crate) fn set_gms2_version(cx: &ParseCx, major: u32, minor: u32, release: u32, build: u32) {
-    let mut v = cx.version();
-    v.runtime = RuntimeVersion::new(major, minor, release, build);
-    cx.set_version(v);
-}
-
-/// A null slot in an `UndertalePointerList` of a GMS2 file means the file was built
-/// by 2024.11 or later (UndertaleLists.cs:513-519 reading, 606-612 counting).
-fn note_null_pointer(cx: &ParseCx) {
-    let v = cx.version();
-    if v.is_gms2() && !v.is_at_least(2024, 11, 0, 0) {
-        set_gms2_version(cx, 2024, 11, 0, 0);
-    }
-}
-
-/// The pointer array of an `UndertalePointerList` as UMT's object-counting pass
-/// reads it (UndertaleLists.cs:588-629): nulls are noted and dropped.
-pub(crate) fn probe_pointers(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<u32>> {
-    let count = c.read_u32()? as usize;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if count.checked_mul(4).is_none_or(|n| n > c.remaining()) {
-        return Err(Error::Parse {
-            context: "version probe",
-            message: format!("pointer list of {count} entries exceeds the file"),
-        });
-    }
-    let mut ptrs = Vec::with_capacity(count);
-    for _ in 0..count {
-        match c.read_u32()? {
-            0 => note_null_pointer(cx),
-            p => ptrs.push(p),
-        }
-    }
-    Ok(ptrs)
-}
 
 // ---------------------------------------------------------------------------
 // Enumerations
@@ -442,10 +95,7 @@ int_enum! {
     }
 }
 
-const SITE_ROOM: Site = Site {
-    chunk: "ROOM",
-    what: "room list",
-};
+const SITE_ROOM: Site = Site::new("ROOM", "room list");
 
 // ---------------------------------------------------------------------------
 // Types
@@ -809,25 +459,22 @@ pub struct Room {
 // ---------------------------------------------------------------------------
 
 fn site(what: &'static str) -> Site {
-    Site {
-        chunk: "ROOM",
-        what,
-    }
+    Site::new("ROOM", what)
 }
 
 fn parse_background(c: &mut Cursor) -> Result<RoomBackground> {
     let s = site("background");
     Ok(RoomBackground {
-        enabled: read_bool(c, s)?,
-        foreground: read_bool(c, s)?,
-        background_id: read_id(c, s)?,
+        enabled: c.read_bool32(s)?,
+        foreground: c.read_bool32(s)?,
+        background_id: c.read_resource_id(s)?,
         x: c.read_i32()?,
         y: c.read_i32()?,
         tile_x: c.read_i32()?,
         tile_y: c.read_i32()?,
         speed_x: c.read_i32()?,
         speed_y: c.read_i32()?,
-        stretch: read_bool(c, s)?,
+        stretch: c.read_bool32(s)?,
     })
 }
 
@@ -835,7 +482,7 @@ fn write_background(w: &mut ChunkWriter, b: &RoomBackground) -> Result<()> {
     let s = site("background");
     w.write_bool32(b.enabled);
     w.write_bool32(b.foreground);
-    write_id(w, b.background_id, s)?;
+    w.write_resource_id(b.background_id, s)?;
     w.write_i32(b.x);
     w.write_i32(b.y);
     w.write_i32(b.tile_x);
@@ -849,7 +496,7 @@ fn write_background(w: &mut ChunkWriter, b: &RoomBackground) -> Result<()> {
 fn parse_view(c: &mut Cursor) -> Result<RoomView> {
     let s = site("view");
     Ok(RoomView {
-        enabled: read_bool(c, s)?,
+        enabled: c.read_bool32(s)?,
         view_x: c.read_i32()?,
         view_y: c.read_i32()?,
         view_width: c.read_i32()?,
@@ -862,7 +509,7 @@ fn parse_view(c: &mut Cursor) -> Result<RoomView> {
         border_y: c.read_u32()?,
         speed_x: c.read_i32()?,
         speed_y: c.read_i32()?,
-        object_id: read_id(c, s)?,
+        object_id: c.read_resource_id(s)?,
     })
 }
 
@@ -880,7 +527,7 @@ fn write_view(w: &mut ChunkWriter, v: &RoomView) -> Result<()> {
     w.write_u32(v.border_y);
     w.write_i32(v.speed_x);
     w.write_i32(v.speed_y);
-    write_id(w, v.object_id, site("view"))
+    w.write_resource_id(v.object_id, site("view"))
 }
 
 pub(crate) fn parse_room_object(cx: &ParseCx, c: &mut Cursor) -> Result<RoomObject> {
@@ -888,9 +535,9 @@ pub(crate) fn parse_room_object(cx: &ParseCx, c: &mut Cursor) -> Result<RoomObje
     let s = site("room object");
     let x = c.read_i32()?;
     let y = c.read_i32()?;
-    let object_id = read_id(c, s)?;
+    let object_id = c.read_resource_id(s)?;
     let instance_id = c.read_u32()?;
-    let creation_code_id = read_id(c, s)?;
+    let creation_code_id = c.read_resource_id(s)?;
     let scale_x = c.read_f32()?;
     let scale_y = c.read_f32()?;
     let (image_speed, image_index) = if v.is_at_least(2, 2, 2, 302) {
@@ -901,7 +548,7 @@ pub(crate) fn parse_room_object(cx: &ParseCx, c: &mut Cursor) -> Result<RoomObje
     let color = c.read_u32()?;
     let rotation = f32::from_bits(c.read_u32()?);
     let pre_create_code_id = if v.bytecode.0 >= 16 {
-        Some(read_id(c, s)?)
+        Some(c.read_resource_id(s)?)
     } else {
         None
     };
@@ -926,24 +573,14 @@ pub(crate) fn write_room_object(w: &mut ChunkWriter, o: &RoomObject) -> Result<(
     let s = site("room object");
     w.write_i32(o.x);
     w.write_i32(o.y);
-    write_id(w, o.object_id, s)?;
+    w.write_resource_id(o.object_id, s)?;
     w.write_u32(o.instance_id);
-    write_id(w, o.creation_code_id, s)?;
+    w.write_resource_id(o.creation_code_id, s)?;
     w.write_f32(o.scale_x);
     w.write_f32(o.scale_y);
     let has_image = v.is_at_least(2, 2, 2, 302);
-    let speed = gated(
-        &o.image_speed,
-        has_image,
-        site("room object image speed"),
-        v,
-    )?;
-    let index = gated(
-        &o.image_index,
-        has_image,
-        site("room object image index"),
-        v,
-    )?;
+    let speed = gated(&o.image_speed, has_image, site("room object image speed"))?;
+    let index = gated(&o.image_index, has_image, site("room object image index"))?;
     if let (Some(speed), Some(index)) = (speed, index) {
         w.write_f32(*speed);
         w.write_i32(*index);
@@ -954,9 +591,8 @@ pub(crate) fn write_room_object(w: &mut ChunkWriter, o: &RoomObject) -> Result<(
         &o.pre_create_code_id,
         v.bytecode.0 >= 16,
         site("room object pre-create code"),
-        v,
     )? {
-        write_id(w, *id, s)?;
+        w.write_resource_id(*id, s)?;
     }
     Ok(())
 }
@@ -966,7 +602,7 @@ fn parse_tile(c: &mut Cursor) -> Result<RoomTile> {
     Ok(RoomTile {
         x: c.read_i32()?,
         y: c.read_i32()?,
-        definition_id: read_id(c, s)?,
+        definition_id: c.read_resource_id(s)?,
         source_x: c.read_i32()?,
         source_y: c.read_i32()?,
         width: c.read_u32()?,
@@ -982,7 +618,7 @@ fn parse_tile(c: &mut Cursor) -> Result<RoomTile> {
 fn write_tile(w: &mut ChunkWriter, t: &RoomTile) -> Result<()> {
     w.write_i32(t.x);
     w.write_i32(t.y);
-    write_id(w, t.definition_id, site("tile"))?;
+    w.write_resource_id(t.definition_id, site("tile"))?;
     w.write_i32(t.source_x);
     w.write_i32(t.source_y);
     w.write_u32(t.width);
@@ -999,8 +635,8 @@ pub(crate) fn parse_effect_property(cx: &ParseCx, c: &mut Cursor) -> Result<Effe
     let s = site("effect property");
     Ok(EffectProperty {
         kind: EffectPropertyKind::from_raw(c.read_i32()?, s)?,
-        name: read_str(cx, c)?,
-        value: read_opt_str(cx, c)?,
+        name: cx.read_string(c)?,
+        value: cx.read_opt_string(c)?,
     })
 }
 
@@ -1024,7 +660,7 @@ fn parse_effect_properties(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<EffectPro
 fn parse_layer(cx: &ParseCx, c: &mut Cursor) -> Result<Layer> {
     let v = cx.version();
     let s = site("layer");
-    let name = read_str(cx, c)?;
+    let name = cx.read_string(c)?;
     let id = c.read_u32()?;
     let layer_type = c.read_u32()?;
     let depth = c.read_i32()?;
@@ -1032,11 +668,11 @@ fn parse_layer(cx: &ParseCx, c: &mut Cursor) -> Result<Layer> {
     let y_offset = c.read_f32()?;
     let h_speed = c.read_f32()?;
     let v_speed = c.read_f32()?;
-    let visible = read_bool(c, s)?;
+    let visible = c.read_bool32(s)?;
     let effect = if v.is_at_least(2022, 1, 0, 0) {
         Some(LayerEffect {
-            enabled: read_bool(c, s)?,
-            effect_type: read_opt_str(cx, c)?,
+            enabled: c.read_bool32(s)?,
+            effect_type: cx.read_opt_string(c)?,
             properties: parse_effect_properties(cx, c)?,
         })
     } else {
@@ -1056,7 +692,7 @@ fn parse_layer(cx: &ParseCx, c: &mut Cursor) -> Result<Layer> {
                 LayerData::Effect(None)
             } else {
                 LayerData::Effect(Some(EffectData {
-                    effect_type: read_opt_str(cx, c)?,
+                    effect_type: cx.read_opt_string(c)?,
                     properties: parse_effect_properties(cx, c)?,
                 }))
             }
@@ -1106,14 +742,14 @@ fn write_layer(w: &mut ChunkWriter, l: &Layer) -> Result<()> {
     w.write_f32(l.v_speed);
     w.write_bool32(l.visible);
     let has_effect = v.is_at_least(2022, 1, 0, 0);
-    if let Some(e) = gated(&l.effect, has_effect, site("layer effect"), v)? {
+    if let Some(e) = gated(&l.effect, has_effect, site("layer effect"))? {
         w.write_bool32(e.enabled);
         w.write_opt_string(e.effect_type);
-        write_simple_list(w, &e.properties, write_effect_property)?;
+        w.write_simple_list(&e.properties, write_effect_property)?;
     }
     match &l.data {
         LayerData::Path | LayerData::Path2 => {}
-        LayerData::Instances(ids) => write_simple_list(w, ids, |w, id| {
+        LayerData::Instances(ids) => w.write_simple_list(ids, |w, id| {
             w.write_u32(*id);
             Ok(())
         })?,
@@ -1121,9 +757,9 @@ fn write_layer(w: &mut ChunkWriter, l: &Layer) -> Result<()> {
         LayerData::Background(b) => write_layer_background(w, b)?,
         LayerData::Assets(a) => write_layer_assets(w, a)?,
         LayerData::Effect(d) => {
-            if let Some(d) = gated(d, !has_effect, site("effect layer data"), v)? {
+            if let Some(d) = gated(d, !has_effect, site("effect layer data"))? {
                 w.write_opt_string(d.effect_type);
-                write_simple_list(w, &d.properties, write_effect_property)?;
+                w.write_simple_list(&d.properties, write_effect_property)?;
             }
         }
     }
@@ -1133,12 +769,12 @@ fn write_layer(w: &mut ChunkWriter, l: &Layer) -> Result<()> {
 fn parse_layer_background(c: &mut Cursor) -> Result<LayerBackground> {
     let s = site("background layer");
     Ok(LayerBackground {
-        visible: read_bool(c, s)?,
-        foreground: read_bool(c, s)?,
-        sprite_id: read_id(c, s)?,
-        tiled_horizontally: read_bool(c, s)?,
-        tiled_vertically: read_bool(c, s)?,
-        stretch: read_bool(c, s)?,
+        visible: c.read_bool32(s)?,
+        foreground: c.read_bool32(s)?,
+        sprite_id: c.read_resource_id(s)?,
+        tiled_horizontally: c.read_bool32(s)?,
+        tiled_vertically: c.read_bool32(s)?,
+        stretch: c.read_bool32(s)?,
         color: c.read_u32()?,
         first_frame: c.read_f32()?,
         animation_speed: c.read_f32()?,
@@ -1149,7 +785,7 @@ fn parse_layer_background(c: &mut Cursor) -> Result<LayerBackground> {
 fn write_layer_background(w: &mut ChunkWriter, b: &LayerBackground) -> Result<()> {
     w.write_bool32(b.visible);
     w.write_bool32(b.foreground);
-    write_id(w, b.sprite_id, site("background layer"))?;
+    w.write_resource_id(b.sprite_id, site("background layer"))?;
     w.write_bool32(b.tiled_horizontally);
     w.write_bool32(b.tiled_vertically);
     w.write_bool32(b.stretch);
@@ -1162,13 +798,13 @@ fn write_layer_background(w: &mut ChunkWriter, b: &LayerBackground) -> Result<()
 
 fn tile_count(tiles_x: u32, tiles_y: u32, s: Site) -> Result<usize> {
     let n = u64::from(tiles_x) * u64::from(tiles_y);
-    usize::try_from(n).map_err(|_| parse_err(s, format!("{tiles_x} x {tiles_y} tiles overflow")))
+    usize::try_from(n).map_err(|_| s.err(format!("{tiles_x} x {tiles_y} tiles overflow")))
 }
 
 fn parse_layer_tiles(cx: &ParseCx, c: &mut Cursor) -> Result<LayerTiles> {
     let v = cx.version();
     let s = site("tile layer");
-    let background_id = read_id(c, s)?;
+    let background_id = c.read_resource_id(s)?;
     let tiles_x = c.read_u32()?;
     let tiles_y = c.read_u32()?;
     let total = tile_count(tiles_x, tiles_y, s)?;
@@ -1176,7 +812,7 @@ fn parse_layer_tiles(cx: &ParseCx, c: &mut Cursor) -> Result<LayerTiles> {
         read_compressed_tiles(cx, c, tiles_x, tiles_y)?
     } else {
         if total.checked_mul(4).is_none_or(|n| n > c.remaining()) {
-            return Err(parse_err(s, format!("{total} tiles exceed the file")));
+            return Err(s.err(format!("{total} tiles exceed the file")));
         }
         let mut data = Vec::with_capacity(total);
         for _ in 0..total {
@@ -1195,20 +831,17 @@ fn parse_layer_tiles(cx: &ParseCx, c: &mut Cursor) -> Result<LayerTiles> {
 fn write_layer_tiles(w: &mut ChunkWriter, t: &LayerTiles) -> Result<()> {
     let v = w.version();
     let s = site("tile layer");
-    write_id(w, t.background_id, s)?;
+    w.write_resource_id(t.background_id, s)?;
     w.write_u32(t.tiles_x);
     w.write_u32(t.tiles_y);
     let total = tile_count(t.tiles_x, t.tiles_y, s)?;
     if t.tile_data.len() != total {
-        return Err(parse_err(
-            s,
-            format!(
-                "{} tile ids for a {} x {} layer",
-                t.tile_data.len(),
-                t.tiles_x,
-                t.tiles_y
-            ),
-        ));
+        return Err(s.err(format!(
+            "{} tile ids for a {} x {} layer",
+            t.tile_data.len(),
+            t.tiles_x,
+            t.tiles_y
+        )));
     }
     if v.is_at_least(2024, 2, 0, 0) {
         write_compressed_tiles(w, &t.tile_data)?;
@@ -1259,19 +892,17 @@ fn read_compressed_tiles(
             let run = usize::from(len & 0x7f) + 1;
             let tile = c.read_u32()?;
             if data.len() + run > total {
-                return Err(parse_err(
-                    s,
-                    format!("a repeat run of {run} overruns the {total}-tile layer"),
-                ));
+                return Err(s.err(format!(
+                    "a repeat run of {run} overruns the {total}-tile layer"
+                )));
             }
             data.extend(std::iter::repeat_n(tile, run));
         } else {
             let run = usize::from(len);
             if data.len() + run > total {
-                return Err(parse_err(
-                    s,
-                    format!("a verbatim run of {run} overruns the {total}-tile layer"),
-                ));
+                return Err(s.err(format!(
+                    "a verbatim run of {run} overruns the {total}-tile layer"
+                )));
             }
             for _ in 0..run {
                 data.push(c.read_u32()?);
@@ -1284,24 +915,14 @@ fn read_compressed_tiles(
         let len = c.read_u8()?;
         let tile = c.read_u32()?;
         if len != 0x81 {
-            return Err(parse_err(
-                s,
-                format!("expected padding run 0x81, got {len:#04x}"),
-            ));
+            return Err(s.err(format!("expected padding run 0x81, got {len:#04x}")));
         }
         if tile != u32::MAX {
-            return Err(parse_err(
-                s,
-                format!("expected padding tile -1, got {tile:#010x}"),
-            ));
+            return Err(s.err(format!("expected padding tile -1, got {tile:#010x}")));
         }
     }
     if cx.version().is_at_least(2024, 4, 0, 0) {
-        while !c.position().is_multiple_of(4) {
-            if c.read_u8()? != 0 {
-                return Err(parse_err(s, "non-zero alignment padding".into()));
-            }
-        }
+        c.skip_zero_padding(4, s)?;
     }
     Ok(data)
 }
@@ -1317,7 +938,7 @@ fn write_compressed_tiles(w: &mut ChunkWriter, data: &[u32]) -> Result<()> {
     let at = |i: usize| -> Result<u32> {
         data.get(i)
             .copied()
-            .ok_or_else(|| parse_err(s, format!("tile index {i} is out of range")))
+            .ok_or_else(|| s.err(format!("tile index {i} is out of range")))
     };
     // Perform run-length encoding using process identical to GameMaker's logic; the
     // loop reads one tile past the end to force a repeat run at the end.
@@ -1373,8 +994,8 @@ fn write_compressed_tiles(w: &mut ChunkWriter, data: &[u32]) -> Result<()> {
 pub(crate) fn parse_sprite_instance(cx: &ParseCx, c: &mut Cursor) -> Result<SpriteInstance> {
     let s = site("sprite instance");
     Ok(SpriteInstance {
-        name: read_str(cx, c)?,
-        sprite_id: read_id(c, s)?,
+        name: cx.read_string(c)?,
+        sprite_id: c.read_resource_id(s)?,
         x: c.read_i32()?,
         y: c.read_i32()?,
         scale_x: c.read_f32()?,
@@ -1389,7 +1010,7 @@ pub(crate) fn parse_sprite_instance(cx: &ParseCx, c: &mut Cursor) -> Result<Spri
 
 pub(crate) fn write_sprite_instance(w: &mut ChunkWriter, i: &SpriteInstance) -> Result<()> {
     w.write_string(i.name);
-    write_id(w, i.sprite_id, site("sprite instance"))?;
+    w.write_resource_id(i.sprite_id, site("sprite instance"))?;
     w.write_i32(i.x);
     w.write_i32(i.y);
     w.write_f32(i.scale_x);
@@ -1405,8 +1026,8 @@ pub(crate) fn write_sprite_instance(w: &mut ChunkWriter, i: &SpriteInstance) -> 
 pub(crate) fn parse_sequence_instance(cx: &ParseCx, c: &mut Cursor) -> Result<SequenceInstance> {
     let s = site("sequence instance");
     Ok(SequenceInstance {
-        name: read_str(cx, c)?,
-        sequence_id: read_id(c, s)?,
+        name: cx.read_string(c)?,
+        sequence_id: c.read_resource_id(s)?,
         x: c.read_i32()?,
         y: c.read_i32()?,
         scale_x: c.read_f32()?,
@@ -1421,7 +1042,7 @@ pub(crate) fn parse_sequence_instance(cx: &ParseCx, c: &mut Cursor) -> Result<Se
 
 pub(crate) fn write_sequence_instance(w: &mut ChunkWriter, i: &SequenceInstance) -> Result<()> {
     w.write_string(i.name);
-    write_id(w, i.sequence_id, site("sequence instance"))?;
+    w.write_resource_id(i.sequence_id, site("sequence instance"))?;
     w.write_i32(i.x);
     w.write_i32(i.y);
     w.write_f32(i.scale_x);
@@ -1436,7 +1057,7 @@ pub(crate) fn write_sequence_instance(w: &mut ChunkWriter, i: &SequenceInstance)
 
 fn parse_particle_system_instance(cx: &ParseCx, c: &mut Cursor) -> Result<ParticleSystemInstance> {
     let s = site("particle system instance");
-    let name = read_str(cx, c)?;
+    let name = cx.read_string(c)?;
     let instance_id = if cx.version().is_at_least(2024, 14, 0, 0) {
         Some(c.read_i32()?)
     } else {
@@ -1445,7 +1066,7 @@ fn parse_particle_system_instance(cx: &ParseCx, c: &mut Cursor) -> Result<Partic
     Ok(ParticleSystemInstance {
         name,
         instance_id,
-        particle_system_id: read_id(c, s)?,
+        particle_system_id: c.read_resource_id(s)?,
         x: c.read_i32()?,
         y: c.read_i32()?,
         scale_x: c.read_f32()?,
@@ -1462,11 +1083,10 @@ fn write_particle_system_instance(w: &mut ChunkWriter, i: &ParticleSystemInstanc
         &i.instance_id,
         v.is_at_least(2024, 14, 0, 0),
         site("particle system instance id"),
-        v,
     )? {
         w.write_i32(*id);
     }
-    write_id(w, i.particle_system_id, site("particle system instance"))?;
+    w.write_resource_id(i.particle_system_id, site("particle system instance"))?;
     w.write_i32(i.x);
     w.write_i32(i.y);
     w.write_f32(i.scale_x);
@@ -1479,17 +1099,17 @@ fn write_particle_system_instance(w: &mut ChunkWriter, i: &ParticleSystemInstanc
 pub(crate) fn parse_text_item_instance(cx: &ParseCx, c: &mut Cursor) -> Result<TextItemInstance> {
     let v = cx.version();
     let s = site("text item instance");
-    let name = read_str(cx, c)?;
+    let name = cx.read_string(c)?;
     let x = c.read_i32()?;
     let y = c.read_i32()?;
-    let font_id = read_id(c, s)?;
+    let font_id = c.read_resource_id(s)?;
     let scale_x = c.read_f32()?;
     let scale_y = c.read_f32()?;
     let rotation = c.read_f32()?;
     let color = c.read_u32()?;
     let origin_x = c.read_f32()?;
     let origin_y = c.read_f32()?;
-    let text = read_opt_str(cx, c)?;
+    let text = cx.read_opt_string(c)?;
     let alignment = c.read_i32()?;
     let char_spacing = c.read_f32()?;
     let line_spacing = c.read_f32()?;
@@ -1497,7 +1117,7 @@ pub(crate) fn parse_text_item_instance(cx: &ParseCx, c: &mut Cursor) -> Result<T
     let paragraph_spacing = if new { Some(c.read_f32()?) } else { None };
     let frame_width = c.read_f32()?;
     let frame_height = c.read_f32()?;
-    let wrap = read_bool(c, s)?;
+    let wrap = c.read_bool32(s)?;
     let (wrap_mode, origin) = if new {
         (
             Some(TextWrapMode::from_raw(c.read_i32()?, s)?),
@@ -1536,7 +1156,7 @@ pub(crate) fn write_text_item_instance(w: &mut ChunkWriter, t: &TextItemInstance
     w.write_string(t.name);
     w.write_i32(t.x);
     w.write_i32(t.y);
-    write_id(w, t.font_id, site("text item instance"))?;
+    w.write_resource_id(t.font_id, site("text item instance"))?;
     w.write_f32(t.scale_x);
     w.write_f32(t.scale_y);
     w.write_f32(t.rotation);
@@ -1551,15 +1171,14 @@ pub(crate) fn write_text_item_instance(w: &mut ChunkWriter, t: &TextItemInstance
         &t.paragraph_spacing,
         new,
         site("text item paragraph spacing"),
-        v,
     )? {
         w.write_f32(*p);
     }
     w.write_f32(t.frame_width);
     w.write_f32(t.frame_height);
     w.write_bool32(t.wrap);
-    let mode = gated(&t.wrap_mode, new, site("text item wrap mode"), v)?;
-    let origin = gated(&t.origin, new, site("text item origin"), v)?;
+    let mode = gated(&t.wrap_mode, new, site("text item wrap mode"))?;
+    let origin = gated(&t.origin, new, site("text item origin"))?;
     if let (Some(mode), Some(origin)) = (mode, origin) {
         w.write_i32(mode.to_raw());
         w.write_i32(origin.to_raw());
@@ -1665,31 +1284,24 @@ pub(crate) fn expect_list(c: &Cursor, ptr: u32, what: &'static str) -> Result<()
             ),
         });
     }
-    expect_at(c, ptr, s)
+    c.expect_object_at(ptr, s)
 }
 
 fn write_layer_assets(w: &mut ChunkWriter, a: &LayerAssets) -> Result<()> {
     let v = w.version();
     let l = asset_lists(v);
-    let sequences = gated(&a.sequences, l.sequences, site("assets layer sequences"), v)?;
+    let sequences = gated(&a.sequences, l.sequences, site("assets layer sequences"))?;
     let nine = gated(
         &a.nine_slices,
         l.nine_slices,
         site("assets layer nine slices"),
-        v,
     )?;
     let particles = gated(
         &a.particle_systems,
         l.particle_systems,
         site("assets layer particle systems"),
-        v,
     )?;
-    let text = gated(
-        &a.text_items,
-        l.text_items,
-        site("assets layer text items"),
-        v,
-    )?;
+    let text = gated(&a.text_items, l.text_items, site("assets layer text items"))?;
     let slots = w.reserve_slots(
         2 + usize::from(sequences.is_some())
             + usize::from(nine.is_some())
@@ -1698,29 +1310,29 @@ fn write_layer_assets(w: &mut ChunkWriter, a: &LayerAssets) -> Result<()> {
     );
     let mut next = 0;
     w.patch_slot_here(slots, next)?;
-    write_ptr_list(w, &a.legacy_tiles, write_tile)?;
+    w.write_nested_pointer_list(&a.legacy_tiles, write_tile)?;
     next += 1;
     w.patch_slot_here(slots, next)?;
-    write_ptr_list(w, &a.sprites, write_sprite_instance)?;
+    w.write_nested_pointer_list(&a.sprites, write_sprite_instance)?;
     if let Some(items) = sequences {
         next += 1;
         w.patch_slot_here(slots, next)?;
-        write_ptr_list(w, items, write_sequence_instance)?;
+        w.write_nested_pointer_list(items, write_sequence_instance)?;
     }
     if let Some(items) = nine {
         next += 1;
         w.patch_slot_here(slots, next)?;
-        write_ptr_list(w, items, write_sprite_instance)?;
+        w.write_nested_pointer_list(items, write_sprite_instance)?;
     }
     if let Some(items) = particles {
         next += 1;
         w.patch_slot_here(slots, next)?;
-        write_ptr_list(w, items, write_particle_system_instance)?;
+        w.write_nested_pointer_list(items, write_particle_system_instance)?;
     }
     if let Some(items) = text {
         next += 1;
         w.patch_slot_here(slots, next)?;
-        write_ptr_list(w, items, write_text_item_instance)?;
+        w.write_nested_pointer_list(items, write_text_item_instance)?;
     }
     Ok(())
 }
@@ -1728,15 +1340,15 @@ fn write_layer_assets(w: &mut ChunkWriter, a: &LayerAssets) -> Result<()> {
 fn parse_room(cx: &ParseCx, c: &mut Cursor) -> Result<RoomEntry> {
     let v = cx.version();
     let s = site("room");
-    let name = read_str(cx, c)?;
-    let caption = read_opt_str(cx, c)?;
+    let name = cx.read_string(c)?;
+    let caption = cx.read_opt_string(c)?;
     let width = c.read_u32()?;
     let height = c.read_u32()?;
     let speed = c.read_u32()?;
-    let persistent = read_bool(c, s)?;
+    let persistent = c.read_bool32(s)?;
     let background_color = c.read_u32()?;
-    let draw_background_color = read_bool(c, s)?;
-    let creation_code_id = read_id(c, s)?;
+    let draw_background_color = c.read_bool32(s)?;
+    let creation_code_id = c.read_resource_id(s)?;
     let flags = c.read_u32()?;
     let backgrounds_ptr = c.read_u32()?;
     let views_ptr = c.read_u32()?;
@@ -1744,7 +1356,7 @@ fn parse_room(cx: &ParseCx, c: &mut Cursor) -> Result<RoomEntry> {
     let tiles_ptr = c.read_u32()?;
     let has_ico = v.is_at_least(2024, 13, 0, 0);
     let ico_ptr = if has_ico { Some(c.read_u32()?) } else { None };
-    let physics_world = read_bool(c, s)?;
+    let physics_world = c.read_bool32(s)?;
     let physics_top = c.read_u32()?;
     let physics_left = c.read_u32()?;
     let physics_right = c.read_u32()?;
@@ -1794,7 +1406,7 @@ fn parse_room(cx: &ParseCx, c: &mut Cursor) -> Result<RoomEntry> {
         Some(p) => {
             expect_list(c, p, "room sequences")?;
             Some(read_simple_list(c, 4, site("room sequences"), |c| {
-                read_id(c, site("room sequences"))
+                c.read_resource_id(site("room sequences"))
             })?)
         }
         None => None,
@@ -1835,15 +1447,13 @@ fn write_room(w: &mut ChunkWriter, r: &RoomEntry) -> Result<()> {
         &r.instance_creation_order_ids,
         v.is_at_least(2024, 13, 0, 0),
         site("room instance creation order"),
-        v,
     )?;
     let gms2 = v.is_gms2();
-    let layers = gated(&r.layers, gms2, site("room layers"), v)?;
+    let layers = gated(&r.layers, gms2, site("room layers"))?;
     let sequences = gated(
         &r.sequences,
         gms2 && v.is_at_least(2, 3, 0, 0),
         site("room sequences"),
-        v,
     )?;
     w.write_string(r.name);
     w.write_opt_string(r.caption);
@@ -1853,7 +1463,7 @@ fn write_room(w: &mut ChunkWriter, r: &RoomEntry) -> Result<()> {
     w.write_bool32(r.persistent);
     w.write_u32(r.background_color);
     w.write_bool32(r.draw_background_color);
-    write_id(w, r.creation_code_id, s)?;
+    w.write_resource_id(r.creation_code_id, s)?;
     w.write_u32(r.flags);
     let head = w.reserve_slots(4 + usize::from(ico.is_some()));
     w.write_bool32(r.physics_world);
@@ -1867,16 +1477,16 @@ fn write_room(w: &mut ChunkWriter, r: &RoomEntry) -> Result<()> {
     let tail = w.reserve_slots(usize::from(layers.is_some()) + usize::from(sequences.is_some()));
 
     w.patch_slot_here(head, 0)?;
-    write_ptr_list(w, &r.backgrounds, write_background)?;
+    w.write_nested_pointer_list(&r.backgrounds, write_background)?;
     w.patch_slot_here(head, 1)?;
-    write_ptr_list(w, &r.views, write_view)?;
+    w.write_nested_pointer_list(&r.views, write_view)?;
     w.patch_slot_here(head, 2)?;
-    write_ptr_list(w, &r.objects, write_room_object)?;
+    w.write_nested_pointer_list(&r.objects, write_room_object)?;
     w.patch_slot_here(head, 3)?;
-    write_ptr_list(w, &r.tiles, write_tile)?;
+    w.write_nested_pointer_list(&r.tiles, write_tile)?;
     if let Some(ids) = ico {
         w.patch_slot_here(head, 4)?;
-        write_simple_list(w, ids, |w, id| {
+        w.write_simple_list(ids, |w, id| {
             w.write_u32(*id);
             Ok(())
         })?;
@@ -1885,11 +1495,13 @@ fn write_room(w: &mut ChunkWriter, r: &RoomEntry) -> Result<()> {
     if let Some(layers) = layers {
         w.patch_slot_here(tail, next)?;
         next += 1;
-        write_ptr_list(w, layers, write_layer)?;
+        w.write_nested_pointer_list(layers, write_layer)?;
     }
     if let Some(ids) = sequences {
         w.patch_slot_here(tail, next)?;
-        write_simple_list(w, ids, |w, id| write_id(w, *id, site("room sequences")))?;
+        w.write_simple_list(ids, |w, id| {
+            w.write_resource_id(*id, site("room sequences"))
+        })?;
     }
     Ok(())
 }
@@ -1900,7 +1512,7 @@ impl ChunkData for Room {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
         let rooms = read_nullable_ptr_list(&mut c, SITE_ROOM, |c| parse_room(cx, c))?;
-        finish_chunk(cx, &c, chunk, "ROOM")?;
+        expect_zero_tail(cx, &c, chunk, "ROOM")?;
         Ok(Self { rooms })
     }
 
@@ -2018,7 +1630,7 @@ fn check_for_effect_data(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
             }
         };
         if raise {
-            set_gms2_version(cx, 2022, 1, 0, 0);
+            cx.set_gms2_version(2022, 1, 0, 0)?;
         }
         // Check complete, found and tested a layer.
         break;
@@ -2060,7 +1672,7 @@ fn check_for_image_speed(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
             c.read_i32()?
         };
         if second.wrapping_sub(first) == 48 {
-            set_gms2_version(cx, 2, 2, 2, 302);
+            cx.set_gms2_version(2, 2, 2, 302)?;
         }
         break;
     }
@@ -2119,7 +1731,7 @@ fn check_for_tile_compression(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
             let expected = i64::from(tile_map_width.wrapping_mul(tile_map_height).wrapping_mul(4));
             if !checked_2024_2 && next_offset - c.position() as i64 != expected {
                 // Check complete, found and tested a layer.
-                set_gms2_version(cx, 2024, 2, 0, 0);
+                cx.set_gms2_version(2024, 2, 0, 0)?;
                 checked_2024_2 = true;
             }
         }
@@ -2127,7 +1739,7 @@ fn check_for_tile_compression(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     if cx.version().is_at_least(2024, 2, 0, 0) && !found_any_non_aligned_layers {
         // We found no layer that suggests we're not using 2024.4. This can rarely lead
         // to false positives, though (in which case it's just 2024.2).
-        set_gms2_version(cx, 2024, 4, 0, 0);
+        cx.set_gms2_version(2024, 4, 0, 0)?;
     }
     Ok(())
 }
@@ -2136,7 +1748,7 @@ fn check_for_tile_compression(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
 /// `UndertaleRoom.UnserializeChildObjectCount` (UndertaleRoom.cs:449-502).
 fn walk_rooms(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     let mut c = cx.cursor_at(chunk.start);
-    for room_ptr in probe_pointers(cx, &mut c)? {
+    for room_ptr in cx.scan_pointer_list(&mut c)? {
         walk_room(cx, room_ptr)?;
     }
     Ok(())
@@ -2161,11 +1773,11 @@ fn walk_room(cx: &ParseCx, room_ptr: u32) -> Result<()> {
     }
     for list in [backgrounds, views, objects, tiles] {
         let mut c = seek_probe(cx, u64::from(list))?;
-        probe_pointers(cx, &mut c)?;
+        cx.scan_pointer_list(&mut c)?;
     }
     if cx.version().is_gms2() {
         let mut c = seek_probe(cx, u64::from(layers))?;
-        for layer_ptr in probe_pointers(cx, &mut c)? {
+        for layer_ptr in cx.scan_pointer_list(&mut c)? {
             walk_layer(cx, layer_ptr)?;
         }
     }
@@ -2204,7 +1816,7 @@ fn walk_assets(cx: &ParseCx, c: &mut Cursor) -> Result<()> {
         }
         if legacy as usize > c.position() && !cx.version().is_at_least(2024, 6, 0, 0) {
             // There's more data before legacy tiles, so must be 2024.6+.
-            set_gms2_version(cx, 2024, 6, 0, 0);
+            cx.set_gms2_version(2024, 6, 0, 0)?;
         }
         if cx.version().is_at_least(2024, 6, 0, 0) {
             text = c.read_u32()?;
@@ -2212,22 +1824,22 @@ fn walk_assets(cx: &ParseCx, c: &mut Cursor) -> Result<()> {
     }
     for list in [legacy, sprites] {
         let mut c = seek_probe(cx, u64::from(list))?;
-        probe_pointers(cx, &mut c)?;
+        cx.scan_pointer_list(&mut c)?;
     }
     if cx.version().is_at_least(2, 3, 0, 0) {
         let mut c = seek_probe(cx, u64::from(sequences))?;
-        probe_pointers(cx, &mut c)?;
+        cx.scan_pointer_list(&mut c)?;
         if !cx.version().is_at_least(2, 3, 2, 0) {
             let mut c = seek_probe(cx, u64::from(nine))?;
-            probe_pointers(cx, &mut c)?;
+            cx.scan_pointer_list(&mut c)?;
         }
         if cx.version().is_non_lts_at_least(2023, 2, 0, 0) {
             let mut c = seek_probe(cx, u64::from(particles))?;
-            probe_pointers(cx, &mut c)?;
+            cx.scan_pointer_list(&mut c)?;
         }
         if cx.version().is_at_least(2024, 6, 0, 0) {
             let mut c = seek_probe(cx, u64::from(text))?;
-            probe_pointers(cx, &mut c)?;
+            cx.scan_pointer_list(&mut c)?;
         }
     }
     Ok(())

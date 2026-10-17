@@ -131,4 +131,18 @@ impl FormatVersion {
     pub fn pads_chunks(&self) -> bool {
         self.runtime.major >= 2 || (self.runtime.major == 1 && self.runtime.build >= 9999)
     }
+
+    /// `UndertaleData.GetBuiltinSoundGroupID` (UndertaleData.cs:625-630): the id of
+    /// the audio group embedded in the data file, 0 from GMS 1.0.1250 (or the
+    /// 1.0.161 beta before 1.0.1000) on and for GMS2, 1 before. This is
+    /// `TestGMS1Version(1250, 161, allowGMS2: true)`, UndertaleData.cs:500-503.
+    pub fn builtin_sound_group_id(&self) -> i32 {
+        if self.is_at_least(1, 0, 0, 1250)
+            || (self.is_at_least(1, 0, 0, 161) && !self.is_at_least(1, 0, 0, 1000))
+        {
+            0
+        } else {
+            1
+        }
+    }
 }

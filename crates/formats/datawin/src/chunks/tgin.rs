@@ -12,15 +12,17 @@
 //! `i32` resource ids) follow the entry in the same order.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_pointer_list, set_gms2_version,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{
+    expect_version_1, expect_zero_tail, parse_err, read_simple_list, require_gms2,
+};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
+
+/// Where UndertaleModTool refuses TGIN outside GameMaker 2.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2352-2353";
 
 /// Where the textures of a group live (`TextureGroupLoadType`,
 /// Models/UndertaleTextureGroupInfo.cs:92-108).
@@ -40,7 +42,7 @@ impl TextureGroupLoadType {
             0 => Ok(Self::InFile),
             1 => Ok(Self::SeparateGroup),
             2 => Ok(Self::SeparateTextures),
-            v => Err(parse_error(
+            v => Err(parse_err(
                 "TGIN",
                 format!(
                     "unknown texture group load type {v} (UndertaleTextureGroupInfo.cs:92-108)"
@@ -95,41 +97,26 @@ pub struct Tgin {
     pub groups: Vec<Option<TextureGroupInfo>>,
 }
 
-fn read_id_list(cx: &ParseCx, c: &mut Cursor, ptr: u32, what: &str) -> Result<Vec<i32>> {
-    expect_object_at(c, ptr, "TGIN", 0).map_err(|e| match e {
-        Error::Parse { context, message } => {
-            parse_error(context, format!("{what} list: {message}"))
-        }
+/// Put the name of the id list that failed in front of an error.
+fn in_list(what: &str, e: Error) -> Error {
+    match e {
+        Error::Parse { context, message } => parse_err(context, format!("{what} list: {message}")),
         e => e,
-    })?;
-    let count = checked_count(cx, c.read_u32()?, 4, "TGIN")?;
-    let mut ids = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = c.read_i32()?;
-        // UndertaleResourceById.UnserializeById (UndertaleIO.cs:103-109).
-        if id < -1 {
-            return Err(parse_error(
-                "TGIN",
-                format!("invalid resource id {id} in the {what} list"),
-            ));
-        }
-        ids.push(id);
     }
-    Ok(ids)
+}
+
+/// An id list (`UndertaleSimpleResourcesList`): a simple list of resource ids that
+/// the entry's pointer `ptr` points at.
+fn read_id_list(c: &mut Cursor, ptr: u32, what: &'static str) -> Result<Vec<i32>> {
+    let site = Site::new("TGIN", what);
+    c.expect_object_at(ptr, site)?;
+    read_simple_list(c, 4, site, |c| {
+        c.read_resource_id("TGIN").map_err(|e| in_list(what, e))
+    })
 }
 
 fn write_id_list(w: &mut ChunkWriter, ids: &[i32]) -> Result<()> {
-    let count = u32::try_from(ids.len())
-        .map_err(|_| parse_error("TGIN", "id list length does not fit in u32".into()))?;
-    w.write_u32(count);
-    for &id in ids {
-        // The reader refuses ids below -1 (UndertaleIO.cs:105-106).
-        if id < -1 {
-            return Err(parse_error("TGIN", format!("invalid resource id {id}")));
-        }
-        w.write_i32(id);
-    }
-    Ok(())
+    w.write_simple_list(ids, |w, &id| w.write_resource_id(id, "TGIN"))
 }
 
 impl ChunkData for Tgin {
@@ -137,10 +124,10 @@ impl ChunkData for Tgin {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let v = cx.version();
-        require_gms2(v.is_gms2())?;
+        require_gms2(v, "TGIN", REQUIRE_GMS2)?;
         let mut c = cx.cursor_at(chunk.start);
-        read_version(&mut c)?;
-        let pointers = read_pointer_list(cx, &mut c)?;
+        expect_version_1(&mut c, "TGIN", "UndertaleChunks.cs:2355-2356")?;
+        let pointers = c.read_nullable_pointer_list("TGIN")?;
         let has_files = v.is_at_least(2022, 9, 0, 0);
         let has_spine = !v.is_non_lts_at_least(2023, 1, 0, 0);
         let mut groups = Vec::with_capacity(pointers.len());
@@ -149,12 +136,12 @@ impl ChunkData for Tgin {
                 groups.push(None);
                 continue;
             };
-            expect_object_at(&c, ptr, "TGIN", i)?;
-            let name = cx.string(c.read_u32()?)?;
+            c.expect_object_at(ptr, Site::new("TGIN", "TGIN object").at(i))?;
+            let name = cx.read_string(&mut c)?;
             let files = if has_files {
                 Some(TextureGroupFiles {
-                    directory: cx.string(c.read_u32()?)?,
-                    extension: cx.string(c.read_u32()?)?,
+                    directory: cx.read_string(&mut c)?,
+                    extension: cx.read_string(&mut c)?,
                     load_type: TextureGroupLoadType::from_i32(c.read_i32()?)?,
                 })
             } else {
@@ -165,14 +152,14 @@ impl ChunkData for Tgin {
             let spine_ptr = if has_spine { Some(c.read_u32()?) } else { None };
             let fonts_ptr = c.read_u32()?;
             let tilesets_ptr = c.read_u32()?;
-            let texture_pages = read_id_list(cx, &mut c, texture_pages_ptr, "texture page")?;
-            let sprites = read_id_list(cx, &mut c, sprites_ptr, "sprite")?;
+            let texture_pages = read_id_list(&mut c, texture_pages_ptr, "texture page list")?;
+            let sprites = read_id_list(&mut c, sprites_ptr, "sprite list")?;
             let spine_sprites = match spine_ptr {
-                Some(p) => Some(read_id_list(cx, &mut c, p, "spine sprite")?),
+                Some(p) => Some(read_id_list(&mut c, p, "spine sprite list")?),
                 None => None,
             };
-            let fonts = read_id_list(cx, &mut c, fonts_ptr, "font")?;
-            let tilesets = read_id_list(cx, &mut c, tilesets_ptr, "tileset")?;
+            let fonts = read_id_list(&mut c, fonts_ptr, "font list")?;
+            let tilesets = read_id_list(&mut c, tilesets_ptr, "tileset list")?;
             groups.push(Some(TextureGroupInfo {
                 name,
                 files,
@@ -189,7 +176,7 @@ impl ChunkData for Tgin {
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         let v = w.version();
-        require_gms2(v.is_gms2())?;
+        require_gms2(v, "TGIN", REQUIRE_GMS2)?;
         let has_files = v.is_at_least(2022, 9, 0, 0);
         let has_spine = !v.is_non_lts_at_least(2023, 1, 0, 0);
         w.write_u32(1);
@@ -198,7 +185,7 @@ impl ChunkData for Tgin {
                 return Ok(false);
             };
             if g.files.is_some() != has_files {
-                return Err(parse_error(
+                return Err(parse_err(
                     "TGIN",
                     format!(
                         "group {i}: directory/extension/load type must be present exactly from \
@@ -207,7 +194,7 @@ impl ChunkData for Tgin {
                 ));
             }
             if g.spine_sprites.is_some() != has_spine {
-                return Err(parse_error(
+                return Err(parse_err(
                     "TGIN",
                     format!(
                         "group {i}: the spine sprite list must be present exactly unless the \
@@ -243,15 +230,14 @@ impl ChunkData for Tgin {
     /// word has been read and checked (:2369-2372). The real pass reads it again
     /// only if the counting pass did not (:2358-2359), so it is one site.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
-        require_gms2(cx.version().is_gms2())?;
+        require_gms2(cx.version(), "TGIN", REQUIRE_GMS2)?;
         let mut c = cx.cursor_at(chunk.start);
-        read_version(&mut c)?;
+        expect_version_1(&mut c, "TGIN", "UndertaleChunks.cs:2355-2356")?;
         let return_position = c.position();
 
         if !cx.version().is_at_least(2, 3, 0, 0) || cx.version().is_non_lts_at_least(2023, 1, 0, 0)
         {
-            note_null_pointers_of_chunk(cx, return_position)?;
-            return Ok(());
+            return scan_entry_list(cx, return_position);
         }
 
         // Check for 2022.9.
@@ -265,7 +251,7 @@ impl ChunkData for Tgin {
                 // `returnPosition + this.Length`: the chunk length includes the
                 // version word and any padding (UndertaleChunks.cs:2299).
                 u32::try_from(return_position + chunk.len())
-                    .map_err(|_| parse_error("TGIN", "chunk end does not fit in u32".into()))?
+                    .map_err(|_| parse_err("TGIN", "chunk end does not fit in u32"))?
             };
             let mut at = cx.cursor_at(tgin_ptr as usize + 4);
             // The pointer at this address must point inside the object; if not,
@@ -274,7 +260,7 @@ impl ChunkData for Tgin {
             if ptr < tgin_ptr || ptr >= second_tgin_ptr {
                 is_2022_9 = true;
                 if !cx.version().is_at_least(2022, 9, 0, 0) {
-                    set_gms2_version(cx, (2022, 9, 0, 0), None)?;
+                    cx.set_gms2_version(2022, 9, 0, 0)?;
                 }
             }
         }
@@ -291,40 +277,17 @@ impl ChunkData for Tgin {
             // A "TexturePages" count instead of the 5th list pointer: the count
             // cannot be greater than the pointer.
             if at.read_u32()? <= fourth_ptr {
-                set_gms2_version(cx, (2023, 1, 0, 0), Some(false))?;
+                cx.set_gms2_version(2023, 1, 0, 0)?;
+                cx.set_lts(false);
             }
         }
-        note_null_pointers_of_chunk(cx, return_position)
+        scan_entry_list(cx, return_position)
     }
 }
 
 /// The null-pointer rule of the entry list, which starts after the version word
 /// (UndertaleLists.cs:600-612).
-fn note_null_pointers_of_chunk(cx: &ParseCx, list_start: usize) -> Result<()> {
-    let mut c = cx.cursor_at(list_start);
-    note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
-}
-
-fn read_version(c: &mut Cursor) -> Result<()> {
-    let version = c.read_u32()?;
-    if version != 1 {
-        return Err(parse_error(
-            "TGIN",
-            format!("expected TGIN version 1, found {version} (UndertaleChunks.cs:2355-2356)"),
-        ));
-    }
+fn scan_entry_list(cx: &ParseCx, list_start: usize) -> Result<()> {
+    cx.scan_pointer_list(&mut cx.cursor_at(list_start))?;
     Ok(())
-}
-
-fn require_gms2(is_gms2: bool) -> Result<()> {
-    if is_gms2 {
-        Ok(())
-    } else {
-        Err(Error::Unsupported {
-            chunk: "TGIN",
-            message: "TGIN is GameMaker Studio 2 only; UndertaleModTool refuses it on other \
-                      versions (UndertaleChunks.cs:2352-2353)"
-                .into(),
-        })
-    }
 }

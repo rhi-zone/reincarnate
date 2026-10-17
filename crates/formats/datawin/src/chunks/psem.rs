@@ -10,13 +10,13 @@
 //! ([`Psem::detect_version`](ChunkData::detect_version)).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::seqn::{
-    expect_zero_tail, gated, open_enum, parse_err, probe_pointer_list_nulls, read_align,
-    read_bool32, read_pointer_list, read_resource_id, set_gms2_version, write_object_list,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{
+    expect_version_1, expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list,
+    require_2023_2,
+};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -28,36 +28,15 @@ pub struct Psem {
     pub emitters: Vec<Option<Emitter>>,
 }
 
-/// Refuse versions before 2023.2 (`InvalidOperationException` in
-/// UndertaleChunks.cs:2778, :2790, :2809).
-pub(crate) fn require_2023_2(
-    chunk: &'static str,
-    version: crate::version::FormatVersion,
-) -> Result<()> {
-    if version.is_at_least(2023, 2, 0, 0) {
-        Ok(())
-    } else {
-        Err(Error::Unsupported {
-            chunk,
-            message: "the chunk exists only from GameMaker 2023.2; UndertaleModTool throws \
-                      InvalidOperationException otherwise (UndertaleChunks.cs:2778)"
-                .into(),
-        })
-    }
-}
+/// Where UndertaleModTool refuses PSEM before 2023.2 (`InvalidOperationException`).
+const REQUIRE_2023_2: &str = "UndertaleChunks.cs:2778, :2790, :2809";
 
 impl Psem {
     fn read_header<'f>(cx: &ParseCx<'f>, chunk: ChunkSlice) -> Result<Cursor<'f>> {
-        require_2023_2("PSEM", cx.version())?;
+        require_2023_2(cx.version(), "PSEM", REQUIRE_2023_2)?;
         let mut c = cx.cursor_at(chunk.start);
-        read_align(&mut c, 4, "PSEM")?;
-        let version = c.read_u32()?;
-        if version != 1 {
-            return Err(parse_err(
-                "PSEM",
-                format!("expected PSEM version 1, got {version} (UndertaleChunks.cs:2796)"),
-            ));
-        }
+        c.skip_zero_padding(4, "PSEM")?;
+        expect_version_1(&mut c, "PSEM", "UndertaleChunks.cs:2796")?;
         Ok(c)
     }
 }
@@ -77,7 +56,7 @@ fn check_psem_version(cx: &ParseCx, c: &mut Cursor, chunk: ChunkSlice) -> Result
     let count = c.read_u32()?;
     // 2023.2 automatically adds eleven, later versions don't (UndertaleChunks.cs:2703).
     if count < 11 && !cx.version().is_at_least(2023, 4, 0, 0) {
-        set_gms2_version(cx, 2023, 4, 0, 0);
+        cx.set_gms2_version(2023, 4, 0, 0)?;
     }
     if count == 0 {
         c.seek(back);
@@ -88,17 +67,17 @@ fn check_psem_version(cx: &ParseCx, c: &mut Cursor, chunk: ChunkSlice) -> Result
         match chunk.len() {
             0xF8 => {
                 if !cx.version().is_at_least(2023, 8, 0, 0) {
-                    set_gms2_version(cx, 2023, 8, 0, 0);
+                    cx.set_gms2_version(2023, 8, 0, 0)?;
                 }
             }
             0xD8 => {
                 if !cx.version().is_at_least(2023, 6, 0, 0) {
-                    set_gms2_version(cx, 2023, 6, 0, 0);
+                    cx.set_gms2_version(2023, 6, 0, 0)?;
                 }
             }
             0xC8 => {
                 if !cx.version().is_at_least(2023, 4, 0, 0) {
-                    set_gms2_version(cx, 2023, 4, 0, 0);
+                    cx.set_gms2_version(2023, 4, 0, 0)?;
                 }
             }
             _ => {
@@ -118,17 +97,17 @@ fn check_psem_version(cx: &ParseCx, c: &mut Cursor, chunk: ChunkSlice) -> Result
     match second.wrapping_sub(first) {
         0xEC => {
             if !cx.version().is_at_least(2023, 8, 0, 0) {
-                set_gms2_version(cx, 2023, 8, 0, 0);
+                cx.set_gms2_version(2023, 8, 0, 0)?;
             }
         }
         0xC0 => {
             if !cx.version().is_at_least(2023, 6, 0, 0) {
-                set_gms2_version(cx, 2023, 6, 0, 0);
+                cx.set_gms2_version(2023, 6, 0, 0)?;
             }
         }
         0xBC => {
             if !cx.version().is_at_least(2023, 4, 0, 0) {
-                set_gms2_version(cx, 2023, 4, 0, 0);
+                cx.set_gms2_version(2023, 4, 0, 0)?;
             }
         }
         0xB0 => {}
@@ -148,17 +127,19 @@ impl ChunkData for Psem {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = Self::read_header(cx, chunk)?;
-        let emitters = read_pointer_list(cx, &mut c, "PSEM", false, |c| Emitter::read(cx, c))?;
+        let emitters = read_nullable_ptr_list(&mut c, Site::new("PSEM", "emitter"), |c| {
+            Emitter::read(cx, c)
+        })?;
         expect_zero_tail(cx, &c, chunk, "PSEM")?;
         Ok(Self { emitters })
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunkPSEM.SerializeChunk (UndertaleChunks.cs:2775-2785).
-        require_2023_2("PSEM", w.version())?;
+        require_2023_2(w.version(), "PSEM", REQUIRE_2023_2)?;
         w.align(4);
         w.write_u32(1);
-        write_object_list(w, &self.emitters, |w, e| e.write(w))
+        w.write_nullable_pointer_list(&self.emitters, |w, e| e.write(w))
     }
 
     /// `UndertaleChunkPSEM.UnserializeObjectCount` (UndertaleChunks.cs:2804-2821): after the
@@ -171,7 +152,7 @@ impl ChunkData for Psem {
         let mut c = Self::read_header(cx, chunk)?;
         check_psem_version(cx, &mut c, chunk)?;
         // Emitters have a static size, so the counting pass only reads the pointers.
-        probe_pointer_list_nulls(cx, &mut c)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
 }
 
@@ -413,9 +394,9 @@ impl Emitter {
     fn read(cx: &ParseCx, c: &mut Cursor) -> Result<Self> {
         let v = cx.version();
         let ctx = "PSEM";
-        let name = cx.opt_string(c.read_u32()?)?;
+        let name = cx.read_opt_string(c)?;
         let enabled = if v.is_at_least(2023, 6, 0, 0) {
-            Some(read_bool32(c, ctx)?)
+            Some(c.read_bool32(ctx)?)
         } else {
             None
         };
@@ -423,7 +404,7 @@ impl Emitter {
         let (emit_count, timing) = if v.is_at_least(2023, 8, 0, 0) {
             let emit_count = EmitCount::Amount(c.read_f32()?);
             let timing = EmitTiming {
-                emit_relative: read_bool32(c, ctx)?,
+                emit_relative: c.read_bool32(ctx)?,
                 delay_min: c.read_f32()?,
                 delay_max: c.read_f32()?,
                 delay_unit: TimeUnit(c.read_i32()?),
@@ -442,14 +423,14 @@ impl Emitter {
         let region_width = c.read_f32()?;
         let region_height = c.read_f32()?;
         let rotation = c.read_f32()?;
-        let sprite = read_resource_id(c, ctx)?;
+        let sprite = c.read_resource_id(ctx)?;
         let texture = ParticleTexture(c.read_i32()?);
         let frame_index = c.read_f32()?;
         let sprite_flags = if v.is_at_least(2023, 4, 0, 0) {
             Some(SpriteFlags {
-                animate: read_bool32(c, ctx)?,
-                stretch: read_bool32(c, ctx)?,
-                is_random: read_bool32(c, ctx)?,
+                animate: c.read_bool32(ctx)?,
+                stretch: c.read_bool32(ctx)?,
+                is_random: c.read_bool32(ctx)?,
             })
         } else {
             None
@@ -457,7 +438,7 @@ impl Emitter {
         let start_color = c.read_u32()?;
         let mid_color = c.read_u32()?;
         let end_color = c.read_u32()?;
-        let additive_blend = read_bool32(c, ctx)?;
+        let additive_blend = c.read_bool32(ctx)?;
         let lifetime_min = c.read_f32()?;
         let lifetime_max = c.read_f32()?;
         let scale_x = c.read_f32()?;
@@ -529,10 +510,10 @@ impl Emitter {
             orientation_max: c.read_f32()?,
             orientation_increase: c.read_f32()?,
             orientation_wiggle: c.read_f32()?,
-            orientation_relative: read_bool32(c, ctx)?,
-            spawn_on_death: read_resource_id(c, ctx)?,
+            orientation_relative: c.read_bool32(ctx)?,
+            spawn_on_death: c.read_resource_id(ctx)?,
             spawn_on_death_count: c.read_i32()?,
-            spawn_on_update: read_resource_id(c, ctx)?,
+            spawn_on_update: c.read_resource_id(ctx)?,
             spawn_on_update_count: c.read_i32()?,
         })
     }
@@ -543,19 +524,17 @@ impl Emitter {
         let ctx = "PSEM";
         w.write_opt_string(self.name);
         if let Some(e) = gated(
-            v.is_at_least(2023, 6, 0, 0),
             &self.enabled,
-            ctx,
-            "emitter enabled flag (2023.6+)",
+            v.is_at_least(2023, 6, 0, 0),
+            Site::new(ctx, "emitter enabled flag (2023.6+)"),
         )? {
             w.write_bool32(*e);
         }
         w.write_i32(self.mode.0);
         let timing = gated(
-            v.is_at_least(2023, 8, 0, 0),
             &self.timing,
-            ctx,
-            "emitter delay/interval (2023.8+)",
+            v.is_at_least(2023, 8, 0, 0),
+            Site::new(ctx, "emitter delay/interval (2023.8+)"),
         )?;
         match (timing, self.emit_count) {
             (Some(t), EmitCount::Amount(n)) => {
@@ -593,10 +572,9 @@ impl Emitter {
         w.write_i32(self.texture.0);
         w.write_f32(self.frame_index);
         if let Some(f) = gated(
-            v.is_at_least(2023, 4, 0, 0),
             &self.sprite_flags,
-            ctx,
-            "emitter sprite flags (2023.4+)",
+            v.is_at_least(2023, 4, 0, 0),
+            Site::new(ctx, "emitter sprite flags (2023.4+)"),
         )? {
             w.write_bool32(f.animate);
             w.write_bool32(f.stretch);

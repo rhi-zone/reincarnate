@@ -7,11 +7,14 @@
 //! (Models/UndertaleFilterEffect.cs:25-36).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::sond::layout;
 use crate::context::ParseCx;
 use crate::error::Result;
+use crate::layout::{expect_padding, pointer_table, read_gms2_list_header, require_gms2};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
+
+/// Where UndertaleModTool refuses FEDS outside GameMaker 2.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2593, :2606, :2622";
 
 /// A filter effect (`UndertaleFilterEffect`, Models/UndertaleFilterEffect.cs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,27 +39,27 @@ impl ChunkData for Feds {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        layout::read_gms2_list_header(cx, &mut c, chunk, "FEDS")?;
-        let pointers = layout::pointer_table(&mut c, chunk, "FEDS")?;
+        read_gms2_list_header(cx, &mut c, chunk, "FEDS", REQUIRE_GMS2)?;
+        let pointers = pointer_table(&mut c, chunk, "FEDS")?;
         let mut effects = Vec::with_capacity(pointers.len());
         for ptr in pointers {
             effects.push(match ptr {
                 None => None,
                 Some(p) => {
-                    layout::at_pointer(&c, p, "FEDS")?;
+                    c.expect_object_at(p, "FEDS")?;
                     Some(FilterEffect {
-                        name: cx.opt_string(c.read_u32()?)?,
-                        value: cx.opt_string(c.read_u32()?)?,
+                        name: cx.read_opt_string(&mut c)?,
+                        value: cx.read_opt_string(&mut c)?,
                     })
                 }
             });
         }
-        layout::finish(cx, &c, chunk, "FEDS")?;
+        expect_padding(cx, &c, chunk, "FEDS")?;
         Ok(Self { effects })
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        layout::require_gms2(w.version(), "FEDS")?;
+        require_gms2(w.version(), "FEDS", REQUIRE_GMS2)?;
         // UndertaleChunks.cs:2592-2602.
         w.align(4);
         w.write_u32(1);
@@ -77,8 +80,8 @@ impl ChunkData for Feds {
     /// has no version probe of its own.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let mut c = cx.cursor_at(chunk.start);
-        layout::read_gms2_list_header(cx, &mut c, chunk, "FEDS")?;
-        layout::scan_null_pointers(cx, &mut c)?;
+        read_gms2_list_header(cx, &mut c, chunk, "FEDS", REQUIRE_GMS2)?;
+        cx.scan_pointer_list(&mut c)?;
         Ok(())
     }
 }

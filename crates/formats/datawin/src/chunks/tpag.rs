@@ -9,16 +9,11 @@
 //!
 //! UndertaleModTool citations in this crate refer to commit
 //! f43e12c445c37d50dc6244caa12ccab232983f3f of UnderminersTeam/UndertaleModTool.
-//!
-//! This module also hosts the small helpers that every chunk of the graphics
-//! group (SPRT, BGND, TPAG, TXTR, TGIN, EMBI, FONT, SHDR) needs and that the
-//! shared infrastructure does not offer yet; see each helper's documentation.
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
-use crate::cursor::Cursor;
-use crate::error::{Error, Result};
-use crate::version::{Branch, RuntimeVersion};
+use crate::error::{Result, Site};
+use crate::layout::expect_zero_tail;
 use crate::writer::ChunkWriter;
 
 /// A texture page item: a rectangle on a texture page, and where it is drawn
@@ -83,14 +78,14 @@ impl ChunkData for Tpag {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
+        let pointers = c.read_nullable_pointer_list("TPAG")?;
         let mut items = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
                 items.push(None);
                 continue;
             };
-            expect_object_at(&c, ptr, "TPAG", i)?;
+            c.expect_object_at(ptr, Site::new("TPAG", "TPAG object").at(i))?;
             items.push(Some(TexturePageItem {
                 source_x: c.read_u16()?,
                 source_y: c.read_u16()?,
@@ -141,177 +136,6 @@ impl ChunkData for Tpag {
         // without visiting them (UndertaleLists.cs:633-646); only the pointer
         // array is inspected (count pass, UndertaleLists.cs:597-623).
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers shared by the graphics chunks (SPRT, BGND, TPAG, TXTR, TGIN, EMBI,
-// FONT, SHDR). They mirror UndertaleModTool primitives that the shared
-// infrastructure does not provide.
-// ---------------------------------------------------------------------------
-
-/// A parse error in `context`.
-pub(crate) fn parse_error(context: &'static str, message: String) -> Error {
-    Error::Parse { context, message }
-}
-
-/// Read a boolean stored as a 32-bit 0/1 word; any other value is an error
-/// (`UndertaleReader.ReadBoolean`, UndertaleIO.cs:366-375).
-pub(crate) fn read_bool32(c: &mut Cursor, context: &'static str) -> Result<bool> {
-    match c.read_u32()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        v => Err(parse_error(
-            context,
-            format!(
-                "invalid boolean value {v} at offset {:#x}",
-                c.position() - 4
-            ),
-        )),
-    }
-}
-
-/// The cursor must stand exactly where pointer `ptr` says object `index` of
-/// `chunk` starts. UndertaleModTool reads list objects in order and refuses
-/// ("Reading misaligned", UndertaleIO.cs:648-652) when the pointer disagrees.
-pub(crate) fn expect_object_at(
-    c: &Cursor,
-    ptr: u32,
-    chunk: &'static str,
-    index: usize,
-) -> Result<()> {
-    if c.position() == ptr as usize {
-        Ok(())
-    } else {
-        Err(parse_error(
-            "pointer list",
-            format!(
-                "{chunk} object {index} is at {ptr:#x} but the preceding data ends at {:#x}",
-                c.position()
-            ),
-        ))
-    }
-}
-
-/// Everything between the cursor and the end of the chunk must be zero bytes
-/// (the chunk-level alignment padding, UndertaleChunkTypes.cs:31-47); anything
-/// else is data this parser does not model.
-pub(crate) fn expect_zero_tail(
-    cx: &ParseCx,
-    c: &Cursor,
-    chunk: ChunkSlice,
-    name: &'static str,
-) -> Result<()> {
-    let at = c.position();
-    if at > chunk.end || chunk.end > cx.file().len() {
-        return Err(parse_error(
-            "chunk extent",
-            format!(
-                "{name} content ends at {at:#x}, past the chunk end {:#x}",
-                chunk.end
-            ),
-        ));
-    }
-    match cx.file()[at..chunk.end].iter().position(|&b| b != 0) {
-        None => Ok(()),
-        Some(i) => Err(parse_error(
-            "chunk extent",
-            format!(
-                "{name}: unmodelled non-zero byte {:#04x} at {:#x}, after the content that ends at {at:#x}",
-                cx.file()[at + i],
-                at + i
-            ),
-        )),
-    }
-}
-
-/// Skip zero bytes until `c` is at a multiple of `align`
-/// (`UndertaleReader.Align`, UndertaleIO.cs:745-754); a non-zero byte is an
-/// error ("Invalid alignment padding").
-pub(crate) fn skip_alignment(c: &mut Cursor, align: usize, context: &'static str) -> Result<()> {
-    while !c.position().is_multiple_of(align) {
-        let at = c.position();
-        if c.read_u8()? != 0 {
-            return Err(parse_error(
-                context,
-                format!("non-zero alignment padding byte at {at:#x}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// `UndertaleData.SetGMS2Version` (UndertaleData.cs:532-545): replace the
-/// runtime version unconditionally (callers guard with `is_at_least`, as
-/// UndertaleModTool does) and, when `lts` is given, the branch (`SetLTS`,
-/// UndertaleData.cs:551-555).
-pub(crate) fn set_gms2_version(
-    cx: &ParseCx,
-    (major, minor, release, build): (u32, u32, u32, u32),
-    lts: Option<bool>,
-) -> Result<()> {
-    // VerifyMajorGMS2Version (UndertaleData.cs:506-512).
-    if ![2, 2022, 2023, 2024, 2026].contains(&major) {
-        return Err(parse_error(
-            "version detection",
-            format!("attempted to set a version of GameMaker {major} with SetGMS2Version"),
-        ));
-    }
-    let mut v = cx.version();
-    v.runtime = RuntimeVersion::new(major, minor, release, build);
-    match lts {
-        Some(true) => v.branch = Branch::Lts2022,
-        Some(false) => v.branch = Branch::Post2022,
-        None => {}
-    }
-    cx.set_version(v);
-    Ok(())
-}
-
-/// The count-pass rule for pointer lists: a null pointer in a GMS2 file means
-/// the file is 2024.11 or newer (`UndertalePointerList.UnserializeChildObjectCount`,
-/// UndertaleLists.cs:600-612; the real pass has the same rule, :511-519). On a
-/// pre-GMS2 file UndertaleModTool only warns (:613-616) and keeps the null.
-pub(crate) fn note_null_pointers(cx: &ParseCx, pointers: &[Option<u32>]) -> Result<()> {
-    if pointers.iter().any(Option::is_none)
-        && cx.version().is_gms2()
-        && !cx.version().is_at_least(2024, 11, 0, 0)
-    {
-        set_gms2_version(cx, (2024, 11, 0, 0), None)?;
-    }
-    Ok(())
-}
-
-/// A pointer list's count and pointers (0 is `None`), refusing a count that
-/// cannot fit in the file instead of allocating for it.
-pub(crate) fn read_pointer_list(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<Option<u32>>> {
-    let count = checked_count(cx, c.read_u32()?, 4, "pointer list")?;
-    let mut pointers = Vec::with_capacity(count);
-    for _ in 0..count {
-        let p = c.read_u32()?;
-        pointers.push((p != 0).then_some(p));
-    }
-    Ok(pointers)
-}
-
-/// `u32` count to `usize` index space with a check against the file size, so a
-/// corrupt count fails instead of allocating.
-pub(crate) fn checked_count(
-    cx: &ParseCx,
-    count: u32,
-    element_min_bytes: usize,
-    context: &'static str,
-) -> Result<usize> {
-    let n = count as usize;
-    if n.saturating_mul(element_min_bytes) > cx.file().len() {
-        return Err(parse_error(
-            context,
-            format!(
-                "count {n} cannot fit in a file of {} bytes",
-                cx.file().len()
-            ),
-        ));
-    }
-    Ok(n)
 }

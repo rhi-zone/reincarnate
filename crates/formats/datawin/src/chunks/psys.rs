@@ -10,16 +10,17 @@
 //! ([`crate::chunks::psem::Psem`]).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::psem::require_2023_2;
-use crate::chunks::seqn::{
-    expect_zero_tail, gated, open_enum, parse_err, probe_pointer_list_nulls, read_align,
-    read_bool32, read_pointer_list, read_resource_id, write_count, write_object_list,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::Result;
+use crate::error::{Result, Site};
+use crate::layout::{
+    expect_version_1, expect_zero_tail, gated, open_enum, read_nullable_ptr_list, require_2023_2,
+};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
+
+/// Where UndertaleModTool refuses PSYS before 2023.2 (`InvalidOperationException`).
+const REQUIRE_2023_2: &str = "UndertaleChunks.cs:2830, :2842, :2856";
 
 /// Parsed PSYS chunk.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,19 +60,19 @@ pub struct ParticleSystem {
 
 impl ParticleSystem {
     fn read(cx: &ParseCx, c: &mut Cursor) -> Result<Self> {
-        let name = cx.opt_string(c.read_u32()?)?;
+        let name = cx.read_opt_string(c)?;
         let origin_x = c.read_i32()?;
         let origin_y = c.read_i32()?;
         let draw_order = DrawOrder(c.read_i32()?);
         let global_space_particles = if cx.version().is_at_least(2023, 8, 0, 0) {
-            Some(read_bool32(c, "PSYS")?)
+            Some(c.read_bool32("PSYS")?)
         } else {
             None
         };
         let count = c.read_u32()?;
         let mut emitters = Vec::new();
         for _ in 0..count {
-            emitters.push(read_resource_id(c, "PSYS")?);
+            emitters.push(c.read_resource_id("PSYS")?);
         }
         Ok(Self {
             name,
@@ -89,14 +90,13 @@ impl ParticleSystem {
         w.write_i32(self.origin_y);
         w.write_i32(self.draw_order.0);
         if let Some(g) = gated(
-            w.version().is_at_least(2023, 8, 0, 0),
             &self.global_space_particles,
-            "PSYS",
-            "global space particles flag (2023.8+)",
+            w.version().is_at_least(2023, 8, 0, 0),
+            Site::new("PSYS", "global space particles flag (2023.8+)"),
         )? {
             w.write_bool32(*g);
         }
-        write_count(w, self.emitters.len(), "PSYS")?;
+        w.write_count(self.emitters.len(), "PSYS")?;
         for e in &self.emitters {
             w.write_i32(*e);
         }
@@ -106,16 +106,10 @@ impl ParticleSystem {
 
 impl Psys {
     fn read_header<'f>(cx: &ParseCx<'f>, chunk: ChunkSlice) -> Result<Cursor<'f>> {
-        require_2023_2("PSYS", cx.version())?;
+        require_2023_2(cx.version(), "PSYS", REQUIRE_2023_2)?;
         let mut c = cx.cursor_at(chunk.start);
-        read_align(&mut c, 4, "PSYS")?;
-        let version = c.read_u32()?;
-        if version != 1 {
-            return Err(parse_err(
-                "PSYS",
-                format!("expected PSYS version 1, got {version} (UndertaleChunks.cs:2848)"),
-            ));
-        }
+        c.skip_zero_padding(4, "PSYS")?;
+        expect_version_1(&mut c, "PSYS", "UndertaleChunks.cs:2848")?;
         Ok(c)
     }
 }
@@ -125,18 +119,19 @@ impl ChunkData for Psys {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = Self::read_header(cx, chunk)?;
-        let systems =
-            read_pointer_list(cx, &mut c, "PSYS", false, |c| ParticleSystem::read(cx, c))?;
+        let systems = read_nullable_ptr_list(&mut c, Site::new("PSYS", "particle system"), |c| {
+            ParticleSystem::read(cx, c)
+        })?;
         expect_zero_tail(cx, &c, chunk, "PSYS")?;
         Ok(Self { systems })
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunkPSYS.SerializeChunk (UndertaleChunks.cs:2827-2837).
-        require_2023_2("PSYS", w.version())?;
+        require_2023_2(w.version(), "PSYS", REQUIRE_2023_2)?;
         w.align(4);
         w.write_u32(1);
-        write_object_list(w, &self.systems, |w, s| s.write(w))
+        w.write_nullable_pointer_list(&self.systems, |w, s| s.write(w))
     }
 
     /// The only probe that touches PSYS is the pointer list's counting pass, which raises
@@ -146,6 +141,6 @@ impl ChunkData for Psys {
     /// nothing in them probes the version.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let mut c = Self::read_header(cx, chunk)?;
-        probe_pointer_list_nulls(cx, &mut c)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
 }

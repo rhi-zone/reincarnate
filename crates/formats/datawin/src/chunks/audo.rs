@@ -10,9 +10,9 @@
 //! its exception are UndertaleLists.cs:474-483, :569-579).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::sond::layout;
 use crate::context::ParseCx;
-use crate::error::Result;
+use crate::error::{Result, Site};
+use crate::layout::{expect_padding, pointer_table, room_in_chunk};
 use crate::writer::ChunkWriter;
 
 /// One embedded audio file (`UndertaleEmbeddedAudio`). UMT's `Name` field is not
@@ -43,7 +43,7 @@ impl ChunkData for Audo {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = layout::pointer_table(&mut c, chunk, "AUDO")?;
+        let pointers = pointer_table(&mut c, chunk, "AUDO")?;
         let count = pointers.len();
         let mut entries = Vec::with_capacity(count);
         for (j, ptr) in pointers.into_iter().enumerate() {
@@ -51,16 +51,16 @@ impl ChunkData for Audo {
                 entries.push(None);
                 continue;
             };
-            layout::at_pointer(&c, p, "AUDO")?;
+            c.expect_object_at(p, "AUDO")?;
             let len = c.read_u32()? as usize;
-            layout::room(&c, chunk, len, 1, "AUDO")?;
+            room_in_chunk(&c, chunk, len, 1, "AUDO")?;
             let data = c.read_bytes(len)?.to_vec();
             if j != count - 1 {
-                layout::zero_padding(&mut c, 4, "AUDO")?;
+                c.skip_zero_padding(4, "AUDO")?;
             }
             entries.push(Some(AudioEntry { data }));
         }
-        layout::finish(cx, &c, chunk, "AUDO")?;
+        expect_padding(cx, &c, chunk, "AUDO")?;
         Ok(Self { entries })
     }
 
@@ -69,11 +69,7 @@ impl ChunkData for Audo {
         w.write_pointer_list(count, |w, j| match &self.entries[j] {
             None => Ok(false),
             Some(e) => {
-                let len = u32::try_from(e.data.len()).map_err(|_| crate::Error::Parse {
-                    context: "AUDO",
-                    message: "audio length does not fit in u32".into(),
-                })?;
-                w.write_u32(len);
+                w.write_count(e.data.len(), Site::new("AUDO", "audio data"))?;
                 w.write_bytes(&e.data);
                 if j != count - 1 {
                     w.align(4);
@@ -88,7 +84,7 @@ impl ChunkData for Audo {
     /// slot. UMT runs it in the real pass: AUDO's `UnserializeObjectCount`
     /// (UndertaleChunks.cs:2236-2240) only reads the count and does not scan.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
-        layout::scan_null_pointers(cx, &mut cx.cursor_at(chunk.start))?;
+        cx.scan_pointer_list(&mut cx.cursor_at(chunk.start))?;
         Ok(())
     }
 }

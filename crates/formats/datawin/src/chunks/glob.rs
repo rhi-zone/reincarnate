@@ -6,11 +6,10 @@
 //! shape and element type ([`crate::chunks::gmen`]).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_padding};
-use crate::chunks::gen8::{id_refs_removed_object, note_removed_object};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Result, Site};
+use crate::layout::{expect_padding, read_simple_list};
 use crate::writer::ChunkWriter;
 
 /// A global initialisation entry (`UndertaleGlobalInit`,
@@ -25,47 +24,22 @@ pub struct GlobalInit {
     pub code_id: i32,
 }
 
+/// The site of a code id in GLOB and GMEN.
+const CODE_ID: Site = Site::new("GLOB/GMEN", "code");
+
 /// Read a simple list of [`GlobalInit`] (`count`, then one id each), as GLOB and
 /// GMEN both do.
 pub(crate) fn read_global_inits(c: &mut Cursor) -> Result<Vec<GlobalInit>> {
-    let count = c.read_u32()?;
-    let mut inits = Vec::new();
-    for _ in 0..count {
-        let id = c.read_i32()?;
-        if id < -1 {
-            return Err(Error::Parse {
-                context: "GLOB/GMEN",
-                message: format!(
-                    "invalid code resource id {id} (UndertaleResourceById.UnserializeById, \
-                     UndertaleIO.cs:103-109)"
-                ),
-            });
-        }
-        inits.push(GlobalInit { code_id: id });
-    }
-    Ok(inits)
+    read_simple_list(c, 4, Site::new("GLOB/GMEN", "global init list"), |c| {
+        Ok(GlobalInit {
+            code_id: c.read_resource_id(CODE_ID)?,
+        })
+    })
 }
 
 /// Write a simple list of [`GlobalInit`].
 pub(crate) fn write_global_inits(w: &mut ChunkWriter, inits: &[GlobalInit]) -> Result<()> {
-    let count = u32::try_from(inits.len()).map_err(|_| Error::Parse {
-        context: "GLOB/GMEN",
-        message: "entry count does not fit in u32".into(),
-    })?;
-    w.write_u32(count);
-    for init in inits {
-        if init.code_id < -1 {
-            return Err(Error::Parse {
-                context: "GLOB/GMEN",
-                message: format!(
-                    "invalid code resource id {} (UndertaleIO.cs:103-109)",
-                    init.code_id
-                ),
-            });
-        }
-        w.write_i32(init.code_id);
-    }
-    Ok(())
+    w.write_simple_list(inits, |w, init| w.write_resource_id(init.code_id, CODE_ID))
 }
 
 /// The probe of GLOB and GMEN: an entry that references a removed CODE slot
@@ -73,9 +47,7 @@ pub(crate) fn write_global_inits(w: &mut ChunkWriter, inits: &[GlobalInit]) -> R
 /// `UndertaleIO.cs:126-140`; real pass).
 pub(crate) fn probe_global_inits(cx: &ParseCx, inits: &[GlobalInit]) -> Result<()> {
     for init in inits {
-        if id_refs_removed_object(cx, b"CODE", init.code_id)? {
-            note_removed_object(cx);
-        }
+        cx.check_reference_to_removed(b"CODE", init.code_id)?;
     }
     Ok(())
 }
@@ -91,7 +63,7 @@ impl ChunkData for Glob {
     const MAGIC: [u8; 4] = *b"GLOB";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         let inits = read_global_inits(&mut c)?;
         expect_padding(cx, &c, chunk, "GLOB")?;
         Ok(Self { inits })

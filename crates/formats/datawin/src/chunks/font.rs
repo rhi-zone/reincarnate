@@ -18,13 +18,10 @@
 //! (`u16` count, then 4 bytes each, :214-251).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_bool32, read_pointer_list, set_gms2_version, skip_alignment,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, parse_err};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -61,7 +58,7 @@ impl FontSize {
         };
         let is_float = matches!(self, Self::Float(_));
         if (word & 0x8000_0000 != 0) != is_float {
-            return Err(parse_error(
+            return Err(parse_err(
                 "FONT",
                 format!("font size {self:?} is not representable: bit 31 of the word {word:#x} marks a float (UndertaleFont.cs:332)"),
             ));
@@ -216,11 +213,11 @@ fn read_glyph(c: &mut Cursor, l: &Layout) -> Result<Glyph> {
 }
 
 fn read_font(cx: &ParseCx, c: &mut Cursor, l: &Layout) -> Result<FontEntry> {
-    let name = cx.string(c.read_u32()?)?;
-    let display_name = cx.string(c.read_u32()?)?;
+    let name = cx.read_string(c)?;
+    let display_name = cx.read_string(c)?;
     let size = FontSize::from_word(c.read_u32()?);
-    let bold = read_bool32(c, "FONT")?;
-    let italic = read_bool32(c, "FONT")?;
+    let bold = c.read_bool32("FONT")?;
+    let italic = c.read_bool32("FONT")?;
     let range_start = c.read_u16()?;
     let charset = c.read_u8()?;
     let antialias = c.read_u8()?;
@@ -248,7 +245,7 @@ fn read_font(cx: &ParseCx, c: &mut Cursor, l: &Layout) -> Result<FontEntry> {
     } else {
         None
     };
-    let glyph_count = checked_count(cx, c.read_u32()?, 4, "FONT")?;
+    let glyph_count = c.read_count(4, "FONT")?;
     let mut glyph_pointers = Vec::with_capacity(glyph_count);
     for _ in 0..glyph_count {
         let p = c.read_u32()?;
@@ -267,11 +264,11 @@ fn read_font(cx: &ParseCx, c: &mut Cursor, l: &Layout) -> Result<FontEntry> {
     }
     let mut glyphs = Vec::with_capacity(glyph_count);
     for (i, p) in glyph_pointers.into_iter().enumerate() {
-        expect_object_at(c, p, "FONT glyph", i)?;
+        c.expect_object_at(p, Site::new("FONT", "FONT glyph object").at(i))?;
         glyphs.push(read_glyph(c, l)?);
     }
     if l.align_after_font {
-        skip_alignment(c, 4, "FONT")?;
+        c.skip_zero_padding(4, "FONT")?;
     }
     Ok(FontEntry {
         name,
@@ -300,14 +297,14 @@ impl ChunkData for Font {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let l = Layout::of(cx.version());
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
+        let pointers = c.read_nullable_pointer_list("FONT")?;
         let mut fonts = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
                 fonts.push(None);
                 continue;
             };
-            expect_object_at(&c, ptr, "FONT", i)?;
+            c.expect_object_at(ptr, Site::new("FONT", "FONT object").at(i))?;
             fonts.push(Some(read_font(cx, &mut c, &l)?));
         }
         let padding = if l.chunk_padding {
@@ -342,9 +339,9 @@ impl ChunkData for Font {
             (Some(p), true) => w.write_bytes(&p[..]),
             (None, false) => {}
             (Some(_), false) => {
-                return Err(parse_error(
+                return Err(parse_err(
                     "FONT",
-                    "chunk padding does not exist from 2024.14 (UndertaleChunks.cs:1215)".into(),
+                    "chunk padding does not exist from 2024.14 (UndertaleChunks.cs:1215)",
                 ))
             }
         }
@@ -368,7 +365,7 @@ impl ChunkData for Font {
         check_for_2023_6_and_2024_11(cx, chunk)?;
         check_for_2024_14(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
 }
 
@@ -377,7 +374,7 @@ fn write_font(w: &mut ChunkWriter, f: &FontEntry, l: &Layout, index: usize) -> R
         if has == wanted {
             Ok(())
         } else {
-            Err(parse_error(
+            Err(parse_err(
                 "FONT",
                 format!(
                     "font {index}: {what} must be {} at this version (UndertaleFont.cs:310-317)",
@@ -418,9 +415,7 @@ fn write_font(w: &mut ChunkWriter, f: &FontEntry, l: &Layout, index: usize) -> R
     if let Some(v) = f.line_height {
         w.write_u32(v);
     }
-    let glyph_count = u32::try_from(f.glyphs.len())
-        .map_err(|_| parse_error("FONT", "glyph count does not fit in u32".into()))?;
-    w.write_u32(glyph_count);
+    w.write_count(f.glyphs.len(), Site::new("FONT", "glyphs"))?;
     let slots = w.reserve_slots(f.glyphs.len());
     for (i, g) in f.glyphs.iter().enumerate() {
         w.patch_slot_here(slots, i)?;
@@ -432,7 +427,7 @@ fn write_font(w: &mut ChunkWriter, f: &FontEntry, l: &Layout, index: usize) -> R
         w.write_i16(g.shift);
         w.write_i16(g.offset);
         if g.unknown_always_zero.is_some() != l.glyph_unknown {
-            return Err(parse_error(
+            return Err(parse_err(
                 "FONT",
                 format!("font {index} glyph {i}: UnknownAlwaysZero must be present exactly from 2024.11 (UndertaleFont.cs:181)"),
             ));
@@ -441,7 +436,7 @@ fn write_font(w: &mut ChunkWriter, f: &FontEntry, l: &Layout, index: usize) -> R
             w.write_i16(v);
         }
         let n = u16::try_from(g.kerning.len())
-            .map_err(|_| parse_error("FONT", "kerning count does not fit in u16".into()))?;
+            .map_err(|_| parse_err("FONT", "kerning count does not fit in u16"))?;
         // `UndertaleSimpleListShort.Serialize` writes `(ushort)count`
         // (UndertaleLists.cs:304-309); only `Add` enforces a maximum (:290-294).
         w.write_u16(n);
@@ -486,10 +481,7 @@ fn check_for_2022_2(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
                 for _ in 0..glyphs_length {
                     let p = c.read_u32()?;
                     if p == 0 {
-                        return Err(parse_error(
-                            "FONT",
-                            "one of the glyph pointers is null?".into(),
-                        ));
+                        return Err(parse_err("FONT", "one of the glyph pointers is null?"));
                     }
                     glyph_pointers.push(p);
                 }
@@ -506,7 +498,7 @@ fn check_for_2022_2(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         }
     }
     if is_2022_2 {
-        set_gms2_version(cx, (2022, 2, 0, 0), None)?;
+        cx.set_gms2_version(2022, 2, 0, 0)?;
     }
     Ok(())
 }
@@ -563,10 +555,7 @@ fn check_for_2023_6_and_2024_11(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         for _ in 0..glyphs_length {
             let p = c.read_u32()?;
             if p == 0 {
-                return Err(parse_error(
-                    "FONT",
-                    "one of the glyph pointers is null?".into(),
-                ));
+                return Err(parse_err("FONT", "one of the glyph pointers is null?"));
             }
             glyph_pointers.push(p);
         }
@@ -602,12 +591,11 @@ fn check_for_2023_6_and_2024_11(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
                             // `SubmitWarning` of an important warning, which
                             // UndertaleModTool turns into an error without a
                             // handler (UndertaleIO.cs:231-237).
-                            return Err(parse_error(
+                            return Err(parse_err(
                                 "FONT",
                                 "there appears to be more/less values than UnknownAlwaysZero \
                                  before the kerning list in a glyph - potential data loss \
-                                 (UndertaleChunks.cs:1126-1127)"
-                                    .into(),
+                                 (UndertaleChunks.cs:1126-1127)",
                             ));
                         }
                         is_2024_11 = true;
@@ -624,9 +612,9 @@ fn check_for_2023_6_and_2024_11(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     }
 
     if is_2024_11 {
-        set_gms2_version(cx, (2024, 11, 0, 0), None)?;
+        cx.set_gms2_version(2024, 11, 0, 0)?;
     } else if is_2023_6 && !cx.version().is_at_least(2023, 6, 0, 0) {
-        set_gms2_version(cx, (2023, 6, 0, 0), None)?;
+        cx.set_gms2_version(2023, 6, 0, 0)?;
     }
     Ok(())
 }
@@ -658,9 +646,8 @@ fn check_for_2024_14(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         // is evaluated on a uint in C#; zero glyphs reads far beyond the file.
         let skip = (u64::from(glyph_count.wrapping_sub(1))) * 4;
         c2.skip(
-            usize::try_from(skip).map_err(|_| {
-                parse_error("FONT", "glyph pointer list offset does not fit".into())
-            })?,
+            usize::try_from(skip)
+                .map_err(|_| parse_err("FONT", "glyph pointer list offset does not fit"))?,
         )?;
         let last_glyph = c2.read_u32()?;
         let mut c3 = cx.cursor_at(last_glyph as usize + 16);
@@ -672,7 +659,7 @@ fn check_for_2024_14(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     // Check for the final chunk padding being missing.
     if c.position() + 512 > chunk_end_pos {
         // No padding can fit, so this is 2024.14.
-        set_gms2_version(cx, (2024, 14, 0, 0), None)?;
+        cx.set_gms2_version(2024, 14, 0, 0)?;
     }
     Ok(())
 }

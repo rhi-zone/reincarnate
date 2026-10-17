@@ -10,10 +10,10 @@
 use bitflags::bitflags;
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_padding};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::layout::expect_padding;
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -247,25 +247,11 @@ const LEGACY_ORDER: [LegacyField; 35] = [
     LegacyField::Flag(OptionsFlags::CREATION_EVENT_ORDER),
 ];
 
-fn read_bool32(c: &mut Cursor) -> Result<bool> {
-    match c.read_u32()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        v => Err(Error::Parse {
-            context: "OPTN",
-            message: format!(
-                "boolean field is {v}, not 0 or 1 (UndertaleReader.ReadBoolean, \
-                 UndertaleIO.cs:366-375)"
-            ),
-        }),
-    }
-}
-
 impl ChunkData for Optn {
     const MAGIC: [u8; 4] = *b"OPTN";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         let mut value = Self {
             format: OptnFormat::Legacy,
             info: OptionsFlags::empty(),
@@ -308,7 +294,7 @@ impl ChunkData for Optn {
             for field in &LEGACY_ORDER {
                 match *field {
                     LegacyField::Flag(f) => {
-                        if read_bool32(&mut c)? {
+                        if c.read_bool32("OPTN")? {
                             value.info |= f;
                         }
                     }
@@ -328,8 +314,8 @@ impl ChunkData for Optn {
         }
         let count = c.read_u32()?;
         for _ in 0..count {
-            let name = cx.string(c.read_u32()?)?;
-            let value_ref = cx.string(c.read_u32()?)?;
+            let name = cx.read_string(&mut c)?;
+            let value_ref = cx.read_string(&mut c)?;
             value.constants.push(OptionConstant {
                 name,
                 value: value_ref,
@@ -390,11 +376,7 @@ impl ChunkData for Optn {
                 }
             }
         }
-        let count = u32::try_from(self.constants.len()).map_err(|_| Error::Parse {
-            context: "OPTN",
-            message: "constant count does not fit in u32".into(),
-        })?;
-        w.write_u32(count);
+        w.write_count(self.constants.len(), "OPTN")?;
         for k in &self.constants {
             w.write_string(k.name);
             w.write_string(k.value);

@@ -6,13 +6,12 @@
 //! `u32` count, one `u32` pointer per slot, then the objects back to back in slot
 //! order. A zero pointer is a removed object (2024.11+) and has no object.
 //! `UndertaleSound` is Models/UndertaleSound.cs.
-//!
-//! This module also holds the pointer-list helpers shared by the other chunks of
-//! this group (AUDO, PATH, TMLN, ACRV, FEDS), see [`layout`].
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::cursor::check_resource_id;
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, pointer_table};
 use crate::string_table::StringRef;
 use crate::version::FormatVersion;
 use crate::writer::ChunkWriter;
@@ -82,23 +81,23 @@ impl SoundEntry {
     }
 
     fn parse(cx: &ParseCx, c: &mut crate::cursor::Cursor, v: FormatVersion) -> Result<Self> {
-        let name = cx.opt_string(c.read_u32()?)?;
+        let name = cx.read_opt_string(c)?;
         let flags = c.read_u32()?;
-        let type_name = cx.opt_string(c.read_u32()?)?;
-        let file_name = cx.opt_string(c.read_u32()?)?;
+        let type_name = cx.read_opt_string(c)?;
+        let file_name = cx.read_opt_string(c)?;
         let effects = c.read_u32()?;
         let volume = c.read_f32()?;
         let pitch = c.read_f32()?;
         let group = if Self::stores_group_id(flags, v) {
-            SoundGroup::AudioGroup(layout::resource_id(c.read_i32()?, "SOND audio group")?)
+            SoundGroup::AudioGroup(c.read_resource_id(Site::new("SOND", "audio group"))?)
         } else {
-            SoundGroup::Preload(layout::bool32(c, "SOND preload")?)
+            SoundGroup::Preload(c.read_bool32(Site::new("SOND", "preload"))?)
         };
         let audio_id = c.read_i32()?;
         if group_is_builtin(group, v) {
             // Read through `UndertaleResourceById`, which refuses ids below -1
             // (UndertaleIO.cs:103-109); other groups read a raw Int32.
-            layout::resource_id(audio_id, "SOND audio file")?;
+            check_resource_id(audio_id, Site::new("SOND", "audio file"))?;
         }
         let audio_length = if v.is_at_least(2024, 6, 0, 0) {
             Some(c.read_f32()?)
@@ -175,7 +174,7 @@ impl SoundEntry {
 /// (Models/UndertaleSound.cs:213-220).
 fn group_is_builtin(group: SoundGroup, v: FormatVersion) -> bool {
     match group {
-        SoundGroup::AudioGroup(id) => id == layout::builtin_sound_group_id(v),
+        SoundGroup::AudioGroup(id) => id == v.builtin_sound_group_id(),
         SoundGroup::Preload(_) => true,
     }
 }
@@ -194,18 +193,18 @@ impl ChunkData for Sond {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let v = cx.version();
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = layout::pointer_table(&mut c, chunk, "SOND")?;
+        let pointers = pointer_table(&mut c, chunk, "SOND")?;
         let mut sounds = Vec::with_capacity(pointers.len());
         for ptr in pointers {
             sounds.push(match ptr {
                 None => None,
                 Some(p) => {
-                    layout::at_pointer(&c, p, "SOND")?;
+                    c.expect_object_at(p, "SOND")?;
                     Some(SoundEntry::parse(cx, &mut c, v)?)
                 }
             });
         }
-        layout::finish(cx, &c, chunk, "SOND")?;
+        expect_padding(cx, &c, chunk, "SOND")?;
         Ok(Self { sounds })
     }
 
@@ -230,7 +229,7 @@ impl ChunkData for Sond {
     ///    only raises the version to 2024.11 and is placed here in file order.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         check_for_2024_6(cx, chunk)?;
-        let pointers = layout::scan_null_pointers(cx, &mut cx.cursor_at(chunk.start))?;
+        let pointers = cx.scan_pointer_list(&mut cx.cursor_at(chunk.start))?;
         let v = cx.version();
         for p in pointers {
             // Field offsets are fixed: name, flags, type, file, effects, volume, pitch
@@ -242,13 +241,13 @@ impl ChunkData for Sond {
             let group = c.read_i32()?;
             let audio = c.read_i32()?;
             let builtin = if SoundEntry::stores_group_id(flags, v) {
-                layout::check_reference_to_removed(cx, b"AGRP", group)?;
-                group == layout::builtin_sound_group_id(v)
+                cx.check_reference_to_removed(b"AGRP", group)?;
+                group == v.builtin_sound_group_id()
             } else {
                 true
             };
             if builtin {
-                layout::check_reference_to_removed(cx, b"AUDO", audio)?;
+                cx.check_reference_to_removed(b"AUDO", audio)?;
             }
         }
         Ok(())
@@ -263,7 +262,7 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     }
     let mut c = cx.cursor_at(chunk.start);
     let possible_sound_count = c.read_u32()?;
-    layout::room_in_file(&c, possible_sound_count as usize, 4, "SOND")?;
+    c.check_room(possible_sound_count as usize, 4, "SOND")?;
     let mut ptrs = Vec::new();
     for _ in 0..possible_sound_count {
         let p = c.read_u32()?;
@@ -276,7 +275,7 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         // sound's start, then this is 2024.6 (UndertaleChunks.cs:430-437). The C#
         // arithmetic is unchecked `uint`.
         if ptrs[0].wrapping_add(4 * 9) == ptrs[1].wrapping_sub(4) {
-            layout::raise_version(cx, 2024, 6, 0, 0);
+            cx.set_gms2_version(2024, 6, 0, 0)?;
         }
     } else if ptrs.len() == 1 {
         // A nonzero value where the end-of-sound padding would be means 2024.6
@@ -291,285 +290,8 @@ fn check_for_2024_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         }
         let mut c = cx.cursor_at(at as usize);
         if c.read_u32()? != 0 {
-            layout::raise_version(cx, 2024, 6, 0, 0);
+            cx.set_gms2_version(2024, 6, 0, 0)?;
         }
     }
     Ok(())
-}
-
-/// Helpers for the pointer-list based chunks of this group (SOND, AUDO, PATH,
-/// TMLN, ACRV, FEDS). They mirror the reader rules of `UndertalePointerList`
-/// (UndertaleLists.cs:493-585) with one deliberate difference: UMT tolerates
-/// misplaced objects and gap bytes (it skips forward or re-aligns with a
-/// warning); this crate requires that the file is laid out exactly as UMT's
-/// writer would lay it out, because anything else has no field to live in.
-pub(crate) mod layout {
-    use crate::chunk::ChunkSlice;
-    use crate::context::ParseCx;
-    use crate::cursor::Cursor;
-    use crate::error::{Error, Result};
-    use crate::version::{FormatVersion, RuntimeVersion};
-
-    pub fn fail(context: &'static str, message: String) -> Error {
-        Error::Parse { context, message }
-    }
-
-    /// `SetGMS2Version(major, minor, release, build)` without a branch change
-    /// (UndertaleData.cs:529-545).
-    pub fn raise_version(cx: &ParseCx, major: u32, minor: u32, release: u32, build: u32) {
-        cx.set_version(FormatVersion {
-            runtime: RuntimeVersion::new(major, minor, release, build),
-            ..cx.version()
-        });
-    }
-
-    /// Require `count * each` more bytes before the end of the file.
-    pub fn room_in_file(c: &Cursor, count: usize, each: usize, what: &'static str) -> Result<()> {
-        match count.checked_mul(each) {
-            Some(n) if n <= c.remaining() => Ok(()),
-            _ => Err(fail(
-                what,
-                format!(
-                    "{count} entries of {each} bytes do not fit in the {} bytes left in the file",
-                    c.remaining()
-                ),
-            )),
-        }
-    }
-
-    /// Require `count * each` more bytes before the end of the chunk.
-    pub fn room(
-        c: &Cursor,
-        chunk: ChunkSlice,
-        count: usize,
-        each: usize,
-        what: &'static str,
-    ) -> Result<()> {
-        let left = chunk.end.saturating_sub(c.position());
-        match count.checked_mul(each) {
-            Some(n) if n <= left => Ok(()),
-            _ => Err(fail(
-                what,
-                format!("{count} entries of {each} bytes do not fit in the {left} bytes left in the chunk"),
-            )),
-        }
-    }
-
-    /// Read the pointer table at the cursor: `u32` count, then one `u32` per
-    /// slot, 0 meaning a removed object (UndertaleLists.cs:493-520).
-    pub fn pointer_table(
-        c: &mut Cursor,
-        chunk: ChunkSlice,
-        what: &'static str,
-    ) -> Result<Vec<Option<u32>>> {
-        if chunk.end.saturating_sub(c.position()) < 4 {
-            return Err(fail(
-                what,
-                "the chunk is too short to hold a list count".into(),
-            ));
-        }
-        let count = c.read_u32()? as usize;
-        room(c, chunk, count, 4, what)?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(match c.read_u32()? {
-                0 => None,
-                p => Some(p),
-            });
-        }
-        Ok(out)
-    }
-
-    /// The next object must start where its pointer says.
-    pub fn at_pointer(c: &Cursor, ptr: u32, what: &'static str) -> Result<()> {
-        if c.position() != ptr as usize {
-            return Err(fail(
-                what,
-                format!(
-                    "object pointer {ptr:#x} but the objects are laid out back to back and the \
-                     next one starts at {:#x}",
-                    c.position()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// The end of the chunk content. Anything after `c` must be the zero
-    /// padding that aligns the next chunk (at most 15 bytes, only in formats
-    /// that pad chunks, `UndertaleChunkTypes.cs:31-47`).
-    pub fn finish(cx: &ParseCx, c: &Cursor, chunk: ChunkSlice, what: &'static str) -> Result<()> {
-        if c.position() > chunk.end {
-            return Err(fail(
-                what,
-                format!(
-                    "content ends at {:#x}, past the chunk end {:#x}",
-                    c.position(),
-                    chunk.end
-                ),
-            ));
-        }
-        let tail = &cx.file()[c.position()..chunk.end];
-        if tail.is_empty() {
-            return Ok(());
-        }
-        if !cx.version().pads_chunks() {
-            return Err(fail(
-                what,
-                format!(
-                    "{} bytes follow the content in a format without chunk padding",
-                    tail.len()
-                ),
-            ));
-        }
-        if tail.len() >= 16 || tail.iter().any(|&b| b != 0) {
-            return Err(fail(
-                what,
-                format!(
-                    "{} bytes follow the content and are not chunk alignment padding",
-                    tail.len()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Consume zero bytes until the absolute position is a multiple of `n`;
-    /// anything else is an error (UndertaleEmbeddedAudio.cs:46-50, UndertaleIO.cs:743-752).
-    pub fn zero_padding(c: &mut Cursor, n: usize, what: &'static str) -> Result<()> {
-        while !c.position().is_multiple_of(n) {
-            if c.read_u8()? != 0 {
-                return Err(fail(what, "non-zero byte in alignment padding".into()));
-            }
-        }
-        Ok(())
-    }
-
-    /// A resource id as `UndertaleResourceById.UnserializeById` accepts it
-    /// (UndertaleIO.cs:103-109): -1 or an index.
-    pub fn resource_id(id: i32, what: &'static str) -> Result<i32> {
-        if id < -1 {
-            return Err(fail(what, format!("Invalid value for resource ID: {id}")));
-        }
-        Ok(id)
-    }
-
-    /// `UndertaleReader.ReadBoolean` (UndertaleIO.cs:366-375): `u32` 0 or 1.
-    pub fn bool32(c: &mut Cursor, what: &'static str) -> Result<bool> {
-        match c.read_u32()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            v => Err(fail(what, format!("Invalid boolean value: {v}"))),
-        }
-    }
-
-    /// The scan at the head of `UndertalePointerList.UnserializeChildObjectCount`
-    /// (UndertaleLists.cs:597-632): read the count and the pointers; each null
-    /// pointer in a GMS2 file below 2024.11 raises the version to 2024.11. Returns
-    /// the non-null pointers. The cursor is left after the pointer table.
-    pub fn scan_null_pointers(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<u32>> {
-        let count = c.read_u32()? as usize;
-        room_in_file(c, count, 4, "pointer list")?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            match c.read_u32()? {
-                0 => {
-                    let v = cx.version();
-                    if v.is_gms2() && !v.is_at_least(2024, 11, 0, 0) {
-                        raise_version(cx, 2024, 11, 0, 0);
-                    }
-                }
-                p => out.push(p),
-            }
-        }
-        Ok(out)
-    }
-
-    /// The check of `UndertaleResourceById.PostUnserialize` (UndertaleIO.cs:111-139)
-    /// for a reference to id `id` into the list chunk `magic`: a reference to a
-    /// removed (null) slot raises a GMS2 file to 2024.11, with the empty-AGRP
-    /// special case at :116-120.
-    pub fn check_reference_to_removed(cx: &ParseCx, magic: &[u8; 4], id: i32) -> Result<()> {
-        // `FindListChunk` is null when the file has no such chunk.
-        let Some(slice) = cx.chunk(magic) else {
-            return Ok(());
-        };
-        let count = if slice.len() < 4 {
-            0
-        } else {
-            cx.cursor_at(slice.start).read_u32()? as usize
-        };
-        if magic == b"AGRP" && count == 0 && id == builtin_sound_group_id(cx.version()) {
-            return Ok(());
-        }
-        let Ok(index) = usize::try_from(id) else {
-            return Ok(());
-        };
-        if index >= count {
-            // UMT submits a warning and leaves the reference unresolved.
-            return Ok(());
-        }
-        let mut c = cx.cursor_at(slice.start + 4 + 4 * index);
-        if c.read_u32()? == 0 {
-            let v = cx.version();
-            if v.is_gms2() && !v.is_at_least(2024, 11, 0, 0) {
-                raise_version(cx, 2024, 11, 0, 0);
-            }
-        }
-        Ok(())
-    }
-
-    /// The header of the "GMS2.3+ only" list chunks (ACRV, FEDS): zero padding to a
-    /// 4-byte boundary, then the `u32` version 1 (ACRV: UndertaleChunks.cs:2438-2455,
-    /// FEDS: :2605-2619). `what` names the chunk.
-    pub fn read_gms2_list_header(
-        cx: &ParseCx,
-        c: &mut Cursor,
-        chunk: ChunkSlice,
-        what: &'static str,
-    ) -> Result<()> {
-        require_gms2(cx.version(), what)?;
-        zero_padding(c, 4, what)?;
-        if chunk.end.saturating_sub(c.position()) < 4 {
-            return Err(fail(
-                what,
-                "the chunk is too short to hold its version".into(),
-            ));
-        }
-        let version = c.read_u32()?;
-        if version != 1 {
-            return Err(fail(
-                what,
-                format!("Expected {what} version 1, got {version}"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// ACRV and FEDS throw `InvalidOperationException` unless the file is GameMaker 2
-    /// (UndertaleChunks.cs:2426, :2439, :2458; :2593, :2606, :2622).
-    pub fn require_gms2(v: FormatVersion, what: &'static str) -> Result<()> {
-        if !v.is_gms2() {
-            return Err(Error::Unsupported {
-                chunk: what,
-                message: "UndertaleModTool refuses this chunk in a file that is not GameMaker 2"
-                    .into(),
-            });
-        }
-        Ok(())
-    }
-
-    /// `UndertaleData.GetBuiltinSoundGroupID` (UndertaleData.cs:625-630): the id of
-    /// the audio group embedded in the data file, 0 from GMS 1.0.1250 (or the
-    /// 1.0.161 beta before 1.0.1000) on and for GMS2, 1 before. This is
-    /// `TestGMS1Version(1250, 161, allowGMS2: true)`, UndertaleData.cs:500-503.
-    pub fn builtin_sound_group_id(v: FormatVersion) -> i32 {
-        if v.is_at_least(1, 0, 0, 1250)
-            || (v.is_at_least(1, 0, 0, 161) && !v.is_at_least(1, 0, 0, 1000))
-        {
-            0
-        } else {
-            1
-        }
-    }
 }

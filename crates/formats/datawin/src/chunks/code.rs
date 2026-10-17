@@ -108,7 +108,7 @@ use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
 use crate::error::{Error, Result};
 use crate::string_table::StringRef;
-use crate::version::{FormatVersion, RuntimeVersion};
+use crate::version::FormatVersion;
 use crate::writer::ChunkWriter;
 
 /// Size of a bytecode 15+ entry header (UndertaleCode.cs:1619-1624).
@@ -605,9 +605,7 @@ impl ChunkData for Code {
             let p = c.read_u32()?;
             if p == 0 {
                 // UndertaleLists.cs:599-621 (count pass).
-                if cx.version().is_gms2() && !cx.version().is_at_least(2024, 11, 0, 0) {
-                    set_gms2_version(cx, 2024, 11, 0, 0);
-                }
+                cx.note_removed_object()?;
                 continue;
             }
             ptrs.push(p as usize);
@@ -940,14 +938,6 @@ fn scan_instructions(cx: &ParseCx, addr: usize, length: u32, bc14: bool, pass: P
     Ok(())
 }
 
-fn set_gms2_version(cx: &ParseCx, major: u32, minor: u32, release: u32, build: u32) {
-    // UndertaleData.SetGMS2Version without `isLTS` (UndertaleData.cs:532-545): replaces the
-    // runtime version and leaves the branch alone.
-    let mut v = cx.version();
-    v.runtime = RuntimeVersion::new(major, minor, release, build);
-    cx.set_version(v);
-}
-
 fn probe(cx: &ParseCx, ins: &Instruction, pass: Pass) -> Result<()> {
     let b2 = ((ins.word >> 16) & 0xFF) as u8;
     match pass {
@@ -955,7 +945,7 @@ fn probe(cx: &ParseCx, ins: &Instruction, pass: Pass) -> Result<()> {
             if format_of(ins.kind)? == Format::Break && ins.int_argument.is_some() {
                 // UndertaleCode.cs:904-909.
                 if !cx.version().is_at_least(2023, 8, 0, 0) {
-                    set_gms2_version(cx, 2023, 8, 0, 0);
+                    cx.set_gms2_version(2023, 8, 0, 0)?;
                 }
             }
         }
@@ -967,25 +957,25 @@ fn probe(cx: &ParseCx, ins: &Instruction, pass: Pass) -> Result<()> {
                         && b2 & 0x0F == TYPE_INT16
                         && !cx.version().is_at_least(2024, 14, 4, 0)
                     {
-                        set_gms2_version(cx, 2024, 14, 4, 0);
+                        cx.set_gms2_version(2024, 14, 4, 0)?;
                     }
                 }
                 Format::Break => {
                     if let Some(arg) = ins.int_argument {
                         // UndertaleCode.cs:791-802.
                         if !cx.version().is_at_least(2023, 8, 0, 0) {
-                            set_gms2_version(cx, 2023, 8, 0, 0);
+                            cx.set_gms2_version(2023, 8, 0, 0)?;
                         }
                         if !cx.version().is_at_least(2024, 4, 0, 0)
                             && is_asset_type_2024_4(cx, arg & 0xFF_FFFF, arg >> 24)?
                         {
-                            set_gms2_version(cx, 2024, 4, 0, 0);
+                            cx.set_gms2_version(2024, 4, 0, 0)?;
                         }
                     }
                     // UndertaleCode.cs:811-815: `chknullish`.
                     let signal = (ins.word & 0xFFFF) as u16 as i16;
                     if signal == -10 && !cx.version().is_at_least(2, 3, 7, 0) {
-                        set_gms2_version(cx, 2, 3, 7, 0);
+                        cx.set_gms2_version(2, 3, 7, 0)?;
                     }
                 }
                 _ => {}

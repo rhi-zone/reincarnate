@@ -6,10 +6,9 @@
 //! and, from GameMaker 2024.14, a path pointer.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_object_at, expect_padding};
-use crate::chunks::gen8::{note_removed_object, set_gms2_version};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, read_nullable_ptr_list};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -37,23 +36,16 @@ impl ChunkData for Agrp {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let has_path = cx.version().is_at_least(2024, 14, 0, 0);
-        let mut c = chunk_cursor(cx, chunk)?;
-        let pointers = c.read_nullable_pointer_list()?;
-        let mut groups = Vec::new();
-        for ptr in pointers {
-            let Some(ptr) = ptr else {
-                groups.push(None);
-                continue;
-            };
-            expect_object_at(&c, ptr, "AGRP", "audio group")?;
-            let name = cx.string(c.read_u32()?)?;
+        let mut c = cx.chunk_cursor(chunk)?;
+        let groups = read_nullable_ptr_list(&mut c, Site::new("AGRP", "audio group"), |c| {
+            let name = cx.read_string(c)?;
             let path = if has_path {
-                cx.opt_string(c.read_u32()?)?
+                cx.read_opt_string(c)?
             } else {
                 None
             };
-            groups.push(Some(AudioGroup { name, path }));
-        }
+            Ok(AudioGroup { name, path })
+        })?;
         expect_padding(cx, &c, chunk, "AGRP")?;
         Ok(Self { groups })
     }
@@ -85,10 +77,7 @@ impl ChunkData for Agrp {
     /// both run in UndertaleModTool's object-counting pass, in this order.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         check_for_2024_14(cx, chunk)?;
-        let mut c = chunk_cursor(cx, chunk)?;
-        if c.read_nullable_pointer_list()?.iter().any(Option::is_none) {
-            note_removed_object(cx);
-        }
+        cx.scan_pointer_list(&mut cx.chunk_cursor(chunk)?)?;
         Ok(())
     }
 }
@@ -102,7 +91,7 @@ fn check_for_2024_14(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     if !v.is_at_least(2024, 13, 0, 0) || v.is_at_least(2024, 14, 0, 0) {
         return Ok(());
     }
-    let mut c = chunk_cursor(cx, chunk)?;
+    let mut c = cx.chunk_cursor(chunk)?;
     let count = c.read_u32()?;
     // UndertaleChunks.cs:496-503: nothing to compare without groups.
     if count == 0 {
@@ -143,6 +132,5 @@ fn check_for_2024_14(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         // UndertaleChunks.cs:559-570: groups of one word each: not 2024.14.
         return Ok(());
     }
-    set_gms2_version(cx, 2024, 14, 0, 0);
-    Ok(())
+    cx.set_gms2_version(2024, 14, 0, 0)
 }

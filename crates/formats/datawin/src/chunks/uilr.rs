@@ -22,16 +22,15 @@
 
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::chunks::room::{
-    expect_at, finish_chunk, int_enum, parse_effect_property, parse_room_object,
-    parse_sequence_instance, parse_sprite_instance, parse_text_item_instance, read_bool,
-    read_nullable_ptr_list, read_opt_str, read_ptr_list, read_str, write_effect_property,
-    write_ptr_list, write_room_object, write_sequence_instance, write_sprite_instance,
-    write_text_item_instance, EffectProperty, RoomObject, SequenceInstance, Site, SpriteInstance,
-    TextItemInstance,
+    parse_effect_property, parse_room_object, parse_sequence_instance, parse_sprite_instance,
+    parse_text_item_instance, write_effect_property, write_room_object, write_sequence_instance,
+    write_sprite_instance, write_text_item_instance, EffectProperty, RoomObject, SequenceInstance,
+    SpriteInstance, TextItemInstance,
 };
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, int_enum, read_nullable_ptr_list, read_ptr_list};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -269,10 +268,7 @@ pub struct Uilr {
 }
 
 fn site(what: &'static str) -> Site {
-    Site {
-        chunk: "UILR",
-        what,
-    }
+    Site::new("UILR", what)
 }
 
 fn parse_flex_value(c: &mut Cursor) -> Result<FlexValue> {
@@ -323,13 +319,13 @@ fn write_flex_properties(w: &mut ChunkWriter, p: &FlexProperties) {
 fn parse_flex_instance(c: &mut Cursor) -> Result<FlexInstanceProperties> {
     let s = site("flex instance properties");
     Ok(FlexInstanceProperties {
-        visible: read_bool(c, s)?,
+        visible: c.read_bool32(s)?,
         anchor: c.read_i32()?,
-        stretch_width: read_bool(c, s)?,
-        stretch_height: read_bool(c, s)?,
-        tile_h: read_bool(c, s)?,
-        tile_v: read_bool(c, s)?,
-        keep_aspect: read_bool(c, s)?,
+        stretch_width: c.read_bool32(s)?,
+        stretch_height: c.read_bool32(s)?,
+        tile_h: c.read_bool32(s)?,
+        tile_v: c.read_bool32(s)?,
+        keep_aspect: c.read_bool32(s)?,
     })
 }
 
@@ -382,18 +378,18 @@ fn parse_node(cx: &ParseCx, c: &mut Cursor) -> Result<UiNode> {
         }
         None
     };
-    expect_at(c, data_ptr, s)?;
+    c.expect_object_at(data_ptr, s)?;
     let children_or_empty = children.unwrap_or_default();
     let data = match type_id {
         0 => UiNodeData::Layer(UiLayer {
-            name: read_str(cx, c)?,
+            name: cx.read_string(c)?,
             draw_space: DrawSpace::from_raw(c.read_i32()?, s)?,
-            visible: read_bool(c, s)?,
+            visible: c.read_bool32(s)?,
             flex: parse_flex_properties(c)?,
             children: children_or_empty,
         }),
         1 => UiNodeData::FlexPanel(UiFlexPanel {
-            name: read_str(cx, c)?,
+            name: cx.read_string(c)?,
             width: parse_flex_value(c)?,
             height: parse_flex_value(c)?,
             minimum_width: parse_flex_value(c)?,
@@ -404,7 +400,7 @@ fn parse_node(cx: &ParseCx, c: &mut Cursor) -> Result<UiNode> {
             offset_right: parse_flex_value(c)?,
             offset_top: parse_flex_value(c)?,
             offset_bottom: parse_flex_value(c)?,
-            clips_contents: read_bool(c, s)?,
+            clips_contents: c.read_bool32(s)?,
             position_type: PositionType::from_raw(c.read_i32()?, s)?,
             align_self: Alignment::from_raw(c.read_i32()?, s)?,
             margin_left: parse_flex_value(c)?,
@@ -433,8 +429,8 @@ fn parse_node(cx: &ParseCx, c: &mut Cursor) -> Result<UiNode> {
             flex: parse_flex_instance(c)?,
         }),
         7 => UiNodeData::EffectLayer(UiEffectLayer {
-            enabled: read_bool(c, s)?,
-            effect_type: read_opt_str(cx, c)?,
+            enabled: c.read_bool32(s)?,
+            effect_type: cx.read_opt_string(c)?,
             properties: read_ptr_list(c, site("effect properties"), |c| {
                 parse_effect_property(cx, c)
             })?,
@@ -456,8 +452,8 @@ fn write_node(w: &mut ChunkWriter, n: &UiNode) -> Result<()> {
     w.write_i32(type_id(&n.data));
     let data_slot = w.reserve_slots(1);
     match &n.data {
-        UiNodeData::Layer(l) => write_ptr_list(w, &l.children, write_node)?,
-        UiNodeData::FlexPanel(p) => write_ptr_list(w, &p.children, write_node)?,
+        UiNodeData::Layer(l) => w.write_nested_pointer_list(&l.children, write_node)?,
+        UiNodeData::FlexPanel(p) => w.write_nested_pointer_list(&p.children, write_node)?,
         _ => w.write_u32(0),
     }
     w.patch_slot_here(data_slot, 0)?;
@@ -518,7 +514,7 @@ fn write_node(w: &mut ChunkWriter, n: &UiNode) -> Result<()> {
         UiNodeData::EffectLayer(e) => {
             w.write_bool32(e.enabled);
             w.write_opt_string(e.effect_type);
-            write_ptr_list(w, &e.properties, write_effect_property)?;
+            w.write_nested_pointer_list(&e.properties, write_effect_property)?;
         }
     }
     Ok(())
@@ -530,7 +526,7 @@ impl ChunkData for Uilr {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
         let roots = read_nullable_ptr_list(&mut c, site("root list"), |c| parse_node(cx, c))?;
-        finish_chunk(cx, &c, chunk, "UILR")?;
+        expect_zero_tail(cx, &c, chunk, "UILR")?;
         Ok(Self { roots })
     }
 

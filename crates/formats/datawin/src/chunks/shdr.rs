@@ -26,13 +26,10 @@
 //! (`UndertaleChunkSHDR.UnserializeChunk`, UndertaleChunks.cs:892-928).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    checked_count, expect_object_at, expect_zero_tail, note_null_pointers, parse_error,
-    read_pointer_list, skip_alignment,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, parse_err};
 use crate::string_table::StringRef;
 use crate::writer::{ChunkWriter, Slots};
 
@@ -66,7 +63,7 @@ impl ShaderType {
             6 => Self::CgPsVita,
             7 => Self::CgPs3,
             v => {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SHDR",
                     format!("unknown shader type {v} (UndertaleShader.cs:471-504)"),
                 ))
@@ -164,9 +161,9 @@ fn read_blob_slot(
 /// `UndertaleRawShaderData.ReadData` (UndertaleShader.cs:550-576), plus the
 /// refusal of the one case UndertaleModTool cannot write back unchanged.
 fn read_blob(c: &mut Cursor, slot: &BlobSlot, next: usize, is_last: bool) -> Result<Vec<u8>> {
-    skip_alignment(c, slot.align, "SHDR")?;
+    c.skip_zero_padding(slot.align, "SHDR")?;
     if c.position() != slot.pointer as usize {
-        return Err(parse_error(
+        return Err(parse_err(
             "SHDR",
             format!(
                 "{} data is at {:#x} but its pointer says {:#x}",
@@ -178,7 +175,7 @@ fn read_blob(c: &mut Cursor, slot: &BlobSlot, next: usize, is_last: bool) -> Res
     }
     let at = c.position();
     let mut length = next.checked_sub(at).ok_or_else(|| {
-        parse_error(
+        parse_err(
             "SHDR",
             format!(
                 "{} data at {at:#x} lies after the next data/entry end {next:#x}",
@@ -189,7 +186,7 @@ fn read_blob(c: &mut Cursor, slot: &BlobSlot, next: usize, is_last: bool) -> Res
     let recorded = slot.recorded.unwrap_or(0) as usize;
     if recorded != 0 {
         if recorded > length {
-            return Err(parse_error(
+            return Err(parse_err(
                 "SHDR",
                 format!(
                     "{}: stored length {recorded} exceeds the {length} bytes available",
@@ -204,7 +201,7 @@ fn read_blob(c: &mut Cursor, slot: &BlobSlot, next: usize, is_last: bool) -> Res
             if (is_last && end.is_multiple_of(16)) || (!is_last && end.is_multiple_of(8)) {
                 length = recorded;
             } else {
-                return Err(parse_error(
+                return Err(parse_err(
                     "SHDR",
                     format!("{}: stored length {recorded} but {length} bytes before the next data, not padding-shaped", slot.what),
                 ));
@@ -238,10 +235,10 @@ fn read_entry(cx: &ParseCx, c: &mut Cursor, entry_end: usize) -> Result<ShdrEntr
                 .into(),
         });
     }
-    let name = cx.string(c.read_u32()?)?;
+    let name = cx.read_string(c)?;
     let raw_type = c.read_u32()?;
     if raw_type & 0x8000_0000 == 0 {
-        return Err(parse_error(
+        return Err(parse_err(
             "SHDR",
             format!(
                 "shader type word {raw_type:#x} lacks bit 31, which UndertaleModTool always \
@@ -250,18 +247,18 @@ fn read_entry(cx: &ParseCx, c: &mut Cursor, entry_end: usize) -> Result<ShdrEntr
         ));
     }
     let shader_type = ShaderType::from_u32(raw_type & 0x7FFF_FFFF)?;
-    let glsl_es_vertex = cx.string(c.read_u32()?)?;
-    let glsl_es_fragment = cx.string(c.read_u32()?)?;
-    let glsl_vertex = cx.string(c.read_u32()?)?;
-    let glsl_fragment = cx.string(c.read_u32()?)?;
-    let hlsl9_vertex = cx.string(c.read_u32()?)?;
-    let hlsl9_fragment = cx.string(c.read_u32()?)?;
+    let glsl_es_vertex = cx.read_string(c)?;
+    let glsl_es_fragment = cx.read_string(c)?;
+    let glsl_vertex = cx.read_string(c)?;
+    let glsl_fragment = cx.read_string(c)?;
+    let hlsl9_vertex = cx.read_string(c)?;
+    let hlsl9_fragment = cx.read_string(c)?;
     let hlsl11_vertex_slot = read_blob_slot(c, "HLSL11 vertex", false, 8)?;
     let hlsl11_pixel_slot = read_blob_slot(c, "HLSL11 pixel", false, 8)?;
-    let attr_count = checked_count(cx, c.read_u32()?, 4, "SHDR")?;
+    let attr_count = c.read_count(4, "SHDR")?;
     let mut vertex_attributes = Vec::with_capacity(attr_count);
     for _ in 0..attr_count {
-        vertex_attributes.push(cx.string(c.read_u32()?)?);
+        vertex_attributes.push(cx.read_string(c)?);
     }
     let version = c.read_i32()?;
     let mut slots = vec![
@@ -320,7 +317,7 @@ impl ChunkData for Shdr {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
+        let pointers = c.read_nullable_pointer_list("SHDR")?;
         let present: Vec<u32> = pointers.iter().flatten().copied().collect();
         let mut shaders = Vec::with_capacity(pointers.len());
         let mut k = 0;
@@ -329,7 +326,7 @@ impl ChunkData for Shdr {
                 shaders.push(None);
                 continue;
             };
-            expect_object_at(&c, ptr, "SHDR", i)?;
+            c.expect_object_at(ptr, Site::new("SHDR", "SHDR object").at(i))?;
             // `objectLocations[i + 1]`, the last being the chunk end
             // (UndertaleChunks.cs:912).
             let entry_end = present.get(k + 1).map_or(chunk.end, |&p| p as usize);
@@ -355,7 +352,7 @@ impl ChunkData for Shdr {
         // SHDR has no layout probe; only the pointer list's null rule applies
         // (UndertaleLists.cs:600-612).
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
 }
 
@@ -367,10 +364,9 @@ fn write_entry(w: &mut ChunkWriter, s: &ShdrEntry, bytecode: u8) -> Result<()> {
         });
     }
     if s.version < 2 && (s.cg_ps3_vertex.is_some() || s.cg_ps3_pixel.is_some()) {
-        return Err(parse_error(
+        return Err(parse_err(
             "SHDR",
-            "Cg PS3 data exists only in entries of version >= 2 (UndertaleShader.cs:242-246)"
-                .into(),
+            "Cg PS3 data exists only in entries of version >= 2 (UndertaleShader.cs:242-246)",
         ));
     }
     w.write_string(s.name);
@@ -384,9 +380,10 @@ fn write_entry(w: &mut ChunkWriter, s: &ShdrEntry, bytecode: u8) -> Result<()> {
     let mut pointer_slots: Vec<Slots> = Vec::with_capacity(8);
     pointer_slots.push(w.reserve_slots(1));
     pointer_slots.push(w.reserve_slots(1));
-    let attr_count = u32::try_from(s.vertex_attributes.len())
-        .map_err(|_| parse_error("SHDR", "attribute count does not fit in u32".into()))?;
-    w.write_u32(attr_count);
+    w.write_count(
+        s.vertex_attributes.len(),
+        Site::new("SHDR", "vertex attributes"),
+    )?;
     for &a in &s.vertex_attributes {
         w.write_string(a);
     }
@@ -397,15 +394,12 @@ fn write_entry(w: &mut ChunkWriter, s: &ShdrEntry, bytecode: u8) -> Result<()> {
         &s.cg_psvita_vertex,
         &s.cg_psvita_pixel,
     ];
-    let mut write_length_slot =
-        |w: &mut ChunkWriter, d: &Option<Vec<u8>>| -> Result<()> {
-            pointer_slots.push(w.reserve_slots(1));
-            let len = d.as_ref().map_or(0, Vec::len);
-            w.write_u32(u32::try_from(len).map_err(|_| {
-                parse_error("SHDR", "shader data length does not fit in u32".into())
-            })?);
-            Ok(())
-        };
+    let mut write_length_slot = |w: &mut ChunkWriter, d: &Option<Vec<u8>>| -> Result<()> {
+        pointer_slots.push(w.reserve_slots(1));
+        let len = d.as_ref().map_or(0, Vec::len);
+        w.write_count(len, Site::new("SHDR", "shader data"))?;
+        Ok(())
+    };
     for d in with_length {
         write_length_slot(w, d)?;
     }
@@ -427,7 +421,7 @@ fn write_entry(w: &mut ChunkWriter, s: &ShdrEntry, bytecode: u8) -> Result<()> {
         let Some(data) = data else { continue };
         let Some(&slot) = pointer_slots.get(k) else {
             // Only the Cg PS3 slots can be missing; refused above.
-            return Err(parse_error("SHDR", "data without a header slot".into()));
+            return Err(parse_err("SHDR", "data without a header slot"));
         };
         w.align(*align);
         w.patch_slot_here(slot, 0)?;

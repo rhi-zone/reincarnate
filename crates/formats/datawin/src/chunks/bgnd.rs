@@ -13,13 +13,10 @@
 //! for GMS2 the tileset fields, see [`Tileset`].
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    checked_count, expect_object_at, expect_zero_tail, parse_error, read_bool32, set_gms2_version,
-    skip_alignment,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, parse_err};
 use crate::string_table::StringRef;
 use crate::version::FormatVersion;
 use crate::writer::ChunkWriter;
@@ -135,7 +132,7 @@ fn read_tileset(c: &mut Cursor, v: FormatVersion, file_len: usize) -> Result<Til
     // refuses ids below -1 (UndertaleIO.cs:105-106).
     let exported_sprite = c.read_i32()?;
     if exported_sprite < -1 {
-        return Err(parse_error(
+        return Err(parse_err(
             "BGND",
             format!("invalid exported sprite id {exported_sprite}"),
         ));
@@ -143,7 +140,7 @@ fn read_tileset(c: &mut Cursor, v: FormatVersion, file_len: usize) -> Result<Til
     let frame_length = c.read_i64()?;
     let ids = u64::from(tile_count) * u64::from(items_per_tile_count);
     if ids.saturating_mul(4) > file_len as u64 {
-        return Err(parse_error(
+        return Err(parse_err(
             "BGND",
             format!("tile id count {ids} cannot fit in the file"),
         ));
@@ -173,8 +170,7 @@ fn read_tileset(c: &mut Cursor, v: FormatVersion, file_len: usize) -> Result<Til
 fn read_raw(cx: &ParseCx, chunk: ChunkSlice) -> Result<RawBgnd> {
     let v = cx.version();
     let mut c = cx.cursor_at(chunk.start);
-    let count = c.read_u32()?;
-    let count = checked_count(cx, count, 4, "BGND")?;
+    let count = c.read_count(4, "BGND")?;
     let mut pointers = Vec::with_capacity(count);
     let mut aligned = true;
     for _ in 0..count {
@@ -198,13 +194,13 @@ fn read_raw(cx: &ParseCx, chunk: ChunkSlice) -> Result<RawBgnd> {
             continue;
         }
         if aligned {
-            skip_alignment(&mut c, ALIGNMENT, "BGND")?;
+            c.skip_zero_padding(ALIGNMENT, "BGND")?;
         }
-        expect_object_at(&c, p, "BGND", i)?;
+        c.expect_object_at(p, Site::new("BGND", "BGND object").at(i))?;
         let name = c.read_u32()?;
-        let transparent = read_bool32(&mut c, "BGND")?;
-        let smooth = read_bool32(&mut c, "BGND")?;
-        let preload = read_bool32(&mut c, "BGND")?;
+        let transparent = c.read_bool32("BGND")?;
+        let smooth = c.read_bool32("BGND")?;
+        let preload = c.read_bool32("BGND")?;
         let texture = c.read_u32()?;
         let tileset = if v.is_gms2() {
             Some(read_tileset(&mut c, v, cx.file().len())?)
@@ -255,9 +251,7 @@ impl ChunkData for Bgnd {
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         let v = w.version();
-        let count = u32::try_from(self.backgrounds.len())
-            .map_err(|_| parse_error("BGND", "background count does not fit in u32".into()))?;
-        w.write_u32(count);
+        w.write_count(self.backgrounds.len(), Site::new("BGND", "backgrounds"))?;
         let slots = w.reserve_slots(self.backgrounds.len());
         for (i, b) in self.backgrounds.iter().enumerate() {
             if self.aligned {
@@ -271,7 +265,7 @@ impl ChunkData for Bgnd {
             w.write_bool32(b.preload);
             w.write_opt_object_ref(*b"TPAG", b.texture);
             if b.tileset.is_some() != v.is_gms2() {
-                return Err(parse_error(
+                return Err(parse_err(
                     "BGND",
                     format!("background {i}: tileset fields must be present exactly in GMS2 files (UndertaleBackground.cs:182)"),
                 ));
@@ -302,7 +296,7 @@ impl ChunkData for Bgnd {
                 .filter_map(|b| b.tileset.as_ref())
                 .any(|t| t.exported_sprite != 0);
             if exported {
-                set_gms2_version(cx, (2023, 8, 0, 0), None)?;
+                cx.set_gms2_version(2023, 8, 0, 0)?;
             }
         }
         Ok(())
@@ -314,7 +308,7 @@ fn write_tileset(w: &mut ChunkWriter, v: FormatVersion, t: &Tileset, i: usize) -
     w.write_u32(t.tile_width);
     w.write_u32(t.tile_height);
     if t.separation.is_some() != v.is_at_least(2024, 14, 1, 0) {
-        return Err(parse_error(
+        return Err(parse_err(
             "BGND",
             format!("background {i}: tile separation must be present exactly from 2024.14.1 (UndertaleBackground.cs:187)"),
         ));
@@ -330,7 +324,7 @@ fn write_tileset(w: &mut ChunkWriter, v: FormatVersion, t: &Tileset, i: usize) -
     w.write_u32(t.tile_count);
     if v.is_at_least(2023, 8, 0, 0) {
         if t.exported_sprite < -1 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "BGND",
                 format!("invalid exported sprite id {}", t.exported_sprite),
             ));
@@ -338,7 +332,7 @@ fn write_tileset(w: &mut ChunkWriter, v: FormatVersion, t: &Tileset, i: usize) -
         w.write_i32(t.exported_sprite);
     } else {
         if t.exported_sprite != 0 {
-            return Err(parse_error(
+            return Err(parse_err(
                 "BGND",
                 format!("background {i}: an exported sprite needs 2023.8+ (UndertaleBackground.cs:201-204)"),
             ));
@@ -349,7 +343,7 @@ fn write_tileset(w: &mut ChunkWriter, v: FormatVersion, t: &Tileset, i: usize) -
     // "Bad tile list length, should be tile count * frame count"
     // (UndertaleBackground.cs:206-207).
     if t.tile_ids.len() as u64 != u64::from(t.tile_count) * u64::from(t.items_per_tile_count) {
-        return Err(parse_error(
+        return Err(parse_err(
             "BGND",
             format!("background {i}: tile list length must be tile count * frame count"),
         ));
@@ -407,7 +401,7 @@ fn check_for_2024_14_1(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
             }
             if theoretical_end != chunk_end as u32 {
                 // Probably 2024.14.1.
-                set_gms2_version(cx, (2024, 14, 1, 0), None)?;
+                cx.set_gms2_version(2024, 14, 1, 0)?;
                 break;
             }
         } else {
@@ -416,7 +410,7 @@ fn check_for_2024_14_1(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
                 theoretical_end = theoretical_end.wrapping_add(8 - theoretical_end % 8);
             }
             if theoretical_end != next_bg_ptr {
-                set_gms2_version(cx, (2024, 14, 1, 0), None)?;
+                cx.set_gms2_version(2024, 14, 1, 0)?;
                 break;
             }
         }

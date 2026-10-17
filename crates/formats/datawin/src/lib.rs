@@ -14,6 +14,7 @@ pub mod datawin;
 pub mod detect;
 pub mod error;
 pub mod form;
+pub(crate) mod layout;
 pub mod reader;
 pub mod roundtrip;
 pub mod string_table;

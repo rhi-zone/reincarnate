@@ -19,13 +19,10 @@
 //! (`UndertaleModLib/Util/GMImage.cs:285-474`).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{
-    expect_object_at, expect_zero_tail, note_null_pointers, parse_error, read_pointer_list,
-    set_gms2_version, skip_alignment,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, parse_err};
 use crate::version::FormatVersion;
 use crate::writer::{ChunkWriter, Slots};
 
@@ -156,7 +153,7 @@ impl ChunkData for Txtr {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let l = EntryLayout::of(cx.version());
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = read_pointer_list(cx, &mut c)?;
+        let pointers = c.read_nullable_pointer_list("TXTR")?;
         let mut raw = Vec::with_capacity(pointers.len());
         for (i, ptr) in pointers.into_iter().enumerate() {
             let Some(ptr) = ptr else {
@@ -169,7 +166,7 @@ impl ChunkData for Txtr {
                     ),
                 });
             };
-            expect_object_at(&c, ptr, "TXTR", i)?;
+            c.expect_object_at(ptr, Site::new("TXTR", "TXTR object").at(i))?;
             let scaled = c.read_u32()?;
             let generated_mips = if l.mips { Some(c.read_u32()?) } else { None };
             let block_size = if l.block_size {
@@ -211,8 +208,8 @@ impl ChunkData for Txtr {
                         .find(|n| n.blob != 0)
                         .map_or(chunk.end, |n| n.blob as usize),
                 };
-                skip_alignment_abs(&mut c, BLOB_ALIGNMENT)?;
-                expect_object_at(&c, e.blob, "TXTR blob", i)?;
+                c.skip_zero_padding(BLOB_ALIGNMENT, "TXTR")?;
+                c.expect_object_at(e.blob, Site::new("TXTR", "TXTR blob object").at(i))?;
                 let image = read_image(&mut c, max_end, l.gm2022_5)?;
                 if let Some(size) = e.block_size.filter(|&s| s > 0) {
                     // The writer stores the length of the written image
@@ -239,7 +236,7 @@ impl ChunkData for Txtr {
             });
         }
         // Padding to 4 bytes (UndertaleChunks.cs:2195-2199).
-        skip_alignment(&mut c, 4, "TXTR")?;
+        c.skip_zero_padding(4, "TXTR")?;
         expect_zero_tail(cx, &c, chunk, "TXTR")?;
         Ok(Self { textures })
     }
@@ -255,7 +252,7 @@ impl ChunkData for Txtr {
                 if has == wanted {
                     Ok(())
                 } else {
-                    Err(parse_error(
+                    Err(parse_err(
                         "TXTR",
                         format!("texture {i}: {what} must be {} at this version (UndertaleEmbeddedTexture.cs:97-119)",
                             if wanted { "present" } else { "absent" }),
@@ -305,7 +302,7 @@ impl ChunkData for Txtr {
             write_image(w, image, l.gm2022_5)?;
             if let Some(at) = block_size_at {
                 let len = u32::try_from(w.pos() - start)
-                    .map_err(|_| parse_error("TXTR", "texture does not fit in u32".into()))?;
+                    .map_err(|_| parse_err("TXTR", "texture does not fit in u32"))?;
                 w.patch_u32(*at, len)?;
             }
         }
@@ -324,13 +321,8 @@ impl ChunkData for Txtr {
         check_for_2022_3_and_5(cx, chunk)?;
         check_for_gms2_0_6(cx, chunk)?;
         let mut c = cx.cursor_at(chunk.start);
-        note_null_pointers(cx, &read_pointer_list(cx, &mut c)?)
+        cx.scan_pointer_list(&mut c).map(|_| ())
     }
-}
-
-/// `Align` from the absolute offset (the reader's `AbsPosition`).
-fn skip_alignment_abs(c: &mut Cursor, align: usize) -> Result<()> {
-    skip_alignment(c, align, "TXTR")
 }
 
 fn image_len(image: &TextureImage, gm2022_5: bool) -> usize {
@@ -356,10 +348,9 @@ fn write_image(w: &mut ChunkWriter, image: &TextureImage, gm2022_5: bool) -> Res
             data,
         } => {
             if uncompressed_size.is_some() != gm2022_5 {
-                return Err(parse_error(
+                return Err(parse_err(
                     "TXTR",
-                    "the BZip2 uncompressed size must be present exactly from 2022.5 (GMImage.cs:994-1001)"
-                        .into(),
+                    "the BZip2 uncompressed size must be present exactly from 2022.5 (GMImage.cs:994-1001)",
                 ));
             }
             w.write_bytes(MAGIC_BZ2_QOI);
@@ -378,7 +369,7 @@ fn check_dimension(what: &str, v: i64) -> Result<()> {
     if (0..=i64::from(MAX_IMAGE_DIMENSION)).contains(&v) {
         Ok(())
     } else {
-        Err(parse_error("TXTR", format!("{what} out of range ({v})")))
+        Err(parse_err("TXTR", format!("{what} out of range ({v})")))
     }
 }
 
@@ -402,7 +393,7 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
         let data = c.data()[start..start + len].to_vec();
         // GMImage.FromPng (:497-528).
         if data.len() < 24 {
-            return Err(parse_error("TXTR", "PNG data is too short".into()));
+            return Err(parse_err("TXTR", "PNG data is too short"));
         }
         check_dimension(
             "width",
@@ -444,7 +435,7 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
         let data = c
             .data()
             .get(start..start + total)
-            .ok_or_else(|| parse_error("TXTR", "QOI data runs past the file".into()))?
+            .ok_or_else(|| parse_err("TXTR", "QOI data runs past the file"))?
             .to_vec();
         check_dimension("width", i64::from(i16::from_le_bytes([data[4], data[5]])))?;
         check_dimension("height", i64::from(i16::from_le_bytes([data[6], data[7]])))?;
@@ -513,30 +504,26 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
             let p = c
                 .data()
                 .get(padding_start as usize..(padding_start + padding_size) as usize)
-                .ok_or_else(|| parse_error("TXTR", "DDS padding runs past the file".into()))?;
+                .ok_or_else(|| parse_err("TXTR", "DDS padding runs past the file"))?;
             padding_error = p.iter().any(|&b| b != 0);
         }
         if padding_error {
             size += padding_size;
         }
-        let size = usize::try_from(size)
-            .map_err(|_| parse_error("TXTR", "DDS size is negative".into()))?;
+        let size = usize::try_from(size).map_err(|_| parse_err("TXTR", "DDS size is negative"))?;
         let data = c
             .data()
             .get(start..start + size)
-            .ok_or_else(|| parse_error("TXTR", "DDS data runs past the file".into()))?
+            .ok_or_else(|| parse_err("TXTR", "DDS data runs past the file"))?
             .to_vec();
         c.seek(start + size);
         return Ok(TextureImage::Dds(data));
     }
 
     // Unknown: everything up to the end of the extent.
-    let len = max_end.checked_sub(start).ok_or_else(|| {
-        parse_error(
-            "TXTR",
-            "unknown-format texture starts after its extent".into(),
-        )
-    })?;
+    let len = max_end
+        .checked_sub(start)
+        .ok_or_else(|| parse_err("TXTR", "unknown-format texture starts after its extent"))?;
     c.seek(start);
     Ok(TextureImage::Unknown(c.read_bytes(len)?.to_vec()))
 }
@@ -546,10 +533,10 @@ fn read_image(c: &mut Cursor, max_end: usize, gm2022_5: bool) -> Result<TextureI
 fn find_end_of_bz2_search(file: &[u8], end_data_position: usize) -> Result<usize> {
     let from = end_data_position
         .checked_sub(16)
-        .ok_or_else(|| parse_error("TXTR", "BZip2 stream too close to the file start".into()))?;
+        .ok_or_else(|| parse_err("TXTR", "BZip2 stream too close to the file start"))?;
     let data = file
         .get(from..end_data_position)
-        .ok_or_else(|| parse_error("TXTR", "BZip2 stream runs past the file".into()))?;
+        .ok_or_else(|| parse_err("TXTR", "BZip2 stream runs past the file"))?;
     let n = data.len() as isize;
     // Search for the magic bit by bit (it is not always byte-aligned).
     let mut search_start_position = n - 1;
@@ -598,19 +585,13 @@ fn find_end_of_bz2_search(file: &[u8], end_data_position: usize) -> Result<usize
             search_start_position -= 1;
         }
     }
-    Err(parse_error(
-        "TXTR",
-        "failed to find BZip2 footer magic".into(),
-    ))
+    Err(parse_err("TXTR", "failed to find BZip2 footer magic"))
 }
 
 /// `GMImage.FindEndOfBZ2Stream` (GMImage.cs:234-272).
 fn find_end_of_bz2_stream(file: &[u8], start: usize, max_end: usize) -> Result<usize> {
     if start >= max_end {
-        return Err(parse_error(
-            "TXTR",
-            "BZip2 stream starts after its extent".into(),
-        ));
+        return Err(parse_err("TXTR", "BZip2 stream starts after its extent"));
     }
     // Read backwards from the extent's end, in up to 256-byte chunks, to find
     // the end of the non-zero data.
@@ -620,7 +601,7 @@ fn find_end_of_bz2_stream(file: &[u8], start: usize, max_end: usize) -> Result<u
     loop {
         let chunk = file
             .get(chunk_start..chunk_start + chunk_size)
-            .ok_or_else(|| parse_error("TXTR", "BZip2 extent runs past the file".into()))?;
+            .ok_or_else(|| parse_err("TXTR", "BZip2 extent runs past the file"))?;
         // The first non-zero byte at the end.
         if let Some(position) = chunk.iter().rposition(|&b| b != 0) {
             return find_end_of_bz2_search(file, chunk_start + position + 1);
@@ -631,7 +612,7 @@ fn find_end_of_bz2_stream(file: &[u8], start: usize, max_end: usize) -> Result<u
             break;
         }
     }
-    Err(parse_error("TXTR", "failed to find non-zero data".into()))
+    Err(parse_err("TXTR", "failed to find non-zero data"))
 }
 
 /// `UndertaleChunkTXTR.CheckFor2022_3And5` (UndertaleChunks.cs:1994-2067).
@@ -663,7 +644,7 @@ fn check_for_2022_3_and_5(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     }
 
     if is_2022_3 {
-        set_gms2_version(cx, (2022, 3, 0, 0), None)?;
+        cx.set_gms2_version(2022, 3, 0, 0)?;
         // Also check for the 2022.5 format.
         for i in 0..tex_count {
             // Go to each texture, and then to each texture's data.
@@ -681,7 +662,7 @@ fn check_for_2022_3_and_5(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
                         // Now check the actual BZ2 headers.
             let is_2022_5 = bz2_header_is_2022_5(&mut c)?;
             if is_2022_5 {
-                set_gms2_version(cx, (2022, 5, 0, 0), None)?;
+                cx.set_gms2_version(2022, 5, 0, 0)?;
             }
             // Checked one QOI+BZ2 texture. No need to check any more.
             break;
@@ -718,7 +699,7 @@ fn check_for_gms2_0_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         }
     }
     if !no_generated_mips {
-        set_gms2_version(cx, (2, 0, 6, 0), None)?;
+        cx.set_gms2_version(2, 0, 6, 0)?;
     }
     Ok(())
 }

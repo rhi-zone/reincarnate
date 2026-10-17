@@ -7,10 +7,9 @@
 //! bit marks a constructor.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_object_at, expect_padding};
-use crate::chunks::gen8::{id_refs_removed_object, note_removed_object};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, read_nullable_ptr_list};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -40,16 +39,9 @@ impl ChunkData for Scpt {
     const MAGIC: [u8; 4] = *b"SCPT";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
-        let pointers = c.read_nullable_pointer_list()?;
-        let mut scripts = Vec::new();
-        for ptr in pointers {
-            let Some(ptr) = ptr else {
-                scripts.push(None);
-                continue;
-            };
-            expect_object_at(&c, ptr, "SCPT", "script")?;
-            let name = cx.string(c.read_u32()?)?;
+        let mut c = cx.chunk_cursor(chunk)?;
+        let scripts = read_nullable_ptr_list(&mut c, Site::new("SCPT", "script"), |c| {
+            let name = cx.read_string(c)?;
             // UndertaleScript.Unserialize, UndertaleScript.cs:46-56.
             let raw = c.read_i32()?;
             let (code_id, is_constructor) = if raw < -1 {
@@ -57,12 +49,12 @@ impl ChunkData for Scpt {
             } else {
                 (raw, false)
             };
-            scripts.push(Some(ScriptEntry {
+            Ok(ScriptEntry {
                 name,
                 code_id,
                 is_constructor,
-            }));
-        }
+            })
+        })?;
         expect_padding(cx, &c, chunk, "SCPT")?;
         Ok(Self { scripts })
     }
@@ -98,14 +90,9 @@ impl ChunkData for Scpt {
     /// (`UndertaleLists.cs:601-619`, count pass), and so does a code id that
     /// refers to a removed CODE slot (`UndertaleIO.cs:126-140`, real pass).
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
-        let mut c = chunk_cursor(cx, chunk)?;
-        if c.read_nullable_pointer_list()?.iter().any(Option::is_none) {
-            note_removed_object(cx);
-        }
+        cx.scan_pointer_list(&mut cx.chunk_cursor(chunk)?)?;
         for s in Self::parse(cx, chunk)?.scripts.into_iter().flatten() {
-            if id_refs_removed_object(cx, b"CODE", s.code_id)? {
-                note_removed_object(cx);
-            }
+            cx.check_reference_to_removed(b"CODE", s.code_id)?;
         }
         Ok(())
     }

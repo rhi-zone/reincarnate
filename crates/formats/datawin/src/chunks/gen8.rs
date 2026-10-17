@@ -22,11 +22,11 @@
 use bitflags::bitflags;
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_padding};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, read_simple_list};
 use crate::string_table::StringRef;
-use crate::version::{BytecodeVersion, RuntimeVersion};
+use crate::version::BytecodeVersion;
 use crate::writer::ChunkWriter;
 
 bitflags! {
@@ -448,7 +448,7 @@ impl ChunkData for Gen8 {
     const MAGIC: [u8; 4] = *b"GEN8";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         let is_debug_disabled = match c.read_u8()? {
             0 => false,
             1 => true,
@@ -474,14 +474,14 @@ impl ChunkData for Gen8 {
             });
         }
         let padding = c.read_u16()?;
-        let filename = cx.string(c.read_u32()?)?;
-        let config = cx.string(c.read_u32()?)?;
+        let filename = cx.read_string(&mut c)?;
+        let config = cx.read_string(&mut c)?;
         let last_obj = c.read_u32()?;
         let last_tile = c.read_u32()?;
         let game_id = c.read_u32()?;
         let mut guid = [0u8; 16];
         guid.copy_from_slice(c.read_bytes(16)?);
-        let name = cx.string(c.read_u32()?)?;
+        let name = cx.read_string(&mut c)?;
         let major = c.read_u32()?;
         let minor = c.read_u32()?;
         let release = c.read_u32()?;
@@ -493,7 +493,7 @@ impl ChunkData for Gen8 {
         let mut license_md5 = [0u8; 16];
         license_md5.copy_from_slice(c.read_bytes(16)?);
         let timestamp = c.read_u64()?;
-        let display_name = cx.string(c.read_u32()?)?;
+        let display_name = cx.read_string(&mut c)?;
         let active_targets = c.read_u64()?;
         let function_classifications = FunctionClassification::from_bits_retain(c.read_u64()?);
         let steam_app_id = c.read_i32()?;
@@ -502,21 +502,9 @@ impl ChunkData for Gen8 {
         } else {
             None
         };
-        let room_count = c.read_u32()?;
-        let mut room_order = Vec::new();
-        for _ in 0..room_count {
-            let id = c.read_i32()?;
-            if id < -1 {
-                return Err(Error::Parse {
-                    context: "GEN8",
-                    message: format!(
-                        "invalid room resource id {id} (UndertaleResourceById.UnserializeById, \
-                         UndertaleIO.cs:103-109)"
-                    ),
-                });
-            }
-            room_order.push(id);
-        }
+        let room_order = read_simple_list(&mut c, 4, Site::new("GEN8", "room order"), |c| {
+            c.read_resource_id(Site::new("GEN8", "room"))
+        })?;
         let mut value = Self {
             is_debug_disabled,
             bytecode_version,
@@ -629,11 +617,7 @@ impl ChunkData for Gen8 {
                 })
             }
         }
-        let count = u32::try_from(self.room_order.len()).map_err(|_| Error::Parse {
-            context: "GEN8",
-            message: "room count does not fit in u32".into(),
-        })?;
-        w.write_u32(count);
+        w.write_count(self.room_order.len(), "GEN8")?;
         for &id in &self.room_order {
             w.write_i32(id);
         }
@@ -673,50 +657,8 @@ impl ChunkData for Gen8 {
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let gen8 = Self::parse(cx, chunk)?;
         for &id in &gen8.room_order {
-            if id_refs_removed_object(cx, b"ROOM", id)? {
-                note_removed_object(cx);
-            }
+            cx.check_reference_to_removed(b"ROOM", id)?;
         }
         Ok(())
     }
-}
-
-/// Raise the version to 2024.11 for a GameMaker 2 file, as every site in
-/// UndertaleModTool that meets a removed object does
-/// (`UndertaleLists.cs:508-520`, `:601-619`, `UndertaleIO.cs:126-140`):
-/// `if IsGameMaker2() && !IsVersionAtLeast(2024, 11) SetGMS2Version(2024, 11)`.
-pub(crate) fn note_removed_object(cx: &ParseCx) {
-    let v = cx.version();
-    if v.is_gms2() && !v.is_at_least(2024, 11, 0, 0) {
-        set_gms2_version(cx, 2024, 11, 0, 0);
-    }
-}
-
-/// `UndertaleData.SetGMS2Version(major, minor, release, build)`
-/// (`UndertaleData.cs:529-546`) without the LTS argument: replaces the runtime
-/// version, leaves the branch.
-pub(crate) fn set_gms2_version(cx: &ParseCx, major: u32, minor: u32, release: u32, build: u32) {
-    let mut v = cx.version();
-    v.runtime = RuntimeVersion::new(major, minor, release, build);
-    cx.set_version(v);
-}
-
-/// Whether resource id `id` (an `UndertaleResourceById` into the pointer-list
-/// chunk `magic`) refers to a removed (null) slot. An id that is negative, out
-/// of range, or whose chunk is absent refers to nothing
-/// (`UndertaleResourceById.PostUnserialize`, `UndertaleIO.cs:111-142`).
-pub(crate) fn id_refs_removed_object(cx: &ParseCx, magic: &[u8; 4], id: i32) -> Result<bool> {
-    let Ok(index) = u32::try_from(id) else {
-        return Ok(false);
-    };
-    let Some(slice) = cx.chunk(magic) else {
-        return Ok(false);
-    };
-    let mut c = cx.cursor_at(slice.start);
-    let count = c.read_u32()?;
-    if index >= count {
-        return Ok(false);
-    }
-    c.skip(4 * index as usize)?;
-    Ok(c.read_u32()? == 0)
 }

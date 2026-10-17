@@ -12,12 +12,17 @@
 //! (Models/UndertaleAnimationCurve.cs:266-296).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::sond::layout;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{
+    expect_padding, pointer_table, read_gms2_list_header, require_gms2, room_in_chunk,
+};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
+
+/// Where UndertaleModTool refuses ACRV outside GameMaker 2.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2426, :2439, :2458";
 
 /// The Bezier handles of a point (`BezierX0`..`BezierY1`,
 /// Models/UndertaleAnimationCurve.cs:248-263), stored from 2.3.1 on.
@@ -162,27 +167,33 @@ impl ChunkData for Acrv {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let is_2_3_1 = cx.version().is_at_least(2, 3, 1, 0);
         let mut c = cx.cursor_at(chunk.start);
-        layout::read_gms2_list_header(cx, &mut c, chunk, "ACRV")?;
-        let pointers = layout::pointer_table(&mut c, chunk, "ACRV")?;
+        read_gms2_list_header(cx, &mut c, chunk, "ACRV", REQUIRE_GMS2)?;
+        let pointers = pointer_table(&mut c, chunk, "ACRV")?;
         let mut curves = Vec::with_capacity(pointers.len());
         for ptr in pointers {
             let Some(p) = ptr else {
                 curves.push(None);
                 continue;
             };
-            layout::at_pointer(&c, p, "ACRV")?;
-            let name = cx.opt_string(c.read_u32()?)?;
+            c.expect_object_at(p, "ACRV")?;
+            let name = cx.read_opt_string(&mut c)?;
             let graph_type = c.read_u32()?;
             let channel_count = c.read_u32()? as usize;
             // A channel is at least name, curve, iterations and a point count.
-            layout::room(&c, chunk, channel_count, 16, "ACRV channels")?;
+            room_in_chunk(&c, chunk, channel_count, 16, Site::new("ACRV", "channels"))?;
             let mut channels = Vec::with_capacity(channel_count);
             for _ in 0..channel_count {
-                let name = cx.opt_string(c.read_u32()?)?;
+                let name = cx.read_opt_string(&mut c)?;
                 let curve = c.read_u32()?;
                 let iterations = c.read_u32()?;
                 let point_count = c.read_u32()? as usize;
-                layout::room(&c, chunk, point_count, point_size(is_2_3_1), "ACRV points")?;
+                room_in_chunk(
+                    &c,
+                    chunk,
+                    point_count,
+                    point_size(is_2_3_1),
+                    Site::new("ACRV", "points"),
+                )?;
                 let mut points = Vec::with_capacity(point_count);
                 for _ in 0..point_count {
                     points.push(CurvePoint::parse(&mut c, is_2_3_1)?);
@@ -200,13 +211,13 @@ impl ChunkData for Acrv {
                 channels,
             }));
         }
-        layout::finish(cx, &c, chunk, "ACRV")?;
+        expect_padding(cx, &c, chunk, "ACRV")?;
         Ok(Self { curves })
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
         // UndertaleChunks.cs:2425-2435.
-        layout::require_gms2(w.version(), "ACRV")?;
+        require_gms2(w.version(), "ACRV", REQUIRE_GMS2)?;
         let is_2_3_1 = w.version().is_at_least(2, 3, 1, 0);
         w.align(4);
         w.write_u32(1);
@@ -242,9 +253,9 @@ impl ChunkData for Acrv {
     ///    (Models/UndertaleAnimationCurve.cs:82-100, :183-228).
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let mut c = cx.cursor_at(chunk.start);
-        layout::read_gms2_list_header(cx, &mut c, chunk, "ACRV")?;
+        read_gms2_list_header(cx, &mut c, chunk, "ACRV", REQUIRE_GMS2)?;
         check_for_2_3_1(cx, &c)?;
-        let pointers = layout::scan_null_pointers(cx, &mut c)?;
+        let pointers = cx.scan_pointer_list(&mut c)?;
         let Some(&first) = pointers.first() else {
             return Ok(());
         };
@@ -271,7 +282,7 @@ fn raise_if_bezier_present(cx: &ParseCx, c: &mut Cursor) -> Result<()> {
     // and the second word is zero too. The second word is read only if the first
     // is zero.
     if c.read_u32()? != 0 || c.read_u32()? == 0 {
-        layout::raise_version(cx, 2, 3, 1, 0);
+        cx.set_gms2_version(2, 3, 1, 0)?;
     }
     Ok(())
 }

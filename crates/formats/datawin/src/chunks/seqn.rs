@@ -31,240 +31,20 @@
 use crate::chunk::{ChunkData, ChunkSlice};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{
+    expect_version_1, expect_zero_tail, gated, open_enum, parse_err, read_nullable_ptr_list,
+    require_gms2,
+};
 use crate::string_table::StringRef;
-use crate::version::{FormatVersion, RuntimeVersion};
 use crate::writer::ChunkWriter;
-
-/// Define an enumeration over a stored integer (see the module documentation).
-macro_rules! open_enum {
-    (
-        $(#[$meta:meta])*
-        $name:ident($ty:ty) {
-            $( $(#[$cmeta:meta])* $konst:ident = $value:expr, )*
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name(pub $ty);
-
-        impl $name {
-            $( $(#[$cmeta])* pub const $konst: Self = Self($value); )*
-        }
-    };
-}
-pub(crate) use open_enum;
-
-// ---------------------------------------------------------------------------
-// Helpers shared with PSEM and PSYS.
-// ---------------------------------------------------------------------------
-
-pub(crate) fn parse_err(context: &'static str, message: impl Into<String>) -> Error {
-    Error::Parse {
-        context,
-        message: message.into(),
-    }
-}
-
-/// `UndertaleReader.ReadBoolean` (UndertaleIO.cs:366-375): a u32 that must be 0 or 1.
-pub(crate) fn read_bool32(c: &mut Cursor, context: &'static str) -> Result<bool> {
-    let at = c.position();
-    match c.read_u32()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        v => Err(parse_err(
-            context,
-            format!("invalid boolean value {v} at {at:#x} (UndertaleIO.cs:366-375)"),
-        )),
-    }
-}
-
-/// `UndertaleResourceById.Unserialize` (UndertaleIO.cs:105-111): an i32 id,
-/// where anything below -1 is refused.
-pub(crate) fn read_resource_id(c: &mut Cursor, context: &'static str) -> Result<i32> {
-    let at = c.position();
-    let id = c.read_i32()?;
-    if id < -1 {
-        return Err(parse_err(
-            context,
-            format!("invalid resource id {id} at {at:#x} (UndertaleIO.cs:105-111)"),
-        ));
-    }
-    Ok(id)
-}
-
-/// `UndertaleReader.Align` (UndertaleIO.cs:745-754): skip to an absolute
-/// multiple of `n`; every skipped byte must be zero.
-pub(crate) fn read_align(c: &mut Cursor, n: usize, context: &'static str) -> Result<()> {
-    while !c.position().is_multiple_of(n) {
-        let at = c.position();
-        if c.read_u8()? != 0 {
-            return Err(parse_err(
-                context,
-                format!("non-zero alignment padding at {at:#x} (UndertaleIO.cs:745-754)"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Write a list length as u32.
-pub(crate) fn write_count(w: &mut ChunkWriter, len: usize, context: &'static str) -> Result<()> {
-    let n =
-        u32::try_from(len).map_err(|_| parse_err(context, "list length does not fit in u32"))?;
-    w.write_u32(n);
-    Ok(())
-}
-
-/// `UndertaleData.SetGMS2Version(major, minor, release, build)` without a
-/// branch change (UndertaleData.cs:532-546).
-pub(crate) fn set_gms2_version(cx: &ParseCx, major: u32, minor: u32, release: u32, build: u32) {
-    let v = cx.version();
-    cx.set_version(FormatVersion {
-        runtime: RuntimeVersion::new(major, minor, release, build),
-        ..v
-    });
-}
-
-/// A field that exists only from some version on, held as `Option`: it must be
-/// `Some` exactly when the layout has it.
-pub(crate) fn gated<'a, T>(
-    present_in_layout: bool,
-    field: &'a Option<T>,
-    context: &'static str,
-    what: &str,
-) -> Result<Option<&'a T>> {
-    match (present_in_layout, field) {
-        (true, Some(v)) => Ok(Some(v)),
-        (false, None) => Ok(None),
-        (true, None) => Err(parse_err(
-            context,
-            format!("{what} is part of the layout for this version but the value has none"),
-        )),
-        (false, Some(_)) => Err(parse_err(
-            context,
-            format!("{what} is not part of the layout for this version but the value has one"),
-        )),
-    }
-}
-
-/// Read a pointer list of objects laid out back to back
-/// (`UndertalePointerList.Unserialize`, UndertaleLists.cs:493-586): `u32 count`,
-/// `count` pointers (0 is a removed object, `None`), then the present objects
-/// in order. UndertaleModTool realigns silently when an object does not start
-/// at its pointer (UndertaleIO.cs:641-660) or skips ahead to the first object
-/// (UndertaleLists.cs:527-547); those files cannot be rebuilt from the typed
-/// value, so they are refused.
-///
-/// With `probe`, a null pointer raises the version to 2024.11 as UndertaleModTool
-/// does in its counting pass (UndertaleLists.cs:602-614), before any object is
-/// visited.
-pub(crate) fn read_pointer_list<'f, T>(
-    cx: &ParseCx<'f>,
-    c: &mut Cursor<'f>,
-    context: &'static str,
-    probe: bool,
-    mut object: impl FnMut(&mut Cursor<'f>) -> Result<T>,
-) -> Result<Vec<Option<T>>> {
-    let count = c.read_u32()?;
-    let mut ptrs = Vec::new();
-    for _ in 0..count {
-        let p = c.read_u32()?;
-        if p == 0 {
-            if probe && !cx.version().is_at_least(2024, 11, 0, 0) {
-                set_gms2_version(cx, 2024, 11, 0, 0);
-            }
-            ptrs.push(None);
-        } else {
-            ptrs.push(Some(p as usize));
-        }
-    }
-    let mut out = Vec::with_capacity(ptrs.len());
-    for (i, p) in ptrs.into_iter().enumerate() {
-        match p {
-            None => out.push(None),
-            Some(p) => {
-                if c.position() != p {
-                    return Err(parse_err(
-                        context,
-                        format!(
-                            "object {i} is at {p:#x} but the previous data ends at {:#x}; \
-                             UndertaleModTool realigns here (UndertaleIO.cs:647-651) and the \
-                             gap cannot be reproduced",
-                            c.position()
-                        ),
-                    ));
-                }
-                out.push(Some(object(c)?));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The counting pass over a pointer list whose objects UndertaleModTool does not
-/// walk (those with a static size, `UndertalePointerList.UnserializeChildObjectCount`,
-/// UndertaleLists.cs:588-686): only the pointers are read, and a null one raises
-/// the version to 2024.11 (UndertaleLists.cs:602-614).
-pub(crate) fn probe_pointer_list_nulls(cx: &ParseCx, c: &mut Cursor) -> Result<()> {
-    let count = c.read_u32()?;
-    for _ in 0..count {
-        if c.read_u32()? == 0 && !cx.version().is_at_least(2024, 11, 0, 0) {
-            set_gms2_version(cx, 2024, 11, 0, 0);
-        }
-    }
-    Ok(())
-}
-
-/// After the last object only alignment padding (zeros) may remain in the chunk.
-pub(crate) fn expect_zero_tail(
-    cx: &ParseCx,
-    c: &Cursor,
-    chunk: ChunkSlice,
-    context: &'static str,
-) -> Result<()> {
-    let end = c.position();
-    if end > chunk.end {
-        return Err(parse_err(
-            context,
-            format!(
-                "content ends at {end:#x}, past the chunk end {:#x}",
-                chunk.end
-            ),
-        ));
-    }
-    if let Some(i) = cx.file()[end..chunk.end].iter().position(|&b| b != 0) {
-        return Err(parse_err(
-            context,
-            format!(
-                "unread non-zero byte at {:#x} after the last object (chunk ends at {:#x})",
-                end + i,
-                chunk.end
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Write a pointer list whose objects are laid out back to back
-/// (`UndertalePointerList.Serialize`, UndertaleLists.cs:422-490).
-pub(crate) fn write_object_list<T>(
-    w: &mut ChunkWriter,
-    items: &[Option<T>],
-    mut object: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
-) -> Result<()> {
-    w.write_pointer_list(items.len(), |w, i| match &items[i] {
-        Some(item) => {
-            object(w, item)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    })
-}
 
 // ---------------------------------------------------------------------------
 // The chunk.
 // ---------------------------------------------------------------------------
+
+/// Where UndertaleModTool refuses SEQN outside GameMaker 2.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2483-2484, :2495-2496, :2516-2517";
 
 /// Parsed SEQN chunk.
 #[derive(Debug, Clone, PartialEq)]
@@ -279,22 +59,8 @@ pub struct Seqn {
 }
 
 impl Seqn {
-    fn require_gms2(version: FormatVersion) -> Result<()> {
-        if version.is_gms2() {
-            Ok(())
-        } else {
-            Err(Error::Unsupported {
-                chunk: "SEQN",
-                message: "SEQN exists only in GameMaker 2+ files; UndertaleModTool throws \
-                          InvalidOperationException otherwise (UndertaleChunks.cs:2483-2484, \
-                          :2495-2496, :2516-2517)"
-                    .into(),
-            })
-        }
-    }
-
     fn read<'f>(cx: &ParseCx<'f>, chunk: ChunkSlice, probe: bool) -> Result<(Self, Cursor<'f>)> {
-        Self::require_gms2(cx.version())?;
+        require_gms2(cx.version(), "SEQN", REQUIRE_GMS2)?;
         let mut c = cx.cursor_at(chunk.start);
         if chunk.is_empty() {
             return Ok((
@@ -305,15 +71,12 @@ impl Seqn {
                 c,
             ));
         }
-        read_align(&mut c, 4, "SEQN")?;
-        let version = c.read_u32()?;
-        if version != 1 {
-            return Err(parse_err(
-                "SEQN",
-                format!("expected SEQN version 1, got {version} (UndertaleChunks.cs:2508-2509)"),
-            ));
+        c.skip_zero_padding(4, "SEQN")?;
+        expect_version_1(&mut c, "SEQN", "UndertaleChunks.cs:2508-2509")?;
+        if probe {
+            cx.scan_pointer_list(&mut c.clone())?;
         }
-        let sequences = read_pointer_list(cx, &mut c, "SEQN", probe, |c| {
+        let sequences = read_nullable_ptr_list(&mut c, Site::new("SEQN", "sequence"), |c| {
             Sequence::read(&mut Rd { cx, c, probe })
         })?;
         expect_zero_tail(cx, &c, chunk, "SEQN")?;
@@ -335,7 +98,7 @@ impl ChunkData for Seqn {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        Self::require_gms2(w.version())?;
+        require_gms2(w.version(), "SEQN", REQUIRE_GMS2)?;
         if self.empty_chunk {
             if !self.sequences.is_empty() {
                 return Err(parse_err(
@@ -348,7 +111,7 @@ impl ChunkData for Seqn {
         // UndertaleChunkSEQN.SerializeChunk (UndertaleChunks.cs:2480-2491).
         w.align(4);
         w.write_u32(1);
-        write_object_list(w, &self.sequences, |w, s| s.serialize(w))
+        w.write_nullable_pointer_list(&self.sequences, |w, s| s.serialize(w))
     }
 
     /// The counting-pass walk over every sequence
@@ -468,10 +231,9 @@ impl Sequence {
         w.write_i32(self.origin_y);
         w.write_f32(self.volume);
         if let Some(s) = gated(
-            v.is_at_least(2024, 13, 0, 0),
             &self.size,
-            "SEQN",
-            "sequence width/height (2024.13+)",
+            v.is_at_least(2024, 13, 0, 0),
+            Site::new("SEQN", "sequence width/height (2024.13+)"),
         )? {
             w.write_f32(s.width);
             w.write_f32(s.height);
@@ -566,11 +328,11 @@ impl<'f> Rd<'_, 'f> {
     }
 
     fn bool32(&mut self) -> Result<bool> {
-        read_bool32(self.c, "SEQN")
+        self.c.read_bool32("SEQN")
     }
 
     fn resource_id(&mut self) -> Result<i32> {
-        read_resource_id(self.c, "SEQN")
+        self.c.read_resource_id("SEQN")
     }
 
     /// A `UndertaleSimpleList`: `u32 count`, then the objects inline
@@ -587,7 +349,7 @@ impl<'f> Rd<'_, 'f> {
     /// A `UndertaleSimpleListString`: `u32 count`, then string pointers
     /// (UndertaleLists.cs:208-262).
     fn string_list(&mut self) -> Result<Vec<Option<StringRef>>> {
-        self.list(|r| r.opt_string())
+        self.cx.read_opt_string_list(self.c, "SEQN")
     }
 
     /// The text of the string a pointer names (its content, read where it lives
@@ -604,18 +366,11 @@ fn write_list<T>(
     items: &[T],
     mut f: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
 ) -> Result<()> {
-    write_count(w, items.len(), "SEQN")?;
+    w.write_count(items.len(), "SEQN")?;
     for item in items {
         f(w, item)?;
     }
     Ok(())
-}
-
-fn write_string_list(w: &mut ChunkWriter, items: &[Option<StringRef>]) -> Result<()> {
-    write_list(w, items, |w, s| {
-        w.write_opt_string(*s);
-        Ok(())
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +461,7 @@ impl ChannelValue for BroadcastMessage {
         })
     }
     fn write(&self, w: &mut ChunkWriter) -> Result<()> {
-        write_string_list(w, &self.messages)
+        w.write_opt_string_list(&self.messages, "SEQN")
     }
 }
 
@@ -724,7 +479,7 @@ impl ChannelValue for Moment {
         })
     }
     fn write(&self, w: &mut ChunkWriter) -> Result<()> {
-        write_string_list(w, &self.events)
+        w.write_opt_string_list(&self.events, "SEQN")
     }
 }
 
@@ -914,10 +669,9 @@ impl ChannelValue for TextData {
         w.write_i32(self.alignment);
         w.write_i32(self.font_index);
         if let Some(t) = gated(
-            w.version().is_at_least(2024, 14, 0, 0),
             &self.wrap_origin,
-            "SEQN",
-            "text keyframe wrap mode/origin (2024.14+)",
+            w.version().is_at_least(2024, 14, 0, 0),
+            Site::new("SEQN", "text keyframe wrap mode/origin (2024.14+)"),
         )? {
             w.write_i32(t.wrap_mode.0);
             w.write_i32(t.origin.0);
@@ -1024,7 +778,7 @@ impl<T> Keyframes<T> {
     where
         T: ChannelValue,
     {
-        read_align(r.c, 4, "SEQN")?;
+        r.c.skip_zero_padding(4, "SEQN")?;
         Ok(Self {
             keyframes: r.list(Keyframe::read)?,
         })
@@ -1053,7 +807,7 @@ impl<T> CurveKeyframes<T> {
     where
         T: ChannelValue,
     {
-        read_align(r.c, 4, "SEQN")?;
+        r.c.skip_zero_padding(4, "SEQN")?;
         Ok(Self {
             interpolation: r.c.read_i32()?,
             keyframes: r.list(Keyframe::read)?,
@@ -1190,7 +944,7 @@ impl AnimationCurve {
                 if point_count > 0 {
                     r.c.skip(8)?;
                     if r.c.read_u32()? != 0 || r.c.read_u32()? == 0 {
-                        set_gms2_version(r.cx, 2, 3, 1, 0);
+                        r.cx.set_gms2_version(2, 3, 1, 0)?;
                     }
                 }
                 r.c.seek(back);
@@ -1249,15 +1003,14 @@ impl AnimationCurve {
             w.write_opt_string(ch.name);
             w.write_u32(ch.curve.0);
             w.write_u32(ch.iterations);
-            write_count(w, ch.points.len(), "SEQN")?;
+            w.write_count(ch.points.len(), "SEQN")?;
             for p in &ch.points {
                 w.write_f32(p.x);
                 w.write_f32(p.value);
                 match gated(
-                    has_bezier,
                     &p.bezier,
-                    "SEQN",
-                    "curve point Bezier handles (2.3.1+)",
+                    has_bezier,
+                    Site::new("SEQN", "curve point Bezier handles (2.3.1+)"),
                 )? {
                     Some(b) => {
                         w.write_f32(b.x0);
@@ -1407,7 +1160,7 @@ impl Track {
             "GMTextTrack" => {
                 // Track.Unserialize, :666-669 (a real-pass site; see Seqn::detect_version).
                 if r.probe && !r.cx.version().is_at_least(2022, 2, 0, 0) {
-                    set_gms2_version(r.cx, 2022, 2, 0, 0);
+                    r.cx.set_gms2_version(2022, 2, 0, 0)?;
                 }
                 TrackKind::Text(Keyframes::read(r)?)
             }

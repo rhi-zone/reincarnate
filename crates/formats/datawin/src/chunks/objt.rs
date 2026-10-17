@@ -14,13 +14,10 @@
 //! f43e12c445c37d50dc6244caa12ccab232983f3f of UnderminersTeam/UndertaleModTool.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::room::{
-    finish_chunk, gated, int_enum, probe_pointers, read_bool, read_id, read_nullable_ptr_list,
-    read_ptr_list, set_gms2_version, write_id, write_ptr_list, Site,
-};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_zero_tail, gated, int_enum, read_nullable_ptr_list, read_ptr_list};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -179,10 +176,7 @@ pub struct Objt {
 }
 
 fn site(what: &'static str) -> Site {
-    Site {
-        chunk: "OBJT",
-        what,
-    }
+    Site::new("OBJT", what)
 }
 
 fn has_managed(v: crate::version::FormatVersion) -> bool {
@@ -195,16 +189,16 @@ fn parse_action(cx: &ParseCx, c: &mut Cursor) -> Result<Action> {
         lib_id: c.read_u32()?,
         action_id: c.read_u32()?,
         action_kind: c.read_u32()?,
-        has_relative: read_bool(c, s)?,
-        is_question: read_bool(c, s)?,
-        applies_to: read_bool(c, s)?,
+        has_relative: c.read_bool32(s)?,
+        is_question: c.read_bool32(s)?,
+        applies_to: c.read_bool32(s)?,
         exec_type: c.read_u32()?,
-        func_name: cx.opt_string(c.read_u32()?)?,
-        code_id: read_id(c, s)?,
+        func_name: cx.read_opt_string(c)?,
+        code_id: c.read_resource_id(s)?,
         arg_count: c.read_u32()?,
         who: c.read_i32()?,
-        relative: read_bool(c, s)?,
-        is_not: read_bool(c, s)?,
+        relative: c.read_bool32(s)?,
+        is_not: c.read_bool32(s)?,
         unknown_always_zero: c.read_u32()?,
     })
 }
@@ -218,7 +212,7 @@ fn write_action(w: &mut ChunkWriter, a: &Action) -> Result<()> {
     w.write_bool32(a.applies_to);
     w.write_u32(a.exec_type);
     w.write_opt_string(a.func_name);
-    write_id(w, a.code_id, site("action"))?;
+    w.write_resource_id(a.code_id, site("action"))?;
     w.write_u32(a.arg_count);
     w.write_i32(a.who);
     w.write_bool32(a.relative);
@@ -235,23 +229,23 @@ fn parse_event(cx: &ParseCx, c: &mut Cursor) -> Result<EventEntry> {
 
 fn write_event(w: &mut ChunkWriter, e: &EventEntry) -> Result<()> {
     w.write_u32(e.subtype);
-    write_ptr_list(w, &e.actions, write_action)
+    w.write_nested_pointer_list(&e.actions, write_action)
 }
 
 fn parse_object(cx: &ParseCx, c: &mut Cursor) -> Result<ObjectEntry> {
     let v = cx.version();
     let s = site("object");
-    let name = cx.string(c.read_u32()?)?;
-    let sprite_index = read_id(c, s)?;
-    let visible = read_bool(c, s)?;
+    let name = cx.read_string(c)?;
+    let sprite_index = c.read_resource_id(s)?;
+    let visible = c.read_bool32(s)?;
     let managed = if has_managed(v) {
-        Some(read_bool(c, s)?)
+        Some(c.read_bool32(s)?)
     } else {
         None
     };
-    let solid = read_bool(c, s)?;
+    let solid = c.read_bool32(s)?;
     let depth = c.read_i32()?;
-    let persistent = read_bool(c, s)?;
+    let persistent = c.read_bool32(s)?;
     let parent_index = c.read_i32()?;
     if parent_index < 0 && parent_index != -1 && parent_index != -100 {
         return Err(Error::Parse {
@@ -262,9 +256,9 @@ fn parse_object(cx: &ParseCx, c: &mut Cursor) -> Result<ObjectEntry> {
             ),
         });
     }
-    let mask_index = read_id(c, s)?;
-    let physics_enabled = read_bool(c, s)?;
-    let physics_sensor = read_bool(c, s)?;
+    let mask_index = c.read_resource_id(s)?;
+    let physics_enabled = c.read_bool32(s)?;
+    let physics_sensor = c.read_bool32(s)?;
     let physics_shape = PhysicsShape::from_raw(c.read_u32()?, s)?;
     let physics_density = c.read_f32()?;
     let physics_restitution = c.read_f32()?;
@@ -273,8 +267,8 @@ fn parse_object(cx: &ParseCx, c: &mut Cursor) -> Result<ObjectEntry> {
     let physics_angular_damping = c.read_f32()?;
     let vertex_count = c.read_i32()?;
     let physics_friction = c.read_f32()?;
-    let physics_awake = read_bool(c, s)?;
-    let physics_kinematic = read_bool(c, s)?;
+    let physics_awake = c.read_bool32(s)?;
+    let physics_kinematic = c.read_bool32(s)?;
     let vertex_count = usize::try_from(vertex_count).map_err(|_| Error::Parse {
         context: "OBJT",
         message: format!("negative physics vertex count {vertex_count}"),
@@ -328,9 +322,9 @@ fn write_object(w: &mut ChunkWriter, o: &ObjectEntry) -> Result<()> {
     let v = w.version();
     let s = site("object");
     w.write_string(o.name);
-    write_id(w, o.sprite_index, s)?;
+    w.write_resource_id(o.sprite_index, s)?;
     w.write_bool32(o.visible);
-    if let Some(m) = gated(&o.managed, has_managed(v), site("managed"), v)? {
+    if let Some(m) = gated(&o.managed, has_managed(v), site("managed"))? {
         w.write_bool32(*m);
     }
     w.write_bool32(o.solid);
@@ -346,7 +340,7 @@ fn write_object(w: &mut ChunkWriter, o: &ObjectEntry) -> Result<()> {
         });
     }
     w.write_i32(o.parent_index);
-    write_id(w, o.mask_index, s)?;
+    w.write_resource_id(o.mask_index, s)?;
     w.write_bool32(o.physics_enabled);
     w.write_bool32(o.physics_sensor);
     w.write_u32(o.physics_shape.to_raw());
@@ -355,11 +349,10 @@ fn write_object(w: &mut ChunkWriter, o: &ObjectEntry) -> Result<()> {
     w.write_u32(o.physics_group);
     w.write_f32(o.physics_linear_damping);
     w.write_f32(o.physics_angular_damping);
-    let count = i32::try_from(o.physics_vertices.len()).map_err(|_| Error::Parse {
-        context: "OBJT",
-        message: "physics vertex count does not fit in i32".into(),
-    })?;
-    w.write_i32(count);
+    w.write_count_i32(
+        o.physics_vertices.len(),
+        Site::new("OBJT", "physics vertices"),
+    )?;
     w.write_f32(o.physics_friction);
     w.write_bool32(o.physics_awake);
     w.write_bool32(o.physics_kinematic);
@@ -367,8 +360,8 @@ fn write_object(w: &mut ChunkWriter, o: &ObjectEntry) -> Result<()> {
         w.write_f32(vertex.x);
         w.write_f32(vertex.y);
     }
-    write_ptr_list(w, &o.events, |w, events| {
-        write_ptr_list(w, events, write_event)
+    w.write_nested_pointer_list(&o.events, |w, events| {
+        w.write_nested_pointer_list(events, write_event)
     })
 }
 
@@ -378,7 +371,7 @@ impl ChunkData for Objt {
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
         let objects = read_nullable_ptr_list(&mut c, site("object list"), |c| parse_object(cx, c))?;
-        finish_chunk(cx, &c, chunk, "OBJT")?;
+        expect_zero_tail(cx, &c, chunk, "OBJT")?;
         Ok(Self { objects })
     }
 
@@ -450,10 +443,10 @@ fn check_for_managed_field(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     }
     if managed_field_present {
         if !v.is_at_least(2022, 5, 0, 0) {
-            set_gms2_version(cx, 2022, 5, 0, 0);
+            cx.set_gms2_version(2022, 5, 0, 0)?;
         }
     } else if v.is_at_least(2024, 13, 0, 0) {
-        set_gms2_version(cx, 2026, 1, 0, 0);
+        cx.set_gms2_version(2026, 1, 0, 0)?;
     }
     Ok(())
 }
@@ -462,7 +455,7 @@ fn check_for_managed_field(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
 /// vertices, then the event lists.
 fn walk_objects(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     let mut c = cx.cursor_at(chunk.start);
-    for object_ptr in probe_pointers(cx, &mut c)? {
+    for object_ptr in cx.scan_pointer_list(&mut c)? {
         let mut c = cx.cursor_at(object_ptr as usize);
         c.skip(if has_managed(cx.version()) {
             64 + 4
@@ -471,12 +464,12 @@ fn walk_objects(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         })?;
         let vertex_count = c.read_i32()?;
         c.skip(12 + (vertex_count as u32).wrapping_mul(8) as usize)?;
-        for type_ptr in probe_pointers(cx, &mut c)? {
+        for type_ptr in cx.scan_pointer_list(&mut c)? {
             let mut c = cx.cursor_at(type_ptr as usize);
-            for event_ptr in probe_pointers(cx, &mut c)? {
+            for event_ptr in cx.scan_pointer_list(&mut c)? {
                 let mut c = cx.cursor_at(event_ptr as usize);
                 c.skip(4)?;
-                probe_pointers(cx, &mut c)?;
+                cx.scan_pointer_list(&mut c)?;
             }
         }
     }

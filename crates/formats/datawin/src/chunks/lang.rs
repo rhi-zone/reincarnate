@@ -8,9 +8,9 @@
 //! entry identifier (`LanguageData`, `:1159-1206`).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_padding};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::expect_padding;
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -44,21 +44,21 @@ impl ChunkData for Lang {
     const MAGIC: [u8; 4] = *b"LANG";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         let unknown1 = c.read_u32()?;
         let language_count = c.read_u32()?;
         let entry_count = c.read_u32()?;
         let mut entry_ids = Vec::new();
         for _ in 0..entry_count {
-            entry_ids.push(cx.string(c.read_u32()?)?);
+            entry_ids.push(cx.read_string(&mut c)?);
         }
         let mut languages = Vec::new();
         for _ in 0..language_count {
-            let name = cx.string(c.read_u32()?)?;
-            let region = cx.string(c.read_u32()?)?;
+            let name = cx.read_string(&mut c)?;
+            let region = cx.read_string(&mut c)?;
             let mut entries = Vec::new();
             for _ in 0..entry_count {
-                entries.push(cx.string(c.read_u32()?)?);
+                entries.push(cx.read_string(&mut c)?);
             }
             languages.push(Language {
                 name,
@@ -75,13 +75,12 @@ impl ChunkData for Lang {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        let too_many = |what: &str| Error::Parse {
-            context: "LANG",
-            message: format!("{what} count does not fit in u32"),
-        };
         w.write_u32(self.unknown1);
-        w.write_u32(u32::try_from(self.languages.len()).map_err(|_| too_many("language"))?);
-        w.write_u32(u32::try_from(self.entry_ids.len()).map_err(|_| too_many("entry"))?);
+        w.write_count(self.languages.len(), Site::new("LANG", "language list"))?;
+        w.write_count(
+            self.entry_ids.len(),
+            Site::new("LANG", "entry identifier list"),
+        )?;
         for &id in &self.entry_ids {
             w.write_string(id);
         }

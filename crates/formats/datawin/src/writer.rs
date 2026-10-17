@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::chunk::ChunkData;
-use crate::cursor::Writer;
-use crate::error::{Error, Result};
+use crate::cursor::{check_resource_id, Writer};
+use crate::error::{Error, Result, Site};
 use crate::reader::ChunkIndex;
 use crate::string_table::StringRef;
 use crate::version::FormatVersion;
@@ -372,6 +372,141 @@ impl ChunkWriter {
             }
         }
         Ok(())
+    }
+
+    /// A list length as a `u32`.
+    pub fn write_count(&mut self, len: usize, site: impl Into<Site>) -> Result<()> {
+        let n = u32::try_from(len).map_err(|_| {
+            site.into()
+                .err(format!("list length {len} does not fit in u32"))
+        })?;
+        self.write_u32(n);
+        Ok(())
+    }
+
+    /// A list length as an `i32`.
+    pub fn write_count_i32(&mut self, len: usize, site: impl Into<Site>) -> Result<()> {
+        let n = i32::try_from(len).map_err(|_| {
+            site.into()
+                .err(format!("list length {len} does not fit in i32"))
+        })?;
+        self.write_i32(n);
+        Ok(())
+    }
+
+    /// An `UndertaleSimpleListString` (UndertaleLists.cs:208-262): count, then one
+    /// string pointer each.
+    pub fn write_string_list(&mut self, list: &[StringRef], site: impl Into<Site>) -> Result<()> {
+        self.write_count(list.len(), site)?;
+        for &s in list {
+            self.write_string(s);
+        }
+        Ok(())
+    }
+
+    /// Like [`ChunkWriter::write_string_list`], but `None` is a null pointer.
+    pub fn write_opt_string_list(
+        &mut self,
+        list: &[Option<StringRef>],
+        site: impl Into<Site>,
+    ) -> Result<()> {
+        self.write_count(list.len(), site)?;
+        for &s in list {
+            self.write_opt_string(s);
+        }
+        Ok(())
+    }
+
+    /// A resource id (`UndertaleResourceById.Serialize`): -1 is "none", anything
+    /// below is invalid (UndertaleIO.cs:103-109), as when reading.
+    pub fn write_resource_id(&mut self, id: i32, site: impl Into<Site>) -> Result<()> {
+        self.write_i32(check_resource_id(id, site)?);
+        Ok(())
+    }
+
+    /// A nested `UndertalePointerList` (UndertaleLists.cs:422-490): count, one
+    /// pointer slot per element, then the elements back to back. Unlike
+    /// [`ChunkWriter::write_pointer_list`] it registers no objects for pointers
+    /// from other chunks.
+    pub fn write_nested_pointer_list<T>(
+        &mut self,
+        items: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.write_nested_slots(items.len(), |w, i| {
+            f(w, &items[i])?;
+            Ok(true)
+        })
+    }
+
+    /// [`ChunkWriter::write_nested_pointer_list`] over slots that may be removed
+    /// objects: `None` is a null pointer and writes nothing.
+    pub fn write_nested_nullable_pointer_list<T>(
+        &mut self,
+        items: &[Option<T>],
+        mut f: impl FnMut(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.write_nested_slots(items.len(), |w, i| match &items[i] {
+            Some(item) => {
+                f(w, item)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        })
+    }
+
+    /// The shape of a nested pointer list: `body(w, i)` writes element `i` and
+    /// returns `false` if the slot is null (nothing written, pointer 0).
+    fn write_nested_slots(
+        &mut self,
+        count: usize,
+        mut body: impl FnMut(&mut Self, usize) -> Result<bool>,
+    ) -> Result<()> {
+        self.write_count(count, Site::new("ChunkWriter", "pointer list"))?;
+        let slots = self.reserve_slots(count);
+        for i in 0..count {
+            let slot_value = self.abs_pos()?;
+            let before = self.w.position();
+            if body(self, i)? {
+                self.patch_slot(slots, i, slot_value)?;
+            } else if self.w.position() != before {
+                return Err(Error::Parse {
+                    context: "ChunkWriter",
+                    message: format!("null list slot {i} wrote bytes"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// An `UndertaleSimpleList` (UndertaleLists.cs:105-124): count, then the
+    /// elements inline.
+    pub fn write_simple_list<T>(
+        &mut self,
+        items: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.write_count(items.len(), Site::new("ChunkWriter", "simple list"))?;
+        for item in items {
+            f(self, item)?;
+        }
+        Ok(())
+    }
+
+    /// [`ChunkWriter::write_pointer_list`] over slots that may be removed
+    /// objects: `None` is a null pointer and writes nothing.
+    pub fn write_nullable_pointer_list<T>(
+        &mut self,
+        items: &[Option<T>],
+        mut f: impl FnMut(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.write_pointer_list(items.len(), |w, i| match &items[i] {
+            Some(item) => {
+                f(w, item)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        })
     }
 
     pub fn finish(self) -> ChunkOutput {

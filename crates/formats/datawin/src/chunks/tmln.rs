@@ -13,10 +13,10 @@
 //! the same fields, because this chunk's module must not depend on OBJT's.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::sond::layout;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, pointer_table, room_in_chunk};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -66,16 +66,16 @@ impl TimelineAction {
             lib_id: c.read_u32()?,
             id: c.read_u32()?,
             kind: c.read_u32()?,
-            use_relative: layout::bool32(c, "TMLN action")?,
-            is_question: layout::bool32(c, "TMLN action")?,
-            use_apply_to: layout::bool32(c, "TMLN action")?,
+            use_relative: c.read_bool32(Site::new("TMLN", "action"))?,
+            is_question: c.read_bool32(Site::new("TMLN", "action"))?,
+            use_apply_to: c.read_bool32(Site::new("TMLN", "action"))?,
             exe_type: c.read_u32()?,
-            action_name: cx.opt_string(c.read_u32()?)?,
-            code_id: layout::resource_id(c.read_i32()?, "TMLN action code")?,
+            action_name: cx.read_opt_string(c)?,
+            code_id: c.read_resource_id(Site::new("TMLN", "action code"))?,
             argument_count: c.read_u32()?,
             who: c.read_i32()?,
-            relative: layout::bool32(c, "TMLN action")?,
-            is_not: layout::bool32(c, "TMLN action")?,
+            relative: c.read_bool32(Site::new("TMLN", "action"))?,
+            is_not: c.read_bool32(Site::new("TMLN", "action"))?,
             unknown_always_zero: c.read_u32()?,
         })
     }
@@ -132,20 +132,20 @@ impl ChunkData for Tmln {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = layout::pointer_table(&mut c, chunk, "TMLN")?;
+        let pointers = pointer_table(&mut c, chunk, "TMLN")?;
         let mut timelines = Vec::with_capacity(pointers.len());
         for ptr in pointers {
             let Some(p) = ptr else {
                 timelines.push(None);
                 continue;
             };
-            layout::at_pointer(&c, p, "TMLN")?;
-            let name = cx.opt_string(c.read_u32()?)?;
+            c.expect_object_at(p, "TMLN")?;
+            let name = cx.read_opt_string(&mut c)?;
             let moment_count = usize::try_from(c.read_i32()?).map_err(|_| Error::Parse {
                 context: "TMLN",
                 message: "negative moment count".into(),
             })?;
-            layout::room(&c, chunk, moment_count, 8, "TMLN moments")?;
+            room_in_chunk(&c, chunk, moment_count, 8, Site::new("TMLN", "moments"))?;
             let mut heads = Vec::with_capacity(moment_count);
             for _ in 0..moment_count {
                 heads.push((c.read_u32()?, c.read_u32()?));
@@ -162,13 +162,13 @@ impl ChunkData for Tmln {
                         ),
                     });
                 }
-                let action_ptrs = layout::pointer_table(&mut c, chunk, "TMLN")?;
+                let action_ptrs = pointer_table(&mut c, chunk, "TMLN")?;
                 let mut actions = Vec::with_capacity(action_ptrs.len());
                 for ap in action_ptrs {
                     actions.push(match ap {
                         None => None,
                         Some(ap) => {
-                            layout::at_pointer(&c, ap, "TMLN")?;
+                            c.expect_object_at(ap, "TMLN")?;
                             Some(TimelineAction::parse(cx, &mut c)?)
                         }
                     });
@@ -177,7 +177,7 @@ impl ChunkData for Tmln {
             }
             timelines.push(Some(TimelineEntry { name, moments }));
         }
-        layout::finish(cx, &c, chunk, "TMLN")?;
+        expect_padding(cx, &c, chunk, "TMLN")?;
         Ok(Self { timelines })
     }
 
@@ -187,10 +187,7 @@ impl ChunkData for Tmln {
                 return Ok(false);
             };
             w.write_opt_string(t.name);
-            w.write_i32(i32::try_from(t.moments.len()).map_err(|_| Error::Parse {
-                context: "TMLN",
-                message: "moment count does not fit in i32".into(),
-            })?);
+            w.write_count_i32(t.moments.len(), Site::new("TMLN", "moments"))?;
             // Models/UndertaleTimeline.cs:103-117: all (step, pointer) pairs first, then
             // the action lists the pointers point at.
             let mut pointer_slots = Vec::with_capacity(t.moments.len());
@@ -203,17 +200,10 @@ impl ChunkData for Tmln {
                 let here = w.abs_pos()?;
                 w.patch_u32(slot, here)?;
                 // Not `write_pointer_list`: these nested objects are not slots of this chunk.
-                w.write_u32(u32::try_from(m.actions.len()).map_err(|_| Error::Parse {
-                    context: "TMLN",
-                    message: "action count does not fit in u32".into(),
-                })?);
-                let slots = w.reserve_slots(m.actions.len());
-                for (k, a) in m.actions.iter().enumerate() {
-                    if let Some(a) = a {
-                        w.patch_slot_here(slots, k)?;
-                        a.serialize(w);
-                    }
-                }
+                w.write_nested_nullable_pointer_list(&m.actions, |w, a| {
+                    a.serialize(w);
+                    Ok(())
+                })?;
             }
             Ok(true)
         })
@@ -230,7 +220,7 @@ impl ChunkData for Tmln {
     /// runs in UMT's real pass.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = layout::scan_null_pointers(cx, &mut c)?;
+        let pointers = cx.scan_pointer_list(&mut c)?;
         let Some(&first) = pointers.first() else {
             return Ok(());
         };
@@ -247,15 +237,15 @@ impl ChunkData for Tmln {
                 context: "TMLN",
                 message: "negative moment count".into(),
             })?;
-            layout::room_in_file(&c, moment_count, 8, "TMLN moments")?;
+            c.check_room(moment_count, 8, Site::new("TMLN", "moments"))?;
             c.skip(moment_count * 8)?;
             for _ in 0..moment_count {
-                let actions = layout::scan_null_pointers(cx, &mut c)?;
+                let actions = cx.scan_pointer_list(&mut c)?;
                 let start = c.position();
                 for k in 0..actions.len() {
                     c.seek(start + k * ACTION_SIZE + 32); // `_codeId`
                     let code_id = c.read_i32()?;
-                    layout::check_reference_to_removed(cx, b"CODE", code_id)?;
+                    cx.check_reference_to_removed(b"CODE", code_id)?;
                 }
                 c.seek(start);
                 c.skip(actions.len() * ACTION_SIZE)?;

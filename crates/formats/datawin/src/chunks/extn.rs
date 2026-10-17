@@ -19,13 +19,12 @@
 //! `CheckFor2022_6` and `CheckFor2023_4` (`UndertaleChunks.cs:244-351`).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_object_at, expect_padding};
-use crate::chunks::gen8::{note_removed_object, set_gms2_version};
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, read_nullable_ptr_list};
 use crate::string_table::StringRef;
-use crate::writer::{ChunkWriter, Slots};
+use crate::writer::ChunkWriter;
 
 /// Type of an extension function's argument or return value
 /// (`UndertaleExtensionVarType`, `UndertaleExtension.cs:35-45`).
@@ -245,56 +244,12 @@ pub fn product_data_eligible(v: &crate::version::FormatVersion) -> bool {
     v.runtime.major >= 2 || v.runtime.build >= 1773 || v.runtime.build == 1559
 }
 
-/// Parse a pointer list of objects whose layout the caller reads, checking
-/// each pointer against the position it is laid out at.
-fn read_list<T>(
-    c: &mut Cursor,
-    what: &str,
-    mut object: impl FnMut(&mut Cursor) -> Result<T>,
-) -> Result<Vec<Option<T>>> {
-    let pointers = c.read_nullable_pointer_list()?;
-    let mut out = Vec::new();
-    for ptr in pointers {
-        match ptr {
-            None => out.push(None),
-            Some(ptr) => {
-                expect_object_at(c, ptr, "EXTN", what)?;
-                out.push(Some(object(c)?));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A pointer list nested inside an object: like
-/// [`ChunkWriter::write_pointer_list`], but its objects are not registered as
-/// objects of the chunk's top-level list (nothing points at them).
-fn write_list<T>(
-    w: &mut ChunkWriter,
-    items: &[Option<T>],
-    mut object: impl FnMut(&mut ChunkWriter, &T) -> Result<()>,
-) -> Result<()> {
-    let count = u32::try_from(items.len()).map_err(|_| Error::Parse {
-        context: "EXTN",
-        message: "list length does not fit in u32".into(),
-    })?;
-    w.write_u32(count);
-    let slots: Slots = w.reserve_slots(items.len());
-    for (i, item) in items.iter().enumerate() {
-        if let Some(item) = item {
-            w.patch_slot_here(slots, i)?;
-            object(w, item)?;
-        }
-    }
-    Ok(())
-}
-
 fn parse_function(cx: &ParseCx, c: &mut Cursor) -> Result<ExtFunction> {
-    let name = cx.string(c.read_u32()?)?;
+    let name = cx.read_string(c)?;
     let id = c.read_u32()?;
     let kind = c.read_u32()?;
     let return_type = ExtArgType::from_u32(c.read_u32()?)?;
-    let external_name = cx.string(c.read_u32()?)?;
+    let external_name = cx.read_string(c)?;
     let arg_count = c.read_u32()?;
     let mut args = Vec::new();
     for _ in 0..arg_count {
@@ -316,11 +271,7 @@ fn write_function(w: &mut ChunkWriter, f: &ExtFunction) -> Result<()> {
     w.write_u32(f.kind);
     w.write_u32(f.return_type.to_u32());
     w.write_string(f.external_name);
-    let count = u32::try_from(f.args.len()).map_err(|_| Error::Parse {
-        context: "EXTN",
-        message: "argument count does not fit in u32".into(),
-    })?;
-    w.write_u32(count);
+    w.write_count(f.args.len(), Site::new("EXTN", "argument list"))?;
     for a in &f.args {
         w.write_u32(a.to_u32());
     }
@@ -328,11 +279,12 @@ fn write_function(w: &mut ChunkWriter, f: &ExtFunction) -> Result<()> {
 }
 
 fn parse_include(cx: &ParseCx, c: &mut Cursor) -> Result<ExtInclude> {
-    let filename = cx.string(c.read_u32()?)?;
-    let final_fn = cx.string(c.read_u32()?)?;
-    let init_fn = cx.string(c.read_u32()?)?;
+    let filename = cx.read_string(c)?;
+    let final_fn = cx.read_string(c)?;
+    let init_fn = cx.read_string(c)?;
     let kind = ExtKind::from_u32(c.read_u32()?)?;
-    let functions = read_list(c, "function", |c| parse_function(cx, c))?;
+    let functions =
+        read_nullable_ptr_list(c, Site::new("EXTN", "function"), |c| parse_function(cx, c))?;
     Ok(ExtInclude {
         filename,
         final_fn,
@@ -347,13 +299,13 @@ fn write_include(w: &mut ChunkWriter, i: &ExtInclude) -> Result<()> {
     w.write_string(i.final_fn);
     w.write_string(i.init_fn);
     w.write_u32(i.kind.to_u32());
-    write_list(w, &i.functions, write_function)
+    w.write_nested_nullable_pointer_list(&i.functions, write_function)
 }
 
 fn parse_option(cx: &ParseCx, c: &mut Cursor) -> Result<ExtOption> {
     Ok(ExtOption {
-        name: cx.string(c.read_u32()?)?,
-        value: cx.string(c.read_u32()?)?,
+        name: cx.read_string(c)?,
+        value: cx.read_string(c)?,
         kind: ExtOptionKind::from_u32(c.read_u32()?)?,
     })
 }
@@ -367,24 +319,28 @@ fn write_option(w: &mut ChunkWriter, o: &ExtOption) -> Result<()> {
 
 fn parse_extension(cx: &ParseCx, c: &mut Cursor) -> Result<ExtEntry> {
     let v = cx.version();
-    let folder_name = cx.string(c.read_u32()?)?;
-    let name = cx.string(c.read_u32()?)?;
+    let folder_name = cx.read_string(c)?;
+    let name = cx.read_string(c)?;
     let version = if v.is_at_least(2023, 4, 0, 0) {
-        cx.opt_string(c.read_u32()?)?
+        cx.read_opt_string(c)?
     } else {
         None
     };
-    let class_name = cx.string(c.read_u32()?)?;
+    let class_name = cx.read_string(c)?;
     let (includes, options);
     if v.is_at_least(2022, 6, 0, 0) {
         let files_ptr = c.read_u32()?;
         let options_ptr = c.read_u32()?;
-        expect_object_at(c, files_ptr, "EXTN", "file list")?;
-        includes = read_list(c, "include file", |c| parse_include(cx, c))?;
-        expect_object_at(c, options_ptr, "EXTN", "option list")?;
-        options = read_list(c, "option", |c| parse_option(cx, c))?;
+        c.expect_object_at(files_ptr, Site::new("EXTN", "file list"))?;
+        includes = read_nullable_ptr_list(c, Site::new("EXTN", "include file"), |c| {
+            parse_include(cx, c)
+        })?;
+        c.expect_object_at(options_ptr, Site::new("EXTN", "option list"))?;
+        options = read_nullable_ptr_list(c, Site::new("EXTN", "option"), |c| parse_option(cx, c))?;
     } else {
-        includes = read_list(c, "include file", |c| parse_include(cx, c))?;
+        includes = read_nullable_ptr_list(c, Site::new("EXTN", "include file"), |c| {
+            parse_include(cx, c)
+        })?;
         options = Vec::new();
     }
     Ok(ExtEntry {
@@ -415,9 +371,9 @@ fn write_extension(w: &mut ChunkWriter, e: &ExtEntry) -> Result<()> {
     if v.is_at_least(2022, 6, 0, 0) {
         let lists = w.reserve_slots(2);
         w.patch_slot_here(lists, 0)?;
-        write_list(w, &e.includes, write_include)?;
+        w.write_nested_nullable_pointer_list(&e.includes, write_include)?;
         w.patch_slot_here(lists, 1)?;
-        write_list(w, &e.options, write_option)?;
+        w.write_nested_nullable_pointer_list(&e.options, write_option)?;
     } else {
         if !e.options.is_empty() {
             return Err(Error::Parse {
@@ -427,7 +383,7 @@ fn write_extension(w: &mut ChunkWriter, e: &ExtEntry) -> Result<()> {
                     .into(),
             });
         }
-        write_list(w, &e.includes, write_include)?;
+        w.write_nested_nullable_pointer_list(&e.includes, write_include)?;
     }
     Ok(())
 }
@@ -436,8 +392,10 @@ impl ChunkData for Extn {
     const MAGIC: [u8; 4] = *b"EXTN";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
-        let extensions = read_list(&mut c, "extension", |c| parse_extension(cx, c))?;
+        let mut c = cx.chunk_cursor(chunk)?;
+        let extensions = read_nullable_ptr_list(&mut c, Site::new("EXTN", "extension"), |c| {
+            parse_extension(cx, c)
+        })?;
         let mut product_id_data = Vec::new();
         // UndertaleModTool reads the blocks only when `ProductDataEligible`
         // says so. That rule is wrong for GameMaker Studio 1 builds between 1559
@@ -515,7 +473,7 @@ impl ChunkData for Extn {
                         .any(|i| i.functions.iter().any(Option::is_none))
             });
         if any_null {
-            note_removed_object(cx);
+            cx.note_removed_object()?;
         }
         Ok(())
     }
@@ -531,7 +489,7 @@ fn check_for_2022_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         return Ok(());
     }
     let end = chunk.end as u64;
-    let mut c = chunk_cursor(cx, chunk)?;
+    let mut c = cx.chunk_cursor(chunk)?;
     let mut definitely = true;
     let ext_count = c.read_i32()?;
     if ext_count > 0 {
@@ -585,7 +543,7 @@ fn check_for_2022_6(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         definitely = false;
     }
     if definitely {
-        set_gms2_version(cx, 2022, 6, 0, 0);
+        cx.set_gms2_version(2022, 6, 0, 0)?;
     }
     Ok(())
 }
@@ -598,7 +556,7 @@ fn check_for_2023_4(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
     if !v.is_at_least(2022, 6, 0, 0) || v.is_at_least(2023, 4, 0, 0) {
         return Ok(());
     }
-    let mut c = chunk_cursor(cx, chunk)?;
+    let mut c = cx.chunk_cursor(chunk)?;
     let ext_count = c.read_i32()?;
     if ext_count > 0 {
         let first = c.read_u32()?;
@@ -606,7 +564,7 @@ fn check_for_2023_4(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
         let files_ptr = c.read_u32()?;
         let options_ptr = c.read_u32()?;
         if files_ptr > options_ptr {
-            set_gms2_version(cx, 2023, 4, 0, 0);
+            cx.set_gms2_version(2023, 4, 0, 0)?;
         }
     }
     Ok(())

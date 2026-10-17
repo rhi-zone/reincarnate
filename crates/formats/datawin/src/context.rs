@@ -8,12 +8,12 @@ use std::rc::Rc;
 use crate::chunk::ChunkSlice;
 use crate::chunks::code::{CodeRef, CodeSpace};
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
 use crate::reader::ChunkIndex;
 use crate::string_table::StringRef;
-use crate::version::FormatVersion;
+use crate::version::{Branch, FormatVersion, RuntimeVersion};
 
-/// Object pointer -> slot index of a pointer list.
+/// Absolute pointer -> slot index, shared between users of the same table.
 type PointerMap = Rc<HashMap<u32, u32>>;
 
 /// Everything a chunk parser can see.
@@ -22,7 +22,7 @@ pub struct ParseCx<'a> {
     index: &'a ChunkIndex,
     version: Cell<FormatVersion>,
     /// STRG entry pointer (absolute offset of the length prefix) -> string index.
-    strings: RefCell<Option<Rc<HashMap<u32, u32>>>>,
+    strings: RefCell<Option<PointerMap>>,
     /// Per list chunk: object pointer -> slot index in the chunk's pointer list.
     lists: RefCell<HashMap<[u8; 4], PointerMap>>,
     /// The CODE entries' instruction addresses, built on first use.
@@ -66,6 +66,152 @@ impl<'a> ParseCx<'a> {
         c
     }
 
+    /// A cursor over the whole file that cannot read past the end of `chunk`,
+    /// positioned at the chunk's first content byte. Offsets stay absolute.
+    pub fn chunk_cursor(&self, chunk: ChunkSlice) -> Result<Cursor<'a>> {
+        let bounded = self.file.get(..chunk.end).ok_or(Error::UnexpectedEof {
+            offset: chunk.start,
+            need: chunk.len(),
+            have: self.file.len().saturating_sub(chunk.start),
+        })?;
+        let mut c = Cursor::new(bounded);
+        c.seek(chunk.start);
+        Ok(c)
+    }
+
+    /// `UndertaleData.SetGMS2Version(major, minor, release, build)`
+    /// (UndertaleData.cs:532-546): replace the runtime version unconditionally
+    /// (callers guard with `is_at_least`, as UndertaleModTool does) and leave the
+    /// branch alone; see [`ParseCx::set_lts`]. Like UndertaleModTool
+    /// (`VerifyMajorGMS2Version`, UndertaleData.cs:506-512) it refuses a major
+    /// version that is not a GameMaker 2 (or later) one.
+    pub fn set_gms2_version(&self, major: u32, minor: u32, release: u32, build: u32) -> Result<()> {
+        if ![2, 2022, 2023, 2024, 2026].contains(&major) {
+            return Err(Error::Parse {
+                context: "version detection",
+                message: format!(
+                    "attempted to set a version of GameMaker {major} with SetGMS2Version"
+                ),
+            });
+        }
+        let mut v = self.version();
+        v.runtime = RuntimeVersion::new(major, minor, release, build);
+        self.set_version(v);
+        Ok(())
+    }
+
+    /// `UndertaleData.SetLTS` (UndertaleData.cs:551-555): move the branch between
+    /// the 2022 LTS and the post-2022 releases.
+    pub fn set_lts(&self, lts: bool) {
+        let mut v = self.version();
+        v.branch = if lts {
+            Branch::Lts2022
+        } else {
+            Branch::Post2022
+        };
+        self.set_version(v);
+    }
+
+    /// What every site in UndertaleModTool that meets a removed (null) object
+    /// does (UndertaleLists.cs:508-520, :601-619; UndertaleIO.cs:126-140): for a
+    /// GameMaker 2 file below 2024.11, `SetGMS2Version(2024, 11)`. (On a
+    /// pre-GameMaker 2 file UndertaleModTool only warns and keeps the null.)
+    pub fn note_removed_object(&self) -> Result<()> {
+        let v = self.version();
+        if v.is_gms2() && !v.is_at_least(2024, 11, 0, 0) {
+            self.set_gms2_version(2024, 11, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    /// The scan at the head of `UndertalePointerList.UnserializeChildObjectCount`
+    /// (UndertaleLists.cs:588-632): read the count and the pointers, noting each
+    /// null one as a removed object ([`ParseCx::note_removed_object`]). Returns the
+    /// non-null pointers. The cursor is left after the pointer array.
+    pub fn scan_pointer_list(&self, c: &mut Cursor) -> Result<Vec<u32>> {
+        let count = c.read_count(4, Site::new("version probe", "pointer list"))?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            match c.read_u32()? {
+                0 => self.note_removed_object()?,
+                p => out.push(p),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The check of `UndertaleResourceById.PostUnserialize` (UndertaleIO.cs:111-139)
+    /// for a reference to id `id` into the list chunk `magic`: a reference to a
+    /// removed (null) slot is a removed object ([`ParseCx::note_removed_object`]).
+    /// An id that is negative, out of range, or whose chunk is absent refers to
+    /// nothing; so does the id of the built-in sound group while AGRP is empty
+    /// (UndertaleIO.cs:116-120).
+    pub fn check_reference_to_removed(&self, magic: &[u8; 4], id: i32) -> Result<()> {
+        // `FindListChunk` is null when the file has no such chunk.
+        let Some(slice) = self.chunk(magic) else {
+            return Ok(());
+        };
+        let count = if slice.len() < 4 {
+            0
+        } else {
+            self.cursor_at(slice.start).read_u32()? as usize
+        };
+        if magic == b"AGRP" && count == 0 && id == self.version().builtin_sound_group_id() {
+            return Ok(());
+        }
+        let Ok(index) = usize::try_from(id) else {
+            return Ok(());
+        };
+        if index >= count {
+            // UMT submits a warning and leaves the reference unresolved.
+            return Ok(());
+        }
+        let mut c = self.cursor_at(slice.start + 4 + 4 * index);
+        if c.read_u32()? == 0 {
+            self.note_removed_object()?;
+        }
+        Ok(())
+    }
+
+    /// Read a string reference that must not be null from `c` (see [`ParseCx::string`]).
+    pub fn read_string(&self, c: &mut Cursor) -> Result<StringRef> {
+        self.string(c.read_u32()?)
+    }
+
+    /// Read a string reference from `c` where 0 is "no string" (see [`ParseCx::opt_string`]).
+    pub fn read_opt_string(&self, c: &mut Cursor) -> Result<Option<StringRef>> {
+        self.opt_string(c.read_u32()?)
+    }
+
+    /// An `UndertaleSimpleListString` (UndertaleLists.cs:208-262): `u32 count`,
+    /// then one string pointer each, none of them null.
+    pub fn read_string_list(
+        &self,
+        c: &mut Cursor,
+        site: impl Into<Site>,
+    ) -> Result<Vec<StringRef>> {
+        let count = c.read_count(4, site)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_string(c)?);
+        }
+        Ok(out)
+    }
+
+    /// Like [`ParseCx::read_string_list`], but a null pointer is `None`.
+    pub fn read_opt_string_list(
+        &self,
+        c: &mut Cursor,
+        site: impl Into<Site>,
+    ) -> Result<Vec<Option<StringRef>>> {
+        let count = c.read_count(4, site)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_opt_string(c)?);
+        }
+        Ok(out)
+    }
+
     /// The content range of the chunk `magic`, if the file has it.
     pub fn chunk(&self, magic: &[u8; 4]) -> Option<ChunkSlice> {
         self.index.find(magic).map(|e| ChunkSlice {
@@ -104,7 +250,7 @@ impl<'a> ParseCx<'a> {
             })
     }
 
-    fn string_map(&self) -> Result<Rc<HashMap<u32, u32>>> {
+    fn string_map(&self) -> Result<PointerMap> {
         if let Some(m) = self.strings.borrow().as_ref() {
             return Ok(m.clone());
         }

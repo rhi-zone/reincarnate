@@ -114,11 +114,7 @@ impl ChunkData for Strg {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        let count = u32::try_from(self.strings.len()).map_err(|_| Error::Parse {
-            context: "STRG",
-            message: "string count does not fit in u32".into(),
-        })?;
-        w.write_u32(count);
+        w.write_count(self.strings.len(), "STRG")?;
         let slots = w.reserve_slots(self.strings.len());
         for (i, s) in self.strings.iter().enumerate() {
             if self.aligned {

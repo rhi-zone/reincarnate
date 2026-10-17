@@ -7,11 +7,10 @@
 //! list of per-asset tag lists.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_object_at, expect_padding};
-use crate::chunks::gen8::note_removed_object;
 use crate::context::ParseCx;
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Site};
+use crate::layout::{expect_padding, expect_version_1, require_gms2};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -36,72 +35,25 @@ pub struct Tags {
     pub asset_tags: Vec<AssetTags>,
 }
 
-fn require_gms2(is_gms2: bool) -> Result<()> {
-    if is_gms2 {
-        return Ok(());
-    }
-    Err(Error::Unsupported {
-        chunk: "TAGS",
-        message: "UndertaleModTool refuses a TAGS chunk in a file that is not GameMaker 2 \
-                  (UndertaleChunks.cs:2543-2544, :2556-2557)"
-            .into(),
-    })
-}
+/// Where UndertaleModTool refuses TAGS outside GameMaker 2.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2543-2544, :2556-2557";
 
 /// Skip the zero padding to a 4-byte boundary and check the version word
 /// (`UndertaleChunks.cs:2559-2565`).
 fn read_header(c: &mut Cursor) -> Result<()> {
-    while !c.position().is_multiple_of(4) {
-        if c.read_u8()? != 0 {
-            return Err(Error::Parse {
-                context: "TAGS",
-                message: "non-zero padding byte (\"Padding error!\", UndertaleChunks.cs:2562)"
-                    .into(),
-            });
-        }
-    }
-    let version = c.read_u32()?;
-    if version != 1 {
-        return Err(Error::Parse {
-            context: "TAGS",
-            message: format!("version {version}, expected 1 (UndertaleChunks.cs:2564)"),
-        });
-    }
-    Ok(())
-}
-
-/// A simple string list (`UndertaleSimpleListString`, `UndertaleLists.cs:208-262`):
-/// `count`, then one string pointer each.
-fn read_string_list(cx: &ParseCx, c: &mut Cursor) -> Result<Vec<StringRef>> {
-    let count = c.read_u32()?;
-    let mut out = Vec::new();
-    for _ in 0..count {
-        out.push(cx.string(c.read_u32()?)?);
-    }
-    Ok(out)
-}
-
-fn write_string_list(w: &mut ChunkWriter, list: &[StringRef]) -> Result<()> {
-    let count = u32::try_from(list.len()).map_err(|_| Error::Parse {
-        context: "TAGS",
-        message: "string list length does not fit in u32".into(),
-    })?;
-    w.write_u32(count);
-    for &s in list {
-        w.write_string(s);
-    }
-    Ok(())
+    c.skip_zero_padding(4, "TAGS")?;
+    expect_version_1(c, "TAGS", "UndertaleChunks.cs:2564")
 }
 
 impl ChunkData for Tags {
     const MAGIC: [u8; 4] = *b"TAGS";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        require_gms2(cx.version().is_gms2())?;
-        let mut c = chunk_cursor(cx, chunk)?;
+        require_gms2(cx.version(), "TAGS", REQUIRE_GMS2)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         read_header(&mut c)?;
-        let tags = read_string_list(cx, &mut c)?;
-        let pointers = c.read_nullable_pointer_list()?;
+        let tags = cx.read_string_list(&mut c, "TAGS")?;
+        let pointers = c.read_nullable_pointer_list("TAGS")?;
         let mut asset_tags: Vec<AssetTags> = Vec::new();
         for ptr in pointers {
             let Some(ptr) = ptr else {
@@ -112,9 +64,9 @@ impl ChunkData for Tags {
                         .into(),
                 });
             };
-            expect_object_at(&c, ptr, "TAGS", "asset tags")?;
+            c.expect_object_at(ptr, Site::new("TAGS", "asset tags"))?;
             let id = c.read_i32()?;
-            let tags = read_string_list(cx, &mut c)?;
+            let tags = cx.read_string_list(&mut c, "TAGS")?;
             if asset_tags.iter().any(|a| a.id == id) {
                 return Err(Error::Unsupported {
                     chunk: "TAGS",
@@ -131,14 +83,14 @@ impl ChunkData for Tags {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        require_gms2(w.version().is_gms2())?;
+        require_gms2(w.version(), "TAGS", REQUIRE_GMS2)?;
         w.align(4);
         w.write_u32(1);
-        write_string_list(w, &self.tags)?;
+        w.write_string_list(&self.tags, "TAGS")?;
         w.write_pointer_list(self.asset_tags.len(), |w, i| {
             let a = &self.asset_tags[i];
             w.write_i32(a.id);
-            write_string_list(w, &a.tags)?;
+            w.write_string_list(&a.tags, "TAGS")?;
             Ok(true)
         })
     }
@@ -148,14 +100,12 @@ impl ChunkData for Tags {
     /// `UndertaleLists.cs:601-619`), run in the object-counting pass after the
     /// header checks of `UndertaleChunkTAGS.UnserializeObjectCount`.
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
-        require_gms2(cx.version().is_gms2())?;
-        let mut c = chunk_cursor(cx, chunk)?;
+        require_gms2(cx.version(), "TAGS", REQUIRE_GMS2)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         read_header(&mut c)?;
-        let tag_count = c.read_u32()?;
-        c.skip(4 * tag_count as usize)?;
-        if c.read_nullable_pointer_list()?.iter().any(Option::is_none) {
-            note_removed_object(cx);
-        }
+        let tag_count = c.read_count(4, "TAGS")?;
+        c.skip(4 * tag_count)?;
+        cx.scan_pointer_list(&mut c)?;
         Ok(())
     }
 }

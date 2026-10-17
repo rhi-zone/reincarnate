@@ -8,9 +8,9 @@
 //! Models/UndertalePath.cs:76-90; UndertaleLists.cs:105-146).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::sond::layout;
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::{Result, Site};
+use crate::layout::{expect_padding, pointer_table, room_in_chunk};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -53,20 +53,20 @@ impl ChunkData for Path {
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
         let mut c = cx.cursor_at(chunk.start);
-        let pointers = layout::pointer_table(&mut c, chunk, "PATH")?;
+        let pointers = pointer_table(&mut c, chunk, "PATH")?;
         let mut paths = Vec::with_capacity(pointers.len());
         for ptr in pointers {
             let Some(p) = ptr else {
                 paths.push(None);
                 continue;
             };
-            layout::at_pointer(&c, p, "PATH")?;
-            let name = cx.opt_string(c.read_u32()?)?;
-            let is_smooth = layout::bool32(&mut c, "PATH smooth")?;
-            let is_closed = layout::bool32(&mut c, "PATH closed")?;
+            c.expect_object_at(p, "PATH")?;
+            let name = cx.read_opt_string(&mut c)?;
+            let is_smooth = c.read_bool32(Site::new("PATH", "smooth"))?;
+            let is_closed = c.read_bool32(Site::new("PATH", "closed"))?;
             let precision = c.read_u32()?;
             let count = c.read_u32()? as usize;
-            layout::room(&c, chunk, count, 12, "PATH points")?;
+            room_in_chunk(&c, chunk, count, 12, Site::new("PATH", "points"))?;
             let mut points = Vec::with_capacity(count);
             for _ in 0..count {
                 points.push(PathPoint {
@@ -83,7 +83,7 @@ impl ChunkData for Path {
                 points,
             }));
         }
-        layout::finish(cx, &c, chunk, "PATH")?;
+        expect_padding(cx, &c, chunk, "PATH")?;
         Ok(Self { paths })
     }
 
@@ -95,11 +95,7 @@ impl ChunkData for Path {
                 w.write_bool32(p.is_smooth);
                 w.write_bool32(p.is_closed);
                 w.write_u32(p.precision);
-                let n = u32::try_from(p.points.len()).map_err(|_| Error::Parse {
-                    context: "PATH",
-                    message: "point count does not fit in u32".into(),
-                })?;
-                w.write_u32(n);
+                w.write_count(p.points.len(), Site::new("PATH", "points"))?;
                 for pt in &p.points {
                     w.write_f32(pt.x);
                     w.write_f32(pt.y);
@@ -115,7 +111,7 @@ impl ChunkData for Path {
     /// `UnserializeObjectCount` (UndertaleChunkTypes.cs:221-255). `UndertalePath`
     /// itself has no probes (Models/UndertalePath.cs:113-118).
     fn detect_version(cx: &ParseCx, chunk: ChunkSlice) -> Result<()> {
-        layout::scan_null_pointers(cx, &mut cx.cursor_at(chunk.start))?;
+        cx.scan_pointer_list(&mut cx.cursor_at(chunk.start))?;
         Ok(())
     }
 }

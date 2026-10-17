@@ -5,10 +5,10 @@
 //! ([`crate::chunks::glob`]): a `u32` count followed by one code id per entry.
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::dafl::{chunk_cursor, expect_padding};
 use crate::chunks::glob::{probe_global_inits, read_global_inits, write_global_inits, GlobalInit};
 use crate::context::ParseCx;
 use crate::error::Result;
+use crate::layout::expect_padding;
 use crate::writer::ChunkWriter;
 
 /// Parsed GMEN chunk.
@@ -22,7 +22,7 @@ impl ChunkData for Gmen {
     const MAGIC: [u8; 4] = *b"GMEN";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        let mut c = chunk_cursor(cx, chunk)?;
+        let mut c = cx.chunk_cursor(chunk)?;
         let inits = read_global_inits(&mut c)?;
         expect_padding(cx, &c, chunk, "GMEN")?;
         Ok(Self { inits })

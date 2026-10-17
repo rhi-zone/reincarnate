@@ -9,9 +9,9 @@
 //! a string pointer and a TPAG item pointer (:41-52).
 
 use crate::chunk::{ChunkData, ChunkSlice};
-use crate::chunks::tpag::{checked_count, expect_zero_tail, parse_error};
 use crate::context::ParseCx;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::layout::{expect_version_1, expect_zero_tail, require_gms2};
 use crate::string_table::StringRef;
 use crate::writer::ChunkWriter;
 
@@ -33,38 +33,20 @@ pub struct Embi {
 }
 
 /// EMBI exists only in GMS2 files; UndertaleModTool throws
-/// `InvalidOperationException` otherwise (UndertaleChunks.cs:2249-2250,
-/// :2257-2258).
-fn require_gms2(version_is_gms2: bool) -> Result<()> {
-    if version_is_gms2 {
-        Ok(())
-    } else {
-        Err(Error::Unsupported {
-            chunk: "EMBI",
-            message: "EMBI is GameMaker Studio 2 only; UndertaleModTool refuses it on other \
-                      versions (UndertaleChunks.cs:2257-2258)"
-                .into(),
-        })
-    }
-}
+/// `InvalidOperationException` otherwise.
+const REQUIRE_GMS2: &str = "UndertaleChunks.cs:2249-2250, :2257-2258";
 
 impl ChunkData for Embi {
     const MAGIC: [u8; 4] = *b"EMBI";
 
     fn parse(cx: &ParseCx, chunk: ChunkSlice) -> Result<Self> {
-        require_gms2(cx.version().is_gms2())?;
+        require_gms2(cx.version(), "EMBI", REQUIRE_GMS2)?;
         let mut c = cx.cursor_at(chunk.start);
-        let version = c.read_u32()?;
-        if version != 1 {
-            return Err(parse_error(
-                "EMBI",
-                format!("expected EMBI version 1, found {version} (UndertaleChunks.cs:2259-2260)"),
-            ));
-        }
-        let count = checked_count(cx, c.read_u32()?, 8, "EMBI")?;
+        expect_version_1(&mut c, "EMBI", "UndertaleChunks.cs:2259-2260")?;
+        let count = c.read_count(8, "EMBI")?;
         let mut images = Vec::with_capacity(count);
         for _ in 0..count {
-            let name = cx.string(c.read_u32()?)?;
+            let name = cx.read_string(&mut c)?;
             let texture = cx.opt_object_index(b"TPAG", c.read_u32()?)?;
             images.push(EmbeddedImage { name, texture });
         }
@@ -73,11 +55,9 @@ impl ChunkData for Embi {
     }
 
     fn serialize(&self, w: &mut ChunkWriter) -> Result<()> {
-        require_gms2(w.version().is_gms2())?;
+        require_gms2(w.version(), "EMBI", REQUIRE_GMS2)?;
         w.write_u32(1);
-        let count = u32::try_from(self.images.len())
-            .map_err(|_| parse_error("EMBI", "image count does not fit in u32".into()))?;
-        w.write_u32(count);
+        w.write_count(self.images.len(), "EMBI")?;
         for image in &self.images {
             w.write_string(image.name);
             w.write_opt_object_ref(*b"TPAG", image.texture);
