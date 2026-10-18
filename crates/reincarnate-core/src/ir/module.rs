@@ -627,9 +627,11 @@ impl Module {
     /// Comparison ops = 6 (cmp_eq, cmp_ne, cmp_lt, cmp_le, cmp_ge, cmp_gt) → 50.
     /// Wrapping 32-bit `sub_i32` and `mul_i32` → 52.
     /// 64-bit `bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `bitnot_i64` → 57.
+    /// `shr_i64`, `add_i64`, `sub_i64`, `mul_i64`, `div_i64`, `trunc_f64_i64` → 63.
+    /// `format_g_f64`, `strtod_f64`, `atoi_i32` → 66.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 57;
+    pub const NUM_CORE_BUILTINS: u32 = 66;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -741,13 +743,88 @@ impl Module {
         // 64-bit bitwise operations on `Int(64)` operands, exact in the full
         // 64 bits (no ToInt32 narrowing). `shl_i64` takes the count as the
         // low 6 bits of its right operand (two's complement, so a negative
-        // count is masked too) and wraps the result to 64 bits. Right shifts
-        // have no 64-bit builtin yet (TODO.md).
+        // count is masked too) and wraps the result to 64 bits.
         reg(self, "bitand_i64", bin(Type::Int(64)));
         reg(self, "bitor_i64", bin(Type::Int(64)));
         reg(self, "bitxor_i64", bin(Type::Int(64)));
         reg(self, "shl_i64", bin(Type::Int(64)));
         reg(self, "bitnot_i64", un(Type::Int(64)));
+        // Arithmetic right shift of a signed 64-bit integer: the sign bit is
+        // copied into the vacated bits, and the count is the low 6 bits of the
+        // right operand (two's complement, so a negative count is masked too).
+        // The result is always in range, so it needs no wrapping.
+        reg(self, "shr_i64", bin(Type::Int(64)));
+        // Wrapping 64-bit addition, subtraction and multiplication: the
+        // two's-complement result modulo 2^64 of two `Int(64)` operands.
+        reg(self, "add_i64", bin(Type::Int(64)));
+        reg(self, "sub_i64", bin(Type::Int(64)));
+        reg(self, "mul_i64", bin(Type::Int(64)));
+        // Signed 64-bit division, truncating toward zero, wrapped to 64 bits
+        // (`i64::MIN / -1` is `i64::MIN`). The divisor must not be zero: the
+        // result is not defined, and a bigint division by zero throws.
+        reg(self, "div_i64", bin(Type::Int(64)));
+        // Truncation of a finite `Float(64)` toward zero to an `Int(64)`. The
+        // caller guarantees that the operand is finite and that its truncation
+        // is within the 64-bit signed range; the result for any other operand
+        // is not defined (a bigint conversion of one throws).
+        reg(
+            self,
+            "trunc_f64_i64",
+            FunctionSig {
+                params: vec![Type::Float(64)],
+                return_ty: Type::Int(64),
+                ..Default::default()
+            },
+        );
+
+        // C library conversions between numbers and strings. Which C library
+        // (and so which spelling of an exponent) is a parameter, not a
+        // property of these builtins.
+        //
+        // `format_g_f64(x, precision, min_exp_digits)` is `printf("%.*g")` of a
+        // finite `x`: `precision` significant digits (at least 1), trailing
+        // zeros removed, and the exponent form (`d.ddde+XX`) when the decimal
+        // exponent is below -4 or at least `precision`; the exponent has at
+        // least `min_exp_digits` digits (two on POSIX, three on the Windows C
+        // runtime before the universal C runtime). The result for a NaN or an
+        // infinity is not defined; the caller spells them.
+        reg(
+            self,
+            "format_g_f64",
+            FunctionSig {
+                params: vec![Type::Float(64), Type::Int(32), Type::Int(32)],
+                return_ty: Type::String,
+                ..Default::default()
+            },
+        );
+        // `strtod_f64(s, hex)` is C `strtod` of `s`: the longest prefix after
+        // C white space (space, \t, \n, \v, \f, \r) that is a decimal number
+        // (digits with an optional point and an optional exponent) or, when
+        // `hex` is true and it comes first, a signed `0x` hexadecimal integer;
+        // 0 when there is none. Infinity and NaN spellings are not numbers
+        // here.
+        reg(
+            self,
+            "strtod_f64",
+            FunctionSig {
+                params: vec![Type::String, Type::Bool],
+                return_ty: Type::Float(64),
+                ..Default::default()
+            },
+        );
+        // `atoi_i32(s)` is C `atoi` of `s`: optional C white space, an optional
+        // sign and decimal digits, 0 when there are none; a value outside the
+        // 32-bit signed range is clamped to it (the C library does not define
+        // the result).
+        reg(
+            self,
+            "atoi_i32",
+            FunctionSig {
+                params: vec![Type::String],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
 
         // Math: single-argument f64 → f64.
         for op in &[

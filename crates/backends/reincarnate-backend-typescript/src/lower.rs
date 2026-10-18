@@ -670,6 +670,68 @@ fn lower_builtin_opt(
             })
         }
 
+        // `BigInt.asIntN(64, a + b)` (and `-`, `*`, `/`): a bigint operation does
+        // not wrap, so the exact result is wrapped to 64 bits.
+        // A bigint `/` truncates toward zero.
+        "add_i64" | "sub_i64" | "mul_i64" | "div_i64" => {
+            let op = match op_name {
+                "add_i64" => BinOp::Add,
+                "sub_i64" => BinOp::Sub,
+                "mul_i64" => BinOp::Mul,
+                _ => BinOp::Div,
+            };
+            Some(JsExpr::Call {
+                callee: Box::new(build_dotted_path("BigInt.asIntN")),
+                args: vec![
+                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
+                    bin_op(op_name, op, args, ctx)?,
+                ],
+            })
+        }
+        // Arithmetic right shift: `a >> (count & 63n)`. A bigint `>>` copies
+        // the sign bit, and the result is within the 64-bit range, so it
+        // needs no wrapping.
+        "shr_i64" => {
+            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
+            let masked = JsExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(count),
+                rhs: Box::new(JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::Int64(63),
+                )),
+            };
+            Some(JsExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(value),
+                rhs: Box::new(masked),
+            })
+        }
+        // `BigInt(Math.trunc(x))`: the truncation makes the number whole, and
+        // the caller guarantees it is finite and in the 64-bit range.
+        "trunc_f64_i64" => Some(JsExpr::Call {
+            callee: Box::new(JsExpr::Var("BigInt".to_string())),
+            args: vec![JsExpr::Call {
+                callee: Box::new(build_dotted_path("Math.trunc")),
+                args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+            }],
+        }),
+
+        // --- C library conversions (see `lower_c_library`) ---
+        "format_g_f64" => Some(crate::lower_c_library::format_g(
+            lower_expr(arg(op_name, args, 0)?, ctx)?,
+            lower_expr(arg(op_name, args, 1)?, ctx)?,
+            lower_expr(arg(op_name, args, 2)?, ctx)?,
+        )),
+        "strtod_f64" => Some(crate::lower_c_library::strtod(
+            lower_expr(arg(op_name, args, 0)?, ctx)?,
+            lower_expr(arg(op_name, args, 1)?, ctx)?,
+        )),
+        "atoi_i32" => Some(crate::lower_c_library::atoi(lower_expr(
+            arg(op_name, args, 0)?,
+            ctx,
+        )?)),
+
         // --- Unary ops ---
         "neg_f64" => Some(unary_op(op_name, UnaryOp::Neg, args, ctx)?),
         "bitnot_i32" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),
