@@ -299,8 +299,11 @@ instruction; no compiler output holds one. `datawin` now reads and writes both w
 
 ## What this settles or contradicts in TODO.md and the translation
 
-No translation code was changed. Against the entries in "GameMaker bytecode operators refused
-because a source does not establish them" and the rules marked as translated from HTML5:
+The frontend's translation of these operators follows these results since the commits after this
+section was written (`crates/frontends/reincarnate-frontend-gamemaker/src/translate/runner_results.rs`
+checks every typed case of the result files; TODO.md lists what stays refused and why). What the
+observations settled or contradicted, against the entries in "GameMaker bytecode operators refused
+because a source does not establish them" and the rules that were translated from HTML5:
 
 - **`Rem`.** Settled by observation on all six runners: `7 div 0.5` is a divide-by-zero error
   (the divisor is truncated to an integer first, as HTML5 `yyfdiv` does); `5 div 0` is the same

@@ -2,12 +2,13 @@
 
 What the repo has today, one line each, with its entry point.
 
-Status: present in code; not tested working, except as stated here. Ran on 2026-10-18: `cargo test --workspace --offline -- --include-ignored` (1271 passed, 0 failed) and `cargo clippy --workspace --all-targets --offline` (no warnings). The datawin corpus tests (`#[ignore]`) read the manifests in `~/reincarnate/gamemaker/*/reincarnate.json`; a corpus whose data file is missing prints `SKIPPED` and the test fails if no corpus has data. On that run 13 of 18 corpora had data (absent: chronicon, csd2, downwell, forager, momodora). The runner probe tests (`gm_runner_probes`) skipped in that run (no `GM_PROBE_DISPLAY`); they were run separately, results in `docs/gamemaker-runner-probes.md`. Nothing else was run: no `extract`, `emit` or `check` against a project; during the frontend migration `emit` was observed to fail identically before and after on all 13 games.
+Status: present in code; not tested working, except as stated here. Ran on 2026-10-18: `cargo test --workspace --offline -- --include-ignored` (1297 passed, 0 failed) and `cargo clippy --workspace --all-targets --offline` (no warnings). The datawin corpus tests (`#[ignore]`) read the manifests in `~/reincarnate/gamemaker/*/reincarnate.json`; a corpus whose data file is missing prints `SKIPPED` and the test fails if no corpus has data. On that run 13 of 18 corpora had data (absent: chronicon, csd2, downwell, forager, momodora). The runner probe tests (`gm_runner_probes`) skipped in that run (no `GM_PROBE_DISPLAY`); they were run separately, results in `docs/gamemaker-runner-probes.md`. Nothing else was run: no `extract`, `emit` or `check` against a project; during the frontend migration `emit` was observed to fail identically before and after on all 13 games.
 
 ## core (`crates/reincarnate-core`)
 
 - IR: builder (`ir/builder.rs`), printer (`ir/printer.rs`), types (`ir/ty.rs`, `TypeInterner` and `Module.types` in `ir/module.rs`), cross-module linker (`pipeline/linker.rs`, `link_modules`).
 - Structurizer (`ir/structurize.rs`): CFG to if/while/for shapes; refuses irreducible subgraphs and nesting beyond `MAX_DEPTH` with `UnsupportedLowering`.
+- Core builtins (`ir/module.rs`, `NUM_CORE_BUILTINS` = 66): f64 arithmetic and math, wrapping `Int(32)` and `Int(64)` `add`/`sub`/`mul` (`div_i64` too), 32- and 64-bit bitwise operations and shifts (`shl_i64`, `shr_i64`: arithmetic, count modulo 64), `trunc_f64_i64`, the C library conversions `format_g_f64` (`printf("%.*g")`), `strtod_f64` and `atoi_i32`, boolean, comparison and `select`.
 - Passes (`transforms/`): `inline`, `constant-folding`, `cfg-simplify`, `mem2reg`, `redundant-cast-elimination`, `dead-code-elimination`, `validate-no-escaped-type-vars`, `coroutine-lowering` (refuses every function carrying coroutine metadata).
 - Pipeline traits `Frontend`, `Backend`, `Checker` (`pipeline/`); presets `literal` and `optimized` (`pipeline/config.rs`).
 - Project model: manifest, assets, runtime config (`project/`).
@@ -22,13 +23,13 @@ Status: present in code; not tested working, except as stated here. Ran on 2026-
 
 ## frontends (`crates/frontends`)
 
-- `reincarnate-frontend-gamemaker`: data.win to IR (`lib.rs`); IR bodies for runtime functions (`runtime_bodies.rs`); textures and audio extracted from data.win, icon from a sibling `.exe` (`assets.rs`).
+- `reincarnate-frontend-gamemaker`: data.win to IR (`lib.rs`); IR bodies for runtime functions (`runtime_bodies.rs`); textures and audio extracted from data.win, icon from a sibling `.exe` (`assets.rs`). The bytecode operators follow the real VM runners (`translate/ops.rs`, `translate/runner.rs`; bytecode 15, 16 and 17 chosen by the GEN8 bytecode version): `Rem`/`Mod` by a constant, 32- and 64-bit wraparound, `Shl`/`Shr` counts, real conversions to Int32/Int64/String, String conversions on bytecode 15 and 16, NaN and infinity equality, String against number comparison. Every case the runner answers with an error stays refused, quoting its message, because the IR cannot raise a GML error; `Variable` operands stay refused. `translate/runner_results.rs` translates every typed case of every file in `docs/gamemaker-runner-probes/results/` for the bytecode version of its runner, emits it as TypeScript, runs it under `bun` and compares with the runner's output (it needs `bun`; on this run 1058, 1378, 1331, 1331, 1331 and 1331 cases matched for the bytecode 15, 16 and 17 (2023.8, 2024.4, 2024.11, 2024.13) files, none differed, and every error case was refused).
 - `reincarnate-frontend-flash`: swf/abc to IR (`lib.rs`); `check_tags` errors on tags it neither consumes nor judges irrelevant.
 - `reincarnate-frontend-twine`: html to IR (`extract.rs`), SugarCube (`sugarcube/`) and Harlowe (`harlowe/`).
 
 ## backend and checker
 
-- `reincarnate-backend-typescript`: modules and classes (`emit/`), per-engine rewrites (`rewrites/`), scaffold `index.html`, `tsconfig.json`, `package.json` (`scaffold.rs`).
+- `reincarnate-backend-typescript`: modules and classes (`emit/`), per-engine rewrites (`rewrites/`), scaffold `index.html`, `tsconfig.json`, `package.json` (`scaffold.rs`); native lowering of the core builtins (`lower.rs`; the C library conversions as immediately called arrow functions in `lower_c_library.rs`).
 - `reincarnate-checker-typescript`: runs tsgo via `bunx` (`src/lib.rs`).
 
 ## datawin (`crates/formats/datawin`)
@@ -66,6 +67,6 @@ Status: present in code; not tested working, except as stated here. Ran on 2026-
 
 ## tests
 
-- 1271 tests passed in the run above: datawin 490 (5 lib unit tests, the rest integration tests under `tests/`, including the `#[ignore]` corpus tests listed below), core 318 plus 1 doc test, backend-typescript 121, twine 206, gamemaker 74, flash 56, checker-typescript 5.
+- 1297 tests passed in the run above: datawin 490 (5 lib unit tests, the rest integration tests under `tests/`, including the `#[ignore]` corpus tests listed below), core 318 plus 1 doc test, backend-typescript 125, twine 206, gamemaker 96, flash 56, checker-typescript 5.
 - Fixtures: `crates/formats/datawin/tests/fixtures` (18 files, built by `src/bin/gen_fixtures.rs` from typed values), plus hand-derived golden byte sequences in `tests/*_fixtures.rs`.
 - `#[ignore]` corpus tests: datawin `tests/{meta,gfx,audio,code,world,seq}_corpus.rs`, `strg.rs`, `form_roundtrip.rs`, `envelope_corpus.rs`, `linkage_corpus.rs`, `chronicon_corpus.rs`; `reincarnate-frontend-twine/tests` (`debug_errors.rs` 2, `sugarcube_e2e.rs` 2).
