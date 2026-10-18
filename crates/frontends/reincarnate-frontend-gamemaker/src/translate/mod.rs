@@ -14,6 +14,9 @@ use reincarnate_core::ir::value::{Constant, ValueId};
 mod cfg;
 mod constants;
 mod ops;
+mod runner;
+#[cfg(test)]
+mod runner_results;
 #[cfg(test)]
 mod tests;
 mod variable_access;

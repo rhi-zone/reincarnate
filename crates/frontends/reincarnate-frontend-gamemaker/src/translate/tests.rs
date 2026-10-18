@@ -68,7 +68,7 @@ fn at(offset: u32) -> CodeRef {
 ///
 /// `code_base = at(0)` so ref-map keys are the decoded instruction offsets of entry 0.
 #[allow(clippy::too_many_arguments)]
-fn make_ctx<'a>(
+pub(super) fn make_ctx<'a>(
     has_self: bool,
     arg_count: u16,
     variables: &'a [(String, i32)],
@@ -122,7 +122,7 @@ fn collect_ops(func: &reincarnate_core::ir::func::Function) -> Vec<Op> {
 }
 
 /// Build and encode a Push instruction for an Int16 constant.
-fn pushi(val: i16) -> Instruction {
+pub(super) fn pushi(val: i16) -> Instruction {
     Instruction {
         offset: 0,
         opcode: Opcode::PushI,
@@ -179,7 +179,7 @@ fn exit_inst() -> Instruction {
 }
 
 /// Build a Ret instruction (pops value from stack and returns it).
-fn ret_inst() -> Instruction {
+pub(super) fn ret_inst() -> Instruction {
     Instruction {
         offset: 0,
         opcode: Opcode::Ret,
@@ -901,6 +901,14 @@ fn test_arithmetic_add_sub_mul() {
 
 /// Translate `instructions` against the GML test module and return the function.
 fn translate_gml(instructions: Vec<Instruction>) -> reincarnate_core::ir::func::Function {
+    translate_gml_for(17, instructions)
+}
+
+/// Translate `instructions` as the input file of bytecode version `version`.
+fn translate_gml_for(
+    version: u8,
+    instructions: Vec<Instruction>,
+) -> reincarnate_core::ir::func::Function {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
@@ -908,7 +916,7 @@ fn translate_gml(instructions: Vec<Instruction>) -> reincarnate_core::ir::func::
     let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
-    let ctx = make_ctx(
+    let mut ctx = make_ctx(
         false,
         0,
         &vars,
@@ -919,6 +927,7 @@ fn translate_gml(instructions: Vec<Instruction>) -> reincarnate_core::ir::func::
         &script_names,
         &GML_MODULE.runtime_registry,
     );
+    ctx.bytecode_version = datawin::BytecodeVersion(version);
     translate_code_entry(&bytecode, "test_gml", &ctx)
         .expect("translation failed")
         .0
@@ -1108,7 +1117,7 @@ fn test_unestablished_cmp_operand_pairs_are_errors() {
             (DataType::Variable, DataType::Variable),
             (DataType::Variable, DataType::Double),
             (DataType::Int32, DataType::Variable),
-            (DataType::String, DataType::Double),
+            (DataType::String, DataType::Bool),
             (DataType::Bool, DataType::Bool),
             (DataType::Int64, DataType::Int64),
             (DataType::Float, DataType::Float),
@@ -1305,6 +1314,12 @@ fn test_push_double_constant() {
 
 /// Translate `instructions` as a self-less script and return the error.
 fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
+    translate_expecting_error_for(17, instructions)
+}
+
+/// Translate `instructions` as the input file of bytecode version `version`
+/// and return the error.
+fn translate_expecting_error_for(version: u8, instructions: Vec<Instruction>) -> String {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
@@ -1312,7 +1327,7 @@ fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
     let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
     let script_names: HashSet<String> = HashSet::new();
-    let ctx = make_ctx(
+    let mut ctx = make_ctx(
         false,
         0,
         &vars,
@@ -1323,6 +1338,7 @@ fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
         &script_names,
         &GML_MODULE.runtime_registry,
     );
+    ctx.bytecode_version = datawin::BytecodeVersion(version);
     match translate_code_entry(&bytecode, "test_error", &ctx) {
         Ok(_) => panic!("translation must fail"),
         Err(e) => e,
@@ -1426,7 +1442,7 @@ fn translate_tables_expecting_error(
     }
 }
 
-fn conv_inst(from: DataType, to: DataType) -> Instruction {
+pub(super) fn conv_inst(from: DataType, to: DataType) -> Instruction {
     Instruction {
         offset: 0,
         opcode: Opcode::Conv,
@@ -1446,32 +1462,26 @@ fn popz_any() -> Instruction {
     }
 }
 
-/// Conv to Int32 truncates a Real (GameMaker-HTML5 yyGetInt32: `~~v`), maps a
-/// Bool to 0 or 1, and leaves an Int32 or Int16 unchanged.
+/// Conv to Int32 of a Real is `real_to_int32_f64` (truncation toward zero in
+/// the 32-bit range, `-2147483648` for everything else: results
+/// `bc15-1.0.0.1255.tsv` ... `bc17-2024.13.tsv`, cases `toi.conv.d.i`); a Bool
+/// is 1 or 0; an Int32 or Int16 is unchanged.
 #[test]
 fn test_conv_to_int32() {
-    use reincarnate_core::ir::inst::CastKind;
-    // Double -> Int32: ToInt32, then back to the Real-typed slot.
+    // Double -> Int32.
     let func = translate_gml(vec![
         pushi(1),
         conv_inst(DataType::Double, DataType::Int32),
         popz_any(),
         exit_inst(),
     ]);
-    let casts: Vec<_> = func
-        .insts
-        .values()
-        .filter_map(|i| match &i.op {
-            Op::Cast(_, ty, CastKind::Coerce) => Some(ty.clone()),
-            _ => None,
-        })
-        .collect();
+    let calls = named_calls(&func);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "real_to_int32_f64");
     assert_eq!(
-        casts,
-        vec![
-            reincarnate_core::ir::ty::Type::Int(32),
-            reincarnate_core::ir::ty::Type::Float(64)
-        ]
+        func.value_types[call_result(&func, "real_to_int32_f64")],
+        reincarnate_core::ir::ty::Type::Float(64),
+        "the result stays in the Real-typed slot of every Int32 value"
     );
     // Bool -> Int32: 1 or 0, selected by the Bool.
     let func = translate_gml(vec![
@@ -1534,23 +1544,19 @@ fn test_conv_whole_number_to_string() {
     }
 }
 
-/// Conversions no source establishes stay refused.
+/// Conversions no case covers stay refused.
 #[test]
 fn test_unestablished_conversions_are_errors() {
     for (from, to) in [
         (DataType::Variable, DataType::Int32),
         (DataType::Variable, DataType::Bool),
         (DataType::Variable, DataType::String),
-        (DataType::String, DataType::Int32),
-        (DataType::String, DataType::Bool),
         (DataType::Int64, DataType::Int32),
         (DataType::Int16, DataType::Int16),
         (DataType::Double, DataType::Int16),
-        (DataType::Double, DataType::Int64),
         (DataType::Variable, DataType::Int64),
-        (DataType::Double, DataType::String),
-        (DataType::Bool, DataType::String),
         (DataType::Bool, DataType::Bool),
+        (DataType::String, DataType::Int64),
     ] {
         let err =
             translate_expecting_error(vec![pushi(1), conv_inst(from, to), popz_any(), exit_inst()]);
@@ -1615,11 +1621,11 @@ fn test_mixed_int32_variable_arithmetic_is_an_error() {
     }
 }
 
-/// Int32/Int16 arithmetic (32-bit wraparound, integer division) is not
-/// established by the repo, and Bool/String(non-Add) have no arithmetic.
+/// Operations on two operands of a type no case covers are refused:
+/// `Int16`, `Bool`, and the `Int32` `Div` and `Mod`.
 #[test]
 fn test_non_double_arithmetic_is_an_error() {
-    for t in [DataType::Int32, DataType::Int16, DataType::Bool] {
+    for t in [DataType::Int16, DataType::Bool] {
         for op in [
             Opcode::Add,
             Opcode::Sub,
@@ -1630,6 +1636,13 @@ fn test_non_double_arithmetic_is_an_error() {
             let err = translate_expecting_error(binary_arith(op, t, t));
             assert!(err.contains("is not translated"), "{op:?}/{t:?}: {err}");
         }
+    }
+    for op in [Opcode::Div, Opcode::Mod] {
+        let err = translate_expecting_error(binary_arith(op, DataType::Int32, DataType::Int32));
+        assert!(
+            err.contains(&format!("{op:?} on Int32 operands is not translated")),
+            "{op:?}: {err}"
+        );
     }
     let err = translate_expecting_error(binary_arith(
         Opcode::Sub,
@@ -1664,12 +1677,10 @@ fn test_double_with_whole_number_operands_is_f64_arithmetic() {
     }
 }
 
-/// Two whole numbers, and anything with a Variable, Float, Int64 or Bool, stay
-/// refused with a message naming the reason.
+/// Operand pairs no case covers stay refused with a message naming the reason.
 #[test]
 fn test_unestablished_arithmetic_operand_pairs_are_errors() {
     for (t1, t2, reason) in [
-        (DataType::Int32, DataType::Int32, "wraparound"),
         (DataType::Int16, DataType::Int32, "mixed operand types"),
         (
             DataType::Variable,
@@ -1681,10 +1692,9 @@ fn test_unestablished_arithmetic_operand_pairs_are_errors() {
             DataType::Variable,
             "Variable-typed operand",
         ),
-        (DataType::Int64, DataType::Int64, "Int64"),
         (DataType::Int64, DataType::Double, "mixed operand types"),
         (DataType::Float, DataType::Double, "mixed operand types"),
-        (DataType::Bool, DataType::Double, "mixed operand types"),
+        (DataType::Bool, DataType::Double, "with a Bool operand"),
     ] {
         let err = translate_expecting_error(binary_arith(Opcode::Add, t1, t2));
         assert!(err.contains(reason), "{t1:?}/{t2:?}: {err}");
@@ -1698,17 +1708,6 @@ fn test_float_arithmetic_is_an_error() {
     let err =
         translate_expecting_error(binary_arith(Opcode::Add, DataType::Float, DataType::Float));
     assert!(err.contains("Float (single-precision)"), "{err}");
-}
-
-/// Rem is not translated.
-#[test]
-fn test_rem_is_an_error() {
-    let err = translate_expecting_error(binary_arith(
-        Opcode::Rem,
-        DataType::Double,
-        DataType::Double,
-    ));
-    assert!(err.contains("Rem (GML `div`) is not translated"), "{err}");
 }
 
 /// A branch to something that is not a decoded instruction is an error, not a
@@ -2264,67 +2263,6 @@ fn test_int64_bitwise_with_a_real_operand_is_an_error() {
     );
 }
 
-/// `Shl` on `Int64` operands: a count of 64 or more (as a 32-bit integer) gives
-/// 0, any other count is masked to 6 bits by `shl_i64` (GameMaker-HTML5
-/// `yyfbitshiftleft`; Underanalyzer `BinaryChainNode`).
-#[test]
-fn test_int64_shl_has_the_count_rule() {
-    use reincarnate_core::ir::ty::Type;
-    let func = translate_gml(vec![
-        push_i64(1),
-        push_i64(70),
-        bitwise_inst(Opcode::Shl, DataType::Int64, DataType::Int64),
-        popz_any(),
-        exit_inst(),
-    ]);
-    let calls = named_calls(&func);
-    let names: Vec<_> = calls.iter().map(|(n, _)| *n).collect();
-    assert_eq!(
-        names,
-        vec![
-            "bitand_i64",
-            "cmp_ge",
-            "cmp_lt",
-            "and_bool",
-            "shl_i64",
-            "select"
-        ]
-    );
-    // The count is narrowed to its low 32 bits, and compared as a signed
-    // 32-bit integer: at least 64 and below 2^31 in the unsigned reading.
-    assert_eq!(int64_const_of(&func, calls[0].1[0]), Some(70));
-    assert_eq!(int64_const_of(&func, calls[0].1[1]), Some(0xFFFF_FFFF));
-    assert_eq!(int64_const_of(&func, calls[1].1[1]), Some(64));
-    assert_eq!(int64_const_of(&func, calls[2].1[1]), Some(0x8000_0000));
-    // The shift receives the whole count (it masks it), and its result is
-    // replaced by 0 when the count is too large.
-    assert_eq!(int64_const_of(&func, calls[4].1[0]), Some(1));
-    assert_eq!(int64_const_of(&func, calls[4].1[1]), Some(70));
-    assert_eq!(int64_const_of(&func, calls[5].1[1]), Some(0));
-    assert_eq!(calls[5].1[2], call_result(&func, "shl_i64"));
-    assert_eq!(
-        func.value_types[call_result(&func, "select")],
-        Type::Int(64)
-    );
-}
-
-/// `Shr` on `Int64` operands is not translated: the sources disagree on a
-/// negative left operand.
-#[test]
-fn test_int64_shr_is_an_error() {
-    let err = translate_expecting_error(vec![
-        push_i64(-5),
-        push_i64(1),
-        bitwise_inst(Opcode::Shr, DataType::Int64, DataType::Int64),
-        popz_any(),
-        exit_inst(),
-    ]);
-    assert!(
-        err.contains("Shr on an Int64 operand is not translated"),
-        "{err}"
-    );
-}
-
 /// `Not` is `!` on a Bool, the 64-bit complement on an Int64 and the
 /// complement of a whole number on an Int32; any other type is an error.
 #[test]
@@ -2398,5 +2336,861 @@ fn test_conv_with_int64() {
             vec![Type::Float(64)],
             "Int64 to {to:?}"
         );
+    }
+}
+
+// -----------------------------------------------------------------------
+// Operators checked against the runner results
+//
+// Cases are cited as `<result file>` `<case id>`: the second column of
+// `docs/gamemaker-runner-probes/results/<result file>`. `runner_results.rs`
+// checks every case of every file end to end; the tests here pin the shape of
+// the translation and of each refusal.
+// -----------------------------------------------------------------------
+
+/// Instructions that leave a value the translator cannot prove constant on the
+/// stack: the Boolean of a comparison, as a Double.
+fn non_constant_double() -> Vec<Instruction> {
+    use datawin::bytecode::types::ComparisonKind;
+    vec![
+        pushi(1),
+        pushi(2),
+        cmp_inst(ComparisonKind::Less, DataType::Double, DataType::Double),
+        conv_inst(DataType::Bool, DataType::Double),
+    ]
+}
+
+/// `pushi 1`, `right...`, then the instruction: the right operand is built by
+/// `right`.
+fn binary_with_right(
+    opcode: Opcode,
+    type1: DataType,
+    type2: DataType,
+    right: Vec<Instruction>,
+) -> Vec<Instruction> {
+    let mut out = vec![pushi(1)];
+    out.extend(right);
+    out.push(Instruction {
+        offset: 0,
+        opcode,
+        type1,
+        type2,
+        operand: Operand::None,
+    });
+    out.push(popz_any());
+    out.push(exit_inst());
+    out
+}
+
+/// `Add`, `Sub` and `Mul` of two Int32 operands wrap at 32 bits.
+///
+/// - `bc15-1.0.0.1255.tsv` ... `bc17-2024.13.tsv`, `arith.add.i.i 2147483647i 1i`
+///   (`-2147483648`), `arith.sub.i.i -2147483648i 1i` (`2147483647`),
+///   `arith.mul.i.i 65536i 65536i` (`0`), `arith.add.i.i 32767i 1i` (`32768`).
+#[test]
+fn test_int32_add_sub_mul_wrap_at_32_bits() {
+    use reincarnate_core::ir::ty::Type;
+    for version in [15, 16, 17] {
+        for (opcode, builtin) in [
+            (Opcode::Add, "add_i32"),
+            (Opcode::Sub, "sub_i32"),
+            (Opcode::Mul, "mul_i32"),
+        ] {
+            let func = translate_gml_for(
+                version,
+                binary_arith(opcode, DataType::Int32, DataType::Int32),
+            );
+            let calls = named_calls(&func);
+            assert_eq!(calls.len(), 1, "{opcode:?} v{version}: {calls:?}");
+            assert_eq!(calls[0].0, builtin);
+            assert_eq!(
+                coerce_targets(&func),
+                vec![Type::Int(32), Type::Int(32), Type::Float(64)],
+                "operands to Int32, result back to the Real-typed slot"
+            );
+            assert_eq!(func.value_types[calls[0].1[0]], Type::Int(32));
+        }
+    }
+}
+
+/// `Add`, `Sub` and `Mul` with an Int64 operand wrap at 64 bits; an Int32
+/// operand is widened.
+///
+/// - `arith.add.l.l 9223372036854775807L 1L` (`-9223372036854775808`),
+///   `arith.mul.l.l 4294967296L 4294967296L` (`0`), `arith.sub.l.l 5L 7L`
+///   (`-2`), `arith.add.l.i 1i 2L` (`3`, int64), all result files.
+#[test]
+fn test_int64_add_sub_mul_wrap_at_64_bits() {
+    use reincarnate_core::ir::ty::Type;
+    for version in [15, 16, 17] {
+        for (opcode, builtin) in [
+            (Opcode::Add, "add_i64"),
+            (Opcode::Sub, "sub_i64"),
+            (Opcode::Mul, "mul_i64"),
+        ] {
+            let func = translate_gml_for(
+                version,
+                vec![
+                    push_i64(i64::MAX),
+                    push_i64(1),
+                    bitwise_inst(opcode, DataType::Int64, DataType::Int64),
+                    popz_any(),
+                    exit_inst(),
+                ],
+            );
+            let calls = named_calls(&func);
+            assert_eq!(calls.len(), 1, "{opcode:?} v{version}: {calls:?}");
+            assert_eq!(calls[0].0, builtin);
+            assert_eq!(int64_const_of(&func, calls[0].1[0]), Some(i64::MAX));
+            assert_eq!(func.value_types[call_result(&func, builtin)], Type::Int(64));
+            assert!(coerce_targets(&func).is_empty());
+        }
+    }
+    // `arith.add.l.i 1i 2L`: the left operand an Int32, the right an Int64.
+    let func = translate_gml(vec![
+        pushi(1),
+        push_i64(2),
+        bitwise_inst(Opcode::Add, DataType::Int64, DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "add_i64");
+    assert_eq!(coerce_targets(&func), vec![Type::Int(32), Type::Int(64)]);
+    // The Int32 on the right.
+    let func = translate_gml(vec![
+        push_i64(2),
+        pushi(1),
+        bitwise_inst(Opcode::Add, DataType::Int32, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "add_i64");
+}
+
+/// `Rem` (GML `div`) truncates toward zero by a constant divisor.
+///
+/// - `rem.rem.i.i -7i 2i`, `rem.rem.d.d -7.0 2.0` (`-3`), `rem.rem.i.i 7i 2i`,
+///   `rem.rem.i.d 7.0 2i` (`3`), `rem.rem.d.d 1099511627776.0 3.0`
+///   (`366503875925`), every result file.
+#[test]
+fn test_rem_by_a_constant_truncates() {
+    for version in [15, 16, 17] {
+        for (t1, t2) in [
+            (DataType::Double, DataType::Double),
+            (DataType::Int32, DataType::Double),
+            (DataType::Double, DataType::Int32),
+            (DataType::Int32, DataType::Int32),
+        ] {
+            let func = translate_gml_for(
+                version,
+                binary_with_right(Opcode::Rem, t1, t2, vec![push_double(2.5)]),
+            );
+            let names: Vec<_> = named_calls(&func).iter().map(|(n, _)| *n).collect();
+            assert_eq!(
+                names,
+                vec!["div_f64", "trunc_f64", "add_f64"],
+                "{t1:?} {t2:?}"
+            );
+            let calls = named_calls(&func);
+            // The divisor is the constant's truncation.
+            assert_eq!(float_const_of(&func, calls[0].1[1]), Some(2.0));
+        }
+    }
+}
+
+/// A `Rem` divisor the runner answers with an error, or that is not known, is
+/// refused: `DoRem :: Divide by zero` for a divisor that truncates to zero
+/// (`rem.rem.d.d 7.0 0.5`, `rem.rem.d.d 5.0 0.0`, `rem.rem.i.i 5i 0i`,
+/// `rem.rem.d.i 7i 0.5`, every result file).
+#[test]
+fn test_rem_by_zero_or_an_unknown_divisor_is_refused() {
+    for version in [15, 16, 17] {
+        for divisor in [
+            vec![push_double(0.0)],
+            vec![push_double(0.5)],
+            vec![push_double(-0.99)],
+            vec![push_double(f64::NAN)],
+            vec![push_double(-1.0)],
+            vec![push_double(-1.5)],
+            vec![push_double(1e300)],
+            non_constant_double(),
+        ] {
+            let err = translate_expecting_error_for(
+                version,
+                binary_with_right(Opcode::Rem, DataType::Double, DataType::Double, divisor),
+            );
+            assert!(err.contains("Rem is not translated"), "{err}");
+            assert!(err.contains("DoRem :: Divide by zero"), "{err}");
+        }
+    }
+}
+
+/// `Rem` of two Int64 operands by a constant other than 0 and -1 is
+/// `div_i64`: `rem.rem.l.l -7L 2L` is `-3`, int64, every result file.
+#[test]
+fn test_int64_rem_by_a_constant() {
+    let func = translate_gml(vec![
+        push_i64(-7),
+        push_i64(2),
+        bitwise_inst(Opcode::Rem, DataType::Int64, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "div_i64");
+    for divisor in [0, -1] {
+        let err = translate_expecting_error(vec![
+            push_i64(-7),
+            push_i64(divisor),
+            bitwise_inst(Opcode::Rem, DataType::Int64, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]);
+        assert!(err.contains("DoRem :: Divide by zero"), "{divisor}: {err}");
+    }
+}
+
+/// `Mod` is C `fmod` (`mod.mod.d.d -7.0 2.0` is `-1`, `mod.mod.d.d 7.5 2.0` is
+/// `1.50`, every result file) by a constant of magnitude at least 1; a zero
+/// divisor is `DoMod :: Divide by zero` (`mod.mod.d.d 5.0 0.0`), and the case
+/// with Int32 operands stops the runner with a dialog text that could not be
+/// read (`mod.mod.i.i 5i 0i`; exit code 136 on the bytecode 16 runner).
+#[test]
+fn test_mod_by_a_constant_is_fmod() {
+    for version in [15, 16, 17] {
+        let func = translate_gml_for(
+            version,
+            binary_with_right(
+                Opcode::Mod,
+                DataType::Double,
+                DataType::Double,
+                vec![push_double(2.0)],
+            ),
+        );
+        let calls = named_calls(&func);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "rem_f64");
+        for divisor in [
+            vec![push_double(0.0)],
+            vec![push_double(0.5)],
+            non_constant_double(),
+        ] {
+            let err = translate_expecting_error_for(
+                version,
+                binary_with_right(Opcode::Mod, DataType::Double, DataType::Double, divisor),
+            );
+            assert!(err.contains("Mod is not translated"), "{err}");
+            assert!(err.contains("DoMod :: Divide by zero"), "{err}");
+        }
+        let err = translate_expecting_error_for(
+            version,
+            binary_with_right(
+                Opcode::Mod,
+                DataType::Int32,
+                DataType::Int32,
+                vec![pushi(2)],
+            ),
+        );
+        assert!(
+            err.contains("Mod on Int32 operands is not translated"),
+            "{err}"
+        );
+    }
+}
+
+/// A Bool operand of `Add` or `Rem` is a runtime error on every runner:
+/// `arith.add.i.b trueb 1i`, `arith.add.b.b trueb trueb` (`DoAdd :: Execution
+/// Error`), `rem.rem.i.b trueb 1i` (`DoRem :: Execution Error`).
+#[test]
+fn test_bool_arithmetic_is_refused_with_the_runner_error() {
+    for version in [15, 16, 17] {
+        for (t1, t2) in [
+            (DataType::Int32, DataType::Bool),
+            (DataType::Bool, DataType::Bool),
+        ] {
+            let err = translate_expecting_error_for(version, binary_arith(Opcode::Add, t1, t2));
+            assert!(err.contains("DoAdd :: Execution Error"), "{err}");
+        }
+        let err = translate_expecting_error_for(
+            version,
+            binary_arith(Opcode::Rem, DataType::Int32, DataType::Bool),
+        );
+        assert!(err.contains("DoRem :: Execution Error"), "{err}");
+        let err = translate_expecting_error_for(
+            version,
+            binary_arith(Opcode::Sub, DataType::Bool, DataType::Bool),
+        );
+        assert!(err.contains("was not run on a real runner"), "{err}");
+    }
+}
+
+/// Arithmetic with a String operand, per bytecode version (`str.*` cases).
+///
+/// Bytecode 15 and 16 raise `DoSub :: Execution Engine - Cannot operate on
+/// string type` for `-` (`str.sub.i.s "5" 2i@d`, `str.sub.s.i 2i "5"@d`,
+/// `str.sub.d.s "5" 2.0@d`, `str.sub.s.s "5" "2"@d`) and the same with `DoRem`
+/// for `div` (`str.rem.i.s "7" 2i@d`, `str.rem.s.i 7i "2"@d`), `DoAdd ::
+/// Execution Error` for `+` with a String and a number (`str.add.i.s "5"
+/// 2i@d`, `str.add.s.i 2i "5"@d`, `str.add.s.d 2.0 "5"@d`).
+/// Bytecode 17 (all four runtime versions) parses the String as a number
+/// (`"5" - 2` is 3) and raises `unable to convert string "abc" to float`
+/// (`str.sub.i.s "abc" 2i@d`) for one that is not.
+#[test]
+fn test_string_arithmetic_per_bytecode_version() {
+    use DataType::{Double, Int32, String as Str};
+    let sub =
+        |version, t1, t2| translate_expecting_error_for(version, binary_arith(Opcode::Sub, t1, t2));
+    for version in [15, 16] {
+        for (t1, t2) in [(Int32, Str), (Str, Int32), (Double, Str), (Str, Str)] {
+            let err = sub(version, t1, t2);
+            assert!(
+                err.contains("DoSub :: Execution Engine - Cannot operate on string type"),
+                "v{version} {t1:?} {t2:?}: {err}"
+            );
+        }
+        for (t1, t2) in [(Int32, Str), (Str, Int32)] {
+            let err = translate_expecting_error_for(version, binary_arith(Opcode::Rem, t1, t2));
+            assert!(
+                err.contains("DoRem :: Execution Engine - Cannot operate on string type"),
+                "{err}"
+            );
+        }
+        for (t1, t2) in [(Int32, Str), (Str, Int32), (Str, Double)] {
+            let err = translate_expecting_error_for(version, binary_arith(Opcode::Add, t1, t2));
+            assert!(err.contains("DoAdd :: Execution Error"), "{err}");
+        }
+    }
+    for (t1, t2) in [(Int32, Str), (Str, Int32), (Double, Str), (Str, Str)] {
+        let err = sub(17, t1, t2);
+        assert!(
+            err.contains("parse the String as a number")
+                && err.contains("unable to convert string \"<the string>\" to float"),
+            "{t1:?} {t2:?}: {err}"
+        );
+    }
+    // `+`: a String on the left is an error on every runner
+    // (`str.add.i.s "5" 2i@d`); a String on the right is a sum on bytecode 17
+    // (`str.add.s.i 2i "5"@d` is 7) and refused as a parse.
+    let err = translate_expecting_error_for(17, binary_arith(Opcode::Add, Int32, Str));
+    assert!(err.contains("DoAdd :: Execution Error"), "{err}");
+    let err = translate_expecting_error_for(17, binary_arith(Opcode::Add, Str, Int32));
+    assert!(err.contains("`2 + \"5\"` is 7"), "{err}");
+    // `*`: a String on the left is `DoMul :: Execution Error` on every runner
+    // (`str.mul.i.s "ab" 3i@d`, `str.mul.d.s "4" 3.0@d`); on the right the runner
+    // stops with no readable text (`str.mul.s.i 3i "ab"`).
+    for version in [15, 16, 17] {
+        let err = translate_expecting_error_for(version, binary_arith(Opcode::Mul, Int32, Str));
+        assert!(err.contains("DoMul :: Execution Error"), "{err}");
+        let err = translate_expecting_error_for(version, binary_arith(Opcode::Mul, Str, Int32));
+        assert!(err.contains("no readable error text"), "{err}");
+    }
+    // Concatenation is defined on every runner (`str.add.s.s "a" "b"@s` is
+    // `ab`, `"5" "2"` is `52`).
+    for version in [15, 16, 17] {
+        let func = translate_gml_for(version, binary_arith(Opcode::Add, Str, Str));
+        assert_eq!(named_calls(&func)[0].0, "concat_str");
+    }
+    // A bytecode version no runner was run for.
+    let err = translate_expecting_error_for(14, binary_arith(Opcode::Sub, Int32, Str));
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
+}
+
+/// `==` and `!=` of two numbers on the bytecode 15 and 16 runners are false
+/// for a NaN and for equal infinities; on bytecode 17 `NaN != NaN` and
+/// `inf == inf` are true.
+///
+/// - `bc15-1.0.0.1255.tsv`, `bc16-1.0.0.1539.tsv`: `cmp.cmp.NotEqual.d.d NaN
+///   NaN` (`0`), `cmp.cmp.Equal.d.d inf inf` (`0`), `cmp.cmp.Equal.d.d NaN NaN`
+///   (`0`);
+/// - `bc17-*.tsv`: `cmp.cmp.NotEqual.d.d NaN NaN` (`1`), `cmp.cmp.Equal.d.d inf
+///   inf` (`1`), `cmp.cmp.Equal.d.d NaN NaN` (`0`).
+#[test]
+fn test_number_equality_follows_the_runner_for_nan_and_infinity() {
+    use datawin::bytecode::types::ComparisonKind;
+    for (version, eq, ne) in [
+        (15, "eps_eq_diff_f64", "eps_ne_diff_f64"),
+        (16, "eps_eq_diff_f64", "eps_ne_diff_f64"),
+        (17, "eps_eq_f64", "eps_ne_f64"),
+        // A bytecode version no runner was run for keeps the HTML5 rule.
+        (14, "eps_eq_f64", "eps_ne_f64"),
+    ] {
+        for (kind, name) in [(ComparisonKind::Equal, eq), (ComparisonKind::NotEqual, ne)] {
+            let func = translate_gml_for(
+                version,
+                vec![
+                    pushi(1),
+                    pushi(2),
+                    cmp_inst(kind, DataType::Double, DataType::Double),
+                    popz_any(),
+                    exit_inst(),
+                ],
+            );
+            assert_eq!(named_calls(&func)[0].0, name, "v{version} {kind:?}");
+        }
+        // The ordering comparisons are the same on every version.
+        let func = translate_gml_for(
+            version,
+            vec![
+                pushi(1),
+                pushi(2),
+                cmp_inst(ComparisonKind::Less, DataType::Double, DataType::Double),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert_eq!(named_calls(&func)[0].0, "eps_lt_f64");
+    }
+}
+
+/// The difference-based equality bodies read the runtime epsilon.
+#[test]
+fn test_epsilon_difference_bodies_read_the_runtime_epsilon() {
+    let (module, _) = crate::refuse::tests::gml_module();
+    for kind in [CmpKind::Eq, CmpKind::Ne] {
+        let name = crate::runtime_bodies::epsilon_difference_comparison_name(kind);
+        let f = &module.functions[module.runtime_registry[name]];
+        let reads = f
+            .insts
+            .values()
+            .filter(|i| match &i.op {
+                Op::Call { func, .. } => module.functions[*func].name == "math_get_epsilon",
+                _ => false,
+            })
+            .count();
+        assert_eq!(reads, 1, "{name}");
+        assert_eq!(f.sig.params.len(), 3, "{name}");
+    }
+}
+
+/// A String against a number, `==` and `<`, on the bytecode 15 and 16 runners:
+/// false, no error, whichever side is the String.
+///
+/// - `cmp.cmp.Equal.i.s "5" 5i`, `cmp.cmp.Equal.s.i 5i "5"`,
+///   `cmp.cmp.Equal.d.s "5" 5.0`, `cmp.cmp.Equal.i.s "abc" 0i`,
+///   `cmp.cmp.Less.s.i 5i "abc"`, `cmp.cmp.Less.i.s "abc" 5i`,
+///   `cmp.cmp.Less.i.s "5" 10i`, `cmp.cmp.Less.s.i 10i "5"` (all `0`), in
+///   `bc15-1.0.0.1255.tsv` and `bc16-1.0.0.1539.tsv`.
+///
+/// Bytecode 17 parses the String (`"5" == 5` is `1`) and raises `unable to
+/// convert string "abc" to int64` for `5 < "abc"`: refused.
+#[test]
+fn test_string_against_number_comparison_per_bytecode_version() {
+    use datawin::bytecode::types::ComparisonKind;
+    use reincarnate_core::ir::value::Constant;
+    for version in [15, 16] {
+        for kind in [ComparisonKind::Less, ComparisonKind::Equal] {
+            for (t1, t2) in [
+                (DataType::String, DataType::Int32),
+                (DataType::Int32, DataType::String),
+                (DataType::Double, DataType::String),
+                (DataType::String, DataType::Double),
+            ] {
+                let func = translate_gml_for(
+                    version,
+                    vec![
+                        pushi(1),
+                        pushi(2),
+                        cmp_inst(kind, t1, t2),
+                        popz_any(),
+                        exit_inst(),
+                    ],
+                );
+                assert!(named_calls(&func).is_empty(), "{kind:?} {t1:?} {t2:?}");
+                assert!(
+                    func.insts
+                        .values()
+                        .any(|i| matches!(i.op, Op::Const(Constant::Bool(false)))),
+                    "{kind:?} {t1:?} {t2:?}: false"
+                );
+            }
+        }
+        // The other kinds were not run.
+        for kind in [
+            ComparisonKind::LessEqual,
+            ComparisonKind::NotEqual,
+            ComparisonKind::GreaterEqual,
+            ComparisonKind::Greater,
+        ] {
+            let err = translate_expecting_error_for(
+                version,
+                vec![
+                    pushi(1),
+                    pushi(2),
+                    cmp_inst(kind, DataType::String, DataType::Int32),
+                    popz_any(),
+                    exit_inst(),
+                ],
+            );
+            assert!(err.contains("only `==` and `<`"), "{kind:?}: {err}");
+        }
+    }
+    for kind in all_comparison_kinds() {
+        let err = translate_expecting_error_for(
+            17,
+            vec![
+                pushi(1),
+                pushi(2),
+                cmp_inst(kind, DataType::String, DataType::Int32),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert!(
+            err.contains("unable to convert string \"<the string>\" to int64"),
+            "{kind:?}: {err}"
+        );
+    }
+    let err = translate_expecting_error_for(
+        14,
+        vec![
+            pushi(1),
+            pushi(2),
+            cmp_inst(ComparisonKind::Equal, DataType::String, DataType::Int32),
+            popz_any(),
+            exit_inst(),
+        ],
+    );
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
+}
+
+/// Conv of a Real to Int64 is `real_to_int64_f64`: truncation toward zero in
+/// range, `-9223372036854775808` for everything else (`tol.conv.d.l` cases,
+/// every result file).
+#[test]
+fn test_conv_real_to_int64() {
+    use reincarnate_core::ir::ty::Type;
+    let func = translate_gml(vec![
+        pushi(1),
+        conv_inst(DataType::Double, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "real_to_int64_f64");
+    assert_eq!(
+        func.value_types[call_result(&func, "real_to_int64_f64")],
+        Type::Int(64)
+    );
+}
+
+/// Conv of a Real to String is C `%g` with six digits; the bytecode 15 runner
+/// writes three-digit exponents and `1.#QNAN`, `1.#INF`, the bytecode 16 and 17
+/// runners two digits and `nan`, `inf` (`tostr.conv.d.s` cases: `3000000000.0`
+/// is `3e+009` in `bc15-1.0.0.1255.tsv`, `3e+09` in `bc16-1.0.0.1539.tsv` and
+/// `bc17-*.tsv`).
+#[test]
+fn test_conv_real_to_string_per_bytecode_version() {
+    for (version, builtin) in [
+        (15, "real_to_string_crt3_f64"),
+        (16, "real_to_string_crt2_f64"),
+        (17, "real_to_string_crt2_f64"),
+    ] {
+        let func = translate_gml_for(
+            version,
+            vec![
+                pushi(1),
+                conv_inst(DataType::Double, DataType::String),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert_eq!(named_calls(&func)[0].0, builtin, "v{version}");
+    }
+    let err = translate_expecting_error_for(
+        14,
+        vec![
+            pushi(1),
+            conv_inst(DataType::Double, DataType::String),
+            popz_any(),
+            exit_inst(),
+        ],
+    );
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
+}
+
+/// Conv of a Bool or an Int64 to String (`tostr.conv.b.s trueb`/`falseb`:
+/// `true`, `false`; `tostr.conv.l.s` 5, the maximum, the minimum), every result
+/// file.
+#[test]
+fn test_conv_bool_and_int64_to_string() {
+    use reincarnate_core::ir::value::Constant;
+    let func = translate_gml(vec![
+        pushi(1),
+        conv_inst(DataType::Bool, DataType::String),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let calls = named_calls(&func);
+    assert_eq!(calls[0].0, "select");
+    let string_const = |v: ValueId| {
+        func.insts.values().find_map(|i| match (&i.op, i.result) {
+            (Op::Const(Constant::String(s)), Some(r)) if r == v => Some(s.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(string_const(calls[0].1[1]).as_deref(), Some("true"));
+    assert_eq!(string_const(calls[0].1[2]).as_deref(), Some("false"));
+    let func = translate_gml(vec![
+        push_i64(i64::MAX),
+        conv_inst(DataType::Int64, DataType::String),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(
+        coerce_targets(&func),
+        vec![reincarnate_core::ir::ty::Type::String]
+    );
+}
+
+/// Conv of a String to a number on the bytecode 15 and 16 runners: `strtod`
+/// for a Double (hexadecimal too on bytecode 16: `"0x10"` is 16, and 0 on
+/// bytecode 15), `atoi` for an Int32, false for a Bool (`convs.conv.s.d`,
+/// `convs.conv.s.i`, `convs.conv.s.b` cases of `bc15-1.0.0.1255.tsv` and
+/// `bc16-1.0.0.1539.tsv`).
+#[test]
+fn test_conv_string_on_the_bytecode_15_and_16_runners() {
+    use reincarnate_core::ir::value::Constant;
+    let bool_const = |func: &reincarnate_core::ir::func::Function, v: ValueId| {
+        func.insts.values().find_map(|i| match (&i.op, i.result) {
+            (Op::Const(Constant::Bool(b)), Some(r)) if r == v => Some(*b),
+            _ => None,
+        })
+    };
+    for (version, hex) in [(15, false), (16, true)] {
+        let func = translate_gml_for(
+            version,
+            vec![
+                pushi(1),
+                conv_inst(DataType::String, DataType::Double),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        let calls = named_calls(&func);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "strtod_f64");
+        assert_eq!(bool_const(&func, calls[0].1[1]), Some(hex), "v{version}");
+
+        let func = translate_gml_for(
+            version,
+            vec![
+                pushi(1),
+                conv_inst(DataType::String, DataType::Int32),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert_eq!(named_calls(&func)[0].0, "atoi_i32");
+        assert_eq!(
+            coerce_targets(&func),
+            vec![reincarnate_core::ir::ty::Type::Float(64)]
+        );
+
+        let func = translate_gml_for(
+            version,
+            vec![
+                pushi(1),
+                conv_inst(DataType::String, DataType::Bool),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert!(named_calls(&func).is_empty());
+        assert!(func
+            .insts
+            .values()
+            .any(|i| matches!(i.op, Op::Const(Constant::Bool(false)))));
+    }
+}
+
+/// Conv of a String to a number on the bytecode 17 runners raises `unable to
+/// convert string "abc" to float` (`int64`, `bool`) for `"abc"`, `""`, `"$FF"`
+/// on every runtime version (`convs.conv.s.d "abc"` in `bc17-2023.8.tsv`,
+/// `bc17-2024.4.tsv`, `bc17-2024.11.tsv`, `bc17-2024.13.tsv`) and, from 2024.11,
+/// for `"12abc"` and `"12 "` too (`convs.conv.s.d "12abc"` is 12 up to 2024.4).
+/// The input file does not tell the runtime version of the runner, and the
+/// error is raised whichever it is: refused for every bytecode 17 file.
+#[test]
+fn test_conv_string_on_the_bytecode_17_runners_is_refused() {
+    for (to, target) in [
+        (DataType::Double, "float"),
+        (DataType::Int32, "int64"),
+        (DataType::Bool, "bool"),
+    ] {
+        let err = translate_expecting_error_for(
+            17,
+            vec![
+                pushi(1),
+                conv_inst(DataType::String, to),
+                popz_any(),
+                exit_inst(),
+            ],
+        );
+        assert!(
+            err.contains(&format!(
+                "unable to convert string \"<the string>\" to {target}"
+            )),
+            "{to:?}: {err}"
+        );
+        assert!(err.contains("2024.11"), "{err}");
+    }
+    let err = translate_expecting_error_for(
+        14,
+        vec![
+            pushi(1),
+            conv_inst(DataType::String, DataType::Double),
+            popz_any(),
+            exit_inst(),
+        ],
+    );
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
+}
+
+/// `Shl` and `Shr` on Int64 operands per bytecode version (`shift`, `shiftc`,
+/// `shiftbig`, `shiftsweep` cases).
+///
+/// - Bytecode 16 and 17: the count is taken modulo 64, negatives included
+///   (`1 << 64` is `1`, `1 << -1` is `1 << 63`, `-8 >> 65` is `-4`): the
+///   `shl_i64` / `shr_i64` builtins as they are. `-5 >> 1` is `-3` on every
+///   runner (`shift.shr.l.l -5L 1L`).
+/// - Bytecode 15: with `b = n & 0xFF`, `b >= 64` gives 0 for `<<`
+///   (`shiftc.shl.l.l 1L 64L`, `1L -1L`, `shiftbig.shl.l.l 1L
+///   9223372036854775807L`); `>>` is translated for a constant count with `b <
+///   64` only.
+#[test]
+fn test_int64_shifts_per_bytecode_version() {
+    use reincarnate_core::ir::ty::Type;
+    let shift = |opcode, count: i64| {
+        vec![
+            push_i64(1),
+            push_i64(count),
+            bitwise_inst(opcode, DataType::Int64, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]
+    };
+    for version in [16, 17] {
+        for (opcode, builtin) in [(Opcode::Shl, "shl_i64"), (Opcode::Shr, "shr_i64")] {
+            let func = translate_gml_for(version, shift(opcode, 70));
+            let calls = named_calls(&func);
+            assert_eq!(calls.len(), 1, "{opcode:?} v{version}: {calls:?}");
+            assert_eq!(calls[0].0, builtin);
+            assert_eq!(int64_const_of(&func, calls[0].1[1]), Some(70));
+            assert_eq!(func.value_types[call_result(&func, builtin)], Type::Int(64));
+        }
+    }
+    // Bytecode 15 `<<`: the low byte of the count, 0 from 64 on.
+    let func = translate_gml_for(15, shift(Opcode::Shl, 70));
+    let calls = named_calls(&func);
+    let names: Vec<_> = calls.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, vec!["bitand_i64", "cmp_ge", "shl_i64", "select"]);
+    assert_eq!(int64_const_of(&func, calls[0].1[1]), Some(0xFF));
+    assert_eq!(int64_const_of(&func, calls[1].1[1]), Some(64));
+    assert_eq!(int64_const_of(&func, calls[3].1[1]), Some(0));
+    // Bytecode 15 `>>`: only a constant count below 64 in its low byte.
+    let func = translate_gml_for(15, shift(Opcode::Shr, 1));
+    assert_eq!(named_calls(&func)[0].0, "shr_i64");
+    for count in [64, 65, -1, 255, (1 << 40) + 64] {
+        let err = translate_expecting_error_for(15, shift(Opcode::Shr, count));
+        assert!(err.contains("sign fill"), "{count}: {err}");
+    }
+    // 256 and 2^40 have a low byte of 0.
+    for count in [256, 1 << 40] {
+        let func = translate_gml_for(15, shift(Opcode::Shr, count));
+        assert_eq!(named_calls(&func)[0].0, "shr_i64");
+    }
+    // A count that is not a constant.
+    let mut non_constant = vec![push_i64(1)];
+    non_constant.extend(non_constant_double());
+    non_constant.extend([
+        conv_inst(DataType::Double, DataType::Int64),
+        bitwise_inst(Opcode::Shr, DataType::Int64, DataType::Int64),
+        popz_any(),
+        exit_inst(),
+    ]);
+    let err = translate_expecting_error_for(15, non_constant.clone());
+    assert!(err.contains("sign fill"), "{err}");
+    let func = translate_gml_for(16, non_constant);
+    assert!(named_calls(&func).iter().any(|(n, _)| *n == "shr_i64"));
+    // A bytecode version no runner was run for.
+    for opcode in [Opcode::Shl, Opcode::Shr] {
+        let err = translate_expecting_error_for(14, shift(opcode, 1));
+        assert!(err.contains("bytecode 14 was not run"), "{err}");
+    }
+}
+
+/// An Int64 shifted by an Int32 count is not the 64-bit shift: `shift.shr.i.l
+/// -5L 1i` is `4294967293` on every runner (the 32-bit result zero-extended).
+#[test]
+fn test_mixed_width_shift_is_refused() {
+    for version in [15, 16, 17] {
+        for opcode in [Opcode::Shl, Opcode::Shr] {
+            for (t1, t2) in [
+                (DataType::Int32, DataType::Int64),
+                (DataType::Int64, DataType::Int32),
+            ] {
+                let err = translate_expecting_error_for(
+                    version,
+                    vec![
+                        push_i64(-5),
+                        pushi(1),
+                        bitwise_inst(opcode, t1, t2),
+                        popz_any(),
+                        exit_inst(),
+                    ],
+                );
+                assert!(err.contains("4294967293"), "{err}");
+            }
+        }
+    }
+}
+
+/// An operand of type Variable keeps every operation refused (user decision,
+/// 2026-10-18), on every bytecode version.
+#[test]
+fn test_variable_operands_stay_refused_on_every_version() {
+    for version in [15, 16, 17] {
+        for opcode in [
+            Opcode::Add,
+            Opcode::Sub,
+            Opcode::Mul,
+            Opcode::Div,
+            Opcode::Rem,
+            Opcode::Mod,
+        ] {
+            let err = translate_expecting_error_for(
+                version,
+                binary_arith(opcode, DataType::Variable, DataType::Variable),
+            );
+            assert!(err.contains("Variable-typed operand"), "{opcode:?}: {err}");
+        }
+        for kind in all_comparison_kinds() {
+            let err = translate_expecting_error_for(
+                version,
+                vec![
+                    pushi(1),
+                    pushi(2),
+                    cmp_inst(kind, DataType::Variable, DataType::Variable),
+                    popz_any(),
+                    exit_inst(),
+                ],
+            );
+            assert!(err.contains("Variable operand"), "{kind:?}: {err}");
+        }
+        for to in [
+            DataType::Int32,
+            DataType::Bool,
+            DataType::String,
+            DataType::Int64,
+        ] {
+            let err = translate_expecting_error_for(
+                version,
+                vec![
+                    pushi(1),
+                    conv_inst(DataType::Variable, to),
+                    popz_any(),
+                    exit_inst(),
+                ],
+            );
+            assert!(err.contains("only known at run time"), "{to:?}: {err}");
+        }
     }
 }

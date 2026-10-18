@@ -1608,6 +1608,10 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
 ///
 /// - `eps_{eq,ne,lt,le,gt,ge}_f64(_rt, a, b) -> Bool`: the number comparisons
 ///   (`Cmp` on numeric operands), which use the `math_set_epsilon` epsilon.
+/// - `eps_{eq,ne}_diff_f64(_rt, a, b) -> Bool`: `==` and `!=` as the bytecode 15
+///   and 16 runners compute them.
+/// - `real_to_int32_f64`, `real_to_int64_f64`, `real_to_string_crt{2,3}_f64`: the
+///   real conversions of the VM runners.
 pub(crate) fn register_gml_operator_builtins(
     module: &mut Module,
     rt_ty: Type,
@@ -1625,6 +1629,44 @@ pub(crate) fn register_gml_operator_builtins(
             FunctionSig {
                 params: vec![rt_ty.clone(), Type::Float(64), Type::Float(64)],
                 return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )?;
+    }
+    // The equality comparisons of the bytecode 15 and 16 runners.
+    for kind in [CmpKind::Eq, CmpKind::Ne] {
+        module.register_runtime(
+            runtime_bodies::epsilon_difference_comparison_name(kind),
+            FunctionSig {
+                params: vec![rt_ty.clone(), Type::Float(64), Type::Float(64)],
+                return_ty: Type::Bool,
+                ..Default::default()
+            },
+        )?;
+    }
+    // The real conversions of the VM runners (see `runtime_bodies`).
+    module.register_runtime(
+        "real_to_int32_f64",
+        FunctionSig {
+            params: vec![Type::Float(64)],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        },
+    )?;
+    module.register_runtime(
+        "real_to_int64_f64",
+        FunctionSig {
+            params: vec![Type::Float(64)],
+            return_ty: Type::Int(64),
+            ..Default::default()
+        },
+    )?;
+    for name in ["real_to_string_crt2_f64", "real_to_string_crt3_f64"] {
+        module.register_runtime(
+            name,
+            FunctionSig {
+                params: vec![Type::Float(64)],
+                return_ty: Type::String,
                 ..Default::default()
             },
         )?;

@@ -1401,6 +1401,7 @@ name = "reincarnate-frontend-gamemaker"
 version = "0.1.0"
 dependencies = [
  "datawin",
+ "reincarnate-backend-typescript",
  "reincarnate-core",
  "serde_json",
 ]

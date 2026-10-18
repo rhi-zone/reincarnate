@@ -67,12 +67,12 @@ pub(super) fn translate_instruction(
         | Opcode::Mod
         | Opcode::Neg
         | Opcode::Not => {
-            translate_arithmetic_op(inst, fb, stack, gml_sizes)?;
+            translate_arithmetic_op(inst, fb, stack, gml_sizes, ctx)?;
         }
 
         // Bitwise, boolean, comparison
         Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr | Opcode::Cmp => {
-            translate_bitwise_cmp_op(inst, fb, stack, gml_sizes, rt_val)?;
+            translate_bitwise_cmp_op(inst, fb, stack, gml_sizes, rt_val, ctx)?;
         }
 
         // Control flow (branches, return, exit)
@@ -118,7 +118,7 @@ pub(super) fn translate_instruction(
 
         // Type conversion
         Opcode::Conv => {
-            translate_conv_op(inst, fb, stack, gml_sizes)?;
+            translate_conv_op(inst, fb, stack, gml_sizes, ctx)?;
         }
 
         // PushEnv / PopEnv (with-blocks)
@@ -265,73 +265,26 @@ fn translate_arithmetic_op(
     fb: &mut FunctionBuilder,
     stack: &mut Vec<ValueId>,
     gml_sizes: &mut HashMap<ValueId, u8>,
+    ctx: &TranslateCtx,
 ) -> Result<(), String> {
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
-    // The callee and result type are chosen from the operand types: a binary
-    // operation is translated only for operand type pairs whose operation is
-    // established (see `binary_arith_suffix`). The result is a Real except for
-    // String `+`, which concatenates.
-    let binary_suffix = if matches!(
-        inst.opcode,
-        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod
-    ) {
-        Some(binary_arith_suffix(inst)?)
-    } else {
-        None
-    };
-    let binary_ret_ty = |suffix: &str| {
-        if suffix == "str" {
-            Type::String
-        } else {
-            Type::Float(64)
-        }
-    };
-
     match inst.opcode {
-        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
-            let suffix = binary_suffix.expect("binary opcode has a suffix");
-            let name = match inst.opcode {
-                Opcode::Add => "add",
-                Opcode::Sub => "sub",
-                Opcode::Mul => "mul",
-                _ => "div",
-            };
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod => {
+            // The operation is chosen from the operand types alone, before any
+            // operand is popped: an operand type pair whose result the runners
+            // do not give without an error is refused (see `plan_binary`).
+            let plan = plan_binary(inst, ctx.bytecode_version)?;
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = fb
-                .try_call_named(&arith_callee(name, suffix), &[a, b], binary_ret_ty(suffix))
-                .map_err(|e| e.to_string())?;
-            gml_sizes.insert(r, result_units);
-            stack.push(r);
-        }
-        Opcode::Rem => {
-            // `Rem` is GML `div` (UndertaleModTool `UndertaleInstruction.Opcode`
-            // comments; Underanalyzer `Opcode.GMLDivRemainder`, decompiled as
-            // ` div `). Its definition in GameMaker-HTML5
-            // (scripts/functions/Function_Maths.js, `yyfdiv`) raises a GML error
-            // ("divide by zero") for a zero divisor, which the IR cannot express,
-            // and truncates both operands to int32 before dividing, which no
-            // other source confirms for the native VM.
-            return Err(format!(
-                "{:#x}: Rem (GML `div`) is not translated: GameMaker-HTML5 yyfdiv raises a GML error for a zero divisor (the IR cannot express one) and truncates both operands to int32, which is not established for the native VM",
-                inst.offset
-            ));
-        }
-        Opcode::Mod => {
-            let suffix = binary_suffix.expect("binary opcode has a suffix");
-            let b = pop(stack, inst)?;
-            let a = pop(stack, inst)?;
-            let r = fb
-                .try_call_named(&arith_callee("rem", suffix), &[a, b], binary_ret_ty(suffix))
-                .map_err(|e| e.to_string())?;
+            let r = emit_binary(fb, inst, plan, a, b)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Neg => {
             let a = pop(stack, inst)?;
-            let suffix = type_suffix_for(inst.type1, inst)?;
+            let suffix = neg_suffix(inst)?;
             let r = fb
-                .try_call_named(&arith_callee("neg", suffix), &[a], Type::Float(64))
+                .try_call_named(&format!("neg_{suffix}"), &[a], Type::Float(64))
                 .map_err(|e| e.to_string())?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -375,46 +328,172 @@ fn translate_arithmetic_op(
     Ok(())
 }
 
-/// The builtin suffix of a binary arithmetic instruction, from its two operand
-/// types (`Type1` is the right operand, `Type2` the left; see Underanalyzer
-/// `BytecodeContext.Emit`, which emits `rightType, leftType`).
+/// How a binary arithmetic instruction is carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryPlan {
+    /// `{name}_f64` on the two operands, promoting a whole number to the
+    /// Double it is combined with (Underanalyzer `BinaryResultWith`).
+    F64(&'static str),
+    /// String concatenation (`Add` of two Strings).
+    Concat,
+    /// Two Int32 operands: the 32-bit wrapping `{name}_i32`, the result in a
+    /// Real-typed slot.
+    Wrap32(&'static str),
+    /// An Int64 operand with an Int64 or Int32: the 64-bit wrapping
+    /// `{name}_i64`.
+    Wrap64(&'static str),
+    /// `Rem` (GML `div`) on numbers held in Real-typed slots: the quotient
+    /// truncated toward zero, by a divisor that is a constant of magnitude at
+    /// least 1.
+    RemTruncate,
+    /// `Rem` on two Int64 operands: `div_i64`, by a constant divisor.
+    RemInt64,
+    /// `Mod` on numbers held in Real-typed slots: `rem_f64`, by a constant
+    /// divisor of magnitude at least 1.
+    ModF64,
+}
+
+/// Choose how a binary arithmetic instruction is carried out, from its two
+/// operand types (`Type1` is the right operand, `Type2` the left; see
+/// Underanalyzer `BytecodeContext.Emit`, which emits `rightType, leftType`).
 ///
-/// Translated operand pairs:
-/// - `Double` with `Double`, `Int32` or `Int16` (either order): IEEE 754 f64
-///   arithmetic. The `Int32`/`Int16` operand is promoted to the `Double`: the
-///   stack type of a binary operation on a `Double` and an `Int32` is `Double`
-///   (Underanalyzer `VMDataTypeExtensions.BinaryResultWith`: the type with the
-///   higher bias wins, `Double` 1, `Int32` 0), so the operation is carried out
-///   on doubles.
-/// - `String` with `String` for `Add`: concatenation (GameMaker-HTML5
-///   scripts/functions/Function_Maths.js `yyfplus`).
+/// Every row cited is a case of `docs/gamemaker-runner-probes/results/*.tsv`
+/// ([`super::runner`]).
 ///
-/// Everything else is refused, each for a stated reason (see
-/// [`type_suffix_for`] and the `Variable` arm below).
-fn binary_arith_suffix(inst: &Instruction) -> Result<&'static str, String> {
-    let promotable = |dt: DataType| matches!(dt, DataType::Int32 | DataType::Int16);
-    match (inst.type1, inst.type2) {
-        (DataType::Double, DataType::Double) => Ok("f64"),
-        (DataType::Double, other) | (other, DataType::Double) if promotable(other) => Ok("f64"),
-        (a, b) if a == b => type_suffix_for(a, inst),
-        (a, b) if a == DataType::Variable || b == DataType::Variable => {
-            Err(variable_operand_error(inst))
+/// - `Double` with `Double`, `Int32` or `Int16`: IEEE 754 f64 arithmetic. The
+///   whole number is promoted to the Double (Underanalyzer
+///   `VMDataTypeExtensions.BinaryResultWith`: the type with the higher bias
+///   wins, `Double` 1, `Int32` 0). `arith.add.i.d 0.5 1i` is `1.50` on every
+///   runner.
+/// - `Int32` with `Int32`: `Add`, `Sub` and `Mul` wrap at 32 bits
+///   (`arith.add.i.i 2147483647i 1i` is `-2147483648`, `arith.sub.i.i
+///   -2147483648i 1i` is `2147483647`, `arith.mul.i.i 65536i 65536i` is `0`; all
+///   six runners).
+/// - `Int64` with `Int64` or `Int32`: `Add`, `Sub` and `Mul` wrap at 64 bits
+///   (`arith.add.l.l 9223372036854775807L 1L` is `-9223372036854775808`,
+///   `arith.mul.l.l 4294967296L 4294967296L` is `0`, `arith.sub.l.l 5L 7L` is
+///   `-2`, `arith.add.l.i 1i 2L` is `3` with kind int64; all six runners).
+/// - `String` with `String` for `Add`: concatenation (`str.add.s.s "a" "b"@s`
+///   is `ab`, `"5" "2"` is `52`; all six runners).
+/// - `Rem` and `Mod`: a divisor the runner answers with an error is not
+///   translated; see [`emit_binary`].
+///
+/// Everything else is refused, each for a stated reason.
+fn plan_binary(
+    inst: &Instruction,
+    version: datawin::BytecodeVersion,
+) -> Result<BinaryPlan, String> {
+    let (left, right) = (inst.type2, inst.type1);
+    let op = inst.opcode;
+    if left == DataType::Variable || right == DataType::Variable {
+        return Err(variable_operand_error(inst));
+    }
+    if left == DataType::String || right == DataType::String {
+        if op == Opcode::Add && left == DataType::String && right == DataType::String {
+            return Ok(BinaryPlan::Concat);
         }
-        (a, b) => Err(format!(
-            "{:#x}: {:?} with operand types {a:?} and {b:?} (mixed operand types) is not translated: no source establishes the operation for this pair",
+        return Err(string_arith_refusal(inst, version));
+    }
+    if left == DataType::Bool || right == DataType::Bool {
+        return Err(bool_arith_refusal(inst));
+    }
+    let whole = |dt: DataType| matches!(dt, DataType::Int32 | DataType::Int16);
+    let f64_name = |op: Opcode| match op {
+        Opcode::Add => BinaryPlan::F64("add"),
+        Opcode::Sub => BinaryPlan::F64("sub"),
+        Opcode::Mul => BinaryPlan::F64("mul"),
+        Opcode::Div => BinaryPlan::F64("div"),
+        Opcode::Rem => BinaryPlan::RemTruncate,
+        _ => BinaryPlan::ModF64,
+    };
+    let float_pair = (left == DataType::Double && (right == DataType::Double || whole(right)))
+        || (right == DataType::Double && whole(left));
+    if float_pair {
+        return Ok(f64_name(op));
+    }
+    if left == DataType::Int32 && right == DataType::Int32 {
+        return match op {
+            Opcode::Add => Ok(BinaryPlan::Wrap32("add")),
+            Opcode::Sub => Ok(BinaryPlan::Wrap32("sub")),
+            Opcode::Mul => Ok(BinaryPlan::Wrap32("mul")),
+            Opcode::Rem => Ok(BinaryPlan::RemTruncate),
+            Opcode::Div => Err(format!(
+                "{:#x}: Div on Int32 operands is not translated: it was not run on a real runner ({})",
+                inst.offset,
+                super::runner::RESULTS
+            )),
+            _ => Err(format!(
+                "{:#x}: Mod on Int32 operands is not translated: the runner stops on a zero divisor (`mod.mod.i.i 5i 0i`: a runtime error whose dialog text could not be read, and exit code 136 on the bytecode 16 runner) and the IR cannot raise a GML error ({})",
+                inst.offset,
+                super::runner::RESULTS
+            )),
+        };
+    }
+    let wide = |dt: DataType| matches!(dt, DataType::Int64 | DataType::Int32);
+    if (left == DataType::Int64 || right == DataType::Int64) && wide(left) && wide(right) {
+        return match op {
+            Opcode::Add => Ok(BinaryPlan::Wrap64("add")),
+            Opcode::Sub => Ok(BinaryPlan::Wrap64("sub")),
+            Opcode::Mul => Ok(BinaryPlan::Wrap64("mul")),
+            Opcode::Rem if left == DataType::Int64 && right == DataType::Int64 => {
+                Ok(BinaryPlan::RemInt64)
+            }
+            _ => Err(format!(
+                "{:#x}: {op:?} on {left:?} and {right:?} operands is not translated: it was not run on a real runner ({})",
+                inst.offset,
+                super::runner::RESULTS
+            )),
+        };
+    }
+    if left == right {
+        return Err(same_type_refusal(left, inst));
+    }
+    Err(format!(
+        "{:#x}: {:?} with operand types {left:?} and {right:?} (mixed operand types) is not translated: it was not run on a real runner ({})",
+        inst.offset,
+        inst.opcode,
+        super::runner::RESULTS
+    ))
+}
+
+/// The refusal of an operation whose two operands have the same type and
+/// which no case above translates.
+fn same_type_refusal(dt: DataType, inst: &Instruction) -> String {
+    match dt {
+        DataType::Int32 | DataType::Int16 => format!(
+            "{:#x}: {:?} on {dt:?} operands is not translated: it was not run on a real runner ({})",
+            inst.offset,
+            inst.opcode,
+            super::runner::RESULTS
+        ),
+        DataType::Float => format!(
+            "{:#x}: {:?} on a Float (single-precision) operand is not translated: no source establishes single-precision rounding",
             inst.offset, inst.opcode
-        )),
+        ),
+        DataType::Int64 => format!(
+            "{:#x}: {:?} on Int64 operands is not translated: it was not run on a real runner ({})",
+            inst.offset,
+            inst.opcode,
+            super::runner::RESULTS
+        ),
+        DataType::Raw(tag) => format!(
+            "{:#x}: {:?} has unknown data type tag {tag:#x}",
+            inst.offset, inst.opcode
+        ),
+        _ => format!(
+            "{:#x}: {:?} on {dt:?} operands is not translated",
+            inst.offset, inst.opcode
+        ),
     }
 }
 
 /// Why an operand whose type is only known at run time (`Variable`) is refused.
 ///
-/// GameMaker-HTML5 (scripts/functions/Function_Maths.js: `yyfplus`, `yyfminus`,
-/// `yyftime`, `yyfdivide`, `yyfmod`, via `yyGetReal` in scripts/yyTypes.js)
-/// raises a GML error for operand types the operation does not accept (a string
-/// added to a number, a string that does not parse as a number, an array). Which
-/// of those a `Variable` holds is only known at run time, and the IR has no
-/// primitive that raises one.
+/// The runners raise a GML error for operand types the operation does not
+/// accept (a string added to a number, a string that does not parse as a
+/// number, an array), and which of those a `Variable` holds is only known at run
+/// time; the IR has no primitive that raises one. User decision, 2026-10-18:
+/// operations with `Variable` (dynamic) operands stay refused for now.
 fn variable_operand_error(inst: &Instruction) -> String {
     format!(
         "{:#x}: {:?} on a Variable-typed operand (type only known at run time) is not translated: the runner raises a GML error for operand types the operation does not accept, which the IR cannot express",
@@ -422,64 +501,287 @@ fn variable_operand_error(inst: &Instruction) -> String {
     )
 }
 
-/// Return the type suffix used in builtin names for one GML operand type, where
-/// both operands of the instruction have that type (and for the single operand
-/// of `Neg`).
+/// The refusal of a Bool operand of `Add` or `Rem`: the runner raises an error
+/// on every runner (`arith.add.i.b trueb 1i` and `arith.add.b.b trueb trueb`:
+/// `DoAdd :: Execution Error`; `rem.rem.i.b trueb 1i`: `DoRem :: Execution
+/// Error`; through Variable the Bool is the number 1, which is refused as a
+/// Variable operand). Other operations on a Bool were not run.
+fn bool_arith_refusal(inst: &Instruction) -> String {
+    let observed = match inst.opcode {
+        Opcode::Add => Some("DoAdd :: Execution Error"),
+        Opcode::Rem => Some("DoRem :: Execution Error"),
+        _ => None,
+    };
+    match observed {
+        Some(text) => format!(
+            "{:#x}: {:?} with a Bool operand is not translated: every runner raises the error `{text}` ({}), and the IR cannot raise a GML error",
+            inst.offset,
+            inst.opcode,
+            super::runner::RESULTS
+        ),
+        None => format!(
+            "{:#x}: {:?} with a Bool operand is not translated: it was not run on a real runner ({})",
+            inst.offset,
+            inst.opcode,
+            super::runner::RESULTS
+        ),
+    }
+}
+
+/// The refusal of an arithmetic instruction with a String operand that is not
+/// the concatenation of two Strings, with what the runner of the input file's
+/// bytecode version does (cases `str.*`; the operand positions are the
+/// instruction's: `Type2` is the left operand, `Type1` the right one).
 ///
-/// - `Double`: IEEE 754 f64 arithmetic.
-/// - `String`: `+` concatenation, the only string operation that is not an
-///   error or a repetition (GameMaker-HTML5 `yyfplus`, `yyftime`).
+/// Bytecode 15 and 16 (`str.sub.*`, `str.rem.*`, `str.add.*`, `str.mul.*`):
+/// - `Sub` and `Rem` raise `DoSub :: Execution Engine - Cannot operate on string
+///   type` and `DoRem :: Execution Engine - Cannot operate on string type`.
+/// - `Add` raises `DoAdd :: Execution Error`, whichever side is the String.
+/// - `Mul` raises `DoMul :: Execution Error` for a String on the left; for a
+///   String on the right the runner stops with no readable text (a segfault,
+///   exit code 139, on the Linux runner).
 ///
-/// Refused:
-/// - `Int32`/`Int16`: the sources do not establish 32-bit wraparound or integer
-///   division. GameMaker-HTML5 has no integer stack types and evaluates every
-///   number as an IEEE double; UndertaleModTool and Underanalyzer document only
-///   the stack result type. Emitted code would compute them as f64.
-/// - `Float`: GameMaker-HTML5 has no single-precision type, so no source
-///   establishes f32 rounding.
-/// - `Int64`: 64-bit arithmetic (wraparound, integer division) is established by
-///   no source, and the core has no 64-bit arithmetic builtin; only the bitwise
-///   operations are translated for it.
-fn type_suffix_for(dt: DataType, inst: &Instruction) -> Result<&'static str, String> {
-    match dt {
+/// Bytecode 17 (all four runtime versions): `Sub` and `Rem` parse the String as
+/// a number (`"5" - 2` is 3, `2 - "5"` is -3, `"7" div 2` is 3) and raise
+/// `unable to convert string "abc" to float` for a String that is not a number
+/// (`Sub`); `Add` and `Mul` with the String on the left raise
+/// `DoAdd :: Execution Error` and `DoMul :: Execution Error`; `2 + "5"` is 7;
+/// a `Mul` with the String on the right stops with no readable text. A String
+/// that parses is a value, one that does not is an error, and which one it is
+/// is only known at run time.
+fn string_arith_refusal(inst: &Instruction, version: datawin::BytecodeVersion) -> String {
+    use super::runner::{unprobed_version, Runner, RESULTS};
+    let (left, right) = (inst.type2, inst.type1);
+    let op = inst.opcode;
+    let at = inst.offset;
+    let Some(runner) = Runner::of(version) else {
+        return format!(
+            "{at:#x}: {op:?} with a String operand is not translated: {}",
+            unprobed_version(version)
+        );
+    };
+    let string_left = left == DataType::String;
+    let string_right = right == DataType::String;
+    let error = |text: &str| {
+        format!(
+            "{at:#x}: {op:?} with a String operand ({left:?} and {right:?}) is not translated: the bytecode {} runner raises the error `{text}` ({RESULTS}), and the IR cannot raise a GML error",
+            version.0
+        )
+    };
+    let no_text = || {
+        format!(
+            "{at:#x}: {op:?} with a String operand ({left:?} and {right:?}) is not translated: the bytecode {} runner stops with no readable error text for it ({RESULTS})",
+            version.0
+        )
+    };
+    let unprobed = || {
+        format!(
+            "{at:#x}: {op:?} with a String operand ({left:?} and {right:?}) is not translated: it was not run on a real runner ({RESULTS})"
+        )
+    };
+    let parse = |value: &str| {
+        format!(
+            "{at:#x}: {op:?} with a String operand ({left:?} and {right:?}) is not translated: the bytecode 17 runners parse the String as a number ({value}) and raise `unable to convert string \"<the string>\" to float` for one that is not a number ({RESULTS}); which it is is only known at run time, and the IR cannot raise a GML error"
+        )
+    };
+    match (runner, op) {
+        (Runner::Bc15 | Runner::Bc16, Opcode::Sub) => {
+            error("DoSub :: Execution Engine - Cannot operate on string type")
+        }
+        (Runner::Bc15 | Runner::Bc16, Opcode::Rem) => {
+            error("DoRem :: Execution Engine - Cannot operate on string type")
+        }
+        (Runner::Bc15 | Runner::Bc16, Opcode::Add) => error("DoAdd :: Execution Error"),
+        (Runner::Bc15 | Runner::Bc16 | Runner::Bc17, Opcode::Mul) if string_left => {
+            error("DoMul :: Execution Error")
+        }
+        (Runner::Bc15 | Runner::Bc16 | Runner::Bc17, Opcode::Mul) if string_right => no_text(),
+        (Runner::Bc17, Opcode::Add) if string_left => error("DoAdd :: Execution Error"),
+        (Runner::Bc17, Opcode::Add) => parse("`2 + \"5\"` is 7"),
+        (Runner::Bc17, Opcode::Sub) => parse("`\"5\" - 2` is 3, `2 - \"5\"` is -3"),
+        (Runner::Bc17, Opcode::Rem) => parse("`\"7\" div 2` is 3"),
+        _ => unprobed(),
+    }
+}
+
+/// The suffix of the `neg_*` builtin for the operand of `Neg`.
+///
+/// `Double` is IEEE 754 negation; every other operand type is refused (`Neg`
+/// was not run on a real runner for them).
+fn neg_suffix(inst: &Instruction) -> Result<&'static str, String> {
+    match inst.type1 {
         DataType::Double => Ok("f64"),
-        DataType::Int32 | DataType::Int16 => Err(format!(
-            "{:#x}: {:?} on {:?} operands (32-bit integer arithmetic: wraparound and integer division) is not translated: no source establishes them (GameMaker-HTML5 evaluates every number as a double)",
-            inst.offset, inst.opcode, dt
-        )),
-        DataType::Float => Err(format!(
-            "{:#x}: {:?} on a Float (single-precision) operand is not translated: no source establishes single-precision rounding",
-            inst.offset, inst.opcode
-        )),
-        DataType::Int64 => Err(format!(
-            "{:#x}: {:?} on an Int64 operand (64-bit integer arithmetic) is not translated: no source establishes its wraparound or division, and the core has no 64-bit arithmetic builtin",
-            inst.offset, inst.opcode
-        )),
-        DataType::Bool => Err(format!(
-            "{:#x}: {:?} on a Bool operand is not translated",
-            inst.offset, inst.opcode
-        )),
-        DataType::String if inst.opcode == Opcode::Add => Ok("str"),
-        DataType::String => Err(format!(
-            "{:#x}: {:?} on a String operand is not translated (only `+` concatenation is defined)",
-            inst.offset, inst.opcode
-        )),
         DataType::Variable => Err(variable_operand_error(inst)),
-        DataType::Raw(tag) => Err(format!(
-            "{:#x}: {:?} has unknown data type tag {tag:#x}",
-            inst.offset, inst.opcode
+        dt => Err(format!(
+            "{:#x}: Neg on a {dt:?} operand is not translated: it was not run on a real runner ({})",
+            inst.offset,
+            super::runner::RESULTS
         )),
     }
 }
 
-/// Build the full callee name for an arithmetic op and data-type suffix.
+/// The number a value is defined by, looking through integer conversions
+/// (`Conv` to or from an Int32 or Int64 is a `Coerce` to an integer type of the
+/// same number), or `None` if it is not a constant.
+fn constant_number(fb: &FunctionBuilder, value: ValueId) -> Option<f64> {
+    use reincarnate_core::ir::value::Constant;
+    let mut value = value;
+    loop {
+        match fb.try_resolve_const(value) {
+            Some(Constant::Float(f)) => return Some(f),
+            Some(Constant::Int(i)) => return Some(f64::from(i)),
+            Some(Constant::Int64(i)) => return Some(i as f64),
+            Some(_) => return None,
+            None => {
+                let inner = fb.try_peel_int_coerce(value);
+                if inner == value {
+                    return None;
+                }
+                value = inner;
+            }
+        }
+    }
+}
+
+/// The 64-bit integer a value is defined by, looking through integer
+/// conversions, or `None` if it is not a constant (or is a Real).
+fn constant_int64(fb: &FunctionBuilder, value: ValueId) -> Option<i64> {
+    use reincarnate_core::ir::value::Constant;
+    let mut value = value;
+    loop {
+        match fb.try_resolve_const(value) {
+            Some(Constant::Int64(i)) => return Some(i),
+            Some(Constant::Int(i)) => return Some(i64::from(i)),
+            Some(Constant::Float(f)) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
+                return Some(f as i64)
+            }
+            Some(_) => return None,
+            None => {
+                let inner = fb.try_peel_int_coerce(value);
+                if inner == value {
+                    return None;
+                }
+                value = inner;
+            }
+        }
+    }
+}
+
+/// The refusal of a `Rem` or `Mod` whose divisor is not proven to be one the
+/// runner accepts without an error.
+fn divisor_refusal(inst: &Instruction, divisor: &str) -> String {
+    let (error, case) = if inst.opcode == Opcode::Rem {
+        (
+            "DoRem :: Divide by zero",
+            "rem.rem.d.d 5.0 0.0, rem.rem.i.i 5i 0i, rem.rem.d.i 7i 0.5",
+        )
+    } else {
+        ("DoMod :: Divide by zero", "mod.mod.d.d 5.0 0.0")
+    };
+    format!(
+        "{:#x}: {:?} is not translated: every runner raises the error `{error}` for a divisor that is zero after truncation to an integer (cases {case}; {}), the IR cannot raise a GML error, and the divisor is not {divisor}",
+        inst.offset,
+        inst.opcode,
+        super::runner::RESULTS
+    )
+}
+
+/// Emit the operation a [`BinaryPlan`] names on the popped operands (`a` is the
+/// left operand, `b` the right one).
 ///
-/// All variants follow the `{op}_{suffix}` naming pattern.
-fn arith_callee(op: &str, suffix: &str) -> String {
-    match (op, suffix) {
-        // String "add" is concatenation, not arithmetic.
-        ("add", "str") => "concat_str".to_string(),
-        _ => format!("{op}_{suffix}"),
+/// - `RemTruncate` (GML `div`, Underanalyzer `GMLDivRemainder`): the quotient
+///   truncated toward zero. Measured on all six runners: `rem.rem.i.i -7i 2i`
+///   and `rem.rem.d.d -7.0 2.0` are `-3`, `rem.rem.i.i 7i 2i` and `rem.rem.i.d
+///   7.0 2i` are `3`, and `rem.rem.d.d 1099511627776.0 3.0` is `366503875925`
+///   (not wrapped to 32 bits). A divisor that truncates to an integer of zero
+///   is the error `DoRem :: Divide by zero` (`rem.rem.d.d 7.0 0.5`,
+///   `rem.rem.d.d 5.0 0.0`, `rem.rem.i.i 5i 0i`, `rem.rem.d.i 7i 0.5`), which
+///   the IR cannot raise: the divisor must be a constant whose magnitude is at
+///   least 1 (so it is not zero after truncation) and whose truncation is not
+///   -1 (a division by -1 overflows an integer on its minimum, which no case
+///   covers). The dividend is divided by the divisor's truncation, as an exact
+///   quotient for a whole dividend below 2^53 in magnitude; a larger or
+///   fractional dividend was not measured (TODO.md).
+/// - `ModF64`: `rem_f64` (C `fmod`, the sign of the dividend, fractional;
+///   `mod.mod.d.d -7.0 2.0` is `-1`, `7.5 mod 2.0` is `1.50`; all six
+///   runners). A zero divisor is the error `DoMod :: Divide by zero`
+///   (`mod.mod.d.d 5.0 0.0`), so the divisor must be a constant whose magnitude
+///   is at least 1 (a divisor between 0 and 1 may be truncated to zero first,
+///   which no case tells).
+fn emit_binary(
+    fb: &mut FunctionBuilder,
+    inst: &Instruction,
+    plan: BinaryPlan,
+    a: ValueId,
+    b: ValueId,
+) -> Result<ValueId, String> {
+    let call_err = |e: reincarnate_core::error::CoreError| e.to_string();
+    match plan {
+        BinaryPlan::F64(name) => fb
+            .try_call_named(&format!("{name}_f64"), &[a, b], Type::Float(64))
+            .map_err(call_err),
+        BinaryPlan::Concat => fb
+            .try_call_named("concat_str", &[a, b], Type::String)
+            .map_err(call_err),
+        BinaryPlan::Wrap32(name) => {
+            let left = fb.coerce(a, Type::Int(32));
+            let right = fb.coerce(b, Type::Int(32));
+            let wrapped = fb
+                .try_call_named(&format!("{name}_i32"), &[left, right], Type::Int(32))
+                .map_err(call_err)?;
+            Ok(fb.coerce(wrapped, Type::Float(64)))
+        }
+        BinaryPlan::Wrap64(name) => {
+            let left = operand_as_int64(fb, a, inst.type2, inst)?;
+            let right = operand_as_int64(fb, b, inst.type1, inst)?;
+            fb.try_call_named(&format!("{name}_i64"), &[left, right], Type::Int(64))
+                .map_err(call_err)
+        }
+        BinaryPlan::RemTruncate => {
+            let divisor = constant_number(fb, b)
+                .filter(|c| c.is_finite() && c.abs() >= 1.0 && c.abs() < 9_007_199_254_740_992.0)
+                .map(f64::trunc)
+                .filter(|c| *c != -1.0)
+                .ok_or_else(|| {
+                    divisor_refusal(
+                        inst,
+                        "a constant with a magnitude from 1 below 2^53 whose truncation is not -1",
+                    )
+                })?;
+            let divisor = fb.const_float(divisor);
+            let quotient = fb
+                .try_call_named("div_f64", &[a, divisor], Type::Float(64))
+                .map_err(call_err)?;
+            let truncated = fb
+                .try_call_named("trunc_f64", &[quotient], Type::Float(64))
+                .map_err(call_err)?;
+            // An integer has no negative zero.
+            let zero = fb.const_float(0.0);
+            fb.try_call_named("add_f64", &[truncated, zero], Type::Float(64))
+                .map_err(call_err)
+        }
+        BinaryPlan::RemInt64 => {
+            let usable = constant_int64(fb, b).is_some_and(|c| c != 0 && c != -1);
+            if !usable {
+                return Err(divisor_refusal(
+                    inst,
+                    "an Int64 constant other than 0 and -1",
+                ));
+            }
+            fb.try_call_named("div_i64", &[a, b], Type::Int(64))
+                .map_err(call_err)
+        }
+        BinaryPlan::ModF64 => {
+            let usable = constant_number(fb, b).is_some_and(|c| c.is_finite() && c.abs() >= 1.0);
+            if !usable {
+                return Err(divisor_refusal(
+                    inst,
+                    "a constant with a magnitude of at least 1",
+                ));
+            }
+            fb.try_call_named("rem_f64", &[a, b], Type::Float(64))
+                .map_err(call_err)
+        }
     }
 }
 
@@ -495,9 +797,10 @@ fn emit_gml_bitwise(
     op: &str,
     a: ValueId,
     b: ValueId,
+    version: datawin::BytecodeVersion,
 ) -> Result<ValueId, String> {
     if inst.type1 == DataType::Int64 || inst.type2 == DataType::Int64 {
-        return emit_gml_bitwise_int64(fb, inst, op, a, b);
+        return emit_gml_bitwise_int64(fb, inst, op, a, b, version);
     }
     let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
     emit_gml_bitwise_i32(fb, op, a, b, ret_ty)
@@ -563,60 +866,96 @@ fn operand_as_int64(
 /// Emit a 64-bit bitwise operation on `Int(64)` operands.
 ///
 /// The manual (`Data_Types.htm`) says every bitwise operation returns a 64-bit
-/// integer, and GameMaker-HTML5 computes them with its `Long` class
-/// (`scripts/functions/Function_Maths.js`: `yyfbitand`, `yyfbitor`,
-/// `yyfbitxor`, `yyfbitshiftleft`).
+/// integer.
 ///
 /// - `bitand`, `bitor`, `bitxor`: the 64-bit builtin of the same name.
-/// - `shl`: a count of 64 or more gives 0 and any other count is masked to 6
-///   bits (`yyfbitshiftleft`: `if (shift >= 64) ret = 0 else shiftLeft`, where
-///   `Long.shiftLeft` masks the count with 63; Underanalyzer
-///   `BinaryChainNode` folds `<<` the same way: `(int)count >= 64 ? 0 : x << (int)count`).
-///   The count is first narrowed to 32 bits, as both do (`yyGetInt32`; the
-///   `(int)` cast). The `>= 64` test is the GML rule and stays here; the
-///   `shl_i64` builtin only masks.
-/// - `shr`: not translated. The sources disagree on a negative left operand
-///   (TODO.md).
+/// - `shl` and `shr` follow the runner of the input file's bytecode version
+///   (`shiftc`, `shiftbig` and `shiftsweep` rows of
+///   `docs/gamemaker-runner-probes/results/*.tsv`; `shr` is arithmetic, `-5 >> 1`
+///   is `-3` on every runner, `shift.shr.l.l -5L 1L`):
+///   - bytecode 16 and 17: the count is taken modulo 64, negative counts
+///     included (`x << (n & 63)`, `x >> (n & 63)`; all 1188 points of the sweep
+///     on each of the five runners), which is the `shl_i64` / `shr_i64`
+///     builtin.
+///   - bytecode 15: with `b` the low 8 bits of the count read as unsigned
+///     (`n & 0xFF`), `b >= 64` gives 0 for `<<` and `x << b` otherwise (all
+///     1188 sweep points). For `>>` the same `b >= 64` gives the sign fill
+///     (`-1`) of a negative operand; the sweep used `-8` only, so a
+///     non-negative operand was not measured, and `>>` is translated on
+///     bytecode 15 only for a constant count with `b < 64`, where the result
+///     is `x >> b`.
+///   - any other bytecode version was not measured and is refused.
 fn emit_gml_bitwise_int64(
     fb: &mut FunctionBuilder,
     inst: &Instruction,
     op: &str,
     a: ValueId,
     b: ValueId,
+    version: datawin::BytecodeVersion,
 ) -> Result<ValueId, String> {
     // `Type1` is the right operand, `Type2` the left.
+    if matches!(op, "shl" | "shr") && inst.type1 != inst.type2 {
+        // `shift.shr.i.l -5L 1i` (an Int64 shifted by an Int32 count) is
+        // `4294967293` on every runner: the 32-bit result `-3` zero-extended,
+        // not the 64-bit `-3`. No other mixed shift was run.
+        return Err(format!(
+            "{:#x}: {} with operand types {:?} (count) and {:?} (value) is not translated: the runners do not shift an Int64 by an Int32 count as 64-bit integers (`shift.shr.i.l -5L 1i` is 4294967293 on all six, {}), and the other mixed shifts were not run",
+            inst.offset,
+            if op == "shl" { "Shl" } else { "Shr" },
+            inst.type1,
+            inst.type2,
+            super::runner::RESULTS
+        ));
+    }
     let left = operand_as_int64(fb, a, inst.type2, inst)?;
     let right = operand_as_int64(fb, b, inst.type1, inst)?;
     match op {
         "bitand" | "bitor" | "bitxor" => fb
             .try_call_named(&format!("{op}_i64"), &[left, right], Type::Int(64))
             .map_err(|e| e.to_string()),
-        "shl" => {
-            // `(int)count`, as the low 32 bits of the count read as signed:
-            // it is at least 64 exactly when those bits, read as unsigned, are
-            // in [64, 2^31).
-            let low_32 = fb.const_int64(0xFFFF_FFFF);
-            let count_bits = fb
-                .try_call_named("bitand_i64", &[right, low_32], Type::Int(64))
-                .map_err(|e| e.to_string())?;
-            let sixty_four = fb.const_int64(64);
-            let at_least_64 = fb.cmp(CmpKind::Ge, count_bits, sixty_four);
-            let sign_bit = fb.const_int64(0x8000_0000);
-            let non_negative = fb.cmp(CmpKind::Lt, count_bits, sign_bit);
-            let too_large = fb
-                .try_call_named("and_bool", &[at_least_64, non_negative], Type::Bool)
-                .map_err(|e| e.to_string())?;
-            let shifted = fb
-                .try_call_named("shl_i64", &[left, right], Type::Int(64))
-                .map_err(|e| e.to_string())?;
-            let zero = fb.const_int64(0);
-            Ok(fb.select(too_large, zero, shifted, Type::Int(64)))
+        "shl" | "shr" => {
+            use super::runner::{unprobed_version, Runner, RESULTS};
+            let builtin = format!("{op}_i64");
+            match Runner::of(version) {
+                Some(Runner::Bc16 | Runner::Bc17) => fb
+                    .try_call_named(&builtin, &[left, right], Type::Int(64))
+                    .map_err(|e| e.to_string()),
+                Some(Runner::Bc15) if op == "shl" => {
+                    let low_byte = fb.const_int64(0xFF);
+                    let count = fb
+                        .try_call_named("bitand_i64", &[right, low_byte], Type::Int(64))
+                        .map_err(|e| e.to_string())?;
+                    let sixty_four = fb.const_int64(64);
+                    let too_large = fb.cmp(CmpKind::Ge, count, sixty_four);
+                    let shifted = fb
+                        .try_call_named("shl_i64", &[left, count], Type::Int(64))
+                        .map_err(|e| e.to_string())?;
+                    let zero = fb.const_int64(0);
+                    Ok(fb.select(too_large, zero, shifted, Type::Int(64)))
+                }
+                Some(Runner::Bc15) => {
+                    let count_in_range = constant_int64(fb, right).is_some_and(|n| n & 0xFF < 64);
+                    if !count_in_range {
+                        return Err(format!(
+                            "{:#x}: Shr on an Int64 operand is not translated on bytecode 15: with the low 8 bits of the count at least 64 the runner gives the sign fill, which was measured for a negative left operand only (`shiftsweep` rows of {RESULTS}), and the count is not a constant below 64",
+                            inst.offset
+                        ));
+                    }
+                    fb.try_call_named(&builtin, &[left, right], Type::Int(64))
+                        .map_err(|e| e.to_string())
+                }
+                None => Err(format!(
+                    "{:#x}: {} on an Int64 operand is not translated: {}",
+                    inst.offset,
+                    if op == "shl" { "Shl" } else { "Shr" },
+                    unprobed_version(version)
+                )),
+            }
         }
-        "shr" => Err(format!(
-            "{:#x}: Shr on an Int64 operand is not translated: the sources disagree on the result for a negative left operand (GameMaker-HTML5 gives -5 >> 1 = -2; avmplus-style Long.shiftRight and Underanalyzer's C# give -3)",
+        _ => Err(format!(
+            "{:#x}: {op} is not a 64-bit bitwise operation",
             inst.offset
         )),
-        _ => Err(format!("{:#x}: {op} is not a 64-bit bitwise operation", inst.offset)),
     }
 }
 
@@ -634,6 +973,7 @@ fn translate_bitwise_cmp_op(
     stack: &mut Vec<ValueId>,
     gml_sizes: &mut HashMap<ValueId, u8>,
     rt_val: ValueId,
+    ctx: &TranslateCtx,
 ) -> Result<(), String> {
     let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
 
@@ -646,7 +986,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("and_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                emit_gml_bitwise(fb, inst, "bitand", a, b)?
+                emit_gml_bitwise(fb, inst, "bitand", a, b, ctx.bytecode_version)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -659,7 +999,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("or_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                emit_gml_bitwise(fb, inst, "bitor", a, b)?
+                emit_gml_bitwise(fb, inst, "bitor", a, b, ctx.bytecode_version)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -667,21 +1007,21 @@ fn translate_bitwise_cmp_op(
         Opcode::Xor => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "bitxor", a, b)?;
+            let r = emit_gml_bitwise(fb, inst, "bitxor", a, b, ctx.bytecode_version)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shl => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "shl", a, b)?;
+            let r = emit_gml_bitwise(fb, inst, "shl", a, b, ctx.bytecode_version)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shr => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "shr", a, b)?;
+            let r = emit_gml_bitwise(fb, inst, "shr", a, b, ctx.bytecode_version)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -708,23 +1048,40 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let r = if is_real(inst.type1) && is_real(inst.type2) {
-                // Two numbers. GameMaker-HTML5 (scripts/functions/Function_Maths.js:
-                // `yyCompareVal`, `yyfequal` ... `yyfgreaterequal`) compares them
-                // with the epsilon of `math_set_epsilon`, read here from the
-                // runtime instance. An `Int32`/`Int16` operand is a whole number,
+                // Two numbers. An `Int32`/`Int16` operand is a whole number,
                 // for which an epsilon below 1 changes nothing, and is promoted
-                // to the other operand's type (see `binary_arith_suffix`).
-                fb.try_call_named(
-                    crate::runtime_bodies::epsilon_comparison_name(cmp_kind),
-                    &[rt_val, a, b],
-                    Type::Bool,
-                )
-                .map_err(|e| e.to_string())?
+                // to the other operand's type (see `plan_binary`). The
+                // comparison uses the epsilon of `math_set_epsilon`, read here
+                // from the runtime instance (GameMaker-HTML5
+                // scripts/functions/Function_Maths.js: `yyCompareVal`,
+                // `yyfequal` ... `yyfgreaterequal`; measured on the runners:
+                // equal at a difference of 1e-6, not at 1e-5,
+                // `cmp.cmp.Equal.d.d 1.0 1.000001` and `1.00001`). The bytecode
+                // 15 and 16 runners differ from the bytecode 17 runners for
+                // `==` and `!=` of a NaN or an infinity: `NaN != NaN` and
+                // `inf == inf` are false there and true on bytecode 17
+                // (`cmp.cmp.NotEqual.d.d NaN NaN`, `cmp.cmp.Equal.d.d inf inf`),
+                // which `eps_{eq,ne}_diff_f64` computes. The other kinds, and a
+                // bytecode version that was not measured, keep the
+                // GameMaker-HTML5 rule.
+                let name = match (super::runner::Runner::of(ctx.bytecode_version), cmp_kind) {
+                    (
+                        Some(super::runner::Runner::Bc15 | super::runner::Runner::Bc16),
+                        CmpKind::Eq | CmpKind::Ne,
+                    ) => crate::runtime_bodies::epsilon_difference_comparison_name(cmp_kind),
+                    _ => crate::runtime_bodies::epsilon_comparison_name(cmp_kind),
+                };
+                fb.try_call_named(name, &[rt_val, a, b], Type::Bool)
+                    .map_err(|e| e.to_string())?
             } else if inst.type1 == DataType::String && inst.type2 == DataType::String {
                 // Two strings: equal iff identical, otherwise ordered by the
                 // target's string order (GameMaker-HTML5 `yyCompareVal`, string
-                // branch: `===`, then `>`; no epsilon).
+                // branch: `===`, then `>`; no epsilon). Measured on every runner:
+                // `cmp.cmp.Equal.s.s "abc" "abc"`, `cmp.cmp.Less.s.s "abc" "abd"`
+                // and `"B" "a"` are all true.
                 fb.cmp(cmp_kind, a, b)
+            } else if string_against_number(inst) {
+                string_number_cmp(fb, inst, kind, ctx.bytecode_version)?
             } else {
                 return Err(cmp_refusal(inst, kind));
             };
@@ -738,19 +1095,70 @@ fn translate_bitwise_cmp_op(
     Ok(())
 }
 
+/// Whether a comparison is between a String and a number the probes ran
+/// (`Int32` or `Double`, on either side).
+fn string_against_number(inst: &Instruction) -> bool {
+    let number = |dt: DataType| matches!(dt, DataType::Int32 | DataType::Double);
+    (inst.type1 == DataType::String && number(inst.type2))
+        || (inst.type2 == DataType::String && number(inst.type1))
+}
+
+/// `==` and `<` of a String against a number.
+///
+/// Bytecode 15 and 16 (`cmp.cmp.Equal.i.s "5" 5i`, `cmp.cmp.Equal.s.i 5i "5"`,
+/// `cmp.cmp.Equal.d.s "5" 5.0`, `cmp.cmp.Equal.i.s "abc" 0i`,
+/// `cmp.cmp.Less.s.i 5i "abc"`, `cmp.cmp.Less.i.s "abc" 5i`,
+/// `cmp.cmp.Less.i.s "5" 10i`, `cmp.cmp.Less.s.i 10i "5"`): always false, no
+/// error. The other four kinds were not run. The operands have no side effect.
+///
+/// Bytecode 17 (all four runtime versions): the String is parsed as a number
+/// (`"5" == 5` is true, `"5" < 10` is true, `10 < "5"` is false) and a String
+/// that is not a number is an error for `<` (`unable to convert string "abc" to
+/// int64` typed, `to float` through Variable) and false for `==`
+/// (`"abc" == 0`); which strings count as numbers beyond the ones tried is not
+/// established, and the error cannot be raised.
+fn string_number_cmp(
+    fb: &mut FunctionBuilder,
+    inst: &Instruction,
+    kind: ComparisonKind,
+    version: datawin::BytecodeVersion,
+) -> Result<ValueId, String> {
+    use super::runner::{unprobed_version, Runner, RESULTS};
+    let (left, right) = (inst.type2, inst.type1);
+    match Runner::of(version) {
+        Some(Runner::Bc15 | Runner::Bc16)
+            if matches!(kind, ComparisonKind::Less | ComparisonKind::Equal) =>
+        {
+            Ok(fb.const_bool(false))
+        }
+        Some(Runner::Bc15 | Runner::Bc16) => Err(format!(
+            "{:#x}: Cmp {kind:?} on {left:?} and {right:?} operands is not translated: only `==` and `<` of a String against a number were run on the bytecode {} runner ({RESULTS})",
+            inst.offset, version.0
+        )),
+        Some(Runner::Bc17) => Err(format!(
+            "{:#x}: Cmp {kind:?} on {left:?} and {right:?} operands is not translated: the bytecode 17 runners parse the String as a number (`\"5\" == 5` is true) and raise `unable to convert string \"<the string>\" to int64` for `5 < \"abc\"`, and the IR cannot raise a GML error ({RESULTS})",
+            inst.offset
+        )),
+        None => Err(format!(
+            "{:#x}: Cmp {kind:?} on {left:?} and {right:?} operands is not translated: {}",
+            inst.offset,
+            unprobed_version(version)
+        )),
+    }
+}
+
 /// Why a comparison between these operand types is refused.
 fn cmp_refusal(inst: &Instruction, kind: ComparisonKind) -> String {
     let (t1, t2) = (inst.type1, inst.type2);
     let why = if t1 == DataType::Variable || t2 == DataType::Variable {
-        // GameMaker-HTML5 `yyCompareVal` (scripts/functions/Function_Maths.js)
-        // decides a comparison of values of different kinds by coercions specific
-        // to that runner (a string is parsed as a number by a prefix match, a
-        // boolean becomes 0 or 1, ...), and `yyfless` and its siblings raise "illegal
-        // array use" when an operand is an array. No other source gives the VM's
-        // rule, and the IR cannot raise a GML error.
-        "a Variable operand holds a value of a type only known at run time; the rule for operands of different types is runner specific and an array operand is a GML error"
+        // The runners decide a comparison of values of different kinds by
+        // rules of their own (a String is parsed as a number on bytecode 17
+        // and never equal on 15 and 16) and raise an error for some; a
+        // Variable holds a value of a type only known at run time, and the IR
+        // cannot raise a GML error.
+        "a Variable operand holds a value of a type only known at run time; the rule for operands of different types is runner specific and some are a GML error"
     } else {
-        "no source establishes the comparison for this operand pair (Bool, Int64, Float and String against a number are not covered)"
+        "it was not run on a real runner (Bool, Int64, Float and String against anything but an Int32 or Double are not covered)"
     };
     format!(
         "{:#x}: Cmp {kind:?} on {t1:?} and {t2:?} operands is not translated: {why}",
@@ -1398,6 +1806,7 @@ fn translate_conv_op(
     fb: &mut FunctionBuilder,
     stack: &mut Vec<ValueId>,
     gml_sizes: &mut HashMap<ValueId, u8>,
+    ctx: &TranslateCtx,
 ) -> Result<(), String> {
     let val = pop(stack, inst)?;
     // Conv → Variable is a boxing-to-generic-slot operation.  In the IR we
@@ -1421,45 +1830,92 @@ fn translate_conv_op(
         inst.type1,
         DataType::Double | DataType::Int32 | DataType::Int16
     );
+    let call = |fb: &mut FunctionBuilder, name: &str, args: &[ValueId], ty: Type| {
+        fb.try_call_named(name, args, ty).map_err(|e| e.to_string())
+    };
     let converted = match inst.type2 {
-        // To Int32: truncation of a Real (GameMaker-HTML5 scripts/yyTypes.js
-        // `yyGetInt32`: `~~v`, i.e. ToInt32, which `Coerce` to `Int(32)` emits as
-        // `(v) | 0`); a Bool is 0 or 1 (`yyGetInt32`, boolean branch); an Int32 or
-        // Int16 is unchanged. The result stays a Real-typed slot, as every
-        // Int32 stack value is (`datatype_to_ir_type`). An out-of-range Real
-        // follows the HTML5 runner (modular); the native VM's result for one is
-        // not established (TODO.md).
+        // To Int32. A Real truncates toward zero when its truncation is in the
+        // 32-bit range; every other Real, a NaN and both infinities give
+        // `-2147483648` (`real_to_int32_f64`; `toi.conv.d.i` rows, all six
+        // runners). A Bool is 0 or 1 (not run for Int32; GameMaker-HTML5
+        // `yyGetInt32`, boolean branch); an Int32 or Int16 is unchanged. A
+        // String is parsed (see `string_conversion`).
+        // The result stays a Real-typed slot, as every Int32 stack value is
+        // (`datatype_to_ir_type`).
         DataType::Int32 => match inst.type1 {
-            DataType::Double => {
-                let narrow = fb.coerce(val, Type::Int(32));
-                fb.coerce(narrow, Type::Float(64))
-            }
+            DataType::Double => call(fb, "real_to_int32_f64", &[val], Type::Float(64))?,
             DataType::Bool => {
                 let one = fb.const_float(1.0);
                 let zero = fb.const_float(0.0);
                 fb.select(val, one, zero, Type::Float(64))
             }
             DataType::Int32 | DataType::Int16 => val,
+            DataType::String => string_conversion(fb, inst, val, ctx.bytecode_version)?,
             _ => return Err(conv_refusal(inst)),
         },
-        // To Bool: a Real is true when greater than 0.5 (GameMaker-HTML5
-        // scripts/yyTypes.js `yyGetBool`, number branch; the manual's `bool()`
-        // page says the same). A whole number is true when it is at least 1.
+        // To Double from a String (see `string_conversion`). Every other
+        // source keeps the plain numeric conversion.
+        DataType::Double if inst.type1 == DataType::String => {
+            string_conversion(fb, inst, val, ctx.bytecode_version)?
+        }
+        // To Bool: a Real is true when greater than 0.5 (the manual's `bool()`
+        // page; measured: `other.conv.d.b` 0.5, 0.0, -1.0 give 0, and 7
+        // through `conv.i.b` gives 1). A whole number is true when it is at
+        // least 1. A String is converted per runner (see `string_conversion`).
         DataType::Bool if source_is_whole_or_real => {
             let half = fb.const_float(0.5);
             fb.cmp(CmpKind::Gt, val, half)
         }
-        // To String: a whole number is its decimal digits (GameMaker-HTML5
-        // scripts/yyTypes.js `yyGetString`, number branch, integer case). A
-        // non-whole Real is not translated: the runners' formatting of one is
-        // not established.
+        DataType::Bool if inst.type1 == DataType::String => {
+            string_conversion(fb, inst, val, ctx.bytecode_version)?
+        }
+        // To String: a whole number is its decimal digits (`tostr.conv.i.s`
+        // rows, all six runners).
         DataType::String if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
             fb.coerce(val, Type::String)
+        }
+        // An Int64 is its decimal digits (`tostr.conv.l.s` rows: 5, the
+        // maximum and the minimum, all six runners).
+        DataType::String if inst.type1 == DataType::Int64 => fb.coerce(val, Type::String),
+        // A Bool is `true` or `false` (`tostr.conv.b.s trueb` and `falseb`, all
+        // six runners; through Variable it is the number 1 or 0, which is
+        // refused as a Variable operand).
+        DataType::String if inst.type1 == DataType::Bool => {
+            let yes = fb.const_string("true");
+            let no = fb.const_string("false");
+            fb.select(val, yes, no, Type::String)
+        }
+        // A Real is C `%g` with six significant digits (`tostr.conv.d.s`
+        // rows). The exponent width and the spelling of a NaN and an
+        // infinity follow the C library of the runner: three digits and
+        // `1.#QNAN` / `1.#INF` on the bytecode 15 runner (Windows), two
+        // digits and `nan` / `inf` on the bytecode 16 (Linux) and 17 (Windows)
+        // runners.
+        DataType::String if inst.type1 == DataType::Double => {
+            use super::runner::{unprobed_version, Runner};
+            let name = match Runner::of(ctx.bytecode_version) {
+                Some(Runner::Bc15) => "real_to_string_crt3_f64",
+                Some(Runner::Bc16 | Runner::Bc17) => "real_to_string_crt2_f64",
+                None => {
+                    return Err(format!(
+                        "{:#x}: Conv Double to String is not translated: {}",
+                        inst.offset,
+                        unprobed_version(ctx.bytecode_version)
+                    ))
+                }
+            };
+            call(fb, name, &[val], Type::String)?
         }
         // To Int64 from a whole number of at most 32 bits: exact.
         DataType::Int64 if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
             let narrow = fb.coerce(val, Type::Int(32));
             fb.coerce(narrow, Type::Int(64))
+        }
+        // To Int64 from a Real: truncation toward zero when in range, else
+        // `-9223372036854775808` (`real_to_int64_f64`; `tol.conv.d.l` rows,
+        // all six runners).
+        DataType::Int64 if inst.type1 == DataType::Double => {
+            call(fb, "real_to_int64_f64", &[val], Type::Int(64))?
         }
         DataType::Int16 | DataType::Int64 | DataType::Bool | DataType::String => {
             return Err(conv_refusal(inst));
@@ -1474,28 +1930,90 @@ fn translate_conv_op(
     Ok(())
 }
 
+/// `Conv` of a String to a Double, an Int32 or a Bool.
+///
+/// Bytecode 15 and 16 (`convs.conv.s.d`, `convs.conv.s.i`, `convs.conv.s.b`
+/// rows; the `conv.s.v` then `conv.v.<to>` forms agree):
+/// - to Double: C `strtod`, a numeric prefix after white space, 0 when there is
+///   none (`"12abc"` 12, `" 12"` 12, `"12 "` 12, `"1.5"` 1.5, `"-5"` -5,
+///   `"1e3"` 1000, `"+3"` 3, `".5"` 0.5, `"abc"`, `""`, `"$FF"` and `"0"` 0).
+///   `"0x10"` is 0 on the bytecode 15 runner and 16 on the bytecode 16 runner
+///   (a hexadecimal integer is a number to its `strtod`).
+/// - to Int32: C `atoi`, an integer prefix (`"12abc"` 12, `"1.5"` 1, `"1e3"`
+///   1, `".5"` 0, `"0x10"` 0, `"-5"` -5, `"+3"` 3).
+/// - to Bool: 0 for every string tried (13 strings), so false.
+///
+/// Both parses are fitted to 13 strings per runner: what they do outside them
+/// (an infinity or NaN spelling, a hexadecimal float, a digit string beyond 32
+/// bits for `atoi`) was not measured (TODO.md).
+///
+/// Bytecode 17 raises an error for a string that is not a number on every
+/// runtime version: `"abc"`, `""` and `"$FF"` raise `unable to convert string
+/// "abc" to float` (`int64`, `bool`), and from 2024.11 so do `"12abc"` and
+/// `"12 "` (and `"1.5"`, `"1e3"` to Int32, `".5"` to Int32), which up to 2024.4
+/// give 12, 12, 1, 1 and an error. Whether the string is a number is only known
+/// at run time, so the conversion is refused whatever the runtime version.
+fn string_conversion(
+    fb: &mut FunctionBuilder,
+    inst: &Instruction,
+    val: ValueId,
+    version: datawin::BytecodeVersion,
+) -> Result<ValueId, String> {
+    use super::runner::{unprobed_version, Runner, RESULTS};
+    let to = inst.type2;
+    match Runner::of(version) {
+        Some(runner @ (Runner::Bc15 | Runner::Bc16)) => match to {
+            DataType::Double => {
+                let hex = fb.const_bool(runner == Runner::Bc16);
+                fb.try_call_named("strtod_f64", &[val, hex], Type::Float(64))
+                    .map_err(|e| e.to_string())
+            }
+            DataType::Int32 => {
+                let parsed = fb
+                    .try_call_named("atoi_i32", &[val], Type::Int(32))
+                    .map_err(|e| e.to_string())?;
+                Ok(fb.coerce(parsed, Type::Float(64)))
+            }
+            _ => Ok(fb.const_bool(false)),
+        },
+        Some(Runner::Bc17) => {
+            let target = match to {
+                DataType::Double => "float",
+                DataType::Int32 => "int64",
+                _ => "bool",
+            };
+            Err(format!(
+                "{:#x}: Conv String to {to:?} is not translated: the bytecode 17 runners raise `unable to convert string \"<the string>\" to {target}` for a string that is not a number (`\"abc\"`, `\"\"`, `\"$FF\"`), and from runtime 2024.11 also for one that is only partly a number (`\"12abc\"`, `\"12 \"`; for Int32 also `\"1.5\"`, `\"1e3\"`, `\".5\"`), where up to 2024.4 they give 12 ({RESULTS}); whether the string is a number is only known at run time, and the IR cannot raise a GML error",
+                inst.offset
+            ))
+        }
+        None => Err(format!(
+            "{:#x}: Conv String to {to:?} is not translated: {}",
+            inst.offset,
+            unprobed_version(version)
+        )),
+    }
+}
+
 /// Why a conversion to Int32, Int16, Int64, Bool or String from this source
 /// type is refused.
 fn conv_refusal(inst: &Instruction) -> String {
     let why = match (inst.type1, inst.type2) {
         (DataType::Variable, _) => {
-            "the source type is only known at run time, and GameMaker-HTML5 (scripts/yyTypes.js yyGetInt32, yyGetBool, yyGetString) raises a GML error for values it cannot convert (a string that is not a number, an array), which the IR cannot express"
+            "the source type is only known at run time, and the runners raise a GML error for values they cannot convert (a string that is not a number on bytecode 17, an array), which the IR cannot express"
         }
-        (_, DataType::Int16) => "no source defines a conversion to a 16-bit integer",
+        (_, DataType::Int16) => "it was not run on a real runner",
         (_, DataType::Int64) => {
-            "only an Int32 or Int16 source converts to 64 bits exactly; the conversion of a Real (GameMaker-HTML5 yyGetInt64: Long.fromValue, which saturates and maps NaN to 0) is not implemented"
+            "only an Int32, Int16 or Double source was run for a conversion to 64 bits"
         }
-        (DataType::String, _) => {
-            "converting a string needs the runner's string-to-number parsing, which is specific to GameMaker-HTML5 (a prefix match of a regular expression)"
-        }
-        (DataType::Double, DataType::String) => {
-            "the formatting of a non-whole Real is not established (GameMaker-HTML5 yyGetString prints two decimals; no other source)"
-        }
-        _ => "no source establishes the conversion for this source type",
+        _ => "it was not run on a real runner",
     };
     format!(
-        "{:#x}: Conv {:?} to {:?} is not translated: {why}",
-        inst.offset, inst.type1, inst.type2
+        "{:#x}: Conv {:?} to {:?} is not translated: {why} ({})",
+        inst.offset,
+        inst.type1,
+        inst.type2,
+        super::runner::RESULTS
     )
 }
 

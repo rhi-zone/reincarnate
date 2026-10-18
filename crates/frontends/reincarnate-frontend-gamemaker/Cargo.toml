@@ -12,3 +12,4 @@ datawin = { path = "../../formats/datawin" }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+reincarnate-backend-typescript = { path = "../../backends/reincarnate-backend-typescript" }
