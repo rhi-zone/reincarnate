@@ -239,7 +239,23 @@ Left operand `1` for `<<` and `-8` for `>>`. Counts 31, 32, 33 and 63 agree ever
 
 Bytecode 16 and 17: the count is taken modulo 64 (`n & 63`), negative counts included. Bytecode 15: any
 count of 64 or more, or any negative count, gives `0` for `<<` and the sign fill (`-1`) for `>>`. The
-`v.v` (Variable) forms are in the results. Counts of 2^31 and above were not tried.
+`v.v` (Variable) forms are in the results.
+
+Counts of 2^31 and above (`shiftbig` rows; typed `l.l` and `v.v` agree on every runner and count):
+
+| count | `1 << n`, bytecode 15 | `1 << n`, bytecode 16 and 17 | `-8 >> n`, all six |
+|---|---|---|---|
+| 2^31 | `1` | `1` | `-8` |
+| 2^31 + 1 | `2` | `2` | `-4` |
+| 2^32 | `1` | `1` | `-8` |
+| 2^32 + 1 | `2` | `2` | `-4` |
+| 2^63 - 1 | **`0`** | `-9223372036854775808` | `-1` |
+| -2^31 | `1` | `1` | `-8` |
+| -2^63 | `1` | `1` | `-8` |
+
+From 2^31 up (and for -2^31, -2^63) all six runners take the count modulo 64; the one exception is
+`1 << (2^63 - 1)` on bytecode 15, which is `0`. So for counts of 2^31 and above the translation
+(which masks them) agrees with every runner except that one case.
 
 ### `Push` with data type Float or Boolean
 

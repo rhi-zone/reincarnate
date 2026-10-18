@@ -993,6 +993,23 @@ pub fn disputed_cases() -> Vec<Case> {
             }));
         }
     }
+    // Counts of 2^31 and above, which a 32-bit narrowing of the count would change.
+    for op in [O::Shl, O::Shr] {
+        for n in [
+            1i64 << 31,
+            (1 << 31) + 1,
+            1 << 32,
+            (1 << 32) + 1,
+            i64::MAX,
+            -(1 << 31),
+            i64::MIN,
+        ] {
+            let a = if op == O::Shl { 1 } else { -8 };
+            out.extend(both(&|v| {
+                vec![bin("shiftbig", op, V::L(a), V::L(n), v, None)]
+            }));
+        }
+    }
     // Real to Int64 and to Int32.
     for d in [
         1e19,
