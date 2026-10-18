@@ -430,6 +430,9 @@ runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_
   here show the selector should be the runner's platform and C runtime, which the data file does not record. A bytecode 15 game that
   ran on Linux (VA-11 Hall-A, 12 is Better Than 6 are such, both local ones) would print `3e+09`, accept `0x10` and `inf`; the translation
   treats every bytecode 15 game as the Windows runner.
+  The translation now selects them by the runner's platform and bytecode version (`translate/runner.rs`, `CLibrary`), the
+  platform being read from the input file (`game.unx` is Linux, a `.exe` or a `data.win` beside one is Windows, anything else
+  unknown and refused).
 
 ## What this settles or contradicts in TODO.md and the translation
 
