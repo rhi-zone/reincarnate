@@ -722,6 +722,7 @@ fn lower_builtin_opt(
             lower_expr(arg(op_name, args, 0)?, ctx)?,
             lower_expr(arg(op_name, args, 1)?, ctx)?,
             lower_expr(arg(op_name, args, 2)?, ctx)?,
+            lower_expr(arg(op_name, args, 3)?, ctx)?,
         )),
         "strtod_f64" => Some(crate::lower_c_library::strtod(
             lower_expr(arg(op_name, args, 0)?, ctx)?,

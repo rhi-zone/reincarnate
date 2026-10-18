@@ -1385,7 +1385,11 @@ pub(crate) fn emit_constant(c: &Constant) -> String {
 }
 
 fn format_float(f: f64) -> String {
-    if f.fract() == 0.0 && f.is_finite() {
+    if f.is_nan() {
+        "NaN".to_string()
+    } else if f.is_infinite() {
+        if f > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+    } else if f.fract() == 0.0 {
         format!("{f:.1}")
     } else {
         format!("{f}")
@@ -1442,6 +1446,21 @@ fn visibility_prefix(vis: Visibility) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// A float constant that is not finite is the JavaScript global, not Rust's
+    /// `inf`.
+    #[test]
+    fn non_finite_float_constants_are_javascript_globals() {
+        assert_eq!(emit_constant(&Constant::Float(f64::INFINITY)), "Infinity");
+        assert_eq!(
+            emit_constant(&Constant::Float(f64::NEG_INFINITY)),
+            "-Infinity"
+        );
+        assert_eq!(emit_constant(&Constant::Float(f64::NAN)), "NaN");
+        assert_eq!(emit_constant(&Constant::Float(-0.0)), "-0.0");
+        assert_eq!(emit_constant(&Constant::Float(1.5)), "1.5");
+        assert_eq!(emit_constant(&Constant::Float(2.0)), "2.0");
+    }
+
     use reincarnate_core::ir::builder::ModuleBuilder;
 
     use super::*;

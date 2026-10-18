@@ -298,6 +298,15 @@ impl FunctionBuilder {
         None
     }
 
+    /// The operation that defines `value`, or `None` for a block parameter.
+    pub fn defining_op(&self, value: ValueId) -> Option<&Op> {
+        self.func
+            .insts
+            .values()
+            .find(|inst| inst.result == Some(value))
+            .map(|inst| &inst.op)
+    }
+
     /// Return the constant `value` is defined by, or `None` if it is not
     /// defined by an `Op::Const` (including block parameters).
     pub fn try_resolve_const(&self, value: ValueId) -> Option<Constant> {

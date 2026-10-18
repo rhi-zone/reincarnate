@@ -2644,41 +2644,58 @@ fn run_with_bun(module: &str, script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// `format_g_f64` is `printf("%.*g")`: the values and spellings that the real
-/// GameMaker runners printed for `Conv` Double to String
-/// (`docs/gamemaker-runner-probes/results/*.tsv`, `tostr.conv.d.s` rows), with
-/// the exponent width of the C library (three digits on the bytecode 15
-/// runner, two on the others).
+/// `format_g_f64` is `printf("%.*g")`: the values the real runners printed for
+/// `Conv` Double to String (`docs/gamemaker-runner-probes/results/*.tsv`, cases
+/// `tostr.conv.d.s` and `tostrt.conv.d.s`).
+///
+/// - Windows bytecode 15 (`bc15-1.0.0.1255.tsv`): three-digit exponents, the
+///   17-digit expansion rounded half up (`rounding` 1);
+/// - Linux bytecode 15 and 16 (`bc15-linux-*.tsv`, `bc16-1.0.0.1539.tsv`) and
+///   Windows bytecode 17: two-digit exponents, the exact value rounded to even
+///   (`rounding` 0).
 #[test]
 fn format_g_prints_what_the_runners_print() {
     let module = emit_c_library_function(
         "format_g_f64",
-        vec![Type::Float(64), Type::Int(32), Type::Int(32)],
+        vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
         Type::String,
     );
-    assert!(module.contains("toExponential"), "{module}");
-    let cases: [(&str, f64, i32, &str); 16] = [
-        // (case id, value, exponent digits, printed)
-        ("0.5", 0.5, 2, "0.5"),
-        ("0.125", 0.125, 2, "0.125"),
-        ("3000000000.0", 3e9, 2, "3e+09"),
-        ("3000000000.0", 3e9, 3, "3e+009"),
-        ("1e20", 1e20, 2, "1e+20"),
-        ("1e20", 1e20, 3, "1e+020"),
-        ("1.0", 1.0, 2, "1"),
-        ("100.0", 100.0, 2, "100"),
-        ("-0.5", -0.5, 2, "-0.5"),
-        ("1e-7", 1e-7, 2, "1e-07"),
-        ("1e-7", 1e-7, 3, "1e-007"),
-        ("0.1", 0.1, 2, "0.1"),
-        ("123456789.123", 123456789.123, 2, "1.23457e+08"),
-        ("9007199254740992.0", 9007199254740992.0, 3, "9.0072e+015"),
-        ("1000000000000000.0", 1e15, 2, "1e+15"),
-        ("1e16", 1e16, 3, "1e+016"),
+    // (value, exponent digits, rounding, printed)
+    let cases: [(f64, i32, i32, &str); 28] = [
+        (0.5, 2, 0, "0.5"),
+        (0.125, 2, 0, "0.125"),
+        (3e9, 2, 0, "3e+09"),
+        (3e9, 3, 1, "3e+009"),
+        (1e20, 2, 0, "1e+20"),
+        (1e20, 3, 1, "1e+020"),
+        (1.0, 2, 0, "1"),
+        (100.0, 2, 0, "100"),
+        (-0.5, 2, 0, "-0.5"),
+        (1e-7, 2, 0, "1e-07"),
+        (1e-7, 3, 1, "1e-007"),
+        (0.1, 2, 0, "0.1"),
+        (123456789.123, 2, 0, "1.23457e+08"),
+        (9007199254740992.0, 3, 1, "9.0072e+015"),
+        (9007199254740992.0, 2, 0, "9.0072e+15"),
+        (1e15, 2, 0, "1e+15"),
+        (1e16, 3, 1, "1e+016"),
+        // Exact ties and values just below them: the Windows rule rounds the
+        // 17-digit expansion half up, the others the exact value to even.
+        (12345.65, 3, 1, "12345.7"),
+        (12345.65, 2, 0, "12345.6"),
+        (100000.5, 3, 1, "100001"),
+        (100000.5, 2, 0, "100000"),
+        (100002.5, 3, 1, "100003"),
+        (100002.5, 2, 0, "100002"),
+        (1234565.0, 3, 1, "1.23457e+006"),
+        (1234565.0, 2, 0, "1.23456e+06"),
+        (999999.5, 2, 0, "1e+06"),
+        (0.0001, 2, 0, "0.0001"),
+        (0.00001, 2, 0, "1e-05"),
     ];
     let calls: Vec<String> = cases
         .iter()
-        .map(|(_, x, w, _)| format!("f({x:e}, 6, {w})"))
+        .map(|(x, w, m, _)| format!("f({x:e}, 6, {w}, {m})"))
         .collect();
     let script = format!("console.log([{}].join(\"|\"));", calls.join(", "));
     let Some(printed) = run_with_bun(&module, &script) else {
@@ -2688,27 +2705,26 @@ fn format_g_prints_what_the_runners_print() {
     assert_eq!(printed, expected.join("|"));
 }
 
-/// Where `%g` switches to the exponent form: below 1e-4 and from 10^precision.
+/// `-0` is `-0`, `0` is `0`, 100000 and 999999 are fixed.
 #[test]
 fn format_g_switches_to_the_exponent_form_at_the_c_thresholds() {
     let module = emit_c_library_function(
         "format_g_f64",
-        vec![Type::Float(64), Type::Int(32), Type::Int(32)],
+        vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
         Type::String,
     );
-    let script = "console.log([100000, 999999, 999999.5, 1000000, 0.0001, 0.00001, 123456.7, -0, 0].map((x) => f(x, 6, 2)).join('|'));";
+    let script = "console.log([100000, 999999, 123456.7, -0, 0, -123456789].map((x) => f(x, 6, 2, 0)).join('|'));";
     let Some(printed) = run_with_bun(&module, script) else {
         return;
     };
-    assert_eq!(
-        printed,
-        "100000|999999|1e+06|1e+06|0.0001|1e-05|123457|-0|0"
-    );
+    assert_eq!(printed, "100000|999999|123457|-0|0|-1.23457e+08");
 }
 
-/// `strtod_f64` and `atoi_i32` read the longest numeric prefix and give 0
-/// when there is none (`convs.conv.s.d` and `convs.conv.s.i` rows of the
-/// bytecode 15 and 16 results).
+/// `strtod_f64` and `atoi_i32` read the longest numeric prefix and give 0 when
+/// there is none (`convs.conv.s.d`, `convs.conv.s.i`, `convsx.conv.s.d` and
+/// `convsx.conv.s.i` rows). The Windows C runtime reads a `d` exponent and
+/// nothing else beyond decimal; the C99 grammar reads hexadecimal floats and the
+/// `inf`/`nan` spellings.
 #[test]
 fn strtod_and_atoi_read_a_prefix() {
     let strtod = emit_c_library_function(
@@ -2724,7 +2740,36 @@ fn strtod_and_atoi_read_a_prefix() {
         atoi.replace("function f(", "function atoi(")
     );
     let strings = [
-        "12abc", " 12", "0x10", "0", "abc", "", "1.5", "-5", "1e3", "12 ", "+3", ".5", "$FF",
+        "12abc",
+        " 12",
+        "0x10",
+        "0",
+        "abc",
+        "",
+        "1.5",
+        "-5",
+        "1e3",
+        "12 ",
+        "+3",
+        ".5",
+        "$FF",
+        "1d3",
+        "0x1p3",
+        "0x1.8",
+        "0x.8",
+        "0x1.8p1",
+        "inf",
+        "-INF",
+        "infinity",
+        "infin",
+        "nan",
+        "-nan(0x1)",
+        "nane",
+        "1e",
+        ".e3",
+        "1e400",
+        "0x",
+        "0xg",
     ];
     let list = strings
         .iter()
@@ -2732,17 +2777,24 @@ fn strtod_and_atoi_read_a_prefix() {
         .collect::<Vec<_>>()
         .join(", ");
     let script = format!(
-        "const s = [{list}];\nconsole.log(s.map((x) => strtod(x, false)).join('|'));\nconsole.log(s.map((x) => strtod(x, true)).join('|'));\nconsole.log(s.map((x) => atoi(x)).join('|'));\nconsole.log([\"99999999999\", \"-99999999999\", \"-0\"].map((x) => atoi(x)).join('|'));"
+        "const s = [{list}];\nconsole.log(s.map((x) => strtod(x, true)).join('|'));\nconsole.log(s.map((x) => strtod(x, false)).join('|'));\nconsole.log(s.map((x) => atoi(x)).join('|'));\nconsole.log([\"99999999999\", \"-99999999999\", \"-0\"].map((x) => atoi(x)).join('|'));"
     );
     let Some(printed) = run_with_bun(&module, &script) else {
         return;
     };
     let lines: Vec<&str> = printed.lines().collect();
-    // bytecode 15: "0x10" is 0; bytecode 16: it is 16.
-    assert_eq!(lines[0], "12|12|0|0|0|0|1.5|-5|1000|12|3|0.5|0");
-    assert_eq!(lines[1], "12|12|16|0|0|0|1.5|-5|1000|12|3|0.5|0");
-    // Int32 conversion: "1.5" is 1, "1e3" is 1, ".5" is 0.
-    assert_eq!(lines[2], "12|12|0|0|0|0|1|-5|1|12|3|0|0");
+    assert_eq!(
+        lines[0],
+        "12|12|0|0|0|0|1.5|-5|1000|12|3|0.5|0|1000|0|0|0|0|0|0|0|0|0|0|0|1|0|Infinity|0|0"
+    );
+    assert_eq!(
+        lines[1],
+        "12|12|16|0|0|0|1.5|-5|1000|12|3|0.5|0|1|8|1.5|0.5|3|Infinity|-Infinity|Infinity|Infinity|NaN|NaN|NaN|1|0|Infinity|0|0"
+    );
+    assert_eq!(
+        lines[2],
+        "12|12|0|0|0|0|1|-5|1|12|3|0|0|1|0|0|0|0|0|0|0|0|0|0|0|1|0|1|0|0"
+    );
     assert_eq!(lines[3], "2147483647|-2147483648|0");
 }
 

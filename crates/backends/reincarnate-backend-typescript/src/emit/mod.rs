@@ -933,11 +933,10 @@ fn emit_class_file(
 /// The sanitized names (canonical names and aliases) of the runtime functions
 /// that have IR bodies, which dir output emits into `_runtime.ts`.
 fn generated_runtime_names(module: &Module) -> Result<BTreeSet<String>, CoreError> {
-    use reincarnate_core::ir::func::InlineHint;
     module
         .runtime_registry
         .iter()
-        .filter(|(_name, &fid)| module.functions[fid].inline_hint == InlineHint::Always)
+        .filter(|(_name, &fid)| module.functions[fid].inline_hint.has_body())
         .map(|(name, _fid)| sanitize_ident(name))
         .collect()
 }
@@ -950,13 +949,12 @@ fn generated_runtime_names(module: &Module) -> Result<BTreeSet<String>, CoreErro
 /// set and non-empty instruction maps. We use `InlineHint::Always` as the
 /// canonical indicator that a body was attached.
 fn collect_runtime_body_fids(module: &Module) -> Vec<FuncId> {
-    use reincarnate_core::ir::func::InlineHint;
     // Deduplicate: aliased functions share a FuncId, so values() may yield
     // the same FuncId more than once.
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for &fid in module.runtime_registry.values() {
-        if module.functions[fid].inline_hint == InlineHint::Always && seen.insert(fid) {
+        if module.functions[fid].inline_hint.has_body() && seen.insert(fid) {
             out.push(fid);
         }
     }

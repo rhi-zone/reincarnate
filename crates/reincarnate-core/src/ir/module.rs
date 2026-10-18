@@ -778,31 +778,36 @@ impl Module {
         );
 
         // C library conversions between numbers and strings. Which C library
-        // (and so which spelling of an exponent) is a parameter, not a
-        // property of these builtins.
+        // is a parameter, not a property of these builtins.
         //
-        // `format_g_f64(x, precision, min_exp_digits)` is `printf("%.*g")` of a
-        // finite `x`: `precision` significant digits (at least 1), trailing
-        // zeros removed, and the exponent form (`d.ddde+XX`) when the decimal
-        // exponent is below -4 or at least `precision`; the exponent has at
-        // least `min_exp_digits` digits (two on POSIX, three on the Windows C
-        // runtime before the universal C runtime). The result for a NaN or an
-        // infinity is not defined; the caller spells them.
+        // `format_g_f64(x, precision, min_exp_digits, rounding)` is
+        // `printf("%.*g")` of a finite `x`: `precision` significant digits (at
+        // least 1), trailing zeros removed, and the exponent form (`d.ddde+XX`)
+        // when the decimal exponent is below -4 or at least `precision`; the
+        // exponent has at least `min_exp_digits` digits. `rounding` 0 rounds
+        // the exact value of `x` (ties to even, as glibc and the universal C
+        // runtime do); `rounding` 1 first writes `x` with 17 significant digits
+        // and rounds that expansion half up (the Windows C runtime before the
+        // universal C runtime). A negative `x` is the digits of `-x` with a
+        // `-` in front; `-0` is `-0`. The result for a NaN or an infinity is
+        // not defined; the caller spells them.
         reg(
             self,
             "format_g_f64",
             FunctionSig {
-                params: vec![Type::Float(64), Type::Int(32), Type::Int(32)],
+                params: vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
                 return_ty: Type::String,
                 ..Default::default()
             },
         );
-        // `strtod_f64(s, hex)` is C `strtod` of `s`: the longest prefix after
-        // C white space (space, \t, \n, \v, \f, \r) that is a decimal number
-        // (digits with an optional point and an optional exponent) or, when
-        // `hex` is true and it comes first, a signed `0x` hexadecimal integer;
-        // 0 when there is none. Infinity and NaN spellings are not numbers
-        // here.
+        // `strtod_f64(s, msvc)` is C `strtod` of `s`: the longest prefix after C
+        // white space (space, \t, \n, \v, \f, \r) that is a number, or 0 when
+        // there is none. With `msvc` false it is the C99 grammar: decimal
+        // (digits, a point, an `e` exponent), hexadecimal floating point
+        // (`0x1.8p3`), `inf`, `infinity` and `nan`, `nan(...)` in any case.
+        // With `msvc` true it is the Windows C runtime's: decimal only, with `d`
+        // or `D` as well as `e` introducing the exponent. A `-nan` is a NaN
+        // (the sign of a NaN is not carried).
         reg(
             self,
             "strtod_f64",
@@ -1040,6 +1045,38 @@ impl Module {
     where
         F: FnOnce(&mut super::builder::FunctionBuilder) -> Result<(), crate::error::CoreError>,
     {
+        self.attach_runtime_body_hinted(name, params, return_ty, InlineHint::Always, build)
+    }
+
+    /// [`attach_runtime_body`] for a function that is emitted once as a shared
+    /// runtime function and called, never inlined (`InlineHint::Never`): for
+    /// bodies too large to repeat at every call site.
+    ///
+    /// [`attach_runtime_body`]: Module::attach_runtime_body
+    pub fn attach_shared_runtime_body<F>(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        return_ty: Type,
+        build: F,
+    ) -> Result<(), crate::error::CoreError>
+    where
+        F: FnOnce(&mut super::builder::FunctionBuilder) -> Result<(), crate::error::CoreError>,
+    {
+        self.attach_runtime_body_hinted(name, params, return_ty, InlineHint::Never, build)
+    }
+
+    fn attach_runtime_body_hinted<F>(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        return_ty: Type,
+        hint: InlineHint,
+        build: F,
+    ) -> Result<(), crate::error::CoreError>
+    where
+        F: FnOnce(&mut super::builder::FunctionBuilder) -> Result<(), crate::error::CoreError>,
+    {
         let fid = self.lookup_runtime(name).ok_or_else(|| {
             crate::error::CoreError::Project(format!(
                 "attach_runtime_body: '{name}' not in runtime registry"
@@ -1061,7 +1098,7 @@ impl Module {
         stub.insts = built.insts;
         stub.value_types = built.value_types;
         stub.entry = built.entry;
-        stub.inline_hint = InlineHint::Always;
+        stub.inline_hint = hint;
         Ok(())
     }
 

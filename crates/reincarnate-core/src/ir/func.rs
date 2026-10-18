@@ -19,9 +19,20 @@ use super::value::ValueId;
 pub enum InlineHint {
     /// Always inline this function at every call site.
     Always,
+    /// An IR body is attached and the function is emitted once as a shared
+    /// runtime function that its callers call; it is never inlined.
+    Never,
     /// Use the default inlining heuristic (do not inline).
     #[default]
     Default,
+}
+
+impl InlineHint {
+    /// Whether a runtime function with this hint has an IR body attached
+    /// (`Always` or `Never`), as opposed to being a bodiless stub.
+    pub fn has_body(&self) -> bool {
+        !matches!(self, InlineHint::Default)
+    }
 }
 
 define_entity!(FuncId);
