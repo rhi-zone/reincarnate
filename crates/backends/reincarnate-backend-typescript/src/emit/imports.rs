@@ -355,8 +355,11 @@ pub(super) struct CallTargets<'a> {
 ///
 /// A call is resolvable when its callee is a free function of the module, a
 /// generated runtime function, a `function_modules` entry of the runtime
-/// config, a stateful runtime method (invoked on the runtime handle), or lowered
-/// to a native construct by [`crate::lower::is_native_builtin`]. Any other call
+/// config, a stateful runtime method (invoked on the runtime handle), a core
+/// builtin (lowered to a native construct by the linear emitter or by
+/// [`crate::lower::lower_builtin_opt`]: `and_bool`, `or_bool` and `select` become
+/// `&&`, `||` and `?:` before the JS lowering sees them), or lowered to a native
+/// construct by [`crate::lower::is_native_builtin`]. Any other call
 /// would be emitted with no import and no definition.
 ///
 /// Dotted callees (`A.b`) are not checked: they are never imported and are
@@ -384,6 +387,7 @@ pub(super) fn check_calls_resolvable(
                 || function_modules
                     .as_ref()
                     .is_some_and(|m| m.contains_key(sanitized.as_str()))
+                || module.core_builtin_fids.contains(callee)
                 || crate::lower::is_native_builtin(callee_name);
             if !resolvable && generated {
                 return Err(CoreError::Project(format!(
