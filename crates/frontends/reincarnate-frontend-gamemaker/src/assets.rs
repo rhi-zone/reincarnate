@@ -190,7 +190,7 @@ fn extract_icon_from_exe(source_dir: &Path, catalog: &mut AssetCatalog) {
 }
 
 /// Return the first `.exe` found directly in `dir` (non-recursive).
-fn find_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     for entry in rd.flatten() {
         let path = entry.path();

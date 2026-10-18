@@ -100,6 +100,7 @@ pub(super) fn make_ctx<'a>(
         is_with_body: false,
         // Tests exercise GMS2.3+ bytecode by default (shared blobs, Break signals, etc.).
         bytecode_version: datawin::BytecodeVersion(17),
+        platform: Some(super::runner::Platform::Windows),
         classref_types: &EMPTY_CLASSREF_TYPES,
         instance_types: &EMPTY_INSTANCE_TYPES,
         // Tests do not exercise has_self/has_other paths that use gml_object_type_id;
@@ -909,6 +910,20 @@ fn translate_gml_for(
     version: u8,
     instructions: Vec<Instruction>,
 ) -> reincarnate_core::ir::func::Function {
+    translate_gml_on(
+        version,
+        Some(super::runner::Platform::Windows),
+        instructions,
+    )
+}
+
+/// Translate `instructions` as the input file of bytecode version `version`
+/// whose runner is on `platform`.
+fn translate_gml_on(
+    version: u8,
+    platform: Option<super::runner::Platform>,
+    instructions: Vec<Instruction>,
+) -> reincarnate_core::ir::func::Function {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
@@ -928,6 +943,7 @@ fn translate_gml_for(
         &GML_MODULE.runtime_registry,
     );
     ctx.bytecode_version = datawin::BytecodeVersion(version);
+    ctx.platform = platform;
     translate_code_entry(&bytecode, "test_gml", &ctx)
         .expect("translation failed")
         .0
@@ -1320,6 +1336,19 @@ fn translate_expecting_error(instructions: Vec<Instruction>) -> String {
 /// Translate `instructions` as the input file of bytecode version `version`
 /// and return the error.
 fn translate_expecting_error_for(version: u8, instructions: Vec<Instruction>) -> String {
+    translate_expecting_error_on(
+        version,
+        Some(super::runner::Platform::Windows),
+        instructions,
+    )
+}
+
+/// [`translate_expecting_error_for`] for a runner on `platform`.
+fn translate_expecting_error_on(
+    version: u8,
+    platform: Option<super::runner::Platform>,
+    instructions: Vec<Instruction>,
+) -> String {
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![];
     let vari_ref_map: HashMap<CodeRef, usize> = HashMap::new();
@@ -1339,6 +1368,7 @@ fn translate_expecting_error_for(version: u8, instructions: Vec<Instruction>) ->
         &GML_MODULE.runtime_registry,
     );
     ctx.bytecode_version = datawin::BytecodeVersion(version);
+    ctx.platform = platform;
     match translate_code_entry(&bytecode, "test_error", &ctx) {
         Ok(_) => panic!("translation must fail"),
         Err(e) => e,
@@ -2467,13 +2497,14 @@ fn test_int64_add_sub_mul_wrap_at_64_bits() {
     assert_eq!(named_calls(&func)[0].0, "add_i64");
 }
 
-/// `Rem` (GML `div`) truncates toward zero by a constant divisor.
-///
-/// - `rem.rem.i.i -7i 2i`, `rem.rem.d.d -7.0 2.0` (`-3`), `rem.rem.i.i 7i 2i`,
-///   `rem.rem.i.d 7.0 2i` (`3`), `rem.rem.d.d 1099511627776.0 3.0`
-///   (`366503875925`), every result file.
+/// `Rem` (GML `div`) converts both operands to Int64 and divides: a constant
+/// divisor is `real_to_int64_f64` of the dividend divided by the divisor's Int64
+/// (`remx` cases of `bc15-1.0.0.1255.tsv`, `bc15-linux-*.tsv`,
+/// `bc16-1.0.0.1539.tsv` and the bytecode 17 files; `rem.rem.d.d -7.0 2.0` is
+/// `-3`, `rem.rem.d.d 1099511627776.0 3.0` is `366503875925`).
 #[test]
-fn test_rem_by_a_constant_truncates() {
+fn test_rem_by_a_constant_is_int64_division() {
+    use reincarnate_core::ir::ty::Type;
     for version in [15, 16, 17] {
         for (t1, t2) in [
             (DataType::Double, DataType::Double),
@@ -2486,22 +2517,87 @@ fn test_rem_by_a_constant_truncates() {
                 binary_with_right(Opcode::Rem, t1, t2, vec![push_double(2.5)]),
             );
             let names: Vec<_> = named_calls(&func).iter().map(|(n, _)| *n).collect();
-            assert_eq!(
-                names,
-                vec!["div_f64", "trunc_f64", "add_f64"],
-                "{t1:?} {t2:?}"
+            assert_eq!(names, vec!["real_to_int64_f64", "div_i64"], "{t1:?} {t2:?}");
+            let calls = named_calls(&func);
+            // The divisor is the constant's Int64.
+            assert_eq!(int64_const_of(&func, calls[1].1[1]), Some(2));
+            assert_eq!(coerce_targets(&func), vec![Type::Float(64)]);
+        }
+        // A divisor that is a NaN, an infinity or beyond the Int64 range is
+        // `INT64_MIN` (`remx.rem.d.d 7.0 NaN` style points).
+        for divisor in [f64::NAN, f64::INFINITY, 1e300, -1e19] {
+            let func = translate_gml_for(
+                version,
+                binary_with_right(
+                    Opcode::Rem,
+                    DataType::Double,
+                    DataType::Double,
+                    vec![push_double(divisor)],
+                ),
             );
             let calls = named_calls(&func);
-            // The divisor is the constant's truncation.
-            assert_eq!(float_const_of(&func, calls[0].1[1]), Some(2.0));
+            assert_eq!(
+                int64_const_of(&func, calls[1].1[1]),
+                Some(i64::MIN),
+                "{divisor}"
+            );
         }
     }
+    // A divisor of -1: `INT64_MIN div -1` is `INT64_MIN` on bytecode 15 and 16
+    // and an error on bytecode 17 (`remx.rem.l.l -9223372036854775808L -1L`);
+    // an Int32 dividend `div -1` stops the runner (`remx.rem.i.i -2147483648i
+    // -1i`).
+    for version in [15, 16] {
+        let func = translate_gml_for(
+            version,
+            binary_with_right(
+                Opcode::Rem,
+                DataType::Double,
+                DataType::Double,
+                vec![push_double(-1.0)],
+            ),
+        );
+        let calls = named_calls(&func);
+        assert_eq!(int64_const_of(&func, calls[1].1[1]), Some(-1));
+    }
+    for version in [15, 16, 17] {
+        let err = translate_expecting_error_for(
+            version,
+            binary_with_right(
+                Opcode::Rem,
+                DataType::Double,
+                DataType::Int32,
+                vec![push_double(-1.0)],
+            ),
+        );
+        assert!(err.contains("Rem by -1 is not translated"), "{err}");
+    }
+    let err = translate_expecting_error_for(
+        17,
+        binary_with_right(
+            Opcode::Rem,
+            DataType::Double,
+            DataType::Double,
+            vec![push_double(-1.0)],
+        ),
+    );
+    assert!(err.contains("Rem by -1 is not translated"), "{err}");
+    let err = translate_expecting_error_for(
+        14,
+        binary_with_right(
+            Opcode::Rem,
+            DataType::Double,
+            DataType::Double,
+            vec![push_double(2.0)],
+        ),
+    );
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
 }
 
-/// A `Rem` divisor the runner answers with an error, or that is not known, is
-/// refused: `DoRem :: Divide by zero` for a divisor that truncates to zero
-/// (`rem.rem.d.d 7.0 0.5`, `rem.rem.d.d 5.0 0.0`, `rem.rem.i.i 5i 0i`,
-/// `rem.rem.d.i 7i 0.5`, every result file).
+/// A `Rem` divisor that is zero as an Int64, or not known, is refused: every
+/// runner raises `DoRem :: Divide by zero` (`rem.rem.d.d 7.0 0.5`, `rem.rem.d.d
+/// 5.0 0.0`, `rem.rem.i.i 5i 0i`, `rem.rem.d.i 7i 0.5` in every result file) and
+/// the IR cannot raise a GML error.
 #[test]
 fn test_rem_by_zero_or_an_unknown_divisor_is_refused() {
     for version in [15, 16, 17] {
@@ -2509,10 +2605,6 @@ fn test_rem_by_zero_or_an_unknown_divisor_is_refused() {
             vec![push_double(0.0)],
             vec![push_double(0.5)],
             vec![push_double(-0.99)],
-            vec![push_double(f64::NAN)],
-            vec![push_double(-1.0)],
-            vec![push_double(-1.5)],
-            vec![push_double(1e300)],
             non_constant_double(),
         ] {
             let err = translate_expecting_error_for(
@@ -2694,70 +2786,127 @@ fn test_string_arithmetic_per_bytecode_version() {
     assert!(err.contains("bytecode 14 was not run"), "{err}");
 }
 
-/// `==` and `!=` of two numbers on the bytecode 15 and 16 runners are false
-/// for a NaN and for equal infinities; on bytecode 17 `NaN != NaN` and
-/// `inf == inf` are true.
+/// The number comparisons are the difference rule of the bytecode 15 and 16
+/// runners (all six kinds false for a NaN difference, `<=` and `>=` false for two
+/// equal infinities: `cmpx.cmp.*` cases of `bc15-1.0.0.1255.tsv`,
+/// `bc15-linux-1.0.0.1757.tsv`, `bc15-linux-1.0.0.1763.tsv`,
+/// `bc16-1.0.0.1539.tsv`).
 ///
-/// - `bc15-1.0.0.1255.tsv`, `bc16-1.0.0.1539.tsv`: `cmp.cmp.NotEqual.d.d NaN
-///   NaN` (`0`), `cmp.cmp.Equal.d.d inf inf` (`0`), `cmp.cmp.Equal.d.d NaN NaN`
-///   (`0`);
-/// - `bc17-*.tsv`: `cmp.cmp.NotEqual.d.d NaN NaN` (`1`), `cmp.cmp.Equal.d.d inf
-///   inf` (`1`), `cmp.cmp.Equal.d.d NaN NaN` (`0`).
+/// The bytecode 17 runners follow no rule that was found for a NaN or an
+/// infinity (`cmpx.cmp.*` in `bc17-*.tsv`), so a bytecode 17 comparison is
+/// translated only for operands that are whole numbers or finite constants.
 #[test]
-fn test_number_equality_follows_the_runner_for_nan_and_infinity() {
+fn test_number_comparison_per_bytecode_version() {
     use datawin::bytecode::types::ComparisonKind;
-    for (version, eq, ne) in [
-        (15, "eps_eq_diff_f64", "eps_ne_diff_f64"),
-        (16, "eps_eq_diff_f64", "eps_ne_diff_f64"),
-        (17, "eps_eq_f64", "eps_ne_f64"),
-        // A bytecode version no runner was run for keeps the HTML5 rule.
-        (14, "eps_eq_f64", "eps_ne_f64"),
-    ] {
-        for (kind, name) in [(ComparisonKind::Equal, eq), (ComparisonKind::NotEqual, ne)] {
+    let cmp = |kind, t1, t2, left: Instruction, right: Instruction| {
+        vec![left, right, cmp_inst(kind, t1, t2), popz_any(), exit_inst()]
+    };
+    for version in [15, 16, 17] {
+        for kind in all_comparison_kinds() {
+            // Finite constants and whole numbers: every version.
             let func = translate_gml_for(
                 version,
-                vec![
-                    pushi(1),
-                    pushi(2),
-                    cmp_inst(kind, DataType::Double, DataType::Double),
-                    popz_any(),
-                    exit_inst(),
-                ],
+                cmp(kind, DataType::Double, DataType::Double, pushi(1), pushi(2)),
             );
-            assert_eq!(named_calls(&func)[0].0, name, "v{version} {kind:?}");
+            assert!(named_calls(&func)[0].0.starts_with("eps_"), "v{version}");
         }
-        // The ordering comparisons are the same on every version.
-        let func = translate_gml_for(
-            version,
-            vec![
-                pushi(1),
-                pushi(2),
-                cmp_inst(ComparisonKind::Less, DataType::Double, DataType::Double),
-                popz_any(),
-                exit_inst(),
-            ],
-        );
-        assert_eq!(named_calls(&func)[0].0, "eps_lt_f64");
     }
+    // A bytecode 17 comparison of a value that may be a NaN or an infinity.
+    let non_constant = |kind| {
+        let mut v = vec![pushi(1)];
+        v.extend(non_constant_double());
+        v.extend([
+            cmp_inst(kind, DataType::Double, DataType::Double),
+            popz_any(),
+            exit_inst(),
+        ]);
+        v
+    };
+    for kind in all_comparison_kinds() {
+        let err = translate_expecting_error_for(17, non_constant(kind));
+        assert!(
+            err.contains("follow no rule that was found"),
+            "{kind:?}: {err}"
+        );
+        // The same on the runners whose rule is established.
+        for version in [15, 16] {
+            let func = translate_gml_for(version, non_constant(kind));
+            assert!(named_calls(&func)
+                .iter()
+                .any(|(n, _)| n.starts_with("eps_")));
+        }
+    }
+    // A NaN or an infinity as a constant on bytecode 17.
+    for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = translate_expecting_error_for(
+            17,
+            cmp(
+                ComparisonKind::Equal,
+                DataType::Double,
+                DataType::Double,
+                push_double(special),
+                pushi(1),
+            ),
+        );
+        assert!(err.contains("follow no rule that was found"), "{err}");
+        let func = translate_gml_for(
+            15,
+            cmp(
+                ComparisonKind::Equal,
+                DataType::Double,
+                DataType::Double,
+                push_double(special),
+                pushi(1),
+            ),
+        );
+        assert_eq!(named_calls(&func)[0].0, "eps_eq_f64");
+    }
+    // A bytecode version no runner was run for.
+    let err = translate_expecting_error_for(
+        14,
+        cmp(
+            ComparisonKind::Less,
+            DataType::Double,
+            DataType::Double,
+            pushi(1),
+            pushi(2),
+        ),
+    );
+    assert!(err.contains("bytecode 14 was not run"), "{err}");
 }
 
-/// The difference-based equality bodies read the runtime epsilon.
+/// The comparison bodies are the difference rule: `a - b` and the runtime
+/// epsilon, nothing special for equal operands.
 #[test]
-fn test_epsilon_difference_bodies_read_the_runtime_epsilon() {
+fn test_epsilon_comparison_bodies_have_no_equal_operand_clause() {
     let (module, _) = crate::refuse::tests::gml_module();
-    for kind in [CmpKind::Eq, CmpKind::Ne] {
-        let name = crate::runtime_bodies::epsilon_difference_comparison_name(kind);
+    for kind in all_comparison_kinds() {
+        let cmp_kind = match kind {
+            datawin::bytecode::types::ComparisonKind::Less => CmpKind::Lt,
+            datawin::bytecode::types::ComparisonKind::LessEqual => CmpKind::Le,
+            datawin::bytecode::types::ComparisonKind::Equal => CmpKind::Eq,
+            datawin::bytecode::types::ComparisonKind::NotEqual => CmpKind::Ne,
+            datawin::bytecode::types::ComparisonKind::GreaterEqual => CmpKind::Ge,
+            datawin::bytecode::types::ComparisonKind::Greater => CmpKind::Gt,
+        };
+        let name = crate::runtime_bodies::epsilon_comparison_name(cmp_kind);
         let f = &module.functions[module.runtime_registry[name]];
-        let reads = f
+        let comparisons = f
             .insts
             .values()
             .filter(|i| match &i.op {
-                Op::Call { func, .. } => module.functions[*func].name == "math_get_epsilon",
+                Op::Call { func, .. } => module.functions[*func].name.starts_with("cmp_"),
                 _ => false,
             })
             .count();
-        assert_eq!(reads, 1, "{name}");
-        assert_eq!(f.sig.params.len(), 3, "{name}");
+        assert_eq!(comparisons, 1, "{name}: one comparison of the difference");
+        assert!(
+            f.insts.values().all(|i| match &i.op {
+                Op::Call { func, .. } => module.functions[*func].name != "or_bool",
+                _ => true,
+            }),
+            "{name}"
+        );
     }
 }
 
@@ -2871,39 +3020,74 @@ fn test_conv_real_to_int64() {
     );
 }
 
-/// Conv of a Real to String is C `%g` with six digits; the bytecode 15 runner
-/// writes three-digit exponents and `1.#QNAN`, `1.#INF`, the bytecode 16 and 17
-/// runners two digits and `nan`, `inf` (`tostr.conv.d.s` cases: `3000000000.0`
-/// is `3e+009` in `bc15-1.0.0.1255.tsv`, `3e+09` in `bc16-1.0.0.1539.tsv` and
-/// `bc17-*.tsv`).
+/// Conv of a Real to String is C `%g` with six digits, and the C library of the
+/// runner decides the rest (`tostr.conv.d.s`, `tostrx.conv.d.s`, `tostrt.conv.d.s`
+/// cases): the Windows bytecode 15 runner writes three-digit exponents, rounds
+/// the 17-digit expansion half up and spells `1.#QNAN`, `1.#INF` (`3000000000.0`
+/// is `3e+009` in `bc15-1.0.0.1255.tsv`, `12345.65` is `12345.7`); the Linux
+/// bytecode 15 and 16 runners (`bc15-linux-*.tsv`, `bc16-1.0.0.1539.tsv`) and the
+/// Windows bytecode 17 runners write two digits and round the exact value to
+/// even (`3e+09`, `12345.6`). No Windows bytecode 16 or Linux bytecode 17 runner
+/// was run, and the input may not say the platform.
 #[test]
-fn test_conv_real_to_string_per_bytecode_version() {
-    for (version, builtin) in [
-        (15, "real_to_string_crt3_f64"),
-        (16, "real_to_string_crt2_f64"),
-        (17, "real_to_string_crt2_f64"),
-    ] {
-        let func = translate_gml_for(
-            version,
-            vec![
-                pushi(1),
-                conv_inst(DataType::Double, DataType::String),
-                popz_any(),
-                exit_inst(),
-            ],
-        );
-        assert_eq!(named_calls(&func)[0].0, builtin, "v{version}");
-    }
-    let err = translate_expecting_error_for(
-        14,
+fn test_conv_real_to_string_follows_the_c_library_of_the_runner() {
+    use super::runner::Platform::{Linux, Windows};
+    let conv = |value: Instruction| {
         vec![
-            pushi(1),
+            value,
             conv_inst(DataType::Double, DataType::String),
             popz_any(),
             exit_inst(),
-        ],
-    );
-    assert!(err.contains("bytecode 14 was not run"), "{err}");
+        ]
+    };
+    for (version, platform, builtin) in [
+        (15, Windows, "real_to_string_old_windows_f64"),
+        (15, Linux, "real_to_string_c99_f64"),
+        (16, Linux, "real_to_string_c99_f64"),
+        (17, Windows, "real_to_string_c99_f64"),
+    ] {
+        let func = translate_gml_on(version, Some(platform), conv(push_double(1.5)));
+        assert_eq!(named_calls(&func)[0].0, builtin, "v{version} {platform:?}");
+    }
+    for (version, platform, why) in [
+        (
+            16,
+            Some(Windows),
+            "no Windows runner of bytecode version 16",
+        ),
+        (17, Some(Linux), "no Linux runner of bytecode version 17"),
+        (15, None, "does not say which platform"),
+        (17, None, "does not say which platform"),
+        (
+            14,
+            Some(Windows),
+            "no Windows runner of bytecode version 14",
+        ),
+    ] {
+        let err = translate_expecting_error_on(version, platform, conv(push_double(1.5)));
+        assert!(err.contains(why), "v{version} {platform:?}: {err}");
+    }
+    // The runners print the sign of a NaN and the IR does not carry it: a value
+    // that may be a NaN is refused, one that cannot be is not.
+    for version_platform in [(15, Windows), (15, Linux), (16, Linux), (17, Windows)] {
+        let (version, platform) = version_platform;
+        let err =
+            translate_expecting_error_on(version, Some(platform), conv(push_double(f64::NAN)));
+        assert!(err.contains("sign of a NaN"), "{err}");
+        let mut unknown = non_constant_double();
+        unknown.extend([
+            conv_inst(DataType::Double, DataType::String),
+            popz_any(),
+            exit_inst(),
+        ]);
+        let err = translate_expecting_error_on(version, Some(platform), unknown);
+        assert!(err.contains("sign of a NaN"), "{err}");
+        // An infinity, a whole number converted to a Real.
+        for ok in [push_double(f64::INFINITY), push_double(-0.0)] {
+            let func = translate_gml_on(version, Some(platform), conv(ok));
+            assert_eq!(named_calls(&func).len(), 1);
+        }
+    }
 }
 
 /// Conv of a Bool or an Int64 to String (`tostr.conv.b.s trueb`/`falseb`:
@@ -2940,64 +3124,61 @@ fn test_conv_bool_and_int64_to_string() {
     );
 }
 
-/// Conv of a String to a number on the bytecode 15 and 16 runners: `strtod`
-/// for a Double (hexadecimal too on bytecode 16: `"0x10"` is 16, and 0 on
-/// bytecode 15), `atoi` for an Int32, false for a Bool (`convs.conv.s.d`,
-/// `convs.conv.s.i`, `convs.conv.s.b` cases of `bc15-1.0.0.1255.tsv` and
-/// `bc16-1.0.0.1539.tsv`).
+/// Conv of a String to a number on the bytecode 15 and 16 runners:
+/// - to Double, `strtod` of the runner's C library (`convsx.conv.s.d` cases): the
+///   Windows bytecode 15 runner reads `d` exponents (`1d3` is 1000) and nothing
+///   hexadecimal, the Linux bytecode 15 and 16 runners read hexadecimal floats and
+///   `inf`/`nan`; the platform comes from the input, and a runner that was not
+///   run (Windows bytecode 16) or an unknown platform is refused;
+/// - to Int32, `atoi`, the same everywhere (`convsx.conv.s.i`);
+/// - to Bool, 1 for the string `true` only (`convbx.conv.s.b`, all four runners).
 #[test]
 fn test_conv_string_on_the_bytecode_15_and_16_runners() {
+    use super::runner::Platform::{Linux, Windows};
     use reincarnate_core::ir::value::Constant;
-    let bool_const = |func: &reincarnate_core::ir::func::Function, v: ValueId| {
-        func.insts.values().find_map(|i| match (&i.op, i.result) {
-            (Op::Const(Constant::Bool(b)), Some(r)) if r == v => Some(*b),
-            _ => None,
-        })
+    let conv = |to| {
+        vec![
+            pushi(1),
+            conv_inst(DataType::String, to),
+            popz_any(),
+            exit_inst(),
+        ]
     };
-    for (version, hex) in [(15, false), (16, true)] {
-        let func = translate_gml_for(
-            version,
-            vec![
-                pushi(1),
-                conv_inst(DataType::String, DataType::Double),
-                popz_any(),
-                exit_inst(),
-            ],
-        );
+    for (version, platform, builtin) in [
+        (15, Windows, "string_to_real_old_windows_f64"),
+        (15, Linux, "string_to_real_c99_f64"),
+        (16, Linux, "string_to_real_c99_f64"),
+    ] {
+        let func = translate_gml_on(version, Some(platform), conv(DataType::Double));
+        assert_eq!(named_calls(&func)[0].0, builtin, "v{version} {platform:?}");
+    }
+    for (version, platform, why) in [
+        (
+            16,
+            Some(Windows),
+            "no Windows runner of bytecode version 16",
+        ),
+        (15, None, "does not say which platform"),
+    ] {
+        let err = translate_expecting_error_on(version, platform, conv(DataType::Double));
+        assert!(err.contains(why), "v{version} {platform:?}: {err}");
+    }
+    // `atoi` and the `true` test do not depend on the platform.
+    for (version, platform) in [
+        (15, Some(Windows)),
+        (15, Some(Linux)),
+        (16, Some(Linux)),
+        (15, None),
+    ] {
+        let func = translate_gml_on(version, platform, conv(DataType::Int32));
+        assert_eq!(named_calls(&func)[0].0, "string_to_int_f64");
+        let func = translate_gml_on(version, platform, conv(DataType::Bool));
         let calls = named_calls(&func);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "strtod_f64");
-        assert_eq!(bool_const(&func, calls[0].1[1]), Some(hex), "v{version}");
-
-        let func = translate_gml_for(
-            version,
-            vec![
-                pushi(1),
-                conv_inst(DataType::String, DataType::Int32),
-                popz_any(),
-                exit_inst(),
-            ],
-        );
-        assert_eq!(named_calls(&func)[0].0, "atoi_i32");
-        assert_eq!(
-            coerce_targets(&func),
-            vec![reincarnate_core::ir::ty::Type::Float(64)]
-        );
-
-        let func = translate_gml_for(
-            version,
-            vec![
-                pushi(1),
-                conv_inst(DataType::String, DataType::Bool),
-                popz_any(),
-                exit_inst(),
-            ],
-        );
-        assert!(named_calls(&func).is_empty());
+        assert_eq!(calls[0].0, "cmp_eq");
         assert!(func
             .insts
             .values()
-            .any(|i| matches!(i.op, Op::Const(Constant::Bool(false)))));
+            .any(|i| matches!(&i.op, Op::Const(Constant::String(s)) if s == "true")));
     }
 }
 
@@ -3192,5 +3373,108 @@ fn test_variable_operands_stay_refused_on_every_version() {
             );
             assert!(err.contains("only known at run time"), "{to:?}: {err}");
         }
+    }
+}
+
+/// The platform of the runner comes from the input: `game.unx` is the Linux
+/// runner's data file, a `.exe` or a `data.win` with a `.exe` beside it is
+/// Windows (the sibling `.exe` the frontend reads the icon from), and anything
+/// else says nothing.
+#[test]
+fn test_platform_of_the_input() {
+    use super::runner::Platform;
+    let root = std::env::temp_dir().join(format!("gml-platform-{}", std::process::id()));
+    let touch = |dir: &str, name: &str| {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"").unwrap();
+        path
+    };
+    let linux = touch("linux/assets", "game.unx");
+    let windows = touch("windows", "data.win");
+    touch("windows", "Game.exe");
+    let packed = touch("packed", "Game.exe");
+    let bare = touch("bare", "data.win");
+    touch("bare", "run.sh");
+    let mac = touch("mac", "game.ios");
+    assert_eq!(Platform::of_source(&linux), Some(Platform::Linux));
+    assert_eq!(Platform::of_source(&windows), Some(Platform::Windows));
+    assert_eq!(Platform::of_source(&packed), Some(Platform::Windows));
+    assert_eq!(Platform::of_source(&bare), None);
+    assert_eq!(Platform::of_source(&mac), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The bytecode 15 shift rule (the low byte of the count) was measured on the
+/// Windows runner only; the Linux bytecode 15 runners were not run for shifts.
+#[test]
+fn test_bytecode_15_shifts_need_the_windows_platform() {
+    use super::runner::Platform::{Linux, Windows};
+    let shift = |opcode| {
+        vec![
+            push_i64(1),
+            push_i64(3),
+            bitwise_inst(opcode, DataType::Int64, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]
+    };
+    for opcode in [Opcode::Shl, Opcode::Shr] {
+        translate_gml_on(15, Some(Windows), shift(opcode));
+        for platform in [Some(Linux), None] {
+            let err = translate_expecting_error_on(15, platform, shift(opcode));
+            assert!(err.contains("Windows bytecode 15 runner only"), "{err}");
+        }
+        // Bytecode 16 and 17 take the count modulo 64 whatever the platform.
+        translate_gml_on(16, Some(Linux), shift(opcode));
+        translate_gml_on(17, None, shift(opcode));
+    }
+}
+
+/// `Rem` of two Int64 operands: the bytecode 15 runners disagree (the
+/// 1.0.0.1757 build differs from the others in `remx.rem.l.l`), bytecode 16
+/// divides, and bytecode 17 stops at `INT64_MIN div -1`.
+#[test]
+fn test_int64_rem_per_bytecode_version() {
+    let rem = |divisor: i64| {
+        vec![
+            push_i64(-7),
+            push_i64(divisor),
+            bitwise_inst(Opcode::Rem, DataType::Int64, DataType::Int64),
+            popz_any(),
+            exit_inst(),
+        ]
+    };
+    let err = translate_expecting_error_for(15, rem(2));
+    assert!(err.contains("the bytecode 15 runners disagree"), "{err}");
+    assert_eq!(named_calls(&translate_gml_for(16, rem(2)))[0].0, "div_i64");
+    assert_eq!(named_calls(&translate_gml_for(16, rem(-1)))[0].0, "div_i64");
+    assert_eq!(named_calls(&translate_gml_for(17, rem(2)))[0].0, "div_i64");
+    let err = translate_expecting_error_for(17, rem(-1));
+    assert!(err.contains("DoRem :: Divide by zero"), "{err}");
+}
+
+/// The C library conversions are emitted once, as shared runtime functions
+/// that are never inlined, not repeated at each use.
+#[test]
+fn test_c_library_conversions_are_shared_runtime_functions() {
+    use reincarnate_core::ir::func::InlineHint;
+    let (module, _) = crate::refuse::tests::gml_module();
+    for name in [
+        "real_to_string_c99_f64",
+        "real_to_string_old_windows_f64",
+        "string_to_real_c99_f64",
+        "string_to_real_old_windows_f64",
+        "string_to_int_f64",
+    ] {
+        let f = &module.functions[module.runtime_registry[name]];
+        assert_eq!(f.inline_hint, InlineHint::Never, "{name}");
+        assert!(!f.insts.is_empty(), "{name} has a body");
+    }
+    // The conversions the call sites would repeat are small enough to inline.
+    for name in ["real_to_int32_f64", "real_to_int64_f64"] {
+        let f = &module.functions[module.runtime_registry[name]];
+        assert_eq!(f.inline_hint, InlineHint::Always, "{name}");
     }
 }

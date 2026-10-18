@@ -425,6 +425,7 @@ pub(super) fn translate_with_body(
         // This IS a with-body closure (the loop is managed by withInstances).
         is_with_body: true,
         bytecode_version: ctx.bytecode_version,
+        platform: ctx.platform,
         classref_types: ctx.classref_types,
         instance_types: ctx.instance_types,
         gml_object_type_id: ctx.gml_object_type_id,

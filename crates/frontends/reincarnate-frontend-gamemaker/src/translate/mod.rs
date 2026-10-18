@@ -14,7 +14,7 @@ use reincarnate_core::ir::value::{Constant, ValueId};
 mod cfg;
 mod constants;
 mod ops;
-mod runner;
+pub(crate) mod runner;
 #[cfg(test)]
 mod runner_results;
 #[cfg(test)]
@@ -85,6 +85,9 @@ pub struct TranslateCtx<'a> {
     /// Bytecode version from GEN8. Used to guard version-specific behaviours
     /// (GMS2.3+ Break signals, Dup swap-mode encoding, etc.).
     pub bytecode_version: datawin::BytecodeVersion,
+    /// The platform of the runner the input file belongs to, when the input
+    /// says (see [`runner::Platform::of_source`]).
+    pub platform: Option<runner::Platform>,
     /// Pre-interned ClassRef TypeIds: object name → TypeId.
     ///
     /// Used by the GMS2.3+ `Break -11` (pushref) instruction translator so it

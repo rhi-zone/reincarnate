@@ -79,9 +79,13 @@ fn tokens(text: &str) -> Vec<String> {
         let mut token = String::new();
         if c == '"' {
             token.push(chars.next().unwrap());
-            for c in chars.by_ref() {
+            while let Some(c) = chars.next() {
                 token.push(c);
-                if c == '"' {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        token.push(escaped);
+                    }
+                } else if c == '"' {
                     break;
                 }
             }
@@ -97,6 +101,42 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// The text of a string literal written with Rust's `{:?}` escapes.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        h => hex.push(h),
+                    }
+                }
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn literal(token: &str) -> Option<Literal> {
     // `@d` and the like name the type the probe read the result back as.
     let token = match token.rfind('@') {
@@ -104,7 +144,12 @@ fn literal(token: &str) -> Option<Literal> {
         _ => token,
     };
     if let Some(inner) = token.strip_prefix('"') {
-        return Some(Literal::Str(inner.strip_suffix('"')?.to_string()));
+        return unescape(inner.strip_suffix('"')?).map(Literal::Str);
+    }
+    if let Some(bits) = token.strip_prefix("d0x") {
+        return u64::from_str_radix(bits, 16)
+            .ok()
+            .map(|b| Literal::Double(f64::from_bits(b)));
     }
     match token {
         "trueb" => return Some(Literal::Bool(true)),
@@ -139,7 +184,8 @@ fn parse_case(id: &str) -> Option<Case> {
     let parts: Vec<&str> = head.split('.').collect();
     let group = *parts.first()?;
     let (opcode, comparison, t1, t2) = match group {
-        "arith" | "str" | "rem" | "mod" | "shift" | "shiftc" | "shiftbig" | "shiftsweep"
+        "arith" | "str" | "rem" | "remx" | "mod" | "shift" | "shiftc" | "shiftbig"
+        | "shiftsweep"
             if parts.len() == 4 =>
         {
             let opcode = match parts[1] {
@@ -154,7 +200,7 @@ fn parse_case(id: &str) -> Option<Case> {
             };
             (opcode, None, parts[2], parts[3])
         }
-        "cmp" if parts.len() == 5 => {
+        "cmp" | "cmpx" if parts.len() == 5 => {
             let kind = match parts[2] {
                 "Less" => ComparisonKind::Less,
                 "LessEqual" => ComparisonKind::LessEqual,
@@ -166,7 +212,9 @@ fn parse_case(id: &str) -> Option<Case> {
             };
             (Opcode::Cmp, Some(kind), parts[3], parts[4])
         }
-        "convs" | "tostr" | "tol" | "toi" | "other" if parts.len() == 4 => {
+        "convs" | "convsx" | "convbx" | "tostr" | "tostrx" | "tostrt" | "tol" | "toi" | "other"
+            if parts.len() == 4 =>
+        {
             (Opcode::Conv, None, parts[2], parts[3])
         }
         _ => return None,
@@ -261,9 +309,32 @@ fn instructions(case: &Case) -> (Vec<Instruction>, Vec<String>) {
 }
 
 /// The value the runner printed, from its `output` column: the text before
-/// ` | `.
+/// ` | `, or, when a Real was read back a second time as `%g`
+/// (`value | kind | %g`), that reading, which has the digits the print cut.
 fn printed_value(output: &str) -> &str {
-    output.split(" | ").next().unwrap_or(output)
+    let mut parts = output.split(" | ");
+    let first = parts.next().unwrap_or(output);
+    parts.nth(1).unwrap_or(first)
+}
+
+/// A number as the runners print it, with the C library's spellings of a NaN
+/// and an infinity.
+fn parse_c_number(text: &str) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    let (negative, body) = match lower.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, lower),
+    };
+    let body = body.split('(').next().unwrap_or("").to_string();
+    match body.as_str() {
+        "1.#inf" | "inf" => Some(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }),
+        "1.#qnan" | "1.#ind" | "1.#snan" | "nan" => Some(f64::NAN),
+        _ => text.parse().ok(),
+    }
 }
 
 fn is_error(output: &str) -> bool {
@@ -331,10 +402,15 @@ fn same_value(got: &str, printed: &str) -> bool {
     let (tag, value) = got.split_at(1);
     match tag {
         "B" | "S" | "L" => value == printed,
-        "N" => match (value.parse::<f64>(), printed.parse::<f64>()) {
-            (Ok(a), Ok(b)) if a == b => true,
-            // A number that is not whole is printed with two decimals.
-            (Ok(a), Ok(b)) => printed.contains('.') && (a - b).abs() <= 0.005 + f64::EPSILON,
+        "N" => match (value.parse::<f64>(), parse_c_number(printed)) {
+            (Ok(a), Some(b)) if a.is_nan() || b.is_nan() => a.is_nan() && b.is_nan(),
+            (Ok(a), Some(b)) if a == b => true,
+            // A number that is not whole is printed with two decimals, and
+            // `%g` has six digits.
+            (Ok(a), Some(b)) => {
+                (printed.contains('.') && (a - b).abs() <= 0.005 + f64::EPSILON)
+                    || (a - b).abs() <= 5e-6 * a.abs().max(b.abs())
+            }
             _ => false,
         },
         _ => false,
@@ -365,6 +441,14 @@ fn check_file(file: &str) -> Outcome {
     let rows = rows(file);
     let runner = rows.first().expect("rows").runner.clone();
     let bytecode: u8 = runner[2..4].parse().expect("runner id bcNN-...");
+    // The bytecode 16 runner is Undertale's Linux build; the `bc15-linux`
+    // runners are VA-11 Hall-A and 12 is Better Than 6 for Linux; the others
+    // are Windows runners.
+    let platform = if runner.contains("linux") || runner.starts_with("bc16") {
+        super::runner::Platform::Linux
+    } else {
+        super::runner::Platform::Windows
+    };
     let mut outcome = Outcome::default();
 
     let mut mb = ModuleBuilder::new("runner_results");
@@ -401,6 +485,7 @@ fn check_file(file: &str) -> Outcome {
             &registry,
         );
         ctx.bytecode_version = datawin::BytecodeVersion(bytecode);
+        ctx.platform = Some(platform);
         ctx.string_table = &strings;
         let error_row = is_error(&row.output);
         let id = format!("{file} `{}`", row.case);
@@ -454,6 +539,13 @@ fn check_file(file: &str) -> Outcome {
     let mut module = mb.build();
     crate::register_gml_backend_primitives(&mut module).unwrap();
     crate::runtime_bodies::register_operator_bodies(&mut module).unwrap();
+    // The flat output has no runtime module to call the shared runtime functions
+    // in: inline them.
+    for func in module.functions.values_mut() {
+        if func.inline_hint == reincarnate_core::ir::func::InlineHint::Never {
+            func.inline_hint = reincarnate_core::ir::func::InlineHint::Always;
+        }
+    }
     let pipeline = reincarnate_core::transforms::build_pipeline(
         &reincarnate_core::pipeline::PassConfig::default(),
     )
@@ -522,31 +614,41 @@ fn check(file: &str, min_matched: usize, min_error_refusals: usize) -> Outcome {
 }
 
 #[test]
-fn bytecode_15_runner_results() {
-    check("bc15-1.0.0.1255.tsv", 1050, 24);
+fn bytecode_15_windows_runner_results() {
+    check("bc15-1.0.0.1255.tsv", 2600, 26);
+}
+
+#[test]
+fn bytecode_15_linux_1757_runner_results() {
+    check("bc15-linux-1.0.0.1757.tsv", 1570, 2);
+}
+
+#[test]
+fn bytecode_15_linux_1763_runner_results() {
+    check("bc15-linux-1.0.0.1763.tsv", 1570, 2);
 }
 
 #[test]
 fn bytecode_16_runner_results() {
-    check("bc16-1.0.0.1539.tsv", 1370, 24);
+    check("bc16-1.0.0.1539.tsv", 2950, 26);
 }
 
 #[test]
 fn bytecode_17_2023_8_runner_results() {
-    check("bc17-2023.8.tsv", 1320, 28);
+    check("bc17-2023.8.tsv", 1940, 28);
 }
 
 #[test]
 fn bytecode_17_2024_4_runner_results() {
-    check("bc17-2024.4.tsv", 1320, 28);
+    check("bc17-2024.4.tsv", 2070, 28);
 }
 
 #[test]
 fn bytecode_17_2024_11_runner_results() {
-    check("bc17-2024.11.tsv", 1320, 36);
+    check("bc17-2024.11.tsv", 1940, 36);
 }
 
 #[test]
 fn bytecode_17_2024_13_runner_results() {
-    check("bc17-2024.13.tsv", 1320, 36);
+    check("bc17-2024.13.tsv", 2070, 36);
 }

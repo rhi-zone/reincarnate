@@ -28,7 +28,7 @@ pub fn translate_objects(
     obj_names: &[String],
     script_names: &HashSet<String>,
     gms23_constructor_names: &HashSet<String>,
-    bc_version: datawin::BytecodeVersion,
+    bc_version: crate::translate::runner::Target,
     registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
@@ -172,7 +172,8 @@ pub fn translate_objects(
                         // Event handlers: GML runtime discards return value entirely.
                         is_event_handler: true,
                         is_with_body: false,
-                        bytecode_version: bc_version,
+                        bytecode_version: bc_version.bytecode,
+                        platform: bc_version.platform,
                         classref_types: &classref_types,
                         instance_types: &instance_types,
                         gml_object_type_id: gml_object_id,

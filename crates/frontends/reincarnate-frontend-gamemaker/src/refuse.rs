@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::ir::func::{FuncId, InlineHint};
+use reincarnate_core::ir::func::FuncId;
 use reincarnate_core::ir::inst::Op;
 use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::ty::Type;
@@ -39,7 +39,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 
     let is_implemented = |fid: FuncId| -> bool {
         let f = &module.functions[fid];
-        f.inline_hint == InlineHint::Always
+        f.inline_hint.has_body()
             || declared.contains(&fid)
             || module.core_builtin_fids.contains(&fid)
             || (rt_ty.is_some() && f.sig.params.first() == rt_ty.as_ref())
@@ -64,7 +64,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
             if !runtime_fids.contains(func) {
                 continue;
             }
-            if module.functions[*func].inline_hint == InlineHint::Always {
+            if module.functions[*func].inline_hint.has_body() {
                 work.push(*func);
             } else if !is_implemented(*func) {
                 // Name every spelling the program may have used (aliases share a FuncId).

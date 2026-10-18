@@ -211,8 +211,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
-    use reincarnate_core::ir::func::InlineHint;
-
     fn runtime_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/gamemaker/ts")
     }
@@ -248,7 +246,7 @@ mod tests {
         module
             .runtime_registry
             .get(name)
-            .is_some_and(|fid| module.functions[*fid].inline_hint == InlineHint::Always)
+            .is_some_and(|fid| module.functions[*fid].inline_hint.has_body())
     }
 
     #[test]

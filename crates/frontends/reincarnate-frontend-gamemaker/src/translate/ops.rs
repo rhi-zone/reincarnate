@@ -276,7 +276,7 @@ fn translate_arithmetic_op(
             let plan = plan_binary(inst, ctx.bytecode_version)?;
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_binary(fb, inst, plan, a, b)?;
+            let r = emit_binary(fb, inst, plan, a, b, ctx.bytecode_version)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -643,6 +643,17 @@ fn constant_number(fb: &FunctionBuilder, value: ValueId) -> Option<f64> {
     }
 }
 
+/// A Real as the runners convert it to an Int64: truncated toward zero, and
+/// `INT64_MIN` for a NaN, an infinity or a value outside the Int64 range
+/// (`tol.conv.d.l` rows).
+fn real_as_int64(value: f64) -> i64 {
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        value as i64
+    } else {
+        i64::MIN
+    }
+}
+
 /// The 64-bit integer a value is defined by, looking through integer
 /// conversions, or `None` if it is not a constant (or is a Real).
 fn constant_int64(fb: &FunctionBuilder, value: ValueId) -> Option<i64> {
@@ -689,19 +700,19 @@ fn divisor_refusal(inst: &Instruction, divisor: &str) -> String {
 /// Emit the operation a [`BinaryPlan`] names on the popped operands (`a` is the
 /// left operand, `b` the right one).
 ///
-/// - `RemTruncate` (GML `div`, Underanalyzer `GMLDivRemainder`): the quotient
-///   truncated toward zero. Measured on all six runners: `rem.rem.i.i -7i 2i`
-///   and `rem.rem.d.d -7.0 2.0` are `-3`, `rem.rem.i.i 7i 2i` and `rem.rem.i.d
-///   7.0 2i` are `3`, and `rem.rem.d.d 1099511627776.0 3.0` is `366503875925`
-///   (not wrapped to 32 bits). A divisor that truncates to an integer of zero
+/// - `RemTruncate` (GML `div`, Underanalyzer `GMLDivRemainder`): both operands
+///   become Int64 (truncation toward zero; a NaN, an infinity and a value outside
+///   the Int64 range become `INT64_MIN`), the quotient is the 64-bit truncated
+///   division, and the result is read back as a Real. Established on 732 points
+///   of the `remx` cases on the Windows bytecode 15, the two Linux bytecode 15
+///   and the bytecode 16 runners (`1e19 div 2` is `-4611686018427387904`,
+///   `NaN div 3` is `-3074457345618258432`, `9007199254740994 div 3` is
+///   `3002399751580331`); `rem.rem.d.d 1099511627776.0 3.0` is `366503875925`,
+///   `-7 div 2` is `-3`, in every result file. A divisor that is zero as an Int64
 ///   is the error `DoRem :: Divide by zero` (`rem.rem.d.d 7.0 0.5`,
 ///   `rem.rem.d.d 5.0 0.0`, `rem.rem.i.i 5i 0i`, `rem.rem.d.i 7i 0.5`), which
-///   the IR cannot raise: the divisor must be a constant whose magnitude is at
-///   least 1 (so it is not zero after truncation) and whose truncation is not
-///   -1 (a division by -1 overflows an integer on its minimum, which no case
-///   covers). The dividend is divided by the divisor's truncation, as an exact
-///   quotient for a whole dividend below 2^53 in magnitude; a larger or
-///   fractional dividend was not measured (TODO.md).
+///   the IR cannot raise: the divisor must be a constant that is not. A divisor
+///   of -1 is refused on bytecode 17 and for an Int32 dividend (above).
 /// - `ModF64`: `rem_f64` (C `fmod`, the sign of the dividend, fractional;
 ///   `mod.mod.d.d -7.0 2.0` is `-1`, `7.5 mod 2.0` is `1.50`; all six
 ///   runners). A zero divisor is the error `DoMod :: Divide by zero`
@@ -714,6 +725,7 @@ fn emit_binary(
     plan: BinaryPlan,
     a: ValueId,
     b: ValueId,
+    version: datawin::BytecodeVersion,
 ) -> Result<ValueId, String> {
     let call_err = |e: reincarnate_core::error::CoreError| e.to_string();
     match plan {
@@ -738,34 +750,60 @@ fn emit_binary(
                 .map_err(call_err)
         }
         BinaryPlan::RemTruncate => {
+            let runner = super::runner::Runner::of(version).ok_or_else(|| {
+                format!(
+                    "{:#x}: Rem is not translated: {}",
+                    inst.offset,
+                    super::runner::unprobed_version(version)
+                )
+            })?;
             let divisor = constant_number(fb, b)
-                .filter(|c| c.is_finite() && c.abs() >= 1.0 && c.abs() < 9_007_199_254_740_992.0)
-                .map(f64::trunc)
-                .filter(|c| *c != -1.0)
-                .ok_or_else(|| {
-                    divisor_refusal(
-                        inst,
-                        "a constant with a magnitude from 1 below 2^53 whose truncation is not -1",
-                    )
-                })?;
-            let divisor = fb.const_float(divisor);
+                .map(real_as_int64)
+                .filter(|c| *c != 0)
+                .ok_or_else(|| divisor_refusal(inst, "a constant that is not zero as an Int64"))?;
+            // `INT64_MIN div -1` is `INT64_MIN` on bytecode 15 and 16 and an
+            // error on bytecode 17 (`remx.rem.l.l -9223372036854775808L -1L`);
+            // an Int32 dividend `div -1` stops the runner on every runner
+            // (`remx.rem.i.i -2147483648i -1i`, a SIGFPE on Linux, an unread
+            // dialog on Windows).
+            if divisor == -1
+                && (runner == super::runner::Runner::Bc17 || inst.type2 == DataType::Int32)
+            {
+                return Err(format!(
+                    "{:#x}: Rem by -1 is not translated: the dividend `INT64_MIN` is the error `DoRem` raises on bytecode 17 and an Int32 minimum stops the runner on every runner (`remx.rem.i.i -2147483648i -1i`, {}), and the IR cannot raise a GML error",
+                    inst.offset,
+                    super::runner::RESULTS
+                ));
+            }
+            let dividend = fb
+                .try_call_named("real_to_int64_f64", &[a], Type::Int(64))
+                .map_err(call_err)?;
+            let divisor = fb.const_int64(divisor);
             let quotient = fb
-                .try_call_named("div_f64", &[a, divisor], Type::Float(64))
+                .try_call_named("div_i64", &[dividend, divisor], Type::Int(64))
                 .map_err(call_err)?;
-            let truncated = fb
-                .try_call_named("trunc_f64", &[quotient], Type::Float(64))
-                .map_err(call_err)?;
-            // An integer has no negative zero.
-            let zero = fb.const_float(0.0);
-            fb.try_call_named("add_f64", &[truncated, zero], Type::Float(64))
-                .map_err(call_err)
+            // The result is read back as a Real.
+            Ok(fb.coerce(quotient, Type::Float(64)))
         }
         BinaryPlan::RemInt64 => {
-            let usable = constant_int64(fb, b).is_some_and(|c| c != 0 && c != -1);
+            use super::runner::Runner;
+            // The bytecode 15 runners disagree with each other for an Int64
+            // operand (`remx.rem.l.l 9223372036854775807L -1L` and
+            // `-9223372036854775807L 2L` differ between the 1.0.0.1757 build and
+            // the others), so the rule is not established for them.
+            let Some(runner @ (Runner::Bc16 | Runner::Bc17)) = Runner::of(version) else {
+                return Err(format!(
+                    "{:#x}: Rem on Int64 operands is not translated: the bytecode 15 runners disagree on it (the 1.0.0.1757 build differs from the others, {}) and other bytecode versions were not run",
+                    inst.offset,
+                    super::runner::RESULTS
+                ));
+            };
+            let usable = constant_int64(fb, b)
+                .is_some_and(|c| c != 0 && (c != -1 || runner == Runner::Bc16));
             if !usable {
                 return Err(divisor_refusal(
                     inst,
-                    "an Int64 constant other than 0 and -1",
+                    "an Int64 constant other than 0 (and -1 on bytecode 17)",
                 ));
             }
             fb.try_call_named("div_i64", &[a, b], Type::Int(64))
@@ -798,9 +836,10 @@ fn emit_gml_bitwise(
     a: ValueId,
     b: ValueId,
     version: datawin::BytecodeVersion,
+    platform: Option<super::runner::Platform>,
 ) -> Result<ValueId, String> {
     if inst.type1 == DataType::Int64 || inst.type2 == DataType::Int64 {
-        return emit_gml_bitwise_int64(fb, inst, op, a, b, version);
+        return emit_gml_bitwise_int64(fb, inst, op, a, b, version, platform);
     }
     let ret_ty = datatype_to_ir_type(inst.type1, inst, fb)?;
     emit_gml_bitwise_i32(fb, op, a, b, ret_ty)
@@ -892,6 +931,7 @@ fn emit_gml_bitwise_int64(
     a: ValueId,
     b: ValueId,
     version: datawin::BytecodeVersion,
+    ctx_platform: Option<super::runner::Platform>,
 ) -> Result<ValueId, String> {
     // `Type1` is the right operand, `Type2` the left.
     if matches!(op, "shl" | "shr") && inst.type1 != inst.type2 {
@@ -920,6 +960,17 @@ fn emit_gml_bitwise_int64(
                 Some(Runner::Bc16 | Runner::Bc17) => fb
                     .try_call_named(&builtin, &[left, right], Type::Int(64))
                     .map_err(|e| e.to_string()),
+                Some(Runner::Bc15) if ctx_platform != Some(super::runner::Platform::Windows) => {
+                    Err(format!(
+                        "{:#x}: {} on an Int64 operand is not translated on bytecode 15: the low-byte count rule was measured on the Windows bytecode 15 runner only (`shiftsweep` rows of {RESULTS}); the Linux bytecode 15 runners were not run for shifts, and the platform of the input is {}",
+                        inst.offset,
+                        if op == "shl" { "Shl" } else { "Shr" },
+                        match ctx_platform {
+                            Some(p) => format!("{p:?}"),
+                            None => "not given".to_string(),
+                        }
+                    ))
+                }
                 Some(Runner::Bc15) if op == "shl" => {
                     let low_byte = fb.const_int64(0xFF);
                     let count = fb
@@ -986,7 +1037,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("and_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                emit_gml_bitwise(fb, inst, "bitand", a, b, ctx.bytecode_version)?
+                emit_gml_bitwise(fb, inst, "bitand", a, b, ctx.bytecode_version, ctx.platform)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -999,7 +1050,7 @@ fn translate_bitwise_cmp_op(
                 fb.try_call_named("or_bool", &[a, b], Type::Bool)
                     .map_err(|e| e.to_string())?
             } else {
-                emit_gml_bitwise(fb, inst, "bitor", a, b, ctx.bytecode_version)?
+                emit_gml_bitwise(fb, inst, "bitor", a, b, ctx.bytecode_version, ctx.platform)?
             };
             gml_sizes.insert(r, result_units);
             stack.push(r);
@@ -1007,21 +1058,21 @@ fn translate_bitwise_cmp_op(
         Opcode::Xor => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "bitxor", a, b, ctx.bytecode_version)?;
+            let r = emit_gml_bitwise(fb, inst, "bitxor", a, b, ctx.bytecode_version, ctx.platform)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shl => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "shl", a, b, ctx.bytecode_version)?;
+            let r = emit_gml_bitwise(fb, inst, "shl", a, b, ctx.bytecode_version, ctx.platform)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
         Opcode::Shr => {
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
-            let r = emit_gml_bitwise(fb, inst, "shr", a, b, ctx.bytecode_version)?;
+            let r = emit_gml_bitwise(fb, inst, "shr", a, b, ctx.bytecode_version, ctx.platform)?;
             gml_sizes.insert(r, result_units);
             stack.push(r);
         }
@@ -1048,31 +1099,48 @@ fn translate_bitwise_cmp_op(
             let b = pop(stack, inst)?;
             let a = pop(stack, inst)?;
             let r = if is_real(inst.type1) && is_real(inst.type2) {
-                // Two numbers. An `Int32`/`Int16` operand is a whole number,
-                // for which an epsilon below 1 changes nothing, and is promoted
-                // to the other operand's type (see `plan_binary`). The
-                // comparison uses the epsilon of `math_set_epsilon`, read here
-                // from the runtime instance (GameMaker-HTML5
-                // scripts/functions/Function_Maths.js: `yyCompareVal`,
-                // `yyfequal` ... `yyfgreaterequal`; measured on the runners:
-                // equal at a difference of 1e-6, not at 1e-5,
-                // `cmp.cmp.Equal.d.d 1.0 1.000001` and `1.00001`). The bytecode
-                // 15 and 16 runners differ from the bytecode 17 runners for
-                // `==` and `!=` of a NaN or an infinity: `NaN != NaN` and
-                // `inf == inf` are false there and true on bytecode 17
-                // (`cmp.cmp.NotEqual.d.d NaN NaN`, `cmp.cmp.Equal.d.d inf inf`),
-                // which `eps_{eq,ne}_diff_f64` computes. The other kinds, and a
-                // bytecode version that was not measured, keep the
-                // GameMaker-HTML5 rule.
-                let name = match (super::runner::Runner::of(ctx.bytecode_version), cmp_kind) {
-                    (
-                        Some(super::runner::Runner::Bc15 | super::runner::Runner::Bc16),
-                        CmpKind::Eq | CmpKind::Ne,
-                    ) => crate::runtime_bodies::epsilon_difference_comparison_name(cmp_kind),
-                    _ => crate::runtime_bodies::epsilon_comparison_name(cmp_kind),
-                };
-                fb.try_call_named(name, &[rt_val, a, b], Type::Bool)
-                    .map_err(|e| e.to_string())?
+                // Two numbers, compared with the epsilon of `math_set_epsilon`,
+                // read from the runtime instance (`eps_*_f64`, see
+                // `runtime_bodies`). An `Int32`/`Int16` operand is a whole number.
+                // Bytecode 15 and 16 (all four runners that were run): a NaN
+                // difference makes every comparison false (`cmpx.cmp.*` cases).
+                // Bytecode 17 follows no rule found for a NaN or an infinity
+                // (`NaN != x` is false but `NaN != NaN` true, `NaN >= NaN` true,
+                // 64 of 618 points unexplained by the best model), so it is
+                // translated for operands that cannot be either: a whole number
+                // or a finite constant. Other bytecode versions were not run.
+                use super::runner::Runner;
+                match Runner::of(ctx.bytecode_version) {
+                    Some(Runner::Bc15 | Runner::Bc16) => {}
+                    Some(Runner::Bc17) => {
+                        let finite = |fb: &FunctionBuilder, dt: DataType, v: ValueId| {
+                            matches!(dt, DataType::Int32 | DataType::Int16)
+                                || constant_number(fb, v).is_some_and(f64::is_finite)
+                        };
+                        if !(finite(fb, inst.type1, b) && finite(fb, inst.type2, a)) {
+                            return Err(format!(
+                                "{:#x}: Cmp {kind:?} on {:?} and {:?} operands is not translated: the bytecode 17 runners follow no rule that was found for a NaN or an infinity (`cmpx.cmp.*` cases: `NaN != NaN` is true but `NaN != 1.0` false, `NaN >= NaN` true, `inf != inf` false; {}), and an operand is neither a whole number nor a finite constant",
+                                inst.offset,
+                                inst.type1,
+                                inst.type2,
+                                super::runner::RESULTS
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "{:#x}: Cmp {kind:?} on numbers is not translated: {}",
+                            inst.offset,
+                            super::runner::unprobed_version(ctx.bytecode_version)
+                        ))
+                    }
+                }
+                fb.try_call_named(
+                    crate::runtime_bodies::epsilon_comparison_name(cmp_kind),
+                    &[rt_val, a, b],
+                    Type::Bool,
+                )
+                .map_err(|e| e.to_string())?
             } else if inst.type1 == DataType::String && inst.type2 == DataType::String {
                 // Two strings: equal iff identical, otherwise ordered by the
                 // target's string order (GameMaker-HTML5 `yyCompareVal`, string
@@ -1850,13 +1918,13 @@ fn translate_conv_op(
                 fb.select(val, one, zero, Type::Float(64))
             }
             DataType::Int32 | DataType::Int16 => val,
-            DataType::String => string_conversion(fb, inst, val, ctx.bytecode_version)?,
+            DataType::String => string_conversion(fb, inst, val, ctx)?,
             _ => return Err(conv_refusal(inst)),
         },
         // To Double from a String (see `string_conversion`). Every other
         // source keeps the plain numeric conversion.
         DataType::Double if inst.type1 == DataType::String => {
-            string_conversion(fb, inst, val, ctx.bytecode_version)?
+            string_conversion(fb, inst, val, ctx)?
         }
         // To Bool: a Real is true when greater than 0.5 (the manual's `bool()`
         // page; measured: `other.conv.d.b` 0.5, 0.0, -1.0 give 0, and 7
@@ -1866,9 +1934,7 @@ fn translate_conv_op(
             let half = fb.const_float(0.5);
             fb.cmp(CmpKind::Gt, val, half)
         }
-        DataType::Bool if inst.type1 == DataType::String => {
-            string_conversion(fb, inst, val, ctx.bytecode_version)?
-        }
+        DataType::Bool if inst.type1 == DataType::String => string_conversion(fb, inst, val, ctx)?,
         // To String: a whole number is its decimal digits (`tostr.conv.i.s`
         // rows, all six runners).
         DataType::String if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
@@ -1885,25 +1951,37 @@ fn translate_conv_op(
             let no = fb.const_string("false");
             fb.select(val, yes, no, Type::String)
         }
-        // A Real is C `%g` with six significant digits (`tostr.conv.d.s`
-        // rows). The exponent width and the spelling of a NaN and an
-        // infinity follow the C library of the runner: three digits and
-        // `1.#QNAN` / `1.#INF` on the bytecode 15 runner (Windows), two
-        // digits and `nan` / `inf` on the bytecode 16 (Linux) and 17 (Windows)
-        // runners.
+        // A Real is C `%g` with six significant digits (`tostr.conv.d.s`,
+        // `tostrx.conv.d.s` and `tostrt.conv.d.s` rows). The exponent width, the
+        // rounding of a tie and the spelling of a NaN and an infinity follow the
+        // C library of the runner, so the platform of the input decides
+        // (`real_to_string_*`, `runtime_bodies`). The runners print the sign of
+        // a NaN (`-1.#IND`, `-nan`, `-nan(ind)` for the default NaN of `0/0`),
+        // which the IR does not carry: a value that may be a NaN is refused.
         DataType::String if inst.type1 == DataType::Double => {
-            use super::runner::{unprobed_version, Runner};
-            let name = match Runner::of(ctx.bytecode_version) {
-                Some(Runner::Bc15) => "real_to_string_crt3_f64",
-                Some(Runner::Bc16 | Runner::Bc17) => "real_to_string_crt2_f64",
+            use super::runner::{unknown_c_library, CLibrary};
+            let name = match CLibrary::of(ctx.bytecode_version, ctx.platform) {
+                Some(CLibrary::OldWindows) => "real_to_string_old_windows_f64",
+                Some(CLibrary::Glibc | CLibrary::UniversalWindows) => "real_to_string_c99_f64",
                 None => {
                     return Err(format!(
-                        "{:#x}: Conv Double to String is not translated: {}",
+                        "{:#x}: {}",
                         inst.offset,
-                        unprobed_version(ctx.bytecode_version)
+                        unknown_c_library(
+                            "Conv Double to String",
+                            ctx.bytecode_version,
+                            ctx.platform
+                        )
                     ))
                 }
             };
+            if !cannot_be_nan(fb, val) {
+                return Err(format!(
+                    "{:#x}: Conv Double to String is not translated: the runners print the sign of a NaN (`tostrx.conv.d.s`: the default NaN `0xfff8000000000000` of `0/0` is `-1.#IND` on the Windows bytecode 15 runner, `-nan` on Linux, `-nan(ind)` on Windows bytecode 17; a NaN with the sign clear is `1.#QNAN`, `nan`, `nan`), the IR does not carry the sign of a NaN, and the value is not a constant, a whole number or an Int32 conversion that cannot be one ({})",
+                    inst.offset,
+                    super::runner::RESULTS
+                ));
+            }
             call(fb, name, &[val], Type::String)?
         }
         // To Int64 from a whole number of at most 32 bits: exact.
@@ -1932,20 +2010,21 @@ fn translate_conv_op(
 
 /// `Conv` of a String to a Double, an Int32 or a Bool.
 ///
-/// Bytecode 15 and 16 (`convs.conv.s.d`, `convs.conv.s.i`, `convs.conv.s.b`
-/// rows; the `conv.s.v` then `conv.v.<to>` forms agree):
-/// - to Double: C `strtod`, a numeric prefix after white space, 0 when there is
-///   none (`"12abc"` 12, `" 12"` 12, `"12 "` 12, `"1.5"` 1.5, `"-5"` -5,
-///   `"1e3"` 1000, `"+3"` 3, `".5"` 0.5, `"abc"`, `""`, `"$FF"` and `"0"` 0).
-///   `"0x10"` is 0 on the bytecode 15 runner and 16 on the bytecode 16 runner
-///   (a hexadecimal integer is a number to its `strtod`).
-/// - to Int32: C `atoi`, an integer prefix (`"12abc"` 12, `"1.5"` 1, `"1e3"`
-///   1, `".5"` 0, `"0x10"` 0, `"-5"` -5, `"+3"` 3).
-/// - to Bool: 0 for every string tried (13 strings), so false.
-///
-/// Both parses are fitted to 13 strings per runner: what they do outside them
-/// (an infinity or NaN spelling, a hexadecimal float, a digit string beyond 32
-/// bits for `atoi`) was not measured (TODO.md).
+/// Bytecode 15 and 16 (`convs.conv.s.*`, `convsx.conv.s.d`, `convsx.conv.s.i`,
+/// `convbx.conv.s.b` rows; the `conv.s.v` then `conv.v.<to>` forms agree):
+/// - to Double: C `strtod`, the longest numeric prefix after C white space, 0
+///   when there is none. The C library decides (`CLibrary`): the Windows
+///   bytecode 15 runner reads decimal with a `d` exponent (`"1d3"` is 1000,
+///   `"0x10"`, `"inf"`, `"nan"` are 0); the Linux bytecode 15 and 16 runners
+///   read hexadecimal floats (`"0x1p3"` is 8, `"0x1.8"` 1.5, `"0x10"` 16) and
+///   `inf`, `infinity`, `nan` in any case, but no `d` exponent. Established on
+///   all 227 strings of `convsx` per runner. The platform comes from the input
+///   (`Platform::of_source`); when it does not say, the conversion is refused.
+/// - to Int32: C `atoi`, optional C white space, a sign and decimal digits,
+///   clamped to 32 bits; the same on every runner that was run (`"1e3"` 1,
+///   `".5"` 0, `"0x10"` 0, a 40-digit string 2147483647).
+/// - to Bool, bytecode 15 and 16: 1 for the string `true` exactly, 0 for every
+///   other string (`convbx.conv.s.b` cases, 55 strings, all four runners).
 ///
 /// Bytecode 17 raises an error for a string that is not a number on every
 /// runtime version: `"abc"`, `""` and `"$FF"` raise `unable to convert string
@@ -1957,24 +2036,39 @@ fn string_conversion(
     fb: &mut FunctionBuilder,
     inst: &Instruction,
     val: ValueId,
-    version: datawin::BytecodeVersion,
+    ctx: &TranslateCtx,
 ) -> Result<ValueId, String> {
-    use super::runner::{unprobed_version, Runner, RESULTS};
+    use super::runner::{unknown_c_library, unprobed_version, CLibrary, Runner, RESULTS};
+    let version = ctx.bytecode_version;
     let to = inst.type2;
+    let call = |fb: &mut FunctionBuilder, name: &str, args: &[ValueId], ty: Type| {
+        fb.try_call_named(name, args, ty).map_err(|e| e.to_string())
+    };
     match Runner::of(version) {
-        Some(runner @ (Runner::Bc15 | Runner::Bc16)) => match to {
+        Some(Runner::Bc15 | Runner::Bc16) => match to {
+            // `strtod`: decimal with a `d` exponent on the Windows bytecode 15
+            // runner; the C99 grammar (hexadecimal floats, `inf`, `nan`) on the
+            // Linux bytecode 15 and 16 runners.
             DataType::Double => {
-                let hex = fb.const_bool(runner == Runner::Bc16);
-                fb.try_call_named("strtod_f64", &[val, hex], Type::Float(64))
-                    .map_err(|e| e.to_string())
+                let name = match CLibrary::of(version, ctx.platform) {
+                    Some(CLibrary::OldWindows) => "string_to_real_old_windows_f64",
+                    Some(CLibrary::Glibc) => "string_to_real_c99_f64",
+                    _ => {
+                        return Err(format!(
+                            "{:#x}: {}",
+                            inst.offset,
+                            unknown_c_library("Conv String to Double", version, ctx.platform)
+                        ))
+                    }
+                };
+                call(fb, name, &[val], Type::Float(64))
             }
-            DataType::Int32 => {
-                let parsed = fb
-                    .try_call_named("atoi_i32", &[val], Type::Int(32))
-                    .map_err(|e| e.to_string())?;
-                Ok(fb.coerce(parsed, Type::Float(64)))
+            // `atoi`, the same on every runner that was run.
+            DataType::Int32 => call(fb, "string_to_int_f64", &[val], Type::Float(64)),
+            _ => {
+                let truth = fb.const_string("true");
+                Ok(fb.cmp(CmpKind::Eq, val, truth))
             }
-            _ => Ok(fb.const_bool(false)),
         },
         Some(Runner::Bc17) => {
             let target = match to {
@@ -1992,6 +2086,24 @@ fn string_conversion(
             inst.offset,
             unprobed_version(version)
         )),
+    }
+}
+
+/// Whether a Real value cannot be a NaN: a constant that is not one, a whole
+/// number converted to a Real, or the result of `real_to_int32_f64`. The IR does
+/// not carry the sign of a NaN, and the runners print it.
+fn cannot_be_nan(fb: &FunctionBuilder, value: ValueId) -> bool {
+    use reincarnate_core::ir::inst::{CastKind, Op};
+    match fb.defining_op(value) {
+        Some(Op::Const(reincarnate_core::ir::value::Constant::Float(f))) => !f.is_nan(),
+        Some(Op::Cast(inner, Type::Float(_), CastKind::Coerce)) => {
+            matches!(fb.value_type(*inner), Type::Int(_) | Type::UInt(_))
+        }
+        Some(Op::Call { func, .. }) => fb
+            .registry()
+            .get("real_to_int32_f64")
+            .is_some_and(|f| f == func),
+        _ => false,
     }
 }
 

@@ -70,7 +70,10 @@ impl Frontend for GameMakerFrontend {
         // Build the reference-chain maps that name the variable or function each
         // instruction refers to: the operand words of those instructions hold chain
         // links, not indices (see `code_refs`).
-        let bc_version = dw.bytecode_version().map_err(parse_err)?;
+        let bc_version = translate::runner::Target {
+            bytecode: dw.bytecode_version().map_err(parse_err)?,
+            platform: translate::runner::Platform::of_source(&input.source),
+        };
         let func_ref_map = code_refs::build_func_ref_map(func)
             .map_err(|e| parse_failure(&input.source, format!("FUNC reference chains: {e}")))?;
         let vari_ref_map = code_refs::build_vari_ref_map(vari)
@@ -367,7 +370,8 @@ impl Frontend for GameMakerFrontend {
                     script_names: &script_names,
                     is_event_handler: false,
                     is_with_body: false,
-                    bytecode_version: bc_version,
+                    bytecode_version: bc_version.bytecode,
+                    platform: bc_version.platform,
                     classref_types: &classref_types,
                     instance_types: &instance_types,
                     gml_object_type_id: gml_object_id,
@@ -698,7 +702,7 @@ fn translate_scripts(
     obj_names: &[String],
     script_names: &HashSet<String>,
     gms23_constructor_names: &HashSet<String>,
-    bc_version: datawin::BytecodeVersion,
+    bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
@@ -827,7 +831,8 @@ fn translate_scripts(
             gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
-            bytecode_version: bc_version,
+            bytecode_version: bc_version.bytecode,
+            platform: bc_version.platform,
             classref_types: &classref_types,
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
@@ -882,7 +887,7 @@ fn translate_global_inits(
     obj_names: &[String],
     script_names: &HashSet<String>,
     gms23_constructor_names: &HashSet<String>,
-    bc_version: datawin::BytecodeVersion,
+    bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
@@ -957,7 +962,8 @@ fn translate_global_inits(
             gms23_constructor_names,
             is_event_handler: false,
             is_with_body: false,
-            bytecode_version: bc_version,
+            bytecode_version: bc_version.bytecode,
+            platform: bc_version.platform,
             classref_types: &classref_types,
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
@@ -1608,10 +1614,11 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
 ///
 /// - `eps_{eq,ne,lt,le,gt,ge}_f64(_rt, a, b) -> Bool`: the number comparisons
 ///   (`Cmp` on numeric operands), which use the `math_set_epsilon` epsilon.
-/// - `eps_{eq,ne}_diff_f64(_rt, a, b) -> Bool`: `==` and `!=` as the bytecode 15
-///   and 16 runners compute them.
-/// - `real_to_int32_f64`, `real_to_int64_f64`, `real_to_string_crt{2,3}_f64`: the
-///   real conversions of the VM runners.
+/// - `real_to_int32_f64`, `real_to_int64_f64`: the real conversions of the VM
+///   runners.
+/// - `real_to_string_{c99,old_windows}_f64`, `string_to_real_{c99,old_windows}_f64`,
+///   `string_to_int_f64`: the C library conversions of the VM runners, shared
+///   runtime functions.
 pub(crate) fn register_gml_operator_builtins(
     module: &mut Module,
     rt_ty: Type,
@@ -1626,17 +1633,6 @@ pub(crate) fn register_gml_operator_builtins(
     ] {
         module.register_runtime(
             runtime_bodies::epsilon_comparison_name(kind),
-            FunctionSig {
-                params: vec![rt_ty.clone(), Type::Float(64), Type::Float(64)],
-                return_ty: Type::Bool,
-                ..Default::default()
-            },
-        )?;
-    }
-    // The equality comparisons of the bytecode 15 and 16 runners.
-    for kind in [CmpKind::Eq, CmpKind::Ne] {
-        module.register_runtime(
-            runtime_bodies::epsilon_difference_comparison_name(kind),
             FunctionSig {
                 params: vec![rt_ty.clone(), Type::Float(64), Type::Float(64)],
                 return_ty: Type::Bool,
@@ -1661,7 +1657,8 @@ pub(crate) fn register_gml_operator_builtins(
             ..Default::default()
         },
     )?;
-    for name in ["real_to_string_crt2_f64", "real_to_string_crt3_f64"] {
+    // The C library conversions of the VM runners (see `runtime_bodies`).
+    for name in ["real_to_string_c99_f64", "real_to_string_old_windows_f64"] {
         module.register_runtime(
             name,
             FunctionSig {
@@ -1671,6 +1668,24 @@ pub(crate) fn register_gml_operator_builtins(
             },
         )?;
     }
+    for name in ["string_to_real_c99_f64", "string_to_real_old_windows_f64"] {
+        module.register_runtime(
+            name,
+            FunctionSig {
+                params: vec![Type::String],
+                return_ty: Type::Float(64),
+                ..Default::default()
+            },
+        )?;
+    }
+    module.register_runtime(
+        "string_to_int_f64",
+        FunctionSig {
+            params: vec![Type::String],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        },
+    )?;
     Ok(())
 }
 

@@ -12,12 +12,20 @@
 //! | `bc16-1.0.0.1539` | 16 | 1.0.0.1539 |
 //! | `bc17-2023.8`, `bc17-2024.4`, `bc17-2024.11`, `bc17-2024.13` | 17 | 2023.8, 2024.4, 2024.11, 2024.13 |
 //!
-//! The runner is chosen by the bytecode version of the input file (GEN8). The
-//! runtime version is known to the frontend only through `datawin`'s detection,
-//! which is a lower bound read from the chunk layouts, not the version of the
-//! runner the game shipped with; no translated case depends on it. The one
-//! measured difference between runtime versions (a string that is not
-//! entirely a number, converted to a number, is accepted up to 2024.4 and an
+//! The bytecode version of the input file (GEN8) and the platform of its runner
+//! choose the behaviour. The platform decides what the C library of the runner
+//! decides (the conversions between numbers and strings, and their formatting):
+//! the Linux bytecode 15 runners match the Linux bytecode 16 runner at every
+//! probed point, and the Windows bytecode 15 runner differs from them. The data
+//! file does not record the platform; [`Platform::of_source`] reads it from the
+//! input file name and its neighbours, and a conversion that depends on it is
+//! refused when it cannot be determined.
+//!
+//! The runtime version is known to the frontend only through `datawin`'s
+//! detection, which is a lower bound read from the chunk layouts, not the
+//! version of the runner the game shipped with; no translated case depends on
+//! it. The one measured difference between runtime versions (a string that is
+//! not entirely a number, converted to a number, is accepted up to 2024.4 and an
 //! error from 2024.11) is on a conversion that raises an error for other
 //! strings on every bytecode 17 runner, so that conversion is refused there
 //! whatever the version.
@@ -26,6 +34,8 @@
 //! runner answers with an error is not translated unless the operands prove
 //! that the error cannot happen; the refusal quotes the error text the runner
 //! showed.
+
+use std::path::Path;
 
 use datawin::BytecodeVersion;
 
@@ -63,4 +73,109 @@ pub(super) fn unprobed_version(version: BytecodeVersion) -> String {
         "bytecode {} was not run on a real runner (only 15, 16 and 17 were; {RESULTS})",
         version.0
     )
+}
+
+/// The platform of the runner a data file belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    /// The platform of the runner of the data file `source`, or `None` when the
+    /// input does not say.
+    ///
+    /// - A file named `game.unx` is the Linux runner's data file: the Linux
+    ///   runner reads `game.unx` from its working directory
+    ///   (`docs/gamemaker-runner-probes.md`, "Starting a runner with another
+    ///   data file"), and the Linux games of the corpora (Undertale, VA-11
+    ///   Hall-A, 12 is Better Than 6, Risk of Rain, Forager, Cook Serve
+    ///   Delicious 2) keep it in `assets/`.
+    /// - A `.exe` is a Windows executable with the data file embedded (the PE
+    ///   form `datawin` reads).
+    /// - A `data.win` with a Windows `.exe` beside it is the Windows runner's:
+    ///   the sibling `.exe` the frontend looks for to extract the game icon
+    ///   (`assets::extract_assets`, `find_exe_in_dir`). A `data.win` with no
+    ///   `.exe` beside it (the Linux Chronicon keeps a `data.win` next to its
+    ///   `Chronicon` runner and `run.sh`) says nothing.
+    pub fn of_source(source: &Path) -> Option<Platform> {
+        let name = source.file_name()?.to_str()?;
+        if name.eq_ignore_ascii_case("game.unx") {
+            return Some(Platform::Linux);
+        }
+        if source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Some(Platform::Windows);
+        }
+        if name.eq_ignore_ascii_case("data.win") {
+            let dir = match source.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            if crate::assets::find_exe_in_dir(dir).is_some() {
+                return Some(Platform::Windows);
+            }
+        }
+        None
+    }
+}
+
+/// What a translation targets: the bytecode version of the input file and the
+/// platform of its runner, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub bytecode: BytecodeVersion,
+    pub platform: Option<Platform>,
+}
+
+/// The C library of the runner a conversion between numbers and strings
+/// follows. Each is a runner that was run (`docs/gamemaker-runner-probes.md`,
+/// "Platform or bytecode version").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CLibrary {
+    /// The Windows bytecode 15 runner: the old Windows C runtime (three-digit
+    /// exponents, `1.#QNAN`, the 17-digit expansion rounded half up, `d`
+    /// exponents).
+    OldWindows,
+    /// The Linux bytecode 15 and 16 runners: glibc (exact `%g` rounded to even,
+    /// hexadecimal floats, `inf`, `nan`).
+    Glibc,
+    /// The Windows bytecode 17 runners: the universal C runtime (`%g` as glibc;
+    /// only formatting was probed, a bytecode 17 string conversion is refused).
+    UniversalWindows,
+}
+
+impl CLibrary {
+    /// The C library of a runner, or `None` for one that was not run: Windows
+    /// bytecode 16, Linux bytecode 17, a platform the input does not give and
+    /// bytecode versions other than 15, 16 and 17.
+    pub(super) fn of(version: BytecodeVersion, platform: Option<Platform>) -> Option<CLibrary> {
+        match (Runner::of(version)?, platform?) {
+            (Runner::Bc15, Platform::Windows) => Some(CLibrary::OldWindows),
+            (Runner::Bc15 | Runner::Bc16, Platform::Linux) => Some(CLibrary::Glibc),
+            (Runner::Bc17, Platform::Windows) => Some(CLibrary::UniversalWindows),
+            _ => None,
+        }
+    }
+}
+
+/// The refusal text for a conversion that follows the C library of a runner
+/// whose C library is not known.
+pub(super) fn unknown_c_library(
+    what: &str,
+    version: BytecodeVersion,
+    platform: Option<Platform>,
+) -> String {
+    match platform {
+        None => format!(
+            "{what} is not translated: its result follows the C library of the runner, which differs between the Windows and Linux runners of the same bytecode version (`{RESULTS}`), and the input does not say which platform it is for (no `game.unx`, no `.exe` beside a `data.win`)"
+        ),
+        Some(platform) => format!(
+            "{what} is not translated: no {platform:?} runner of bytecode version {} was run (`{RESULTS}`)",
+            version.0
+        ),
+    }
 }

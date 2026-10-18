@@ -120,8 +120,8 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
 /// (`register_gml_operator_builtins`).
 pub(crate) fn register_operator_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_epsilon_comparisons(module)?;
-    attach_epsilon_difference_comparisons(module)?;
     attach_real_conversions(module)?;
+    attach_c_library_conversions(module)?;
     Ok(())
 }
 
@@ -1126,20 +1126,21 @@ fn attach_body_ln(module: &mut Module) -> Result<(), CoreError> {
 // Number comparisons with the math_set_epsilon epsilon
 //
 // `eps_{eq,ne,lt,le,gt,ge}_f64(rt, a, b) -> Bool`, the GML `==`, `!=`, `<`,
-// `<=`, `>`, `>=` on two numbers. Source: GameMaker-HTML5
-// (https://github.com/YoYoGames/GameMaker-HTML5, commit 60e51be5)
-// scripts/functions/Function_Maths.js, `yyCompareVal` (number/number branch) and
-// `yyfequal`/`yyfnotequal`/`yyfless`/`yyflessequal`/`yyfgreater`/`yyfgreaterequal`:
+// `<=`, `>`, `>=` on two numbers, as the bytecode 15 and 16 runners compute them
+// (`cmpx.cmp.*` cases of `docs/gamemaker-runner-probes/results/*.tsv`, all 618
+// points on the Windows bytecode 15, the two Linux bytecode 15 and the bytecode
+// 16 runners):
 //
-//   f = a - b; if f is NaN and both a and b are infinite, f = 0;
-//   ret = NaN ? -2 : |f| <= eps ? 0 : f < 0 ? -1 : 1
-//   ==: ret == 0; !=: ret != 0; <: ret == -1; <=: ret in {-1, 0};
-//   >: ret == 1; >=: ret in {0, 1}   (ret == -2 is false for every ordering)
+//   f = a - b          (NaN when an operand is NaN or the two are equal infinities)
+//   ==: |f| <= eps     !=: |f| > eps     <: f < -eps     >: f > eps
+//   <=: f <= eps       >=: f >= -eps
 //
-// `eps` is `math_get_epsilon()` of the runtime instance, which the same file
-// stores in `g_GMLMathEpsilon`. The branch conditions below are those
-// definitions with `ret` eliminated (`|f| <= eps` is `-eps <= f <= eps`; two
-// equal infinities are `a == b`; a NaN operand makes every test false).
+// A comparison with a NaN is false, so when `f` is NaN every one of the six is
+// false. `eps` is `math_get_epsilon()` of the runtime instance (1e-5 by default;
+// `eq` at a difference of 1e-6 and not at 1e-5: `cmp.cmp.Equal.d.d 1.0
+// 1.000001`, `1.00001`). The bytecode 17 runners follow no rule that was
+// found for a NaN or an infinity, so the translation uses these bodies there
+// for finite operands only.
 // ---------------------------------------------------------------------------
 
 fn attach_epsilon_comparisons(module: &mut Module) -> Result<(), CoreError> {
@@ -1168,13 +1169,10 @@ fn attach_epsilon_comparisons(module: &mut Module) -> Result<(), CoreError> {
                 let result = match kind {
                     CmpKind::Eq | CmpKind::Ne => {
                         let abs = b.try_call_named("abs_f64", &[diff], Type::Float(64))?;
-                        let near = b.cmp(CmpKind::Le, abs, eps);
-                        let same = b.cmp(CmpKind::Eq, a, bv);
-                        let eq = b.bool_or(same, near);
                         if kind == CmpKind::Eq {
-                            eq
+                            b.cmp(CmpKind::Le, abs, eps)
                         } else {
-                            b.not(eq)
+                            b.cmp(CmpKind::Gt, abs, eps)
                         }
                     }
                     CmpKind::Lt => {
@@ -1182,16 +1180,10 @@ fn attach_epsilon_comparisons(module: &mut Module) -> Result<(), CoreError> {
                         b.cmp(CmpKind::Lt, diff, neg_eps)
                     }
                     CmpKind::Gt => b.cmp(CmpKind::Gt, diff, eps),
-                    CmpKind::Le => {
-                        let within = b.cmp(CmpKind::Le, diff, eps);
-                        let same = b.cmp(CmpKind::Eq, a, bv);
-                        b.bool_or(within, same)
-                    }
+                    CmpKind::Le => b.cmp(CmpKind::Le, diff, eps),
                     CmpKind::Ge => {
                         let neg_eps = b.neg(eps)?;
-                        let within = b.cmp(CmpKind::Ge, diff, neg_eps);
-                        let same = b.cmp(CmpKind::Eq, a, bv);
-                        b.bool_or(within, same)
+                        b.cmp(CmpKind::Ge, diff, neg_eps)
                     }
                 };
                 b.ret(Some(result));
@@ -1215,66 +1207,6 @@ pub(crate) fn epsilon_comparison_name(kind: CmpKind) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Equality comparisons of the bytecode 15 and 16 runners
-//
-// Measured on the real VM runners (`docs/gamemaker-runner-probes/results/*.tsv`,
-// cases `cmp.cmp.Equal.d.d NaN NaN`, `cmp.cmp.NotEqual.d.d NaN NaN`,
-// `cmp.cmp.Equal.d.d inf inf`): on the bytecode 15 and 16 runners `NaN == NaN`,
-// `NaN != NaN` and `inf == inf` are all false; on the bytecode 17 runners
-// (2023.8, 2024.4, 2024.11, 2024.13) `NaN != NaN` and `inf == inf` are true,
-// which is what `eps_ne_f64` and `eps_eq_f64` give.
-//
-// `eps_eq_diff_f64(rt, a, b) = |a - b| <= eps` and
-// `eps_ne_diff_f64(rt, a, b) = |a - b| > eps`: both are false when the
-// difference is NaN (a NaN operand, or two equal infinities). They agree with
-// `eps_eq_f64` and `eps_ne_f64` for finite operands. The probed points are
-// `NaN`/`NaN` and `inf`/`inf` for `==`, and `NaN`/`NaN` for `!=`; the rest of
-// the domain (a NaN against a finite number; `inf != inf`) is inferred from this
-// formulation, not measured (TODO.md).
-// ---------------------------------------------------------------------------
-
-fn attach_epsilon_difference_comparisons(module: &mut Module) -> Result<(), CoreError> {
-    let rt_ty = module
-        .runtime_type_id
-        .map(|id| Type::Instance(id, vec![]))
-        .ok_or_else(|| CoreError::Project("runtime bodies: no GameRuntime type".to_string()))?;
-    for kind in [CmpKind::Eq, CmpKind::Ne] {
-        module.attach_runtime_body(
-            epsilon_difference_comparison_name(kind),
-            &[rt_ty.clone(), Type::Float(64), Type::Float(64)],
-            Type::Bool,
-            |b| {
-                let rt = b.param(0);
-                let a = b.param(1);
-                let bv = b.param(2);
-                let eps = b.try_call_named("math_get_epsilon", &[rt], Type::Float(64))?;
-                let diff = b.sub(a, bv)?;
-                let abs = b.try_call_named("abs_f64", &[diff], Type::Float(64))?;
-                let result = if kind == CmpKind::Eq {
-                    b.cmp(CmpKind::Le, abs, eps)
-                } else {
-                    b.cmp(CmpKind::Gt, abs, eps)
-                };
-                b.ret(Some(result));
-                Ok(())
-            },
-        )?;
-    }
-    Ok(())
-}
-
-/// The runtime function name of the difference-based equality comparison of
-/// the bytecode 15 and 16 runners; only `==` and `!=` differ from
-/// [`epsilon_comparison_name`].
-pub(crate) fn epsilon_difference_comparison_name(kind: CmpKind) -> &'static str {
-    match kind {
-        CmpKind::Eq => "eps_eq_diff_f64",
-        CmpKind::Ne => "eps_ne_diff_f64",
-        _ => unreachable!("only == and != have a difference-based form"),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Real conversions of the VM runners
 //
 // `real_to_int32_f64(x) -> Float64`: `Conv` Double to Int32. A value whose
@@ -1289,15 +1221,6 @@ pub(crate) fn epsilon_difference_comparison_name(kind: CmpKind) -> &'static str 
 // bits (`tol.conv.d.l` and `tol.conv.v.l` rows: 1e19, -1e19, 2^63, -2^63,
 // 1e300, NaN, inf, -inf give -9223372036854775808; 1.5, -1.5, 0.99,
 // 4294967296.5 give 1, -1, 0, 4294967296).
-//
-// `real_to_string_crt2_f64(x) -> String` and `real_to_string_crt3_f64(x)`:
-// `Conv` Double to String, C `%g` with six significant digits
-// (`tostr.conv.d.s` and `tostr.conv.v.s` rows). The bytecode 15 runner
-// (Windows) writes the exponent with three digits (`3e+009`) and spells NaN
-// and infinity `1.#QNAN` and `1.#INF`: `crt3`. The bytecode 16 and 17 runners
-// write two digits (`3e+09`), `nan` and `inf`: `crt2`. The spelling of a
-// negative infinity (`-1.#INF`, `-inf`) was not probed: it is the sign in front
-// of the spelling of the infinity (TODO.md).
 // ---------------------------------------------------------------------------
 
 fn attach_real_conversions(module: &mut Module) -> Result<(), CoreError> {
@@ -1345,11 +1268,42 @@ fn attach_real_conversions(module: &mut Module) -> Result<(), CoreError> {
             Ok(())
         },
     )?;
-    for (name, exponent_digits, nan, inf) in [
-        ("real_to_string_crt2_f64", 2, "nan", "inf"),
-        ("real_to_string_crt3_f64", 3, "1.#QNAN", "1.#INF"),
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Conversions between numbers and strings that follow the C library of the
+// runner. Each is emitted once, as a shared runtime function that the
+// translated code calls (`attach_shared_runtime_body`), because the C library
+// conversions are long.
+//
+// `real_to_string_{old_windows,c99}_f64(x) -> String`: `Conv` Double to String,
+// C `%g` with six significant digits (`tostr.conv.d.s`, `tostrx.conv.d.s` and
+// `tostrt.conv.d.s` rows):
+// - `old_windows` is the Windows bytecode 15 runner: the 17-digit expansion
+//   rounded half up, three-digit exponents (`3e+009`), `1.#QNAN`, `1.#INF`,
+//   `-1.#INF`.
+// - `c99` is the Linux bytecode 15 and 16 runners (glibc) and the Windows
+//   bytecode 17 runners (universal C runtime): the exact value rounded to even,
+//   two-digit exponents, `nan`, `inf`, `-inf`.
+// The runners print the sign of a NaN (`-1.#IND`, `-nan`, `-nan(ind)` for the x86
+// default NaN, which `0/0` produces); the IR does not carry it, so the translation
+// calls these only for an operand that cannot be a NaN.
+//
+// `string_to_real_{old_windows,c99}_f64(s) -> Float64`: `Conv` String to Double,
+// C `strtod` (`convs.conv.s.d` and `convsx.conv.s.d` rows), decimal with a `d`
+// exponent on Windows, the C99 grammar on Linux.
+//
+// `string_to_int_f64(s) -> Float64`: `Conv` String to Int32, C `atoi` clamped to
+// 32 bits (`convsx.conv.s.i` rows, all four runners).
+// ---------------------------------------------------------------------------
+
+fn attach_c_library_conversions(module: &mut Module) -> Result<(), CoreError> {
+    for (name, exponent_digits, rounding, nan, inf) in [
+        ("real_to_string_c99_f64", 2, 0, "nan", "inf"),
+        ("real_to_string_old_windows_f64", 3, 1, "1.#QNAN", "1.#INF"),
     ] {
-        module.attach_runtime_body(name, &[Type::Float(64)], Type::String, |b| {
+        module.attach_shared_runtime_body(name, &[Type::Float(64)], Type::String, |b| {
             let x = b.param(0);
             // Only a NaN differs from itself, and `x - x` is 0 exactly for a
             // finite `x` (an infinity gives a NaN).
@@ -1361,8 +1315,12 @@ fn attach_real_conversions(module: &mut Module) -> Result<(), CoreError> {
             let positive = b.cmp(CmpKind::Gt, x, zero);
             let precision = b.const_int(6);
             let digits = b.const_int(exponent_digits);
-            let formatted =
-                b.try_call_named("format_g_f64", &[x, precision, digits], Type::String)?;
+            let rounding = b.const_int(rounding);
+            let formatted = b.try_call_named(
+                "format_g_f64",
+                &[x, precision, digits, rounding],
+                Type::String,
+            )?;
             let positive_inf = b.const_string(inf);
             let negative_inf = b.const_string(format!("-{inf}"));
             let infinity = b.select(positive, positive_inf, negative_inf, Type::String);
@@ -1373,6 +1331,30 @@ fn attach_real_conversions(module: &mut Module) -> Result<(), CoreError> {
             Ok(())
         })?;
     }
+    for (name, msvc) in [
+        ("string_to_real_c99_f64", false),
+        ("string_to_real_old_windows_f64", true),
+    ] {
+        module.attach_shared_runtime_body(name, &[Type::String], Type::Float(64), |b| {
+            let s = b.param(0);
+            let msvc = b.const_bool(msvc);
+            let parsed = b.try_call_named("strtod_f64", &[s, msvc], Type::Float(64))?;
+            b.ret(Some(parsed));
+            Ok(())
+        })?;
+    }
+    module.attach_shared_runtime_body(
+        "string_to_int_f64",
+        &[Type::String],
+        Type::Float(64),
+        |b| {
+            let s = b.param(0);
+            let parsed = b.try_call_named("atoi_i32", &[s], Type::Int(32))?;
+            let real = b.coerce(parsed, Type::Float(64));
+            b.ret(Some(real));
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
