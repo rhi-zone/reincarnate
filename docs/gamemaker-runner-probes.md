@@ -204,10 +204,8 @@ on Linux and on the bytecode 17 Windows runners). It is not the two-decimal outp
 |---|---|---|---|---|
 | `-5 >> 1` | `shr.l.l`, `shr.v.v` | `-3` | `-3` | `-3` |
 | `5 >> 1`, `-8 >> 1`, `-1 >> 63` | `shr.l.l` | `2`, `-4`, `-1` | same | same |
-| `-5 >> 64` | `shr.l.l` | `-1` | `-5` | `-5` |
 | `-5 >> 1` | `shr.i.i` | `-3` | `-3` | `-3` |
 | `1 << 40`, `1 << 63` | `shl.l.l` | `1099511627776`, `-9223372036854775808` | same | same |
-| `1 << 64`, `1 << 65` | `shl.l.l` | `0`, `0` | `1`, `2` | `1`, `2` |
 | `1 << 40`, `1 << 31` | `shl.i.i` | `256`, `-2147483648` (count taken mod 32) | same | same |
 | `1e19`, `-1e19`, `2^63`, `-2^63`, `1e300`, NaN, `inf`, `-inf` | `conv.d.l`, `conv.v.l` | `-9223372036854775808` | same | same |
 | `1.5`, `-1.5`, `0.99`, `4294967296.5` | `conv.d.l` | `1`, `-1`, `0`, `4294967296` | same | same |
@@ -221,22 +219,51 @@ on Linux and on the bytecode 17 Windows runners). It is not the two-decimal outp
 print routine, the value is the same double.) `conv.d.b` is false for 0.5 and for negative
 values: a Real is true above 0.5.
 
+#### Shift counts (`shl.l.l`, `shr.l.l`, 28 counts each; `shiftc` rows in the results)
+
+Left operand `1` for `<<` and `-8` for `>>`. Counts 31, 32, 33 and 63 agree everywhere
+(`1 << 63` is `-9223372036854775808`). Counts of 64 and above and negative counts:
+
+| count | `1 << n`, bytecode 15 | `1 << n`, bytecode 16 and 17 (all five) | `-8 >> n`, bytecode 15 | `-8 >> n`, bytecode 16 and 17 |
+|---|---|---|---|---|
+| 64 | `0` | `1` | `-1` | `-8` |
+| 65 | `0` | `2` | `-1` | `-4` |
+| 127 | `0` | `-9223372036854775808` | `-1` | `-1` |
+| 128 | `0` | `1` | `-1` | `-8` |
+| 129 | `0` | `2` | `-1` | `-4` |
+| -1 | `0` | `-9223372036854775808` | `-1` | `-1` |
+| -2 | `0` | `4611686018427387904` | `-1` | `-1` |
+| -63 | `0` | `2` | `-1` | `-4` |
+| -64 | `0` | `1` | `-1` | `-8` |
+| -65 | `0` | `-9223372036854775808` | `-1` | `-1` |
+
+Bytecode 16 and 17: the count is taken modulo 64 (`n & 63`), negative counts included. Bytecode 15: any
+count of 64 or more, or any negative count, gives `0` for `<<` and the sign fill (`-1`) for `>>`. The
+`v.v` (Variable) forms are in the results. Counts of 2^31 and above were not tried.
+
 ### `Push` with data type Float or Boolean
 
-The probe is `pushi.e 1001; pushi.e 1000; push.<type> W1; pushi.e 222` followed by five
-`conv.i.v; show_debug_message; popz` (`W1` is the encoding of `pushi.e 111`, `0x840F006F`; the file
-is built with a `push.i` whose type nibble is rewritten after writing, because the typed API
-refuses the push). The five Int32 pops, top first:
+`pushi.e 1001; pushi.e 1000; push.<type> W1; pushi.e 222`, then pops (`W1` is the word of
+`pushi.e 111`, `0x840F006F`; the next word, `0x840F00DE`, is `pushi.e 222`). The push is written
+with `datawin`'s encoder (`Operand::Word`). Pops are Int32 (`i`), Int64 (`l`, `conv.l.v`) or Double
+(`d`), top first; the id is `push.<f|b>.pop.<types>`. Identical on all six runners, except that the
+word below the sentinels (not part of the push) differs, so it is left out:
 
-| type | bytecode 15, 16, 17 (all six runners) |
-|---|---|
-| Boolean | `222`, `-2079391633` (= `W1`), `1000`, `1001`, then a value below the stack |
-| Float | `222`, `-2079391633` (= `W1`), `-2079391522` (= `pushi.e 222`'s word), `1000`, `1001` |
+| probe | Float | Boolean |
+|---|---|---|
+| `pop.iiiii` | `222`, `-2079391633` (`W1`), `-2079391522` (`0x840F00DE`), `1000`, `1001` | `222`, `-2079391633` (`W1`), `1000`, `1001`, (below the sentinels) |
+| `pop.ilii` | `222`, `-8930918580354088849` (= `0x840F00DE840F006F`, low word `W1`), `1000`, `1001` | `222`, `4297182871663` (= `1000 << 32 | W1`), `1001`, (below) |
+| `pop.iili` | `222`, `-2079391633`, `4297182871774` (= `0x3E8840F00DE`: `0x840F00DE` and `1000`), `1001` | `222`, `-2079391633`, `4299262264296` (= `1001 << 32 | 1000`), (below) |
+| `pop.idii` | `222`, `-0.00` (the double `-3.98e-289` of those 8 bytes), `1000`, `1001` | `222`, `0.00`, `1001`, (below) |
 
-`222` on top means the instruction after `W1` ran: a push of either type **consumes exactly one
-operand word (4 bytes)**, as an Int32 push does, on all six runners. A Boolean leaves one 4-byte
-slot holding `W1`. A Float leaves two words, `W1` and the word after it; *inferred*: the runner
-copies 8 bytes (a Double-sized slot) from the instruction stream but advances by 4.
+Observed: the instruction after the operand word ran (`222` is on top), so a Float or Boolean push
+**advances the instruction pointer by exactly one 4-byte operand word**, as an Int32 push does. A
+Boolean push leaves **4 bytes**, the operand word raw (an Int64 pop takes it and `1000`). A Float push
+leaves **8 bytes**: the operand word and the 4 bytes after it, copied raw (not converted from a
+32-bit float: the Int64 pop returns the two words unchanged); a Double pop takes exactly those 8 bytes
+and `1000`, `1001` are intact below them. The stack grows downward (the lower word is popped first).
+The 8 bytes are read past the instruction's end, so a Float push is not a self-contained
+instruction; no compiler output holds one. `datawin` now reads and writes both with one word.
 
 ## What this settles or contradicts in TODO.md and the translation
 
@@ -271,17 +298,27 @@ because a source does not establish them" and the rules marked as translated fro
   platform-dependent exponent and NaN spelling. A Bool converts to `true`/`false` when typed and to `1`/`0`
   through Variable.
 - **`Shr` of a negative Int64.** `-5 >> 1` is `-3` on all six runners: HTML5's `-2` is
-  contradicted; Underanalyzer's C# and `Long.shiftRight` are confirmed. The count: the Shl rule
-  "count >= 64 gives 0" (HTML5 `yyfbitshiftleft`, Underanalyzer) holds only on the bytecode 15 runner; the 16 and 17
-  runners mask the count to 6 bits (`1 << 64` is `1`).
+  contradicted; Underanalyzer's C# and `Long.shiftRight` are confirmed.
+- **`Shl` count (`emit_gml_bitwise_int64`, commit `5e9f61f8`).** The translation gives 0 for a count
+  in [64, 2^31) (HTML5 `yyfbitshiftleft`, Underanalyzer's folding) and masks every other count to 6
+  bits through `shl_i64`. **Contradicted on bytecode 16 and 17**: all five runners take every count
+  modulo 64 (`1 << 64` is `1`, `1 << 65` is `2`, `1 << 128` is `1`, `1 << -1` is `1 << 63`).
+  **Also contradicted on bytecode 15**, for a negative count: that runner gives `0`, where the
+  translation masks it (`1 << -1` would be `-9223372036854775808`). Only the bytecode 15 runner
+  agrees with the translation, and only for counts from 64 up to 2^31. The `shl_i64` builtin
+  itself (mask the count to 6 bits, `lower.rs`, `const_fold.rs`) is exactly the bytecode 16 and 17
+  behaviour. The same masking holds for `>>` on those runners (`-8 >> 64` is `-8`); on bytecode 15 a
+  count of 64 or more or a negative one fills with the sign.
 - **Real to Int32.** The translated rule (ToInt32, modular) is **contradicted**: every out-of-range
   value, NaN and infinity gives `-2147483648`; in range it truncates toward zero.
 - **Real to Int64.** HTML5's saturation and NaN-is-0 are **contradicted**: every out-of-range value,
   NaN and both infinities give `-9223372036854775808`; in range it truncates toward zero.
-- **`Push` Float/Boolean.** One 4-byte operand word on all six runners, which settles UndertaleModTool's
-  contradiction in favour of `CalculateInstructionSize`'s size for Boolean; for Float the runner also
-  pushes a second word (*inferred* 8-byte slot). Not tested: pushes with bits outside the low nibble of
-  the third byte.
+- **`Push` Float/Boolean.** Observed on all six runners (stack contents, not inferred): the
+  instruction pointer advances by one 4-byte operand word; a Boolean leaves a 4-byte slot with that
+  word, a Float leaves an 8-byte slot with that word and the 4 bytes after it. This settles
+  UndertaleModTool's contradiction in favour of `CalculateInstructionSize` (one operand word) and
+  `datawin` `decode`/`encode` and the CODE scan no longer refuse these two types (`Operand::Word`).
+  Not tested: pushes with bits outside the low nibble of the third byte (still refused).
 
 Bytecode 16 is one runner (Undertale, Linux build, 32-bit); its differences from the Windows
 bytecode 15 runner (`"0x10"`, shift count, number formatting) cannot be separated into "bytecode 16"

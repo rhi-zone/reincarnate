@@ -1,6 +1,4 @@
 bc17-2024.4	hello	push.d 42.0, printed	42 | number
-bc17-2024.4	push.f	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; five Int32 pops	222 | -2079391633 | -2079391522 | 1000 | 1001
-bc17-2024.4	push.b	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; five Int32 pops	222 | -2079391633 | 1000 | 1001 | -1430532899
 bc17-2024.4	hello	push.d 42.0, printed	42 | number
 bc17-2024.4	rem.rem.d.d 7.0 0.5	7.0 rem 0.5 as rem.d.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
 bc17-2024.4	rem.rem.v.v 7.0 0.5	7.0 rem 0.5 as rem.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
@@ -437,3 +435,67 @@ bc17-2024.4	other.conv.d.b 0.0	0.0 as conv.d.b	0 | bool
 bc17-2024.4	other.conv.v.b 0.0	0.0 as conv.v.b	0 | bool
 bc17-2024.4	other.conv.d.b -1.0	-1.0 as conv.d.b	0 | bool
 bc17-2024.4	other.conv.v.b -1.0	-1.0 as conv.v.b	0 | bool
+bc17-2024.4	push.f.pop.iiiii	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int32, Int32, Int32, Int32]	222 | -2079391633 | -2079391522 | 1000 | 1001
+bc17-2024.4	push.f.pop.ilii	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int64, Int32, Int32]	222 | -8930918580354088849 | 1000 | 1001
+bc17-2024.4	push.f.pop.iili	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int32, Int64, Int32]	222 | -2079391633 | 4297182871774 | 1001
+bc17-2024.4	push.f.pop.idii	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Double, Int32, Int32]	222 | -0.00 | 1000 | 1001
+bc17-2024.4	push.b.pop.iiiii	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int32, Int32, Int32, Int32]	222 | -2079391633 | 1000 | 1001 | -1430532899
+bc17-2024.4	push.b.pop.ilii	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int64, Int32, Int32]	222 | 4297182871663 | 1001 | -1430532899
+bc17-2024.4	push.b.pop.iili	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Int32, Int64, Int32]	222 | -2079391633 | 4299262264296 | -1430532899
+bc17-2024.4	push.b.pop.idii	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; then pops of types [Int32, Double, Int32, Int32]	222 | 0.00 | 1001 | -1430532899
+bc17-2024.4	shiftc.shl.l.l 1L 31L	1L shl 31L as shl.l.l	2147483648 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 31L	1L shl 31L as shl.v.v	2147483648 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 32L	1L shl 32L as shl.l.l	4294967296 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 32L	1L shl 32L as shl.v.v	4294967296 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 33L	1L shl 33L as shl.l.l	8589934592 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 33L	1L shl 33L as shl.v.v	8589934592 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 63L	1L shl 63L as shl.l.l	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 63L	1L shl 63L as shl.v.v	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 64L	1L shl 64L as shl.l.l	1 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 64L	1L shl 64L as shl.v.v	1 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 65L	1L shl 65L as shl.l.l	2 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 65L	1L shl 65L as shl.v.v	2 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 127L	1L shl 127L as shl.l.l	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 127L	1L shl 127L as shl.v.v	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 128L	1L shl 128L as shl.l.l	1 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 128L	1L shl 128L as shl.v.v	1 | int64
+bc17-2024.4	shiftc.shl.l.l 1L 129L	1L shl 129L as shl.l.l	2 | int64
+bc17-2024.4	shiftc.shl.v.v 1L 129L	1L shl 129L as shl.v.v	2 | int64
+bc17-2024.4	shiftc.shl.l.l 1L -1L	1L shl -1L as shl.l.l	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.v.v 1L -1L	1L shl -1L as shl.v.v	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.l.l 1L -2L	1L shl -2L as shl.l.l	4611686018427387904 | int64
+bc17-2024.4	shiftc.shl.v.v 1L -2L	1L shl -2L as shl.v.v	4611686018427387904 | int64
+bc17-2024.4	shiftc.shl.l.l 1L -63L	1L shl -63L as shl.l.l	2 | int64
+bc17-2024.4	shiftc.shl.v.v 1L -63L	1L shl -63L as shl.v.v	2 | int64
+bc17-2024.4	shiftc.shl.l.l 1L -64L	1L shl -64L as shl.l.l	1 | int64
+bc17-2024.4	shiftc.shl.v.v 1L -64L	1L shl -64L as shl.v.v	1 | int64
+bc17-2024.4	shiftc.shl.l.l 1L -65L	1L shl -65L as shl.l.l	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shl.v.v 1L -65L	1L shl -65L as shl.v.v	-9223372036854775808 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 31L	-8L shr 31L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 31L	-8L shr 31L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 32L	-8L shr 32L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 32L	-8L shr 32L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 33L	-8L shr 33L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 33L	-8L shr 33L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 63L	-8L shr 63L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 63L	-8L shr 63L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 64L	-8L shr 64L as shr.l.l	-8 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 64L	-8L shr 64L as shr.v.v	-8 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 65L	-8L shr 65L as shr.l.l	-4 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 65L	-8L shr 65L as shr.v.v	-4 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 127L	-8L shr 127L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 127L	-8L shr 127L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 128L	-8L shr 128L as shr.l.l	-8 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 128L	-8L shr 128L as shr.v.v	-8 | int64
+bc17-2024.4	shiftc.shr.l.l -8L 129L	-8L shr 129L as shr.l.l	-4 | int64
+bc17-2024.4	shiftc.shr.v.v -8L 129L	-8L shr 129L as shr.v.v	-4 | int64
+bc17-2024.4	shiftc.shr.l.l -8L -1L	-8L shr -1L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L -1L	-8L shr -1L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L -2L	-8L shr -2L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L -2L	-8L shr -2L as shr.v.v	-1 | int64
+bc17-2024.4	shiftc.shr.l.l -8L -63L	-8L shr -63L as shr.l.l	-4 | int64
+bc17-2024.4	shiftc.shr.v.v -8L -63L	-8L shr -63L as shr.v.v	-4 | int64
+bc17-2024.4	shiftc.shr.l.l -8L -64L	-8L shr -64L as shr.l.l	-8 | int64
+bc17-2024.4	shiftc.shr.v.v -8L -64L	-8L shr -64L as shr.v.v	-8 | int64
+bc17-2024.4	shiftc.shr.l.l -8L -65L	-8L shr -65L as shr.l.l	-1 | int64
+bc17-2024.4	shiftc.shr.v.v -8L -65L	-8L shr -65L as shr.v.v	-1 | int64
