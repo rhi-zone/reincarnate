@@ -895,13 +895,13 @@ fn more_opcodes_round_trip() {
     assert_bytecode_round_trip(dw.code().unwrap(), 0);
 }
 
-/// `Push.Float` and `Push.Bool` are refused by `decode` and `encode`: UndertaleModTool's
-/// reader reads no operand for them (UndertaleCode.cs:742-770) while its
-/// `CalculateInstructionSize` counts two words (UndertaleCode.cs:1165-1185), so their size
-/// is unestablished and neither is picked (TODO.md). So is a type nibble that is no data
-/// type (`Raw`), for the same reason.
+/// `Push.Float` and `Push.Bool` take one 4-byte operand word on every runner measured
+/// (`docs/gamemaker-runner-probes.md`: bytecode 15, 16 and 17 at 2023.11, 2024.4, 2024.11 and
+/// 2024.13), as UndertaleModTool's `CalculateInstructionSize` counts (UndertaleCode.cs:1165-1185)
+/// and unlike its reader and writer, which handle no operand (:742-770, :549-599). `decode`
+/// and `encode` read and write the word as `Operand::Word`, bit for bit.
 #[test]
-fn push_float_and_bool_are_refused() {
+fn push_float_and_bool_take_one_word() {
     for (opcode, type1) in [
         (Opcode::Push, DataType::Float),
         (Opcode::Push, DataType::Bool),
@@ -910,10 +910,45 @@ fn push_float_and_bool_are_refused() {
         (Opcode::PushBltn, DataType::Float),
         (Opcode::PushI, DataType::Bool),
         (Opcode::PushI, DataType::Float),
+    ] {
+        for word in [0u32, 0x3F80_0000, 0xFFFF_FFFF, 0x7FC0_0001, 0x840F_006F] {
+            let inst = Instruction {
+                offset: 0,
+                opcode,
+                type1,
+                type2: DataType::Double,
+                operand: Operand::Word(word),
+            };
+            let bytes = encode::encode(&[inst]).unwrap();
+            assert_eq!(bytes.len(), 8, "{opcode:?}.{type1:?}");
+            assert_eq!(bytes[4..], word.to_le_bytes());
+            let back = decode::decode(&bytes).unwrap();
+            assert_eq!(back.len(), 1);
+            assert!(matches!(back[0].operand, Operand::Word(w) if w == word));
+            assert_eq!(encode::encode(&back).unwrap(), bytes);
+        }
+        // Any other operand is not the word the type selects.
+        for operand in [Operand::Double(2.5), Operand::Int16(1), Operand::None] {
+            let inst = Instruction {
+                offset: 0,
+                opcode,
+                type1,
+                type2: DataType::Double,
+                operand,
+            };
+            assert!(encode::encode(&[inst]).is_err(), "{opcode:?}.{type1:?}");
+        }
+    }
+}
+
+/// A type nibble that is no data type (`Raw`) has no size from any source or measurement and
+/// is refused by `decode` and `encode`.
+#[test]
+fn push_of_a_nibble_that_is_no_type_is_refused() {
+    for (opcode, type1) in [
         (Opcode::PushI, DataType::Raw(0x7)),
         (Opcode::Push, DataType::Raw(0xE)),
     ] {
-        // Encode refuses whatever the operand is, including none.
         for operand in [Operand::Double(2.5), Operand::Int16(1), Operand::None] {
             let inst = Instruction {
                 offset: 0,
@@ -928,7 +963,6 @@ fn push_float_and_bool_are_refused() {
                 "{opcode:?}.{type1:?}: {err}"
             );
         }
-        // Decode refuses a word of that opcode and type, and says where.
         let word = ((opcode as u32) << 24) | ((type1.as_u8() as u32) << 16);
         let mut bytes = word.to_le_bytes().to_vec();
         bytes.extend_from_slice(&0u32.to_le_bytes());

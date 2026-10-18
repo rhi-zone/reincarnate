@@ -660,8 +660,8 @@ fn probes_build() {
         let v = (r.version)();
         let bytes = build(v, &disputed_cases());
         assert!(bytes.len() > 1000);
-        push_probe(v, DataType::Float);
-        push_probe(v, DataType::Bool);
+        push_probe(v, DataType::Float, &[DataType::Int32]);
+        push_probe(v, DataType::Bool, &[DataType::Int32]);
     }
 }
 
@@ -707,14 +707,24 @@ fn runner_push_operand_size() {
     for s in stage_runners("runner_push_operand_size") {
         let v = (s.runner.version)();
         let mut rows = Vec::new();
-        for ty in [DataType::Float, DataType::Bool] {
-            let name = format!("push.{}", if ty == DataType::Float { "f" } else { "b" });
-            let bytes = push_probe(v, ty);
+        let (i, l, d) = (DataType::Int32, DataType::Int64, DataType::Double);
+        let pop_sets: [&[DataType]; 4] = [
+            &[i, i, i, i, i],
+            &[i, l, i, i],
+            &[i, i, l, i],
+            &[i, d, i, i],
+        ];
+        for (ty, pops) in [DataType::Float, DataType::Bool]
+            .into_iter()
+            .flat_map(|ty| pop_sets.iter().map(move |p| (ty, *p)))
+        {
+            let name = push_probe_id(ty, pops);
+            let bytes = push_probe(v, ty, pops);
             let run = run_once(&s, &bytes, false);
             let case = Case {
                 id: name.clone(),
                 what: format!(
-                    "`push.i` word rewritten to data type {ty:?}, followed by {W1:#010x}, `pushi.e 222`; five Int32 pops"
+                    "`push.i` word rewritten to data type {ty:?}, followed by {W1:#010x}, `pushi.e 222`; then pops of types {pops:?}"
                 ),
                 code: Vec::new(),
                 result: ty,

@@ -854,6 +854,8 @@ fn convert_old_kind(kind: u8) -> u8 {
 }
 
 const TYPE_DOUBLE: u8 = 0;
+const TYPE_FLOAT: u8 = 1;
+const TYPE_BOOL: u8 = 4;
 pub(crate) const TYPE_INT32: u8 = 2;
 const TYPE_INT64: u8 = 3;
 pub(crate) const TYPE_VARIABLE: u8 = 5;
@@ -914,7 +916,7 @@ pub(crate) fn read_instruction(
         }
         Format::Push => {
             // Like `bytecode::decode` and `encode`, refuse every push on whose operand size
-            // UMT's reader and its writer and size disagree (Float, Boolean, an unknown
+            // UMT's reader and its writer and size disagree (an unknown
             // nibble, bits outside the low nibble) instead of silently following the reader.
             let opcode = Opcode::from_u8(kind)
                 .ok_or_else(|| parse_err(format!("push opcode {kind:#04x} is unknown")))?;
@@ -927,7 +929,7 @@ pub(crate) fn read_instruction(
             )?;
             match typed(b2) {
                 TYPE_DOUBLE | TYPE_INT64 => end += 8,
-                TYPE_INT32 | TYPE_VARIABLE | TYPE_STRING => end += 4,
+                TYPE_INT32 | TYPE_VARIABLE | TYPE_STRING | TYPE_FLOAT | TYPE_BOOL => end += 4,
                 _ => {}
             }
         }

@@ -51,19 +51,20 @@ pub(crate) fn push_high_nibble_conflict(
     None
 }
 
-/// Refuse a push whose data type has no operand size on which UndertaleModTool (commit
-/// f43e12c445c37d50dc6244caa12ccab232983f3f) agrees with itself: Float, Boolean, and a
-/// nibble that is no data type at all.
+/// Refuse a push whose data type is a nibble that is no data type at all.
 ///
 /// UndertaleModTool treats all five push opcodes (`Push`, `PushLoc`, `PushGlb`,
 /// `PushBltn`, `PushI`) as one `PushInstruction` (`UndertaleCode.cs:105-107`), so the same
 /// table applies to each. For Double, Int32, Int64, Variable, String and Int16 its reader
 /// (`:742-770`, cases at :750-766), its writer (`:549-599`, cases at :562-596) and
 /// `CalculateInstructionSize` (`:1165-1185`) agree: 8, 4, 8, 4, 4 and 0 operand bytes.
-/// For any other type the reader has no case and reads no operand, and the writer has no
-/// case and writes none, while `CalculateInstructionSize` counts two words for it
-/// (`Type1 != DataType.Int16` at :1177-1180). No local corpus holds one, and no real-runner
-/// evidence settles it, so neither size is picked. See TODO.md.
+/// For Float and Boolean the reader reads no operand and the writer writes none while
+/// `CalculateInstructionSize` counts one operand word (`Type1 != DataType.Int16` at
+/// :1177-1180). Real runners settle it for these two: all six local runners (bytecode 15, 16
+/// and 17 at 2023.11, 2024.4, 2024.11 and 2024.13) advance by one 4-byte operand word after a
+/// Float or Boolean push (`docs/gamemaker-runner-probes.md`), so they are read and written
+/// with one word ([`Operand::Word`]), as `CalculateInstructionSize` has it. For any other
+/// nibble no source or runner measurement gives a size, so it is refused.
 ///
 /// The same holds for a push whose third byte has bits outside its low nibble (`type2 != 0`)
 /// unless the low nibble is Int16. UndertaleModTool's reader types a push by the whole third
@@ -84,8 +85,6 @@ pub(crate) fn push_without_agreed_size(
         return Some(err);
     }
     let type_name = match type1 {
-        DataType::Float => "Float".to_string(),
-        DataType::Bool => "Boolean".to_string(),
         DataType::Raw(v) => format!("type nibble {v:#x}"),
         _ => return None,
     };

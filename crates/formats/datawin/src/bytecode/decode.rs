@@ -30,6 +30,12 @@ pub enum Operand {
     Int64(i64),
     /// 64-bit float value.
     Double(f64),
+    /// The one 4-byte operand word of a push of data type Float or Boolean, as stored. All six
+    /// local runners advance by exactly this word after such a push; a Boolean push leaves
+    /// the word as a 4-byte stack value and a Float push leaves 8 raw bytes starting at it
+    /// (`docs/gamemaker-runner-probes.md`). Its meaning as a number is not established, so the
+    /// bits are kept as they are.
+    Word(u32),
     /// String reference (index into STRG).
     StringIndex(u32),
     /// Variable reference.
@@ -282,11 +288,13 @@ fn decode_push_operand(
             })
         }
         DataType::Int16 => Ok(Operand::Int16(val16 as i16)),
-        // Float, Boolean and an unknown nibble have no agreed size; `decode` has already
-        // refused them (`refuse_push_without_agreed_size`).
-        DataType::Float | DataType::Bool | DataType::Raw(_) => Err(
-            crate::bytecode::push_without_agreed_size(opcode, type1, type2, "bytecode", None)
-                .expect("the type has no agreed size"),
-        ),
+        // Float and Boolean take one word, as every runner measured does and as
+        // `CalculateInstructionSize` counts (see `bytecode::push_without_agreed_size`).
+        DataType::Float | DataType::Bool => Ok(Operand::Word(read_u32(bytecode, pos)?)),
+        // An unknown nibble has no known size; `decode` has already refused it.
+        DataType::Raw(_) => Err(crate::bytecode::push_without_agreed_size(
+            opcode, type1, type2, "bytecode", None,
+        )
+        .expect("the type has no agreed size")),
     }
 }

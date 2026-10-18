@@ -1013,8 +1013,8 @@ fn v15_vari_func() -> Res<Built> {
 ///   - Pop.Variable                        (variable write)
 ///   - Backward Bf branch                  (negative 23-bit signed offset)
 ///
-/// `Push.Float` and `Push.Bool` are not here: their operand size is unestablished and
-/// `bytecode::decode` and `bytecode::encode` refuse them (`tests/fixture_tests.rs`).
+/// `Push.Float` and `Push.Bool` are not here: no fixture holds one (`tests/fixture_tests.rs`
+/// round-trips them: one operand word, from the runner measurements).
 fn v15_more_opcodes() -> Res<Built> {
     let st = Strings::new(&["", "more_game", "gml_Script_more"]);
     let name = st[2];

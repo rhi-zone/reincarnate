@@ -65,6 +65,8 @@ pub enum I {
     PushS(String),
     /// `pushi.e` (Int16, no operand word)
     PushI16(i16),
+    /// `push.<f|b>` with its one operand word (Float or Boolean data type)
+    PushWord(T, u32),
     /// `conv.<from>.<to>`
     Conv(T, T),
     /// A binary operation: `type1` (the right operand's type), then `type2` (the left's).
@@ -371,6 +373,7 @@ impl Asm {
                     Operand::StringIndex(r.0),
                 );
             }
+            I::PushWord(ty, w) => self.emit(Opcode::Push, *ty, T::Double, Operand::Word(*w)),
             I::PushI16(v) => self.emit(Opcode::PushI, T::Int16, T::Double, Operand::Int16(*v)),
             I::Conv(from, to) => self.emit(Opcode::Conv, *from, *to, Operand::None),
             I::Bin(op, t1, t2) => self.emit(*op, *t1, *t2, Operand::None),
@@ -727,44 +730,45 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
 /// The word `pushi.e 111`, and `pushi.e 222` is the instruction after it.
 pub const W1: u32 = 0x840F_0000 | 111;
 
-/// A probe for how many operand bytes a push of `data_type` (Float or Bool) takes in the runner.
+/// The id of a push probe: the type pushed and the types popped after it.
+pub fn push_probe_id(data_type: T, pops: &[T]) -> String {
+    let pops: String = pops.iter().map(|p| tname(*p)).collect();
+    format!("push.{}.pop.{pops}", tname(data_type))
+}
+
+/// A probe for the stack a push of `data_type` (Float or Bool) leaves in the runner.
 ///
-/// `bytecode::encode` and the writer's chain pass refuse such a push (TODO.md), so the file is
-/// built with a `push.i` (Int32, one operand word) whose operand word is `W1`, and the third
-/// byte of that instruction, the data type, is rewritten in the finished file. The bytes after
-/// it are `pushi.e 222` and the printing calls, so the runner reaches the same call
-/// instructions whatever size it gives the push, and the Int32 values it then prints show
-/// where the stack's contents begin and end:
+/// The push is followed by `pushi.e 222` and the printing calls. If the runner gives the push
+/// a one-word operand, `W1` is consumed by it and `pushi.e 222` runs; otherwise `W1` (which is
+/// the word of `pushi.e 111`) runs as an instruction first. The values it then prints, popped
+/// as the types in `pops` (Int32, Int64 or Double), show how many bytes the push left and what
+/// they are:
 ///
 /// ```text
 /// pushi.e 1001; pushi.e 1000      the sentinels
-/// push.<type> W1                  W1 is `pushi.e 111` when it is not an operand
+/// push.<type> W1
 /// pushi.e 222
-/// (conv.i.v; call show_debug_message; popz) x 5
+/// (conv.<pop>.v; call show_debug_message; popz) for each pop
 /// ```
-///
-/// A push with no operand leaves its own value, then 111 and 222 run as instructions; one with a
-/// 4-byte operand consumes `W1` and leaves 222 above it; one with an 8-byte operand consumes
-/// `W1` and `pushi.e 222`. The five printed values are read from the top.
-pub fn push_probe(version: FormatVersion, data_type: T) -> Vec<u8> {
-    let name = tname(data_type);
-    let mut program = marker(format!("[[push.{name}]]"));
+pub fn push_probe(version: FormatVersion, data_type: T, pops: &[T]) -> Vec<u8> {
+    let name = push_probe_id(data_type, pops);
+    let mut program = marker(format!("[[{name}]]"));
     program.push(I::Call("show_debug_message", 1));
     program.push(I::Popz);
     program.extend([
         I::PushI16(1001),
         I::PushI16(1000),
-        I::PushI32(W1 as i32),
+        I::PushWord(data_type, W1),
         I::PushI16(222),
     ]);
-    for _ in 0..5 {
+    for pop in pops {
         program.extend([
-            I::Conv(T::Int32, T::Variable),
+            I::Conv(*pop, T::Variable),
             I::Call("show_debug_message", 1),
             I::Popz,
         ]);
     }
-    program.extend(marker(format!("[[/push.{name}]]")));
+    program.extend(marker(format!("[[/{name}]]")));
     program.push(I::Call("show_debug_message", 1));
     program.push(I::Popz);
     program.extend(marker("[[END]]".to_owned()));
@@ -773,20 +777,7 @@ pub fn push_probe(version: FormatVersion, data_type: T) -> Vec<u8> {
     program.push(I::Call("game_end", 0));
     program.push(I::Popz);
     program.push(I::Exit);
-    let mut bytes = build_program(version, &program);
-    let pattern: Vec<u8> = [0xC002_0000u32, W1]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let at: Vec<usize> = bytes
-        .windows(pattern.len())
-        .enumerate()
-        .filter(|(_, w)| *w == pattern.as_slice())
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(at.len(), 1, "the placeholder push occurs once");
-    bytes[at[0] + 2] = data_type.as_u8();
-    bytes
+    build_program(version, &program)
 }
 
 // ---------------------------------------------------------------------------
@@ -990,6 +981,17 @@ pub fn disputed_cases() -> Vec<Case> {
         out.extend(both(&|v| {
             vec![bin("shift", op, a.clone(), b.clone(), v, None)]
         }));
+    }
+    // Shift counts around and beyond the word size, and negative ones.
+    for op in [O::Shl, O::Shr] {
+        for n in [
+            31i64, 32, 33, 63, 64, 65, 127, 128, 129, -1, -2, -63, -64, -65,
+        ] {
+            let a = if op == O::Shl { 1 } else { -8 };
+            out.extend(both(&|v| {
+                vec![bin("shiftc", op, V::L(a), V::L(n), v, None)]
+            }));
+        }
     }
     // Real to Int64 and to Int32.
     for d in [

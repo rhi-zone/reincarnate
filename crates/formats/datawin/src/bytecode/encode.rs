@@ -146,6 +146,12 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
         }
 
         // Extended operands: primary word has val16=0, then extra data words
+        Operand::Word(v) => {
+            let word = ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16);
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+
         Operand::Int32(v) => {
             let word = ((opcode as u32) << 24) | ((type2 as u32) << 20) | ((type1 as u32) << 16);
             out.extend_from_slice(&word.to_le_bytes());
@@ -177,7 +183,7 @@ fn encode_instruction(inst: &Instruction, out: &mut Vec<u8>) -> Result<()> {
 /// `PushInstruction` case, UndertaleCode.cs:105-107, 549-599), require the operand its data
 /// type is written with: Double a double, Int32 a 32-bit integer, Int64 a 64-bit integer,
 /// Variable a variable, String a string index, Int16 the inline 16-bit value
-/// (UndertaleCode.cs:562-596). Float, Boolean and an unknown nibble are refused by
+/// (UndertaleCode.cs:562-596). Float and Boolean a single word (`Operand::Word`, the size every runner measured advances by). An unknown nibble is refused by
 /// [`crate::bytecode::refuse_push_without_agreed_size`] before this runs.
 fn check_push_operand(inst: &Instruction) -> Result<()> {
     if !matches!(
@@ -194,6 +200,7 @@ fn check_push_operand(inst: &Instruction) -> Result<()> {
             | (DataType::Variable, Operand::Variable { .. })
             | (DataType::String, Operand::StringIndex(_))
             | (DataType::Int16, Operand::Int16(_))
+            | (DataType::Float | DataType::Bool, Operand::Word(_))
     );
     if ok {
         return Ok(());

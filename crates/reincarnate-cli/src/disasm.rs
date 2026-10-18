@@ -142,6 +142,7 @@ fn format_instruction(
         Operand::None => String::new(),
         Operand::Int16(v) => format!("{v}"),
         Operand::Int32(v) => format!("{v}"),
+        Operand::Word(v) => format!("{v:#010x}"),
         Operand::Int64(v) => format!("{v}"),
         Operand::Double(v) => format!("{v}"),
         Operand::StringIndex(idx) => {

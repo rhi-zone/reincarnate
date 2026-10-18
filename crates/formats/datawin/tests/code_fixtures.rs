@@ -2030,15 +2030,21 @@ fn scan_refuses_pushes_with_high_nibble_bits_unless_int16() {
     }
 }
 
-/// The scan refuses a push of Float, Boolean or a nibble that is no data type, as
-/// `bytecode::decode` does: UndertaleModTool's reader and writer write no operand for them
-/// while `CalculateInstructionSize` counts two words (UndertaleCode.cs:742-770, :549-599,
-/// :1165-1185).
+/// The scan steps over the one operand word of a push of Float or Boolean, as
+/// `bytecode::decode` does (runner measurements, `docs/gamemaker-runner-probes.md`), and refuses a
+/// nibble that is no data type.
 #[test]
-fn scan_refuses_pushes_without_agreed_size() {
+fn scan_handles_float_and_bool_pushes_and_refuses_unknown_nibbles() {
     for kind in [0xC0u32, 0xC1, 0xC2, 0xC3, 0x84] {
-        // Float 1, Boolean 4, and unknown nibbles 7 and 0xE.
-        for low in [1u32, 4, 7, 0xE] {
+        for low in [1u32, 4] {
+            let word = (kind << 24) | (low << 16);
+            // The operand word, then a `ret`, which must be the next instruction.
+            let bytes = words(&[word, 0x1234_5678, 0x9C00_0000]);
+            scan_bytecode(&bytes).unwrap();
+            let decoded = datawin::bytecode::decode::decode(&bytes).unwrap();
+            assert_eq!(decoded.len(), 2, "{kind:#x} {low:x}");
+        }
+        for low in [7u32, 0xE] {
             let word = (kind << 24) | (low << 16);
             let bytes = words(&[word, 0, 0]);
             let err = scan_bytecode(&bytes).unwrap_err().to_string();
@@ -2055,4 +2061,87 @@ fn scan_refuses_pushes_without_agreed_size() {
             assert_eq!(cited(&err), cited(&derr), "{kind:#x} {low:x}");
         }
     }
+}
+
+/// A file holding Float and Boolean pushes parses and serializes to the same bytes, the pushes
+/// keeping their operand word.
+#[test]
+fn float_and_bool_pushes_survive_a_whole_file_round_trip() {
+    use datawin::bytecode::decode::{Instruction, Operand};
+    use datawin::bytecode::opcode::Opcode;
+    use datawin::bytecode::types::DataType;
+    use datawin::chunks::code::{Code, CodeBody, CodeEntry, CodeHeader};
+    use datawin::chunks::gen8::{FunctionClassification, Gen8, InfoFlags};
+    use datawin::chunks::strg::Strg;
+    use datawin::form::Form;
+    use datawin::{Branch, BytecodeVersion, FormatVersion, RuntimeVersion};
+
+    let ins = |offset, opcode, type1, operand| Instruction {
+        offset,
+        opcode,
+        type1,
+        type2: DataType::Double,
+        operand,
+    };
+    let bytes = datawin::bytecode::encode::encode(&[
+        ins(0, Opcode::Push, DataType::Float, Operand::Word(0x3F80_0000)),
+        ins(8, Opcode::Push, DataType::Bool, Operand::Word(1)),
+        ins(16, Opcode::Ret, DataType::Double, Operand::None),
+    ])
+    .unwrap();
+    let version = FormatVersion::new(
+        BytecodeVersion(15),
+        RuntimeVersion::new(1, 0, 0, 1255),
+        Branch::Pre2022,
+    );
+    let mut strg = Strg::new();
+    let name = strg.push("gml_Script_pushes");
+    let mut form = Form::new(version);
+    form.push(Gen8 {
+        is_debug_disabled: false,
+        bytecode_version: version.bytecode,
+        padding: 0,
+        filename: name,
+        config: name,
+        last_obj: 0,
+        last_tile: 0,
+        game_id: 1,
+        guid: [0; 16],
+        name,
+        major: 1,
+        minor: 0,
+        release: 0,
+        build: 1255,
+        default_window_width: 640,
+        default_window_height: 480,
+        info: InfoFlags::empty(),
+        license_crc32: 0,
+        license_md5: [0; 16],
+        timestamp: 0,
+        display_name: name,
+        active_targets: 0,
+        function_classifications: FunctionClassification::empty(),
+        steam_app_id: 0,
+        debugger_port: Some(0),
+        room_order: Vec::new(),
+        gms2: None,
+    });
+    form.push(strg);
+    form.push(Code {
+        entries: Some(vec![CodeEntry {
+            name,
+            header: Some(CodeHeader {
+                locals_count: 0,
+                args_count: 0,
+                weird_local_flag: false,
+                offset: 0,
+            }),
+            body: CodeBody::Root(bytes.clone()),
+        }]),
+    });
+    let file = form.to_bytes().unwrap();
+    let parsed = Form::parse(&file).unwrap();
+    assert_eq!(parsed.to_bytes().unwrap(), file);
+    let code = parsed.get::<Code>().unwrap();
+    assert!(matches!(&code.entries().first().unwrap().body, CodeBody::Root(b) if *b == bytes));
 }
