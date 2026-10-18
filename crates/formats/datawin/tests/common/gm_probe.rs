@@ -90,16 +90,23 @@ pub struct Case {
     pub code: Vec<I>,
     /// The stack type the value is left in.
     pub result: T,
+    /// Also print a Double result as a string (`conv.d.s`), because the runner's own printing of
+    /// a non-whole real keeps two decimals only.
+    pub readback_g: bool,
 }
 
 /// A literal operand of a case.
 #[derive(Clone, Debug)]
 pub enum V {
     D(f64),
+    /// A Double given by its bits, to tell NaNs and zeros apart.
+    DBits(u64),
     /// An Int32 stack value: `pushi.e` if it fits in 16 bits, else `push.i`.
     I(i32),
     L(i64),
     S(&'static str),
+    /// A String stack value built at run time.
+    Str(String),
     /// A Boolean stack value: `pushi.e 0|1`, then `conv.i.b`.
     B(bool),
 }
@@ -107,10 +114,10 @@ pub enum V {
 impl V {
     fn ty(&self) -> T {
         match self {
-            V::D(_) => T::Double,
+            V::D(_) | V::DBits(_) => T::Double,
             V::I(_) => T::Int32,
             V::L(_) => T::Int64,
-            V::S(_) => T::String,
+            V::S(_) | V::Str(_) => T::String,
             V::B(_) => T::Bool,
         }
     }
@@ -119,12 +126,14 @@ impl V {
     fn push(&self, variable: bool) -> Vec<I> {
         let mut out = match self {
             V::D(d) => vec![I::PushD(*d)],
+            V::DBits(b) => vec![I::PushD(f64::from_bits(*b))],
             V::I(i) => match i16::try_from(*i) {
                 Ok(s) => vec![I::PushI16(s)],
                 Err(_) => vec![I::PushI32(*i)],
             },
             V::L(l) => vec![I::PushI64(*l)],
             V::S(s) => vec![I::PushS((*s).to_owned())],
+            V::Str(s) => vec![I::PushS(s.clone())],
             V::B(b) => vec![I::PushI16(i16::from(*b)), I::Conv(T::Int32, T::Bool)],
         };
         if variable {
@@ -136,9 +145,32 @@ impl V {
     fn show(&self) -> String {
         match self {
             V::D(d) => format!("{d:?}"),
+            V::DBits(b) => format!("d{b:#018x}"),
             V::I(i) => format!("{i}i"),
             V::L(l) => format!("{l}L"),
-            V::S(s) => format!("{s:?}"),
+            V::S(s) => format!("\"{}\"", s.escape_default()),
+            V::Str(s) => {
+                // Long strings are shown by their length and ends: the id is a line.
+                if s.chars().count() > 24 {
+                    let head: String = s.chars().take(8).collect();
+                    let tail: String = s
+                        .chars()
+                        .rev()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!(
+                        "\"{}..{}\"({} chars)",
+                        head.escape_default(),
+                        tail.escape_default(),
+                        s.chars().count()
+                    )
+                } else {
+                    format!("\"{}\"", s.escape_default())
+                }
+            }
             V::B(b) => format!("{b}b"),
         }
     }
@@ -195,6 +227,7 @@ pub fn bin(tag: &str, op: Opcode, a: V, b: V, variable: bool, result: Option<T>)
         ),
         code,
         result,
+        readback_g: false,
     }
 }
 
@@ -265,6 +298,7 @@ pub fn cmp(tag: &str, kind: ComparisonKind, a: V, b: V, variable: bool) -> Case 
         ),
         code,
         result: T::Bool,
+        readback_g: false,
     }
 }
 
@@ -279,6 +313,7 @@ pub fn conv(tag: &str, a: V, to: T, variable: bool) -> Case {
         what: format!("{} as conv.{}.{}", a.show(), tname(from), tname(to)),
         code,
         result: to,
+        readback_g: false,
     }
 }
 
@@ -430,6 +465,12 @@ pub fn program_of(version: FormatVersion, cases: &[Case]) -> Vec<I> {
         let mut kind = value;
         kind.extend(kind_report(version));
         out.extend(print(kind));
+        if c.readback_g && c.result == T::Double {
+            let mut g = c.code.clone();
+            g.push(I::Conv(T::Double, T::String));
+            g.push(I::Conv(T::String, T::Variable));
+            out.extend(print(g));
+        }
         out.extend(print(marker(format!("[[/{}]]", c.id))));
     }
     out.extend(print(marker("[[END]]".to_owned())));
@@ -489,7 +530,19 @@ pub fn build(version: FormatVersion, cases: &[Case]) -> Vec<u8> {
 
 /// The probe data file for `version` whose room creation code is `instructions`.
 pub fn build_program(version: FormatVersion, instructions: &[I]) -> Vec<u8> {
-    build_omitting(version, instructions, &[])
+    build_omitting(version, instructions, version_omits(version))
+}
+
+/// Chunks a runner of this version cannot take. The 1.0.0.1757 Linux runner (VA-11 Hall-A,
+/// whose own data file has no LANG) prints `unknown Chunk LANG` and then `Failed to load the
+/// game`.
+fn version_omits(version: FormatVersion) -> &'static [[u8; 4]] {
+    if version.bytecode.0 == 15 && version.runtime.build == 1757 {
+        const LANG: [[u8; 4]; 1] = [*b"LANG"];
+        &LANG
+    } else {
+        &[]
+    }
 }
 
 /// A [`Form`] that leaves out the chunks named in `omit`.
@@ -587,11 +640,16 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
     form.push(Objt {
         objects: Vec::new(),
     });
-    if version.is_gms2() {
+    // The GameMaker 2 chunks, each from the version `datawin` accepts it in.
+    if version.is_at_least(2022, 1, 0, 0) {
         form.push(Feds {
             effects: Vec::new(),
         });
+    }
+    if version.is_at_least(2, 3, 1, 0) {
         form.push(datawin::chunks::acrv::Acrv { curves: Vec::new() });
+    }
+    if version.is_at_least(2, 3, 0, 0) {
         form.push(Seqn {
             sequences: Vec::new(),
             empty_chunk: false,
@@ -631,8 +689,10 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
         })],
     });
     form.push(Dafl);
-    if version.is_gms2() {
+    if version.is_at_least(2022, 2, 0, 0) {
         form.push(Embi { images: Vec::new() });
+    }
+    if version.is_at_least(2023, 2, 0, 0) {
         form.push(Psem {
             emitters: Vec::new(),
         });
@@ -644,7 +704,7 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
         items: Vec::new(),
         padded_to_4: true,
     });
-    if version.is_gms2() {
+    if version.is_at_least(2022, 9, 0, 0) {
         form.push(Tgin { groups: Vec::new() });
     }
     form.push(Code {
@@ -698,7 +758,7 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
             },
         }),
     });
-    if version.is_gms2() {
+    if version.is_at_least(2022, 8, 0, 0) {
         form.push(Feat { flags: Vec::new() });
     }
     form.push(st.strg);
@@ -800,6 +860,7 @@ fn each_result(case: Case, results: &[T]) -> Vec<Case> {
             what: format!("{}; value read as {}", case.what, tname(*r)),
             code: case.code.clone(),
             result: *r,
+            readback_g: false,
         })
         .collect()
 }
@@ -1081,6 +1142,543 @@ pub fn disputed_cases() -> Vec<Case> {
         (V::D(-1.0), T::Bool),
     ] {
         out.extend(both(&|v| vec![conv("other", a.clone(), to, v)]));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Points the translation follows but the first probes did not cover
+// ---------------------------------------------------------------------------
+
+const NEG_NAN: u64 = 0xFFF8_0000_0000_0000;
+
+/// `Rem` dividends across signs and magnitudes; `NaN` and `-NaN` among them.
+fn rem_dividends() -> Vec<V> {
+    let mut v: Vec<V> = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        7.9,
+        -7.9,
+        2147483647.5,
+        -2147483648.5,
+        4294967296.0,
+        4294967297.5,
+        1000000000000000.5,
+        9007199254740991.0,
+        9007199254740992.0,
+        -9007199254740992.0,
+        9007199254740994.0,
+        -9007199254740994.0,
+        18014398509481984.0,
+        1e18,
+        -1e18,
+        9223372036854775808.0,
+        1e19,
+        -1e19,
+        1e300,
+        -1e300,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ]
+    .into_iter()
+    .map(V::D)
+    .collect();
+    v.push(V::DBits(NEG_NAN));
+    v
+}
+
+/// Strings for the Conv-from-String sweep.
+fn conversion_strings() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Plain numbers and signs.
+    for s in [
+        "0", "1", "-1", "+1", "12", "-12", "+12", "007", "-007", "1.5", "-1.5", "+1.5", ".5",
+        "-.5", "+.5", "5.", "-5.", ".", "-.", "+", "-", "++1", "+-1", "-+1", "--1", "+ 1", "- 1",
+        "-0", "-0.0", "0.0", "00012", "1.5.5", "1..5", "1,5", "1_000",
+    ] {
+        out.push(s.to_owned());
+    }
+    // White space of every kind, before and after.
+    for (name, c) in [
+        ("sp", ' '),
+        ("tab", '\t'),
+        ("lf", '\n'),
+        ("vt", '\u{b}'),
+        ("ff", '\u{c}'),
+        ("cr", '\r'),
+        ("nbsp", '\u{a0}'),
+        ("u2000", '\u{2000}'),
+        ("u2003", '\u{2003}'),
+        ("u3000", '\u{3000}'),
+        ("zwsp", '\u{200b}'),
+        ("nel", '\u{85}'),
+        ("bom", '\u{feff}'),
+    ] {
+        let _ = name;
+        out.push(format!("{c}12"));
+        out.push(format!("12{c}"));
+        out.push(format!("{c}{c}-3.5{c}"));
+    }
+    out.push("1 2".to_owned());
+    out.push("  \t\n 7".to_owned());
+    out.push("   ".to_owned());
+    // Exponents.
+    for s in [
+        "1e3",
+        "1E3",
+        "1e+3",
+        "1e-3",
+        "1e0003",
+        "1e",
+        "1e+",
+        "1e-",
+        "1.e3",
+        ".e3",
+        "1e3.5",
+        "1e3e3",
+        "e3",
+        "1e400",
+        "-1e400",
+        "1e-400",
+        "1e308",
+        "1.7976931348623157e308",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1d3",
+        "1f",
+        "1.5f",
+        "1.5l",
+        "0e0",
+        "1e1000000000000",
+    ] {
+        out.push(s.to_owned());
+    }
+    // Radix prefixes.
+    for s in [
+        "0x10",
+        "0X10",
+        "-0x10",
+        "+0x10",
+        "0x",
+        "0xg",
+        "0x1g",
+        "0x1p3",
+        "0x1.8",
+        "0x.8",
+        "0x1.8p1",
+        "0xFFFFFFFF",
+        "0xFFFFFFFFFF",
+        "0xFFFFFFFFFFFFFFFFFF",
+        "0x7FFFFFFF",
+        "0x80000000",
+        "$10",
+        "$FF",
+        "$",
+        "-$FF",
+        "#FF",
+        "&H10",
+        "010",
+        "0o10",
+        "0O10",
+        "09",
+        "0b101",
+        "0B101",
+        "0b",
+        "0b2",
+        "0x 10",
+        " 0x10",
+        "0x10 ",
+    ] {
+        out.push(s.to_owned());
+    }
+    // inf / nan spellings.
+    for s in [
+        "inf",
+        "Inf",
+        "INF",
+        "-inf",
+        "+inf",
+        "infinity",
+        "Infinity",
+        "INFINITY",
+        "-infinity",
+        "infin",
+        "nan",
+        "NaN",
+        "NAN",
+        "-nan",
+        "+nan",
+        "nan(0x1)",
+        "nan()",
+        "1.#INF",
+        "1.#QNAN",
+        "1.#IND",
+        "-1.#INF",
+        "nane",
+        "infx",
+        "i",
+        "n",
+    ] {
+        out.push(s.to_owned());
+    }
+    // Integers around the 32 and 64 bit limits.
+    for s in [
+        "2147483646",
+        "2147483647",
+        "2147483648",
+        "2147483649",
+        "-2147483647",
+        "-2147483648",
+        "-2147483649",
+        "4294967295",
+        "4294967296",
+        "4294967297",
+        "9223372036854775806",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551615",
+        "18446744073709551616",
+        "2147483647.9",
+        "-2147483648.9",
+        "2147483648.5",
+    ] {
+        out.push(s.to_owned());
+    }
+    // Very long digit strings and long fractions.
+    out.push("1".repeat(20));
+    out.push("1".repeat(40));
+    out.push("9".repeat(400));
+    out.push(format!("{}1", "0".repeat(50)));
+    out.push(format!("1{}", "0".repeat(30)));
+    out.push(format!("0.{}1", "0".repeat(50)));
+    out.push(format!("{}.{}", "1".repeat(30), "1".repeat(30)));
+    out.push(format!("{}e-300", "1".repeat(40)));
+    out.push("0.30000000000000004".to_owned());
+    out.push("0.1".to_owned());
+    out.push("123456789012345678".to_owned());
+    out.push("4.9e-324".to_owned());
+    // Text.
+    for s in [
+        "", " ", "abc", "1abc", "abc1", "12abc", "12 abc", "a12", "1a2", "true", "false", "-abc",
+        "one", "\"1\"", "'1'", "(1)", "[1]", "1;", "1:2", "1/2", "1*2", "1+2", "1-2", "--",
+    ] {
+        out.push(s.to_owned());
+    }
+    // Unicode digits and look-alikes.
+    for s in [
+        "\u{661}\u{662}\u{663}",
+        "\u{ff11}\u{ff12}\u{ff13}",
+        "\u{b2}",
+        "\u{bd}",
+        "\u{2460}",
+        "\u{96f}",
+        "\u{e51}",
+        "1\u{661}",
+        "\u{661}1",
+        "\u{2212}5",
+        "\u{ff0b}5",
+        "1\u{ff0e}5",
+        "1\u{66b}5",
+        "\u{6f1}",
+        "\u{1d7d9}",
+        "1\u{301}",
+        "\u{4e00}",
+    ] {
+        out.push(s.to_owned());
+    }
+    out
+}
+
+/// Strings for Conv String to Bool.
+fn bool_strings() -> Vec<String> {
+    let mut out: Vec<String> = [
+        "1",
+        "0",
+        "-1",
+        "2",
+        "10",
+        "0.5",
+        "0.6",
+        "0.51",
+        "0.49",
+        "1.0",
+        "1.5",
+        "0.0",
+        "-0.0",
+        "true",
+        "false",
+        "TRUE",
+        "True",
+        "t",
+        "T",
+        "yes",
+        "no",
+        "y",
+        "a",
+        "abc",
+        "x1",
+        "1x",
+        "  1",
+        "1  ",
+        "true1",
+        "1e5",
+        "1e-5",
+        "0x1",
+        "0x10",
+        ".5",
+        ".51",
+        "+1",
+        "+0.6",
+        "-0.6",
+        "",
+        " ",
+        "nan",
+        "inf",
+        "12abc",
+        "\u{ff11}",
+        "\u{661}",
+        "00001",
+        "0.0000001",
+        "100000000000",
+        "-100",
+        "\"1\"",
+        "on",
+        "off",
+        "null",
+        "undefined",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    out.push("1".repeat(40));
+    out
+}
+
+/// Real values for Conv Double to String.
+fn to_string_values() -> Vec<V> {
+    let mut v: Vec<V> = [
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        -0.0,
+        0.0,
+        f64::NAN,
+        0.5e-5,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        0.125,
+        0.375,
+        100000.5,
+        100001.5,
+        100002.5,
+        100003.5,
+        1234565.0,
+        1234575.0,
+        -1234565.0,
+        999999.5,
+        9999995.0,
+        99999.95,
+        0.00099999950,
+        1e-5,
+        9.999995e-5,
+        9.99999e-5,
+        0.0001,
+        0.00012345649,
+        0.000123456500001,
+        123456.0,
+        1234567.0,
+        1e5,
+        1e6,
+        999999.0,
+        1e100,
+        -1e-100,
+        5e-324,
+        1.7976931348623157e308,
+        9223372036854775808.0,
+        0.1,
+        0.2,
+        0.30000000000000004,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        123456789.0,
+        1e15,
+        1e16,
+        12345.65,
+        1.000005,
+        1.0000005,
+        1.0000015,
+        1.00000250,
+        0.5000005,
+    ]
+    .into_iter()
+    .map(V::D)
+    .collect();
+    v.push(V::DBits(NEG_NAN));
+    v.push(V::DBits(0x7FF8_0000_0000_0001));
+    v.push(V::DBits(0x7FF0_0000_0000_0001));
+    v.push(V::DBits(0xFFF0_0000_0000_0001));
+    v
+}
+
+/// The points the translation follows beyond the first probes: `Rem` dividends, NaN and
+/// infinity comparisons, a wide String conversion sweep, String to Bool and the spelling of
+/// Real to String. Ids start `remx`, `cmpx`, `convsx`, `convbx`, `tostrx`.
+pub fn speculation_cases() -> Vec<Case> {
+    use Opcode as O;
+    let mut out = Vec::new();
+
+    // Rem: dividends against divisors of magnitude at least 1.
+    let divisors_d: Vec<f64> = vec![
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        3.0,
+        7.5,
+        -7.5,
+        10.0,
+        1.9,
+        2147483647.0,
+        2147483648.0,
+        -2147483648.0,
+        4294967296.0,
+        9007199254740992.0,
+        1e18,
+    ];
+    for a in rem_dividends() {
+        for &c in &divisors_d {
+            out.push(bin("remx", O::Rem, a.clone(), V::D(c), false, None));
+        }
+        for c in [1, -1, 3, -7] {
+            out.push(bin("remx", O::Rem, a.clone(), V::I(c), false, None));
+        }
+        for c in [1.0, -1.0, 3.0, 7.5, 4294967296.0] {
+            out.push(bin("remx", O::Rem, a.clone(), V::D(c), true, None));
+        }
+    }
+    for (a, c) in [
+        (V::I(i32::MIN), V::I(-1)),
+        (V::I(i32::MIN), V::I(1)),
+        (V::I(i32::MAX), V::I(-1)),
+        (V::I(-7), V::I(-2)),
+        (V::I(-7), V::D(2.0)),
+        (V::I(i32::MIN), V::D(-1.0)),
+        (V::L(i64::MIN), V::L(-1)),
+        (V::L(i64::MIN), V::L(1)),
+        (V::L(i64::MAX), V::L(-1)),
+        (V::L(-9223372036854775807), V::L(2)),
+        (V::L(7), V::L(-2)),
+        (V::L(i64::MIN), V::I(-1)),
+        (V::I(i32::MIN), V::L(-1)),
+    ] {
+        out.push(bin("remx", O::Rem, a.clone(), c.clone(), false, None));
+        out.push(bin("remx", O::Rem, a, c, true, None));
+    }
+
+    // Comparisons of NaN and infinity.
+    let specials = [
+        V::D(f64::NAN),
+        V::DBits(NEG_NAN),
+        V::D(f64::INFINITY),
+        V::D(f64::NEG_INFINITY),
+        V::D(1.0),
+        V::D(0.0),
+        V::D(-0.0),
+    ];
+    use ComparisonKind as K;
+    let kinds = [
+        K::Equal,
+        K::NotEqual,
+        K::Less,
+        K::LessEqual,
+        K::GreaterEqual,
+        K::Greater,
+    ];
+    for kind in kinds {
+        for a in &specials {
+            for b in &specials {
+                out.push(cmp("cmpx", kind, a.clone(), b.clone(), false));
+                out.push(cmp("cmpx", kind, a.clone(), b.clone(), true));
+            }
+        }
+        for (a, b) in [
+            (V::D(f64::NAN), V::I(1)),
+            (V::I(1), V::D(f64::NAN)),
+            (V::D(f64::INFINITY), V::I(1)),
+            (V::L(1), V::D(f64::INFINITY)),
+            (V::D(f64::NAN), V::L(1)),
+        ] {
+            out.push(cmp("cmpx", kind, a, b, false));
+        }
+    }
+
+    // Conv String to Double and Int32.
+    for (i, s) in conversion_strings().into_iter().enumerate() {
+        for to in [T::Double, T::Int32] {
+            out.push(conv("convsx", V::Str(s.clone()), to, false));
+            if i % 4 == 0 {
+                out.push(conv("convsx", V::Str(s.clone()), to, true));
+            }
+        }
+    }
+    // Conv String to Bool.
+    for s in bool_strings() {
+        out.push(conv("convbx", V::Str(s.clone()), T::Bool, false));
+        out.push(conv("convbx", V::Str(s), T::Bool, true));
+    }
+    // Conv Double to String, values written with a 5 as the seventh significant digit, whose
+    // double is on one side or the other of the decimal tie.
+    for v in tie_values() {
+        out.push(conv("tostrt", v, T::String, false));
+    }
+    // Conv Double to String.
+    for v in to_string_values() {
+        out.push(conv("tostrx", v.clone(), T::String, false));
+        out.push(conv("tostrx", v, T::String, true));
+    }
+    for c in &mut out {
+        if c.id.starts_with("convsx") && c.result == T::Double {
+            c.readback_g = true;
+        }
+    }
+    out
+}
+
+/// Decimal numbers with seven significant digits ending in 5, at several magnitudes and signs:
+/// `d.dddd d5` up to `ddddd.d5` and `0.d..5`, so that rounding to six digits decides a tie in
+/// decimal that the double is slightly above, slightly below or exactly on.
+fn tie_values() -> Vec<V> {
+    let prefixes = [
+        "123456", "123455", "999999", "100000", "654321", "246802", "135791", "500000", "999995",
+        "314159", "271828", "777777",
+    ];
+    let mut out = Vec::new();
+    for p in prefixes {
+        for point in 1..=6usize {
+            let text = format!("{}.{}5", &p[..point], &p[point..]);
+            out.push(V::D(text.parse().expect("a decimal")));
+        }
+        for text in [
+            format!("0.000{p}5"),
+            format!("{p}50"),
+            format!("{p}500"),
+            format!("0.{p}5"),
+        ] {
+            out.push(V::D(text.parse().expect("a decimal")));
+        }
+    }
+    for v in [
+        -12345.65, -0.1234565, -999999.5, 0.15, 0.25, 0.35, 2.675, 1.005,
+    ] {
+        out.push(V::D(v));
     }
     out
 }

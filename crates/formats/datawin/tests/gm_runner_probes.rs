@@ -23,7 +23,10 @@
 //!   runner cannot start without one (wine has no window driver without it); the ignored tests
 //!   print `SKIPPED` and pass when it is not set.
 //! - `GM_PROBE_WORK`: a work directory (default: `gm-probes` under the system temp directory).
-//! - `GM_PROBE_LINUX_RUNNER_DIR`: the directory `scripts/prepare-gm-linux-runner.sh` made.
+//! - `GM_PROBE_LINUX_RUNNERS_DIR`: a directory with one subdirectory per Linux runner id, each
+//!   made by `scripts/prepare-gm-linux-runner.sh`.
+//! - `GM_PROBE_NO_TRACE`: do not repeat a case that stopped the runner under a trace to read its
+//!   dialog (the text is then not recorded).
 //! - `GM_PROBE_RUNNERS`: a comma-separated list of runner ids to use (default: all present).
 //! - `GM_PROBE_CASES`: only the disputed cases whose id contains this text.
 //!
@@ -79,6 +82,22 @@ const RUNNERS: &[Runner] = &[
         extra: &[],
         host: Host::Linux,
         version: || version(16, 1, 0, 0, 1539),
+    },
+    Runner {
+        id: "bc15-linux-1.0.0.1757",
+        corpus: "va11halla",
+        exe: "runner",
+        extra: &[],
+        host: Host::Linux,
+        version: || version(15, 1, 0, 0, 1757),
+    },
+    Runner {
+        id: "bc15-linux-1.0.0.1763",
+        corpus: "",
+        exe: "runner",
+        extra: &[],
+        host: Host::Linux,
+        version: || version(15, 1, 0, 0, 1763),
     },
     Runner {
         id: "bc17-2023.8",
@@ -222,17 +241,23 @@ fn stage_runners(test: &str) -> Vec<Staged> {
         let dir = work_dir().join(r.id);
         match r.host {
             Host::Linux => {
-                let Some(prepared) = std::env::var_os("GM_PROBE_LINUX_RUNNER_DIR") else {
+                let Some(prepared) = std::env::var_os("GM_PROBE_LINUX_RUNNERS_DIR") else {
                     eprintln!(
-                        "SKIPPED {test}: runner {} (GM_PROBE_LINUX_RUNNER_DIR is not set)",
+                        "SKIPPED {test}: runner {} (GM_PROBE_LINUX_RUNNERS_DIR is not set)",
                         r.id
                     );
                     continue;
                 };
-                out.push(Staged {
-                    runner: r,
-                    dir: PathBuf::from(prepared),
-                });
+                let dir = PathBuf::from(prepared).join(r.id);
+                if !dir.join("runner").exists() {
+                    eprintln!(
+                        "SKIPPED {test}: runner {} (no prepared runner in {})",
+                        r.id,
+                        dir.display()
+                    );
+                    continue;
+                }
+                out.push(Staged { runner: r, dir });
             }
             Host::Wine => {
                 let Some(c) = corpora.iter().find(|c| c.name == r.corpus) else {
@@ -568,6 +593,14 @@ fn ending(run: &Run) -> String {
 /// The report of a case that stopped the runner: what it printed after its begin marker, how
 /// the process ended, and the dialog text a repeat run with only that case could read.
 fn describe_stop(s: &Staged, case: &Case, printed: &str, run: &Run) -> String {
+    if std::env::var_os("GM_PROBE_NO_TRACE").is_some() {
+        let printed = if printed.is_empty() {
+            String::new()
+        } else {
+            format!("printed: {printed}; ")
+        };
+        return format!("{printed}{}; dialog not traced", ending(run));
+    }
     let again = run_once(
         s,
         &build((s.runner.version)(), std::slice::from_ref(case)),
@@ -650,6 +683,7 @@ fn hello() -> Vec<Case> {
         what: "push.d 42.0, printed".into(),
         code: vec![I::PushD(42.0)],
         result: DataType::Double,
+        readback_g: false,
     }]
 }
 
@@ -659,6 +693,7 @@ fn probes_build() {
     for r in RUNNERS {
         let v = (r.version)();
         let bytes = build(v, &disputed_cases());
+        build(v, &speculation_cases());
         assert!(bytes.len() > 1000);
         push_probe(v, DataType::Float, &[DataType::Int32]);
         push_probe(v, DataType::Bool, &[DataType::Int32]);
@@ -728,6 +763,7 @@ fn runner_push_operand_size() {
                 ),
                 code: Vec::new(),
                 result: ty,
+                readback_g: false,
             };
             let mut outcome = parse(std::slice::from_ref(&name), &run.stdout)
                 .pop()
@@ -792,6 +828,7 @@ fn runner_needed_chunks() {
                 what: format!("hello probe without the {name} chunk"),
                 code: Vec::new(),
                 result: DataType::Double,
+                readback_g: false,
             };
             let outcome = Outcome {
                 lines: vec![if ok {
@@ -804,5 +841,22 @@ fn runner_needed_chunks() {
             rows.push((case, outcome));
         }
         record("chunks", &s, &rows);
+    }
+}
+
+/// The points the translation follows beyond the first probes (`speculation_cases`).
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_speculation_cases() {
+    let mut cases = hello();
+    cases.extend(
+        speculation_cases().into_iter().filter(|c| {
+            std::env::var("GM_PROBE_CASES").map_or(true, |f| c.id.contains(f.as_str()))
+        }),
+    );
+    for s in stage_runners("runner_speculation_cases") {
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("speculation", &s, &rows);
     }
 }

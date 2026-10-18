@@ -17,18 +17,26 @@ printed kind).
 | id | game | executable | bytecode | data version of the probe | runner banner |
 |---|---|---|---|---|---|
 | `bc15-1.0.0.1255` | 10 Second Ninja X | `10SNX.exe` (Windows, x86) | 15 | 1.0.0.1255 | `v1.0(999)[r32908]` |
+| `bc15-linux-1.0.0.1757` | VA-11 Hall-A (Linux) | `runner` (Linux, 32-bit ELF) | 15 | 1.0.0.1757 | `v1.0(999)[r32908]` |
+| `bc15-linux-1.0.0.1763` | 12 is Better Than 6 (Linux) | `runner` (Linux, 32-bit ELF) | 15 | 1.0.0.1763 | not read |
 | `bc16-1.0.0.1539` | Undertale (Linux) | `runner` (Linux, 32-bit ELF) | 16 | 1.0.0.1539 | `Linux Runner V1.3`, `v1.0(999)[r32908]` |
 | `bc17-2023.8` | Schism | `Schism Experimental.exe` | 17 | 2023.8 | `v2023.11(1)[r160]` |
 | `bc17-2024.4` | Just Hit The Button | `Just Hit The Button.exe` | 17 | 2024.4 | `v2024.4(1)[r201]` |
 | `bc17-2024.11` | Max Manos | `Max Manos.exe` | 17 | 2024.11 | not printed |
 | `bc17-2024.13` | Max Manos 2 | `Max Manos 2.exe` | 17 | 2024.13 | `v2024.13(1)[r242]` |
 
-All six run VM bytecode (none is YYC). The `data.win` of 10 Second Ninja X and Undertale has no
+All eight run VM bytecode (none is YYC). The `data.win` of 10 Second Ninja X and Undertale has no
 extension; those of Schism, Just Hit The Button, Max Manos and Max Manos 2 list the Steamworks
 extension (every local bytecode 17 game does). The probe has an empty EXTN, so no extension is
 loaded in any run.
-Bytecode 16 has one corpus game with data, Undertale, which is a Linux game; there is no Windows
-bytecode 16 runner locally.
+Bytecode 16 has one local game, Undertale, a Linux build; there is no Windows bytecode 16 runner
+locally. The two Linux bytecode 15 runners (rows 2 and 3) are what separates the platform from the
+bytecode version (below). Two Linux bytecode 17 runners exist locally (Chronicon, 64-bit, data 2023.1;
+SPACE_MECH_PILOT, 64-bit, data 2.3.2); they start under a patched loader and read the probe, but
+the room creation code did not run on either (no output and no `game_end`), so no result was
+obtained from them. A survey of the Steam libraries found 32 GameMaker data files: Windows bytecode 17 games (four of them are the runners
+above), the Windows bytecode 15 game (10 Second Ninja X), the Linux games already named, and two YYC bytecode 15 games
+(Risk of Rain, Momodora).
 
 ## Stage 1: how a probe runs
 
@@ -62,6 +70,12 @@ bytecode 16 runner locally.
   at steam-run's 32-bit libraries and takes the rest from the Steam runtime under
   `~/.local/share/Steam/ubuntu12_32/steam-runtime` (read, not modified). It needs an X display
   too (`-headless` still opens one).
+- **Older Linux runners.** The 1.0.0.1757 and 1.0.0.1763 runners take a null pointer fault when the X
+  server has no `XFree86-VidModeExtension` (Xvfb has none): `scripts/prepare-gm-linux-runner.sh ...
+  vidmode-stub` puts a stand-in for libXxf86vm (`scripts/gm-vidmode-stub.c`: one 1024x768 mode)
+  first in the search path. The 1757 runner prints `unknown Chunk LANG` and `Failed to load the
+  game` when the file has a LANG chunk (VA-11 Hall-A's own data has none), so the builder leaves LANG out for
+  that build.
 - **Limits.** Every runner process runs in its own `systemd-run --user --scope` unit with
   `MemoryMax=3G`, `MemorySwapMax=0`, `TasksMax=2000` and `timeout -s KILL 300`; killing the unit
   kills wine's server and any wrapper's child. Xvfb runs in a unit too.
@@ -297,6 +311,126 @@ and `1000`, `1001` are intact below them. The stack grows downward (the lower wo
 The 8 bytes are read past the instruction's end, so a Float push is not a self-contained
 instruction; no compiler output holds one. `datawin` now reads and writes both with one word.
 
+## Points the translation follows beyond the first probes
+
+`speculation_cases` (ids `remx`, `cmpx`, `convsx`, `convbx`, `tostrx`, `tostrt`; 2175 cases per runner, 128
+more `tostrt` on some; rows in the results files, runners `bc15-1.0.0.1255`, `bc15-linux-1.0.0.1757`,
+`bc15-linux-1.0.0.1763`, `bc16-1.0.0.1539` and the four bytecode 17 runners). The ids use groups the
+translation's result checker (`runner_results.rs`) does not read. A model is called **established** only
+if it explains every probed point; a count is given with each. "Translation" is the rule in
+`translate/ops.rs`, `translate/runner_results.rs` and `runtime_bodies.rs` as of commit `08ab8c6e`.
+
+### `Rem` dividends (`remx`: 30 dividends against 15 Double, 4 Int32 and 5 Variable divisors, all of magnitude at least 1; plus Int32 and Int64 edge pairs)
+
+Dividends: 0, -0, +-0.5, +-1.5, +-7.9, 2^31 + 0.5 forms, 2^32 (+ fractions), 1e15 + 0.5, +-(2^53 - 1), +-2^53,
++-(2^53 + 2), 2^54, +-1e18, 2^63, +-1e19, +-1e300, NaN, -NaN, +-inf.
+
+- **Fitted rule, established on 732 points, identical on the bytecode 15 Windows, bytecode 15 Linux (two) and
+  bytecode 16 runners:** both operands become Int64 (truncation toward zero; a value outside the Int64 range,
+  a NaN and an infinity become `-9223372036854775808`), the 64-bit quotient is truncated division,
+  and `-9223372036854775808 div -1` is `-9223372036854775808`; the result is read back as a Real.
+  Example points: `1e19 div 2` is `-4611686018427387904`, `NaN div 3` is `-3074457345618258432`, `inf div 1`
+  is `-9223372036854775808`, `-0 div 3` is `0`, `9007199254740994 div 3` is `3002399751580331`.
+- **Translation** `trunc(a / trunc(c))`: **confirmed** for every finite dividend below 2^63 in magnitude,
+  fractional ones and ones above 2^53 included (no point differs); **contradicted** for NaN, both infinities
+  (the runner gives the Int64 value above, the translation NaN or infinity: 96 points) and for a dividend of
+  2^63 or more in magnitude (117 points). A divisor of -1 with those dividends is the `INT64_MIN` case above.
+- **Int32 minimum div -1** (`rem.i.i -2147483648i -1i`, and `rem.d.i` with an Int32 dividend): the Linux runners
+  die with SIGFPE (exit code 136), the Windows runners show a dialog whose text could not be read, on all eight runners.
+  The bytecode 17 runners also show a dialog (text not read) for `-9223372036854775808 div -1` (Int64), where bytecode 15 and 16
+  answer `-9223372036854775808`. All bytecode 17 runners agree with each other on every point and agree with the
+  fitted rule where they do not stop.
+- **Int64 operands** (`rem.l.l`): the 1.0.0.1757 runner differs from the others at `INT64_MAX div -1`
+  (`-9223372036854775808`, the others `-9223372036854775807`) and at `-(2^63 - 1) div 2` (`-4611686018427387904`, the others
+  `...903`), as if the quotient went through a Double there; not otherwise probed.
+
+### `Cmp` of NaN and infinity (`cmpx`: 7 specials, all pairs, 6 kinds, typed and Variable, plus NaN and inf against Int32 and Int64: 618 points)
+
+- **Bytecode 15 and 16 (all four runners), established on all 618 points:** let `f = a - b` (NaN when either is NaN
+  or the two are equal infinities). If `f` is NaN every comparison, `==` `!=` `<` `<=` `>` `>=`, is false.
+  Otherwise `==` is `|f| <= eps`, `!=` is `|f| > eps`, `<` is `f < -eps`, `>` is `f > eps`, `<=` is `f <= eps`,
+  `>=` is `f >= -eps` (eps 1e-5).
+- **Translation:** `eps_eq_diff_f64` / `eps_ne_diff_f64` (`|diff| <= eps` / `> eps`, false for a NaN difference) **confirmed**,
+  including the two speculated points (`NaN != finite` is false, `inf != inf` is false). `eps_lt/gt` confirmed. `eps_le_f64` and
+  `eps_ge_f64` **contradicted** for two equal infinities (`inf <= inf`, `-inf <= -inf`, `inf >= inf`, `-inf >= -inf`): the
+  runners give false, the translation's `a == b` clause gives true (16 points).
+- **Bytecode 17 (four runners, identical)**, not translated: `inf == inf` and `-inf == -inf` are true, `NaN != NaN` is true, but `NaN != x` is
+  false for any other `x`, `inf != inf` is false, and `NaN >= NaN` is true; a rule `Eq = (a == b) or |f| <= eps`,
+  `Ne = (both NaN) or |f| > eps` leaves 64 of 618 points unexplained (`NaN >= NaN` and similar), so no rule is established.
+
+### `Conv` from String to Double and Int32 (`convsx`: 227 strings, typed `conv.s.d`/`conv.s.i`; a quarter also via Variable)
+
+Strings: signs and sign pairs, white space of every kind before and after (space, tab, LF, VT, FF, CR, NBSP, U+2000, U+2003, U+3000,
+ZWSP, NEL, BOM), exponents (`1e`, `1e+`, `.e3`, `1e400`, `5e-324`, `1d3`), `0x`, `0X`, `$`, `&H`, octal and binary prefixes,
+hex floats (`0x1p3`, `0x1.8`), `inf`/`infinity`/`nan` in several cases and with suffixes, `1.#INF`, `1.#QNAN`, integers
+at the 32- and 64-bit limits, 20 to 400 digit strings, 50 leading zeros, a 40-digit mantissa with `e-300`, the empty
+string, text, and Arabic-Indic, full-width, superscript, fraction and Devanagari digits. The Double result is read back
+twice, with the runner's two-decimal print and as `%g` (`conv.d.s`).
+
+- **To Int32, established on all 227 points of each of the four runners:** `atoi`: optional C white space (`" \t\n\v\f\r"` only),
+  optional sign, decimal digits, 0 if there are none, clamped to the 32-bit range (a 40-digit string and `18446744073709551616` give
+  `2147483647`; `-9223372036854775809` gives `-2147483648`). **Translation `atoi_i32`: confirmed**, on Windows and Linux alike. A hexadecimal
+  prefix gives 0 (`0x10`, `$FF`), on Linux too.
+- **To Double:** `strtod` fits every point except the following, so the translation's `strtod_f64` (decimal only, hexadecimal
+  integer only when `hex`) is **contradicted** at these:
+  - **Windows bytecode 15:** `1d3` is `1000` (the `d` exponent is accepted). Every other one of the 227 strings (every
+    white space and unicode case included) agrees with the translation; `0x10` is 0 as modelled; `inf` and `nan` spellings give 0.
+  - **Linux bytecode 15 (two runners) and 16, identical:** hexadecimal floats (`0x1p3` is 8, `0x1.8` is 1.5, `0x.8` is 0.5, `0x1.8p1` is 3),
+    and `inf`, `Inf`, `INF`, `+inf`, `-inf`, `infinity` (any case), `infin` and `infx` give infinity, and `nan`, `NaN`, `NAN`, `-nan`,
+    `+nan`, `nan(0x1)`, `nan()`, `nane` give NaN (a `-nan` is a negative NaN). The translation gives 0 for all of these; it
+    models the hexadecimal integer form only.
+  - Both platforms agree with the translation on: no white space other than C's, `1e` and `1e+` (1), `.e3` (0), `1e400` (infinity), `5e-324`
+    and `2.2250738585072014e-308` (exact), 400 nines (infinity), 50 leading zeros, `1.5.5` (1.5), `1..5` (1), `1,5` (1),
+    unicode digits (0), `-0` (`-0` printed as `0` by the runner's print, the `%g` readback gives `-0`).
+- **The hexadecimal and the NaN/infinity spellings follow the platform, not the bytecode version** (next section): the translation
+  turns hexadecimal on for bytecode 16 only; the Linux bytecode 15 runners also read it.
+- **Bytecode 17** (not translated): prefix parsing as in bytecode 15 up to 2024.4 and strict from 2024.11 (`12abc`, `12 ` and `1.5` to Int32
+  are errors from 2024.11: 208 points differ between the 2024.4 and 2024.11 runners in `convsx`, 6 more in `convbx`); the 2023.8 runner parses
+  `0x10` to Int32 as 0 and the later ones as 16 (18 points differ between 2023.8 and 2024.4).
+
+### `Conv` from String to Bool (`convbx`: 55 strings, typed and Variable)
+
+- **Bytecode 15 and 16 (four runners, identical), established on all 110 points:** the result is 1 for the string `true` (exactly; `TRUE`,
+  `True`, `true1`, `t`, `1`, `2`, `10`, `0.6`, `yes` and all others are 0) and 0 for every other string tried (54).
+- **Translation** "false for every string": **contradicted** for `true`. Everything else confirmed.
+- **Bytecode 17** (not translated): `true`, `TRUE`, `True` and numbers above 0.5 give 1; a non-number is an error; `nan` gives 0 and
+  `inf` 1; from 2024.11 a number with trailing text (`1x`, `1  `, `12abc`) is an error.
+
+### `Conv` Double to String (`tostrx` 57 values, `tostrt` 128 values written with a 5 in the seventh significant digit)
+
+- **Windows bytecode 15, established on all 178 points:** the C `%g` conversion at six digits from the double's 17-significant-digit
+  decimal expansion (`%.17g`), rounded half up. `12345.65` (exactly `12345.649999999999636...`) gives `12345.7`; `100000.5`
+  gives `100001`, `100002.5` gives `100003`; `1234565` gives `1.23457e+006`.
+- **Linux bytecode 15 and 16, and the bytecode 17 Windows runners, established on all 178 points:** the exactly rounded `%g`, ties to even
+  (`100000.5` gives `100000`, `100002.5` gives `100002`, `1234565` gives `1.23456e+06`, `12345.65` gives `12345.6`).
+- **Translation** `format_g_f64` (JavaScript `toExponential`/`toFixed`: exact value, a tie goes to the larger digit): it is the Windows
+  rule on exact ties and the Linux rule off them, so it is **contradicted** on both: it differs from the Windows runner at 13 of the 128
+  `tostrt` points (for example `12345.65`: translation `12345.6`, runner `12345.7`) and from the Linux and bytecode 17 runners at 16 (for
+  example `100000.5`: translation `100001`, runner `100000`). The 50 non-tie values of `tostrx` agree with it on all runners.
+- **Spellings** (infinity, NaN, zero): `-inf` is `-1.#INF` (Windows 15), `-inf` (Linux), `-inf` (Windows 17); `-0` is `-0` on all; `NaN` is
+  `1.#QNAN`, `nan`, `nan`. **The sign of a NaN is printed:** the x86 default NaN (sign bit set, `0xFFF8000000000000`) prints `-1.#IND`
+  (Windows 15), `-nan` (Linux), `-nan(ind)` (Windows 17), a quiet NaN with the sign clear prints `1.#QNAN`, `nan`, `nan`, a signalling NaN
+  `1.#QNAN`, `nan`, `nan(snan)`; a negative one `-1.#QNAN`, `-nan`, `-nan(snan)`. The translation's `1.#QNAN` / `nan` for every NaN
+  is right for the sign-clear quiet NaN only; the NaN that `0/0` or `inf - inf` produces on x86 has its sign set, and JavaScript cannot
+  tell the two apart. `-inf` and `-0` as the translation spells them: **confirmed**.
+
+### Platform or bytecode version
+
+The data file does not say which platform its runner is. Local runners: Windows bytecode 15 (10 Second Ninja X) and 17; Linux bytecode 15
+(VA-11 Hall-A 1.0.0.1757, 12 is Better Than 6 1.0.0.1763) and 16 (Undertale). **No Windows bytecode 16 runner and no other bytecode 16
+runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_PILOT) but produced no result (above).
+
+- The three Linux runners (bytecode 15 twice, 16) give **identical** output on `convsx` (0 of 586 differ), `tostrx`/`tostrt`, `convbx`, `cmpx`; the Windows
+  bytecode 15 runner differs from them in 61 `convsx` points (hexadecimal, `inf`/`nan` spellings, `1d3`) and 48 `tostrx` points (exponent
+  width, tie rounding, NaN/infinity spelling). So those differences belong to the **platform's C runtime**, not to the bytecode version.
+- The only differences among the three Linux runners are the Int64 `Rem` points of the 1757 build (above); nothing between 15 and 16.
+- The bytecode 17 Windows runners match the Linux runners on tie rounding and exponent width (two digits) and differ only in NaN spelling
+  (`nan(ind)`, `nan(snan)`), i.e. the newer Windows C runtime.
+- **The translation selects `crt3` (three-digit exponents, `1.#QNAN`), `crt2` and hexadecimal by bytecode version** (15 / 16, 17): the data
+  here show the selector should be the runner's platform and C runtime, which the data file does not record. A bytecode 15 game that
+  ran on Linux (VA-11 Hall-A, 12 is Better Than 6 are such, both local ones) would print `3e+09`, accept `0x10` and `inf`; the translation
+  treats every bytecode 15 game as the Windows runner.
+
 ## What this settles or contradicts in TODO.md and the translation
 
 The frontend's translation of these operators follows these results since the commits after this
@@ -355,9 +489,7 @@ because a source does not establish them" and the rules that were translated fro
   `datawin` `decode`/`encode` and the CODE scan no longer refuse these two types (`Operand::Word`).
   Not tested: pushes with bits outside the low nibble of the third byte (still refused).
 
-Bytecode 16 is one runner (Undertale, Linux build, 32-bit); its differences from the Windows
-bytecode 15 runner (`"0x10"`, shift count, number formatting) cannot be separated into "bytecode 16"
-and "Linux" with the runners available.
+The platform question is answered in the next section (the two Linux bytecode 15 runners).
 
 ## Running it
 
