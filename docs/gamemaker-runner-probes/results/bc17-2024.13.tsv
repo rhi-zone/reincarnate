@@ -1,0 +1,439 @@
+bc17-2024.13	hello	push.d 42.0, printed	42 | number
+bc17-2024.13	push.f	`push.i` word rewritten to data type Float, followed by 0x840f006f, `pushi.e 222`; five Int32 pops	222 | -2079391633 | -2079391522 | 1000 | 1001
+bc17-2024.13	push.b	`push.i` word rewritten to data type Bool, followed by 0x840f006f, `pushi.e 222`; five Int32 pops	222 | -2079391633 | 1000 | 1001 | -1430532899
+bc17-2024.13	hello	push.d 42.0, printed	42 | number
+bc17-2024.13	rem.rem.d.d 7.0 0.5	7.0 rem 0.5 as rem.d.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.v.v 7.0 0.5	7.0 rem 0.5 as rem.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.i.d 1099511627776.0 3i	1099511627776.0 rem 3i as rem.i.d	366503875925 | number
+bc17-2024.13	rem.rem.v.v 1099511627776.0 3i	1099511627776.0 rem 3i as rem.v.v	366503875925 | number
+bc17-2024.13	rem.rem.d.d 1099511627776.0 3.0	1099511627776.0 rem 3.0 as rem.d.d	366503875925 | number
+bc17-2024.13	rem.rem.v.v 1099511627776.0 3.0	1099511627776.0 rem 3.0 as rem.v.v	366503875925 | number
+bc17-2024.13	rem.rem.i.i -7i 2i	-7i rem 2i as rem.i.i	-3 | number
+bc17-2024.13	rem.rem.v.v -7i 2i	-7i rem 2i as rem.v.v	-3 | number
+bc17-2024.13	rem.rem.d.d -7.0 2.0	-7.0 rem 2.0 as rem.d.d	-3 | number
+bc17-2024.13	rem.rem.v.v -7.0 2.0	-7.0 rem 2.0 as rem.v.v	-3 | number
+bc17-2024.13	rem.rem.l.l -7L 2L	-7L rem 2L as rem.l.l	-3 | int64
+bc17-2024.13	rem.rem.v.v -7L 2L	-7L rem 2L as rem.v.v	-3 | int64
+bc17-2024.13	rem.rem.i.i 5i 0i	5i rem 0i as rem.i.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.v.v 5i 0i	5i rem 0i as rem.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.d.d 5.0 0.0	5.0 rem 0.0 as rem.d.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.v.v 5.0 0.0	5.0 rem 0.0 as rem.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.d.i 7i 0.5	7i rem 0.5 as rem.d.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.v.v 7i 0.5	7i rem 0.5 as rem.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.i.d 7.0 2i	7.0 rem 2i as rem.i.d	3 | number
+bc17-2024.13	rem.rem.v.v 7.0 2i	7.0 rem 2i as rem.v.v	3 | number
+bc17-2024.13	rem.rem.i.i 7i 2i	7i rem 2i as rem.i.i	3 | number
+bc17-2024.13	rem.rem.v.v 7i 2i	7i rem 2i as rem.v.v	3 | number
+bc17-2024.13	rem.rem.i.b trueb 1i	trueb rem 1i as rem.i.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoRem :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	rem.rem.v.v trueb 1i	trueb rem 1i as rem.v.v	1 | number
+bc17-2024.13	mod.mod.d.d -7.0 2.0	-7.0 mod 2.0 as mod.d.d	-1 | number
+bc17-2024.13	mod.mod.v.v -7.0 2.0	-7.0 mod 2.0 as mod.v.v	-1 | number
+bc17-2024.13	mod.mod.i.i -7i 2i	-7i mod 2i as mod.i.i	-1 | number
+bc17-2024.13	mod.mod.v.v -7i 2i	-7i mod 2i as mod.v.v	-1 | number
+bc17-2024.13	mod.mod.d.d 5.0 0.0	5.0 mod 0.0 as mod.d.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMod :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	mod.mod.v.v 5.0 0.0	5.0 mod 0.0 as mod.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMod :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	mod.mod.i.i 5i 0i	5i mod 0i as mod.i.i	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	mod.mod.v.v 5i 0i	5i mod 0i as mod.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMod :: Divide by zero / at gml_Room_room0_Create
+bc17-2024.13	mod.mod.d.d 7.5 2.0	7.5 mod 2.0 as mod.d.d	1.50 | number
+bc17-2024.13	mod.mod.v.v 7.5 2.0	7.5 mod 2.0 as mod.v.v	1.50 | number
+bc17-2024.13	arith.add.i.i 2147483647i 1i	2147483647i add 1i as add.i.i	-2147483648 | number
+bc17-2024.13	arith.add.v.v 2147483647i 1i	2147483647i add 1i as add.v.v	2147483648 | number
+bc17-2024.13	arith.add.i.i 32767i 1i	32767i add 1i as add.i.i	32768 | number
+bc17-2024.13	arith.add.v.v 32767i 1i	32767i add 1i as add.v.v	32768 | number
+bc17-2024.13	arith.sub.i.i -2147483648i 1i	-2147483648i sub 1i as sub.i.i	2147483647 | number
+bc17-2024.13	arith.sub.v.v -2147483648i 1i	-2147483648i sub 1i as sub.v.v	-2147483649 | number
+bc17-2024.13	arith.mul.i.i 65536i 65536i	65536i mul 65536i as mul.i.i	0 | number
+bc17-2024.13	arith.mul.v.v 65536i 65536i	65536i mul 65536i as mul.v.v	4294967296 | number
+bc17-2024.13	arith.add.l.l 9223372036854775807L 1L	9223372036854775807L add 1L as add.l.l	-9223372036854775808 | int64
+bc17-2024.13	arith.add.v.v 9223372036854775807L 1L	9223372036854775807L add 1L as add.v.v	-9223372036854775808 | int64
+bc17-2024.13	arith.mul.l.l 4294967296L 4294967296L	4294967296L mul 4294967296L as mul.l.l	0 | int64
+bc17-2024.13	arith.mul.v.v 4294967296L 4294967296L	4294967296L mul 4294967296L as mul.v.v	0 | int64
+bc17-2024.13	arith.add.i.b trueb 1i	trueb add 1i as add.i.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	arith.add.v.v trueb 1i	trueb add 1i as add.v.v	2 | number
+bc17-2024.13	arith.add.b.b trueb trueb	trueb add trueb as add.b.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	arith.add.v.v trueb trueb	trueb add trueb as add.v.v	2 | number
+bc17-2024.13	arith.add.l.i 1i 2L	1i add 2L as add.l.i	3 | int64
+bc17-2024.13	arith.add.v.v 1i 2L	1i add 2L as add.v.v	3 | number
+bc17-2024.13	arith.add.i.d 0.5 1i	0.5 add 1i as add.i.d	1.50 | number
+bc17-2024.13	arith.add.v.v 0.5 1i	0.5 add 1i as add.v.v	1.50 | number
+bc17-2024.13	arith.sub.l.l 5L 7L	5L sub 7L as sub.l.l	-2 | int64
+bc17-2024.13	arith.sub.v.v 5L 7L	5L sub 7L as sub.v.v	-2 | int64
+bc17-2024.13	str.sub.i.s "5" 2i@d	"5" sub 2i as sub.i.s; value read as d	3 | number
+bc17-2024.13	str.sub.i.s "5" 2i@v	"5" sub 2i as sub.i.s; value read as v	3 | number
+bc17-2024.13	str.sub.i.s "5" 2i@s	"5" sub 2i as sub.i.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.v.v "5" 2i@v	"5" sub 2i as sub.v.v; value read as v	3 | number
+bc17-2024.13	str.sub.v.v "5" 2i@d	"5" sub 2i as sub.v.v; value read as d	3 | number
+bc17-2024.13	str.sub.v.v "5" 2i@s	"5" sub 2i as sub.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.i.s "abc" 2i@d	"abc" sub 2i as sub.i.s; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.i.s "abc" 2i@v	"abc" sub 2i as sub.i.s; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.i.s "abc" 2i@s	"abc" sub 2i as sub.i.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.v.v "abc" 2i@v	"abc" sub 2i as sub.v.v; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.v.v "abc" 2i@d	"abc" sub 2i as sub.v.v; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.v.v "abc" 2i@s	"abc" sub 2i as sub.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	str.sub.s.i 2i "5"@d	2i sub "5" as sub.s.i; value read as d	-3 | number
+bc17-2024.13	str.sub.s.i 2i "5"@v	2i sub "5" as sub.s.i; value read as v	-3 | number
+bc17-2024.13	str.sub.s.i 2i "5"@s	2i sub "5" as sub.s.i; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.v.v 2i "5"@v	2i sub "5" as sub.v.v; value read as v	-3 | number
+bc17-2024.13	str.sub.v.v 2i "5"@d	2i sub "5" as sub.v.v; value read as d	-3 | number
+bc17-2024.13	str.sub.v.v 2i "5"@s	2i sub "5" as sub.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.d.s "5" 2.0@d	"5" sub 2.0 as sub.d.s; value read as d	3 | number
+bc17-2024.13	str.sub.d.s "5" 2.0@v	"5" sub 2.0 as sub.d.s; value read as v	3 | number
+bc17-2024.13	str.sub.d.s "5" 2.0@s	"5" sub 2.0 as sub.d.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.v.v "5" 2.0@v	"5" sub 2.0 as sub.v.v; value read as v	3 | number
+bc17-2024.13	str.sub.v.v "5" 2.0@d	"5" sub 2.0 as sub.v.v; value read as d	3 | number
+bc17-2024.13	str.sub.v.v "5" 2.0@s	"5" sub 2.0 as sub.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "ab"@i	3i mul "ab" as mul.s.i; value read as i	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "ab"@d	3i mul "ab" as mul.s.i; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "ab"@v	3i mul "ab" as mul.s.i; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "ab"@s	3i mul "ab" as mul.s.i; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.v.v 3i "ab"@v	3i mul "ab" as mul.v.v; value read as v	ababab | string
+bc17-2024.13	str.mul.v.v 3i "ab"@d	3i mul "ab" as mul.v.v; value read as d	0.00 | number
+bc17-2024.13	str.mul.v.v 3i "ab"@s	3i mul "ab" as mul.v.v; value read as s	ababab | string
+bc17-2024.13	str.mul.i.s "ab" 3i@i	"ab" mul 3i as mul.i.s; value read as i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.i.s "ab" 3i@d	"ab" mul 3i as mul.i.s; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.i.s "ab" 3i@v	"ab" mul 3i as mul.i.s; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.i.s "ab" 3i@s	"ab" mul 3i as mul.i.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "ab" 3i@v	"ab" mul 3i as mul.v.v; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "ab" 3i@d	"ab" mul 3i as mul.v.v; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "ab" 3i@s	"ab" mul 3i as mul.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.s.i 3i "4"@i	3i mul "4" as mul.s.i; value read as i	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "4"@d	3i mul "4" as mul.s.i; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "4"@v	3i mul "4" as mul.s.i; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.i 3i "4"@s	3i mul "4" as mul.s.i; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.v.v 3i "4"@v	3i mul "4" as mul.v.v; value read as v	444 | string
+bc17-2024.13	str.mul.v.v 3i "4"@d	3i mul "4" as mul.v.v; value read as d	0.00 | number
+bc17-2024.13	str.mul.v.v 3i "4"@s	3i mul "4" as mul.v.v; value read as s	444 | string
+bc17-2024.13	str.mul.s.d 3.0 "4"@d	3.0 mul "4" as mul.s.d; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.d 3.0 "4"@v	3.0 mul "4" as mul.s.d; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.s.d 3.0 "4"@s	3.0 mul "4" as mul.s.d; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.mul.v.v 3.0 "4"@v	3.0 mul "4" as mul.v.v; value read as v	444 | string
+bc17-2024.13	str.mul.v.v 3.0 "4"@d	3.0 mul "4" as mul.v.v; value read as d	0.00 | number
+bc17-2024.13	str.mul.v.v 3.0 "4"@s	3.0 mul "4" as mul.v.v; value read as s	444 | string
+bc17-2024.13	str.mul.d.s "4" 3.0@d	"4" mul 3.0 as mul.d.s; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.d.s "4" 3.0@v	"4" mul 3.0 as mul.d.s; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.d.s "4" 3.0@s	"4" mul 3.0 as mul.d.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "4" 3.0@v	"4" mul 3.0 as mul.v.v; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "4" 3.0@d	"4" mul 3.0 as mul.v.v; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.mul.v.v "4" 3.0@s	"4" mul 3.0 as mul.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoMul :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.i.s "5" 2i@i	"5" add 2i as add.i.s; value read as i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.i.s "5" 2i@d	"5" add 2i as add.i.s; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.i.s "5" 2i@v	"5" add 2i as add.i.s; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.i.s "5" 2i@s	"5" add 2i as add.i.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.v.v "5" 2i@v	"5" add 2i as add.v.v; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.v.v "5" 2i@d	"5" add 2i as add.v.v; value read as d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.v.v "5" 2i@s	"5" add 2i as add.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / DoAdd :: Execution Error / at gml_Room_room0_Create
+bc17-2024.13	str.add.s.i 2i "5"@i	2i add "5" as add.s.i; value read as i	7 | number
+bc17-2024.13	str.add.s.i 2i "5"@d	2i add "5" as add.s.i; value read as d	-0.00 | number
+bc17-2024.13	str.add.s.i 2i "5"@v	2i add "5" as add.s.i; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.add.s.i 2i "5"@s	2i add "5" as add.s.i; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.add.v.v 2i "5"@v	2i add "5" as add.v.v; value read as v	7 | number
+bc17-2024.13	str.add.v.v 2i "5"@d	2i add "5" as add.v.v; value read as d	7 | number
+bc17-2024.13	str.add.v.v 2i "5"@s	2i add "5" as add.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.add.s.d 2.0 "5"@d	2.0 add "5" as add.s.d; value read as d	7 | number
+bc17-2024.13	str.add.s.d 2.0 "5"@v	2.0 add "5" as add.s.d; value read as v	7 | number
+bc17-2024.13	str.add.s.d 2.0 "5"@s	2.0 add "5" as add.s.d; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.add.v.v 2.0 "5"@v	2.0 add "5" as add.v.v; value read as v	7 | number
+bc17-2024.13	str.add.v.v 2.0 "5"@d	2.0 add "5" as add.v.v; value read as d	7 | number
+bc17-2024.13	str.add.v.v 2.0 "5"@s	2.0 add "5" as add.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.add.s.s "a" "b"@s	"a" add "b" as add.s.s; value read as s	ab | string
+bc17-2024.13	str.add.s.s "a" "b"@d	"a" add "b" as add.s.s; value read as d	0.00 | number
+bc17-2024.13	str.add.s.s "a" "b"@v	"a" add "b" as add.s.s; value read as v	0.00 | number
+bc17-2024.13	str.add.v.v "a" "b"@v	"a" add "b" as add.v.v; value read as v	ab | string
+bc17-2024.13	str.add.v.v "a" "b"@d	"a" add "b" as add.v.v; value read as d	0.00 | number
+bc17-2024.13	str.add.v.v "a" "b"@s	"a" add "b" as add.v.v; value read as s	ab | string
+bc17-2024.13	str.add.s.s "5" "2"@s	"5" add "2" as add.s.s; value read as s	52 | string
+bc17-2024.13	str.add.s.s "5" "2"@d	"5" add "2" as add.s.s; value read as d	0.00 | number
+bc17-2024.13	str.add.s.s "5" "2"@v	"5" add "2" as add.s.s; value read as v	52 | string
+bc17-2024.13	str.add.v.v "5" "2"@v	"5" add "2" as add.v.v; value read as v	52 | string
+bc17-2024.13	str.add.v.v "5" "2"@d	"5" add "2" as add.v.v; value read as d	0.00 | number
+bc17-2024.13	str.add.v.v "5" "2"@s	"5" add "2" as add.v.v; value read as s	52 | string
+bc17-2024.13	str.sub.s.s "5" "2"@d	"5" sub "2" as sub.s.s; value read as d	3 | number
+bc17-2024.13	str.sub.s.s "5" "2"@v	"5" sub "2" as sub.s.s; value read as v	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.s.s "5" "2"@s	"5" sub "2" as sub.s.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.sub.v.v "5" "2"@v	"5" sub "2" as sub.v.v; value read as v	3 | number
+bc17-2024.13	str.sub.v.v "5" "2"@d	"5" sub "2" as sub.v.v; value read as d	3 | number
+bc17-2024.13	str.sub.v.v "5" "2"@s	"5" sub "2" as sub.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.rem.i.s "7" 2i@d	"7" rem 2i as rem.i.s; value read as d	3 | number
+bc17-2024.13	str.rem.i.s "7" 2i@v	"7" rem 2i as rem.i.s; value read as v	3 | number
+bc17-2024.13	str.rem.i.s "7" 2i@s	"7" rem 2i as rem.i.s; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.rem.v.v "7" 2i@v	"7" rem 2i as rem.v.v; value read as v	3 | number
+bc17-2024.13	str.rem.v.v "7" 2i@d	"7" rem 2i as rem.v.v; value read as d	3 | number
+bc17-2024.13	str.rem.v.v "7" 2i@s	"7" rem 2i as rem.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.rem.s.i 7i "2"@d	7i rem "2" as rem.s.i; value read as d	3 | number
+bc17-2024.13	str.rem.s.i 7i "2"@v	7i rem "2" as rem.s.i; value read as v	3 | number
+bc17-2024.13	str.rem.s.i 7i "2"@s	7i rem "2" as rem.s.i; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	str.rem.v.v 7i "2"@v	7i rem "2" as rem.v.v; value read as v	3 | number
+bc17-2024.13	str.rem.v.v 7i "2"@d	7i rem "2" as rem.v.v; value read as d	3 | number
+bc17-2024.13	str.rem.v.v 7i "2"@s	7i rem "2" as rem.v.v; value read as s	STOPPED: killed: no output for 4 s after the first marker; dialog text not read
+bc17-2024.13	cmp.cmp.Less.s.i 5i "abc"	5i Less "abc" as cmp.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	cmp.cmp.Less.v.v 5i "abc"	5i Less "abc" as cmp.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	cmp.cmp.Less.i.s "abc" 5i	"abc" Less 5i as cmp.i.s	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	cmp.cmp.Less.v.v "abc" 5i	"abc" Less 5i as cmp.v.v	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	cmp.cmp.Equal.i.s "5" 5i	"5" Equal 5i as cmp.i.s	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v "5" 5i	"5" Equal 5i as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.s.i 5i "5"	5i Equal "5" as cmp.s.i	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 5i "5"	5i Equal "5" as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.s "5" 5.0	"5" Equal 5.0 as cmp.d.s	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v "5" 5.0	"5" Equal 5.0 as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.i.s "abc" 0i	"abc" Equal 0i as cmp.i.s	0 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v "abc" 0i	"abc" Equal 0i as cmp.v.v	0 | bool
+bc17-2024.13	cmp.cmp.Less.i.s "5" 10i	"5" Less 10i as cmp.i.s	1 | bool
+bc17-2024.13	cmp.cmp.Less.v.v "5" 10i	"5" Less 10i as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Less.s.i 10i "5"	10i Less "5" as cmp.s.i	0 | bool
+bc17-2024.13	cmp.cmp.Less.v.v 10i "5"	10i Less "5" as cmp.v.v	0 | bool
+bc17-2024.13	cmp.cmp.Equal.s.s "abc" "abc"	"abc" Equal "abc" as cmp.s.s	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v "abc" "abc"	"abc" Equal "abc" as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Less.s.s "abc" "abd"	"abc" Less "abd" as cmp.s.s	1 | bool
+bc17-2024.13	cmp.cmp.Less.v.v "abc" "abd"	"abc" Less "abd" as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Less.s.s "B" "a"	"B" Less "a" as cmp.s.s	1 | bool
+bc17-2024.13	cmp.cmp.Less.v.v "B" "a"	"B" Less "a" as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.i.b trueb 1i	trueb Equal 1i as cmp.i.b	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v trueb 1i	trueb Equal 1i as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.b.b trueb trueb	trueb Equal trueb as cmp.b.b	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v trueb trueb	trueb Equal trueb as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.l.l 5L 5L	5L Equal 5L as cmp.l.l	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 5L 5L	5L Equal 5L as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.i.l 5L 5i	5L Equal 5i as cmp.i.l	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 5L 5i	5L Equal 5i as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.l 5L 5.0	5L Equal 5.0 as cmp.d.l	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 5L 5.0	5L Equal 5.0 as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Less.i.l -1L 0i	-1L Less 0i as cmp.i.l	1 | bool
+bc17-2024.13	cmp.cmp.Less.v.v -1L 0i	-1L Less 0i as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d 1.0 1.000000000001	1.0 Equal 1.000000000001 as cmp.d.d	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 1.0 1.000000000001	1.0 Equal 1.000000000001 as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d 1.0 1.0000000001	1.0 Equal 1.0000000001 as cmp.d.d	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 1.0 1.0000000001	1.0 Equal 1.0000000001 as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d 1.0 1.000001	1.0 Equal 1.000001 as cmp.d.d	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 1.0 1.000001	1.0 Equal 1.000001 as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d 1.0 1.00001	1.0 Equal 1.00001 as cmp.d.d	0 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v 1.0 1.00001	1.0 Equal 1.00001 as cmp.v.v	0 | bool
+bc17-2024.13	cmp.cmp.Less.d.d 1.0 1.000001	1.0 Less 1.000001 as cmp.d.d	0 | bool
+bc17-2024.13	cmp.cmp.Less.v.v 1.0 1.000001	1.0 Less 1.000001 as cmp.v.v	0 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d NaN NaN	NaN Equal NaN as cmp.d.d	0 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v NaN NaN	NaN Equal NaN as cmp.v.v	0 | bool
+bc17-2024.13	cmp.cmp.NotEqual.d.d NaN NaN	NaN NotEqual NaN as cmp.d.d	1 | bool
+bc17-2024.13	cmp.cmp.NotEqual.v.v NaN NaN	NaN NotEqual NaN as cmp.v.v	1 | bool
+bc17-2024.13	cmp.cmp.Equal.d.d inf inf	inf Equal inf as cmp.d.d	1 | bool
+bc17-2024.13	cmp.cmp.Equal.v.v inf inf	inf Equal inf as cmp.v.v	1 | bool
+bc17-2024.13	convs.conv.s.d "12abc"	"12abc" as conv.s.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.d "12abc"	"12abc" as conv.v.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.i "12abc"	"12abc" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "12abc"	"12abc" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "12abc"	"12abc" as conv.s.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.b "12abc"	"12abc" as conv.v.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12abc\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.d " 12"	" 12" as conv.s.d	12 | number
+bc17-2024.13	convs.conv.v.d " 12"	" 12" as conv.v.d	12 | number
+bc17-2024.13	convs.conv.s.i " 12"	" 12" as conv.s.i	12 | number
+bc17-2024.13	convs.conv.v.i " 12"	" 12" as conv.v.i	12 | number
+bc17-2024.13	convs.conv.s.b " 12"	" 12" as conv.s.b	1 | bool
+bc17-2024.13	convs.conv.v.b " 12"	" 12" as conv.v.b	1 | bool
+bc17-2024.13	convs.conv.s.d "0x10"	"0x10" as conv.s.d	16 | number
+bc17-2024.13	convs.conv.v.d "0x10"	"0x10" as conv.v.d	16 | number
+bc17-2024.13	convs.conv.s.i "0x10"	"0x10" as conv.s.i	16 | number
+bc17-2024.13	convs.conv.v.i "0x10"	"0x10" as conv.v.i	16 | number
+bc17-2024.13	convs.conv.s.b "0x10"	"0x10" as conv.s.b	1 | bool
+bc17-2024.13	convs.conv.v.b "0x10"	"0x10" as conv.v.b	1 | bool
+bc17-2024.13	convs.conv.s.d "0"	"0" as conv.s.d	0 | number
+bc17-2024.13	convs.conv.v.d "0"	"0" as conv.v.d	0 | number
+bc17-2024.13	convs.conv.s.i "0"	"0" as conv.s.i	0 | number
+bc17-2024.13	convs.conv.v.i "0"	"0" as conv.v.i	0 | number
+bc17-2024.13	convs.conv.s.b "0"	"0" as conv.s.b	0 | bool
+bc17-2024.13	convs.conv.v.b "0"	"0" as conv.v.b	0 | bool
+bc17-2024.13	convs.conv.s.d "abc"	"abc" as conv.s.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.d "abc"	"abc" as conv.v.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.i "abc"	"abc" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "abc"	"abc" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "abc"	"abc" as conv.s.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.b "abc"	"abc" as conv.v.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"abc\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.d ""	"" as conv.s.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.d ""	"" as conv.v.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.i ""	"" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i ""	"" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b ""	"" as conv.s.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.b ""	"" as conv.v.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.d "1.5"	"1.5" as conv.s.d	1.50 | number
+bc17-2024.13	convs.conv.v.d "1.5"	"1.5" as conv.v.d	1.50 | number
+bc17-2024.13	convs.conv.s.i "1.5"	"1.5" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"1.5\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "1.5"	"1.5" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"1.5\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "1.5"	"1.5" as conv.s.b	1 | bool
+bc17-2024.13	convs.conv.v.b "1.5"	"1.5" as conv.v.b	1 | bool
+bc17-2024.13	convs.conv.s.d "-5"	"-5" as conv.s.d	-5 | number
+bc17-2024.13	convs.conv.v.d "-5"	"-5" as conv.v.d	-5 | number
+bc17-2024.13	convs.conv.s.i "-5"	"-5" as conv.s.i	-5 | number
+bc17-2024.13	convs.conv.v.i "-5"	"-5" as conv.v.i	-5 | number
+bc17-2024.13	convs.conv.s.b "-5"	"-5" as conv.s.b	0 | bool
+bc17-2024.13	convs.conv.v.b "-5"	"-5" as conv.v.b	0 | bool
+bc17-2024.13	convs.conv.s.d "1e3"	"1e3" as conv.s.d	1000 | number
+bc17-2024.13	convs.conv.v.d "1e3"	"1e3" as conv.v.d	1000 | number
+bc17-2024.13	convs.conv.s.i "1e3"	"1e3" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"1e3\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "1e3"	"1e3" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"1e3\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "1e3"	"1e3" as conv.s.b	1 | bool
+bc17-2024.13	convs.conv.v.b "1e3"	"1e3" as conv.v.b	1 | bool
+bc17-2024.13	convs.conv.s.d "12 "	"12 " as conv.s.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.d "12 "	"12 " as conv.v.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.i "12 "	"12 " as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "12 "	"12 " as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "12 "	"12 " as conv.s.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.b "12 "	"12 " as conv.v.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"12 \" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.d "+3"	"+3" as conv.s.d	3 | number
+bc17-2024.13	convs.conv.v.d "+3"	"+3" as conv.v.d	3 | number
+bc17-2024.13	convs.conv.s.i "+3"	"+3" as conv.s.i	3 | number
+bc17-2024.13	convs.conv.v.i "+3"	"+3" as conv.v.i	3 | number
+bc17-2024.13	convs.conv.s.b "+3"	"+3" as conv.s.b	1 | bool
+bc17-2024.13	convs.conv.v.b "+3"	"+3" as conv.v.b	1 | bool
+bc17-2024.13	convs.conv.s.d ".5"	".5" as conv.s.d	0.50 | number
+bc17-2024.13	convs.conv.v.d ".5"	".5" as conv.v.d	0.50 | number
+bc17-2024.13	convs.conv.s.i ".5"	".5" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \".5\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i ".5"	".5" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \".5\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b ".5"	".5" as conv.s.b	0 | bool
+bc17-2024.13	convs.conv.v.b ".5"	".5" as conv.v.b	0 | bool
+bc17-2024.13	convs.conv.s.d "$FF"	"$FF" as conv.s.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.d "$FF"	"$FF" as conv.v.d	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to float / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.i "$FF"	"$FF" as conv.s.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.i "$FF"	"$FF" as conv.v.i	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to int64 / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.s.b "$FF"	"$FF" as conv.s.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to bool / at gml_Room_room0_Create
+bc17-2024.13	convs.conv.v.b "$FF"	"$FF" as conv.v.b	STOPPED: killed: no output for 4 s after the first marker; dialog: FATAL ERROR in Room Creation Code for room room0 / unable to convert string \"$FF\" to bool / at gml_Room_room0_Create
+bc17-2024.13	tostr.conv.d.s 0.5	0.5 as conv.d.s	0.5 | string
+bc17-2024.13	tostr.conv.v.s 0.5	0.5 as conv.v.s	0.5 | string
+bc17-2024.13	tostr.conv.d.s 0.125	0.125 as conv.d.s	0.125 | string
+bc17-2024.13	tostr.conv.v.s 0.125	0.125 as conv.v.s	0.125 | string
+bc17-2024.13	tostr.conv.d.s 3000000000.0	3000000000.0 as conv.d.s	3e+09 | string
+bc17-2024.13	tostr.conv.v.s 3000000000.0	3000000000.0 as conv.v.s	3e+09 | string
+bc17-2024.13	tostr.conv.d.s 1e20	1e20 as conv.d.s	1e+20 | string
+bc17-2024.13	tostr.conv.v.s 1e20	1e20 as conv.v.s	1e+20 | string
+bc17-2024.13	tostr.conv.d.s 1.0	1.0 as conv.d.s	1 | string
+bc17-2024.13	tostr.conv.v.s 1.0	1.0 as conv.v.s	1 | string
+bc17-2024.13	tostr.conv.d.s 100.0	100.0 as conv.d.s	100 | string
+bc17-2024.13	tostr.conv.v.s 100.0	100.0 as conv.v.s	100 | string
+bc17-2024.13	tostr.conv.d.s -0.5	-0.5 as conv.d.s	-0.5 | string
+bc17-2024.13	tostr.conv.v.s -0.5	-0.5 as conv.v.s	-0.5 | string
+bc17-2024.13	tostr.conv.d.s 1e-7	1e-7 as conv.d.s	1e-07 | string
+bc17-2024.13	tostr.conv.v.s 1e-7	1e-7 as conv.v.s	1e-07 | string
+bc17-2024.13	tostr.conv.d.s 0.1	0.1 as conv.d.s	0.1 | string
+bc17-2024.13	tostr.conv.v.s 0.1	0.1 as conv.v.s	0.1 | string
+bc17-2024.13	tostr.conv.d.s 123456789.123	123456789.123 as conv.d.s	1.23457e+08 | string
+bc17-2024.13	tostr.conv.v.s 123456789.123	123456789.123 as conv.v.s	1.23457e+08 | string
+bc17-2024.13	tostr.conv.d.s 9007199254740992.0	9007199254740992.0 as conv.d.s	9.0072e+15 | string
+bc17-2024.13	tostr.conv.v.s 9007199254740992.0	9007199254740992.0 as conv.v.s	9.0072e+15 | string
+bc17-2024.13	tostr.conv.d.s 1000000000000000.0	1000000000000000.0 as conv.d.s	1e+15 | string
+bc17-2024.13	tostr.conv.v.s 1000000000000000.0	1000000000000000.0 as conv.v.s	1e+15 | string
+bc17-2024.13	tostr.conv.d.s 1e16	1e16 as conv.d.s	1e+16 | string
+bc17-2024.13	tostr.conv.v.s 1e16	1e16 as conv.v.s	1e+16 | string
+bc17-2024.13	tostr.conv.d.s NaN	NaN as conv.d.s	nan | string
+bc17-2024.13	tostr.conv.v.s NaN	NaN as conv.v.s	nan | string
+bc17-2024.13	tostr.conv.d.s inf	inf as conv.d.s	inf | string
+bc17-2024.13	tostr.conv.v.s inf	inf as conv.v.s	inf | string
+bc17-2024.13	tostr.conv.i.s 5i	5i as conv.i.s	5 | string
+bc17-2024.13	tostr.conv.v.s 5i	5i as conv.v.s	5 | string
+bc17-2024.13	tostr.conv.i.s -7i	-7i as conv.i.s	-7 | string
+bc17-2024.13	tostr.conv.v.s -7i	-7i as conv.v.s	-7 | string
+bc17-2024.13	tostr.conv.i.s 2147483647i	2147483647i as conv.i.s	2147483647 | string
+bc17-2024.13	tostr.conv.v.s 2147483647i	2147483647i as conv.v.s	2.14748e+09 | string
+bc17-2024.13	tostr.conv.i.s 0i	0i as conv.i.s	0 | string
+bc17-2024.13	tostr.conv.v.s 0i	0i as conv.v.s	0 | string
+bc17-2024.13	tostr.conv.l.s 5L	5L as conv.l.s	5 | string
+bc17-2024.13	tostr.conv.v.s 5L	5L as conv.v.s	5 | string
+bc17-2024.13	tostr.conv.l.s 9223372036854775807L	9223372036854775807L as conv.l.s	9223372036854775807 | string
+bc17-2024.13	tostr.conv.v.s 9223372036854775807L	9223372036854775807L as conv.v.s	9223372036854775807 | string
+bc17-2024.13	tostr.conv.l.s -9223372036854775808L	-9223372036854775808L as conv.l.s	-9223372036854775808 | string
+bc17-2024.13	tostr.conv.v.s -9223372036854775808L	-9223372036854775808L as conv.v.s	-9223372036854775808 | string
+bc17-2024.13	tostr.conv.b.s trueb	trueb as conv.b.s	true | string
+bc17-2024.13	tostr.conv.v.s trueb	trueb as conv.v.s	1 | string
+bc17-2024.13	tostr.conv.b.s falseb	falseb as conv.b.s	false | string
+bc17-2024.13	tostr.conv.v.s falseb	falseb as conv.v.s	0 | string
+bc17-2024.13	shift.shr.l.l -5L 1L	-5L shr 1L as shr.l.l	-3 | int64
+bc17-2024.13	shift.shr.v.v -5L 1L	-5L shr 1L as shr.v.v	-3 | int64
+bc17-2024.13	shift.shr.l.l 5L 1L	5L shr 1L as shr.l.l	2 | int64
+bc17-2024.13	shift.shr.v.v 5L 1L	5L shr 1L as shr.v.v	2 | int64
+bc17-2024.13	shift.shr.l.l -1L 63L	-1L shr 63L as shr.l.l	-1 | int64
+bc17-2024.13	shift.shr.v.v -1L 63L	-1L shr 63L as shr.v.v	-1 | int64
+bc17-2024.13	shift.shr.l.l -8L 1L	-8L shr 1L as shr.l.l	-4 | int64
+bc17-2024.13	shift.shr.v.v -8L 1L	-8L shr 1L as shr.v.v	-4 | int64
+bc17-2024.13	shift.shr.l.l -5L 64L	-5L shr 64L as shr.l.l	-5 | int64
+bc17-2024.13	shift.shr.v.v -5L 64L	-5L shr 64L as shr.v.v	-5 | int64
+bc17-2024.13	shift.shr.i.i -5i 1i	-5i shr 1i as shr.i.i	-3 | number
+bc17-2024.13	shift.shr.v.v -5i 1i	-5i shr 1i as shr.v.v	18446744073709551616.00 | number
+bc17-2024.13	shift.shr.i.l -5L 1i	-5L shr 1i as shr.i.l	4294967293 | int64
+bc17-2024.13	shift.shr.v.v -5L 1i	-5L shr 1i as shr.v.v	18446744073709551616.00 | number
+bc17-2024.13	shift.shl.l.l 1L 40L	1L shl 40L as shl.l.l	1099511627776 | int64
+bc17-2024.13	shift.shl.v.v 1L 40L	1L shl 40L as shl.v.v	1099511627776 | int64
+bc17-2024.13	shift.shl.l.l 1L 63L	1L shl 63L as shl.l.l	-9223372036854775808 | int64
+bc17-2024.13	shift.shl.v.v 1L 63L	1L shl 63L as shl.v.v	-9223372036854775808 | int64
+bc17-2024.13	shift.shl.l.l 1L 64L	1L shl 64L as shl.l.l	1 | int64
+bc17-2024.13	shift.shl.v.v 1L 64L	1L shl 64L as shl.v.v	1 | int64
+bc17-2024.13	shift.shl.l.l 1L 65L	1L shl 65L as shl.l.l	2 | int64
+bc17-2024.13	shift.shl.v.v 1L 65L	1L shl 65L as shl.v.v	2 | int64
+bc17-2024.13	shift.shl.i.i 1i 40i	1i shl 40i as shl.i.i	256 | number
+bc17-2024.13	shift.shl.v.v 1i 40i	1i shl 40i as shl.v.v	1099511627776 | number
+bc17-2024.13	shift.shl.i.i 1i 31i	1i shl 31i as shl.i.i	-2147483648 | number
+bc17-2024.13	shift.shl.v.v 1i 31i	1i shl 31i as shl.v.v	2147483648 | number
+bc17-2024.13	tol.conv.d.l 1e19	1e19 as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l 1e19	1e19 as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l -1e19	-1e19 as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l -1e19	-1e19 as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l 9.223372036854776e18	9.223372036854776e18 as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l 9.223372036854776e18	9.223372036854776e18 as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l -9.223372036854776e18	-9.223372036854776e18 as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l -9.223372036854776e18	-9.223372036854776e18 as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l 1e300	1e300 as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l 1e300	1e300 as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l NaN	NaN as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l NaN	NaN as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l inf	inf as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l inf	inf as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l -inf	-inf as conv.d.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.v.l -inf	-inf as conv.v.l	-9223372036854775808 | int64
+bc17-2024.13	tol.conv.d.l 1.5	1.5 as conv.d.l	1 | int64
+bc17-2024.13	tol.conv.v.l 1.5	1.5 as conv.v.l	1 | int64
+bc17-2024.13	tol.conv.d.l -1.5	-1.5 as conv.d.l	-1 | int64
+bc17-2024.13	tol.conv.v.l -1.5	-1.5 as conv.v.l	-1 | int64
+bc17-2024.13	tol.conv.d.l 0.99	0.99 as conv.d.l	0 | int64
+bc17-2024.13	tol.conv.v.l 0.99	0.99 as conv.v.l	0 | int64
+bc17-2024.13	tol.conv.d.l 4294967296.5	4294967296.5 as conv.d.l	4294967296 | int64
+bc17-2024.13	tol.conv.v.l 4294967296.5	4294967296.5 as conv.v.l	4294967296 | int64
+bc17-2024.13	toi.conv.d.i 3000000000.0	3000000000.0 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i 3000000000.0	3000000000.0 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i -3000000000.0	-3000000000.0 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i -3000000000.0	-3000000000.0 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i 2147483648.0	2147483648.0 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i 2147483648.0	2147483648.0 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i -2147483649.0	-2147483649.0 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i -2147483649.0	-2147483649.0 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i 4294967296.0	4294967296.0 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i 4294967296.0	4294967296.0 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i 1e20	1e20 as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i 1e20	1e20 as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i NaN	NaN as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i NaN	NaN as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i inf	inf as conv.d.i	-2147483648 | number
+bc17-2024.13	toi.conv.v.i inf	inf as conv.v.i	-2147483648 | number
+bc17-2024.13	toi.conv.d.i 2147483647.5	2147483647.5 as conv.d.i	2147483647 | number
+bc17-2024.13	toi.conv.v.i 2147483647.5	2147483647.5 as conv.v.i	2147483647 | number
+bc17-2024.13	toi.conv.d.i -0.5	-0.5 as conv.d.i	0 | number
+bc17-2024.13	toi.conv.v.i -0.5	-0.5 as conv.v.i	0 | number
+bc17-2024.13	toi.conv.d.i 1.9	1.9 as conv.d.i	1 | number
+bc17-2024.13	toi.conv.v.i 1.9	1.9 as conv.v.i	1 | number
+bc17-2024.13	toi.conv.d.i -1.9	-1.9 as conv.d.i	-1 | number
+bc17-2024.13	toi.conv.v.i -1.9	-1.9 as conv.v.i	-1 | number
+bc17-2024.13	other.conv.l.d 5L	5L as conv.l.d	5 | number
+bc17-2024.13	other.conv.v.d 5L	5L as conv.v.d	5 | number
+bc17-2024.13	other.conv.l.d 9223372036854775807L	9223372036854775807L as conv.l.d	9223372036854775808.00 | number
+bc17-2024.13	other.conv.v.d 9223372036854775807L	9223372036854775807L as conv.v.d	9223372036854775808.00 | number
+bc17-2024.13	other.conv.l.i 9223372036854775807L	9223372036854775807L as conv.l.i	-1 | number
+bc17-2024.13	other.conv.v.i 9223372036854775807L	9223372036854775807L as conv.v.i	-1 | number
+bc17-2024.13	other.conv.i.l 5i	5i as conv.i.l	5 | int64
+bc17-2024.13	other.conv.v.l 5i	5i as conv.v.l	5 | int64
+bc17-2024.13	other.conv.i.l -5i	-5i as conv.i.l	-5 | int64
+bc17-2024.13	other.conv.v.l -5i	-5i as conv.v.l	-5 | int64
+bc17-2024.13	other.conv.b.d trueb	trueb as conv.b.d	1 | number
+bc17-2024.13	other.conv.v.d trueb	trueb as conv.v.d	1 | number
+bc17-2024.13	other.conv.b.i trueb	trueb as conv.b.i	1 | number
+bc17-2024.13	other.conv.v.i trueb	trueb as conv.v.i	1 | number
+bc17-2024.13	other.conv.i.b 7i	7i as conv.i.b	1 | bool
+bc17-2024.13	other.conv.v.b 7i	7i as conv.v.b	1 | bool
+bc17-2024.13	other.conv.d.b 0.5	0.5 as conv.d.b	0 | bool
+bc17-2024.13	other.conv.v.b 0.5	0.5 as conv.v.b	0 | bool
+bc17-2024.13	other.conv.d.b 0.0	0.0 as conv.d.b	0 | bool
+bc17-2024.13	other.conv.v.b 0.0	0.0 as conv.v.b	0 | bool
+bc17-2024.13	other.conv.d.b -1.0	-1.0 as conv.d.b	0 | bool
+bc17-2024.13	other.conv.v.b -1.0	-1.0 as conv.v.b	0 | bool

@@ -1,0 +1,30 @@
+bc17-2023.8	without OPTN	hello probe without the OPTN chunk	runs
+bc17-2023.8	without LANG	hello probe without the LANG chunk	runs
+bc17-2023.8	without EXTN	hello probe without the EXTN chunk	runs
+bc17-2023.8	without SOND	hello probe without the SOND chunk	runs
+bc17-2023.8	without AGRP	hello probe without the AGRP chunk	runs
+bc17-2023.8	without SPRT	hello probe without the SPRT chunk	runs
+bc17-2023.8	without BGND	hello probe without the BGND chunk	runs
+bc17-2023.8	without PATH	hello probe without the PATH chunk	runs
+bc17-2023.8	without SCPT	hello probe without the SCPT chunk	runs
+bc17-2023.8	without SHDR	hello probe without the SHDR chunk	runs
+bc17-2023.8	without FONT	hello probe without the FONT chunk	runs
+bc17-2023.8	without TMLN	hello probe without the TMLN chunk	runs
+bc17-2023.8	without OBJT	hello probe without the OBJT chunk	runs
+bc17-2023.8	without FEDS	hello probe without the FEDS chunk	runs
+bc17-2023.8	without ACRV	hello probe without the ACRV chunk	runs
+bc17-2023.8	without SEQN	hello probe without the SEQN chunk	runs
+bc17-2023.8	without TAGS	hello probe without the TAGS chunk	runs
+bc17-2023.8	without ROOM	hello probe without the ROOM chunk	fails: killed: no output at all for 25 s
+bc17-2023.8	without DAFL	hello probe without the DAFL chunk	runs
+bc17-2023.8	without EMBI	hello probe without the EMBI chunk	runs
+bc17-2023.8	without PSEM	hello probe without the PSEM chunk	runs
+bc17-2023.8	without PSYS	hello probe without the PSYS chunk	runs
+bc17-2023.8	without TPAG	hello probe without the TPAG chunk	fails: killed: no output at all for 25 s
+bc17-2023.8	without TGIN	hello probe without the TGIN chunk	runs
+bc17-2023.8	without VARI	hello probe without the VARI chunk	fails: killed: no output at all for 25 s
+bc17-2023.8	without FUNC	hello probe without the FUNC chunk	fails: killed: no output at all for 25 s
+bc17-2023.8	without FEAT	hello probe without the FEAT chunk	runs
+bc17-2023.8	without TXTR	hello probe without the TXTR chunk	runs
+bc17-2023.8	without AUDO	hello probe without the AUDO chunk	runs
+bc17-2023.8	without GEN8	hello probe without the GEN8 chunk	fails: exited with code 0

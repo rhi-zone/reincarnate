@@ -1,0 +1,21 @@
+bc16-1.0.0.1539	without OPTN	hello probe without the OPTN chunk	runs
+bc16-1.0.0.1539	without LANG	hello probe without the LANG chunk	runs
+bc16-1.0.0.1539	without EXTN	hello probe without the EXTN chunk	runs
+bc16-1.0.0.1539	without SOND	hello probe without the SOND chunk	runs
+bc16-1.0.0.1539	without AGRP	hello probe without the AGRP chunk	runs
+bc16-1.0.0.1539	without SPRT	hello probe without the SPRT chunk	runs
+bc16-1.0.0.1539	without BGND	hello probe without the BGND chunk	runs
+bc16-1.0.0.1539	without PATH	hello probe without the PATH chunk	runs
+bc16-1.0.0.1539	without SCPT	hello probe without the SCPT chunk	runs
+bc16-1.0.0.1539	without SHDR	hello probe without the SHDR chunk	runs
+bc16-1.0.0.1539	without FONT	hello probe without the FONT chunk	runs
+bc16-1.0.0.1539	without TMLN	hello probe without the TMLN chunk	runs
+bc16-1.0.0.1539	without OBJT	hello probe without the OBJT chunk	runs
+bc16-1.0.0.1539	without ROOM	hello probe without the ROOM chunk	fails: exited with code 1
+bc16-1.0.0.1539	without DAFL	hello probe without the DAFL chunk	runs
+bc16-1.0.0.1539	without TPAG	hello probe without the TPAG chunk	fails: exited with code 139
+bc16-1.0.0.1539	without VARI	hello probe without the VARI chunk	runs
+bc16-1.0.0.1539	without FUNC	hello probe without the FUNC chunk	fails: killed: no output at all for 25 s
+bc16-1.0.0.1539	without TXTR	hello probe without the TXTR chunk	runs
+bc16-1.0.0.1539	without AUDO	hello probe without the AUDO chunk	runs
+bc16-1.0.0.1539	without GEN8	hello probe without the GEN8 chunk	fails: exited with code 139
