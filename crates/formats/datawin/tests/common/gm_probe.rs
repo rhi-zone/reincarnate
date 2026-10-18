@@ -1010,6 +1010,29 @@ pub fn disputed_cases() -> Vec<Case> {
             }));
         }
     }
+    // A sweep of shift counts: every count from -130 to 130, then each power of two and its
+    // neighbours from 2^5 to 2^63, both signs. Typed operands only.
+    {
+        let mut counts: Vec<i64> = (-130..=130).collect();
+        for k in 5..=63u32 {
+            for d in [-1i128, 0, 1] {
+                for sign in [1i128, -1] {
+                    let n = sign * ((1i128 << k) + d);
+                    if let Ok(n) = i64::try_from(n) {
+                        if !counts.contains(&n) {
+                            counts.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        for op in [O::Shl, O::Shr] {
+            for &n in &counts {
+                let a = if op == O::Shl { 1 } else { -8 };
+                out.push(bin("shiftsweep", op, V::L(a), V::L(n), false, None));
+            }
+        }
+    }
     // Real to Int64 and to Int32.
     for d in [
         1e19,

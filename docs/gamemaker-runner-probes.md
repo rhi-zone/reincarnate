@@ -237,9 +237,11 @@ Left operand `1` for `<<` and `-8` for `>>`. Counts 31, 32, 33 and 63 agree ever
 | -64 | `0` | `1` | `-1` | `-8` |
 | -65 | `0` | `-9223372036854775808` | `-1` | `-1` |
 
-Bytecode 16 and 17: the count is taken modulo 64 (`n & 63`), negative counts included. Bytecode 15: any
-count of 64 or more, or any negative count, gives `0` for `<<` and the sign fill (`-1`) for `>>`. The
-`v.v` (Variable) forms are in the results.
+Bytecode 16 and 17: the count is taken modulo 64 (`n & 63`), negative counts included. Bytecode 15: the
+rows above show `0` for 64 to 129 and for -1 to -65, but `1 << 128` is `0` too while
+`1 << -2^31` is `1`: it is not "64 or more or negative" (an earlier version of this paragraph said
+that; the counts 128, 256 and 2^31 refute it). The rule fitted from the sweep is below. The `v.v`
+(Variable) forms are in the results.
 
 Counts of 2^31 and above (`shiftbig` rows; typed `l.l` and `v.v` agree on every runner and count):
 
@@ -253,9 +255,23 @@ Counts of 2^31 and above (`shiftbig` rows; typed `l.l` and `v.v` agree on every 
 | -2^31 | `1` | `1` | `-8` |
 | -2^63 | `1` | `1` | `-8` |
 
-From 2^31 up (and for -2^31, -2^63) all six runners take the count modulo 64; the one exception is
-`1 << (2^63 - 1)` on bytecode 15, which is `0`. So for counts of 2^31 and above the translation
-(which masks them) agrees with every runner except that one case.
+#### The bytecode 15 rule, fitted
+
+Sweep (`shiftsweep` rows, typed `l.l`, every runner): `1 << n` and `-8 >> n` for every n from -130 to
+130 and for 2^k - 1, 2^k, 2^k + 1 with k from 5 to 63, both signs (those that fit an Int64): 594
+counts, 1188 points per runner.
+
+- **Bytecode 16 and 17 (five runners):** `result = x << (n & 63)` / `x >> (n & 63)` explains all 1188
+  points on each.
+- **Bytecode 15:** with `b = n & 0xFF` (the low 8 bits of the count, unsigned): if `b >= 64` the
+  result is `0` for `<<` and `-1` for `>>` (of the negative operand); otherwise it is `x << b` /
+  `x >> b`. This explains all 1188 sweep points, and also all 84 `shiftc`/`shiftbig` points (typed and
+  Variable), so the rule is established for the points probed. (It is the rule of a count held in an
+  8-bit unsigned: 64 to 255 give zero, 256 wraps to 0, -1 is 255. That is the observation, not a
+  claim about how the runner is written.) Probed examples: `1 << 128 = 0`, `1 << 256 = 1`,
+  `1 << -1 = 0`, `1 << -256 = 1`, `1 << (2^63 - 1) = 0` (low byte 255), `1 << -2^31 = 1` (low byte 0).
+
+For counts of 2^31 and above the five later runners take the count modulo 64.
 
 ### `Push` with data type Float or Boolean
 
@@ -323,8 +339,8 @@ because a source does not establish them" and the rules marked as translated fro
   translation masks it (`1 << -1` would be `-9223372036854775808`). Only the bytecode 15 runner
   agrees with the translation, and only for counts from 64 up to 2^31. The `shl_i64` builtin
   itself (mask the count to 6 bits, `lower.rs`, `const_fold.rs`) is exactly the bytecode 16 and 17
-  behaviour. The same masking holds for `>>` on those runners (`-8 >> 64` is `-8`); on bytecode 15 a
-  count of 64 or more or a negative one fills with the sign.
+  behaviour. The same masking holds for `>>` on those runners (`-8 >> 64` is `-8`); on bytecode 15 `>>`
+  follows the same low-byte rule with the sign fill (`-1`) in place of 0.
 - **Real to Int32.** The translated rule (ToInt32, modular) is **contradicted**: every out-of-range
   value, NaN and infinity gives `-2147483648`; in range it truncates toward zero.
 - **Real to Int64.** HTML5's saturation and NaN-is-0 are **contradicted**: every out-of-range value,
