@@ -1671,3 +1671,140 @@ fn logical_or_in_branch_no_duplicate_decl() {
         debug_body(&ast.body)
     );
 }
+
+/// The names assigned in a body, in order, and the expressions assigned.
+fn assigned(body: &[Stmt]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    fn walk(body: &[Stmt], out: &mut Vec<(String, String)>) {
+        for stmt in body {
+            match stmt {
+                Stmt::Assign {
+                    target: Expr::Var(name),
+                    value,
+                } => out.push((name.clone(), format!("{value:?}"))),
+                Stmt::VarDecl {
+                    name,
+                    init: Some(value),
+                    ..
+                } => out.push((name.clone(), format!("{value:?}"))),
+                Stmt::While { body, .. } | Stmt::Loop { body } => walk(body, out),
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, out);
+                    walk(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(body, &mut out);
+    out
+}
+
+/// The assignments of one branch edge are a parallel copy: a source that reads a
+/// variable an earlier assignment of the edge writes is evaluated first.
+///
+/// `loop (a, b) { (a, b) = (b, a) }` is a swap, and
+/// `loop (i, s) { (i, s) = (i + 1, s + i) }` has a sum that reads the old `i`
+/// when it is assigned after `i`.
+#[test]
+fn parallel_copy_reads_the_values_before_the_edge() {
+    let sig = FunctionSig {
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+    let n = fb.param(0);
+    let start = fb.param(1);
+    let (header, state) = fb.create_block_with_params(&[Type::Float(64), Type::Float(64)]);
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.br(header, &[start, n]).unwrap();
+
+    fb.switch_to_block(header);
+    let more = fb.cmp(CmpKind::Lt, state[0], n);
+    fb.br_if(more, body, &[], exit, &[]).unwrap();
+
+    fb.switch_to_block(body);
+    // The sum is built from the old `i`, and `i` is assigned first.
+    let one = fb.const_float(1.0);
+    let next_i = fb.add(state[0], one).unwrap();
+    let next_s = fb.add(state[1], state[0]).unwrap();
+    fb.br(header, &[next_i, next_s]).unwrap();
+
+    fb.switch_to_block(exit);
+    fb.ret(Some(state[1]));
+
+    let mut func = fb.build();
+    let shape = structurize(&mut func).unwrap();
+    let ast = lower_function_linear(
+        &func,
+        &func.name,
+        &shape,
+        &LoweringConfig::with_core_module(),
+        &DebugConfig::none(),
+    )
+    .unwrap();
+    let assigns = assigned(&ast.body);
+    let i = func
+        .value_names
+        .get(&state[0])
+        .cloned()
+        .unwrap_or_else(|| format!("v{}", state[0].index()));
+    // Nothing reads `i` after `i` is assigned: the sum is computed into a
+    // constant first, or assigned before `i`.
+    let position = |name: &str| assigns.iter().rposition(|(n, _)| n == name);
+    let i_at = position(&i).expect("i is assigned");
+    for (at, (name, value)) in assigns.iter().enumerate() {
+        if at > i_at && *name != i {
+            assert!(
+                !value.contains(&format!("Var(\"{i}\")")),
+                "`{name}` is assigned after `{i}` and reads it: {assigns:?}"
+            );
+        }
+    }
+}
+
+/// A swap needs a temporary.
+#[test]
+fn parallel_copy_swap_uses_a_temporary() {
+    let sig = FunctionSig {
+        params: vec![Type::Float(64), Type::Float(64)],
+        return_ty: Type::Float(64),
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+    let a0 = fb.param(0);
+    let b0 = fb.param(1);
+    let (header, state) = fb.create_block_with_params(&[Type::Float(64), Type::Float(64)]);
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.br(header, &[a0, b0]).unwrap();
+
+    fb.switch_to_block(header);
+    let more = fb.cmp(CmpKind::Lt, state[0], state[1]);
+    fb.br_if(more, body, &[], exit, &[]).unwrap();
+
+    fb.switch_to_block(body);
+    fb.br(header, &[state[1], state[0]]).unwrap();
+
+    fb.switch_to_block(exit);
+    fb.ret(Some(state[0]));
+
+    let mut func = fb.build();
+    let shape = structurize(&mut func).unwrap();
+    let ast = lower_function_linear(
+        &func,
+        &func.name,
+        &shape,
+        &LoweringConfig::with_core_module(),
+        &DebugConfig::none(),
+    )
+    .unwrap();
+    let text = debug_body(&ast.body);
+    assert!(text.contains("_next"), "no temporary in {text}");
+}

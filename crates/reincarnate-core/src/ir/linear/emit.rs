@@ -64,6 +64,8 @@ pub(super) struct EmitCtx<'a> {
     /// Pending-lazy values protected from flush_pending_reads (header reads
     /// that shouldn't be flushed into nested bodies).
     flush_protected: HashSet<ValueId>,
+    /// Names of the temporaries that parallel copies introduced.
+    hazard_temps: HashSet<String>,
     /// First lowering error recorded during emission; surfaced by
     /// `lower_function_linear` after `emit_stmts` returns.
     pub(super) error: Option<CoreError>,
@@ -426,6 +428,7 @@ impl<'a> EmitCtx<'a> {
             referenced_block_params: HashSet::new(),
             all_block_params,
             flush_protected: HashSet::new(),
+            hazard_temps: HashSet::new(),
             error: None,
         })
     }
@@ -1082,8 +1085,19 @@ impl<'a> EmitCtx<'a> {
     }
 
     fn emit_stmts_into(&mut self, stmts: &[LinearStmt], out: &mut Vec<Stmt>) {
-        for stmt in stmts {
-            self.emit_one(stmt, out);
+        let mut i = 0;
+        while i < stmts.len() {
+            if matches!(stmts[i], LinearStmt::Assign { .. }) {
+                // The assignments of one branch edge are a parallel copy.
+                let start = i;
+                while i < stmts.len() && matches!(stmts[i], LinearStmt::Assign { .. }) {
+                    i += 1;
+                }
+                self.emit_assign_group(&stmts[start..i], out);
+            } else {
+                self.emit_one(&stmts[i], out);
+                i += 1;
+            }
         }
     }
 
@@ -1108,7 +1122,7 @@ impl<'a> EmitCtx<'a> {
         match stmt {
             LinearStmt::Def { result, inst_id } => self.emit_def(*result, *inst_id, stmts),
             LinearStmt::Effect { inst_id } => self.emit_effect(*inst_id, stmts),
-            LinearStmt::Assign { dst, src } => self.emit_assign(*dst, *src, stmts),
+            LinearStmt::Assign { .. } => self.emit_assign_group(std::slice::from_ref(stmt), stmts),
             LinearStmt::Return { value } => {
                 stmts.push(Stmt::Return(value.map(|v| self.build_val(v))));
             }
@@ -1385,20 +1399,70 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    fn emit_assign(&mut self, dst: ValueId, src: ValueId, stmts: &mut Vec<Stmt>) {
-        // Skip identity assignments (same ValueId) — these are always no-ops.
-        if dst == src {
-            return;
+    /// Emit a run of assignments to block parameters, which are one parallel
+    /// copy: every source is read before any destination is written.
+    ///
+    /// A source built after an earlier assignment of the run reads the new value
+    /// of that destination when its expression mentions it (a deferred
+    /// `charCodeAt(i)` after `i = i + 1`, or `b = a` after `a = b`). Such a
+    /// source is evaluated into a constant before the first assignment.
+    fn emit_assign_group(&mut self, group: &[LinearStmt], stmts: &mut Vec<Stmt>) {
+        let mut built: Vec<(String, Expr)> = Vec::new();
+        for stmt in group {
+            let LinearStmt::Assign { dst, src } = stmt else {
+                continue;
+            };
+            // Skip identity assignments (same ValueId) — these are always no-ops.
+            if dst == src {
+                continue;
+            }
+            let target_name = self.value_name(*dst);
+            let value = self.build_val(*src);
+            // Name-based self-assignments are cleaned up by eliminate_self_assigns
+            // which runs before ternary rewrite.
+            self.referenced_block_params.insert(*dst);
+            built.push((target_name, value));
         }
-        let target_name = self.value_name(dst);
-        let value = self.build_val(src);
-        // Name-based self-assignments are cleaned up by eliminate_self_assigns
-        // which runs before ternary rewrite.
-        self.referenced_block_params.insert(dst);
-        stmts.push(Stmt::Assign {
-            target: Expr::Var(target_name),
-            value,
-        });
+        let mut written: Vec<String> = Vec::new();
+        let mut assigns: Vec<Stmt> = Vec::new();
+        for (name, value) in built {
+            let value = if written
+                .iter()
+                .any(|w| crate::ir::ast_passes::expr_references_var(&value, w))
+            {
+                let temp = self.fresh_temp_name(&format!("{name}_next"));
+                stmts.push(Stmt::VarDecl {
+                    name: temp.clone(),
+                    ty: None,
+                    init: Some(value),
+                    mutable: false,
+                });
+                Expr::Var(temp)
+            } else {
+                value
+            };
+            written.push(name.clone());
+            assigns.push(Stmt::Assign {
+                target: Expr::Var(name),
+                value,
+            });
+        }
+        stmts.extend(assigns);
+    }
+
+    /// A name for a temporary that no value and no earlier temporary has.
+    fn fresh_temp_name(&mut self, base: &str) -> String {
+        let taken = |ctx: &Self, name: &str| {
+            ctx.hazard_temps.contains(name) || ctx.value_names.values().any(|n| n == name)
+        };
+        let mut name = base.to_string();
+        let mut i = 2;
+        while taken(self, &name) {
+            name = format!("{base}{i}");
+            i += 1;
+        }
+        self.hazard_temps.insert(name.clone());
+        name
     }
 
     fn emit_if(
