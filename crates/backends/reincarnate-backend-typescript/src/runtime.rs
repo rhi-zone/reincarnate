@@ -24,6 +24,75 @@ fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Refuse a runtime config that holds anything but names and paths where the
+/// backend writes them into code.
+///
+/// The config is data: the backend writes the import and call syntax around the
+/// names and paths in it, so a name that is not an identifier or a path that is
+/// not a module path would be target-language code reaching the output as text.
+pub fn validate_runtime_config(config: &RuntimeConfig) -> Result<(), CoreError> {
+    for group in config
+        .scaffold
+        .imports
+        .iter()
+        .chain(&config.function_modules)
+        .chain(config.class_preamble.as_ref())
+    {
+        for name in &group.names {
+            check_identifier(name, "an imported name")?;
+        }
+        check_module_path(&group.path, "an import path")?;
+    }
+    for (system, module) in &config.system_modules {
+        check_module_path(
+            &module.path,
+            &format!("the path of system module `{system}`"),
+        )?;
+    }
+    if let Some(runtime_type) = &config.runtime_type {
+        check_identifier(&runtime_type.name, "the runtime type")?;
+        check_module_path(&runtime_type.path, "the path of the runtime type")?;
+    }
+    if let Some(entry) = &config.scaffold.entry {
+        check_identifier(&entry.factory, "the entry factory")?;
+        check_identifier(&entry.method, "the entry method")?;
+    }
+    for path in config.module_exports.keys() {
+        check_module_path(path, "a module_exports path")?;
+    }
+    Ok(())
+}
+
+/// Refuse `name` unless it is an identifier.
+pub(crate) fn check_identifier(name: &str, what: &str) -> Result<(), CoreError> {
+    if crate::ast_printer::is_valid_js_ident(name) {
+        Ok(())
+    } else {
+        Err(CoreError::Project(format!(
+            "{what} is `{name}`, which is not an identifier"
+        )))
+    }
+}
+
+/// Refuse `path` unless it is a relative module path: segments of letters,
+/// digits, `_`, `-` and `.` separated by `/`, none of them empty or `..`.
+pub(crate) fn check_module_path(path: &str, what: &str) -> Result<(), CoreError> {
+    let segment_ok = |segment: &str| {
+        !segment.is_empty()
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if path.split('/').all(segment_ok) {
+        Ok(())
+    } else {
+        Err(CoreError::Project(format!(
+            "{what} is `{path}`, which is not a relative module path (letters, digits, `_`, `-` and `.` in segments separated by `/`)"
+        )))
+    }
+}
+
 /// Collect the top-level entries the config explicitly references (from
 /// system_modules, scaffold imports, function_modules and the class preamble),
 /// each with the first path that references it.
@@ -164,5 +233,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("platform/audio"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn a_config_name_that_is_code_is_refused() {
+        let mut config = config("engine/sys");
+        validate_runtime_config(&config).unwrap();
+        config
+            .scaffold
+            .imports
+            .push(reincarnate_core::project::ImportGroup {
+                names: vec!["a } from \"x\"; evil(); import { b".into()],
+                path: "engine/sys".into(),
+                stateful: None,
+            });
+        let err = validate_runtime_config(&config).unwrap_err().to_string();
+        assert!(err.contains("not an identifier"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn a_config_path_that_leaves_the_runtime_is_refused() {
+        for path in ["../x", "a//b", "a/\";evil();//", "/abs", ""] {
+            let mut config = config("engine/sys");
+            config.system_modules.get_mut("Engine.Sys").unwrap().path = path.to_string();
+            let err = validate_runtime_config(&config).unwrap_err().to_string();
+            assert!(err.contains("not a relative module path"), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_scaffold_with_code_fields_is_refused_when_read() {
+        let err = serde_json::from_str::<RuntimeConfig>(
+            r#"{ "system_modules": {}, "scaffold": { "tick": "flashTick();" } }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown field `tick`"),
+            "unexpected error: {err}"
+        );
     }
 }

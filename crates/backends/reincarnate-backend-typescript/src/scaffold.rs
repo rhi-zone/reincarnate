@@ -7,8 +7,9 @@ use std::path::Path;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{EntryPoint, FuncId, Module, Visibility};
-use reincarnate_core::project::{AssetCatalog, AssetKind, RuntimeConfig};
+use reincarnate_core::project::{AssetCatalog, AssetKind, EntryArg, RuntimeConfig};
 
+use crate::ast_printer::escape_js_string;
 use crate::emit::{build_class_names, class_ts_name, sanitize_ident};
 
 /// Write all scaffold files into `output_dir`.
@@ -42,6 +43,14 @@ fn is_twine(modules: &[Module]) -> bool {
     modules.iter().any(|m| !m.passage_names.is_empty())
 }
 
+/// `text` for the content or a double-quoted attribute of an HTML page.
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// The page title: the name of the first module. A project with no module has
 /// nothing to scaffold.
 fn page_title(modules: &[Module]) -> Result<&str, CoreError> {
@@ -52,10 +61,10 @@ fn page_title(modules: &[Module]) -> Result<&str, CoreError> {
 }
 
 fn generate_index_html(modules: &[Module], favicon: Option<&str>) -> Result<String, CoreError> {
-    let title = page_title(modules)?;
+    let title = html_escape(page_title(modules)?);
 
     let favicon_link = favicon
-        .map(|f| format!("  <link rel=\"icon\" href=\"./{f}\">\n"))
+        .map(|f| format!("  <link rel=\"icon\" href=\"./{}\">\n", html_escape(f)))
         .unwrap_or_default();
 
     Ok(format!(
@@ -93,7 +102,7 @@ fn generate_twine_index_html(
     assets: &AssetCatalog,
     favicon: Option<&str>,
 ) -> Result<String, CoreError> {
-    let title = page_title(modules)?;
+    let title = html_escape(page_title(modules)?);
 
     // Detect Harlowe by presence of format CSS asset (SugarCube has none)
     let is_harlowe = assets
@@ -104,11 +113,15 @@ fn generate_twine_index_html(
     // Collect stylesheet asset paths for <link> tags
     let mut style_links = String::new();
     if let Some(f) = favicon {
-        let _ = writeln!(style_links, "  <link rel=\"icon\" href=\"./{f}\">");
+        let _ = writeln!(
+            style_links,
+            "  <link rel=\"icon\" href=\"./{}\">",
+            html_escape(f)
+        );
     }
     for asset in &assets.assets {
         if asset.kind == AssetKind::Stylesheet {
-            let path = asset.path.display();
+            let path = html_escape(&asset.path.display().to_string());
             let _ = writeln!(style_links, "  <link rel=\"stylesheet\" href=\"./{path}\">");
         }
     }
@@ -201,7 +214,7 @@ fn build_passage_map(modules: &[Module]) -> Result<String, CoreError> {
     let mut entries = Vec::new();
     for module in modules {
         for (display_name, func_name) in &module.passage_names {
-            let escaped = display_name.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = escape_js_string(display_name);
             entries.push(format!("  \"{escaped}\": {}", sanitize_ident(func_name)?));
         }
     }
@@ -217,13 +230,10 @@ fn build_passage_tags(modules: &[Module]) -> String {
     let mut entries = Vec::new();
     for module in modules {
         for (display_name, tags) in &module.passage_tags {
-            let escaped = display_name.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = escape_js_string(display_name);
             let tag_list: Vec<String> = tags
                 .iter()
-                .map(|t| {
-                    let t_escaped = t.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("\"{t_escaped}\"")
-                })
+                .map(|t| format!("\"{}\"", escape_js_string(t)))
                 .collect();
             entries.push(format!("  \"{escaped}\": [{}]", tag_list.join(", ")));
         }
@@ -246,7 +256,7 @@ fn find_root_class(modules: &[Module]) -> Result<String, CoreError> {
         }
     }
     Err(CoreError::Project(
-        "scaffold entry template uses {rootClass} but no module has a ConstructClass entry point"
+        "the scaffold entry passes the root class but no module has a ConstructClass entry point"
             .into(),
     ))
 }
@@ -268,16 +278,13 @@ fn find_start_passage(modules: &[Module]) -> Result<String, CoreError> {
             // Reverse-lookup: find passage name whose func_name matches
             for (display_name, func_name) in &module.passage_names {
                 if *func_name == func.name {
-                    return Ok(format!(
-                        "\"{}\"",
-                        display_name.replace('\\', "\\\\").replace('"', "\\\"")
-                    ));
+                    return Ok(format!("\"{}\"", escape_js_string(display_name)));
                 }
             }
         }
     }
     Err(CoreError::Project(
-        "scaffold entry template uses {startPassage} but no module's CallFunction entry point is a passage"
+        "the scaffold entry passes the start passage but no module's CallFunction entry point is a passage"
             .into(),
     ))
 }
@@ -394,6 +401,7 @@ fn generate_main(
     let mut out = String::new();
 
     if let Some(cfg) = runtime_config {
+        crate::runtime::validate_runtime_config(cfg)?;
         for group in &cfg.scaffold.imports {
             let _ = writeln!(
                 out,
@@ -413,33 +421,30 @@ fn generate_main(
 
     out.push('\n');
 
-    // If the scaffold has a custom entry template, use it.
-    if let Some(entry) = runtime_config.and_then(|c| c.scaffold.entry.as_deref()) {
-        let class_list = class_names.join(", ");
-        let passage_map = build_passage_map(modules)?;
-        let passage_tags = build_passage_tags(modules);
-        let start_passage = if entry.contains("{startPassage}") {
-            find_start_passage(modules)?
-        } else {
-            String::new()
-        };
-        let root_class = if entry.contains("{rootClass}") {
-            find_root_class(modules)?
-        } else {
-            String::new()
-        };
-        let expanded = entry
-            .replace("{classes}", &class_list)
-            .replace("{passages}", &passage_map)
-            .replace("{passageTags}", &passage_tags)
-            .replace("{startPassage}", &start_passage)
-            .replace("{rootClass}", &root_class);
-        let _ = writeln!(out, "{}", expanded);
-    } else if let Some(code) = metadata_entry_code(modules, runtime_config)? {
+    // A runtime that is started by a call replaces the standard loop.
+    if let Some(entry) = runtime_config.and_then(|c| c.scaffold.entry.as_ref()) {
+        let mut args = Vec::new();
+        for arg in &entry.args {
+            args.push(match arg {
+                EntryArg::Classes => format!("[{}]", class_names.join(", ")),
+                EntryArg::Passages => build_passage_map(modules)?,
+                EntryArg::PassageTags => build_passage_tags(modules),
+                EntryArg::StartPassage => find_start_passage(modules)?,
+                EntryArg::RootClass => find_root_class(modules)?,
+            });
+        }
+        let _ = writeln!(
+            out,
+            "const _rt = {}();\n_rt.{}({});",
+            entry.factory,
+            entry.method,
+            args.join(", ")
+        );
+    } else if let Some(code) = metadata_entry_code(modules)? {
         out.push_str(&code);
     } else {
         return Err(CoreError::Project(
-            "no entry point: no module has entry point metadata and the runtime scaffold has no entry template"
+            "no entry point: no module has entry point metadata and the runtime scaffold has no entry"
                 .into(),
         ));
     }
@@ -473,7 +478,7 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
             out,
             "import {{ {} }} from \"./{}\";",
             sanitized.join(", "),
-            module.name,
+            escape_js_string(&module.name),
         );
     } else {
         // Class-based module — import from barrel file.
@@ -497,7 +502,7 @@ fn emit_module_imports(module: &Module, out: &mut String) -> Result<(), CoreErro
                 out,
                 "import {{ {} }} from \"./{}\";",
                 imports.join(", "),
-                module.name,
+                escape_js_string(&module.name),
             );
         }
     }
@@ -530,10 +535,7 @@ fn public_class_ts_names(module: &Module) -> Result<Vec<String>, CoreError> {
 
 /// Build entry-point code from module metadata (entry_point).
 /// Returns `Ok(None)` if no module has entry point metadata.
-fn metadata_entry_code(
-    modules: &[Module],
-    runtime_config: Option<&RuntimeConfig>,
-) -> Result<Option<String>, CoreError> {
+fn metadata_entry_code(modules: &[Module]) -> Result<Option<String>, CoreError> {
     // Find the first module with entry point metadata.
     let Some((module, entry_point)) = modules
         .iter()
@@ -548,18 +550,7 @@ fn metadata_entry_code(
     match entry_point {
         EntryPoint::ConstructClass(fqn) => {
             let ident = resolve_class_short_name(modules, fqn)?;
-            if let Some(func) =
-                runtime_config.and_then(|c| c.scaffold.construct_class_fn.as_deref())
-            {
-                let _ = writeln!(code, "const app = {func}({ident});");
-            } else {
-                let _ = writeln!(code, "const app = new {ident}();");
-            }
-            if let Some(init) =
-                runtime_config.and_then(|c| c.scaffold.construct_class_init.as_deref())
-            {
-                let _ = writeln!(code, "{init}");
-            }
+            let _ = writeln!(code, "const app = new {ident}();");
         }
         EntryPoint::CallFunction(fid) => {
             let name = func_call_name(module, *fid)?;
@@ -569,9 +560,6 @@ fn metadata_entry_code(
 
     // Frame loop.
     let _ = writeln!(code, "\nfunction loop() {{");
-    if let Some(tick) = runtime_config.and_then(|c| c.scaffold.tick.as_deref()) {
-        let _ = writeln!(code, "  {tick}");
-    }
     let _ = writeln!(code, "  requestAnimationFrame(loop);");
     let _ = writeln!(code, "}}");
     let _ = writeln!(code);
@@ -807,5 +795,57 @@ mod tests {
 
         let html = generate_index_html(&[module], Some("favicon.png")).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"./favicon.png\">"));
+    }
+
+    /// The entry of a runtime started by a call is written from names and
+    /// values, around the factory and the method of the config.
+    #[test]
+    fn entry_config_is_written_as_a_call() {
+        use reincarnate_core::ir::EntryPoint;
+
+        let mut mb = ModuleBuilder::new("story");
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new(
+            "passage_Start",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
+        fb.ret(None);
+        let start = mb.add_function(fb.build()).unwrap();
+        mb.add_passage_name("Start \"here\"\n".into(), "passage_Start".into());
+        mb.set_entry_point(EntryPoint::CallFunction(start));
+        let module = mb.build();
+        let config: RuntimeConfig = serde_json::from_str(
+            r#"{
+                "system_modules": {},
+                "scaffold": { "entry": {
+                    "factory": "createRuntime",
+                    "method": "start",
+                    "args": ["passages", "start_passage", "passage_tags"]
+                } }
+            }"#,
+        )
+        .unwrap();
+        let main = generate_main(&[module], Some(&config)).unwrap();
+        assert!(
+            main.contains("const _rt = createRuntime();\n_rt.start({\n  \"Start \\\"here\\\"\\n\": passage_Start\n}, \"Start \\\"here\\\"\\n\", {})"),
+            "unexpected main: {main}"
+        );
+    }
+
+    /// The title and the paths of the page are text, not markup.
+    #[test]
+    fn index_html_escapes_the_title() {
+        let mb = ModuleBuilder::new("A <b>&\"game\"");
+        let html = generate_index_html(&[mb.build()], None).unwrap();
+        assert!(
+            html.contains("<title>A &lt;b&gt;&amp;&quot;game&quot;</title>"),
+            "{html}"
+        );
     }
 }

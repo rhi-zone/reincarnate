@@ -15,7 +15,11 @@
   },
   "scaffold": {
     "imports": [{ "names": ["createSugarCubeRuntime"], "path": "sugarcube/runtime" }],
-    "entry": "const _rt = createSugarCubeRuntime();\n_rt.start({passages}, {startPassage}, {passageTags});"
+    "entry": {
+      "factory": "createSugarCubeRuntime",
+      "method": "start",
+      "args": ["passages", "start_passage", "passage_tags"]
+    }
   },
   "class_preamble": null,
   "type_definitions": {},

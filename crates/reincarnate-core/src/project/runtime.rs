@@ -104,30 +104,19 @@ pub struct RuntimeType {
 }
 
 /// Configuration for the generated entry point (`main.ts`).
+///
+/// It holds names and paths, never target-language code: the backend writes the
+/// code around them and refuses a name that is not an identifier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScaffoldConfig {
     /// Additional imports for the entry point file.
     #[serde(default)]
     pub imports: Vec<ImportGroup>,
-    /// Code after `new ClassName()` for ConstructClass entries
-    /// (e.g. `"stage.addChild(app);"`).
+    /// The entry point of a project that the runtime starts with a call, in
+    /// place of the standard `requestAnimationFrame` loop.
     #[serde(default)]
-    pub construct_class_init: Option<String>,
-    /// Wrapper function for ConstructClass entries.
-    /// When set, emits `const app = fn(ClassName);` instead of
-    /// `const app = new ClassName();`.
-    /// The function is responsible for construction and any post-init
-    /// (e.g. adding to the display list).
-    #[serde(default)]
-    pub construct_class_fn: Option<String>,
-    /// Code called each frame in the game loop (e.g. `"flashTick();"`).
-    #[serde(default)]
-    pub tick: Option<String>,
-    /// Custom entry code replacing the standard rAF loop.
-    /// When set, this template is emitted instead of the timing/rAF loop.
-    /// Supports `{classes}` placeholder for an array of all emitted class names.
-    #[serde(default)]
-    pub entry: Option<String>,
+    pub entry: Option<EntryConfig>,
     /// npm dependencies to include in the generated package.json.
     /// e.g. `{ "jquery": "^3.7.0" }`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -136,6 +125,37 @@ pub struct ScaffoldConfig {
     /// e.g. `{ "@types/jquery": "^3.5.0" }`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dev_dependencies: BTreeMap<String, String>,
+}
+
+/// A runtime that is started by creating it with an imported factory function
+/// and calling one of its methods: `const _rt = factory(); _rt.method(args);`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryConfig {
+    /// The imported function that creates the runtime (e.g.
+    /// `"createSugarCubeRuntime"`).
+    pub factory: String,
+    /// The method of the runtime that starts the project (e.g. `"start"`).
+    pub method: String,
+    /// The arguments of that method, in order.
+    #[serde(default)]
+    pub args: Vec<EntryArg>,
+}
+
+/// A value the backend knows about the project, passed to the start method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryArg {
+    /// An array of all emitted class names.
+    Classes,
+    /// The map from passage display names to their functions.
+    Passages,
+    /// The map from passage display names to their tags.
+    PassageTags,
+    /// The display name of the start passage, as a string.
+    StartPassage,
+    /// The name of the class of the `ConstructClass` entry point.
+    RootClass,
 }
 
 /// A group of named imports from a single path.

@@ -12,7 +12,10 @@
   },
   "scaffold": {
     "imports": [{ "names": ["createHarloweRuntime"], "path": "harlowe/runtime" }],
-    "entry": "const _rt = createHarloweRuntime();\n_rt.start();",
+    "entry": {
+      "factory": "createHarloweRuntime",
+      "method": "start"
+    },
     "dependencies": {
     }
   },
