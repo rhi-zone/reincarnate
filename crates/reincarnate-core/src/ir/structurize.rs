@@ -1539,8 +1539,14 @@ impl<'a> Structurizer<'a> {
                 break;
             }
 
-            // Only follow unconditional branches (linear chain).
+            // Only follow unconditional branches (linear chain). A block that
+            // ends in a conditional branch starts the code after the loop (the
+            // chain is not that code's only path), so it stays for
+            // `structurize_loop` to continue with.
             let term = self.terminator(current).clone();
+            if matches!(term, Terminator::BrIf { .. } | Terminator::Switch { .. }) {
+                break;
+            }
             chain.push(current);
             chain_set.insert(current);
             self.emitted.insert(current);
@@ -3277,5 +3283,88 @@ mod tests {
             has_block_outside_loop(&shape, exit),
             "Exit block should appear outside the loop (post-loop code not dropped): {shape:?}"
         );
+    }
+
+    /// A loop exit that has instructions and ends in a conditional branch starts
+    /// the code after the loop: both of its arms must be emitted after the loop.
+    ///
+    /// Before the fix `loop_exit_shape` consumed such a block as the break path
+    /// (it only meant to follow unconditional branches), marked it emitted, and
+    /// the code after the loop was dropped.
+    #[test]
+    fn loop_exit_that_branches_keeps_the_code_after_the_loop() {
+        let sig = FunctionSig {
+            params: vec![Type::Int(64)],
+            return_ty: Type::Int(64),
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new(
+            "branching_exit",
+            sig,
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
+        let param = fb.param(0);
+
+        let header = fb.create_block();
+        let first = fb.create_block();
+        let second = fb.create_block();
+        let (join, joined) = fb.create_block_with_params(&[Type::Bool]);
+        let back = fb.create_block();
+        let exit = fb.create_block();
+        let after_true = fb.create_block();
+        let after_false = fb.create_block();
+
+        fb.br(header, &[]).unwrap();
+
+        // header: a condition that takes two blocks to compute.
+        fb.switch_to_block(header);
+        let c = fb.cmp(CmpKind::Eq, param, param);
+        fb.br_if(c, first, &[], second, &[]).unwrap();
+        fb.switch_to_block(first);
+        let a = fb.cmp(CmpKind::Ne, param, param);
+        fb.br(join, &[a]).unwrap();
+        fb.switch_to_block(second);
+        let b = fb.const_bool(false);
+        fb.br(join, &[b]).unwrap();
+
+        // join: back to the header, or out of the loop.
+        fb.switch_to_block(join);
+        fb.br_if(joined[0], back, &[], exit, &[]).unwrap();
+        fb.switch_to_block(back);
+        fb.br(header, &[]).unwrap();
+
+        // exit: has an instruction and branches again.
+        fb.switch_to_block(exit);
+        let d = fb.cmp(CmpKind::Lt, param, param);
+        fb.br_if(d, after_true, &[], after_false, &[]).unwrap();
+        fb.switch_to_block(after_true);
+        fb.ret(Some(param));
+        fb.switch_to_block(after_false);
+        fb.ret(Some(param));
+
+        let mut func = fb.build();
+        let shape = structurize(&mut func).unwrap();
+
+        fn contains(shape: &Shape, target: BlockId) -> bool {
+            match shape {
+                Shape::Block(b) => *b == target,
+                Shape::Seq(parts) => parts.iter().any(|p| contains(p, target)),
+                Shape::Loop { body, .. } => contains(body, target),
+                Shape::IfElse {
+                    block,
+                    then_body,
+                    else_body,
+                    ..
+                } => *block == target || contains(then_body, target) || contains(else_body, target),
+                _ => false,
+            }
+        }
+        for block in [exit, after_true, after_false] {
+            assert!(
+                contains(&shape, block),
+                "{block:?} is missing from {shape:?}"
+            );
+        }
     }
 }
