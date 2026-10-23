@@ -473,7 +473,7 @@ first byte of 128 or more or the first NUL, as the C library does on a string of
 
 The data file does not say which platform its runner is. Local runners: Windows bytecode 15 (10 Second Ninja X) and 17; Linux bytecode 15
 (VA-11 Hall-A 1.0.0.1757, 12 is Better Than 6 1.0.0.1763) and 16 (Undertale). **No Windows bytecode 16 runner and no other bytecode 16
-runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_PILOT) but produced no result (above).
+runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_PILOT) but produced no result (above). The Windows runners have a statically linked CRT and call wine's kernel32 for locale and character-class work; there's no evidence the Windows rows measure anything other than Microsoft's CRT.
 
 - The three Linux runners (bytecode 15 twice, 16) give **identical** output on `convsx` (0 of 586 differ), `tostrx`/`tostrt`, `convbx`, `cmpx`; the Windows
   bytecode 15 runner differs from them in 61 `convsx` points (hexadecimal, `inf`/`nan` spellings, `1d3`) and 48 `tostrx` points (exponent
