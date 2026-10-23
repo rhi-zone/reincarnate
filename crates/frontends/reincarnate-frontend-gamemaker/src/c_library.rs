@@ -25,6 +25,10 @@
 //! C `strtod` (`convs.conv.s.d` and `convsx.conv.s.d` rows), decimal with a `d`
 //! exponent on Windows, the C99 grammar on Linux.
 //!
+//! `string_to_bool_c(s) -> Bool`: `Conv` String to Bool on bytecode 15 and 16,
+//! the C string up to the first NUL equal to `true` (`convbx.conv.s.b` and
+//! `nonascii` rows).
+//!
 //! `string_to_int_f64(s) -> Float64`: `Conv` String to Int32, C `atoi` clamped to
 //! 32 bits (`convsx.conv.s.i` rows, all four runners).
 //!
@@ -32,14 +36,15 @@
 //! `c_library_unit_at`. A unit of 128 or more is any character that is not ASCII;
 //! what a unit is (a byte, a UTF-16 code unit) is the backend's, and the
 //! conversions do not depend on it: such a unit is not C white space, a sign, a
-//! digit, a point or a letter, so it ends what is being read. That is what all
-//! eight runners did with the 28 non-ASCII characters of the probes
-//! (`docs/gamemaker-runner-probes.md`, `convsx`: NBSP, NEL, U+2000, U+2003,
-//! U+3000, the zero width space, the byte order mark, Arabic-Indic, full-width,
-//! superscript, fraction and Devanagari digits, the full-width sign and point, a
-//! combining mark, a CJK ideograph, a mathematical digit). A non-ASCII character
-//! that no probe has is read the same way: that extension is SPECULATION
-//! (TODO.md).
+//! digit, a point or a letter, so it ends what is being read. This is
+//! established, not assumed: the `nonascii` rows (`docs/gamemaker-runner-probes.md`)
+//! put every byte 0x80 to 0xFF (alone, so invalid UTF-8 or a truncated lead
+//! byte), every lead byte with valid continuation bytes, overlong forms of ASCII
+//! characters, surrogates, values above U+10FFFF, and code points of every
+//! general category and of every UTF-8 length before, inside and after a number,
+//! and on all eight runners (the bytecode 15 and 16 ones on 8832 points each) a
+//! string gives what its ASCII prefix gives, the prefix ending at the first byte
+//! of 128 or more or at a NUL (a NUL ends the C string).
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::FunctionBuilder;
@@ -87,6 +92,7 @@ const FUNCTIONS: &[(&str, &[Type], Type)] = &[
     ("string_to_real_c99_f64", &[STR], FLOAT),
     ("string_to_real_old_windows_f64", &[STR], FLOAT),
     ("string_to_int_f64", &[STR], FLOAT),
+    ("string_to_bool_c", &[STR], BOOL),
 ];
 
 /// Register the stub of every function of this module.
@@ -931,6 +937,29 @@ pub(crate) fn attach(module: &mut Module) -> Result<(), CoreError> {
     // `atoi`: C white space, a sign, decimal digits, 0 when there are none,
     // clamped to the 32-bit range. The digits are summed as doubles, which are
     // exact to 2^53, and the sum stops growing at 2^32.
+    // `Conv` String to Bool on bytecode 15 and 16: the runner compares the C
+    // string, which ends at the first NUL, with `true` (`nonascii` row
+    // `"true\0"` is 1; `"\0true"` and `"tr\0ue"` are 0).
+    shared(module, "string_to_bool_c", |b| {
+        let s = b.param(0);
+        let zero = b.const_int(0);
+        let end = while_loop(
+            b,
+            &[INT],
+            &[zero],
+            |b, state| {
+                let c = unit_at(b, s, state[0])?;
+                Ok(gt_const(b, c, 0))
+            },
+            |b, state| Ok(vec![add_const(b, state[0], 1)?]),
+        )?;
+        let head = slice(b, s, zero, end[0])?;
+        let truth = b.const_string("true");
+        let is_true = b.cmp(CmpKind::Eq, head, truth);
+        b.ret(Some(is_true));
+        Ok(())
+    })?;
+
     shared(module, "string_to_int_f64", |b| {
         let s = b.param(0);
         let zero = b.const_int(0);

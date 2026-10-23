@@ -2023,8 +2023,9 @@ fn translate_conv_op(
 /// - to Int32: C `atoi`, optional C white space, a sign and decimal digits,
 ///   clamped to 32 bits; the same on every runner that was run (`"1e3"` 1,
 ///   `".5"` 0, `"0x10"` 0, a 40-digit string 2147483647).
-/// - to Bool, bytecode 15 and 16: 1 for the string `true` exactly, 0 for every
-///   other string (`convbx.conv.s.b` cases, 55 strings, all four runners).
+/// - to Bool, bytecode 15 and 16: 1 for the string `true` exactly (a NUL ends
+///   the string: `"true\0"` is 1), 0 for every other string (`convbx.conv.s.b`
+///   cases, 55 strings, `nonascii` rows, all four runners).
 ///
 /// Bytecode 17 raises an error for a string that is not a number on every
 /// runtime version: `"abc"`, `""` and `"$FF"` raise `unable to convert string
@@ -2065,10 +2066,8 @@ fn string_conversion(
             }
             // `atoi`, the same on every runner that was run.
             DataType::Int32 => call(fb, "string_to_int_f64", &[val], Type::Float(64)),
-            _ => {
-                let truth = fb.const_string("true");
-                Ok(fb.cmp(CmpKind::Eq, val, truth))
-            }
+            // The C string up to the first NUL equals `true`.
+            _ => call(fb, "string_to_bool_c", &[val], Type::Bool),
         },
         Some(Runner::Bc17) => {
             let target = match to {

@@ -3135,7 +3135,6 @@ fn test_conv_bool_and_int64_to_string() {
 #[test]
 fn test_conv_string_on_the_bytecode_15_and_16_runners() {
     use super::runner::Platform::{Linux, Windows};
-    use reincarnate_core::ir::value::Constant;
     let conv = |to| {
         vec![
             pushi(1),
@@ -3174,11 +3173,7 @@ fn test_conv_string_on_the_bytecode_15_and_16_runners() {
         assert_eq!(named_calls(&func)[0].0, "string_to_int_f64");
         let func = translate_gml_on(version, platform, conv(DataType::Bool));
         let calls = named_calls(&func);
-        assert_eq!(calls[0].0, "cmp_eq");
-        assert!(func
-            .insts
-            .values()
-            .any(|i| matches!(&i.op, Op::Const(Constant::String(s)) if s == "true")));
+        assert_eq!(calls[0].0, "string_to_bool_c");
     }
 }
 
