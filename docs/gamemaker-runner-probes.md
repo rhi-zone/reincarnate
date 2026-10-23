@@ -369,7 +369,7 @@ twice, with the runner's two-decimal print and as `%g` (`conv.d.s`).
 
 - **To Int32, established on all 227 points of each of the four runners:** `atoi`: optional C white space (`" \t\n\v\f\r"` only),
   optional sign, decimal digits, 0 if there are none, clamped to the 32-bit range (a 40-digit string and `18446744073709551616` give
-  `2147483647`; `-9223372036854775809` gives `-2147483648`). **Translation `atoi_i32`: confirmed**, on Windows and Linux alike. A hexadecimal
+  `2147483647`; `-9223372036854775809` gives `-2147483648`). **Translation `string_to_int_f64` (C `atoi`): confirmed**, on Windows and Linux alike. A hexadecimal
   prefix gives 0 (`0x10`, `$FF`), on Linux too.
 - **To Double:** `strtod` fits every point except the following, so the translation's `strtod_f64` (decimal only, hexadecimal
   integer only when `hex`) is **contradicted** at these:
