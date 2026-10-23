@@ -717,22 +717,30 @@ fn lower_builtin_opt(
             }],
         }),
 
-        // --- C library conversions (see `lower_c_library`) ---
-        "format_g_f64" => Some(crate::lower_c_library::format_g(
-            lower_expr(arg(op_name, args, 0)?, ctx)?,
-            lower_expr(arg(op_name, args, 1)?, ctx)?,
-            lower_expr(arg(op_name, args, 2)?, ctx)?,
-            lower_expr(arg(op_name, args, 3)?, ctx)?,
-        )),
-        "strtod_f64" => Some(crate::lower_c_library::strtod(
-            lower_expr(arg(op_name, args, 0)?, ctx)?,
-            lower_expr(arg(op_name, args, 1)?, ctx)?,
-        )),
-        "atoi_i32" => Some(crate::lower_c_library::atoi(lower_expr(
-            arg(op_name, args, 0)?,
-            ctx,
-        )?)),
+        // --- String primitives ---
+        // `s.length`, `s.charCodeAt(i)`, `s.slice(start, end)`: a JavaScript
+        // string is a sequence of UTF-16 code units, the unit of these
+        // primitives.
+        "string_length_str" => Some(JsExpr::Field {
+            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            field: "length".to_string(),
+        }),
+        "string_code_unit_at_str" => Some(method_call(op_name, 0, "charCodeAt", &[1], args, ctx)?),
+        "string_slice_str" => Some(method_call(op_name, 0, "slice", &[1, 2], args, ctx)?),
 
+        // --- Numbers and their decimal digits ---
+        // `x.toExponential(f)`: the digits of the exact value rounded to f + 1
+        // significant digits, an exact tie rounded up ("let n be an integer for
+        // which n / 10^(e - f) - x is as close to zero as possible. If there
+        // are two such n, pick the larger n", ECMAScript Number.prototype.
+        // toExponential), in the `d.ddde+X` form `format_e_f64` defines.
+        "format_e_f64" => Some(method_call(op_name, 0, "toExponential", &[1], args, ctx)?),
+        // `Number(s)`: the number nearest to the decimal string `s`, whose
+        // grammar `parse_f64_str` restricts to what `Number` reads the same way.
+        "parse_f64_str" => Some(JsExpr::Call {
+            callee: Box::new(JsExpr::Var("Number".to_string())),
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+        }),
         // --- Unary ops ---
         "neg_f64" => Some(unary_op(op_name, UnaryOp::Neg, args, ctx)?),
         "bitnot_i32" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),

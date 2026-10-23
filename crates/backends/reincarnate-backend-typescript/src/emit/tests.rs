@@ -2181,17 +2181,16 @@ fn flat_output_refuses_a_generated_runtime_function_naming_the_cause() {
             Ok(())
         })
         .unwrap();
-    let err = emit_module_to_string(
+    let out = emit_module_to_string(
         &mut module,
         &LoweringConfig::default(),
         Some(&flash_runtime_config()),
         &DebugConfig::none(),
     )
-    .unwrap_err()
-    .to_string();
+    .unwrap();
     assert!(
-        err.contains("gen_fn") && err.contains("flat output has no runtime module"),
-        "unexpected error: {err}"
+        out.contains("function gen_fn(") && out.contains("gen_fn();"),
+        "flat output defines the generated runtime function it calls: {out}"
     );
 }
 
@@ -2219,7 +2218,6 @@ fn getter_and_setter_names_are_sanitized() {
             &js,
             raw,
             0,
-            None,
             false,
             &reincarnate_core::entity::PrimaryMap::new(),
             &mut out,
@@ -2608,194 +2606,40 @@ fn int64_wrapping_arithmetic_shift_and_truncation() {
     assert!(out.contains("return BigInt(Math.trunc(v0));"), "{out}");
 }
 
-/// Emit a function over `params` from the builtin `name` applied to them.
-fn emit_c_library_function(name: &str, params: Vec<Type>, ret: Type) -> String {
-    emit_int64_function(params.clone(), ret.clone(), |fb| {
-        let args: Vec<_> = (0..params.len()).map(|i| fb.param(i)).collect();
-        let r = fb.try_call_named(name, &args, ret.clone()).unwrap();
-        fb.ret(Some(r));
+/// The string primitives are the members of a JavaScript string, the number
+/// conversions `toExponential` and `Number`.
+#[test]
+fn string_primitives_and_digit_conversions_lower_to_native_constructs() {
+    let out = emit_int64_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
+        let s = fb.param(0);
+        let i = fb.param(1);
+        let length = fb
+            .try_call_named("string_length_str", &[s], Type::Int(32))
+            .unwrap();
+        let unit = fb
+            .try_call_named("string_code_unit_at_str", &[s, i], Type::Int(32))
+            .unwrap();
+        let slice = fb
+            .try_call_named("string_slice_str", &[s, i, length], Type::String)
+            .unwrap();
+        let x = fb.coerce(unit, Type::Float(64));
+        let digits = fb
+            .try_call_named("format_e_f64", &[x, i], Type::String)
+            .unwrap();
+        let parsed = fb
+            .try_call_named("parse_f64_str", &[digits], Type::Float(64))
+            .unwrap();
+        let text = fb.coerce(parsed, Type::String);
+        let joined = fb
+            .try_call_named("concat_str", &[slice, text], Type::String)
+            .unwrap();
+        fb.ret(Some(joined));
     })
-    .unwrap()
-}
-
-/// Run `module` with `bun` and return what `script` prints, or `None` (and
-/// say so) when `bun` is not installed.
-fn run_with_bun(module: &str, script: &str) -> Option<String> {
-    let code = format!(
-        "{}\n{script}",
-        module.replace("export function", "function")
-    );
-    let output = match std::process::Command::new("bun")
-        .arg("-e")
-        .arg(&code)
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) => {
-            println!("SKIPPED: bun is not available ({e})");
-            return None;
-        }
-    };
-    assert!(
-        output.status.success(),
-        "bun failed:\n{}\n{code}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// `format_g_f64` is `printf("%.*g")`: the values the real runners printed for
-/// `Conv` Double to String (`docs/gamemaker-runner-probes/results/*.tsv`, cases
-/// `tostr.conv.d.s` and `tostrt.conv.d.s`).
-///
-/// - Windows bytecode 15 (`bc15-1.0.0.1255.tsv`): three-digit exponents, the
-///   17-digit expansion rounded half up (`rounding` 1);
-/// - Linux bytecode 15 and 16 (`bc15-linux-*.tsv`, `bc16-1.0.0.1539.tsv`) and
-///   Windows bytecode 17: two-digit exponents, the exact value rounded to even
-///   (`rounding` 0).
-#[test]
-fn format_g_prints_what_the_runners_print() {
-    let module = emit_c_library_function(
-        "format_g_f64",
-        vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
-        Type::String,
-    );
-    // (value, exponent digits, rounding, printed)
-    let cases: [(f64, i32, i32, &str); 28] = [
-        (0.5, 2, 0, "0.5"),
-        (0.125, 2, 0, "0.125"),
-        (3e9, 2, 0, "3e+09"),
-        (3e9, 3, 1, "3e+009"),
-        (1e20, 2, 0, "1e+20"),
-        (1e20, 3, 1, "1e+020"),
-        (1.0, 2, 0, "1"),
-        (100.0, 2, 0, "100"),
-        (-0.5, 2, 0, "-0.5"),
-        (1e-7, 2, 0, "1e-07"),
-        (1e-7, 3, 1, "1e-007"),
-        (0.1, 2, 0, "0.1"),
-        (123456789.123, 2, 0, "1.23457e+08"),
-        (9007199254740992.0, 3, 1, "9.0072e+015"),
-        (9007199254740992.0, 2, 0, "9.0072e+15"),
-        (1e15, 2, 0, "1e+15"),
-        (1e16, 3, 1, "1e+016"),
-        // Exact ties and values just below them: the Windows rule rounds the
-        // 17-digit expansion half up, the others the exact value to even.
-        (12345.65, 3, 1, "12345.7"),
-        (12345.65, 2, 0, "12345.6"),
-        (100000.5, 3, 1, "100001"),
-        (100000.5, 2, 0, "100000"),
-        (100002.5, 3, 1, "100003"),
-        (100002.5, 2, 0, "100002"),
-        (1234565.0, 3, 1, "1.23457e+006"),
-        (1234565.0, 2, 0, "1.23456e+06"),
-        (999999.5, 2, 0, "1e+06"),
-        (0.0001, 2, 0, "0.0001"),
-        (0.00001, 2, 0, "1e-05"),
-    ];
-    let calls: Vec<String> = cases
-        .iter()
-        .map(|(x, w, m, _)| format!("f({x:e}, 6, {w}, {m})"))
-        .collect();
-    let script = format!("console.log([{}].join(\"|\"));", calls.join(", "));
-    let Some(printed) = run_with_bun(&module, &script) else {
-        return;
-    };
-    let expected: Vec<&str> = cases.iter().map(|c| c.3).collect();
-    assert_eq!(printed, expected.join("|"));
-}
-
-/// `-0` is `-0`, `0` is `0`, 100000 and 999999 are fixed.
-#[test]
-fn format_g_switches_to_the_exponent_form_at_the_c_thresholds() {
-    let module = emit_c_library_function(
-        "format_g_f64",
-        vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
-        Type::String,
-    );
-    let script = "console.log([100000, 999999, 123456.7, -0, 0, -123456789].map((x) => f(x, 6, 2, 0)).join('|'));";
-    let Some(printed) = run_with_bun(&module, script) else {
-        return;
-    };
-    assert_eq!(printed, "100000|999999|123457|-0|0|-1.23457e+08");
-}
-
-/// `strtod_f64` and `atoi_i32` read the longest numeric prefix and give 0 when
-/// there is none (`convs.conv.s.d`, `convs.conv.s.i`, `convsx.conv.s.d` and
-/// `convsx.conv.s.i` rows). The Windows C runtime reads a `d` exponent and
-/// nothing else beyond decimal; the C99 grammar reads hexadecimal floats and the
-/// `inf`/`nan` spellings.
-#[test]
-fn strtod_and_atoi_read_a_prefix() {
-    let strtod = emit_c_library_function(
-        "strtod_f64",
-        vec![Type::String, Type::Bool],
-        Type::Float(64),
-    );
-    let atoi = emit_c_library_function("atoi_i32", vec![Type::String], Type::Int(32));
-    // Both modules define `f`; keep them apart.
-    let module = format!(
-        "{}\n{}",
-        strtod.replace("function f(", "function strtod("),
-        atoi.replace("function f(", "function atoi(")
-    );
-    let strings = [
-        "12abc",
-        " 12",
-        "0x10",
-        "0",
-        "abc",
-        "",
-        "1.5",
-        "-5",
-        "1e3",
-        "12 ",
-        "+3",
-        ".5",
-        "$FF",
-        "1d3",
-        "0x1p3",
-        "0x1.8",
-        "0x.8",
-        "0x1.8p1",
-        "inf",
-        "-INF",
-        "infinity",
-        "infin",
-        "nan",
-        "-nan(0x1)",
-        "nane",
-        "1e",
-        ".e3",
-        "1e400",
-        "0x",
-        "0xg",
-    ];
-    let list = strings
-        .iter()
-        .map(|s| format!("{s:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let script = format!(
-        "const s = [{list}];\nconsole.log(s.map((x) => strtod(x, true)).join('|'));\nconsole.log(s.map((x) => strtod(x, false)).join('|'));\nconsole.log(s.map((x) => atoi(x)).join('|'));\nconsole.log([\"99999999999\", \"-99999999999\", \"-0\"].map((x) => atoi(x)).join('|'));"
-    );
-    let Some(printed) = run_with_bun(&module, &script) else {
-        return;
-    };
-    let lines: Vec<&str> = printed.lines().collect();
-    assert_eq!(
-        lines[0],
-        "12|12|0|0|0|0|1.5|-5|1000|12|3|0.5|0|1000|0|0|0|0|0|0|0|0|0|0|0|1|0|Infinity|0|0"
-    );
-    assert_eq!(
-        lines[1],
-        "12|12|16|0|0|0|1.5|-5|1000|12|3|0.5|0|1|8|1.5|0.5|3|Infinity|-Infinity|Infinity|Infinity|NaN|NaN|NaN|1|0|Infinity|0|0"
-    );
-    assert_eq!(
-        lines[2],
-        "12|12|0|0|0|0|1|-5|1|12|3|0|0|1|0|0|0|0|0|0|0|0|0|0|0|1|0|1|0|0"
-    );
-    assert_eq!(lines[3], "2147483647|-2147483648|0");
+    .unwrap();
+    assert!(out.contains("v0.slice(v1, v0.length)"), "{out}");
+    assert!(out.contains("v0.charCodeAt(v1)"), "{out}");
+    assert!(out.contains(".toExponential(v1)"), "{out}");
+    assert!(out.contains("Number("), "{out}");
 }
 
 /// Conversions between a bigint and a number are explicit, and the one that

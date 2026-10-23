@@ -362,6 +362,41 @@ fn try_fold(
     }
 }
 
+/// Whether `s` is a decimal number in the grammar of the `parse_f64_str` core
+/// builtin: digits, optionally a `.` and digits (at least one digit in all),
+/// optionally `e` or `E`, an optional sign and digits.
+fn is_decimal_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let int = digits(0);
+    let mut end = int;
+    let mut fraction = 0;
+    if bytes.get(end) == Some(&b'.') {
+        fraction = digits(end + 1);
+        end += 1 + fraction;
+    }
+    if int + fraction == 0 {
+        return false;
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let exponent = digits(end);
+        if exponent == 0 {
+            return false;
+        }
+        end += exponent;
+    }
+    end == bytes.len()
+}
+
 /// Fold a call to the core builtin named `fname`.
 fn fold_core_call(
     fname: &str,
@@ -461,6 +496,43 @@ fn fold_core_call(
                     Constant::Float(v) => Some(Constant::Bool(*v == 0.0)),
                     Constant::String(s) => Some(Constant::Bool(s.is_empty())),
                     Constant::Null => Some(Constant::Bool(true)),
+                },
+
+                // String primitives on a constant of ASCII characters only (what a
+                // unit is in any other string is the backend's). A position
+                // outside the primitive's domain is not folded.
+                ("string_length", [s]) => match consts.get(s)? {
+                    Constant::String(s) if s.is_ascii() => {
+                        i32::try_from(s.len()).ok().map(Constant::Int)
+                    }
+                    _ => None,
+                },
+                ("string_code_unit_at", [s, i]) => match (consts.get(s)?, consts.get(i)?) {
+                    (Constant::String(s), Constant::Int(i)) if s.is_ascii() => {
+                        let i = usize::try_from(*i).ok()?;
+                        s.as_bytes().get(i).map(|b| Constant::Int(i32::from(*b)))
+                    }
+                    _ => None,
+                },
+                ("string_slice", [s, start, end]) => {
+                    match (consts.get(s)?, consts.get(start)?, consts.get(end)?) {
+                        (Constant::String(s), Constant::Int(start), Constant::Int(end))
+                            if s.is_ascii() =>
+                        {
+                            let start = usize::try_from(*start).ok()?;
+                            let end = usize::try_from(*end).ok()?;
+                            s.get(start..end).map(|t| Constant::String(t.to_string()))
+                        }
+                        _ => None,
+                    }
+                }
+                // The decimal number of `parse_f64_str`'s grammar, read by Rust's
+                // `str::parse`, which rounds to the nearest `f64` (ties to even).
+                ("parse_f64", [s]) => match consts.get(s)? {
+                    Constant::String(s) if is_decimal_number(s) => {
+                        s.parse::<f64>().ok().map(Constant::Float)
+                    }
+                    _ => None,
                 },
 
                 // Boolean AND/OR: short-circuit absorbing elements, then full fold.
@@ -1550,5 +1622,95 @@ mod tests {
     fn integer_constants_have_their_width_as_type() {
         assert_eq!(Constant::Int(1).ty(), Type::Int(32));
         assert_eq!(Constant::Int64(1).ty(), Type::Int(64));
+    }
+
+    /// The string primitives fold on a constant of ASCII characters; a position
+    /// outside their domain, or a string with another character, stays a call.
+    #[test]
+    fn string_primitives_fold_on_ascii_constants() {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::String,
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let s = fb.const_string("0123456789");
+        let two = fb.const_int(2);
+        let five = fb.const_int(5);
+        let eleven = fb.const_int(11);
+        let length = fb
+            .try_call_named("string_length_str", &[s], Type::Int(32))
+            .unwrap();
+        let unit = fb
+            .try_call_named("string_code_unit_at_str", &[s, two], Type::Int(32))
+            .unwrap();
+        let slice = fb
+            .try_call_named("string_slice_str", &[s, two, five], Type::String)
+            .unwrap();
+        let outside = fb
+            .try_call_named("string_slice_str", &[s, two, eleven], Type::String)
+            .unwrap();
+        let wide = fb.const_string("é");
+        let wide_length = fb
+            .try_call_named("string_length_str", &[wide], Type::Int(32))
+            .unwrap();
+        fb.ret(Some(slice));
+        let (func, _module) = apply_fold(fb.build());
+        assert!(matches!(
+            &find_inst_for(&func, length).op,
+            Op::Const(Constant::Int(10))
+        ));
+        assert!(matches!(
+            &find_inst_for(&func, unit).op,
+            Op::Const(Constant::Int(50))
+        ));
+        assert!(
+            matches!(&find_inst_for(&func, slice).op, Op::Const(Constant::String(t)) if t == "234")
+        );
+        assert!(matches!(&find_inst_for(&func, outside).op, Op::Call { .. }));
+        assert!(matches!(
+            &find_inst_for(&func, wide_length).op,
+            Op::Call { .. }
+        ));
+    }
+
+    /// `parse_f64_str` folds on a decimal number of its grammar, and only on one.
+    #[test]
+    fn parse_f64_folds_on_the_decimal_grammar() {
+        let sig = FunctionSig {
+            params: vec![],
+            return_ty: Type::Float(64),
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let mut parsed = |text: &str| {
+            let s = fb.const_string(text);
+            fb.try_call_named("parse_f64_str", &[s], Type::Float(64))
+                .unwrap()
+        };
+        let cases = [
+            ("1.5e3", Some(1500.0)),
+            (".5", Some(0.5)),
+            ("5.", Some(5.0)),
+            ("1E-2", Some(0.01)),
+            (".", None),
+            ("e3", None),
+            ("1e", None),
+            ("1e+", None),
+            ("0x10", None),
+            ("inf", None),
+            ("-1", None),
+            (" 1", None),
+        ];
+        let values: Vec<_> = cases.iter().map(|(text, _)| parsed(text)).collect();
+        fb.ret(Some(values[0]));
+        let (func, _module) = apply_fold(fb.build());
+        for ((text, expected), value) in cases.iter().zip(values) {
+            match (expected, &find_inst_for(&func, value).op) {
+                (Some(x), Op::Const(Constant::Float(f))) => assert_eq!(f, x, "{text}"),
+                (None, Op::Call { .. }) => {}
+                (_, op) => panic!("`{text}` gave {op:?}"),
+            }
+        }
     }
 }

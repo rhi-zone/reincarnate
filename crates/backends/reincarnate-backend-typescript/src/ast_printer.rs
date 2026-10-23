@@ -326,7 +326,6 @@ fn effective_return_type(cx: &Printer<'_>, js: &JsFunction) -> (String, bool) {
 /// TypeScript identifier in all type annotations emitted by this function.
 pub fn print_function(
     js: &JsFunction,
-    preamble: Option<&str>,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -343,10 +342,6 @@ pub fn print_function(
         "{vis}function{star} {sanitized_name}({params}): {ret_ty} {{",
     );
 
-    if let Some(pre) = preamble {
-        let _ = writeln!(out, "  {pre}");
-    }
-
     cx.bare_return_undefined.set(bare_undefined);
     print_stmts(cx, &js.body, out, "  ");
 
@@ -360,7 +355,6 @@ pub fn print_class_method(
     js: &JsFunction,
     raw_name: &str,
     skip_count: usize,
-    preamble: Option<&str>,
     is_override: bool,
     module_types: &PrimaryMap<TypeId, TypeDecl>,
     out: &mut String,
@@ -422,9 +416,6 @@ pub fn print_class_method(
     } else {
         "    "
     };
-    if let Some(pre) = preamble {
-        let _ = writeln!(out, "{indent}{pre}");
-    }
     cx.bare_return_undefined.set(bare_undefined);
     print_stmts(cx, &js.body, out, indent);
 
@@ -880,8 +871,6 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
 
         JsExpr::Var(name) => ident(cx, name),
 
-        JsExpr::Regex(pattern) => pattern.clone(),
-
         JsExpr::This => "this".into(),
 
         JsExpr::Binary { op, lhs, rhs } => {
@@ -1079,10 +1068,7 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             let field_strs: Vec<_> = pairs
                 .iter()
                 .map(|(name, val)| {
-                    if name == "..." {
-                        // Spread entry: emit `...expr`
-                        format!("...{}", print_expr_operand(cx, val))
-                    } else if is_valid_js_ident(name) {
+                    if is_valid_js_ident(name) {
                         format!("{name}: {}", print_expr(cx, val))
                     } else {
                         format!("\"{}\": {}", escape_js_string(name), print_expr(cx, val))
@@ -1162,6 +1148,11 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             )
         }
 
+        JsExpr::SuperCall { args } => {
+            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
+            format!("super({})", args_str.join(", "))
+        }
+
         JsExpr::SuperMethodCall { method, args } => {
             let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
             format!("super.{}({})", ident(cx, method), args_str.join(", "))
@@ -1184,7 +1175,6 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             return_ty,
             body,
             has_rest_param,
-            cast_as,
             infer_param_types,
         } => {
             let params_str = print_params(cx, params, &[], *has_rest_param, *infer_param_types);
@@ -1192,9 +1182,6 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             let mut out = format!("({params_str}): {ret_ty} => {{\n");
             print_stmts(cx, body, &mut out, "  ");
             out.push('}');
-            if let Some(cast) = cast_as {
-                out = format!("({out}) as {cast}");
-            }
             out
         }
 

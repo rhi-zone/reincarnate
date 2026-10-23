@@ -168,7 +168,7 @@ pub(super) fn emit_function(
     crate::ast_passes::simplify_boolean_returns(&mut js_func.body);
     crate::ast_passes::hoist_else_after_terminal(&mut js_func.body);
     // Build preamble for Twine stateful system aliases (unrelated to GML _rt.foo pattern).
-    let preamble = if !stateful_system_aliases.is_empty() {
+    if !stateful_system_aliases.is_empty() {
         // Twine: alias stateful system modules from `_rt` properties.
         let rt_type_name = runtime_config
             .and_then(|c| c.runtime_type.as_ref())
@@ -188,16 +188,23 @@ pub(super) fn emit_function(
             })?;
         js_func.params.insert(0, ("_rt".into(), rt_ty));
         js_func.param_defaults.insert(0, None);
-        let lines: Vec<String> = stateful_system_aliases
+        // `const <alias> = _rt.<property>;`, one statement per alias.
+        let aliases: Vec<JsStmt> = stateful_system_aliases
             .iter()
-            .map(|(ident, prop)| format!("const {ident} = _rt.{prop};"))
+            .map(|(ident, prop)| JsStmt::VarDecl {
+                name: ident.clone(),
+                ty: None,
+                init: Some(JsExpr::Field {
+                    object: Box::new(JsExpr::Var("_rt".to_string())),
+                    field: prop.clone(),
+                }),
+                mutable: false,
+            })
             .collect();
-        Some(lines.join("\n  "))
-    } else {
-        None
-    };
+        js_func.body.splice(0..0, aliases);
+    }
     ensure_trailing_unreachable(func, &mut js_func);
-    crate::ast_printer::print_function(&js_func, preamble.as_deref(), module_types, out)
+    crate::ast_printer::print_function(&js_func, module_types, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -569,14 +576,14 @@ fn emit_class_method(
     // `super()` call before any `this` access.  TypeScript enforces this as TS17009.
     // The body already contains `super.create()` (from event_inherited), but that is
     // a method call, not the required constructor call — so we prepend `super()` here.
-    let preamble: Option<String> = if engine == EngineKind::GameMaker
+    if engine == EngineKind::GameMaker
         && func.method_kind == MethodKind::Constructor
         && !suppress_super
     {
-        Some("super();".to_string())
-    } else {
-        None
-    };
+        js_func
+            .body
+            .insert(0, JsStmt::Expr(JsExpr::SuperCall { args: Vec::new() }));
+    }
     // A method needs `override` if a parent class defines a method with the same name.
     // Constructors and cinit blocks are excluded — TypeScript forbids `override` on them.
     // Static methods ARE eligible for override when the parent class has a same-named static.
@@ -617,7 +624,6 @@ fn emit_class_method(
         &js_func,
         &raw_name,
         skip_count,
-        preamble.as_deref(),
         is_override,
         module_types,
         out,

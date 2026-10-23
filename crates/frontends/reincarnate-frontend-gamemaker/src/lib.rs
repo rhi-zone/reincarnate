@@ -1,5 +1,6 @@
 mod assets;
 mod builtins_generated;
+mod c_library;
 pub mod code_refs;
 mod object;
 mod refuse;
@@ -1618,7 +1619,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
 ///   runners.
 /// - `real_to_string_{c99,old_windows}_f64`, `string_to_real_{c99,old_windows}_f64`,
 ///   `string_to_int_f64`: the C library conversions of the VM runners, shared
-///   runtime functions.
+///   runtime functions (`c_library`).
 pub(crate) fn register_gml_operator_builtins(
     module: &mut Module,
     rt_ty: Type,
@@ -1657,35 +1658,8 @@ pub(crate) fn register_gml_operator_builtins(
             ..Default::default()
         },
     )?;
-    // The C library conversions of the VM runners (see `runtime_bodies`).
-    for name in ["real_to_string_c99_f64", "real_to_string_old_windows_f64"] {
-        module.register_runtime(
-            name,
-            FunctionSig {
-                params: vec![Type::Float(64)],
-                return_ty: Type::String,
-                ..Default::default()
-            },
-        )?;
-    }
-    for name in ["string_to_real_c99_f64", "string_to_real_old_windows_f64"] {
-        module.register_runtime(
-            name,
-            FunctionSig {
-                params: vec![Type::String],
-                return_ty: Type::Float(64),
-                ..Default::default()
-            },
-        )?;
-    }
-    module.register_runtime(
-        "string_to_int_f64",
-        FunctionSig {
-            params: vec![Type::String],
-            return_ty: Type::Float(64),
-            ..Default::default()
-        },
-    )?;
+    // The C library conversions of the VM runners (see `c_library`).
+    c_library::register(module)?;
     Ok(())
 }
 

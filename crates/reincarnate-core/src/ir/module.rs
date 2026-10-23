@@ -628,10 +628,11 @@ impl Module {
     /// Wrapping 32-bit `sub_i32` and `mul_i32` → 52.
     /// 64-bit `bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `bitnot_i64` → 57.
     /// `shr_i64`, `add_i64`, `sub_i64`, `mul_i64`, `div_i64`, `trunc_f64_i64` → 63.
-    /// `format_g_f64`, `strtod_f64`, `atoi_i32` → 66.
+    /// `string_length_str`, `string_code_unit_at_str`, `string_slice_str`,
+    /// `format_e_f64`, `parse_f64_str` → 68.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 66;
+    pub const NUM_CORE_BUILTINS: u32 = 68;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -777,56 +778,81 @@ impl Module {
             },
         );
 
-        // C library conversions between numbers and strings. Which C library
-        // is a parameter, not a property of these builtins.
+        // String primitives. A string is a sequence of units; for a string of
+        // ASCII characters only, a unit is a character and every backend agrees
+        // on the positions. For any other string what a unit is (a UTF-16 code
+        // unit, a byte) is the backend's, so a caller that must not depend on
+        // it reads a unit of 128 or more only as "not an ASCII character".
         //
-        // `format_g_f64(x, precision, min_exp_digits, rounding)` is
-        // `printf("%.*g")` of a finite `x`: `precision` significant digits (at
-        // least 1), trailing zeros removed, and the exponent form (`d.ddde+XX`)
-        // when the decimal exponent is below -4 or at least `precision`; the
-        // exponent has at least `min_exp_digits` digits. `rounding` 0 rounds
-        // the exact value of `x` (ties to even, as glibc and the universal C
-        // runtime do); `rounding` 1 first writes `x` with 17 significant digits
-        // and rounds that expansion half up (the Windows C runtime before the
-        // universal C runtime). A negative `x` is the digits of `-x` with a
-        // `-` in front; `-0` is `-0`. The result for a NaN or an infinity is
-        // not defined; the caller spells them.
+        // `string_length_str(s)` is the number of units of `s`.
         reg(
             self,
-            "format_g_f64",
+            "string_length_str",
             FunctionSig {
-                params: vec![Type::Float(64), Type::Int(32), Type::Int(32), Type::Int(32)],
+                params: vec![Type::String],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
+        // `string_code_unit_at_str(s, i)` is the code of the unit at position
+        // `i` of `s` (the ASCII code for an ASCII character). The position must
+        // be in `0..string_length_str(s)`: the result for any other is not
+        // defined.
+        reg(
+            self,
+            "string_code_unit_at_str",
+            FunctionSig {
+                params: vec![Type::String, Type::Int(32)],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
+        // `string_slice_str(s, start, end)` is the units of `s` from `start` up
+        // to, not including, `end`. The positions must satisfy
+        // `0 <= start <= end <= string_length_str(s)`: the result for any other
+        // is not defined.
+        reg(
+            self,
+            "string_slice_str",
+            FunctionSig {
+                params: vec![Type::String, Type::Int(32), Type::Int(32)],
                 return_ty: Type::String,
                 ..Default::default()
             },
         );
-        // `strtod_f64(s, msvc)` is C `strtod` of `s`: the longest prefix after C
-        // white space (space, \t, \n, \v, \f, \r) that is a number, or 0 when
-        // there is none. With `msvc` false it is the C99 grammar: decimal
-        // (digits, a point, an `e` exponent), hexadecimal floating point
-        // (`0x1.8p3`), `inf`, `infinity` and `nan`, `nan(...)` in any case.
-        // With `msvc` true it is the Windows C runtime's: decimal only, with `d`
-        // or `D` as well as `e` introducing the exponent. A `-nan` is a NaN
-        // (the sign of a NaN is not carried).
+
+        // Conversions between a number and its decimal digits.
+        //
+        // `format_e_f64(x, fraction_digits)` writes a finite `x >= 0` with
+        // `fraction_digits + 1` significant decimal digits, rounded from the
+        // exact value of `x`, a tie (the exact value halfway between two
+        // results) away from zero: the first digit, then `.` and the other
+        // `fraction_digits` digits unless there are none, then `e`, the sign of
+        // the decimal exponent (`+` or `-`) and the exponent in decimal with no
+        // leading zeros (`1.5e+3`, `3e-7`, and `0.00e+0` for 0).
+        // `fraction_digits` must be in `0..=100`; the result for any other
+        // argument is not defined.
         reg(
             self,
-            "strtod_f64",
+            "format_e_f64",
             FunctionSig {
-                params: vec![Type::String, Type::Bool],
-                return_ty: Type::Float(64),
+                params: vec![Type::Float(64), Type::Int(32)],
+                return_ty: Type::String,
                 ..Default::default()
             },
         );
-        // `atoi_i32(s)` is C `atoi` of `s`: optional C white space, an optional
-        // sign and decimal digits, 0 when there are none; a value outside the
-        // 32-bit signed range is clamped to it (the C library does not define
-        // the result).
+        // `parse_f64_str(s)` is the `Float(64)` nearest to the decimal number
+        // `s` (ties to even; infinity beyond the range, 0 below it). `s` must be
+        // digits, optionally a `.` and digits (`1`, `1.`, `1.5`, `.5`; at least
+        // one digit), optionally followed by `e` or `E`, an optional sign and
+        // digits (`1e5`, `1.5E-3`); the result for any other string is not
+        // defined.
         reg(
             self,
-            "atoi_i32",
+            "parse_f64_str",
             FunctionSig {
                 params: vec![Type::String],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 ..Default::default()
             },
         );

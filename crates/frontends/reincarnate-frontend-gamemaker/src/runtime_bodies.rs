@@ -121,7 +121,7 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
 pub(crate) fn register_operator_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_epsilon_comparisons(module)?;
     attach_real_conversions(module)?;
-    attach_c_library_conversions(module)?;
+    crate::c_library::attach(module)?;
     Ok(())
 }
 
@@ -1265,93 +1265,6 @@ fn attach_real_conversions(module: &mut Module) -> Result<(), CoreError> {
             let min = b.const_int64(i64::MIN);
             let result = b.select(in_range, converted, min, Type::Int(64));
             b.ret(Some(result));
-            Ok(())
-        },
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Conversions between numbers and strings that follow the C library of the
-// runner. Each is emitted once, as a shared runtime function that the
-// translated code calls (`attach_shared_runtime_body`), because the C library
-// conversions are long.
-//
-// `real_to_string_{old_windows,c99}_f64(x) -> String`: `Conv` Double to String,
-// C `%g` with six significant digits (`tostr.conv.d.s`, `tostrx.conv.d.s` and
-// `tostrt.conv.d.s` rows):
-// - `old_windows` is the Windows bytecode 15 runner: the 17-digit expansion
-//   rounded half up, three-digit exponents (`3e+009`), `1.#QNAN`, `1.#INF`,
-//   `-1.#INF`.
-// - `c99` is the Linux bytecode 15 and 16 runners (glibc) and the Windows
-//   bytecode 17 runners (universal C runtime): the exact value rounded to even,
-//   two-digit exponents, `nan`, `inf`, `-inf`.
-// The runners print the sign of a NaN (`-1.#IND`, `-nan`, `-nan(ind)` for the x86
-// default NaN, which `0/0` produces); the IR does not carry it, so the translation
-// calls these only for an operand that cannot be a NaN.
-//
-// `string_to_real_{old_windows,c99}_f64(s) -> Float64`: `Conv` String to Double,
-// C `strtod` (`convs.conv.s.d` and `convsx.conv.s.d` rows), decimal with a `d`
-// exponent on Windows, the C99 grammar on Linux.
-//
-// `string_to_int_f64(s) -> Float64`: `Conv` String to Int32, C `atoi` clamped to
-// 32 bits (`convsx.conv.s.i` rows, all four runners).
-// ---------------------------------------------------------------------------
-
-fn attach_c_library_conversions(module: &mut Module) -> Result<(), CoreError> {
-    for (name, exponent_digits, rounding, nan, inf) in [
-        ("real_to_string_c99_f64", 2, 0, "nan", "inf"),
-        ("real_to_string_old_windows_f64", 3, 1, "1.#QNAN", "1.#INF"),
-    ] {
-        module.attach_shared_runtime_body(name, &[Type::Float(64)], Type::String, |b| {
-            let x = b.param(0);
-            // Only a NaN differs from itself, and `x - x` is 0 exactly for a
-            // finite `x` (an infinity gives a NaN).
-            let same = b.cmp(CmpKind::Eq, x, x);
-            let is_nan = b.not(same);
-            let difference = b.sub(x, x)?;
-            let zero = b.const_float(0.0);
-            let finite = b.cmp(CmpKind::Eq, difference, zero);
-            let positive = b.cmp(CmpKind::Gt, x, zero);
-            let precision = b.const_int(6);
-            let digits = b.const_int(exponent_digits);
-            let rounding = b.const_int(rounding);
-            let formatted = b.try_call_named(
-                "format_g_f64",
-                &[x, precision, digits, rounding],
-                Type::String,
-            )?;
-            let positive_inf = b.const_string(inf);
-            let negative_inf = b.const_string(format!("-{inf}"));
-            let infinity = b.select(positive, positive_inf, negative_inf, Type::String);
-            let number_or_inf = b.select(finite, formatted, infinity, Type::String);
-            let nan_string = b.const_string(nan);
-            let result = b.select(is_nan, nan_string, number_or_inf, Type::String);
-            b.ret(Some(result));
-            Ok(())
-        })?;
-    }
-    for (name, msvc) in [
-        ("string_to_real_c99_f64", false),
-        ("string_to_real_old_windows_f64", true),
-    ] {
-        module.attach_shared_runtime_body(name, &[Type::String], Type::Float(64), |b| {
-            let s = b.param(0);
-            let msvc = b.const_bool(msvc);
-            let parsed = b.try_call_named("strtod_f64", &[s, msvc], Type::Float(64))?;
-            b.ret(Some(parsed));
-            Ok(())
-        })?;
-    }
-    module.attach_shared_runtime_body(
-        "string_to_int_f64",
-        &[Type::String],
-        Type::Float(64),
-        |b| {
-            let s = b.param(0);
-            let parsed = b.try_call_named("atoi_i32", &[s], Type::Int(32))?;
-            let real = b.coerce(parsed, Type::Float(64));
-            b.ret(Some(real));
             Ok(())
         },
     )?;

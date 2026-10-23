@@ -180,7 +180,7 @@ fn rewrite_expr_children(expr: &mut JsExpr) -> Result<(), CoreError> {
             rewrite_expr(inner)?;
         }
         JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body)?,
-        JsExpr::SuperMethodCall { args, .. } => {
+        JsExpr::SuperCall { args } | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg)?;
             }
@@ -210,7 +210,7 @@ fn rewrite_expr_children(expr: &mut JsExpr) -> Result<(), CoreError> {
                 rewrite_expr(arg)?;
             }
         }
-        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::Regex(_) | JsExpr::This => {}
+        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::This => {}
     }
     Ok(())
 }

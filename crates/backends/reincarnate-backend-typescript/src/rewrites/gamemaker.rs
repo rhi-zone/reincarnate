@@ -548,7 +548,7 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
         // Arrow functions are closures: `event_inherited` inside a closure is
         // not meaningful (closures don't have a "current event"), so pass None.
         JsExpr::ArrowFunction { body, .. } => rewrite_stmts(body, None)?,
-        JsExpr::SuperMethodCall { args, .. } => {
+        JsExpr::SuperCall { args } | JsExpr::SuperMethodCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, event_name)?;
             }
@@ -579,7 +579,7 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
             }
         }
         // Leaf nodes — nothing to recurse into.
-        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::Regex(_) | JsExpr::This => {}
+        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::This => {}
     }
     Ok(())
 }

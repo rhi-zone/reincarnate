@@ -3,7 +3,6 @@ pub mod ast_printer;
 pub mod emit;
 pub mod js_ast;
 pub mod lower;
-mod lower_c_library;
 pub mod rewrites;
 pub mod runtime;
 pub mod scaffold;

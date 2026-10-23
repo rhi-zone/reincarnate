@@ -235,7 +235,9 @@ fn hoist_else_in_expr(expr: &mut JsExpr) {
             hoist_else_in_expr(target);
             hoist_else_in_expr(value);
         }
-        JsExpr::SuperMethodCall { args, .. } | JsExpr::GeneratorCreate { args, .. } => {
+        JsExpr::SuperCall { args }
+        | JsExpr::SuperMethodCall { args, .. }
+        | JsExpr::GeneratorCreate { args, .. } => {
             for a in args {
                 hoist_else_in_expr(a);
             }
@@ -385,7 +387,7 @@ fn check_expr(
             each(callee)?;
             args.iter().try_for_each(each)
         }
-        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::This | JsExpr::Regex(_) => Ok(()),
+        JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::This => Ok(()),
         JsExpr::Binary { lhs, rhs, .. }
         | JsExpr::Cmp { lhs, rhs, .. }
         | JsExpr::LogicalOr { lhs, rhs }
@@ -424,6 +426,7 @@ fn check_expr(
         JsExpr::ArrayInit(items) | JsExpr::TupleInit(items) => items.iter().try_for_each(each),
         JsExpr::ObjectInit(pairs) => pairs.iter().try_for_each(|(_, v)| each(v)),
         JsExpr::GeneratorCreate { args, .. }
+        | JsExpr::SuperCall { args }
         | JsExpr::SuperMethodCall { args, .. }
         | JsExpr::SystemCall { args, .. } => args.iter().try_for_each(each),
         JsExpr::Yield(inner) => inner.as_deref().map_or(Ok(()), each),

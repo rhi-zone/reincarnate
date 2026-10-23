@@ -18,6 +18,7 @@ use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, TypeI
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use reincarnate_core::project::RuntimeConfig;
 
+use crate::ast_printer::escape_js_string;
 use crate::types::ts_type_with_module;
 
 // Re-export public items from sub-modules.
@@ -186,6 +187,9 @@ pub fn emit_module_to_string(
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
 ) -> Result<String, CoreError> {
+    if let Some(config) = runtime_config {
+        crate::runtime::validate_runtime_config(config)?;
+    }
     intern_runtime_types(module, runtime_config);
     let mut out = String::new();
     let class_names = build_class_names(module)?;
@@ -213,7 +217,6 @@ pub fn emit_module_to_string(
             &CallTargets {
                 free_funcs: &free_func_names,
                 generated_runtime: &generated,
-                flat: true,
             },
         )?;
     }
@@ -282,7 +285,9 @@ pub fn emit_module_to_string(
             )?;
         }
         let call_names = crate::lower::collect_call_names(module);
-        for &fid in &free_funcs {
+        // The generated runtime functions are defined in the one file.
+        let runtime_fids = collect_runtime_body_fids(module);
+        for &fid in free_funcs.iter().chain(&runtime_fids) {
             let func_name = module.name_table.func_name(fid).to_string();
             emit_function(
                 &mut module.functions[fid],
@@ -558,7 +563,7 @@ fn emit_enums(module: &Module, out: &mut String) -> Result<(), CoreError> {
             .iter()
             .map(|v| {
                 if v.fields.is_empty() {
-                    Ok(format!("{{ tag: \"{}\" }}", v.name))
+                    Ok(format!("{{ tag: \"{}\" }}", escape_js_string(&v.name)))
                 } else {
                     let fields: Vec<String> = v
                         .fields
@@ -571,7 +576,11 @@ fn emit_enums(module: &Module, out: &mut String) -> Result<(), CoreError> {
                             ))
                         })
                         .collect::<Result<_, CoreError>>()?;
-                    Ok(format!("{{ tag: \"{}\", {} }}", v.name, fields.join(", ")))
+                    Ok(format!(
+                        "{{ tag: \"{}\", {} }}",
+                        escape_js_string(&v.name),
+                        fields.join(", ")
+                    ))
                 }
             })
             .collect::<Result<_, CoreError>>()?;
@@ -1236,6 +1245,9 @@ pub fn emit_module_to_dir(
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
 ) -> Result<(), CoreError> {
+    if let Some(config) = runtime_config {
+        crate::runtime::validate_runtime_config(config)?;
+    }
     intern_runtime_types(module, runtime_config);
     let module_dir = output_dir.join(&module.name);
     fs::create_dir_all(&module_dir).map_err(CoreError::Io)?;
@@ -1298,7 +1310,6 @@ pub fn emit_module_to_dir(
         &CallTargets {
             free_funcs: &free_func_names,
             generated_runtime: &generated_runtime_names,
-            flat: false,
         },
     )?;
 

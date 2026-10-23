@@ -539,13 +539,6 @@ fn check_file(file: &str) -> Outcome {
     let mut module = mb.build();
     crate::register_gml_backend_primitives(&mut module).unwrap();
     crate::runtime_bodies::register_operator_bodies(&mut module).unwrap();
-    // The flat output has no runtime module to call the shared runtime functions
-    // in: inline them.
-    for func in module.functions.values_mut() {
-        if func.inline_hint == reincarnate_core::ir::func::InlineHint::Never {
-            func.inline_hint = reincarnate_core::ir::func::InlineHint::Always;
-        }
-    }
     let pipeline = reincarnate_core::transforms::build_pipeline(
         &reincarnate_core::pipeline::PassConfig::default(),
     )

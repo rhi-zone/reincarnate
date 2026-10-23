@@ -144,6 +144,8 @@ pub enum JsExpr {
         object: Box<JsExpr>,
         key: Box<JsExpr>,
     },
+    /// `super(args)`: the call of the parent class's constructor.
+    SuperCall { args: Vec<JsExpr> },
     /// `super.method(args)`.
     SuperMethodCall { method: String, args: Vec<JsExpr> },
     /// Property/variable assignment in expression context: `lhs = rhs`.
@@ -164,8 +166,6 @@ pub enum JsExpr {
     StrictNe { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
     /// Non-null assertion: `expr!`.
     NonNull(Box<JsExpr>),
-    /// A regex literal, emitted as-is: `/pattern/flags`.
-    Regex(String),
     /// Null-coalescing assignment: `(target ??= value)`.
     ///
     /// Emitted as a parenthesized expression so it can appear as the collection
@@ -184,8 +184,6 @@ pub enum JsExpr {
         return_ty: Type,
         body: Vec<JsStmt>,
         has_rest_param: bool,
-        /// Optional type assertion: `(arrow) as <cast_as>`.
-        cast_as: Option<String>,
         /// When true, omit the annotation of `Type::Value` params so TypeScript
         /// can infer param types contextually from the call site.  Non-`Value`
         /// types are always printed regardless of this flag.

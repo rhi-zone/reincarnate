@@ -345,10 +345,9 @@ fn function_module_map<'a>(
 pub(super) struct CallTargets<'a> {
     /// Sanitized names of the module's free functions (`_init.ts`).
     pub(super) free_funcs: &'a HashSet<String>,
-    /// Sanitized names of the generated runtime functions (`_runtime.ts`).
+    /// Sanitized names of the generated runtime functions (`_runtime.ts` in
+    /// directory output, the one file in flat output).
     pub(super) generated_runtime: &'a BTreeSet<String>,
-    /// Flat output: it has no `_runtime` module to import generated functions from.
-    pub(super) flat: bool,
 }
 
 /// Refuse a call whose callee nothing can resolve.
@@ -383,18 +382,12 @@ pub(super) fn check_calls_resolvable(
             let sanitized = sanitize_ident(callee_name)?;
             let generated = targets.generated_runtime.contains(&sanitized);
             let resolvable = targets.free_funcs.contains(&sanitized)
-                || (generated && !targets.flat)
+                || generated
                 || function_modules
                     .as_ref()
                     .is_some_and(|m| m.contains_key(sanitized.as_str()))
                 || module.core_builtin_fids.contains(callee)
                 || crate::lower::is_native_builtin(callee_name);
-            if !resolvable && generated {
-                return Err(CoreError::Project(format!(
-                    "`{}` calls the generated runtime function `{callee_name}`, but flat output has no runtime module to import it from",
-                    module.func_name(caller)
-                )));
-            }
             if !resolvable {
                 return Err(CoreError::Project(format!(
                     "`{}` calls `{callee_name}`, which is not a free function of the module, a generated runtime function, a `function_modules` entry or a natively lowered builtin",
@@ -1428,6 +1421,8 @@ pub(super) fn emit_external_imports(
     let mut val_short_names: HashSet<&str> = HashSet::new();
     for name in ext_value_refs {
         let imp = resolve(name)?;
+        crate::runtime::check_identifier(&imp.short_name, "an external import name")?;
+        crate::runtime::check_module_path(&imp.module_path, "an external import path")?;
         validate_module_export(&imp.short_name, &imp.module_path, module_exports)?;
         val_by_mod
             .entry(&imp.module_path)
@@ -1446,6 +1441,8 @@ pub(super) fn emit_external_imports(
     let mut type_by_mod: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for name in ext_type_refs {
         let imp = resolve(name)?;
+        crate::runtime::check_identifier(&imp.short_name, "an external import name")?;
+        crate::runtime::check_module_path(&imp.module_path, "an external import path")?;
         if !val_short_names.contains(imp.short_name.as_str()) {
             validate_module_export(&imp.short_name, &imp.module_path, module_exports)?;
             type_by_mod
@@ -1646,7 +1643,11 @@ pub(super) fn emit_imports(module: &Module, out: &mut String) -> Result<(), Core
             }
             None => sanitize_ident(&import.name)?,
         };
-        let _ = writeln!(out, "import {{ {name} }} from \"./{}\";", import.module);
+        let _ = writeln!(
+            out,
+            "import {{ {name} }} from \"./{}\";",
+            crate::ast_printer::escape_js_string(&import.module)
+        );
     }
     if !module.imports.is_empty() {
         out.push('\n');
