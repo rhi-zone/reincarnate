@@ -118,6 +118,15 @@ fn unescape(text: &str) -> Option<String> {
             '\\' => out.push('\\'),
             '"' => out.push('"'),
             '\'' => out.push('\''),
+            // A byte the probe wrote into the string table that may not be UTF-8
+            // (`nonascii` rows). The IR reads a string a unit at a time and every
+            // unit of 128 or more is the same to it, so the byte stands as the
+            // character of that number: the check compares the runner with the
+            // conversion on a string of one unit per byte.
+            'x' => {
+                let hex: String = [chars.next()?, chars.next()?].iter().collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
             'u' => {
                 if chars.next()? != '{' {
                     return None;
@@ -212,7 +221,8 @@ fn parse_case(id: &str) -> Option<Case> {
             };
             (Opcode::Cmp, Some(kind), parts[3], parts[4])
         }
-        "convs" | "convsx" | "convbx" | "tostr" | "tostrx" | "tostrt" | "tol" | "toi" | "other"
+        "convs" | "convsx" | "convbx" | "nonascii" | "tostr" | "tostrx" | "tostrt" | "tol"
+        | "toi" | "other"
             if parts.len() == 4 =>
         {
             (Opcode::Conv, None, parts[2], parts[3])
@@ -608,22 +618,22 @@ fn check(file: &str, min_matched: usize, min_error_refusals: usize) -> Outcome {
 
 #[test]
 fn bytecode_15_windows_runner_results() {
-    check("bc15-1.0.0.1255.tsv", 2600, 26);
+    check("bc15-1.0.0.1255.tsv", 11400, 26);
 }
 
 #[test]
 fn bytecode_15_linux_1757_runner_results() {
-    check("bc15-linux-1.0.0.1757.tsv", 1570, 2);
+    check("bc15-linux-1.0.0.1757.tsv", 10400, 2);
 }
 
 #[test]
 fn bytecode_15_linux_1763_runner_results() {
-    check("bc15-linux-1.0.0.1763.tsv", 1570, 2);
+    check("bc15-linux-1.0.0.1763.tsv", 10400, 2);
 }
 
 #[test]
 fn bytecode_16_runner_results() {
-    check("bc16-1.0.0.1539.tsv", 2950, 26);
+    check("bc16-1.0.0.1539.tsv", 11700, 26);
 }
 
 #[test]
@@ -644,4 +654,100 @@ fn bytecode_17_2024_11_runner_results() {
 #[test]
 fn bytecode_17_2024_13_runner_results() {
     check("bc17-2024.13.tsv", 2070, 36);
+}
+
+/// The `nonascii` rows of one result file explained by one rule, on every runner: a conversion
+/// reads the ASCII prefix of the string, which ends at the first byte of 128 or more or at a
+/// NUL (a byte the probe wrote that may not be UTF-8 is a character of that number in
+/// `unescape`, so "a character of 128 or more" is the same thing). Bytecode 15 and 16 and the
+/// bytecode 17 runners up to 2024.4 give the answer (a value, or a runtime error) of the prefix
+/// as a string of its own, which is in the file too; a Bool is 1 exactly when the C string is
+/// `true` on bytecode 15 and 16. The bytecode 17 runners from 2024.11 raise an error for a string
+/// that is not entirely a number, so for any string with such a character before its NUL. This
+/// is the rule the IR bodies follow (`c_library.rs`); the bytecode 17 conversions are refused,
+/// so for them only this fit stands.
+fn non_ascii_rule(file: &str, strict: bool, c_bool: bool) {
+    let mut by_string = std::collections::HashMap::new();
+    let mut checked = 0usize;
+    let mut disagreements = Vec::new();
+    let all: Vec<(String, char, String, String)> = rows(file)
+        .into_iter()
+        .filter_map(|row| {
+            let rest = row.case.strip_prefix("nonascii.conv.s.")?;
+            let (kind, text) = rest.split_once(' ')?;
+            let text = unescape(text.strip_prefix('"')?.strip_suffix('"')?)?;
+            let kind = kind.chars().next()?;
+            Some((row.case.clone(), kind, text, row.output))
+        })
+        .collect();
+    let value = |output: &str| -> String {
+        if is_error(output) {
+            "error".to_string()
+        } else {
+            printed_value(output).to_string()
+        }
+    };
+    for (_, kind, text, output) in &all {
+        by_string.insert((*kind, text.clone()), value(output));
+    }
+    let prefix = |text: &str| -> String {
+        text.chars()
+            .take_while(|&c| c != '\0' && (c as u32) < 128)
+            .collect()
+    };
+    for (id, kind, text, output) in &all {
+        let prefix = prefix(text);
+        let before_nul = text.split('\0').next().unwrap_or("");
+        let expected = if *kind == 'b' && c_bool {
+            Some(if before_nul == "true" { "1" } else { "0" }.to_string())
+        } else if strict {
+            if before_nul.chars().any(|c| (c as u32) >= 128) {
+                Some("error".to_string())
+            } else if prefix == *text {
+                continue;
+            } else {
+                by_string.get(&(*kind, prefix.clone())).cloned()
+            }
+        } else {
+            by_string.get(&(*kind, prefix.clone())).cloned()
+        };
+        let Some(expected) = expected else {
+            disagreements.push(format!("{file} `{id}`: no row for the prefix {prefix:?}"));
+            continue;
+        };
+        checked += 1;
+        if value(output) != expected {
+            disagreements.push(format!(
+                "{file} `{id}`: the runner gave `{}`, the rule `{expected}`",
+                value(output)
+            ));
+        }
+    }
+    assert!(
+        disagreements.is_empty(),
+        "{} of {checked} points:\n{}",
+        disagreements.len(),
+        disagreements[..disagreements.len().min(20)].join("\n")
+    );
+    assert!(checked >= 3000, "{file}: only {checked} points");
+}
+
+#[test]
+fn non_ascii_rule_bytecode_15_and_16() {
+    for file in [
+        "bc15-1.0.0.1255.tsv",
+        "bc15-linux-1.0.0.1757.tsv",
+        "bc15-linux-1.0.0.1763.tsv",
+        "bc16-1.0.0.1539.tsv",
+    ] {
+        non_ascii_rule(file, false, true);
+    }
+}
+
+#[test]
+fn non_ascii_rule_bytecode_17() {
+    non_ascii_rule("bc17-2023.8.tsv", false, false);
+    non_ascii_rule("bc17-2024.4.tsv", false, false);
+    non_ascii_rule("bc17-2024.11.tsv", true, false);
+    non_ascii_rule("bc17-2024.13.tsv", true, false);
 }

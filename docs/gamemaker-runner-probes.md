@@ -7,7 +7,7 @@ runs the instructions under test and prints what they leave on the stack with
 `show_debug_message`. No game file is modified; runner executables are copied out of the game
 directories into a work directory.
 
-Everything below was observed on 2026-10-18. Statements marked *inferred* are readings of the
+Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24). Statements marked *inferred* are readings of the
 observations, not observations. Full per-case output: `docs/gamemaker-runner-probes/results/`
 (tab separated: runner, case id, description, output; `| ` separates the printed value from the
 printed kind).
@@ -61,8 +61,11 @@ above), the Windows bytecode 15 game (10 Second Ninja X), the Linux games alread
 - **Wine.** wine-tkg 11.17 (`wine` on PATH), a fresh prefix in the work directory, an Xvfb
   display (Mesa llvmpipe; without a display wine has no window driver and the runner stops after
   "Get Resolution"). `mscoree`/`mshtml` are disabled so wine does not try to install them. The
-  prefix needs `C:\users\<user>\AppData\Local\Temp`, which wine does not create; the 2023.11 runner
-  stops with "Unable to create temporary directory" without it. A 2023.11 runner takes a null
+  prefix needs `C:\users\<user>\AppData\Local\Temp`, which wine does not create, and must be complete: `wineboot -u` returns while
+  processes that write the COM classes still run, and a prefix whose scope was killed at that point lacks `MMDeviceEnumerator`; a
+  bytecode 17 runner then spins forever after `Audio_Init()` (found 2026-10-23: the harness now runs `wineserver -w` and asserts
+  the class). Without the temp directory the 2023.11 runner
+  stops with "Unable to create temporary directory". A 2023.11 runner takes a null
   pointer fault after "Checking if INIFile exists" when there is no `options.ini` beside the data
   file; the harness writes `[Windows]\nSleepMargin=10`.
 - **Linux runner.** It is a 32-bit ELF that needs OpenAL, OpenSSL 1.0.0, GLU, Xrandr and Xrender
@@ -396,6 +399,58 @@ twice, with the runner's two-decimal print and as `%g` (`conv.d.s`).
 - **Bytecode 17** (not translated): `true`, `TRUE`, `True` and numbers above 0.5 give 1; a non-number is an error; `nan` gives 0 and
   `inf` 1; from 2024.11 a number with trailing text (`1x`, `1  `, `12abc`) is an error.
 
+### Characters that are not ASCII in `Conv` from String (`nonascii` rows; `runner_non_ascii_cases`)
+
+Observed 2026-10-23/24 on all eight runners. The translation's rule was "a character that is not ASCII ends what is read"; it had
+28 probed characters (`convsx`) and was extended to the rest on no evidence. The sweep (`non_ascii_groups` in `gm_probe.rs`):
+
+- every byte 0x80 to 0xFF alone (invalid UTF-8 for 0x80 to 0xC1 and 0xF5 to 0xFF, a truncated sequence for a lead byte);
+  every lead byte 0xC2 to 0xF4 with valid continuation bytes (2-, 3- and 4-byte forms); truncated, continuation-only,
+  overlong (also of the ASCII `1`, `0`, `-`, `+`, `.`, space and `e`), surrogate, above-U+10FFFF, 5- and 6-byte sequences;
+- code points of every general category (Cc, Cf, Cn, Co, Lm, Lo, Lt, Ll, Lu, Mc, Me, Mn, Nd, Nl, No, Pc, Pd, Pe, Pf, Pi,
+  Po, Ps, Sc, Sk, Sm, So, Zl, Zp, Zs; Cs cannot be written in UTF-8, the surrogate sequences stand for it) of 2, 3 and 4
+  bytes: all Zs (U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000), U+2028, U+2029, the format controls (U+00AD,
+  U+0600, U+061C, U+180E, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069, U+FEFF, U+FFF9 to U+FFFB,
+  plane 1 and 14 ones), 19 Nd from 15 scripts (including full-width and mathematical digits), 14 No, 6 Nl, 23 signs (U+2212,
+  U+FF0B, U+FF0D, U+FE62, U+FE63, the dashes U+2010 to U+2015, superscript and subscript signs, U+00B1, heavy plus and
+  minus), 11 points (U+FF0E, U+066B, U+066C, U+2024, ...), 18 letters that a reader could take for `e`, `x`, `d`, `i`,
+  `n`, `f`, `t` (full-width `E e X D d i n f t`, script `e`, Kelvin sign, long s, dotless i, infinity sign);
+- each in the positions `X12` (leading), `12X` (trailing), `1X2` (embedded) and, for the bytes, sequences, white space,
+  format controls, digits, signs, points and letters, also `X-12`, `-X12`, `1.X5`, `1eX3`, `1e-X3`, `0xX1`; converted to
+  Double (`conv.s.d`, read back with `%g` too) and Int32 (`conv.s.i`, `atoi`), and to Bool (`X true`, `true X`, `tr X ue`,
+  `X12`, `12X`, `1X2`). Also the ASCII prefix of each string, converted the same ways (`[prefix]` rows), and four controls.
+  The bytecode 15 and 16 runners ran all of it (8853 distinct strings per runner, 2093 of them Bool); the bytecode 17
+  runners the reduced sweep (3327 strings, 1298 Bool): no sign/fraction/exponent positions, Int32 only for code points.
+- Strings that are not UTF-8 cannot be a `Strg` entry (`String`): the build writes a placeholder of the same length and
+  overwrites it in the built file (`patch_raw_strings`). **Controls** that the bytes arrive: `string_length("\xe9")` is 1,
+  `ord` of `"\xc0\xb1"` (the overlong `1`) is 49, of `"\xe9"` 36864 on all four bytecode 15 and 16 runners (identical
+  output on the Windows one): the runner's string functions decode UTF-8 leniently, while the conversions below read the
+  raw bytes (the overlong `1` does not count as a digit).
+
+**Rule, fitted and established for every point:** the conversion reads the *ASCII prefix* of the string, the part before the
+first byte of 128 or more or the first NUL, as the C library does on a string of its own, and ignores the rest.
+
+- Bytecode 15 and 16 (four runners): Double and Int32 are the prefix's (`strtod` / `atoi`, the platform's grammar; 0 for an
+  empty prefix); Bool is 1 exactly when the C string (to the first NUL) is `true` (`"true\0"` is 1; `"true\x80"`, `"\0true"`,
+  `"tr\0ue"` are 0). Explains all 8853 points on each (no mismatch against the prefix rows, nor against glibc's `strtod`/`atoi` on the
+  prefix, which also fits the Windows runner for these strings).
+- Bytecode 17, 2023.8 and 2024.4 (prefix parse): a string gives what its prefix gives, a value or the runtime error (an empty
+  or non-numeric prefix is `unable to convert string ... to float`, so a leading character that is not ASCII is an error),
+  on all 3327 points of each.
+- Bytecode 17, 2024.11 and 2024.13 (strict): every string with a byte of 128 or more before its first NUL is an error (3305
+  points; the 22 others are the prefix rows and strings ending at a NUL, which give the prefix's answer). White space that is not
+  ASCII is not skipped (U+00A0, U+2000 to U+200A, U+3000, U+0085 ... all error, on every runner).
+- The one error dialog read (`"\x8012"`, 2023.8 and 2024.11): `unable to convert string "\ufffd12" to float`. The other stops
+  were not read (`GM_PROBE_NO_TRACE`); they are taken to be the same by the same silence signature (UNVERIFIED).
+- No position, character or byte differed from the rule; no runner treats any non-ASCII character or byte as white space, a
+  sign, a digit, a point, an exponent letter or a hexadecimal digit. The IR bodies already followed this (`c_library_unit_at`
+  returns the unit, every unit of 128 or more fails every test); the only difference found was the NUL in the Bool comparison,
+  fixed (`string_to_bool_c`). `translate/runner_results.rs` checks the rows: every bytecode 15 and 16 row is translated,
+  run under `bun` and equal to the runner's (8853 added per file), and `non_ascii_rule_*` fits all eight files to the rule.
+- What this does not cover: the locale the runners set (the rule is what they did), a `Variable` operand, the Linux bytecode
+  17 runners (none ran), and what a string of the IR holds for an invalid byte (an IR string is a Rust string; the check maps
+  a byte to the character of that number, and the conversions only ask whether a unit is below 128).
+
 ### `Conv` Double to String (`tostrx` 57 values, `tostrt` 128 values written with a 5 in the seventh significant digit)
 
 - **Windows bytecode 15, established on all 178 points:** the C `%g` conversion at six digits from the double's 17-significant-digit
@@ -505,4 +560,4 @@ GM_PROBE_DISPLAY=:77 GM_PROBE_WORK=/tmp/gm-probes GM_PROBE_LINUX_RUNNER_DIR=/tmp
 
 Without `GM_PROBE_DISPLAY` the ignored tests print `SKIPPED` and pass. The disputed cases take
 about 20 minutes per Windows runner and about an hour for the Linux runner (each runtime error
-costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run.
+costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.
