@@ -63,6 +63,10 @@ pub enum I {
     PushI64(i64),
     /// `push.s`
     PushS(String),
+    /// `push.s` of a string whose bytes are not (all) UTF-8: the string table holds a
+    /// placeholder of the same length that `patch_raw_strings` overwrites in the built file,
+    /// because `Strg` holds `String`s.
+    PushRaw(Vec<u8>),
     /// `pushi.e` (Int16, no operand word)
     PushI16(i16),
     /// `push.<f|b>` with its one operand word (Float or Boolean data type)
@@ -107,6 +111,8 @@ pub enum V {
     S(&'static str),
     /// A String stack value built at run time.
     Str(String),
+    /// A String stack value whose bytes are not UTF-8 (see [`I::PushRaw`]).
+    Raw(Vec<u8>),
     /// A Boolean stack value: `pushi.e 0|1`, then `conv.i.b`.
     B(bool),
 }
@@ -117,7 +123,7 @@ impl V {
             V::D(_) | V::DBits(_) => T::Double,
             V::I(_) => T::Int32,
             V::L(_) => T::Int64,
-            V::S(_) | V::Str(_) => T::String,
+            V::S(_) | V::Str(_) | V::Raw(_) => T::String,
             V::B(_) => T::Bool,
         }
     }
@@ -134,6 +140,7 @@ impl V {
             V::L(l) => vec![I::PushI64(*l)],
             V::S(s) => vec![I::PushS((*s).to_owned())],
             V::Str(s) => vec![I::PushS(s.clone())],
+            V::Raw(b) => vec![I::PushRaw(b.clone())],
             V::B(b) => vec![I::PushI16(i16::from(*b)), I::Conv(T::Int32, T::Bool)],
         };
         if variable {
@@ -170,6 +177,19 @@ impl V {
                 } else {
                     format!("\"{}\"", s.escape_default())
                 }
+            }
+            V::Raw(bytes) => {
+                // Each byte on its own: ASCII as Rust escapes it, the others as `\xNN`.
+                let mut out = String::from("\"");
+                for &b in bytes {
+                    if b.is_ascii() {
+                        out.extend(char::from(b).escape_default());
+                    } else {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                out.push('"');
+                out
             }
             V::B(b) => format!("{b}b"),
         }
@@ -341,6 +361,8 @@ pub fn version(bytecode: u8, major: u32, minor: u32, release: u32, build: u32) -
 struct Strings {
     strg: Strg,
     seen: Vec<(String, StringRef)>,
+    /// Strings whose bytes replace a placeholder after the file is built.
+    raw: Vec<(StringRef, Vec<u8>)>,
 }
 
 impl Strings {
@@ -348,7 +370,18 @@ impl Strings {
         Self {
             strg: Strg::new(),
             seen: Vec::new(),
+            raw: Vec::new(),
         }
+    }
+    /// A string of exactly `bytes`, which `patch_raw_strings` writes into the built file: the
+    /// table holds `x` repeated for now.
+    fn get_raw(&mut self, bytes: &[u8]) -> StringRef {
+        if let Some((r, _)) = self.raw.iter().find(|(_, b)| b == bytes) {
+            return *r;
+        }
+        let r = self.strg.push("x".repeat(bytes.len()));
+        self.raw.push((r, bytes.to_vec()));
+        r
     }
     fn get(&mut self, text: &str) -> StringRef {
         if let Some((_, r)) = self.seen.iter().find(|(t, _)| t == text) {
@@ -401,6 +434,15 @@ impl Asm {
             I::PushI64(v) => self.emit(Opcode::Push, T::Int64, T::Double, Operand::Int64(*v)),
             I::PushS(s) => {
                 let r = st.get(s);
+                self.emit(
+                    Opcode::Push,
+                    T::String,
+                    T::Double,
+                    Operand::StringIndex(r.0),
+                );
+            }
+            I::PushRaw(b) => {
+                let r = st.get_raw(b);
                 self.emit(
                     Opcode::Push,
                     T::String,
@@ -579,6 +621,7 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
     for i in instructions {
         asm.add(&mut st, i);
     }
+    let raws = std::mem::take(&mut st.raw);
     let bytes = encode::encode(&asm.out).expect("the probe program encodes");
 
     let mut form = Chunks {
@@ -768,7 +811,7 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
     form.push(Audo {
         entries: Vec::new(),
     });
-    let bytes = form.form.to_bytes().expect("the probe serializes");
+    let mut bytes = form.form.to_bytes().expect("the probe serializes");
     // Parsing recovers a GameMaker 2 version from what the file contains (`detect`); a probe
     // has no assets, so for a version above the earliest it recovers a lower one, and the
     // round trip below only holds where the probe's bytes decide the version.
@@ -780,7 +823,32 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
             bytes
         );
     }
+    patch_raw_strings(&mut bytes, &raws);
     bytes
+}
+
+/// Overwrite the placeholder of each string in `raws` with its bytes. The `STRG` chunk is a
+/// count, then the absolute offset of each string, each string a `u32` length, its bytes and a
+/// NUL (`datawin::chunks::strg`); the placeholder has the length of the bytes.
+fn patch_raw_strings(bytes: &mut [u8], raws: &[(StringRef, Vec<u8>)]) {
+    if raws.is_empty() {
+        return;
+    }
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 8;
+    while &bytes[at..at + 4] != b"STRG" {
+        at += 8 + word(bytes, at + 4);
+    }
+    let data = at + 8;
+    for (r, raw) in raws {
+        let object = word(bytes, data + 4 + 4 * r.index());
+        assert_eq!(
+            word(bytes, object),
+            raw.len(),
+            "the placeholder has the length of the bytes"
+        );
+        bytes[object + 4..object + 4 + raw.len()].copy_from_slice(raw);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1679,6 +1747,412 @@ fn tie_values() -> Vec<V> {
         -12345.65, -0.1234565, -999999.5, 0.15, 0.25, 0.35, 2.675, 1.005,
     ] {
         out.push(V::D(v));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Characters that are not ASCII in a String conversion (`nonascii` rows)
+// ---------------------------------------------------------------------------
+
+/// A group of characters of one kind, for the report, and whether the full set of positions is
+/// probed for it (the characters a number reader could treat specially: white space, signs,
+/// digits, points, exponent letters, format controls).
+struct Group {
+    name: &'static str,
+    full: bool,
+    units: Vec<Vec<u8>>,
+}
+
+fn utf8(cp: u32) -> Vec<u8> {
+    char::from_u32(cp)
+        .unwrap_or_else(|| panic!("U+{cp:04X} is not a scalar value"))
+        .to_string()
+        .into_bytes()
+}
+
+fn chars(name: &'static str, full: bool, cps: &[u32]) -> Group {
+    Group {
+        name,
+        full,
+        units: cps.iter().map(|&c| utf8(c)).collect(),
+    }
+}
+
+fn range(a: u32, b: u32) -> Vec<u32> {
+    (a..=b).collect()
+}
+
+/// The strings of the non-ASCII sweep: every byte 0x80 to 0xFF on its own (invalid UTF-8 for
+/// 0x80 to 0xC1 and 0xF5 to 0xFF, a truncated sequence for a lead byte), every lead byte with
+/// valid continuation bytes, invalid sequences, and code points of every general category and
+/// of every UTF-8 length.
+fn non_ascii_groups() -> Vec<Group> {
+    let mut g = Vec::new();
+    g.push(Group {
+        name: "byte",
+        full: true,
+        units: (0x80..=0xFFu8).map(|b| vec![b]).collect(),
+    });
+    // A lead byte with valid continuation bytes: the 2-, 3- and 4-byte forms.
+    let mut leads = Vec::new();
+    for l in 0xC2..=0xDFu8 {
+        leads.push(vec![l, 0x80]);
+    }
+    leads.push(vec![0xE0, 0xA0, 0x80]);
+    for l in 0xE1..=0xEFu8 {
+        leads.push(vec![l, 0x80, 0x80]);
+    }
+    leads.push(vec![0xF0, 0x90, 0x80, 0x80]);
+    for l in 0xF1..=0xF4u8 {
+        leads.push(vec![l, 0x80, 0x80, 0x80]);
+    }
+    g.push(Group {
+        name: "lead",
+        full: true,
+        units: leads,
+    });
+    g.push(Group {
+        name: "invalid",
+        full: true,
+        units: vec![
+            // Truncated.
+            vec![0xE2, 0x80],
+            vec![0xF0, 0x9F, 0x98],
+            // Continuation bytes only.
+            vec![0x80, 0x80],
+            vec![0xBF, 0xBF],
+            // Overlong forms, of non-ASCII and of ASCII characters.
+            vec![0xC0, 0x80],
+            vec![0xC0, 0xAF],
+            vec![0xC1, 0xBF],
+            vec![0xE0, 0x80, 0x80],
+            vec![0xF0, 0x80, 0x80, 0x80],
+            vec![0xC0, 0xB1],
+            vec![0xC0, 0xB0],
+            vec![0xC0, 0xAD],
+            vec![0xC0, 0xAB],
+            vec![0xC0, 0xAE],
+            vec![0xC0, 0xA0],
+            vec![0xC1, 0xA5],
+            vec![0xE0, 0x80, 0xB1],
+            vec![0xF0, 0x80, 0x80, 0xB1],
+            // Surrogates and values above U+10FFFF.
+            vec![0xED, 0xA0, 0x80],
+            vec![0xED, 0xBF, 0xBF],
+            vec![0xF4, 0x90, 0x80, 0x80],
+            vec![0xF5, 0x80, 0x80, 0x80],
+            vec![0xF7, 0xBF, 0xBF, 0xBF],
+            // The 5- and 6-byte forms of the original UTF-8.
+            vec![0xF8, 0x88, 0x80, 0x80, 0x80],
+            vec![0xFC, 0x84, 0x80, 0x80, 0x80, 0x80],
+        ],
+    });
+    // Code points by general category.
+    g.push(chars(
+        "Cc",
+        true,
+        &[0x00, 0x01, 0x1F, 0x7F, 0x80, 0x85, 0x8D, 0x9F],
+    ));
+    let mut zs = vec![0xA0, 0x1680];
+    zs.extend(range(0x2000, 0x200A));
+    zs.extend([0x202F, 0x205F, 0x3000]);
+    g.push(chars("Zs", true, &zs));
+    g.push(chars("Zl", true, &[0x2028]));
+    g.push(chars("Zp", true, &[0x2029]));
+    let mut cf = vec![0xAD, 0x600, 0x61C, 0x6DD, 0x70F, 0x180E];
+    cf.extend(range(0x200B, 0x200F));
+    cf.extend(range(0x202A, 0x202E));
+    cf.extend(range(0x2060, 0x2064));
+    cf.extend(range(0x2066, 0x2069));
+    cf.extend([0xFEFF, 0xFFF9, 0xFFFB, 0x110BD, 0x1D173, 0xE0001, 0xE0020]);
+    g.push(chars("Cf", true, &cf));
+    g.push(chars(
+        "Nd",
+        true,
+        &[
+            0x660, 0x669, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xE50, 0xF20, 0x1040, 0x17E0, 0x1810, 0xFF10,
+            0xFF11, 0xFF19, 0x1D7CE, 0x1D7FF, 0x104A0, 0x11066, 0x1E950,
+        ],
+    ));
+    g.push(chars(
+        "No",
+        true,
+        &[
+            0xB2, 0xB3, 0xB9, 0xBC, 0xBD, 0x2070, 0x2074, 0x2080, 0x2189, 0x2460, 0x2776, 0x3220,
+            0x10107, 0x1F100,
+        ],
+    ));
+    g.push(chars(
+        "Nl",
+        true,
+        &[0x16EE, 0x2160, 0x2169, 0x3007, 0x3021, 0x10140],
+    ));
+    // Signs and points: Pd, Sm, Po and So characters a reader could take for `+`, `-`, `.`.
+    g.push(chars(
+        "sign",
+        true,
+        &[
+            0xB1, 0x207A, 0x207B, 0x208A, 0x208B, 0x2212, 0x2213, 0x2795, 0x2796, 0xFF0B, 0xFF0D,
+            0xFE62, 0xFE63, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x58A, 0xFE58, 0x1428,
+            0x2043,
+        ],
+    ));
+    g.push(chars(
+        "point",
+        true,
+        &[
+            0xB7, 0x66B, 0x66C, 0x2024, 0x2026, 0x3002, 0xFF0E, 0xFF0C, 0xFE52, 0x2219, 0x22C5,
+        ],
+    ));
+    // Letters that could be read as the letters of a number (`e`, `x`, `d`, `i`, `n`, `f`, `t`).
+    g.push(chars(
+        "letter",
+        true,
+        &[
+            0xFF25, 0xFF45, 0x212F, 0x2147, 0xFF58, 0xFF24, 0xFF44, 0xFF49, 0xFF4E, 0xFF46, 0xFF54,
+            0x131, 0x130, 0x17F, 0x212A, 0x1D41E, 0x1D452, 0x221E,
+        ],
+    ));
+    // The other categories, one to a few representatives each, with 2-, 3- and 4-byte forms.
+    let rest: &[(&'static str, &[u32])] = &[
+        ("Lu", &[0xC9, 0x391, 0x410, 0x1E9E, 0x1D400]),
+        ("Ll", &[0xE9, 0x3B1, 0x430, 0x1D41A]),
+        ("Lt", &[0x1C5, 0x1F88]),
+        ("Lm", &[0x2B0, 0x2C6, 0x3005, 0xFF9E]),
+        (
+            "Lo",
+            &[0x5D0, 0x627, 0xE01, 0x1100, 0x3042, 0x4E00, 0xAC00, 0x20000],
+        ),
+        ("Mn", &[0x300, 0x301, 0x64B, 0x93C, 0xFE00, 0xE0100]),
+        ("Mc", &[0x903, 0x9BE]),
+        ("Me", &[0x488, 0x20DD]),
+        ("Pc", &[0x203F, 0x2040, 0xFF3F]),
+        ("Ps", &[0x2045, 0x300C, 0xFF08]),
+        ("Pe", &[0x2046, 0x300D, 0xFF09]),
+        ("Pi", &[0xAB, 0x2018, 0x201C]),
+        ("Pf", &[0xBB, 0x2019, 0x201D]),
+        ("Po", &[0xA1, 0x2022, 0x3001, 0xFF1A]),
+        ("Sm", &[0xD7, 0xF7, 0x2044, 0x2211, 0x2260, 0xFF1C]),
+        ("Sc", &[0xA2, 0x20AC, 0xFF04]),
+        ("Sk", &[0xA8, 0xFF3E, 0x1F3FB]),
+        ("So", &[0xA9, 0x2603, 0x3004, 0x1F600, 0x1F4A9]),
+        ("Co", &[0xE000, 0xF8FF, 0xF0000, 0x10FFFD]),
+        (
+            "Cn",
+            &[0x378, 0xFFFE, 0xFFFF, 0x1FFFE, 0x2FFFF, 0xE0080, 0x10FFFF],
+        ),
+        ("other", &[0xFFFC, 0xFFFD]),
+    ];
+    for (name, cps) in rest {
+        g.push(chars(name, false, cps));
+    }
+    g
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// A string probe value of `bytes`: a `Str` when they are UTF-8, a `Raw` when they are not.
+fn text_of(bytes: Vec<u8>) -> V {
+    match String::from_utf8(bytes) {
+        Ok(s) => V::Str(s),
+        Err(e) => V::Raw(e.into_bytes()),
+    }
+}
+
+/// How much of the sweep to run. A bytecode 17 runner raises an error for most of these strings
+/// and every error costs a restart of the runner, so `Reduced` leaves out the positions after a
+/// sign, at a fraction and at an exponent, the Bool conversions, and the Int32 conversions of the
+/// bytes and the byte sequences; the other runners run `Full`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    Full,
+    Reduced,
+    /// Only the ASCII prefixes of the strings of `Full`: the part before the first byte of 128 or
+    /// more (or the first NUL), which is what a reader that stops there sees.
+    Prefixes,
+    /// Only the Bool conversions of `X12`, `12X` and `1X2`, for every character: what a
+    /// bytecode 17 runner reads as a number is converted to Bool too.
+    Bools,
+}
+
+/// Every non-ASCII character of `non_ascii_groups` in leading, embedded and trailing position
+/// around a valid number, converted to Double and Int32 (`atoi`); for the groups a number
+/// reader could treat specially also after a sign, at a fraction, at an exponent, and converted
+/// to Bool. Ids start with `nonascii`.
+pub fn non_ascii_cases(profile: Profile) -> Vec<Case> {
+    if profile == Profile::Prefixes {
+        return non_ascii_prefixes();
+    }
+    if profile == Profile::Bools {
+        let mut out = Vec::new();
+        for group in non_ascii_groups() {
+            for x in &group.units {
+                let x = x.as_slice();
+                for b in [cat(&[x, b"12"]), cat(&[b"12", x]), cat(&[b"1", x, b"2"])] {
+                    let mut c = conv("nonascii", text_of(b), T::Bool, false);
+                    if out.iter().any(|o: &Case| o.id == c.id) {
+                        continue;
+                    }
+                    c.what = format!("[{}] {}", group.name, c.what);
+                    out.push(c);
+                }
+            }
+        }
+        out.extend(non_ascii_prefixes());
+        return out;
+    }
+    let mut out = non_ascii_controls();
+    out.extend(non_ascii_prefixes());
+    for group in non_ascii_groups() {
+        for x in &group.units {
+            let x = x.as_slice();
+            let mut numbers: Vec<Vec<u8>> =
+                vec![cat(&[x, b"12"]), cat(&[b"12", x]), cat(&[b"1", x, b"2"])];
+            let mut bools: Vec<Vec<u8>> = Vec::new();
+            if group.full && profile == Profile::Full {
+                numbers.extend([
+                    cat(&[x, b"-12"]),
+                    cat(&[b"-", x, b"12"]),
+                    cat(&[b"1.", x, b"5"]),
+                    cat(&[b"1e", x, b"3"]),
+                    cat(&[b"1e-", x, b"3"]),
+                    cat(&[b"0x", x, b"1"]),
+                ]);
+                bools.extend([
+                    cat(&[x, b"true"]),
+                    cat(&[b"true", x]),
+                    cat(&[b"tr", x, b"ue"]),
+                    cat(&[x, b"12"]),
+                    cat(&[b"12", x]),
+                    cat(&[b"1", x, b"2"]),
+                ]);
+            }
+            let mut group_cases = Vec::new();
+            for n in numbers {
+                // The reduced profile converts to Double only for the bytes and the
+                // sequences, whose every run costs a restart on a bytecode 17 runner.
+                let reduced_double_only = profile == Profile::Reduced
+                    && matches!(group.name, "byte" | "lead" | "invalid");
+                for to in [T::Double, T::Int32] {
+                    if reduced_double_only && to == T::Int32 {
+                        continue;
+                    }
+                    group_cases.push(conv("nonascii", text_of(n.clone()), to, false));
+                }
+            }
+            for b in bools {
+                group_cases.push(conv("nonascii", text_of(b), T::Bool, false));
+            }
+            for mut c in group_cases {
+                // The same string can be in two groups (U+FF0D is a sign and a dash).
+                if out.iter().any(|o: &Case| o.id == c.id) {
+                    continue;
+                }
+                c.what = format!("[{}] {}", group.name, c.what);
+                c.readback_g = c.result == T::Double;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Controls: the bytes of a string reach the runner as they were written into the string
+/// table, and how the runner counts them (`string_length`, `ord`). Ids start with
+/// `nonasciictl`.
+fn non_ascii_controls() -> Vec<Case> {
+    let strings: Vec<Vec<u8>> = vec![
+        b"a".to_vec(),
+        vec![0x80],
+        vec![0xE9],
+        vec![0xFF],
+        vec![0xC3, 0xA9],
+        vec![0xE2, 0x82, 0xAC],
+        vec![0xF0, 0x9F, 0x98, 0x80],
+        vec![0xC0, 0xB1],
+        vec![0x31, 0xC3, 0xA9, 0x32],
+    ];
+    let mut out = Vec::new();
+    for bytes in strings {
+        let v = text_of(bytes);
+        let mut length = v.push(true);
+        length.push(I::Call("string_length", 1));
+        out.push(Case {
+            id: format!("nonasciictl.length {}", v.show()),
+            what: format!("string_length of {}", v.show()),
+            code: length,
+            result: T::Variable,
+            readback_g: false,
+        });
+        let mut ord = v.push(true);
+        ord.push(I::Call("ord", 1));
+        out.push(Case {
+            id: format!("nonasciictl.ord {}", v.show()),
+            what: format!("ord of {}", v.show()),
+            code: ord,
+            result: T::Variable,
+            readback_g: false,
+        });
+    }
+    out
+}
+
+/// The ASCII prefixes of the strings of the full sweep, converted the same ways: if a reader
+/// stops at the first byte of 128 or more, a string and its prefix give the same answer.
+fn non_ascii_prefixes() -> Vec<Case> {
+    use std::collections::BTreeSet;
+    let mut numbers = BTreeSet::new();
+    let mut bools = BTreeSet::new();
+    let prefix = |b: &[u8]| -> Vec<u8> {
+        b.iter()
+            .copied()
+            .take_while(|&c| c != 0 && c < 0x80)
+            .collect()
+    };
+    for group in non_ascii_groups() {
+        for x in &group.units {
+            let x = x.as_slice();
+            for n in [
+                cat(&[x, b"12"]),
+                cat(&[b"12", x]),
+                cat(&[b"1", x, b"2"]),
+                cat(&[x, b"-12"]),
+                cat(&[b"-", x, b"12"]),
+                cat(&[b"1.", x, b"5"]),
+                cat(&[b"1e", x, b"3"]),
+                cat(&[b"1e-", x, b"3"]),
+                cat(&[b"0x", x, b"1"]),
+            ] {
+                numbers.insert(prefix(&n));
+            }
+            for b in [
+                cat(&[x, b"true"]),
+                cat(&[b"true", x]),
+                cat(&[b"tr", x, b"ue"]),
+                cat(&[x, b"12"]),
+                cat(&[b"12", x]),
+                cat(&[b"1", x, b"2"]),
+            ] {
+                bools.insert(prefix(&b));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for n in numbers {
+        for to in [T::Double, T::Int32] {
+            let mut c = conv("nonascii", text_of(n.clone()), to, false);
+            c.what = format!("[prefix] {}", c.what);
+            c.readback_g = to == T::Double;
+            out.push(c);
+        }
+    }
+    for b in bools {
+        let mut c = conv("nonascii", text_of(b), T::Bool, false);
+        c.what = format!("[prefix] {}", c.what);
+        out.push(c);
     }
     out
 }

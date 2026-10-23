@@ -29,6 +29,7 @@
 //!   dialog (the text is then not recorded).
 //! - `GM_PROBE_RUNNERS`: a comma-separated list of runner ids to use (default: all present).
 //! - `GM_PROBE_CASES`: only the disputed cases whose id contains this text.
+//! - `GM_PROBE_PART=k/n`, `GM_PROBE_PREFIXES_ONLY`, `GM_PROBE_BOOLS_ONLY`: parts of `runner_non_ascii_cases`.
 //!
 //! `cargo test -p datawin --test gm_runner_probes -- --include-ignored --nocapture`
 //! prints one line per case and writes `<work>/results/<runner>.tsv`.
@@ -201,9 +202,31 @@ fn ensure_prefix() {
             .spawn()
             .expect("wine starts");
         let status = child.wait().expect("wineboot ends");
+        // `wineboot -u` returns while the processes that fill the registry (the COM classes
+        // among them) still run; killing the scope then leaves a prefix without them, and a
+        // bytecode 17 runner whose `CoCreateInstance(MMDeviceEnumerator)` fails then spins
+        // forever in `Audio_Init` (its one-time initialisation waits for a state nothing sets).
+        // Wait for the wine server of the prefix to end.
+        let (mut wait, wait_unit) = scoped("wineserver");
+        let waited = wait
+            .arg("-w")
+            .env("WINEPREFIX", &prefix)
+            .env("WINEDEBUG", "-all")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("wineserver starts");
+        kill_scope(&wait_unit);
         kill_scope(&unit);
         assert!(status.success(), "wineboot: {status}");
+        assert!(waited.success(), "wineserver -w: {waited}");
     }
+    let registry = std::fs::read_to_string(prefix.join("system.reg")).unwrap_or_default();
+    assert!(
+        registry.to_ascii_lowercase().contains("bcde0395-e52f-467c-8e3d-c4579291692e"),
+        "the wine prefix {} lacks the MMDeviceEnumerator class: it was not fully created; delete it",
+        prefix.display()
+    );
     let user = std::env::var("USER").expect("USER is not set");
     std::fs::create_dir_all(
         prefix
@@ -694,6 +717,10 @@ fn probes_build() {
         let v = (r.version)();
         let bytes = build(v, &disputed_cases());
         build(v, &speculation_cases());
+        build(v, &non_ascii_cases(Profile::Full));
+        build(v, &non_ascii_cases(Profile::Reduced));
+        build(v, &non_ascii_cases(Profile::Prefixes));
+        build(v, &non_ascii_cases(Profile::Bools));
         assert!(bytes.len() > 1000);
         push_probe(v, DataType::Float, &[DataType::Int32]);
         push_probe(v, DataType::Bool, &[DataType::Int32]);
@@ -858,5 +885,42 @@ fn runner_speculation_cases() {
         let rows = run_cases(&s, &cases);
         assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
         record("speculation", &s, &rows);
+    }
+}
+
+/// Characters that are not ASCII around valid numbers, converted from String (`non_ascii_cases`).
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_non_ascii_cases() {
+    // `GM_PROBE_PART=k/n`: only the cases whose index modulo n is k (run the parts in separate
+    // work directories to run them at the same time).
+    let part: Option<(usize, usize)> = std::env::var("GM_PROBE_PART").ok().map(|p| {
+        let (k, n) = p.split_once('/').expect("GM_PROBE_PART is k/n");
+        (k.parse().expect("k"), n.parse().expect("n"))
+    });
+    for s in stage_runners("runner_non_ascii_cases") {
+        let profile = if std::env::var_os("GM_PROBE_BOOLS_ONLY").is_some() {
+            Profile::Bools
+        } else if std::env::var_os("GM_PROBE_PREFIXES_ONLY").is_some() {
+            Profile::Prefixes
+        } else if s.runner.id.starts_with("bc17") {
+            Profile::Reduced
+        } else {
+            Profile::Full
+        };
+        let mut cases = hello();
+        cases.extend(
+            non_ascii_cases(profile)
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| part.is_none_or(|(k, n)| i % n == k))
+                .map(|(_, c)| c)
+                .filter(|c| {
+                    std::env::var("GM_PROBE_CASES").map_or(true, |f| c.id.contains(f.as_str()))
+                }),
+        );
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("nonascii", &s, &rows);
     }
 }
