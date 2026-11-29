@@ -11,7 +11,7 @@ Frontend: `crates/frontends/reincarnate-frontend-gamemaker`. Format parser: `cra
 ## Frontend
 
 `GameMakerFrontend::extract` (`src/lib.rs`) parses the data file with `datawin` and reads CODE, FUNC, SCPT, VARI and OBJT. It emits a single IR module for the game, with:
-- IR registered for scripts, object events and global initialisers (`translate_scripts`, `translate_global_inits`);
+- IR registered for scripts, object events and global initializers (`translate_scripts`, `translate_global_inits`);
 - builtin functions registered before translation so calls have FuncIds (`src/builtins_generated.rs`, generated from `builtins.json` by `tools/gen-gml-builtins`);
 - runtime function bodies expressed in IR (`src/runtime_bodies.rs`).
 
@@ -20,7 +20,7 @@ Frontend: `crates/frontends/reincarnate-frontend-gamemaker`. Format parser: `cra
 ### Break signals (`src/translate/ops.rs`)
 
 - `chknullish` pushes the result of comparing the top of stack to null; the value stays on the stack.
-- `isstaticok` is an error (the static initialisation guard is not translated); `setstatic`, `savearef` and `restorearef` are no-ops.
+- `isstaticok` is an error (the static initialization guard is not translated); `setstatic`, `savearef` and `restorearef` are no-ops.
 - `pushref` pushes a global reference named from `build_asset_ref_names` (keyed by the operand `(type_tag << 24) | index`), falling back to the FUNC reference map. Tag 0 is treated as an object reference (typed as a class reference when one is known); other references are untyped (an inference variable). A `pushref` that resolves to neither is an error. `gml_bytecode.ksy` documents tag 0 as FUNC, which differs from the translator.
 
 ## Backend rewrites

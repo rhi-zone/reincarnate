@@ -31,7 +31,7 @@ Recovering that meaning is the job of inference [user]. The evidence it can use:
   not ignored.
 
 There is one fixed constraint: the emitted program has the same observable
-behaviour as the source, bugs included [user, CLAUDE.md Law 3]. Inference
+behavior as the source, bugs included [user, CLAUDE.md Law 3]. Inference
 therefore has two outputs, and both are written into the IR:
 
 1. A type for every location. A location is an SSA value, a local cell, a
@@ -40,7 +40,7 @@ therefore has two outputs, and both are written into the IR:
    differ from what the source runtime does implicitly.
 
 The conversions are what let inference choose meaningful types without changing
-behaviour. A source bug becomes a visible conversion or check at the place where
+behavior. A source bug becomes a visible conversion or check at the place where
 it happens. It does not become the type of everything it touches [derived from
 the owner's statements "the game may be buggy" (2026-10-16) and "'from uses'
 might be inconsistent between uses, its completely idiotic that everything is
@@ -51,7 +51,7 @@ The emitted program must type-check in its target. If the source would fail at
 runtime (for example, calling a method on a number), the failure is kept as an
 explicit check op that fails at the same point in the same way, together with a
 diagnostic. It is never turned into a target compile error. A program that does
-not compile has no behaviour at all, and source code can catch such failures
+not compile has no behavior at all, and source code can catch such failures
 [derived].
 
 ## 2. The frontend boundary
@@ -77,9 +77,9 @@ following.
      a reflective read whose receiver is itself dynamic (§4.8; an unbounded-name
      read on a known or open key set is not `Value`).
    - Builtins and the runtime library are not dynamic producers. Their types are
-     written from their known behaviour.
+     written from their known behavior.
 4. **Runtime coercions and checks as explicit, distinct ops.** A coercion is
-   behaviour, not a type annotation (CLAUDE.md Law 4: runtime coercions and
+   behavior, not a type annotation (CLAUDE.md Law 4: runtime coercions and
    checks are "explicit IR ops whose results are ordinary producers"). Two
    examples:
    - AS3 `coerce_s` and `convert_s` differ on null and undefined, so they are
@@ -101,9 +101,9 @@ following.
    - A contract states what its operation **observes** about its operands: kind
      (`typeof`, `is_bool`, strict equality across kinds), value, or truthiness
      only.
-   - **Reflective and serialising operations are declared as such.** This covers
+   - **Reflective and serializing operations are declared as such.** This covers
      unbounded-name reads, field enumeration (`struct_get_names`, AS3 `for-in`,
-     `describeType`), and whole-object serialisers (`json_stringify`, AMF
+     `describeType`), and whole-object serializers (`json_stringify`, AMF
      `writeObject`, `SharedObject`, save files). Any of these observes the kind
      of every field it can reach.
 7. **Conversions.** These are unary engine functions between kinds, such as GML
@@ -236,7 +236,7 @@ re-encodings exact.
 ### 4.3 Conversions and admissibility
 
 An edge `ℓ₁ → ℓ₂` with `τ(ℓ₁) ≰ τ(ℓ₂)` must carry a declared conversion
-`c : τ(ℓ₁) → τ(ℓ₂)`. The edge is **admissible** only if behaviour is unchanged.
+`c : τ(ℓ₁) → τ(ℓ₂)`. The edge is **admissible** only if behavior is unchanged.
 That means: for every producer value `v` and every consumer `op` it can reach,
 along any path through any number of edges and conversions, the program at the
 new types computes the same result as the source `op(v)`. A chain of conversions
@@ -255,8 +255,8 @@ Core establishes admissibility only through these sufficient conditions:
   folds `c⁻¹(c(v))` with the IR bodies and compares the result to `v`. For a ⊤
   set, the inverse must be declared exact on the whole domain.
 - **Kind observers.** A consumer that observes kind (`typeof`, strict
-  cross-kind equality, a reflective or serialising read, see §2.6; or an escape
-  to code outside the analysed program) makes any kind-changing conversion
+  cross-kind equality, a reflective or serializing read, see §2.6; or an escape
+  to code outside the analyzed program) makes any kind-changing conversion
   upstream of it inadmissible, unless that consumer gets `c⁻¹` too.
 
 Check ops (`Value → T` projections, and source-failure checks) obey the same
@@ -274,7 +274,7 @@ rule.
 
   Otherwise the check stays at the consumer [derived: failing earlier, failing
   differently, or failing on a path where the source never fails all change
-  behaviour].
+  behavior].
 
 ### 4.4 Candidates and the baseline
 
@@ -338,7 +338,7 @@ lexicographic order.
    rule's text has not been revised.
 2. **Declarations as evidence of intent.**
    - Declarations state the author's intent. They are not authoritative, and
-     they cannot outweigh the behaviour evidence in (1).
+     they cannot outweigh the behavior evidence in (1).
    - They are evidence, not a tie-breaker and not ignorable [user, 2026-10-17,
      §10 D1]. How their weight enters the ranking is not specified here.
 3. **Named types over synthesized ones.**
@@ -377,7 +377,7 @@ bugs" (2026-03-18)]. The alternatives considered are both rejected [derived]:
 Two guarantees bound the count:
 
 - It never consults target-language diagnostics.
-- It never overrides admissibility. Behaviour is fixed, and the count only
+- It never overrides admissibility. Behavior is fixed, and the count only
   chooses where the conversions go.
 
 Worked example: a flag written `0`/`1`, tested in fifty conditions, and used
@@ -468,14 +468,14 @@ It is never guessed from field names.
 Engine semantics are frontend data in the IR: overloads, conversions, encodings,
 what each operation observes, and runtime bodies.
 
-Backends emit IR functions. They recognise only the core types and the backend
+Backends emit IR functions. They recognize only the core types and the backend
 primitives. Every conversion, check and dispatch that inference inserts is a call
 to one of these functions. No backend knows any frontend, and no frontend knows
 any backend, which keeps the work M + N [user].
 
 Runtime-library signatures are fixed types. The runtime library is the target
 API that translated code calls. Its bodies have to reproduce the engine's
-behaviour, and that is checked against the engine, not inferred. A store to a
+behavior, and that is checked against the engine, not inferred. A store to a
 runtime field typed `Bool` is an edge into a fixed-type location.
 
 ## 6. Diagnostics
@@ -539,7 +539,7 @@ all-baseline typing is admissible.
 | GML `visible = false; visible = 0`, stored into a runtime `visible: Bool` | Where `0` encodes `false` (GM8; GMS [unverified], §2.8), it folds and nothing is inserted. Whether `Bool` is the right runtime signature depends on §9, item 1. |
 | A user var written `0`/`1`, tested only as a condition | `Bool` |
 | …plus one `flag * 10` | `Bool`, with `bool → number` at that one site |
-| …plus `json_stringify` of the struct holding it | The serialiser observes the field's kind. Either the field stays a number, or the serialiser gets `bool → number`; rule (1) decides. |
+| …plus `json_stringify` of the struct holding it | The serializer observes the field's kind. Either the field stays a number, or the serializer gets `bool → number`; rule (1) decides. |
 | `n = 5`, only ever concatenated | A number, with the concatenation's to-string at each site. `String` is not a candidate (§4.4). |
 | `x = noone; x = instance_create(..)`, compared to `noone` | `Option(Instance(C))`, **if** `noone` is represented as null, which **ANSWERED (D6)**, see §10, leaves to the semantics of `noone` (decided like `0`/`false`), not a standalone choice. Under that reading `-4` encodes null, and the instance id encodes the instance; the id encoding is engine-declared and version-dependent [unverified]. Arithmetic on `x` costs an inverse (`→ number`) at each arithmetic site, and rule (1) decides. |
 | `race = 0.0` as a sentinel, later `race = "elf"` | SSA separates the stores. At a phi whose consumers distinguish the two, it is `Float \| String`, because the program really holds both. |
@@ -553,15 +553,15 @@ all-baseline typing is admissible.
 Each of these remains open because it cannot be derived from what is known now.
 
 1. **GameMaker runtime facts [unverified].**
-   - Does built-in `visible` (and the like) normalise stored values?
+   - Does built-in `visible` (and the like) normalize stored values?
    - What do `string(true)` and `0 == false` give in GMS ≥ 2.3.7?
 
    These decide what GML consumers observe (§4.3) and what the runtime
    signatures are (§5).
 2. **Read-before-write on fields.**
-   - The behaviour depends on the GameMaker version: error, `undefined`, or `0`
+   - The behavior depends on the GameMaker version: error, `undefined`, or `0`
      [unverified].
-   - GM8 has the per-game setting "treat uninitialised variables as 0"
+   - GM8 has the per-game setting "treat uninitialized variables as 0"
      [unverified].
 
    Whether such a field becomes `Option` or needs a check follows from those
@@ -578,11 +578,11 @@ Each of these remains open because it cannot be derived from what is known now.
      than a human port.
 4. **Exact solving within budget at corpus scale.** This is performance, not
    semantics.
-5. **Code outside the analysed program** (eval, plugins, runtime-loaded code).
+5. **Code outside the analyzed program** (eval, plugins, runtime-loaded code).
    This is out of scope [user, 2026-10-16: "out of scope but ideally we should
    be purely 'native'/type-safe as much as possible"]. Builtins and the runtime
    library are not outside the program: their types are written from their known
-   behaviour, not typed `Value` [user, 2026-10-17, §10 D7].
+   behavior, not typed `Value` [user, 2026-10-17, §10 D7].
 
 Decided by this document, but not ratified by the owner [design rule]:
 
@@ -628,7 +628,7 @@ The owner's replies to open decisions D1 to D7, in their words.
   Reading: decided by what `noone` means, like `0`/`false`, not a standalone
   choice.
 - **D7 (type out-of-program producers as `Value` meanwhile).** Owner: "no".
-  Reading: builtins and the runtime library have known behaviour; their types
+  Reading: builtins and the runtime library have known behavior; their types
   get written.
 
 **UNVERIFIED (assistant inference, not certified by the owner).** D3 and D4

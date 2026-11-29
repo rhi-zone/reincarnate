@@ -1,6 +1,6 @@
 # GameMaker runner probes
 
-Behaviour of the real GameMaker VM runner, measured by running data files built from scratch
+Behavior of the real GameMaker VM runner, measured by running data files built from scratch
 (`crates/formats/datawin/tests/common/gm_probe.rs`, `tests/gm_runner_probes.rs`). A probe is a
 `Form` of typed chunks (a game with one room, no objects, no assets) whose room creation code
 runs the instructions under test and prints what they leave on the stack with
@@ -377,7 +377,7 @@ twice, with the runner's two-decimal print and as `%g` (`conv.d.s`).
 - **To Double:** `strtod` fits every point except the following, so the translation's `strtod_f64` (decimal only, hexadecimal
   integer only when `hex`) is **contradicted** at these:
   - **Windows bytecode 15:** `1d3` is `1000` (the `d` exponent is accepted). Every other one of the 227 strings (every
-    white space and unicode case included) agrees with the translation; `0x10` is 0 as modelled; `inf` and `nan` spellings give 0.
+    white space and unicode case included) agrees with the translation; `0x10` is 0 as modeled; `inf` and `nan` spellings give 0.
   - **Linux bytecode 15 (two runners) and 16, identical:** hexadecimal floats (`0x1p3` is 8, `0x1.8` is 1.5, `0x.8` is 0.5, `0x1.8p1` is 3),
     and `inf`, `Inf`, `INF`, `+inf`, `-inf`, `infinity` (any case), `infin` and `infx` give infinity, and `nan`, `NaN`, `NAN`, `-nan`,
     `+nan`, `nan(0x1)`, `nan()`, `nane` give NaN (a `-nan` is a negative NaN). The translation gives 0 for all of these; it
@@ -464,7 +464,7 @@ first byte of 128 or more or the first NUL, as the C library does on a string of
   example `100000.5`: translation `100001`, runner `100000`). The 50 non-tie values of `tostrx` agree with it on all runners.
 - **Spellings** (infinity, NaN, zero): `-inf` is `-1.#INF` (Windows 15), `-inf` (Linux), `-inf` (Windows 17); `-0` is `-0` on all; `NaN` is
   `1.#QNAN`, `nan`, `nan`. **The sign of a NaN is printed:** the x86 default NaN (sign bit set, `0xFFF8000000000000`) prints `-1.#IND`
-  (Windows 15), `-nan` (Linux), `-nan(ind)` (Windows 17), a quiet NaN with the sign clear prints `1.#QNAN`, `nan`, `nan`, a signalling NaN
+  (Windows 15), `-nan` (Linux), `-nan(ind)` (Windows 17), a quiet NaN with the sign clear prints `1.#QNAN`, `nan`, `nan`, a signaling NaN
   `1.#QNAN`, `nan`, `nan(snan)`; a negative one `-1.#QNAN`, `-nan`, `-nan(snan)`. The translation's `1.#QNAN` / `nan` for every NaN
   is right for the sign-clear quiet NaN only; the NaN that `0/0` or `inf - inf` produces on x86 has its sign set, and JavaScript cannot
   tell the two apart. `-inf` and `-0` as the translation spells them: **confirmed**.
@@ -534,7 +534,7 @@ because a source does not establish them" and the rules that were translated fro
   translation masks it (`1 << -1` would be `-9223372036854775808`). Only the bytecode 15 runner
   agrees with the translation, and only for counts from 64 up to 2^31. The `shl_i64` builtin
   itself (mask the count to 6 bits, `lower.rs`, `const_fold.rs`) is exactly the bytecode 16 and 17
-  behaviour. The same masking holds for `>>` on those runners (`-8 >> 64` is `-8`); on bytecode 15 `>>`
+  behavior. The same masking holds for `>>` on those runners (`-8 >> 64` is `-8`); on bytecode 15 `>>`
   follows the same low-byte rule with the sign fill (`-1`) in place of 0.
 - **Real to Int32.** The translated rule (ToInt32, modular) is **contradicted**: every out-of-range
   value, NaN and infinity gives `-2147483648`; in range it truncates toward zero.
@@ -543,7 +543,7 @@ because a source does not establish them" and the rules that were translated fro
 - **`Push` Float/Boolean.** Observed on all six runners (stack contents, not inferred): the
   instruction pointer advances by one 4-byte operand word; a Boolean leaves a 4-byte slot with that
   word, a Float leaves an 8-byte slot with that word and the 4 bytes after it. This settles
-  UndertaleModTool's contradiction in favour of `CalculateInstructionSize` (one operand word) and
+  UndertaleModTool's contradiction in favor of `CalculateInstructionSize` (one operand word) and
   `datawin` `decode`/`encode` and the CODE scan no longer refuse these two types (`Operand::Word`).
   Not tested: pushes with bits outside the low nibble of the third byte (still refused).
 

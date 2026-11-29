@@ -13,7 +13,7 @@ Provenance markers:
 
 ## 1. Requirements
 
-Source errors are observable behaviour and must be preserved [user, CLAUDE.md
+Source errors are observable behavior and must be preserved [user, CLAUDE.md
 Law 3]. The sources differ in six respects [source]:
 
 - **What raises.**
@@ -23,7 +23,7 @@ Law 3]. The sources differ in six respects [source]:
   - Runtime faults, for example:
     - GML: a string operand to `-`, `/` or `mod`; `mod 0`; `div 0`; an array
       read out of bounds (secondary evidence: GameMaker-HTML5
-      `Function_Maths.js`, `yyVariable.js`; the VM's behaviour is what
+      `Function_Maths.js`, `yyVariable.js`; the VM's behavior is what
       bytecode input determines, see §4 item 1).
     - AVM2: TypeError #1009 and #1034, ReferenceError, Vector RangeError.
     - Java and CLI: NPE, integer divide by zero, a failed cast.
@@ -55,7 +55,7 @@ Law 3]. The sources differ in six respects [source]:
   - Ren'Py continues at the next node.
   - SugarCube shows an inline error and keeps rendering the passage
     (sugarcube-2 `develop` `ba17b123`, `src/markup/parserlib.js:249-254`).
-- **Uncaught behaviour** is engine-defined:
+- **Uncaught behavior** is engine-defined:
   - GMS 2.3+: `exception_unhandled_handler`, then the game ends.
   - AVM2 (Flash Player 10.1+): the player dispatches an `UncaughtErrorEvent`
     on `loaderInfo.uncaughtErrorEvents`, which game code can handle. The
@@ -100,7 +100,7 @@ operand outside its domain. These ops may raise:
 
 A source operation that can fault is an engine op: a call with a set of typed
 overloads ([type-inference.md §2.6](type-inference.md)). Inference chooses the
-overload, and the faulting behaviour is the IR body of the chosen overload:
+overload, and the faulting behavior is the IR body of the chosen overload:
 
 - If the operand types make the fault impossible, the chosen overload does not
   raise.
@@ -119,7 +119,7 @@ Two consequences follow:
 - Check placement follows type-inference §4.3.
 
 `Cast` is total under this model. The current `CastKind::Coerce` models AVM2
-`coerce`, which raises #1034. That raising behaviour moves into an engine-op
+`coerce`, which raises #1034. That raising behavior moves into an engine-op
 check, and the `Cast` that follows the check is total.
 
 Building the raised value is part of the check's body. Its type is declared by
@@ -279,7 +279,7 @@ universal exception type.
   of `addEventListener`), the game function is checked against the contract
   like any other override or argument.
   - A game function that raises more than the contract allows is a source
-    behaviour the contract must declare. It is fixed by correcting the
+    behavior the contract must declare. It is fixed by correcting the
     contract, never by dropping the raise.
 - **The handler parameter** is the parameter of `H` that receives `exn`. It is
   an ordinary location whose producers are:
@@ -331,7 +331,7 @@ universal exception type.
   structurizer to recover each `try` region: a single-entry region whose
   may-raise exits all unwind to the same `H`. A region it cannot recover is
   refused, as an irreducible one is.
-- **Finally recognition.** Recognising `finally` in either compiled shape is
+- **Finally recognition.** Recognizing `finally` in either compiled shape is
   emit quality, not semantics.
 - **Direct lowering.** The `Invoke`-based targets lower the edge directly.
 - **GDScript results.** GDScript has no generics, so the result form follows
@@ -347,7 +347,7 @@ nothing any alternative keeps. Sources read:
 
 - avmplus `858d034a` (paths below are relative to its root);
 - the AVM2 overview, via the Wayback copy (the adobe.com link returns 404);
-- the Adobe AS3 reference, read through a summarising fetch, so its quoted
+- the Adobe AS3 reference, read through a summarizing fetch, so its quoted
   wording is close but not exact;
 - the GameMaker manual and the GM8 manual PDF;
 - GameMaker-HTML5 `60e51be5` (`scripts/…`), as secondary evidence only (item
@@ -358,7 +358,7 @@ avmplus is not Flash Player. The handlers for stack overflow, timeouts,
 uncaught errors and out-of-memory are host code, and the Player's host code is
 not public.
 
-1. **Which runtime's behaviour the input determines.** Law 3 says "the
+1. **Which runtime's behavior the input determines.** Law 3 says "the
    source runtime". What the input determines:
 
    - **GameMaker bytecode input: the VM runner.**
@@ -377,7 +377,7 @@ not public.
        states in one sentence that the data file carries the VM's bytecode;
        that wording comes from TCRF, a secondary source [unverified].
      - The HTML5 runner source stays as secondary evidence only. Where this
-       document cites it for GML behaviour, the VM's behaviour is the fact
+       document cites it for GML behavior, the VM's behavior is the fact
        that matters, and it may differ.
      - Exact VM error strings have no primary source. The manual lists the
        struct fields (`message`, `longMessage`, `script`, `stacktrace`, and
@@ -422,7 +422,7 @@ not public.
        `harlowe.js:20-66`).
      - That text is a function of the JS engine running the story, and stack
        formats differ by engine (SugarCube `lib/alert.js:1-17` lists five).
-       The source's behaviour is therefore the behaviour under whichever
+       The source's behavior is therefore the behavior under whichever
        engine runs it [derived].
      - On a TS target in a browser, the same engine exists at run time. The
        emitted program gets that engine's text only where it performs the
@@ -476,7 +476,7 @@ not public.
      realm, which conflicts with the no-global-state rule [derived].
    - **Frames have to be repaired.** Inlining, frontend-introduced helpers and
      runtime dispatch frames each need hiding or remapping.
-   - Where stack data is observed, each of these failures changes behaviour,
+   - Where stack data is observed, each of these failures changes behavior,
      so it is an equivalence failure rather than a quality issue [derived].
 
    What (a) costs:
@@ -548,9 +548,9 @@ not public.
        program crash (Runner Errors page). Whether the VM lets a GML `catch`
        receive it is [unverified].
 
-   Because the source's own behaviour is a set (depth by mode, timing by
+   Because the source's own behavior is a set (depth by mode, timing by
    machine), equivalence needs a definition for this case. This document has
-   none. One candidate is "the emitted program's behaviours are a subset of the
+   none. One candidate is "the emitted program's behaviors are a subset of the
    source's" [speculation; not an owner rule].
 
    If exhaustion is in scope:
@@ -588,7 +588,7 @@ not public.
      thrown value, so every runtime primitive that throws or catches has to
      agree on the wrapper. It also cannot handle a `raises` that is a type
      parameter.
-   - **(c) Monomorphising** functions whose `raises` is a type parameter, so
+   - **(c) Monomorphizing** functions whose `raises` is a type parameter, so
      that (a) or (b) applies. It duplicates code, and it waits on decision D5
      (type-inference §9 item 5). Until D5 is decided, inference does not
      duplicate functions.
@@ -648,18 +648,18 @@ not public.
        `exception_unhandled_handler`);
      - MMgc aborts the process on heap exhaustion (Q3).
 
-7. **Target-native faults as source behaviour.**
+7. **Target-native faults as source behavior.**
    - §2.4 assumes the raised values are exactly those from `Raise` and from
      declared `raises`.
    - In SugarCube, expressions are JS, so a native JS error (a `TypeError`
-     from a property read on `undefined`, for example) is source behaviour.
+     from a property read on `undefined`, for example) is source behavior.
      SugarCube's macro handler catches it and shows its text inline (item 1),
      and story JS can catch it with `try`/`catch`.
    - The set of such faults, and their text, is the JS engine's, not the
      program's (item 1) [derived].
 
 8. **Raising into a coroutine.**
-   - Only `CoroutineResume` raising outward is modelled (§2.5). A raise
+   - Only `CoroutineResume` raising outward is modeled (§2.5). A raise
      injected into a suspended coroutine, as with a generator's `throw`, is
      not.
    - Whether any planned source needs it is [speculation].
