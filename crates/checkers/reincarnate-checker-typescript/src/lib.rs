@@ -77,10 +77,8 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic> {
     // Find "): error TS" or "): warning TS" marker.
     let (severity, marker) = if let Some(pos) = line.find("): error TS") {
         (Severity::Error, pos)
-    } else if let Some(pos) = line.find("): warning TS") {
-        (Severity::Warning, pos)
     } else {
-        return None;
+        (Severity::Warning, line.find("): warning TS")?)
     };
 
     // Everything before the marker is "file(line,col"

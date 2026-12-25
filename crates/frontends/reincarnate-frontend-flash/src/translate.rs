@@ -384,10 +384,8 @@ fn find_block_starts(
                 }
             }
             // Return terminators
-            Op::ReturnValue | Op::ReturnVoid => {
-                if i + 1 < ops.len() {
-                    starts.insert(i + 1);
-                }
+            Op::ReturnValue | Op::ReturnVoid if i + 1 < ops.len() => {
+                starts.insert(i + 1);
             }
             _ => {}
         }
@@ -1022,10 +1020,10 @@ fn translate_op(
             // literal, and a `__proto__` key in one sets the prototype instead
             // of defining a property.
             let mut fields = Vec::with_capacity(pairs.len() / 2);
-            for pair in pairs.chunks_exact(2) {
-                match fb.try_get_const(pair[0]) {
+            for &[key, value] in pairs.as_chunks::<2>().0 {
+                match fb.try_get_const(key) {
                     Some(Constant::String(name)) if name != "__proto__" => {
-                        fields.push((name.clone(), pair[1]));
+                        fields.push((name.clone(), value));
                     }
                     _ => return Err(unrepresentable(loc, OBJECT_KEY)),
                 }

@@ -1412,7 +1412,7 @@ fn compute_baseline_diff(old: &[CheckSummary], new: &[CheckSummary]) -> Baseline
             by_code.push((code.to_string(), o, n, n as isize - o as isize));
         }
     }
-    by_code.sort_by(|a, b| b.3.unsigned_abs().cmp(&a.3.unsigned_abs()));
+    by_code.sort_by_key(|row| std::cmp::Reverse(row.3.unsigned_abs()));
 
     // Aggregate by_message across all summaries.
     let mut old_msgs: HashMap<(String, String), usize> = HashMap::new();
@@ -1451,7 +1451,7 @@ fn compute_baseline_diff(old: &[CheckSummary], new: &[CheckSummary]) -> Baseline
             ));
         }
     }
-    by_message.sort_by(|a, b| b.4.unsigned_abs().cmp(&a.4.unsigned_abs()));
+    by_message.sort_by_key(|row| std::cmp::Reverse(row.4.unsigned_abs()));
 
     BaselineDiff {
         old_total,

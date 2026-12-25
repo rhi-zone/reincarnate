@@ -1894,7 +1894,7 @@ fn a_captured_cell_is_read_before_a_call() {
         })
     };
     let free = body(false);
-    assert!(free.contains(&"g(f(), cell)".to_string()), "{free:?}");
+    assert!(free.iter().any(|text| text == "g(f(), cell)"), "{free:?}");
     let captured = body(true);
     assert_eq!(captured.len(), 5, "{captured:?}");
     assert!(captured[2].ends_with(" = cell"), "{captured:?}");

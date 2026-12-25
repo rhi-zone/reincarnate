@@ -283,10 +283,10 @@ fn try_null_coalesce_self_array_collection(target: &mut JsExpr) {
             0,
         ))),
     );
-    *collection = Box::new(JsExpr::NullCoalesceAssign {
+    **collection = JsExpr::NullCoalesceAssign {
         target: field_expr,
         value: Box::new(JsExpr::ArrayInit(vec![])),
-    });
+    };
 }
 
 /// Build `_rt.field` (free-function context) or `this._rt.field` (class-method context).

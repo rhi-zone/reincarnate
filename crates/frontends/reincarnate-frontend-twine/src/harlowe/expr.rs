@@ -28,10 +28,8 @@ fn interpret_property_string(s: &str, span: Span) -> Option<Expr> {
         Ordinal::Range { from, to }
     } else if let Some(n) = try_parse_nth_last_str(s) {
         Ordinal::NthLast(n)
-    } else if let Some(n) = try_parse_nth_str(s) {
-        Ordinal::Nth(n)
     } else {
-        return None;
+        Ordinal::Nth(try_parse_nth_str(s)?)
     };
     Some(Expr {
         kind: ExprKind::Ordinal(ord),

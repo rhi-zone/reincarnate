@@ -985,7 +985,7 @@ mod tests {
         assert!(
             matches!(&inst.op, Op::Call { func: fid, .. } if module.func_name(*fid).starts_with("add_")),
             "expected add builtin call, got {:?}",
-            &inst.op
+            inst.op
         );
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
         assert!(
             matches!(&keep_inst.op, Op::Call { func: fid, .. } if module.func_name(*fid).starts_with("add_")),
             "expected add builtin call, got {:?}",
-            &keep_inst.op
+            keep_inst.op
         );
     }
 

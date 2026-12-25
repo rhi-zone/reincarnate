@@ -635,18 +635,12 @@ mod tests {
             module: Module,
             _dirty: Option<&HashSet<FuncId>>,
         ) -> Result<TransformResult, CoreError> {
-            let prev = self
-                .changes_left
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                    if n > 0 {
-                        Some(n - 1)
-                    } else {
-                        None
-                    }
-                });
+            let left = self.changes_left.load(Ordering::SeqCst);
+            self.changes_left
+                .store(left.saturating_sub(1), Ordering::SeqCst);
             Ok(TransformResult {
                 module,
-                changed: prev.is_ok(),
+                changed: left > 0,
                 changed_funcs: HashSet::new(),
             })
         }

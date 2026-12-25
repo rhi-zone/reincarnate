@@ -69,12 +69,10 @@ fn promote_single_store(func: &mut Function) -> bool {
                     alloc_inst_map.insert(r, inst_id);
                 }
             }
-            Op::Store { ptr, value } => {
-                if alloc_results.contains(ptr) {
-                    *store_count.entry(*ptr).or_default() += 1;
-                    store_value.insert(*ptr, *value);
-                    store_inst_map.insert(*ptr, inst_id);
-                }
+            Op::Store { ptr, value } if alloc_results.contains(ptr) => {
+                *store_count.entry(*ptr).or_default() += 1;
+                store_value.insert(*ptr, *value);
+                store_inst_map.insert(*ptr, inst_id);
             }
             // Other ops don't produce Alloc/Store — only those two matter for initial scan.
             _ => {}

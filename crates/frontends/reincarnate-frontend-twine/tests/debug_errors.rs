@@ -43,7 +43,7 @@ fn analyze_errors(html: &str, label: &str) {
     eprintln!("\n=== {label} — {total_errors} total errors ===\n");
 
     let mut sorted: Vec<_> = error_counts.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
     for (category, count) in &sorted {
         eprintln!("  [{count:4}x] {category}");

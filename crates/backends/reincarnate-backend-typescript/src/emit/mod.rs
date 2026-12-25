@@ -761,18 +761,17 @@ fn emit_class_file(
         *count += 1;
         *count
     };
-    let ts_name_override: Option<String>;
-    if collision_n > 1 {
+    let ts_name_override = if collision_n > 1 {
         // Derive the ts_name from class_names (same qualified key, first one wins).
         let base_ts = class_ts_name(class_names, class_def)?;
         let unique_suffix = format!("{base_ts}_{collision_n}");
         if let Some(last) = segments.last_mut() {
             *last = format!("{last}_{collision_n}");
         }
-        ts_name_override = Some(unique_suffix);
+        Some(unique_suffix)
     } else {
-        ts_name_override = None;
-    }
+        None
+    };
 
     // Depth = number of namespace segments (directories below module_dir).
     let depth = class_def.namespace.len();
