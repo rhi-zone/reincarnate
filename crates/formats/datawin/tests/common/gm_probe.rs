@@ -88,6 +88,14 @@ pub enum I {
     PushVar(&'static str, u8, i16),
     /// `pop.<type1>.v` to the built-in variable `name`, as [`I::PushVar`].
     PopVar(T, &'static str, u8, i16),
+    /// `push.v` of the global variable `name`, with the reference type byte. An array reference
+    /// (`ref_type` other than 0xA0) takes the instance and the Int32 index from the stack.
+    PushGlobal(&'static str, u8),
+    /// `pop.v.<source>` to the global variable `name`, as [`I::PushGlobal`]; an array reference has
+    /// the index on top, then the instance, then the value.
+    PopGlobal(T, &'static str, u8),
+    /// `break.e` with this signal.
+    Break(i16),
     /// The index of the probe's object. A program that uses it has one object, `obj_probe`, with
     /// no events; every other probe has none.
     PushObject,
@@ -407,6 +415,13 @@ impl Strings {
     }
 }
 
+/// Where a variable of a probe lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Builtin,
+    Global,
+}
+
 struct Asm {
     out: Vec<Instruction>,
     offset: usize,
@@ -414,8 +429,8 @@ struct Asm {
     functions: Vec<&'static str>,
     /// (function id, offset) of each call.
     calls: Vec<(usize, u32)>,
-    /// Built-in variable names in first-use order.
-    variables: Vec<&'static str>,
+    /// The variables in first-use order.
+    variables: Vec<(&'static str, Scope)>,
     /// (index in `variables`, offset) of each reference.
     variable_references: Vec<(usize, u32)>,
     /// (index in `out` of a branch, index in `out` of its target).
@@ -447,12 +462,18 @@ impl Asm {
         }
     }
 
-    /// The operand of a reference to the built-in variable `name` by the next instruction.
-    fn variable(&mut self, name: &'static str, ref_type: u8, instance: i16) -> Operand {
-        let id = match self.variables.iter().position(|v| *v == name) {
+    /// The operand of a reference to the variable `name` by the next instruction.
+    fn variable(
+        &mut self,
+        name: &'static str,
+        scope: Scope,
+        ref_type: u8,
+        instance: i16,
+    ) -> Operand {
+        let id = match self.variables.iter().position(|v| *v == (name, scope)) {
             Some(i) => i,
             None => {
-                self.variables.push(name);
+                self.variables.push((name, scope));
                 self.variables.len() - 1
             }
         };
@@ -517,13 +538,32 @@ impl Asm {
             I::Popz => self.emit(Opcode::Popz, T::Variable, T::Double, Operand::None),
             I::Dup(ty, n) => self.emit(Opcode::Dup, *ty, T::Double, Operand::Dup(*n)),
             I::PushVar(name, ref_type, instance) => {
-                let operand = self.variable(name, *ref_type, *instance);
+                let operand = self.variable(name, Scope::Builtin, *ref_type, *instance);
                 self.emit(Opcode::Push, T::Variable, T::Double, operand);
             }
             I::PopVar(type1, name, ref_type, instance) => {
-                let operand = self.variable(name, *ref_type, *instance);
+                let operand = self.variable(name, Scope::Builtin, *ref_type, *instance);
                 self.emit(Opcode::Pop, *type1, T::Variable, operand);
             }
+            I::PushGlobal(name, ref_type) => {
+                let operand =
+                    self.variable(name, Scope::Global, *ref_type, global_instance(*ref_type));
+                self.emit(Opcode::Push, T::Variable, T::Double, operand);
+            }
+            I::PopGlobal(source, name, ref_type) => {
+                let operand =
+                    self.variable(name, Scope::Global, *ref_type, global_instance(*ref_type));
+                self.emit(Opcode::Pop, T::Variable, *source, operand);
+            }
+            I::Break(signal) => self.emit(
+                Opcode::Break,
+                T::Int16,
+                T::Double,
+                Operand::Break {
+                    signal: *signal as u16,
+                    extra: None,
+                },
+            ),
             I::PushObject => self.emit(Opcode::PushI, T::Int16, T::Double, Operand::Int16(0)),
             I::PushEnv(body) => {
                 let at = self.out.len();
@@ -537,6 +577,16 @@ impl Asm {
             }
             I::Exit => self.emit(Opcode::Exit, T::Int32, T::Double, Operand::None),
         }
+    }
+}
+
+/// The instance field of an instruction that names a global variable: global (-5), or 0 where the
+/// instance is on the stack, as in every array reference of the local games.
+fn global_instance(ref_type: u8) -> i16 {
+    if ref_type == 0xA0 {
+        -5
+    } else {
+        0
     }
 }
 
@@ -848,12 +898,19 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
         .variables
         .iter()
         .enumerate()
-        .map(|(id, name)| VariableEntry {
+        .map(|(id, (name, scope))| VariableEntry {
             name: st.get(name),
-            // The scope of a built-in variable: `self`, id -6.
-            scope: Some(VariableScope {
-                instance_type: -1,
-                var_id: -6,
+            scope: Some(match scope {
+                // `self`, id -6.
+                Scope::Builtin => VariableScope {
+                    instance_type: -1,
+                    var_id: -6,
+                },
+                // Any id below the counts of the header that no other variable has.
+                Scope::Global => VariableScope {
+                    instance_type: -5,
+                    var_id: id as i32,
+                },
             }),
             references: asm
                 .variable_references

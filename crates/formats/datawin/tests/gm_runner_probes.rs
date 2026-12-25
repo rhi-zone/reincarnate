@@ -37,6 +37,8 @@
 // Only `corpora` is used here; the module's other helpers belong to the corpus tests.
 #[allow(dead_code)]
 mod common;
+#[path = "common/gm_array_probe.rs"]
+mod gm_array_probe;
 #[path = "common/gm_probe.rs"]
 mod gm_probe;
 #[path = "common/gm_value_probe.rs"]
@@ -725,6 +727,7 @@ fn probes_build() {
         build(v, &non_ascii_cases(Profile::Bools));
         build(v, &gm_value_probe::cases());
         build(v, &gm_value_probe::instance_cases(v));
+        build(v, &gm_array_probe::cases(v));
         assert!(bytes.len() > 1000);
         push_probe(v, DataType::Float, &[DataType::Int32]);
         push_probe(v, DataType::Bool, &[DataType::Int32]);
@@ -962,5 +965,24 @@ fn runner_instance_cases() {
         let rows = run_cases(&s, &cases);
         assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
         record("instances", &s, &rows);
+    }
+}
+
+/// Array elements outside the array (`gm_array_probe::cases`).
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_array_cases() {
+    for s in stage_runners("runner_array_cases") {
+        let mut cases = hello();
+        cases.extend(
+            gm_array_probe::cases((s.runner.version)())
+                .into_iter()
+                .filter(|c| {
+                    std::env::var("GM_PROBE_CASES").map_or(true, |f| c.id.contains(f.as_str()))
+                }),
+        );
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("arrays", &s, &rows);
     }
 }
