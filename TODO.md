@@ -231,6 +231,20 @@ Unverified rules that are translated, taken from HTML5 only:
 
 Possibly wrong claim in the refused list above: it lists "`Conv` ... from String/Int64/Variable to the other targets" as refused. `translate/ops.rs:1334-1337` sends a `Conv` to Double or Float from any source to a plain `coerce` with no refusal, and a Float target is refused only for the single-precision operand rule (`translate/mod.rs:517`). So String, Variable and Bool to Double are not refused. Whether translating them is established by a source is not stated anywhere.
 
+### Frontends drop types the source or runtime declares (measured 2026-12-25)
+
+Counted by an agent on the corpora, over functions that translate; leaving out constants and entry params, 2% of GameMaker values have a concrete type, 5% of Harlowe, 15% of SugarCube, none of Flash.
+- GameMaker: calls ignore the callee's declared return type and make a fresh type variable (`translate/ops.rs`, `Opcode::Call`, read). Reported: `GMLObject` fields such as `x` and `alarm` (`variable_access.rs:522`) and asset references (`ops.rs:2355`) lose their known type.
+- Flash: `resolve_type` returns a type variable for every program class and for `Object` (`multiname.rs:256`, read). Reported: parameter slots and loads lose the parameter type (`translate.rs:180`, `:528`).
+- Harlowe (reported): `Harlowe.H.*` calls, `h` and `random`/`array`/`str` lose the type the runtime declares.
+- SugarCube (reported): object literals and `-`, `*`, `/`, negation get no result type.
+
+### GameMaker translation errors found by the type count (2026-12-25)
+
+- `with (variable)` in newer games compiles to the target, then `-9`, then `PushEnv` (nubbys `scr_PopPeg@0x00a8`). `find_self_with_indices` (`translate/with_body.rs:71`) treats `-9` as `self`, so the target is ignored. 5,201 cases; whether it causes the stack-depth refusals is UNVERIFIED.
+- Compound member writes such as `obj.x += 1` leave the value on top of the stack, but `translate_pop` takes the top as the target (bounty `advantage_add@0x368`). 2,006 cases, reported; whether any gets past a refusal is UNVERIFIED.
+- `instance_create` is missing from the builtin table; `instance_create_layer` and `instance_create_depth` are declared `Value`.
+
 ### GameMaker closures, function references and method values
 
 Found 2026-10-18 during the closure survey (`docs/design/closures.md`); read from the code, not run.
