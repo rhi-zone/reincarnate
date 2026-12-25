@@ -9,6 +9,7 @@ pub mod macros;
 pub mod parser;
 pub mod preprocess;
 pub mod translate;
+mod types;
 
 use ast::PassageAst;
 
