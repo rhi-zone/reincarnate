@@ -122,6 +122,55 @@ pub(crate) fn lowering_config_for_engine<'a>(
     }
 }
 
+/// Import the external types and classes the module's functions refer to, for flat
+/// output. The module's own classes are defined in the same file and need no import.
+fn emit_flat_external_imports(
+    module: &Module,
+    class_names: &HashMap<String, String>,
+    runtime_config: Option<&RuntimeConfig>,
+    engine: EngineKind,
+    out: &mut String,
+) -> Result<(), CoreError> {
+    if module.external_imports.is_empty() {
+        return Ok(());
+    }
+    let registry = ClassRegistry::from_module(module, class_names, runtime_config)?;
+    let global_names: HashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
+    let func_names: HashMap<FuncId, String> = module
+        .functions
+        .keys()
+        .map(|fid| (fid, module.func_name(fid).to_string()))
+        .collect();
+    let mut refs = RefSets::default();
+    for func in module.functions.values() {
+        collect_type_refs_from_function(
+            func,
+            "",
+            "",
+            &module.types,
+            &registry,
+            &module.external_imports,
+            &global_names,
+            engine,
+            None,
+            Some(&func_names),
+            &mut refs,
+        )?;
+    }
+    let no_exports = BTreeMap::new();
+    let module_exports = runtime_config
+        .map(|c| &c.module_exports)
+        .unwrap_or(&no_exports);
+    emit_external_imports(
+        &refs.ext_value_refs,
+        &refs.ext_type_refs,
+        &module.external_imports,
+        module_exports,
+        ".",
+        out,
+    )
+}
+
 /// Pre-intern runtime type names into the module's type arena.
 ///
 /// `emit_function` only receives `module_types: &PrimaryMap<TypeId, TypeDecl>` (not
@@ -248,6 +297,7 @@ pub fn emit_module_to_string(
         );
         out.push('\n');
     }
+    emit_flat_external_imports(module, &class_names, runtime_config, engine, &mut out)?;
     emit_imports(module, &mut out)?;
     emit_structs(module, &mut out)?;
     emit_enums(module, &mut out)?;
