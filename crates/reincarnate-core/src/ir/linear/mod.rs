@@ -7,27 +7,27 @@
 //!   control flow comes from shapes, and branch args become `Assign(dst, src)`.
 //!   No inlining decisions — trivial shape walk.
 //!
-//! - **Phase 2** (`resolve`): Pure resolution on LinearStmt. Constants always
-//!   inlined, scope lookups marked always-rebuild, pure single-use values
-//!   marked for substitution, dead pure code dropped.
+//! - **Phase 2** (`resolve`): Counts the uses and definitions of each value,
+//!   finds dead code and values used outside the scope that computes them.
 //!
-//! - **Phase 3** (`emit`): LinearStmt → Vec<Stmt>. Remaining side-effecting
-//!   single-use values are inlined at their use. They are flushed to
-//!   statements only before control-flow statements (if/while/for/switch), not
-//!   before other side-effecting statements, so a call can be moved past a
-//!   later call or store (TODO.md). Multi-use values get `const`/`let`
-//!   declarations. Produces the AST for existing AST-to-AST passes.
+//! - **Phase 3** (`emit`): LinearStmt → Vec<Stmt>. A value with one use is
+//!   printed there, unless that moves it past something it can interact with
+//!   (`ir/effects.rs`). Other values get `const`/`let` declarations. Produces
+//!   the AST for existing AST-to-AST passes.
 
 mod emit;
 mod linearize;
+mod names;
 mod resolve;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use super::ast::{AstFunction, Stmt};
 use super::ast_passes;
-use super::func::Function;
+use super::func::{FuncId, Function};
 use super::inst::{InstId, Op};
 use super::structurize::Shape;
 use super::ty::Type;
@@ -55,8 +55,9 @@ pub(crate) enum LinearStmt {
     Def { result: ValueId, inst_id: InstId },
     /// Instruction without a useful result (void calls, stores, etc.).
     Effect { inst_id: InstId },
-    /// Branch argument assignment: `dst = src`.
-    Assign { dst: ValueId, src: ValueId },
+    /// The branch arguments of one edge: `dst = src` for each pair, all at
+    /// once. Every source is read before any destination is written.
+    Assign { copies: Vec<(ValueId, ValueId)> },
     /// Conditional: `if (cond) { then } else { else }`.
     If {
         cond: ValueId,
@@ -180,15 +181,11 @@ pub fn lower_function_linear(
         ast_passes::narrow_var_scope(&mut full_body);
         ast_passes::merge_decl_init(&mut full_body);
         ast_passes::fold_single_use_consts(&mut full_body);
+        ast_passes::remove_empty_ifs(&mut full_body);
         if ast_passes::count_stmts(&full_body) == before {
             break;
         }
     }
-
-    // Order-preserving inline: substitute single-use vars at their use
-    // sites in declaration order. Only inlines into unconditional positions
-    // (not inside if/loop bodies) to avoid making calls conditional.
-    ast_passes::inline_ordered_single_use(&mut full_body);
 
     ast_passes::rewrite_loop_to_while(&mut full_body);
 
@@ -216,48 +213,36 @@ pub fn lower_function_linear(
 // Shared helpers
 // -----------------------------------------------------------------------
 
-/// Whether an instruction is pure enough to defer for inlining.
-fn is_deferrable(op: &Op, pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>) -> bool {
-    // Core builtin arithmetic/logic calls are pure — they map to native operators
-    // in the backend and carry no side effects.  The caller provides the set
-    // of pure FuncIds (from `Module::core_builtin_fids`).
-    if let Op::Call { func: fid, .. } = op {
-        if pure_fids.contains(fid) {
-            return true;
-        }
-    }
-    matches!(
-        op,
+/// Whether an instruction need not run if its result is not used. The same as
+/// for `transforms::dce`.
+fn is_removable_if_unused(op: &Op, pure_fids: &HashSet<FuncId>) -> bool {
+    match op {
+        // Core builtins compute a result and nothing else. The caller provides
+        // their ids (from `Module::core_builtin_fids`).
+        Op::Call { func, .. } => pure_fids.contains(func),
+        Op::Store { .. }
+        | Op::SetField { .. }
+        | Op::SetIndex { .. }
+        | Op::CallIndirect { .. }
+        | Op::SystemCall { .. }
+        | Op::MethodCall { .. }
+        | Op::Yield(_)
+        | Op::CoroutineCreate { .. }
+        | Op::CoroutineResume(_) => false,
         Op::Const(_)
-            | Op::Cast(..)
-            | Op::GetField { .. }
-            | Op::GetIndex { .. }
-            | Op::Load(..)
-            | Op::ArrayInit(..)
-            | Op::TupleInit(..)
-            | Op::StructInit { .. }
-            | Op::GlobalRef(..)
-            | Op::TypeCheck(..)
-    )
-}
-
-fn is_side_effecting_op(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Call { .. }
-            | Op::CallIndirect { .. }
-            | Op::SystemCall { .. }
-            | Op::MethodCall { .. }
-            | Op::Yield(..)
-            | Op::CoroutineResume(..)
-    )
-}
-
-fn is_memory_write(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::SetField { .. } | Op::SetIndex { .. } | Op::Store { .. }
-    )
+        | Op::Alloc(_)
+        | Op::Load(_)
+        | Op::GetField { .. }
+        | Op::GetIndex { .. }
+        | Op::MakeClosure { .. }
+        | Op::Cast(..)
+        | Op::TypeCheck(..)
+        | Op::StructInit { .. }
+        | Op::ArrayInit(_)
+        | Op::TupleInit(_)
+        | Op::GlobalRef(_)
+        | Op::Spread(_) => true,
+    }
 }
 
 fn is_js_ident(s: &str) -> bool {

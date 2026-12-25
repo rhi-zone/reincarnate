@@ -9,6 +9,7 @@ use crate::ir::block::BlockId;
 use crate::ir::func::Function;
 use crate::ir::inst::Terminator;
 use crate::ir::structurize::{BlockArgAssign, Shape};
+use crate::ir::value::ValueId;
 
 /// Convert a structurized shape tree into a flat sequence of LinearStmts.
 ///
@@ -249,43 +250,39 @@ fn emit_block_insts(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt
 fn emit_br_assigns(func: &Function, block_id: BlockId, out: &mut Vec<LinearStmt>) {
     let block = &func.blocks[block_id];
     if let Terminator::Br { target, ref args } = block.terminator {
-        let target_block = &func.blocks[target];
-        for (param, &src) in target_block.params.iter().zip(args.iter()) {
-            if param.value == src {
-                continue;
-            }
-            out.push(LinearStmt::Assign {
-                dst: param.value,
-                src,
-            });
-        }
+        let params = func.blocks[target].params.iter().map(|p| p.value);
+        emit_copies(params.zip(args.iter().copied()), out);
     }
 }
 
-/// Emit BlockArgAssign entries as Assign statements.
+/// Emit BlockArgAssign entries as an Assign statement.
 fn emit_arg_assigns(assigns: &[BlockArgAssign], out: &mut Vec<LinearStmt>) {
-    for assign in assigns {
-        out.push(LinearStmt::Assign {
-            dst: assign.dst,
-            src: assign.src,
-        });
+    emit_copies(assigns.iter().map(|a| (a.dst, a.src)), out);
+}
+
+fn emit_copies(copies: impl Iterator<Item = (ValueId, ValueId)>, out: &mut Vec<LinearStmt>) {
+    let copies: Vec<_> = copies.filter(|(dst, src)| dst != src).collect();
+    // The shape tree gives some edges twice, once as the end of a branch and
+    // once as the block's own. The copy happens once: a second time it would
+    // read destinations that share a variable with a source.
+    let repeated = matches!(out.last(), Some(LinearStmt::Assign { copies: c }) if *c == copies);
+    if !copies.is_empty() && !repeated {
+        out.push(LinearStmt::Assign { copies });
     }
 }
 
-/// Remove trailing Assign stmts (before any Continue) that duplicate `update` entries.
+/// Remove a trailing Assign (before any Continue) that duplicates `update`.
 fn strip_back_edge_assigns(body: &mut Vec<LinearStmt>, update: &[BlockArgAssign]) {
     let mut end = body.len();
     if matches!(body.last(), Some(LinearStmt::Continue)) {
         end -= 1;
     }
-    while end > 0 {
-        if let LinearStmt::Assign { dst, src } = &body[end - 1] {
-            if update.iter().any(|a| a.dst == *dst && a.src == *src) {
-                body.remove(end - 1);
-                end -= 1;
-                continue;
-            }
-        }
-        break;
+    let Some(LinearStmt::Assign { copies }) = end.checked_sub(1).map(|i| &body[i]) else {
+        return;
+    };
+    let is_update =
+        |(dst, src): &(ValueId, ValueId)| update.iter().any(|a| a.dst == *dst && a.src == *src);
+    if copies.iter().all(is_update) {
+        body.remove(end - 1);
     }
 }

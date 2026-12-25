@@ -15,6 +15,7 @@ mod variables;
 use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, Stmt};
+use super::effects::{expr_effects, Escaped};
 use super::inst::CmpKind;
 
 // Re-export all public pass functions so existing call sites (`ast_passes::foo`)
@@ -22,15 +23,14 @@ use super::inst::CmpKind;
 pub use cleanup::{
     absorb_phi_condition, eliminate_duplicate_assigns, eliminate_forwarding_stubs,
     eliminate_self_assigns, eliminate_unreachable_after_exit, fold_identical_branch_assigns,
-    invert_empty_then,
+    invert_empty_then, remove_empty_ifs,
 };
 pub use control_flow::{
     lower_output_nodes, rewrite_loop_to_while, rewrite_minmax, rewrite_ternary,
     simplify_ternary_to_logical,
 };
 pub use variables::{
-    fold_single_use_consts, forward_substitute, inline_ordered_single_use, merge_decl_init,
-    narrow_var_scope,
+    fold_single_use_consts, forward_substitute, merge_decl_init, narrow_var_scope,
 };
 
 // ---------------------------------------------------------------------------
@@ -66,7 +66,7 @@ pub fn count_stmts(body: &[Stmt]) -> usize {
 }
 
 /// Recurse a rewrite pass into all nested statement bodies.
-pub(crate) fn recurse_into_stmt(stmt: &mut Stmt, pass: fn(&mut [Stmt])) {
+pub(crate) fn recurse_into_stmt(stmt: &mut Stmt, pass: impl Fn(&mut [Stmt])) {
     match stmt {
         Stmt::If {
             then_body,
@@ -140,66 +140,9 @@ pub(crate) fn body_always_exits(body: &[Stmt]) -> bool {
     }
 }
 
-/// Whether an expression could have observable side effects (calls).
+/// Whether an expression must be evaluated even if its value is not used.
 pub(crate) fn expr_has_side_effects(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call { .. }
-        | Expr::CallIndirect { .. }
-        | Expr::SystemCall { .. }
-        | Expr::MethodCall { .. }
-        | Expr::CoroutineCreate { .. }
-        | Expr::CoroutineResume(_)
-        | Expr::Yield(_)
-        | Expr::PostIncrement(_) => true,
-        Expr::Literal(_) | Expr::Var(_) | Expr::GlobalRef(_) => false,
-        Expr::Cmp { lhs, rhs, .. } => expr_has_side_effects(lhs) || expr_has_side_effects(rhs),
-        Expr::LogicalOr { lhs, rhs } | Expr::LogicalAnd { lhs, rhs } => {
-            expr_has_side_effects(lhs) || expr_has_side_effects(rhs)
-        }
-        Expr::Cast { expr: inner, .. }
-        | Expr::TypeCheck { expr: inner, .. }
-        | Expr::Not(inner)
-        | Expr::Spread(inner) => expr_has_side_effects(inner),
-        Expr::Field { object, .. } => expr_has_side_effects(object),
-        Expr::Index { collection, index } => {
-            expr_has_side_effects(collection) || expr_has_side_effects(index)
-        }
-        Expr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            expr_has_side_effects(cond)
-                || expr_has_side_effects(then_val)
-                || expr_has_side_effects(else_val)
-        }
-        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => elems.iter().any(expr_has_side_effects),
-        Expr::StructInit { fields, .. } => {
-            fields.iter().any(|(_, v)| expr_has_side_effects(v)) // closure needed: tuple destructure
-        }
-        Expr::MakeClosure { captures, .. } => captures.iter().any(expr_has_side_effects),
-    }
-}
-
-/// Whether a statement could have observable side effects.
-pub(crate) fn stmt_has_side_effects(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::VarDecl { init: Some(e), .. } => expr_has_side_effects(e),
-        Stmt::VarDecl { init: None, .. } => false,
-        Stmt::Assign { target, value } => {
-            expr_has_side_effects(target) || expr_has_side_effects(value)
-        }
-        Stmt::Expr(e) => expr_has_side_effects(e),
-        Stmt::Return(e) => e.as_ref().is_some_and(expr_has_side_effects),
-        // Control flow bodies may contain calls -- conservative barrier.
-        Stmt::If { .. }
-        | Stmt::While { .. }
-        | Stmt::Loop { .. }
-        | Stmt::For { .. }
-        | Stmt::ForOf { .. }
-        | Stmt::Switch { .. } => true,
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
-    }
+    expr_effects(expr, &Escaped::new()).changes_state()
 }
 
 // ---------------------------------------------------------------------------
@@ -724,53 +667,6 @@ pub(crate) fn expr_references_var(expr: &Expr, name: &str) -> bool {
     }
 }
 
-/// Whether an expression contains any variable reference at all.
-///
-/// Used to identify trivially constant expressions (like `[]`, `42`, `"str"`)
-/// that can be freely reordered past any statement.
-pub(crate) fn expr_has_any_var_ref(expr: &Expr) -> bool {
-    match expr {
-        Expr::Var(_) => true,
-        Expr::Literal(_) | Expr::GlobalRef(_) => false,
-        Expr::Cmp { lhs, rhs, .. }
-        | Expr::LogicalOr { lhs, rhs }
-        | Expr::LogicalAnd { lhs, rhs } => expr_has_any_var_ref(lhs) || expr_has_any_var_ref(rhs),
-        Expr::Cast { expr: inner, .. }
-        | Expr::TypeCheck { expr: inner, .. }
-        | Expr::Not(inner)
-        | Expr::CoroutineResume(inner)
-        | Expr::PostIncrement(inner)
-        | Expr::Spread(inner) => expr_has_any_var_ref(inner),
-        Expr::Field { object, .. } => expr_has_any_var_ref(object),
-        Expr::Index { collection, index } => {
-            expr_has_any_var_ref(collection) || expr_has_any_var_ref(index)
-        }
-        Expr::Call { args, .. } | Expr::CoroutineCreate { args, .. } => {
-            args.iter().any(expr_has_any_var_ref)
-        }
-        Expr::CallIndirect { callee, args } => {
-            expr_has_any_var_ref(callee) || args.iter().any(expr_has_any_var_ref)
-        }
-        Expr::SystemCall { args, .. } => args.iter().any(expr_has_any_var_ref),
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_has_any_var_ref(receiver) || args.iter().any(expr_has_any_var_ref)
-        }
-        Expr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            expr_has_any_var_ref(cond)
-                || expr_has_any_var_ref(then_val)
-                || expr_has_any_var_ref(else_val)
-        }
-        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => elems.iter().any(expr_has_any_var_ref),
-        Expr::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_has_any_var_ref(v)),
-        Expr::Yield(v) => v.as_ref().is_some_and(|e| expr_has_any_var_ref(e)),
-        Expr::MakeClosure { captures, .. } => captures.iter().any(expr_has_any_var_ref),
-    }
-}
-
 /// Precompute read counts for all variable names in a single O(n) pass.
 ///
 /// Semantics match `count_var_reads_in_stmt`: VarDecl names are counted
@@ -1019,239 +915,6 @@ fn remove_dead_assigns(body: &mut Vec<Stmt>, name: &str) {
         } else {
             i += 1;
         }
-    }
-}
-
-/// Whether an expression is a stable path (Var or Var.field.field... chain).
-///
-/// Stable paths can be safely re-evaluated past field assignments to different
-/// targets because field writes don't change object identity.
-pub(crate) fn is_stable_path(expr: &Expr) -> bool {
-    match expr {
-        Expr::Var(_) => true,
-        Expr::Field { object, .. } => is_stable_path(object),
-        _ => false,
-    }
-}
-
-/// Whether a statement assigns to a prefix of the given path expression.
-///
-/// `this.foo` is a prefix of `this.foo` and `this.foo.bar`, but not of
-/// `this.baz` or `this.foo_other`. A prefix assignment would change what
-/// the path evaluates to, making it unsafe to sink past.
-///
-/// Conservative: an assignment whose target or value has side effects, an
-/// assignment to `x.f` where `f` is one of the path's field names (`x` may
-/// alias a path prefix), an assignment to an index, and any control-flow
-/// statement (its bodies may assign) all count.
-pub(crate) fn stmt_assigns_to_prefix_of(stmt: &Stmt, path: &Expr) -> bool {
-    match stmt {
-        Stmt::Assign { target, value } => {
-            expr_has_side_effects(target)
-                || expr_has_side_effects(value)
-                || expr_is_prefix_of(target, path)
-                || match target {
-                    Expr::Var(_) => false,
-                    Expr::Field { field, .. } => path_has_field(path, field),
-                    _ => true,
-                }
-        }
-        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_side_effects),
-        Stmt::Expr(e) => expr_has_side_effects(e),
-        _ => true,
-    }
-}
-
-/// Whether `path` (a `Var`/`Field` chain) accesses a field named `field`.
-fn path_has_field(path: &Expr, field: &str) -> bool {
-    match path {
-        Expr::Field { object, field: f } => f == field || path_has_field(object, field),
-        _ => false,
-    }
-}
-
-/// Whether executing `stmt` may change the value `expr` evaluates to.
-///
-/// If `expr` only reads local variables ([`expr_is_local_pure`]), only a
-/// write to one of those variables can change it: an assignment to it, a
-/// redeclaration, or a post-increment of it. Calls cannot (closures capture
-/// by value via `MakeClosure::captures`). Otherwise any side effect, any
-/// field/index write (possible aliasing) and any control-flow statement
-/// counts (conservative).
-pub(crate) fn stmt_may_clobber(stmt: &Stmt, expr: &Expr) -> bool {
-    if expr_is_local_pure(expr) {
-        return match stmt {
-            Stmt::Assign { target, value } => {
-                matches!(target, Expr::Var(t) if expr_references_var(expr, t))
-                    || expr_increments_var_of(target, expr)
-                    || expr_increments_var_of(value, expr)
-            }
-            Stmt::VarDecl { name, init, .. } => {
-                expr_references_var(expr, name)
-                    || init
-                        .as_ref()
-                        .is_some_and(|e| expr_increments_var_of(e, expr))
-            }
-            Stmt::Expr(e) => expr_increments_var_of(e, expr),
-            Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
-            _ => true,
-        };
-    }
-    match stmt {
-        Stmt::Assign { target, value } => {
-            expr_has_side_effects(target)
-                || expr_has_side_effects(value)
-                || match target {
-                    Expr::Var(t) => expr_references_var(expr, t),
-                    _ => expr_reads_memory(expr),
-                }
-        }
-        Stmt::VarDecl { name, init, .. } => {
-            init.as_ref().is_some_and(expr_has_side_effects) || expr_references_var(expr, name)
-        }
-        Stmt::Expr(e) => expr_has_side_effects(e),
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
-        _ => true,
-    }
-}
-
-/// Whether `expr` has no side effects and reads no field, index or global —
-/// its value depends only on local variables.
-pub(crate) fn expr_is_local_pure(expr: &Expr) -> bool {
-    !expr_has_side_effects(expr) && !expr_reads_memory(expr)
-}
-
-/// Whether `e` contains a post-increment of a variable `reader` references.
-fn expr_increments_var_of(e: &Expr, reader: &Expr) -> bool {
-    let mut found = false;
-    visit_post_increments(e, &mut |target| {
-        if let Expr::Var(n) = target {
-            if expr_references_var(reader, n) {
-                found = true;
-            }
-        } else {
-            // A post-increment of a field/index cannot change a local read.
-        }
-    });
-    found
-}
-
-fn visit_post_increments(e: &Expr, f: &mut impl FnMut(&Expr)) {
-    if let Expr::PostIncrement(inner) = e {
-        f(inner);
-    }
-    match e {
-        Expr::Literal(_) | Expr::Var(_) | Expr::GlobalRef(_) => {}
-        Expr::Cmp { lhs, rhs, .. }
-        | Expr::LogicalOr { lhs, rhs }
-        | Expr::LogicalAnd { lhs, rhs } => {
-            visit_post_increments(lhs, f);
-            visit_post_increments(rhs, f);
-        }
-        Expr::Cast { expr: inner, .. }
-        | Expr::TypeCheck { expr: inner, .. }
-        | Expr::Not(inner)
-        | Expr::CoroutineResume(inner)
-        | Expr::PostIncrement(inner)
-        | Expr::Spread(inner) => visit_post_increments(inner, f),
-        Expr::Field { object, .. } => visit_post_increments(object, f),
-        Expr::Index { collection, index } => {
-            visit_post_increments(collection, f);
-            visit_post_increments(index, f);
-        }
-        Expr::Call { args, .. }
-        | Expr::CoroutineCreate { args, .. }
-        | Expr::SystemCall { args, .. }
-        | Expr::ArrayInit(args)
-        | Expr::TupleInit(args)
-        | Expr::MakeClosure { captures: args, .. } => {
-            for a in args {
-                visit_post_increments(a, f);
-            }
-        }
-        Expr::CallIndirect { callee, args } => {
-            visit_post_increments(callee, f);
-            for a in args {
-                visit_post_increments(a, f);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            visit_post_increments(receiver, f);
-            for a in args {
-                visit_post_increments(a, f);
-            }
-        }
-        Expr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            visit_post_increments(cond, f);
-            visit_post_increments(then_val, f);
-            visit_post_increments(else_val, f);
-        }
-        Expr::StructInit { fields, .. } => {
-            for (_, v) in fields {
-                visit_post_increments(v, f);
-            }
-        }
-        Expr::Yield(v) => {
-            if let Some(v) = v {
-                visit_post_increments(v, f);
-            }
-        }
-    }
-}
-
-/// Whether `expr` reads a field, an index or a global (state a store through
-/// another name can change).
-fn expr_reads_memory(expr: &Expr) -> bool {
-    match expr {
-        Expr::Field { .. } | Expr::Index { .. } | Expr::GlobalRef(_) => true,
-        Expr::Literal(_) | Expr::Var(_) => false,
-        Expr::Cmp { lhs, rhs, .. }
-        | Expr::LogicalOr { lhs, rhs }
-        | Expr::LogicalAnd { lhs, rhs } => expr_reads_memory(lhs) || expr_reads_memory(rhs),
-        Expr::Cast { expr: inner, .. }
-        | Expr::TypeCheck { expr: inner, .. }
-        | Expr::Not(inner)
-        | Expr::CoroutineResume(inner)
-        | Expr::PostIncrement(inner)
-        | Expr::Spread(inner) => expr_reads_memory(inner),
-        Expr::Call { args, .. }
-        | Expr::CoroutineCreate { args, .. }
-        | Expr::SystemCall { args, .. } => args.iter().any(expr_reads_memory),
-        Expr::CallIndirect { callee, args } => {
-            expr_reads_memory(callee) || args.iter().any(expr_reads_memory)
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_reads_memory(receiver) || args.iter().any(expr_reads_memory)
-        }
-        Expr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => expr_reads_memory(cond) || expr_reads_memory(then_val) || expr_reads_memory(else_val),
-        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => elems.iter().any(expr_reads_memory),
-        Expr::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_reads_memory(v)),
-        Expr::Yield(v) => v.as_ref().is_some_and(|e| expr_reads_memory(e)),
-        Expr::MakeClosure { captures, .. } => captures.iter().any(expr_reads_memory),
-    }
-}
-
-/// Whether `prefix` is a path prefix of `path`.
-///
-/// `this.foo` is a prefix of `this.foo` and `this.foo.bar`.
-/// `this.foo.bar` is NOT a prefix of `this.foo` (deeper path doesn't
-/// invalidate a shallower read).
-fn expr_is_prefix_of(prefix: &Expr, path: &Expr) -> bool {
-    if prefix == path {
-        return true;
-    }
-    // Walk up the path chain -- if any ancestor matches the prefix, it's a hit.
-    match path {
-        Expr::Field { object, .. } => expr_is_prefix_of(prefix, object),
-        _ => false,
     }
 }
 

@@ -1,4 +1,6 @@
 mod class;
+#[cfg(test)]
+mod evaluation_order_tests;
 mod imports;
 mod rewrites;
 mod sanitize;

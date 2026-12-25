@@ -83,6 +83,18 @@ impl CmpKind {
         })
     }
 
+    /// The name of the core builtin that compares this way.
+    pub fn builtin_name(self) -> &'static str {
+        match self {
+            CmpKind::Eq => "cmp_eq",
+            CmpKind::Ne => "cmp_ne",
+            CmpKind::Lt => "cmp_lt",
+            CmpKind::Le => "cmp_le",
+            CmpKind::Gt => "cmp_gt",
+            CmpKind::Ge => "cmp_ge",
+        }
+    }
+
     /// Return the inverse comparison (e.g. Lt ↔ Ge, Eq ↔ Ne).
     ///
     /// Only equivalent to negation when [`CmpKind::inverse_is_exact`] holds.

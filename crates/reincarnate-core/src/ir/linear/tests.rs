@@ -124,7 +124,7 @@ fn resolve_constant_classified() {
     let ctx = resolve(&func, &linear, &core_pure_fids());
 
     assert!(ctx.constant_inlines.contains_key(&c));
-    assert!(ctx.lazy_inlines.contains(&sum));
+    assert!(ctx.is_single_use(sum));
     assert_eq!(ctx.use_counts.get(&c).copied().unwrap_or(0), 1);
 }
 
@@ -148,7 +148,7 @@ fn resolve_dead_pure_eliminated() {
 
     // Dead add: use_count == 0, not in any inline set.
     assert_eq!(ctx.use_counts.get(&_dead).copied().unwrap_or(0), 0);
-    assert!(!ctx.lazy_inlines.contains(&_dead));
+    assert!(!ctx.is_single_use(_dead));
     assert!(!ctx.constant_inlines.contains_key(&_dead));
 }
 
@@ -177,7 +177,7 @@ fn resolve_cascading_dead_code() {
 }
 
 #[test]
-fn resolve_multi_use_not_lazy() {
+fn resolve_multi_use_not_single_use() {
     let sig = FunctionSig {
         params: vec![Type::Float(64), Type::Float(64)],
         return_ty: Type::Float(64),
@@ -195,11 +195,11 @@ fn resolve_multi_use_not_lazy() {
     let linear = linearize(&func, &shape);
     let ctx = resolve(&func, &linear, &core_pure_fids());
 
-    // sum has 2 uses — should NOT be lazy-inlined.
+    // sum has 2 uses — is not single-use.
     assert_eq!(ctx.use_counts.get(&sum).copied().unwrap_or(0), 2);
-    assert!(!ctx.lazy_inlines.contains(&sum));
-    // doubled has 1 use — should be lazy-inlined.
-    assert!(ctx.lazy_inlines.contains(&doubled));
+    assert!(!ctx.is_single_use(sum));
+    // doubled has 1 use — is single-use.
+    assert!(ctx.is_single_use(doubled));
 }
 
 // -- Phase 3 (full pipeline) tests --
@@ -771,7 +771,7 @@ fn reassigned_self_param_renamed() {
 
 // Regression: 3e0c48d — Store target must use Var(name), not inlined expr.
 // Tests the emitter's Op::Store handler directly: the LHS of a Store must
-// be `Expr::Var(name)`, not `build_val(ptr)` which could inline a Cast.
+// be `Expr::Var(name)`, not the pointer's own expression, which could be a Cast.
 // We test the emitter directly using linearize+resolve+emit because the
 // full pipeline's transforms (Mem2Reg) promote most alloc/store/load chains.
 #[test]
@@ -919,16 +919,14 @@ fn short_circuit_lowering_keeps_call_unconditional() {
     assert_eq!(count_calls_named(&ast.body, "f"), 1, "{:?}", ast.body);
 }
 
-// Regression: 65170ad — LogicalOr/And must not call build_val(cond) twice
-// when cond is a single-use lazy value. The fix reuses cond_expr.clone().
+// Regression: 65170ad — LogicalOr/And must not take a single-use condition twice.
 #[test]
 fn logical_or_no_double_build() {
     // entry: br_if cond, merge(cond), else_block()
     // else_block: br merge(other)
     // merge(phi): return phi
     //
-    // This produces a LogicalOr shape. If build_val(cond) is called twice,
-    // the second call would fail because the lazy inline was consumed.
+    // This produces a LogicalOr shape.
     let sig = FunctionSig {
         params: vec![Type::Bool, Type::Bool],
         return_ty: Type::Bool,
@@ -959,9 +957,8 @@ fn logical_or_no_double_build() {
     assert!(!ast.body.is_empty(), "Expected non-empty body");
 }
 
-// Regression: 1076a5c — flush_pending_reads must skip already-consumed values.
-// When building one pending value consumes another, the consumed value
-// must not be flushed again.
+// Regression: 1076a5c — a pending value that another one has taken in is not
+// declared as well.
 #[test]
 fn flush_skips_consumed_values() {
     // entry: v1 = get_field(param, "a")
@@ -969,8 +966,7 @@ fn flush_skips_consumed_values() {
     //        store(alloc, v2)   <- triggers flush
     //        return
     //
-    // v1 and v2 are both pending lazy. Flushing v2 consumes v1.
-    // The flush loop must skip v1 when it tries to flush it.
+    // v1 and v2 are both pending. Naming v2 takes in v1.
     let sig = FunctionSig {
         params: vec![Type::Value],
         return_ty: Type::Void,
@@ -998,8 +994,8 @@ fn flush_skips_consumed_values() {
     let _ = debug_body(&ast.body);
 }
 
-// Regression: 48671ff — flush_pending_reads must be scoped to prevent
-// use-before-def. Header-block values must not be flushed inside if-bodies.
+// Regression: 48671ff — values of the header block must not be declared inside
+// if-bodies.
 #[test]
 fn flush_scoped_to_prevent_use_before_def() {
     // entry: v_field = get_field(param, "x")
@@ -1055,9 +1051,9 @@ fn flush_scoped_to_prevent_use_before_def() {
 }
 
 // Regression: 7821541 — pure wrapper (Cast) around side-effecting operand
-// (Call) must chain into a single SE inline, not produce broken output.
+// (Call) must become one expression, not broken output.
 #[test]
-fn se_chain_through_cast() {
+fn call_inside_cast_is_inline() {
     // v_call = call("f", [])
     // v_cast = cast(v_call, Int(32))
     // return v_cast
@@ -1170,8 +1166,7 @@ fn inverted_cmp_not_wrapped_in_not() {
     // If the if was eliminated by AST passes, that's also fine.
 }
 
-// Regression: f9d14ec — LogicalAnd/Or phi values flushed as SE inlines
-// must not get duplicate declarations.
+// Regression: f9d14ec — LogicalAnd/Or phi values must not get duplicate declarations.
 #[test]
 fn logical_and_no_duplicate_decl() {
     // entry: br_if cond, then_mid(), merge(cond)
@@ -1236,9 +1231,9 @@ fn logical_and_no_duplicate_decl() {
     }
 }
 
-// Regression: 0983e97 — minmax pattern with SE operands must flush correctly.
+// Regression: 0983e97 — minmax pattern whose operands are calls.
 #[test]
-fn minmax_se_flush_correct() {
+fn minmax_of_calls() {
     // entry: v_a = call("getA", [])
     //        v_b = call("getB", [])
     //        v_cmp = cmp.ge(v_a, v_b)
@@ -1358,25 +1353,22 @@ fn while_loop_condition_hoisted() {
     );
 }
 
-// Regression: Switch handler must flush pending SE inlines to the outer scope
-// before emitting case bodies.  Without the flush, a side-effecting inline
-// can end up declared inside an earlier case (triggered when that case contains
-// an if-body that calls flush_side_effecting_inlines), making it undeclared in
-// a later case that references it — TS2304 "Cannot find name 'x'".
+// Regression: a pending call must be declared before the switch, not inside an
+// earlier case, which leaves it undeclared in a later case that references it — TS2304 "Cannot find name 'x'".
 //
 // IR shape:
 //   entry(v_key: Int64, v_cond: Bool):
-//     v_call = call("foo", [])           -- SE inline candidate
+//     v_call = call("foo", [])
 //     switch v_key { Int(0) -> case0, default -> case1 }
 //   case0:
-//     br_if v_cond, then0, merge0        -- inner if triggers flush inside case0
+//     br_if v_cond, then0, merge0        -- inner if
 //   then0: br merge0
 //   merge0: ret
 //   case1:
-//     v_result = call("bar", [v_call])   -- uses the SE inline
+//     v_result = call("bar", [v_call])
 //     ret
 #[test]
-fn switch_se_inline_flushed_to_outer_scope() {
+fn switch_call_declared_in_outer_scope() {
     let sig = FunctionSig {
         params: vec![Type::Int(64), Type::Bool],
         return_ty: Type::Value,
@@ -1417,9 +1409,7 @@ fn switch_se_inline_flushed_to_outer_scope() {
     )
     .unwrap();
 
-    // case0: contains inner if — this triggers flush_side_effecting_inlines
-    // inside case0's scope when emitted, which (without the fix) materialises
-    // foo_call into case0's block instead of the outer scope.
+    // case0: contains an inner if, which must not declare foo_call in case0.
     fb.switch_to_block(case0);
     fb.br_if(v_cond, then0, &[], merge0, &[]).unwrap();
 
@@ -1596,10 +1586,6 @@ fn expr_contains_var_ref(expr: &Expr, name: &str) -> bool {
 
 // Regression: LogicalOr inside a then-branch with else-branch also assigning
 // to the same phi block param must not produce duplicate declarations.
-// The LogicalOr's emit_or_inline stores the phi in side_effecting_inlines,
-// but the else-branch's Assign adds phi to referenced_block_params.
-// Without the fix, flush_side_effecting_inlines would emit `const phi = ...`
-// while collect_block_param_decls would emit `let phi: boolean;`.
 #[test]
 fn logical_or_in_branch_no_duplicate_decl() {
     // IR shape:
@@ -1807,4 +1793,134 @@ fn parallel_copy_swap_uses_a_temporary() {
     .unwrap();
     let text = debug_body(&ast.body);
     assert!(text.contains("_next"), "no temporary in {text}");
+}
+
+/// Lower a function of one block and give the lines of its body.
+fn lowered(params: Vec<Type>, build: impl FnOnce(&mut FunctionBuilder)) -> Vec<String> {
+    let sig = FunctionSig {
+        params,
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+    build(&mut fb);
+    fb.ret(None);
+    let mut func = fb.build();
+    let shape = structurize(&mut func).unwrap();
+    let config = LoweringConfig::with_core_module();
+    let ast =
+        lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
+    ast.body.iter().map(statement_text).collect()
+}
+
+fn statement_text(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::VarDecl {
+            name,
+            init: Some(init),
+            ..
+        } => format!("{name} = {}", expr_text(init)),
+        Stmt::VarDecl { name, .. } => format!("let {name}"),
+        Stmt::Assign { target, value } => format!("{} = {}", expr_text(target), expr_text(value)),
+        Stmt::Expr(e) => expr_text(e),
+        other => panic!("not used in these tests: {other:?}"),
+    }
+}
+
+fn expr_text(expr: &Expr) -> String {
+    let list = |args: &[Expr]| args.iter().map(expr_text).collect::<Vec<_>>().join(", ");
+    match expr {
+        Expr::Var(name) => name.clone(),
+        Expr::Field { object, field } => format!("{}.{field}", expr_text(object)),
+        Expr::SystemCall { method, args, .. } => format!("{method}({})", list(args)),
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => format!("{}.{method}({})", expr_text(receiver), list(args)),
+        Expr::CallIndirect { callee, args } => format!("{}({})", expr_text(callee), list(args)),
+        Expr::MakeClosure { func, captures } => format!("closure {func}[{}]", list(captures)),
+        Expr::Cast { expr, .. } => format!("cast({})", expr_text(expr)),
+        Expr::ArrayInit(elements) => format!("[{}]", list(elements)),
+        other => panic!("not used in these tests: {other:?}"),
+    }
+}
+
+/// `receiver.method` is looked up before the arguments are evaluated, which
+/// raises if there may be no receiver.
+#[test]
+fn a_method_is_found_before_the_arguments_are_evaluated() {
+    let object = Type::Tuple(vec![]);
+    let body = |receiver: Type| {
+        lowered(vec![receiver], |fb| {
+            let arg = fb.system_call("s", "f", &[], Type::Bool);
+            let receiver = fb.param(0);
+            fb.call_method(receiver, "m", &[arg], Type::Void);
+        })
+    };
+    assert_eq!(body(object.clone()), ["v0.m(f())"]);
+    assert_eq!(
+        body(Type::Option(Box::new(object))),
+        ["v1 = f()", "v0.m(v1)"]
+    );
+}
+
+/// The first of two errors is the one that is raised.
+#[test]
+fn operations_that_may_raise_keep_their_order() {
+    let object = Type::Tuple(vec![]);
+    let body = |ty: Type| {
+        lowered(vec![ty.clone(), ty], |fb| {
+            let (a, b) = (fb.param(0), fb.param(1));
+            let first = fb.get_field(a, "x", Type::Bool);
+            let second = fb.get_field(b, "y", Type::Bool);
+            fb.system_call("s", "f", &[second, first], Type::Void);
+        })
+    };
+    assert_eq!(body(object.clone()), ["f(v1.y, v0.x)"]);
+    assert_eq!(
+        body(Type::Option(Box::new(object))),
+        ["v2 = v0.x", "f(v1.y, v2)"]
+    );
+}
+
+/// Converting an object to a number runs its code.
+#[test]
+fn a_conversion_of_an_object_is_not_moved_past_a_call() {
+    let body = |ty: Type| {
+        lowered(vec![ty], |fb| {
+            let n = fb.param(0);
+            let n = fb.coerce(n, Type::Float(64));
+            let called = fb.system_call("s", "f", &[], Type::Bool);
+            fb.system_call("s", "g", &[called, n], Type::Void);
+        })
+    };
+    assert_eq!(body(Type::Bool), ["g(f(), cast(v0))"]);
+    assert_eq!(body(Type::Value), ["v1 = cast(v0)", "g(f(), v1)"]);
+}
+
+/// A call can write a cell only if something else holds the cell.
+#[test]
+fn a_captured_cell_is_read_before_a_call() {
+    let body = |captured: bool| {
+        lowered(vec![Type::Bool], |fb| {
+            let init = fb.param(0);
+            let cell = fb.alloc(Type::Bool);
+            fb.name_value(cell, "cell".into());
+            fb.store(cell, init);
+            if captured {
+                let closure = fb.make_closure("c", &[cell], Type::Value);
+                fb.system_call("s", "keep", &[closure], Type::Void);
+            }
+            let read = fb.load(cell, Type::Bool);
+            let called = fb.system_call("s", "f", &[], Type::Bool);
+            fb.system_call("s", "g", &[called, read], Type::Void);
+            let value = fb.system_call("s", "h", &[], Type::Bool);
+            fb.store(cell, value);
+        })
+    };
+    let free = body(false);
+    assert!(free.contains(&"g(f(), cell)".to_string()), "{free:?}");
+    let captured = body(true);
+    assert_eq!(captured.len(), 5, "{captured:?}");
+    assert!(captured[2].ends_with(" = cell"), "{captured:?}");
 }

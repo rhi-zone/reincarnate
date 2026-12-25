@@ -89,9 +89,8 @@ Driver: `lower_function_linear`, passes in `ir/ast_passes/`. Order:
 
 1. `lower_output_nodes`, only when `LoweringConfig::output_node_system` is set (the TypeScript backend sets it to `("Harlowe.H", "h")` for Twine, `emit/mod.rs`).
 2. One-shot cleanup: `eliminate_self_assigns`, `eliminate_duplicate_assigns`, `eliminate_forwarding_stubs`, `invert_empty_then`, `eliminate_unreachable_after_exit`, `rewrite_ternary` (if `config.ternary`), `rewrite_minmax` (if `config.minmax`).
-3. Loop until the statement count stops changing: `forward_substitute`, `rewrite_ternary` (if `config.ternary`), `simplify_ternary_to_logical`, `absorb_phi_condition`, `fold_identical_branch_assigns`, `narrow_var_scope`, `merge_decl_init`, `fold_single_use_consts`.
-4. `inline_ordered_single_use`.
-5. `rewrite_loop_to_while`.
+3. Loop until the statement count stops changing: `forward_substitute`, `rewrite_ternary` (if `config.ternary`), `simplify_ternary_to_logical`, `absorb_phi_condition`, `fold_identical_branch_assigns`, `narrow_var_scope`, `merge_decl_init`, `fold_single_use_consts`, `remove_empty_ifs`.
+4. `rewrite_loop_to_while`.
 
 `LoweringConfig` has two presets, `literal` (`minmax: false`) and `optimized` (`minmax: true`); `Default` is `optimized`. `rewrite_minmax` emits calls named `Math.max` / `Math.min` (`ir/ast_passes/control_flow.rs`).
 

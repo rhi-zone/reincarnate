@@ -177,10 +177,24 @@ Built only from a checked module.
 - **Representation changes are nodes**, such as `T` into a union or a class into its parent. Rust and C# have to print something
   for them.
 - **References are ids** that carry the source name. One allocator hands out the printed names and takes each target's reserved words.
-- **Evaluation is left to right, and no effect moves past another.** The present lowering breaks this
-  (`crates/reincarnate-core/src/ir/linear/mod.rs:17-18`). Lua leaves operand order open, so it needs a mode that relies on
-  none [unverified].
+- **Evaluation is left to right, and no effect moves past another.** A value is inline where its place in the statement
+  provably keeps the order, and named otherwise. Lua leaves operand order open, so it needs a mode that relies on none
+  [unverified].
 - **A match is on a local and is marked complete.** C# rejects an exhaustive switch on a field (CS8655) [measured].
+
+What the present lowering (`crates/reincarnate-core/src/ir/effects.rs`, `ir/linear/emit.rs`) had to count to keep that
+order:
+
+- Raising and leaving the function are effects. Two operations that may raise do not swap.
+- Naming a value is a write to that name. Values that share one name must not be live at the same time.
+- An operand that may not run (`&&`, `||`, a ternary's arms) can only hold what may be skipped or was computed there. A
+  rewrite that changes how many times something is evaluated needs it to be repeatable.
+- A spread reads its array at its place in the argument list.
+- The block arguments of one edge are one parallel copy.
+- A captured cell can be read and written by any call after the capture.
+- The parts of an assignment's target are evaluated before its value.
+- The IR has to say when a method is looked up (before or after the arguments) and which fields have accessors. It says
+  neither today, so a receiver that may be null costs names, and a getter with effects can be reordered.
 
 Facts computed once, for all backends:
 

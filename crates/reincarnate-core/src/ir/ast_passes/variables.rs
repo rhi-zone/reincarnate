@@ -1,48 +1,90 @@
-//! Variable-related passes: scope narrowing, decl/init merging, const folding,
-//! forward substitution, and order-preserving single-use inlining.
+//! Variable-related passes: scope narrowing, decl/init merging, const folding
+//! and forward substitution.
 
 use super::super::ast::{Expr, Stmt};
-use super::{
-    count_unconditional_reads, count_var_reads_in_stmt, expr_has_any_var_ref,
-    expr_has_side_effects, expr_is_local_pure, expr_references_var, find_unique_child_body,
-    is_stable_path, precompute_stmt_ref_counts, precompute_var_read_counts, remove_dead_var_decl,
-    stmt_assigns_to_prefix_of, stmt_has_side_effects, stmt_may_clobber, stmt_references_var,
-    substitute_var_in_stmt, var_is_reassigned,
+use super::super::effects::{
+    effects_before_read, escaped_vars, expr_effects, stmt_effects, Escaped,
 };
+use super::{
+    count_unconditional_reads, count_var_reads_in_stmt, expr_references_var,
+    find_unique_child_body, precompute_stmt_ref_counts, precompute_var_read_counts,
+    remove_dead_var_decl, stmt_references_var, substitute_var_in_stmt, var_is_reassigned,
+};
+
+// ---------------------------------------------------------------------------
+// Moving a value to its use
+// ---------------------------------------------------------------------------
+
+/// Replace the only read of the variable `name`, which is after `body[at]`, by
+/// the value that `body[at]` gives it, and remove `body[at]`.
+///
+/// Returns `false`, leaving `body` untouched, unless the read is the only thing
+/// that happens to the variable and evaluating the value there cannot be told
+/// from evaluating it at `body[at]`:
+/// - The read must be evaluated exactly once, unconditionally, when its
+///   statement runs (see [`count_unconditional_reads`]). A literal is the same
+///   value however often it is evaluated.
+/// - Nothing evaluated in between, in the statements between or in the using
+///   statement before the read, may interact with the value
+///   ([`Effects::conflicts_with`](crate::ir::effects::Effects::conflicts_with)).
+fn move_to_use(
+    body: &mut Vec<Stmt>,
+    at: usize,
+    name: &str,
+    value: &Expr,
+    escaped: &Escaped,
+) -> bool {
+    // A closure that captures the variable holds the variable.
+    if escaped.contains(name) || var_is_reassigned(&body[at + 1..], name) {
+        return false;
+    }
+    let Some(use_at) = (at + 1..body.len()).find(|&j| count_var_reads_in_stmt(&body[j], name) > 0)
+    else {
+        return false;
+    };
+    if !matches!(value, Expr::Literal(_)) {
+        if count_unconditional_reads(&body[use_at], name) != 1 {
+            return false;
+        }
+        let effects = expr_effects(value, escaped);
+        let passes_any = body[at + 1..use_at]
+            .iter()
+            .map(|s| stmt_effects(s, escaped))
+            .chain([effects_before_read(&body[use_at], name, escaped)])
+            .any(|passed| passed.conflicts_with(&effects));
+        if passes_any {
+            return false;
+        }
+    }
+    let mut replacement = Some(value.clone());
+    if !substitute_var_in_stmt(&mut body[use_at], name, &mut replacement) {
+        return false;
+    }
+    body.remove(at);
+    true
+}
 
 // ---------------------------------------------------------------------------
 // Single-use const folding
 // ---------------------------------------------------------------------------
 
-/// Fold single-use `const x = expr; ... use(x) ...` into `... use(expr) ...`.
+/// Fold single-use `const x = expr; ... use(x) ...` into `... use(expr) ...`,
+/// where that keeps the order of effects.
 ///
-/// This is AST-level copy propagation: if a declared variable (mutable or
-/// not) is not reassigned after its declaration and is referenced exactly
-/// once, substitute the init expression at the use site and remove the
-/// declaration.
+/// A declared variable (mutable or not) that is not reassigned after its
+/// declaration and is read exactly once is replaced by its init expression.
+/// Declarations that nothing reads are removed.
 ///
-/// Runs iteratively until fixpoint. Recurses into nested bodies.
-///
-/// Safety rules:
-/// - The single read must be evaluated exactly once, unconditionally, when the
-///   use statement runs (see [`count_unconditional_reads`]), unless the init
-///   is a literal — otherwise an unconditional evaluation would become
-///   conditional or repeated.
-/// - Non-adjacent use: no intervening statement may write state the init
-///   reads, and unless the init only reads local variables, every
-///   intervening statement must be free of side effects — except for a
-///   side-effect-free, variable-free init. A stable path init (`a.b.c`)
-///   may also sink past statements that cannot write any prefix of it.
-/// - Not covered: the order of the init relative to other side-effecting
-///   subexpressions evaluated before the read inside the use statement
-///   (the AST defines no evaluation order; TODO.md).
+/// Runs iteratively until fixpoint: a declaration that moves out of the way can
+/// let the one before it move too. Recurses into nested bodies.
 pub fn fold_single_use_consts(body: &mut Vec<Stmt>) {
+    let escaped = escaped_vars(body);
+    fold_in(body, &escaped);
+}
+
+fn fold_in(body: &mut Vec<Stmt>, escaped: &Escaped) {
     // Fold at this level first -- batch pass with precomputed counts.
-    loop {
-        if !try_fold_batch(body) {
-            break;
-        }
-    }
+    while try_fold_batch(body, escaped) {}
     // Then recurse into nested bodies.
     for stmt in body.iter_mut() {
         match stmt {
@@ -51,18 +93,18 @@ pub fn fold_single_use_consts(body: &mut Vec<Stmt>) {
                 else_body,
                 ..
             } => {
-                fold_single_use_consts(then_body);
-                fold_single_use_consts(else_body);
+                fold_in(then_body, escaped);
+                fold_in(else_body, escaped);
             }
             Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-                fold_single_use_consts(body);
+                fold_in(body, escaped);
             }
             Stmt::For {
                 init, update, body, ..
             } => {
-                fold_single_use_consts(init);
-                fold_single_use_consts(update);
-                fold_single_use_consts(body);
+                fold_in(init, escaped);
+                fold_in(update, escaped);
+                fold_in(body, escaped);
             }
             Stmt::Switch {
                 cases,
@@ -70,9 +112,9 @@ pub fn fold_single_use_consts(body: &mut Vec<Stmt>) {
                 ..
             } => {
                 for (_, case_body) in cases {
-                    fold_single_use_consts(case_body);
+                    fold_in(case_body, escaped);
                 }
-                fold_single_use_consts(default_body);
+                fold_in(default_body, escaped);
             }
             _ => {}
         }
@@ -81,7 +123,7 @@ pub fn fold_single_use_consts(body: &mut Vec<Stmt>) {
 
 /// Batch version: precompute all variable read counts once, then process all
 /// VarDecl candidates in a single forward pass. O(n) per call instead of O(n^2).
-fn try_fold_batch(body: &mut Vec<Stmt>) -> bool {
+fn try_fold_batch(body: &mut Vec<Stmt>, escaped: &Escaped) -> bool {
     if body.is_empty() {
         return false;
     }
@@ -136,232 +178,16 @@ fn try_fold_batch(body: &mut Vec<Stmt>) -> bool {
             continue;
         }
 
-        if refs_after != 1 {
+        let init = init.clone();
+        if refs_after == 1 && move_to_use(body, i, &name, &init, escaped) {
+            changed = true;
+            // Don't increment i -- the next statement shifted down.
+        } else {
             i += 1;
-            continue;
         }
-
-        // Don't fold if the variable is reassigned.
-        if var_is_reassigned(&body[i + 1..], &name) {
-            i += 1;
-            continue;
-        }
-
-        // Find the statement containing the single use.
-        let use_idx =
-            match (i + 1..body.len()).find(|&j| count_var_reads_in_stmt(&body[j], &name) > 0) {
-                Some(idx) => idx,
-                None => {
-                    i += 1;
-                    continue;
-                }
-            };
-
-        // The read must execute exactly once, unconditionally, or the init's
-        // evaluation would become conditional or repeated. A literal is the
-        // same value however often it is evaluated.
-        if !matches!(init, Expr::Literal(_))
-            && count_unconditional_reads(&body[use_idx], &name) != 1
-        {
-            i += 1;
-            continue;
-        }
-
-        let adjacent = use_idx == i + 1;
-
-        if !adjacent {
-            // An init that only reads locals may move past calls; anything
-            // else may only move past side-effect-free statements. Either
-            // way no intervening statement may change what it reads.
-            let local_pure = expr_is_local_pure(init);
-            let all_intervening_safe = body[i + 1..use_idx]
-                .iter()
-                .all(|s| (local_pure || !stmt_has_side_effects(s)) && !stmt_may_clobber(s, init));
-            if !all_intervening_safe {
-                // Pure constant with no variable references (e.g. `[]`, `0`,
-                // `"str"`) can be sunk past any statement safely --
-                // evaluation order doesn't matter.
-                let is_trivial_const = !expr_has_side_effects(init) && !expr_has_any_var_ref(init);
-                if !is_trivial_const {
-                    let can_sink_path = is_stable_path(init)
-                        && body[i + 1..use_idx]
-                            .iter()
-                            .all(|s| !stmt_assigns_to_prefix_of(s, init));
-                    if !can_sink_path {
-                        // `const v = ...e` is not valid on its own: keep the
-                        // evaluation here (`const v = e`) and move the spread
-                        // to the use (`...v`).
-                        if let Expr::Spread(inner) = init {
-                            let inner = (**inner).clone();
-                            let mut replacement =
-                                Some(Expr::Spread(Box::new(Expr::Var(name.clone()))));
-                            if substitute_var_in_stmt(&mut body[use_idx], &name, &mut replacement) {
-                                if let Stmt::VarDecl { init, .. } = &mut body[i] {
-                                    *init = Some(inner);
-                                }
-                                changed = true;
-                            }
-                        }
-                        i += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // Substitute at the use site first; only drop the declaration if the
-        // substitution happened.
-        let mut replacement = Some(init.clone());
-        if !substitute_var_in_stmt(&mut body[use_idx], &name, &mut replacement) {
-            i += 1;
-            continue;
-        }
-        body.remove(i);
-        changed = true;
-        // Don't increment i -- the next statement shifted down.
     }
 
     changed
-}
-
-// ---------------------------------------------------------------------------
-// Order-preserving inline of single-use variables
-// ---------------------------------------------------------------------------
-
-/// Inline single-use `VarDecl`s at their use sites in declaration order.
-///
-/// Unlike `fold_single_use_consts` which sinks expressions past intervening
-/// statements (and must refuse when that would reorder calls), this pass
-/// substitutes variables in forward (declaration) order -- preserving
-/// relative call order by construction.
-///
-/// A variable qualifies if:
-/// 1. It has exactly one read after the declaration.
-/// 2. That read is in an **unconditional** position (not inside an
-///    if/loop body) -- otherwise an unconditional call would become
-///    conditional.
-/// 3. It is not reassigned anywhere after the declaration.
-pub fn inline_ordered_single_use(body: &mut Vec<Stmt>) {
-    try_inline_ordered(body);
-
-    for stmt in body.iter_mut() {
-        match stmt {
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                inline_ordered_single_use(then_body);
-                inline_ordered_single_use(else_body);
-            }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-                inline_ordered_single_use(body);
-            }
-            Stmt::For {
-                init, update, body, ..
-            } => {
-                inline_ordered_single_use(init);
-                inline_ordered_single_use(update);
-                inline_ordered_single_use(body);
-            }
-            Stmt::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, case_body) in cases {
-                    inline_ordered_single_use(case_body);
-                }
-                inline_ordered_single_use(default_body);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn try_inline_ordered(body: &mut Vec<Stmt>) {
-    // Fixpoint: each iteration may inline the bottom-most eligible decl,
-    // removing a barrier and unblocking the decl above it on the next pass.
-    loop {
-        if body.len() < 2 {
-            return;
-        }
-
-        let counts = precompute_var_read_counts(body);
-        let mut did_change = false;
-
-        let mut i = 0;
-        while i < body.len() {
-            let (name, init_has_effects, init) = match &body[i] {
-                Stmt::VarDecl {
-                    name,
-                    init: Some(e),
-                    ..
-                } => (name.clone(), expr_has_side_effects(e), e),
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            };
-
-            // Total reads includes the VarDecl name itself (1).
-            // We need exactly 1 additional read.
-            let total = counts.get(name.as_str()).copied().unwrap_or(0);
-            if total != 2 {
-                i += 1;
-                continue;
-            }
-
-            // Find the statement containing the single use.
-            let use_idx =
-                match (i + 1..body.len()).find(|&j| count_var_reads_in_stmt(&body[j], &name) > 0) {
-                    Some(idx) => idx,
-                    None => {
-                        i += 1;
-                        continue;
-                    }
-                };
-
-            // The read must be in an unconditional position within that
-            // statement -- not inside an if/loop body where it would make
-            // an unconditional call conditional.
-            if count_unconditional_reads(&body[use_idx], &name) != 1 {
-                i += 1;
-                continue;
-            }
-
-            if var_is_reassigned(&body[i + 1..], &name) {
-                i += 1;
-                continue;
-            }
-
-            // If the init contains calls, don't move it past any statement
-            // that also contains calls -- that would rearrange call order.
-            // Nor past a statement that may change what the init reads.
-            if (i + 1..use_idx).any(|j| {
-                (init_has_effects && stmt_has_side_effects(&body[j]))
-                    || stmt_may_clobber(&body[j], init)
-            }) {
-                i += 1;
-                continue;
-            }
-
-            // Substitute at the use site first; only drop the declaration if
-            // the substitution happened.
-            let mut replacement = Some(init.clone());
-            if !substitute_var_in_stmt(&mut body[use_idx], &name, &mut replacement) {
-                i += 1;
-                continue;
-            }
-            body.remove(i);
-            did_change = true;
-            // Don't increment i -- next statement shifted down.
-        }
-
-        if !did_change {
-            break;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,16 +198,18 @@ fn try_inline_ordered(body: &mut Vec<Stmt>) {
 ///
 /// For each `x = E;` at position i, if `x` appears exactly once in the
 /// remaining body and that use is at position i+1 (adjacent), substitute E
-/// directly into the use site and remove the assign.
+/// directly into the use site and remove the assign, where that keeps the order
+/// of effects.
 ///
 /// Recurses into nested bodies.
 pub fn forward_substitute(body: &mut Vec<Stmt>) {
+    let escaped = escaped_vars(body);
+    forward_in(body, &escaped);
+}
+
+fn forward_in(body: &mut Vec<Stmt>, escaped: &Escaped) {
     // Substitute at this level first.
-    loop {
-        if !try_forward_substitute_one(body) {
-            break;
-        }
-    }
+    while try_forward_substitute_one(body, escaped) {}
     // Then recurse into nested bodies.
     for stmt in body.iter_mut() {
         match stmt {
@@ -390,18 +218,18 @@ pub fn forward_substitute(body: &mut Vec<Stmt>) {
                 else_body,
                 ..
             } => {
-                forward_substitute(then_body);
-                forward_substitute(else_body);
+                forward_in(then_body, escaped);
+                forward_in(else_body, escaped);
             }
             Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-                forward_substitute(body);
+                forward_in(body, escaped);
             }
             Stmt::For {
                 init, update, body, ..
             } => {
-                forward_substitute(init);
-                forward_substitute(update);
-                forward_substitute(body);
+                forward_in(init, escaped);
+                forward_in(update, escaped);
+                forward_in(body, escaped);
             }
             Stmt::Switch {
                 cases,
@@ -409,16 +237,16 @@ pub fn forward_substitute(body: &mut Vec<Stmt>) {
                 ..
             } => {
                 for (_, case_body) in cases {
-                    forward_substitute(case_body);
+                    forward_in(case_body, escaped);
                 }
-                forward_substitute(default_body);
+                forward_in(default_body, escaped);
             }
             _ => {}
         }
     }
 }
 
-fn try_forward_substitute_one(body: &mut Vec<Stmt>) -> bool {
+fn try_forward_substitute_one(body: &mut Vec<Stmt>, escaped: &Escaped) -> bool {
     for i in 0..body.len() {
         // Match: x = E; where x is a Var
         let (name, value) = match &body[i] {
@@ -448,32 +276,14 @@ fn try_forward_substitute_one(body: &mut Vec<Stmt>) -> bool {
             continue;
         }
 
-        // Don't substitute if the variable is reassigned in the remaining body.
-        if var_is_reassigned(&body[i + 1..], &name) {
-            continue;
-        }
-
         // Adjacent check: the single use (read) must be at position i+1.
         if i + 1 >= body.len() || count_var_reads_in_stmt(&body[i + 1], &name) == 0 {
             continue;
         }
 
-        // The read must execute exactly once, unconditionally (a literal is
-        // exempt), or the value's evaluation would become conditional or
-        // repeated.
-        if !matches!(value, Expr::Literal(_)) && count_unconditional_reads(&body[i + 1], &name) != 1
-        {
-            continue;
+        if move_to_use(body, i, &name, &value, escaped) {
+            return true;
         }
-
-        // Substitute at the use site first; only drop the assignment if the
-        // substitution happened.
-        let mut replacement = Some(value);
-        if !substitute_var_in_stmt(&mut body[i + 1], &name, &mut replacement) {
-            continue;
-        }
-        body.remove(i);
-        return true;
     }
     false
 }
@@ -791,56 +601,50 @@ mod tests {
     /// is: folding would make the call conditional.
     #[test]
     fn fold_does_not_move_call_into_branch() {
-        for pass in [fold_single_use_consts, inline_ordered_single_use] {
-            let mut body = vec![
-                const_decl("v", call("f", vec![])),
-                Stmt::If {
-                    cond: var("c"),
-                    then_body: vec![Stmt::Expr(call("use", vec![var("v")]))],
-                    else_body: vec![],
-                },
-            ];
-            let before = dbg(&body);
-            pass(&mut body);
-            assert_eq!(dbg(&body), before);
-        }
+        let mut body = vec![
+            const_decl("v", call("f", vec![])),
+            Stmt::If {
+                cond: var("c"),
+                then_body: vec![Stmt::Expr(call("use", vec![var("v")]))],
+                else_body: vec![],
+            },
+        ];
+        let before = dbg(&body);
+        fold_single_use_consts(&mut body);
+        assert_eq!(dbg(&body), before);
     }
 
     /// A value read in a `while` condition is re-evaluated every iteration;
     /// it must not be folded into the condition.
     #[test]
     fn fold_does_not_move_into_while_condition() {
-        for pass in [fold_single_use_consts, inline_ordered_single_use] {
-            let mut body = vec![
-                const_decl("n", call("len", vec![var("a")])),
-                Stmt::While {
-                    cond: Expr::Cmp {
-                        kind: crate::ir::inst::CmpKind::Lt,
-                        lhs: Box::new(var("i")),
-                        rhs: Box::new(var("n")),
-                    },
-                    body: vec![Stmt::Expr(call("push", vec![var("a")]))],
+        let mut body = vec![
+            const_decl("n", call("len", vec![var("a")])),
+            Stmt::While {
+                cond: Expr::Cmp {
+                    kind: crate::ir::inst::CmpKind::Lt,
+                    lhs: Box::new(var("i")),
+                    rhs: Box::new(var("n")),
                 },
-            ];
-            let before = dbg(&body);
-            pass(&mut body);
-            assert_eq!(dbg(&body), before);
-        }
+                body: vec![Stmt::Expr(call("push", vec![var("a")]))],
+            },
+        ];
+        let before = dbg(&body);
+        fold_single_use_consts(&mut body);
+        assert_eq!(dbg(&body), before);
     }
 
     /// `const v = a; a = 5; use(v)` must not become `a = 5; use(a)`.
     #[test]
     fn fold_does_not_sink_past_write_of_input() {
-        for pass in [fold_single_use_consts, inline_ordered_single_use] {
-            let mut body = vec![
-                const_decl("v", var("a")),
-                assign(var("a"), int(5)),
-                Stmt::Return(Some(var("v"))),
-            ];
-            let before = dbg(&body);
-            pass(&mut body);
-            assert_eq!(dbg(&body), before);
-        }
+        let mut body = vec![
+            const_decl("v", var("a")),
+            assign(var("a"), int(5)),
+            Stmt::Return(Some(var("v"))),
+        ];
+        let before = dbg(&body);
+        fold_single_use_consts(&mut body);
+        assert_eq!(dbg(&body), before);
     }
 
     /// `const v = f(); g(); use(v)` must not become `g(); use(f())`.
@@ -856,24 +660,76 @@ mod tests {
         assert_eq!(dbg(&body), before);
     }
 
-    /// A spread init that cannot be sunk is split: the expression stays at
-    /// the declaration, the spread moves to the use.
+    /// What the using statement evaluates before the read counts as passed.
     #[test]
-    fn unsinkable_spread_init_is_split() {
-        let mut body = vec![
-            const_decl("v", Expr::Spread(Box::new(call("make", vec![])))),
-            side_effect_call(),
-            Stmt::Expr(call("use", vec![var("v")])),
-        ];
-        fold_single_use_consts(&mut body);
-        assert_eq!(
-            dbg(&body),
-            dbg(&[
-                const_decl("v", call("make", vec![])),
-                side_effect_call(),
-                Stmt::Expr(call("use", vec![Expr::Spread(Box::new(var("v")))])),
-            ])
-        );
+    fn values_do_not_move_past_what_the_using_statement_does_first() {
+        // const v = <init>; use(f(), v);
+        let body = |init: Expr| {
+            vec![
+                const_decl("v", init),
+                Stmt::Expr(call("use", vec![call("f", vec![]), var("v")])),
+            ]
+        };
+        let field = Expr::Field {
+            object: Box::new(var("o")),
+            field: "x".into(),
+        };
+        for kept in [call("g", vec![]), field] {
+            let mut folded = body(kept.clone());
+            fold_single_use_consts(&mut folded);
+            assert_eq!(dbg(&folded), dbg(&body(kept)));
+        }
+        for moved in [
+            var("local"),
+            empty_array(),
+            call("add_f64", vec![var("local"), int(1)]),
+        ] {
+            let mut folded = body(moved.clone());
+            fold_single_use_consts(&mut folded);
+            assert_eq!(
+                dbg(&folded),
+                dbg(&[Stmt::Expr(call("use", vec![call("f", vec![]), moved]))])
+            );
+        }
+    }
+
+    #[test]
+    fn forward_sub_does_not_move_call_past_call() {
+        let body = || {
+            vec![
+                uninit_decl("v"),
+                assign(var("v"), call("g", vec![])),
+                Stmt::Expr(call("use", vec![call("f", vec![]), var("v")])),
+            ]
+        };
+        let mut substituted = body();
+        forward_substitute(&mut substituted);
+        assert_eq!(dbg(&substituted), dbg(&body()));
+    }
+
+    /// A closure may write the variable it captured.
+    #[test]
+    fn captured_variable_is_read_where_it_was() {
+        let body = || {
+            vec![
+                const_decl(
+                    "c",
+                    Expr::MakeClosure {
+                        func: "increment".into(),
+                        captures: vec![var("n")],
+                    },
+                ),
+                const_decl("v", var("n")),
+                Stmt::Expr(Expr::CallIndirect {
+                    callee: Box::new(var("c")),
+                    args: vec![],
+                }),
+                Stmt::Expr(call("use", vec![var("c"), var("v")])),
+            ]
+        };
+        let mut folded = body();
+        fold_single_use_consts(&mut folded);
+        assert_eq!(dbg(&folded), dbg(&body()));
     }
 
     /// `let x = null; for (x of xs) {}` — the binding writes x; the init
@@ -1422,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_ordered_blocked_by_if() {
+    fn fold_calls_blocked_by_if() {
         let mut body = vec![
             Stmt::VarDecl {
                 name: "v0".into(),
@@ -1446,14 +1302,14 @@ mod tests {
             },
             Stmt::Return(Some(Expr::ArrayInit(vec![var("v0"), var("v6")]))),
         ];
-        inline_ordered_single_use(&mut body);
+        fold_single_use_consts(&mut body);
         assert_eq!(body.len(), 4, "VarDecls should remain: {body:?}");
         assert!(matches!(&body[0], Stmt::VarDecl { name, .. } if name == "v0"));
         assert!(matches!(&body[1], Stmt::VarDecl { name, .. } if name == "v6"));
     }
 
     #[test]
-    fn inline_ordered_cascading_no_barrier() {
+    fn fold_calls_cascading_no_barrier() {
         let em_call = Expr::Call {
             func: "em".into(),
             args: vec![Expr::ArrayInit(vec![str_lit("x")])],
@@ -1479,7 +1335,7 @@ mod tests {
             },
             Stmt::Return(Some(Expr::ArrayInit(vec![var("v0"), var("v1"), var("v2")]))),
         ];
-        inline_ordered_single_use(&mut body);
+        fold_single_use_consts(&mut body);
         assert_eq!(body.len(), 1, "All VarDecls should be removed: {body:?}");
         match &body[0] {
             Stmt::Return(Some(Expr::ArrayInit(elems))) => {
@@ -1493,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_ordered_into_if_condition() {
+    fn fold_calls_into_if_condition() {
         let mut body = vec![
             Stmt::VarDecl {
                 name: "v0".into(),
@@ -1507,7 +1363,7 @@ mod tests {
                 else_body: vec![],
             },
         ];
-        inline_ordered_single_use(&mut body);
+        fold_single_use_consts(&mut body);
         assert_eq!(body.len(), 1, "VarDecl should be removed: {body:?}");
         match &body[0] {
             Stmt::If { cond, .. } => {
@@ -1518,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_ordered_refuses_conditional_use() {
+    fn fold_calls_refuses_conditional_use() {
         let mut body = vec![
             Stmt::VarDecl {
                 name: "v0".into(),
@@ -1532,7 +1388,7 @@ mod tests {
                 else_body: vec![Stmt::Return(Some(empty_array()))],
             },
         ];
-        inline_ordered_single_use(&mut body);
+        fold_single_use_consts(&mut body);
         assert_eq!(body.len(), 2, "VarDecl should remain: {body:?}");
         assert!(matches!(&body[0], Stmt::VarDecl { name, .. } if name == "v0"));
     }

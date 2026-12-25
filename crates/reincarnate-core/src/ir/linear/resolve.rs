@@ -1,12 +1,11 @@
-//! Phase 2: resolve — classify values for inlining
+//! Phase 2: resolve — what each value is, for phase 3
 //!
-//! Computes use counts, runs dead-code elimination to fixpoint, then
-//! classifies each Def as constant, always-inline, lazy-inline, or
-//! materialized.
+//! Counts uses and definitions, finds dead code, and finds the values that
+//! are used outside the scope that defines them.
 
 use std::collections::{HashMap, HashSet};
 
-use super::{is_deferrable, is_side_effecting_op, LinearStmt};
+use super::{is_removable_if_unused, LinearStmt};
 use crate::ir::func::Function;
 use crate::ir::inst::{InstId, Op};
 use crate::ir::value::{Constant, ValueId};
@@ -16,260 +15,215 @@ use crate::transforms::util::value_operands;
 // ResolveCtx — output of Phase 2
 // -----------------------------------------------------------------------
 
-/// Output of Phase 2: inlining classification for Phase 3.
+/// Output of Phase 2, read by Phase 3.
 pub(crate) struct ResolveCtx {
     /// Use counts after dead-code fixpoint.
     pub use_counts: HashMap<ValueId, usize>,
+    /// How many statements give each value: more than one when the
+    /// structurizer duplicated its block, or for a block parameter.
+    pub def_counts: HashMap<ValueId, usize>,
     /// Constants — always inlined, not consumed on read.
     pub constant_inlines: HashMap<ValueId, Constant>,
-    /// Always-rebuild instructions (scope lookups + cascade).
-    pub always_inlines: HashSet<ValueId>,
-    /// Pure single-use values — consumed once at use site.
-    pub lazy_inlines: HashSet<ValueId>,
     /// Alloc results with merged immediately-following Store.
     pub alloc_inits: HashMap<ValueId, ValueId>,
     /// Store InstIds merged into their preceding Alloc.
     pub skip_stores: HashSet<InstId>,
-    /// Side-effecting values (count==1) defined in a nested scope (inside an
-    /// if/while branch) but used in an outer scope.  The SE-inline mechanism
-    /// would flush them into the branch's local stmts, putting the declaration
-    /// out of scope at the use site.  These must be emitted as a shared-name
-    /// Assign so `collect_block_param_decls` hoists a `let name!` to the
-    /// function scope.
-    pub cross_scope_defs: HashSet<ValueId>,
+    /// Values with a use that no definition's scope encloses. Their variable
+    /// is declared at the top of the function.
+    pub cross_scope: HashSet<ValueId>,
 }
 
-/// Classify all values in linearized IR for inlining decisions.
+impl ResolveCtx {
+    pub fn use_count(&self, v: ValueId) -> usize {
+        self.use_counts.get(&v).copied().unwrap_or(0)
+    }
+
+    /// Whether `v` has one definition and one use, in the scope of the
+    /// definition or a scope nested in it.
+    pub fn is_single_use(&self, v: ValueId) -> bool {
+        self.use_count(v) == 1
+            && self.def_counts.get(&v) == Some(&1)
+            && !self.cross_scope.contains(&v)
+    }
+}
+
+/// Classify all values in linearized IR.
 ///
 /// Computes use counts from LinearStmt (not raw IR — terminators like
-/// Br/BrIf/Switch are absent, so their operand uses aren't counted). Runs
-/// dead-code elimination to fixpoint, then classifies each Def as constant,
-/// always-inline, lazy-inline, or materialized.
+/// Br/BrIf/Switch are absent, so their operand uses aren't counted) and runs
+/// dead-code elimination to fixpoint.
 pub(crate) fn resolve(
     func: &Function,
     stmts: &[LinearStmt],
-    pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>,
+    pure_fids: &HashSet<crate::ir::func::FuncId>,
 ) -> ResolveCtx {
-    // Step 1: compute use counts from LinearStmt.
-    let mut use_counts = HashMap::new();
-    count_uses_in_stmts(func, stmts, &mut use_counts);
+    let mut walk = Walk {
+        func,
+        scopes: vec![0],
+        uses: HashMap::new(),
+        defs: HashMap::new(),
+        insts: Vec::new(),
+    };
+    walk.stmts(stmts, 0);
+    let Walk {
+        scopes,
+        uses,
+        defs,
+        insts,
+        ..
+    } = walk;
 
-    // Step 2: dead code elimination fixpoint.
+    let mut use_counts: HashMap<ValueId, usize> =
+        uses.iter().map(|(&v, at)| (v, at.len())).collect();
+
+    // Dead code: an unused instruction without side effects does not use its
+    // operands.
     let mut dead: HashSet<ValueId> = HashSet::new();
     loop {
         let mut changed = false;
-        collect_dead_uses(
-            func,
-            stmts,
-            &mut use_counts,
-            &mut dead,
-            &mut changed,
-            pure_fids,
-        );
+        for &(result, inst_id) in &insts {
+            let op = &func.insts[inst_id].op;
+            if dead.contains(&result)
+                || use_counts.get(&result).is_some_and(|&c| c > 0)
+                || !is_removable_if_unused(op, pure_fids)
+            {
+                continue;
+            }
+            dead.insert(result);
+            let copies = defs.get(&result).map_or(1, Vec::len);
+            for v in value_operands(op) {
+                if let Some(c) = use_counts.get_mut(&v) {
+                    *c = c.saturating_sub(copies);
+                }
+            }
+            changed = true;
+        }
         if !changed {
             break;
         }
     }
 
-    // Step 3: classify remaining Defs.
-    let mut constant_inlines = HashMap::new();
-    let mut always_inlines = HashSet::new();
-    let mut lazy_inlines = HashSet::new();
-    classify_defs(
-        func,
-        stmts,
-        &use_counts,
-        &mut constant_inlines,
-        &mut always_inlines,
-        &mut lazy_inlines,
-        pure_fids,
-    );
+    let constant_inlines = insts
+        .iter()
+        .filter_map(|&(result, inst_id)| match &func.insts[inst_id].op {
+            Op::Const(c) => Some((result, c.clone())),
+            _ => None,
+        })
+        .collect();
 
-    // Step 4: detect adjacent Alloc+Store patterns for merged init.
+    let encloses = |outer: usize, mut inner: usize| loop {
+        if outer == inner {
+            return true;
+        }
+        if inner == 0 {
+            return false;
+        }
+        inner = scopes[inner];
+    };
+    let cross_scope = defs
+        .iter()
+        .filter(|(v, defs)| {
+            uses.get(v).is_some_and(|uses| {
+                uses.iter()
+                    .any(|&at| !defs.iter().any(|&def| encloses(def, at)))
+            })
+        })
+        .map(|(&v, _)| v)
+        .collect();
+
     let (alloc_inits, skip_stores) = find_alloc_store_merges(func, stmts);
-
-    // Step 5: detect side-effecting values that are defined in a nested scope
-    // but used in an outer scope.
-    let cross_scope_defs = compute_cross_scope_defs(func, stmts, &use_counts);
 
     ResolveCtx {
         use_counts,
+        def_counts: defs.iter().map(|(&v, at)| (v, at.len())).collect(),
         constant_inlines,
-        always_inlines,
-        lazy_inlines,
         alloc_inits,
         skip_stores,
-        cross_scope_defs,
+        cross_scope,
     }
 }
 
 // -----------------------------------------------------------------------
-// Use counting
+// Uses and definitions, with the scope each is in
 // -----------------------------------------------------------------------
 
-/// Count value uses across all LinearStmts recursively.
-fn count_uses_in_stmts(
-    func: &Function,
-    stmts: &[LinearStmt],
-    counts: &mut HashMap<ValueId, usize>,
-) {
-    for stmt in stmts {
-        match stmt {
-            LinearStmt::Def { inst_id, .. } | LinearStmt::Effect { inst_id } => {
-                for v in value_operands(&func.insts[*inst_id].op) {
-                    *counts.entry(v).or_default() += 1;
-                }
-            }
-            LinearStmt::Assign { src, .. } => {
-                *counts.entry(*src).or_default() += 1;
-            }
-            LinearStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                *counts.entry(*cond).or_default() += 1;
-                count_uses_in_stmts(func, then_body, counts);
-                count_uses_in_stmts(func, else_body, counts);
-            }
-            LinearStmt::While {
-                header, cond, body, ..
-            } => {
-                count_uses_in_stmts(func, header, counts);
-                *counts.entry(*cond).or_default() += 1;
-                count_uses_in_stmts(func, body, counts);
-            }
-            LinearStmt::For {
-                init,
-                header,
-                cond,
-                update,
-                body,
-                ..
-            } => {
-                count_uses_in_stmts(func, init, counts);
-                count_uses_in_stmts(func, header, counts);
-                *counts.entry(*cond).or_default() += 1;
-                count_uses_in_stmts(func, update, counts);
-                count_uses_in_stmts(func, body, counts);
-            }
-            LinearStmt::Loop { body } => {
-                count_uses_in_stmts(func, body, counts);
-            }
-            LinearStmt::Return { value } => {
-                if let Some(v) = value {
-                    *counts.entry(*v).or_default() += 1;
-                }
-            }
-            // LogicalOr/And: cond used once (as lhs of `||`/`&&`).
-            // When rhs == phi (nested logical op), the emitter skips the
-            // rhs reference, so don't count it.
-            LinearStmt::LogicalOr {
-                cond,
-                phi,
-                rhs_body,
-                rhs,
-            }
-            | LinearStmt::LogicalAnd {
-                cond,
-                phi,
-                rhs_body,
-                rhs,
-            } => {
-                *counts.entry(*cond).or_default() += 1;
-                count_uses_in_stmts(func, rhs_body, counts);
-                if *rhs != *phi {
-                    *counts.entry(*rhs).or_default() += 1;
-                }
-            }
-            LinearStmt::Switch {
-                value,
-                cases,
-                default_body,
-            } => {
-                *counts.entry(*value).or_default() += 1;
-                for (_, case_stmts) in cases {
-                    count_uses_in_stmts(func, case_stmts, counts);
-                }
-                count_uses_in_stmts(func, default_body, counts);
-            }
-            LinearStmt::Break | LinearStmt::Continue | LinearStmt::LabeledBreak { .. } => {}
-        }
-    }
+/// A scope is a statement list that is emitted as one block; scope 0 is the
+/// body of the function.
+struct Walk<'a> {
+    func: &'a Function,
+    /// The parent of each scope (scope 0 is its own).
+    scopes: Vec<usize>,
+    uses: HashMap<ValueId, Vec<usize>>,
+    defs: HashMap<ValueId, Vec<usize>>,
+    /// Every `Def`, once per value, in order.
+    insts: Vec<(ValueId, InstId)>,
 }
 
-// -----------------------------------------------------------------------
-// Cross-scope def detection
-// -----------------------------------------------------------------------
+impl Walk<'_> {
+    fn nested(&mut self, parent: usize) -> usize {
+        self.scopes.push(parent);
+        self.scopes.len() - 1
+    }
 
-/// Populate def_depths and min_use_depths by recursively walking the
-/// LinearStmt tree.
-/// `depth` records how deep this statement is for *def* scoping (which block
-/// a value is declared in).  `use_depth` records the depth at which operand
-/// *uses* are visible — normally equal to `depth`, but callers can set them
-/// independently for while/for headers: defs inside the header are block-scoped
-/// to the loop (`depth = outer+1`) while operand uses in the header are
-/// accessible from the outer scope (`use_depth = outer`).
-fn collect_def_use_depths(
-    func: &Function,
-    stmts: &[LinearStmt],
-    depth: usize,
-    use_depth: usize,
-    defs: &mut HashMap<ValueId, (usize, InstId)>,
-    min_use_depths: &mut HashMap<ValueId, usize>,
-) {
-    let update_use = |v: ValueId, d: usize, mu: &mut HashMap<ValueId, usize>| {
-        let e = mu.entry(v).or_insert(usize::MAX);
-        if d < *e {
-            *e = d;
+    fn use_at(&mut self, v: ValueId, scope: usize) {
+        self.uses.entry(v).or_default().push(scope);
+    }
+
+    fn def_at(&mut self, v: ValueId, scope: usize) {
+        self.defs.entry(v).or_default().push(scope);
+    }
+
+    fn stmts(&mut self, stmts: &[LinearStmt], scope: usize) {
+        for stmt in stmts {
+            self.stmt(stmt, scope);
         }
-    };
-    for stmt in stmts {
+    }
+
+    fn body(&mut self, stmts: &[LinearStmt], parent: usize) {
+        let scope = self.nested(parent);
+        self.stmts(stmts, scope);
+    }
+
+    fn stmt(&mut self, stmt: &LinearStmt, scope: usize) {
         match stmt {
             LinearStmt::Def { result, inst_id } => {
-                defs.entry(*result).or_insert((depth, *inst_id));
-                for v in value_operands(&func.insts[*inst_id].op) {
-                    update_use(v, use_depth, min_use_depths);
+                for v in value_operands(&self.func.insts[*inst_id].op) {
+                    self.use_at(v, scope);
                 }
+                if !self.defs.contains_key(result) {
+                    self.insts.push((*result, *inst_id));
+                }
+                self.def_at(*result, scope);
             }
             LinearStmt::Effect { inst_id } => {
-                for v in value_operands(&func.insts[*inst_id].op) {
-                    update_use(v, use_depth, min_use_depths);
+                for v in value_operands(&self.func.insts[*inst_id].op) {
+                    self.use_at(v, scope);
                 }
             }
-            LinearStmt::Assign { src, .. } => {
-                update_use(*src, use_depth, min_use_depths);
-            }
-            LinearStmt::Return { value: Some(v) } => {
-                update_use(*v, use_depth, min_use_depths);
+            LinearStmt::Assign { copies } => {
+                for &(dst, src) in copies {
+                    self.use_at(src, scope);
+                    self.def_at(dst, scope);
+                }
             }
             LinearStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                update_use(*cond, use_depth, min_use_depths);
-                collect_def_use_depths(func, then_body, depth + 1, depth + 1, defs, min_use_depths);
-                collect_def_use_depths(func, else_body, depth + 1, depth + 1, defs, min_use_depths);
+                self.use_at(*cond, scope);
+                self.body(then_body, scope);
+                self.body(else_body, scope);
             }
+            // The header is emitted inside the loop, as are the condition and
+            // the update.
             LinearStmt::While {
                 header, cond, body, ..
             } => {
-                // The while header and body are emitted inside the loop block
-                // in TypeScript (either `loop { header; if (cond) break; body }`
-                // or `while (cond) { body }` when the header is empty).
-                //
-                // The header is special: values DEFINED there are block-scoped
-                // to the loop (def depth = depth+1), but values USED as operands
-                // there are accessible from the outer scope because the header
-                // computes the while condition (use_depth = depth).  This lets
-                // `_region`-style values (defined in header, used after loop) be
-                // detected as cross-scope, while `sarr`-style values (defined in
-                // a sibling if-branch, used in the header's condition computation)
-                // are also detected as cross-scope.
-                collect_def_use_depths(func, header, depth + 1, depth, defs, min_use_depths);
-                update_use(*cond, use_depth, min_use_depths);
-                collect_def_use_depths(func, body, depth + 1, depth + 1, defs, min_use_depths);
+                let inner = self.nested(scope);
+                self.stmts(header, inner);
+                self.use_at(*cond, inner);
+                self.stmts(body, inner);
             }
             LinearStmt::For {
                 init,
@@ -279,358 +233,60 @@ fn collect_def_use_depths(
                 body,
                 ..
             } => {
-                // init is emitted before the loop; same asymmetry as While for
-                // the header (defs at depth+1, uses at depth).  update and body
-                // are fully inside the loop block.
-                collect_def_use_depths(func, init, depth, depth, defs, min_use_depths);
-                collect_def_use_depths(func, header, depth + 1, depth, defs, min_use_depths);
-                update_use(*cond, use_depth, min_use_depths);
-                collect_def_use_depths(func, update, depth + 1, depth + 1, defs, min_use_depths);
-                collect_def_use_depths(func, body, depth + 1, depth + 1, defs, min_use_depths);
+                self.stmts(init, scope);
+                let inner = self.nested(scope);
+                self.stmts(header, inner);
+                self.use_at(*cond, inner);
+                self.stmts(body, inner);
+                self.stmts(update, inner);
             }
-            LinearStmt::Loop { body } => {
-                collect_def_use_depths(func, body, depth + 1, depth + 1, defs, min_use_depths);
+            LinearStmt::Loop { body } => self.body(body, scope),
+            LinearStmt::Return { value } => {
+                if let Some(v) = value {
+                    self.use_at(*v, scope);
+                }
             }
             LinearStmt::LogicalOr {
                 cond,
+                phi,
                 rhs_body,
                 rhs,
-                phi,
             }
             | LinearStmt::LogicalAnd {
                 cond,
+                phi,
                 rhs_body,
                 rhs,
-                phi,
             } => {
-                update_use(*cond, use_depth, min_use_depths);
-                collect_def_use_depths(func, rhs_body, depth + 1, depth + 1, defs, min_use_depths);
-                if *rhs != *phi {
-                    update_use(*rhs, use_depth, min_use_depths);
+                self.use_at(*cond, scope);
+                let inner = self.nested(scope);
+                let defs_before = self.defs.get(phi).map_or(0, Vec::len);
+                self.stmts(rhs_body, inner);
+                if rhs == phi {
+                    // The right side is itself a logical operation that gives
+                    // `phi`. It is an operand of this one, not a definition.
+                    if let Some(defs) = self.defs.get_mut(phi) {
+                        if defs.len() == defs_before + 1 {
+                            defs.pop();
+                        }
+                    }
+                } else {
+                    self.use_at(*rhs, inner);
                 }
+                self.def_at(*phi, scope);
             }
             LinearStmt::Switch {
                 value,
                 cases,
                 default_body,
             } => {
-                update_use(*value, use_depth, min_use_depths);
-                for (_, case_stmts) in cases {
-                    collect_def_use_depths(
-                        func,
-                        case_stmts,
-                        depth + 1,
-                        depth + 1,
-                        defs,
-                        min_use_depths,
-                    );
+                self.use_at(*value, scope);
+                for (_, body) in cases {
+                    self.body(body, scope);
                 }
-                collect_def_use_depths(
-                    func,
-                    default_body,
-                    depth + 1,
-                    depth + 1,
-                    defs,
-                    min_use_depths,
-                );
+                self.body(default_body, scope);
             }
-            LinearStmt::Return { value: None }
-            | LinearStmt::Break
-            | LinearStmt::Continue
-            | LinearStmt::LabeledBreak { .. } => {}
-        }
-    }
-}
-
-/// Compute the set of values that are defined in a nested scope but used in
-/// an outer scope.
-fn compute_cross_scope_defs(
-    func: &Function,
-    stmts: &[LinearStmt],
-    use_counts: &HashMap<ValueId, usize>,
-) -> HashSet<ValueId> {
-    let mut defs: HashMap<ValueId, (usize, InstId)> = HashMap::new();
-    let mut min_use_depths: HashMap<ValueId, usize> = HashMap::new();
-    collect_def_use_depths(func, stmts, 0, 0, &mut defs, &mut min_use_depths);
-
-    defs.iter()
-        .filter(|(&v, &(def_d, inst_id))| {
-            let count = use_counts.get(&v).copied().unwrap_or(0);
-            if count == 1 && !is_side_effecting_op(&func.insts[inst_id].op) {
-                return false;
-            }
-            if count == 0 {
-                return false;
-            }
-            let min_use_d = min_use_depths.get(&v).copied().unwrap_or(def_d);
-            min_use_d < def_d
-        })
-        .map(|(&v, _)| v)
-        .collect()
-}
-
-// -----------------------------------------------------------------------
-// Dead code fixpoint
-// -----------------------------------------------------------------------
-
-/// Find dead deferrable Defs and decrement their operands' use counts.
-fn collect_dead_uses(
-    func: &Function,
-    stmts: &[LinearStmt],
-    counts: &mut HashMap<ValueId, usize>,
-    dead: &mut HashSet<ValueId>,
-    changed: &mut bool,
-    pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>,
-) {
-    for stmt in stmts {
-        match stmt {
-            LinearStmt::Def { result, inst_id } => {
-                if dead.contains(result) {
-                    continue;
-                }
-                let count = counts.get(result).copied().unwrap_or(0);
-                let op = &func.insts[*inst_id].op;
-                if count == 0 && is_deferrable(op, pure_fids) {
-                    dead.insert(*result);
-                    for v in value_operands(op) {
-                        if let Some(c) = counts.get_mut(&v) {
-                            *c = c.saturating_sub(1);
-                        }
-                    }
-                    *changed = true;
-                }
-            }
-            LinearStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_dead_uses(func, then_body, counts, dead, changed, pure_fids);
-                collect_dead_uses(func, else_body, counts, dead, changed, pure_fids);
-            }
-            LinearStmt::While { header, body, .. } => {
-                collect_dead_uses(func, header, counts, dead, changed, pure_fids);
-                collect_dead_uses(func, body, counts, dead, changed, pure_fids);
-            }
-            LinearStmt::For {
-                init,
-                header,
-                update,
-                body,
-                ..
-            } => {
-                collect_dead_uses(func, init, counts, dead, changed, pure_fids);
-                collect_dead_uses(func, header, counts, dead, changed, pure_fids);
-                collect_dead_uses(func, update, counts, dead, changed, pure_fids);
-                collect_dead_uses(func, body, counts, dead, changed, pure_fids);
-            }
-            LinearStmt::Loop { body } => {
-                collect_dead_uses(func, body, counts, dead, changed, pure_fids);
-            }
-            LinearStmt::LogicalOr { rhs_body, .. } | LinearStmt::LogicalAnd { rhs_body, .. } => {
-                collect_dead_uses(func, rhs_body, counts, dead, changed, pure_fids);
-            }
-            LinearStmt::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, case_stmts) in cases {
-                    collect_dead_uses(func, case_stmts, counts, dead, changed, pure_fids);
-                }
-                collect_dead_uses(func, default_body, counts, dead, changed, pure_fids);
-            }
-            _ => {}
-        }
-    }
-}
-
-// -----------------------------------------------------------------------
-// Classification
-// -----------------------------------------------------------------------
-
-/// Classify non-dead Defs into constant, always-inline, or lazy-inline.
-fn classify_defs(
-    func: &Function,
-    stmts: &[LinearStmt],
-    counts: &HashMap<ValueId, usize>,
-    constant_inlines: &mut HashMap<ValueId, Constant>,
-    always_inlines: &mut HashSet<ValueId>,
-    lazy_inlines: &mut HashSet<ValueId>,
-    pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>,
-) {
-    for stmt in stmts {
-        match stmt {
-            LinearStmt::Def { result, inst_id } => {
-                let count = counts.get(result).copied().unwrap_or(0);
-                let op = &func.insts[*inst_id].op;
-
-                if count == 0 && is_deferrable(op, pure_fids) {
-                    continue;
-                }
-
-                if let Op::Const(c) = op {
-                    constant_inlines.insert(*result, c.clone());
-                    continue;
-                }
-                if matches!(op, Op::GlobalRef(_)) {
-                    always_inlines.insert(*result);
-                    continue;
-                }
-
-                let object_always_inlined = match op {
-                    Op::GetField { object, .. }
-                    | Op::GetIndex {
-                        collection: object, ..
-                    } => always_inlines.contains(object),
-                    _ => false,
-                };
-                if object_always_inlined {
-                    always_inlines.insert(*result);
-                    continue;
-                }
-
-                if count == 1 && is_deferrable(op, pure_fids) {
-                    lazy_inlines.insert(*result);
-                }
-            }
-            LinearStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                classify_defs(
-                    func,
-                    then_body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-                classify_defs(
-                    func,
-                    else_body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            LinearStmt::While { header, body, .. } => {
-                classify_defs(
-                    func,
-                    header,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-                classify_defs(
-                    func,
-                    body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            LinearStmt::For {
-                init,
-                header,
-                update,
-                body,
-                ..
-            } => {
-                classify_defs(
-                    func,
-                    init,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-                classify_defs(
-                    func,
-                    header,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-                classify_defs(
-                    func,
-                    update,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-                classify_defs(
-                    func,
-                    body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            LinearStmt::Loop { body } => {
-                classify_defs(
-                    func,
-                    body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            LinearStmt::LogicalOr { rhs_body, .. } | LinearStmt::LogicalAnd { rhs_body, .. } => {
-                classify_defs(
-                    func,
-                    rhs_body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            LinearStmt::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, case_stmts) in cases {
-                    classify_defs(
-                        func,
-                        case_stmts,
-                        counts,
-                        constant_inlines,
-                        always_inlines,
-                        lazy_inlines,
-                        pure_fids,
-                    );
-                }
-                classify_defs(
-                    func,
-                    default_body,
-                    counts,
-                    constant_inlines,
-                    always_inlines,
-                    lazy_inlines,
-                    pure_fids,
-                );
-            }
-            _ => {}
+            LinearStmt::Break | LinearStmt::Continue | LinearStmt::LabeledBreak { .. } => {}
         }
     }
 }

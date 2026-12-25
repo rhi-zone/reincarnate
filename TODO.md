@@ -78,7 +78,7 @@ CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate pat
 `docs/design/closures.md` surveys the representation options and their tradeoffs; it awaits an owner decision. The messages at `lower.rs:336` and `emit/mod.rs:143` state no dependency.
 
 Found during that survey (2026-10-18, read from the code, not run):
-- The IR has no type for an `Alloc` pointer or a cell (the `Alloc` result is a fresh `InferVar`, `reincarnate-core/src/ir/builder.rs:731-736`), so `CaptureMode::ByRef` has no representation. `stmt_may_clobber` (`ir/ast_passes/mod.rs:1077-1078`) assumes by-value capture.
+- The IR has no type for an `Alloc` pointer or a cell (the `Alloc` result is a fresh `InferVar`, `reincarnate-core/src/ir/builder.rs:731-736`), so `CaptureMode::ByRef` has no representation. The lowering's effect model (`ir/effects.rs`) treats every captured cell as captured by reference, which is safe for both.
 - `MakeClosure::func` is a `String`, not a `FuncId` (`ir/inst.rs:143`; `ir/name_table.rs:13-17`).
 - `JsExpr::ArrowFunction` is printed and rewritten (`ast_printer.rs:1099`, `rewrites/flash.rs:297`, `rewrites/gamemaker.rs:546`, `rewrites/twine/mod.rs:182`) but nothing constructs it (grep for constructors).
 
@@ -152,11 +152,40 @@ An agent is deleting them and replacing unhandled cases with hard errors. `cargo
 ### Core gaps stated only by code comments (UNVERIFIED)
 
 Each is the claim of a comment that cites TODO.md; none was re-checked against the code on 2026-10-18.
-- `reincarnate-core/src/ir/ast_passes/variables.rs:38` (`fold_single_use_consts`): the order of the init relative to other side-effecting subexpressions evaluated before the read inside the use statement is not covered, because the AST defines no evaluation order.
-- `reincarnate-core/src/ir/linear/mod.rs:18` (phase 3, `emit`): remaining side-effecting single-use values are flushed only before control-flow statements, so a call can be moved past a later call or store. CONFIRMED 2026-12-25 on emitted SugarCube code, where the IR has the reads in the right order: `$r = $n + ($n = 9)` is printed as `State.set("n", 9); State.set("r", State.get("n") + 9)`; also `$f($n) + $f($n = 7)`, `[$n++, $n, $n++]`, `$n + $n++ + $n`, `$n -= $n -= 1` and `$arr[$i] = $i = 2`. SugarCube 2.31.1 and 2.36.1 use the value from before the write in each. Such functions are refused at emit today because `$n` has no known type; they will be wrong when it has one.
 - `reincarnate-core/src/ir/module.rs:170`: `TypeDecl::Object.methods` is not populated; no frontend or core code pushes to it, so it is always empty.
 - `reincarnate-core/src/ir/module.rs:176`: `TypeDecl::Object.class_ref` is not populated; no frontend or core code sets it, so it is always `None`.
 - `reincarnate-core/src/ir/module.rs:339`: `Module::type_names` is not serialized and nothing rebuilds it after deserialization, so a deserialized module has an empty index.
+
+### Evaluation order: what the lowering does not cover
+
+The lowering and the core syntax tree passes keep the IR's order of effects (`ir/effects.rs`, `ir/linear/emit.rs`, `ir/ast_passes/`; tests in `reincarnate-backend-typescript/src/emit/evaluation_order_tests.rs`). Found on 2026-12-25 while making them do so, and still open:
+- `Op::MethodCall` does not say whether the method is looked up before or after its arguments are evaluated. The lowering takes the IR literally (arguments first), so a receiver that may be null has its arguments named first: `const v3 = State.get("x"); v1.trunc(v3)`. JavaScript looks up first, so for SugarCube this is both less readable and different from the source when the receiver is null. The IR needs to state it. Lowering one large SugarCube story with unresolved receiver types counted as possibly null named about 3,000 more values than without; nearly all were story or setup variables read before a call or index.
+- A getter that writes, raises or calls can be reordered against other reads: the IR defines `GetField` as a plain read and has no information about accessors. Setters are treated as calls.
+- The model assumes that a `GlobalRef` never changes and that a class's methods are not replaced.
+- Core builtins in the syntax tree are classified by printed name, so a user function named like one (`select`) would be misclassified.
+- The backend's own rewrites (`reincarnate-backend-typescript/src/rewrites/`, `src/ast_passes.rs`) were not audited for order.
+- `CallIndirect` whose callee is a field read prints `o.f(x)`, which binds `this`.
+- Generated names (`v{index}`) are not checked against source variables of the same name.
+- Leftover block parameter assignments that nothing reads (`n = n_next`) are printed.
+- `lower_output_nodes` does not visit `MakeClosure` captures.
+- `rewrite_minmax` matches only `Expr::Cmp`, which the lowering does not construct, so it does nothing on lowered IR.
+
+### Structurizer loses or repeats code after a join when another path returns
+
+`ir/structurize.rs`, seen 2026-12-25 with generated programs:
+- `switch n { 1 -> b1 -> b4, 2 -> return, default -> b3 -> b4 }` prints `b4` only in case 1; the default case ends in `throw new Error("unreachable")`.
+- A loop's exit block shared by its header and a `break` in the body is wrong when the body also returns.
+- A return after a loop inside a nested branch falls into the loop's code.
+
+The random order tests avoid these shapes: they return only in branches of outermost `if`s.
+
+### An empty switch case falls through
+
+The TypeScript printer omits `break` for a case with no statements (`reincarnate-backend-typescript/src/ast_printer.rs`, about line 801), so it runs the next case. The random order tests put a statement in every case.
+
+### Mem2Reg leaves a store to a removed alloc in an unreachable block
+
+Seen 2026-12-25 on a generated program with an unreachable block; the checker refuses the result.
 
 ### Removed with no replacement and no refusal
 

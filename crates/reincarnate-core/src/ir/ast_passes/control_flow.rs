@@ -2,9 +2,10 @@
 //! logical operator simplification, and output node lowering.
 
 use super::super::ast::{Expr, Stmt};
+use super::super::effects::{escaped_vars, expr_effects, target_effects, Escaped};
 use super::super::inst::CmpKind;
 use super::super::value::Constant;
-use super::{expr_has_side_effects, recurse_into_stmt};
+use super::recurse_into_stmt;
 
 // ---------------------------------------------------------------------------
 // Lower synthetic output SystemCalls to native AST nodes
@@ -176,9 +177,14 @@ fn lower_output_nodes_in_expr(expr: &mut Expr, system: &str, receiver_var: &str)
 ///
 /// Recurses into all nested statement bodies.
 pub fn rewrite_ternary(body: &mut [Stmt]) {
+    let escaped = escaped_vars(body);
+    ternary_in(body, &escaped);
+}
+
+fn ternary_in(body: &mut [Stmt], escaped: &Escaped) {
     for stmt in body.iter_mut() {
         // First recurse into nested bodies.
-        recurse_into_stmt(stmt, rewrite_ternary);
+        recurse_into_stmt(stmt, |body| ternary_in(body, escaped));
 
         // Then try to rewrite this statement.
         let replacement = match stmt {
@@ -186,7 +192,7 @@ pub fn rewrite_ternary(body: &mut [Stmt]) {
                 cond,
                 then_body,
                 else_body,
-            } => match_ternary(cond, then_body, else_body),
+            } => match_ternary(cond, then_body, else_body, escaped),
             _ => None,
         };
 
@@ -197,7 +203,12 @@ pub fn rewrite_ternary(body: &mut [Stmt]) {
 }
 
 /// Check whether an if/else matches the single-assign ternary pattern.
-fn match_ternary(cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Option<Stmt> {
+fn match_ternary(
+    cond: &Expr,
+    then_body: &[Stmt],
+    else_body: &[Stmt],
+    escaped: &Escaped,
+) -> Option<Stmt> {
     if then_body.len() != 1 || else_body.len() != 1 {
         return None;
     }
@@ -215,13 +226,9 @@ fn match_ternary(cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Option<
         return None;
     }
 
-    // `T = c ? a : b` evaluates T's subexpressions and c in an order the
-    // if/else form does not (target-language dependent). Only rewrite when
-    // that order cannot matter: a plain variable target, or a side-effect-free
-    // target and condition.
-    if !matches!(then_target, Expr::Var(_))
-        && (expr_has_side_effects(then_target) || expr_has_side_effects(cond))
-    {
+    // `T = c ? a : b` evaluates the subexpressions of T before c, the if/else
+    // form after it.
+    if target_effects(then_target, escaped).conflicts_with(&expr_effects(cond, escaped)) {
         return None;
     }
 
@@ -302,6 +309,17 @@ fn match_minmax(target: &Expr, value: &Expr) -> Option<Stmt> {
         _ => return None,
     };
 
+    // The ternary evaluates one of the two a second time, and the comparison may
+    // evaluate them in the other order.
+    let none_escape = Escaped::new();
+    if !is_repeatable(then_val)
+        || !is_repeatable(else_val)
+        || expr_effects(then_val, &none_escape)
+            .conflicts_with(&expr_effects(else_val, &none_escape))
+    {
+        return None;
+    }
+
     Some(Stmt::Assign {
         target: target.clone(),
         value: Expr::Call {
@@ -315,8 +333,14 @@ fn match_minmax(target: &Expr, value: &Expr) -> Option<Stmt> {
 // Simplify ternary to logical operators
 // ---------------------------------------------------------------------------
 
+/// Whether evaluating `expr` twice in a row is the same as evaluating it once.
+fn is_repeatable(expr: &Expr) -> bool {
+    expr_effects(expr, &Escaped::new()).may_be_repeated()
+}
+
 /// Simplify `cond ? then_val : cond` -> `cond && then_val`,
-/// and `cond ? cond : else_val` -> `cond || else_val`.
+/// and `cond ? cond : else_val` -> `cond || else_val`, where evaluating `cond`
+/// once instead of twice makes no difference.
 ///
 /// Recurses bottom-up into all sub-expressions and then into nested
 /// statement bodies.
@@ -476,6 +500,9 @@ fn simplify_ternary_in_expr(expr: &mut Expr) {
         else_val,
     } = expr
     {
+        if !is_repeatable(cond) {
+            return;
+        }
         if **cond == **else_val {
             // cond ? then_val : cond -> cond && then_val
             let dummy = Expr::Literal(Constant::Null);
@@ -597,8 +624,8 @@ mod tests {
         }
     }
 
-    /// A non-variable target with a side-effecting index or condition is
-    /// not rewritten (evaluation order of target vs condition would change).
+    /// A target whose index may change the condition is not rewritten, because
+    /// the ternary form evaluates the index first.
     #[test]
     fn ternary_no_rewrite_effectful_complex_target() {
         let target = Expr::Index {
@@ -606,13 +633,17 @@ mod tests {
             index: Box::new(call("g")),
         };
         let mut body = vec![Stmt::If {
-            cond: var("c"),
+            cond: Expr::Field {
+                object: Box::new(var("o")),
+                field: "c".to_string(),
+            },
             then_body: vec![assign(target.clone(), int(1))],
             else_body: vec![assign(target, int(2))],
         }];
         rewrite_ternary(&mut body);
         assert!(matches!(body[0], Stmt::If { .. }));
 
+        // Evaluating `o.f` as a target only reads the local `o`.
         let target = Expr::Field {
             object: Box::new(var("o")),
             field: "f".to_string(),
@@ -623,7 +654,65 @@ mod tests {
             else_body: vec![assign(target, int(2))],
         }];
         rewrite_ternary(&mut body);
-        assert!(matches!(body[0], Stmt::If { .. }));
+        assert!(matches!(body[0], Stmt::Assign { .. }));
+    }
+
+    /// `cond` and an operand of a comparison are evaluated twice by the ternary
+    /// and once by what would replace it.
+    #[test]
+    fn calls_that_run_twice_are_kept() {
+        let twice = call("f");
+        let mut body = vec![
+            assign(
+                var("x"),
+                Expr::Ternary {
+                    cond: Box::new(twice.clone()),
+                    then_val: Box::new(twice.clone()),
+                    else_val: Box::new(var("y")),
+                },
+            ),
+            assign(
+                var("x"),
+                Expr::Ternary {
+                    cond: Box::new(Expr::Cmp {
+                        kind: CmpKind::Gt,
+                        lhs: Box::new(twice.clone()),
+                        rhs: Box::new(var("y")),
+                    }),
+                    then_val: Box::new(twice),
+                    else_val: Box::new(var("y")),
+                },
+            ),
+        ];
+        let before = format!("{body:?}");
+        simplify_ternary_to_logical(&mut body);
+        rewrite_minmax(&mut body);
+        assert_eq!(format!("{body:?}"), before);
+    }
+
+    /// `o[i()].f = c() ? a : b` would call `i` first.
+    #[test]
+    fn ternary_target_is_not_evaluated_before_the_condition() {
+        let target = || Expr::Field {
+            object: Box::new(Expr::Index {
+                collection: Box::new(var("o")),
+                index: Box::new(var("i")),
+            }),
+            field: "f".into(),
+        };
+        let branch = |cond: Expr| {
+            vec![Stmt::If {
+                cond,
+                then_body: vec![assign(target(), var("a"))],
+                else_body: vec![assign(target(), var("b"))],
+            }]
+        };
+        let mut body = branch(call("c"));
+        rewrite_ternary(&mut body);
+        assert!(matches!(&body[0], Stmt::If { .. }), "{body:?}");
+        let mut body = branch(var("c"));
+        rewrite_ternary(&mut body);
+        assert!(matches!(&body[0], Stmt::Assign { .. }), "{body:?}");
     }
 
     #[test]

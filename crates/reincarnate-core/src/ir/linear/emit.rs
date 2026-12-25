@@ -1,69 +1,105 @@
 //! Phase 3: emit — LinearStmt -> Vec<Stmt>
 //!
-//! Converts LinearStmt sequences into the final AST (Vec<Stmt>) by building
-//! expressions, inlining single-use values, and managing variable declarations.
+//! Converts LinearStmt sequences into the final AST (Vec<Stmt>).
+//!
+//! A value with one use is printed at that use, everything else gets a
+//! variable. Until its use is reached such a value is *pending*: its expression
+//! is built, but in no statement yet. The pending values are a list, and this
+//! holds between any two statements: running what is emitted so far, then
+//! evaluating the pending list in its order, does what the IR up to here does.
+//!
+//! An operation takes its operands out of the list, which changes what is
+//! evaluated when. Where that would let two operations change places that
+//! [`Effects::conflicts_with`] says can interact, the value that would be late
+//! is put in a variable instead, there and then ([`EmitCtx::flush`]).
 
 use std::collections::{HashMap, HashSet};
 
+use super::names::{name_of, Names};
 use super::resolve::ResolveCtx;
 use super::{
-    is_deferrable, is_js_ident, is_memory_write, is_side_effecting_op, strip_trailing_continue,
-    types_coalesce_compatible, LinearStmt,
+    is_js_ident, is_removable_if_unused, strip_trailing_continue, types_coalesce_compatible,
+    LinearStmt,
 };
-use crate::entity::EntityRef;
 use crate::error::CoreError;
 use crate::ir::ast::{Expr, Stmt};
-use crate::ir::block::BlockId;
-use crate::ir::func::{Function, MethodKind};
-use crate::ir::inst::{InstId, Op, Terminator};
+use crate::ir::effects::{Effects, Escaped};
+use crate::ir::func::{FuncId, Function};
+use crate::ir::inst::{CmpKind, InstId, Op};
 use crate::ir::ty::Type;
 use crate::ir::value::{Constant, ValueId};
 use crate::pipeline::LoweringConfig;
-use crate::transforms::util::value_operands;
+use crate::transforms::util::{terminator_operands, value_operands};
 
-// -----------------------------------------------------------------------
-// Emit context
-// -----------------------------------------------------------------------
+/// A value whose expression is built and not yet in a statement.
+struct Pending {
+    value: ValueId,
+    /// The instruction that computes it; none for a block parameter.
+    inst: Option<InstId>,
+    expr: Expr,
+    /// What evaluating the expression does.
+    effects: Effects,
+    /// The same with the assignment to its variable, which is what happens if
+    /// it is flushed. Another value may have been in that variable before, and
+    /// may still be read by the values pending before this one.
+    flushed: Effects,
+}
+
+/// One part of an operation, in the order the emitted code evaluates them.
+enum Step {
+    Operand(ValueId),
+    /// An operand that is only evaluated if an earlier one says so.
+    Conditional(ValueId),
+    /// Something the operation itself does.
+    Does(Effects),
+}
+
+/// Where an operation is evaluated, relative to the values that stay pending.
+enum Place {
+    /// Before them: it is a statement.
+    Statement,
+    /// Wherever they allow: it becomes pending itself. If it is flushed later,
+    /// it does this as well.
+    Pending(Effects),
+}
+
+/// What an operation took.
+struct Taken {
+    /// The operands with what evaluating each does.
+    operands: Vec<(Expr, Effects)>,
+    /// What the whole operation does.
+    effects: Effects,
+    /// The place in the pending list for it.
+    index: usize,
+}
+
+/// What a statement list uses, defines and does.
+#[derive(Default)]
+struct Summary {
+    uses: HashSet<ValueId>,
+    defs: HashSet<ValueId>,
+    effects: Effects,
+}
 
 pub(super) struct EmitCtx<'a> {
     func: &'a Function,
     config: &'a LoweringConfig,
     resolve: &'a ResolveCtx,
-    /// Debug names for values (func.value_names + out-of-SSA coalescing).
-    value_names: HashMap<ValueId, String>,
-    /// Entry-block parameter ValueIds.
+    names: Names,
     entry_params: HashSet<ValueId>,
-    /// Names shared by 2+ ValueIds (out-of-SSA coalesced variables).
-    shared_names: HashSet<String>,
-    /// Widened declaration type for coalesced block-param names.
-    /// When multiple non-entry block params share a name but have different
-    /// IR types (e.g. `TimeModel` in one branch, `DefaultDict` in another),
-    /// the declaration must use `Unknown` to avoid TS2739/TS2322.
-    coalesced_decl_types: HashMap<String, Type>,
-    /// Types for names hoisted from cross-scope SE inlines (used by
-    /// collect_block_param_decls to emit `let name!: ty;` with the definite
-    /// assignment assertion so TypeScript doesn't flag TS2454).
-    cross_scope_hoisted_types: HashMap<String, Type>,
-    /// Deferred single-use pure instructions (from Phase 2's lazy_inlines).
-    pending_lazy: HashMap<ValueId, InstId>,
-    /// Always-rebuild instructions (from Phase 2's always_inlines).
-    always_inline_map: HashMap<ValueId, InstId>,
-    /// Deferred side-effecting single-use expressions.
-    side_effecting_inlines: HashMap<ValueId, Expr>,
-    /// Values already declared by flush_side_effecting_inlines.
-    se_flush_declared: HashSet<ValueId>,
-    /// Values already materialized by emit_or_inline (count >= 2 path).
-    /// Prevents build_val from inserting them into referenced_block_params,
-    /// which would cause collect_block_param_decls to emit a duplicate `let`.
-    or_inline_declared: HashSet<ValueId>,
+    /// All non-entry block-param ValueIds.
+    block_params: HashSet<ValueId>,
+    /// The operation each value is computed by.
+    insts: HashMap<ValueId, InstId>,
+    /// Names of emitted variables that are written after they are declared.
+    mutable_vars: HashSet<String>,
+    escaped: Escaped,
+    pending: Vec<Pending>,
+    /// Results of a logical operation that is itself the right side of another
+    /// one with the same result. They are operands whatever their use count.
+    operand_phis: HashSet<ValueId>,
     /// Block-param ValueIds referenced during emission.
     referenced_block_params: HashSet<ValueId>,
-    /// All non-entry block-param ValueIds (for distinguishing true params from
-    /// arbitrary values that fell through build_val).
-    all_block_params: HashSet<ValueId>,
-    /// Pending-lazy values protected from flush_pending_reads (header reads
-    /// that shouldn't be flushed into nested bodies).
-    flush_protected: HashSet<ValueId>,
     /// Names of the temporaries that parallel copies introduced.
     hazard_temps: HashSet<String>,
     /// First lowering error recorded during emission; surfaced by
@@ -77,357 +113,66 @@ impl<'a> EmitCtx<'a> {
         resolve: &'a ResolveCtx,
         config: &'a LoweringConfig,
     ) -> Result<Self, CoreError> {
-        let mut value_names: HashMap<ValueId, String> = func
-            .value_names
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        let entry_params: HashSet<ValueId> = func.blocks[func.entry]
-            .params
-            .iter()
-            .map(|p| p.value)
-            .collect();
+        let names = Names::new(func, resolve)?;
+        let params_of = |entry: bool| -> HashSet<ValueId> {
+            func.blocks
+                .iter()
+                .filter(|(id, _)| (*id == func.entry) == entry)
+                .flat_map(|(_, block)| block.params.iter().map(|p| p.value))
+                .collect()
+        };
+        let entry_params = params_of(true);
+        let block_params = params_of(false);
 
-        // Out-of-SSA name coalescing: bidirectional propagation across branch edges.
-        // Forward: named block param -> unnamed branch arg.
-        // Reverse: when all named branch args agree -> unnamed block param.
-        // Fixpoint: naming values in one direction may enable naming in the other.
-        loop {
-            let mut changed = false;
-
-            // Forward: propagate block-param names to branch args.
-            for (_, block) in func.blocks.iter() {
-                let mut propagate_fwd = |target: BlockId, args: &[ValueId]| {
-                    let target_block = &func.blocks[target];
-                    for (param, &src) in target_block.params.iter().zip(args.iter()) {
-                        if param.value == src || value_names.contains_key(&src) {
-                            continue;
-                        }
-                        if let Some(name) = value_names.get(&param.value) {
-                            let name = name.clone();
-                            value_names.insert(src, name);
-                            changed = true;
-                        }
-                    }
-                };
-                match &block.terminator {
-                    Terminator::Br { target, args } => propagate_fwd(*target, args),
-                    Terminator::BrIf {
-                        then_target,
-                        then_args,
-                        else_target,
-                        else_args,
-                        ..
-                    } => {
-                        propagate_fwd(*then_target, then_args);
-                        propagate_fwd(*else_target, else_args);
-                    }
-                    Terminator::Switch { cases, default, .. } => {
-                        for (_, target, args) in cases {
-                            propagate_fwd(*target, args);
-                        }
-                        propagate_fwd(default.0, &default.1);
-                    }
-                    Terminator::Return(_) => {}
-                }
-            }
-
-            // Reverse: propagate branch-arg names -> unnamed block params.
-            // Only assign when all named args feeding a param agree on the same name.
-            let mut candidates: HashMap<ValueId, Option<String>> = HashMap::new();
-            for (_, block) in func.blocks.iter() {
-                let mut collect = |target: BlockId, args: &[ValueId]| {
-                    let target_block = &func.blocks[target];
-                    for (param, &src) in target_block.params.iter().zip(args.iter()) {
-                        if value_names.contains_key(&param.value) {
-                            continue;
-                        }
-                        if let Some(src_name) = value_names.get(&src) {
-                            candidates
-                                .entry(param.value)
-                                .and_modify(|existing| {
-                                    if let Some(prev) = existing {
-                                        if prev != src_name {
-                                            *existing = None; // conflict
-                                        }
-                                    }
-                                })
-                                .or_insert_with(|| Some(src_name.clone()));
-                        }
-                    }
-                };
-                match &block.terminator {
-                    Terminator::Br { target, args } => collect(*target, args),
-                    Terminator::BrIf {
-                        then_target,
-                        then_args,
-                        else_target,
-                        else_args,
-                        ..
-                    } => {
-                        collect(*then_target, then_args);
-                        collect(*else_target, else_args);
-                    }
-                    Terminator::Switch { cases, default, .. } => {
-                        for (_, target, args) in cases {
-                            collect(*target, args);
-                        }
-                        collect(default.0, &default.1);
-                    }
-                    Terminator::Return(_) => {}
-                }
-            }
-            // Sort candidates by ValueId for deterministic fixpoint convergence.
-            let mut sorted_candidates: Vec<_> = candidates.into_iter().collect();
-            sorted_candidates.sort_by_key(|(v, _)| v.index());
-            for (param_value, candidate) in sorted_candidates {
-                if let Some(name) = candidate {
-                    value_names.insert(param_value, name);
-                    changed = true;
-                }
-            }
-
-            if !changed {
-                break;
-            }
-        }
-
-        // Conflict resolution: when a non-local value (not one of this block's
-        // own params) is used in a block instruction and shares its name with a
-        // local block param, rename the non-local value to a synthetic "v{index}"
-        // name.  This prevents two distinct SSA values from emitting as the same
-        // identifier in the same expression.
-        {
-            let mut conflicts: Vec<ValueId> = Vec::new();
-            for (_, block) in func.blocks.iter() {
-                let local_param_values: HashSet<ValueId> =
-                    block.params.iter().map(|p| p.value).collect();
-                let local_names: HashSet<String> = block
-                    .params
-                    .iter()
-                    .filter_map(|p| value_names.get(&p.value).cloned())
-                    .collect();
-                if local_names.is_empty() {
-                    continue;
-                }
-                for &iid in &block.insts {
-                    for v in value_operands(&func.insts[iid].op) {
-                        if !local_param_values.contains(&v) {
-                            if let Some(name) = value_names.get(&v) {
-                                if local_names.contains(name) {
-                                    conflicts.push(v);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for v in conflicts {
-                value_names.insert(v, format!("v{}", v.index()));
-            }
-        }
-
-        // Propagate names from Cast results to their source operands.
-        // Mem2Reg names the stored value (e.g. Cast(src)), but if the Cast
-        // is single-use and gets lazily inlined, its name is never used.
-        // Propagating to `src` ensures the materialized variable gets the name.
-        // Track which sources received propagated names — these are excluded
-        // from shared_names since they are absorbed (side-effecting inlines)
-        // and never produce their own statements.
-        // Track sources that received names AND will be absorbed (single-use
-        // values become lazy or side-effecting inlines — never standalone stmts).
-        // Block params always produce their own declarations via collect_block_param_decls
-        // and must never be treated as "absorbed" even when use_count <= 1.
-        let all_block_param_values: HashSet<ValueId> = func
-            .blocks
-            .iter()
-            .flat_map(|(_, block)| block.params.iter().map(|p| p.value))
-            .collect();
-
-        let mut propagated_sources: HashSet<ValueId> = HashSet::new();
-        for (_, inst) in func.insts.iter() {
+        let mut insts = HashMap::new();
+        let mut allocs = HashSet::new();
+        for (inst_id, inst) in func.insts.iter() {
             if let Some(result) = inst.result {
-                if let Some(name) = value_names.get(&result).cloned() {
-                    let src = match &inst.op {
-                        Op::Cast(s, ..) => Some(*s),
-                        _ => None,
-                    };
-                    if let Some(src) = src {
-                        if let std::collections::hash_map::Entry::Vacant(e) = value_names.entry(src)
-                        {
-                            e.insert(name);
-                            let src_uses = resolve.use_counts.get(&src).copied().unwrap_or(0);
-                            // Block params are never absorbable: they always generate
-                            // their own `let` declaration regardless of use count.
-                            if src_uses <= 1 && !all_block_param_values.contains(&src) {
-                                propagated_sources.insert(src);
-                            }
-                        }
-                    }
+                insts.insert(result, inst_id);
+                if matches!(inst.op, Op::Alloc(_)) {
+                    allocs.insert(result);
                 }
             }
         }
-
-        // Deduplicate self-parameter name: values other than param 0 that share
-        // the self name should use a distinct local name to avoid `this = ...`.
-        let has_self = matches!(
-            func.method_kind,
-            MethodKind::Instance
-                | MethodKind::Constructor
-                | MethodKind::Getter
-                | MethodKind::Setter
-        );
-        if has_self && !func.blocks[func.entry].params.is_empty() {
-            let self_value = func.blocks[func.entry].params[0].value;
-            if let Some(self_name) = value_names.get(&self_value).cloned() {
-                let alt_name = format!("_{self_name}");
-                for (vid, name) in value_names.iter_mut() {
-                    if *vid != self_value && *name == self_name {
-                        *name = alt_name.clone();
-                    }
-                }
+        // A local whose pointer goes anywhere but a load or a store can be
+        // written by whoever got it.
+        let mut escaped = Escaped::new();
+        let mut escape = |v: &ValueId| {
+            if allocs.contains(v) {
+                escaped.insert(name_of(&names.value_names, *v));
+            }
+        };
+        for (_, inst) in func.insts.iter() {
+            match &inst.op {
+                Op::Load(_) => {}
+                Op::Store { value, .. } => escape(value),
+                op => value_operands(op).iter().for_each(&mut escape),
             }
         }
-
-        // Find names shared by 2+ ValueIds, excluding values whose names were
-        // propagated from Cast results — those values are absorbed as
-        // side-effecting inlines and never produce standalone statements.
-        let mut name_counts: HashMap<&str, usize> = HashMap::new();
-        for (vid, name) in &value_names {
-            if propagated_sources.contains(vid) {
-                continue;
-            }
-            *name_counts.entry(name.as_str()).or_default() += 1;
-        }
-        let mut shared_names: HashSet<String> = name_counts
-            .into_iter()
-            .filter(|(_, count)| *count >= 2)
-            .map(|(name, _)| name.to_string())
-            .collect();
-
-        // Declaration type for each coalesced (shared) name. Values that share
-        // a name are one source variable and must have one type. Differing
-        // types are not reconciled: that is an error naming the variable.
-        let mut coalesced_decl_types: HashMap<String, Type> = HashMap::new();
-        for (vid, name) in &value_names {
-            if !shared_names.contains(name.as_str()) {
-                continue;
-            }
-            if propagated_sources.contains(vid) {
-                continue; // absorbed side-effecting inlines — never standalone stmts
-            }
-            let ty = func.value_types[*vid].clone();
-            match coalesced_decl_types.get(name) {
-                Some(existing) if *existing != ty => {
-                    return Err(CoreError::ConflictingNameTypes {
-                        function: func.name.clone(),
-                        name: name.clone(),
-                        types: [existing.clone(), ty]
-                            .iter()
-                            .map(|t| format!("{t:?}"))
-                            .collect::<Vec<_>>()
-                            .join(" vs "),
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    coalesced_decl_types.insert(name.clone(), ty);
-                }
-            }
+        for block in func.blocks.values() {
+            terminator_operands(&block.terminator)
+                .iter()
+                .for_each(&mut escape);
         }
 
-        let all_block_params: HashSet<ValueId> = func
-            .blocks
-            .iter()
-            .filter(|(bid, _)| *bid != func.entry)
-            .flat_map(|(_, block)| block.params.iter().map(|p| p.value))
-            .collect();
-
-        // Detect instruction results defined in single-block self-loops (a
-        // block whose terminator targets itself) but used outside.
-        // These need function-scope `let` declarations because the linearizer
-        // scopes their `const` inside the while body, making them invisible
-        // after the loop (TS2304).  We add their names to shared_names so the
-        // existing hoisting mechanism emits `let name;` + Assign inside the loop.
-        {
-            let mut loop_blocks: HashSet<BlockId> = HashSet::new();
-            for (block_id, block) in func.blocks.iter() {
-                let targets = crate::transforms::util::branch_targets(&block.terminator);
-                for t in &targets {
-                    if *t == block_id {
-                        loop_blocks.insert(block_id);
-                    }
-                }
-            }
-
-            if !loop_blocks.is_empty() {
-                let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
-                for (block_id, block) in func.blocks.iter() {
-                    for &inst_id in &block.insts {
-                        if let Some(r) = func.insts[inst_id].result {
-                            def_block.insert(r, block_id);
-                        }
-                    }
-                }
-
-                for (block_id, block) in func.blocks.iter() {
-                    for &inst_id in &block.insts {
-                        let op = &func.insts[inst_id].op;
-                        for operand in value_operands(op) {
-                            if let Some(&db) = def_block.get(&operand) {
-                                if loop_blocks.contains(&db) && db != block_id {
-                                    let name = value_names
-                                        .get(&operand)
-                                        .cloned()
-                                        .unwrap_or_else(|| format!("v{}", operand.index()));
-                                    shared_names.insert(name.clone());
-                                    // Record the type for the hoisted declaration.
-                                    coalesced_decl_types
-                                        .entry(name)
-                                        .or_insert_with(|| func.value_types[operand].clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let mut mutable_vars = names.shared_names.clone();
+        for &v in block_params.iter().chain(&allocs) {
+            mutable_vars.insert(name_of(&names.value_names, v));
         }
-
-        // Pre-populate always_inline_map for every always-inline value in the
-        // function.  Without this, a use of a value whose Def
-        // instruction is processed later would fall
-        // through to Expr::Var(name) with no declaration → TS2304.  Pre-populating
-        // ensures build_val can always rebuild the expression regardless of order.
-        let always_inline_map: HashMap<ValueId, InstId> = func
-            .insts
-            .iter()
-            .filter_map(|(inst_id, inst)| {
-                let result = inst.result?;
-                if resolve.always_inlines.contains(&result) {
-                    Some((result, inst_id))
-                } else {
-                    None
-                }
-            })
-            .collect();
 
         Ok(Self {
             func,
             config,
             resolve,
-            value_names,
+            names,
             entry_params,
-            shared_names,
-            coalesced_decl_types,
-            cross_scope_hoisted_types: HashMap::new(),
-            pending_lazy: HashMap::new(),
-            always_inline_map,
-            side_effecting_inlines: HashMap::new(),
-            se_flush_declared: HashSet::new(),
-            or_inline_declared: HashSet::new(),
+            block_params,
+            insts,
+            mutable_vars,
+            escaped,
+            pending: Vec::new(),
+            operand_phis: HashSet::new(),
             referenced_block_params: HashSet::new(),
-            all_block_params,
-            flush_protected: HashSet::new(),
             hazard_temps: HashSet::new(),
             error: None,
         })
@@ -440,612 +185,761 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    fn refuse(&mut self, message: impl Into<String>) {
+        self.fail(CoreError::UnsupportedLowering {
+            function: self.func.name.clone(),
+            message: message.into(),
+        });
+    }
+
     fn value_name(&self, v: ValueId) -> String {
-        if let Some(name) = self.value_names.get(&v) {
-            name.clone()
+        name_of(&self.names.value_names, v)
+    }
+
+    fn op(&self, v: ValueId) -> Option<&'a Op> {
+        self.insts.get(&v).map(|&id| &self.func.insts[id].op)
+    }
+
+    fn type_of(&self, v: ValueId) -> &'a Type {
+        &self.func.value_types[v]
+    }
+
+    /// The name of the core builtin that `func` is, if it is one.
+    fn core_builtin(&self, func: FuncId) -> Option<&'a str> {
+        if !self.config.pure_fids.contains(&func) {
+            return None;
+        }
+        self.config.func_names.get(&func).map(String::as_str)
+    }
+
+    // -------------------------------------------------------------------
+    // What operations do
+    // -------------------------------------------------------------------
+
+    /// What `op` does itself, once its operands are evaluated.
+    fn own_effects(&self, op: &Op) -> Effects {
+        match op {
+            Op::Const(_) | Op::Alloc(_) | Op::GlobalRef(_) | Op::TypeCheck(..) => Effects::none(),
+            Op::Load(ptr) => match self.op(*ptr) {
+                // The operand is the variable, and reading it is the load.
+                Some(Op::Alloc(_)) => Effects::none(),
+                _ => Effects::read_member(None),
+            },
+            Op::Store { ptr, .. } => match self.op(*ptr) {
+                Some(Op::Alloc(_)) => Effects::write_var(&self.value_name(*ptr), &self.escaped),
+                _ => Effects::write_member(),
+            },
+            Op::GetField { object: v, .. } | Op::GetIndex { collection: v, .. } => {
+                Effects::read_member(Some(self.type_of(*v)))
+            }
+            Op::SetField { .. } | Op::SetIndex { .. } => Effects::write_member(),
+            Op::Call { func, .. } => self
+                .core_builtin(*func)
+                .and_then(Effects::core_builtin)
+                .unwrap_or_else(Effects::unknown),
+            Op::CallIndirect { .. }
+            | Op::SystemCall { .. }
+            | Op::MethodCall { .. }
+            | Op::Yield(_)
+            | Op::CoroutineResume(_) => Effects::unknown(),
+            Op::Cast(v, ty, kind) => Effects::cast(self.type_of(*v), ty, *kind),
+            Op::StructInit { .. }
+            | Op::ArrayInit(_)
+            | Op::TupleInit(_)
+            | Op::MakeClosure { .. }
+            | Op::CoroutineCreate { .. } => Effects::allocates(),
+            Op::Spread(v) => Effects::spread(Some(self.type_of(*v))),
+        }
+    }
+
+    /// The parts of `op` in the order the emitted code evaluates them: the
+    /// operands in their order, then the operation.
+    fn steps(&self, op: &Op) -> Vec<Step> {
+        // `&&`, `||` and `?:` do not evaluate all their operands, which the
+        // calls they are printed for did.
+        let conditional = matches!(op, Op::Call { func, .. }
+            if matches!(self.core_builtin(*func), Some("and_bool" | "or_bool" | "select")));
+        let mut steps: Vec<Step> = value_operands(op)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if conditional && i > 0 {
+                    Step::Conditional(v)
+                } else {
+                    Step::Operand(v)
+                }
+            })
+            .collect();
+        if let Op::MethodCall { receiver, .. } = op {
+            let found = Effects::find_method(Some(self.type_of(*receiver)));
+            steps.insert(1, Step::Does(found));
+        }
+        steps.push(Step::Does(self.own_effects(op)));
+        steps
+    }
+
+    /// Whether `v` is printed as itself wherever it is used: a constant or a
+    /// name that always means the same.
+    fn is_atom(&self, v: ValueId) -> bool {
+        self.resolve.constant_inlines.contains_key(&v)
+            || matches!(self.op(v), Some(Op::GlobalRef(_)))
+    }
+
+    fn is_dead(&self, result: ValueId, inst_id: InstId) -> bool {
+        self.resolve.use_count(result) == 0
+            && is_removable_if_unused(&self.func.insts[inst_id].op, &self.config.pure_fids)
+    }
+
+    /// What reading `v` from its variable does.
+    fn read_effects(&self, v: ValueId) -> Effects {
+        let name = self.value_name(v);
+        if !self.is_atom(v) && self.mutable_vars.contains(&name) {
+            Effects::read_var(&name, &self.escaped)
         } else {
-            format!("v{}", v.index())
+            Effects::none()
         }
     }
 
-    fn use_count(&self, v: ValueId) -> usize {
-        self.resolve.use_counts.get(&v).copied().unwrap_or(0)
+    /// What assigning `v` to its variable does.
+    fn write_effects(&self, v: ValueId) -> Effects {
+        Effects::write_var(&self.value_name(v), &self.escaped)
     }
 
-    /// A `Map`-typed collection indexed with `[]`: the target representation of
-    /// a map is a backend decision core cannot make, so lowering refuses it.
-    fn refuse_map_index(&mut self, collection: ValueId) -> bool {
-        if matches!(self.func.value_types.get(collection), Some(Type::Map(_, _))) {
-            let function = self.func.name.clone();
-            self.fail(CoreError::UnsupportedLowering {
-                function,
-                message: "index access on a map-typed collection".into(),
+    fn summarize(&self, stmts: &[LinearStmt]) -> Summary {
+        let mut summary = Summary::default();
+        self.summarize_into(stmts, &mut summary);
+        summary
+    }
+
+    fn summarize_into(&self, stmts: &[LinearStmt], summary: &mut Summary) {
+        let used = |v: ValueId, summary: &mut Summary| {
+            summary.uses.insert(v);
+            summary.effects.add(&self.read_effects(v));
+        };
+        let defined = |v: ValueId, summary: &mut Summary| {
+            summary.defs.insert(v);
+            summary.effects.add(&self.write_effects(v));
+        };
+        for stmt in stmts {
+            match stmt {
+                LinearStmt::Def { result, inst_id } => {
+                    if self.is_atom(*result) || self.is_dead(*result, *inst_id) {
+                        continue;
+                    }
+                    let op = &self.func.insts[*inst_id].op;
+                    for v in value_operands(op) {
+                        used(v, summary);
+                    }
+                    summary.effects.add(&self.own_effects(op));
+                    defined(*result, summary);
+                }
+                LinearStmt::Effect { inst_id } => {
+                    let op = &self.func.insts[*inst_id].op;
+                    for v in value_operands(op) {
+                        used(v, summary);
+                    }
+                    summary.effects.add(&self.own_effects(op));
+                }
+                LinearStmt::Assign { copies } => {
+                    for &(dst, src) in copies {
+                        used(src, summary);
+                        defined(dst, summary);
+                    }
+                }
+                LinearStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    used(*cond, summary);
+                    self.summarize_into(then_body, summary);
+                    self.summarize_into(else_body, summary);
+                }
+                LinearStmt::While {
+                    header, cond, body, ..
+                } => {
+                    self.summarize_into(header, summary);
+                    used(*cond, summary);
+                    self.summarize_into(body, summary);
+                    summary.effects.add(&Effects::exits());
+                }
+                LinearStmt::For {
+                    init,
+                    header,
+                    cond,
+                    update,
+                    body,
+                    ..
+                } => {
+                    self.summarize_into(init, summary);
+                    self.summarize_into(header, summary);
+                    used(*cond, summary);
+                    self.summarize_into(body, summary);
+                    self.summarize_into(update, summary);
+                    summary.effects.add(&Effects::exits());
+                }
+                LinearStmt::Loop { body } => {
+                    self.summarize_into(body, summary);
+                    summary.effects.add(&Effects::exits());
+                }
+                LinearStmt::Return { value } => {
+                    if let Some(v) = value {
+                        used(*v, summary);
+                    }
+                    summary.effects.add(&Effects::exits());
+                }
+                LinearStmt::Break | LinearStmt::Continue | LinearStmt::LabeledBreak { .. } => {
+                    summary.effects.add(&Effects::exits());
+                }
+                LinearStmt::LogicalOr {
+                    cond,
+                    phi,
+                    rhs_body,
+                    rhs,
+                }
+                | LinearStmt::LogicalAnd {
+                    cond,
+                    phi,
+                    rhs_body,
+                    rhs,
+                } => {
+                    used(*cond, summary);
+                    self.summarize_into(rhs_body, summary);
+                    if rhs != phi {
+                        used(*rhs, summary);
+                    }
+                    defined(*phi, summary);
+                }
+                LinearStmt::Switch {
+                    value,
+                    cases,
+                    default_body,
+                } => {
+                    used(*value, summary);
+                    for (_, body) in cases {
+                        self.summarize_into(body, summary);
+                    }
+                    self.summarize_into(default_body, summary);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Pending values
+    // -------------------------------------------------------------------
+
+    fn pending_index(&self, v: ValueId) -> Option<usize> {
+        self.pending.iter().position(|p| p.value == v)
+    }
+
+    /// Emit a pending value into its variable now, after those of the values
+    /// before it that it cannot pass.
+    fn flush(&mut self, v: ValueId, out: &mut Vec<Stmt>) {
+        while let Some(index) = self.pending_index(v) {
+            let blocked_by = self.pending[..index]
+                .iter()
+                .find(|p| p.flushed.conflicts_with(&self.pending[index].flushed))
+                .map(|p| p.value);
+            if let Some(earlier) = blocked_by {
+                self.flush(earlier, out);
+                continue;
+            }
+            let item = self.pending.remove(index);
+            self.bind(v, item.expr, out);
+        }
+    }
+
+    /// Take the operands of an operation out of the pending list, flushing
+    /// whatever would otherwise change places with something it can interact
+    /// with.
+    fn take(&mut self, steps: &[Step], place: Place, out: &mut Vec<Stmt>) -> Taken {
+        let index = loop {
+            match self.fit(steps, &place) {
+                Ok(index) => break index,
+                Err(late) => self.flush(late, out),
+            }
+        };
+        let mut effects = Effects::none();
+        let mut operands = Vec::new();
+        for step in steps {
+            match step {
+                Step::Does(own) => effects.add(own),
+                Step::Operand(v) | Step::Conditional(v) => {
+                    let (expr, does) = match self.pending_index(*v) {
+                        Some(i) => {
+                            let item = self.pending.remove(i);
+                            (item.expr, item.effects)
+                        }
+                        None => (self.read(*v), self.read_effects(*v)),
+                    };
+                    effects.add(&does);
+                    operands.push((expr, does));
+                }
+            }
+        }
+        Taken {
+            operands,
+            effects,
+            index,
+        }
+    }
+
+    /// Where in the pending list, once its operands are taken out of it, the
+    /// operation may be evaluated. If there is no such place, the pending value
+    /// to flush first.
+    fn fit(&self, steps: &[Step], place: &Place) -> Result<usize, ValueId> {
+        // What is not pending is evaluated by the IR now, after everything
+        // that is.
+        const NOW: usize = usize::MAX;
+        let mut now = Effects::none();
+        let mut parts: Vec<(usize, Effects)> = Vec::new();
+        let mut taken: Vec<usize> = Vec::new();
+        for step in steps {
+            let (at, effects) = match step {
+                Step::Does(effects) => (NOW, effects.clone()),
+                Step::Operand(v) | Step::Conditional(v) => match self.pending_index(*v) {
+                    Some(at) => (at, self.pending[at].effects.clone()),
+                    None => (NOW, self.read_effects(*v)),
+                },
+            };
+            if at == NOW {
+                now.add(&effects);
+            } else {
+                if matches!(step, Step::Conditional(_)) && !effects.may_be_skipped() {
+                    return Err(self.pending[at].value);
+                }
+                // The parts before this one are evaluated before it.
+                if parts
+                    .iter()
+                    .any(|(other, e)| *other > at && e.conflicts_with(&effects))
+                {
+                    return Err(self.pending[at].value);
+                }
+                taken.push(at);
+            }
+            parts.push((at, effects));
+        }
+        taken.sort_unstable();
+        if let Place::Pending(flushed) = place {
+            now.add(flushed);
+        }
+
+        // The operation goes after each remaining value that something in it
+        // came after, and before each that something in it came before.
+        let mut index = 0;
+        let mut last_before = None;
+        let mut remaining = 0;
+        for (at, item) in self.pending.iter().enumerate() {
+            if taken.binary_search(&at).is_ok() {
+                continue;
+            }
+            remaining += 1;
+            let follows = now.conflicts_with(&item.flushed)
+                || taken
+                    .iter()
+                    .any(|&t| t > at && self.pending[t].effects.conflicts_with(&item.flushed));
+            if follows {
+                if matches!(place, Place::Statement) {
+                    return Err(item.value);
+                }
+                index = remaining;
+                last_before = Some(at);
+            }
+        }
+        let last_before = last_before.map_or(0, |at| at + 1);
+        for &t in &taken {
+            let precedes = self.pending[..last_before]
+                .iter()
+                .enumerate()
+                .skip(t + 1)
+                .any(|(at, item)| {
+                    taken.binary_search(&at).is_err()
+                        && self.pending[t].effects.conflicts_with(&item.flushed)
+                });
+            if precedes {
+                return Err(self.pending[t].value);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Take the operands of a statement.
+    fn run(&mut self, steps: &[Step], out: &mut Vec<Stmt>) -> std::vec::IntoIter<Expr> {
+        let taken = self.take(steps, Place::Statement, out);
+        let exprs: Vec<Expr> = taken.operands.into_iter().map(|(e, _)| e).collect();
+        exprs.into_iter()
+    }
+
+    /// Compute `value` by an operation: as a pending value if it is printed at
+    /// its use, else into its variable.
+    fn compute(
+        &mut self,
+        value: ValueId,
+        inst: Option<InstId>,
+        mut steps: Vec<Step>,
+        out: &mut Vec<Stmt>,
+        build: impl FnOnce(&mut Self, std::vec::IntoIter<Expr>) -> Expr,
+    ) {
+        if self.resolve.is_single_use(value) || self.operand_phis.contains(&value) {
+            let write = self.write_effects(value);
+            let taken = self.take(&steps, Place::Pending(write.clone()), out);
+            let exprs: Vec<Expr> = taken.operands.into_iter().map(|(e, _)| e).collect();
+            let expr = build(self, exprs.into_iter());
+            self.pending.insert(
+                taken.index,
+                Pending {
+                    value,
+                    inst,
+                    expr,
+                    flushed: write.and(&taken.effects),
+                    effects: taken.effects,
+                },
+            );
+        } else {
+            steps.push(Step::Does(self.write_effects(value)));
+            let operands = self.run(&steps, out);
+            let expr = build(self, operands);
+            self.bind(value, expr, out);
+        }
+    }
+
+    /// Put a value in its variable.
+    fn bind(&mut self, v: ValueId, expr: Expr, out: &mut Vec<Stmt>) {
+        // `...e` is no value: its elements are kept in an array, and each use
+        // spreads that.
+        let expr = match expr {
+            e @ Expr::Spread(_) => Expr::ArrayInit(vec![e]),
+            e => e,
+        };
+        let name = self.value_name(v);
+        if self.block_params.contains(&v) {
+            self.referenced_block_params.insert(v);
+        }
+        if self.block_params.contains(&v) || self.names.shared_names.contains(&name) {
+            // `collect_block_param_decls` declares it.
+            out.push(Stmt::Assign {
+                target: Expr::Var(name),
+                value: expr,
             });
-            return true;
+        } else {
+            out.push(Stmt::VarDecl {
+                name,
+                ty: None,
+                init: Some(expr),
+                mutable: false,
+            });
         }
-        false
     }
 
-    /// Build an expression for a value reference.
-    fn build_val(&mut self, v: ValueId) -> Expr {
-        // Constants — always inlined, not consumed.
+    /// A value that is not pending, as an expression.
+    fn read(&mut self, v: ValueId) -> Expr {
         if let Some(c) = self.resolve.constant_inlines.get(&v) {
             return Expr::Literal(c.clone());
         }
-
-        // Always-inline — rebuilt on every use.
-        if let Some(&inst_id) = self.always_inline_map.get(&v) {
-            let op = self.func.insts[inst_id].op.clone();
-            if let Some(expr) = self.build_expr_from_op(&op) {
-                return expr;
-            }
-        }
-
-        // Side-effecting inline — consumed once.
-        if let Some(expr) = self.side_effecting_inlines.remove(&v) {
-            return expr;
-        }
-
-        // Lazy inline — consumed once.
-        if let Some(inst_id) = self.pending_lazy.remove(&v) {
-            let op = self.func.insts[inst_id].op.clone();
-            if let Some(expr) = self.build_expr_from_op(&op) {
-                return expr;
-            }
-        }
-
-        // Track block-param references for declaration generation.
-        // Skip values that already have their own declaration emitted:
-        // - se_flush_declared: emitted by flush_side_effecting_inlines
-        // - or_inline_declared: emitted by emit_or_inline (count >= 2)
-        if !self.entry_params.contains(&v)
-            && !self.se_flush_declared.contains(&v)
-            && !self.or_inline_declared.contains(&v)
-        {
+        if self.block_params.contains(&v) {
             self.referenced_block_params.insert(v);
         }
-
-        Expr::Var(self.value_name(v))
+        let var = Expr::Var(self.value_name(v));
+        match self.op(v) {
+            Some(Op::GlobalRef(name)) => Expr::GlobalRef(name.clone()),
+            Some(Op::Spread(_)) => Expr::Spread(Box::new(var)),
+            _ => var,
+        }
     }
 
-    /// Build an Expr from an Op.
-    fn build_expr_from_op(&mut self, op: &Op) -> Option<Expr> {
-        Some(match op {
-            Op::Const(c) => Expr::Literal(c.clone()),
+    // -------------------------------------------------------------------
+    // Nested statement lists
+    // -------------------------------------------------------------------
 
-            Op::Load(ptr) => self.build_val(*ptr),
-            Op::GetField { object, field } => Expr::Field {
-                object: Box::new(self.build_val(*object)),
+    /// Take the pending values that are used in one of `bodies` out of the
+    /// list, for them to be pending at the start of that body.
+    ///
+    /// The bodies run after `cond` is evaluated. Whichever runs, runs at most
+    /// once, unless `repeated`.
+    fn sink(
+        &mut self,
+        cond: Option<ValueId>,
+        bodies: &[&Summary],
+        repeated: bool,
+        out: &mut Vec<Stmt>,
+    ) -> Vec<Vec<Pending>> {
+        let body_of = |v: ValueId| {
+            bodies
+                .iter()
+                .position(|body| Some(v) != cond && body.uses.contains(&v))
+        };
+        loop {
+            let late = self.pending.iter().enumerate().find_map(|(at, item)| {
+                let body = bodies[body_of(item.value)?];
+                let may_sink = if repeated {
+                    matches!(item.expr, Expr::Var(_) | Expr::Literal(_))
+                        && !item.effects.conflicts_with(&body.effects)
+                } else {
+                    item.effects.may_be_skipped()
+                };
+                if !may_sink {
+                    return Some(item.value);
+                }
+                self.pending
+                    .iter()
+                    .enumerate()
+                    .find_map(|(other_at, other)| {
+                        // `cond` is evaluated before the body, and after what
+                        // precedes it.
+                        let in_order = body_of(other.value).is_some()
+                            || (Some(other.value) == cond && other_at < at);
+                        if in_order || !other.flushed.conflicts_with(&item.effects) {
+                            return None;
+                        }
+                        Some(self.pending[at.min(other_at)].value)
+                    })
+            });
+            match late {
+                Some(v) => self.flush(v, out),
+                None => break,
+            }
+        }
+        let mut sunk: Vec<Vec<Pending>> = bodies.iter().map(|_| Vec::new()).collect();
+        for item in std::mem::take(&mut self.pending) {
+            match body_of(item.value) {
+                Some(body) => sunk[body].push(item),
+                None => self.pending.push(item),
+            }
+        }
+        sunk
+    }
+
+    /// Emit a nested statement list that starts with `pending`.
+    fn nested<T>(
+        &mut self,
+        pending: Vec<Pending>,
+        emit: impl FnOnce(&mut Self, &mut Vec<Stmt>) -> T,
+    ) -> (Vec<Stmt>, T) {
+        let outer = std::mem::replace(&mut self.pending, pending);
+        let mut body = Vec::new();
+        let result = emit(self, &mut body);
+        self.flush_rest(&mut body);
+        self.pending = outer;
+        (body, result)
+    }
+
+    /// End a statement list. What is still pending has its use in code that is
+    /// never reached.
+    fn flush_rest(&mut self, out: &mut Vec<Stmt>) {
+        while let Some(last) = self.pending.last() {
+            if last.effects.may_be_skipped() {
+                self.pending.pop();
+            } else {
+                self.flush(last.value, out);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Expressions
+    // -------------------------------------------------------------------
+
+    /// The expression for `op`, from those for its operands.
+    fn build(&mut self, op: &Op, mut operands: std::vec::IntoIter<Expr>) -> Expr {
+        // `steps` gives one expression for each of `value_operands(op)`.
+        let mut next = || Box::new(operands.next().expect("an operand of the operation"));
+        match op {
+            Op::Const(c) => Expr::Literal(c.clone()),
+            Op::Load(_) => *next(),
+            Op::GetField { field, .. } => Expr::Field {
+                object: next(),
                 field: field.clone(),
             },
-            Op::GetIndex { collection, index } => {
-                if self.refuse_map_index(*collection) {
-                    Expr::Var(self.value_name(*collection))
-                } else if let Some(Constant::String(s)) = self.resolve.constant_inlines.get(index) {
-                    if is_js_ident(s) {
-                        let field = s.clone();
-                        Expr::Field {
-                            object: Box::new(self.build_val(*collection)),
-                            field,
-                        }
-                    } else {
-                        Expr::Index {
-                            collection: Box::new(self.build_val(*collection)),
-                            index: Box::new(self.build_val(*index)),
-                        }
-                    }
-                } else {
-                    let coll_expr = self.build_val(*collection);
-                    let idx_expr = self.build_val(*index);
-                    // A numeric-typed collection cannot be indexed; the source
-                    // program is ill-typed here and lowering refuses it.
-                    if let Some(ty @ (Type::Int(_) | Type::UInt(_) | Type::Float(_))) =
-                        self.func.value_types.get(*collection)
-                    {
-                        let ty = ty.clone();
-                        self.fail(CoreError::UnsupportedLowering {
-                            function: self.func.name.clone(),
-                            message: format!("index access on numeric collection of type {ty:?}"),
-                        });
-                    }
-                    Expr::Index {
-                        collection: Box::new(coll_expr),
-                        index: Box::new(idx_expr),
-                    }
-                }
+            Op::GetIndex { collection, .. } => {
+                let (object, index) = (*next(), *next());
+                self.element(*collection, object, index)
             }
-
-            Op::Call {
-                func: callee_fid,
-                args,
-            } => {
-                // Resolve the FuncId to its canonical name via the config's func_names map.
+            Op::Call { func, .. } => {
                 // A callee with no name cannot be emitted and is refused.
-                let fname = match self.config.func_names.get(callee_fid).cloned() {
-                    Some(name) => name,
+                let name = match self.config.func_names.get(func) {
+                    Some(name) => name.clone(),
                     None => {
-                        let function = self.func.name.clone();
                         self.fail(CoreError::UnresolvedBuiltin {
-                            function,
-                            name: format!("{callee_fid:?}"),
+                            function: self.func.name.clone(),
+                            name: format!("{func:?}"),
                         });
                         String::new()
                     }
                 };
-                let fname = fname.as_str();
-                // Typed arithmetic / logic builtins are emitted as native
-                // target-language operators rather than function calls.
-                // Recognised by membership in `pure_fids` (the set of core
-                // builtin FuncIds registered by `register_core_builtins`).
-                if self.config.pure_fids.contains(callee_fid) {
-                    self.build_builtin_expr(fname, args)
-                } else {
-                    Expr::Call {
-                        func: fname.to_string(),
-                        args: args.iter().map(|a| self.build_val(*a)).collect(),
-                    }
+                // Short-circuit boolean ops and select are control flow, not
+                // arithmetic: they have their own expressions.
+                match self.core_builtin(*func) {
+                    Some("and_bool") => Expr::LogicalAnd {
+                        lhs: next(),
+                        rhs: next(),
+                    },
+                    Some("or_bool") => Expr::LogicalOr {
+                        lhs: next(),
+                        rhs: next(),
+                    },
+                    Some("select") => Expr::Ternary {
+                        cond: next(),
+                        then_val: next(),
+                        else_val: next(),
+                    },
+                    _ => Expr::Call {
+                        func: name,
+                        args: operands.collect(),
+                    },
                 }
             }
-            Op::CallIndirect { callee, args } => {
-                let callee_expr = self.build_val(*callee);
-                Expr::CallIndirect {
-                    callee: Box::new(callee_expr),
-                    args: args.iter().map(|a| self.build_val(*a)).collect(),
-                }
-            }
-            Op::SystemCall {
-                system,
-                method,
-                args,
-            } => Expr::SystemCall {
+            Op::CallIndirect { .. } => Expr::CallIndirect {
+                callee: next(),
+                args: operands.collect(),
+            },
+            Op::SystemCall { system, method, .. } => Expr::SystemCall {
                 system: system.clone(),
                 method: method.clone(),
-                args: args.iter().map(|a| self.build_val(*a)).collect(),
+                args: operands.collect(),
             },
-
-            Op::MethodCall {
-                receiver,
-                method,
-                args,
-            } => Expr::MethodCall {
-                receiver: Box::new(self.build_val(*receiver)),
+            Op::MethodCall { method, .. } => Expr::MethodCall {
+                receiver: next(),
                 method: method.clone(),
-                args: args.iter().map(|a| self.build_val(*a)).collect(),
+                args: operands.collect(),
             },
-
             Op::Cast(v, ty, kind) => {
-                // Every value a function uses has a recorded type (the builder
-                // records one when it creates the value).
-                let from = &self.func.value_types[*v];
+                let from = self.type_of(*v);
                 if from == ty {
-                    self.build_val(*v)
+                    *next()
                 } else {
-                    let from = from.clone();
                     Expr::Cast {
-                        expr: Box::new(self.build_val(*v)),
-                        from,
+                        expr: next(),
+                        from: from.clone(),
                         ty: ty.clone(),
                         kind: *kind,
                     }
                 }
             }
-            Op::TypeCheck(v, ty) => Expr::TypeCheck {
-                expr: Box::new(self.build_val(*v)),
+            Op::TypeCheck(_, ty) => Expr::TypeCheck {
+                expr: next(),
                 ty: ty.clone(),
             },
-
             Op::StructInit { name, fields } => Expr::StructInit {
                 name: name.clone(),
                 fields: fields
                     .iter()
-                    .map(|(n, v)| (n.clone(), self.build_val(*v)))
+                    .map(|(name, _)| name.clone())
+                    .zip(operands)
                     .collect(),
             },
-            Op::ArrayInit(elems) => {
-                Expr::ArrayInit(elems.iter().map(|v| self.build_val(*v)).collect())
-            }
-            Op::TupleInit(elems) => {
-                Expr::TupleInit(elems.iter().map(|v| self.build_val(*v)).collect())
-            }
-
-            Op::Yield(v) => Expr::Yield(v.map(|yv| Box::new(self.build_val(yv)))),
-            Op::CoroutineCreate { func: fname, args } => Expr::CoroutineCreate {
-                func: fname.clone(),
-                args: args.iter().map(|a| self.build_val(*a)).collect(),
-            },
-            Op::CoroutineResume(v) => Expr::CoroutineResume(Box::new(self.build_val(*v))),
-
-            Op::MakeClosure { func, captures } => Expr::MakeClosure {
+            Op::ArrayInit(_) => Expr::ArrayInit(operands.collect()),
+            Op::TupleInit(_) => Expr::TupleInit(operands.collect()),
+            Op::Yield(_) => Expr::Yield(operands.next().map(Box::new)),
+            Op::CoroutineCreate { func, .. } => Expr::CoroutineCreate {
                 func: func.clone(),
-                captures: captures.iter().map(|&c| self.build_val(c)).collect(),
+                args: operands.collect(),
             },
-
+            Op::CoroutineResume(_) => Expr::CoroutineResume(next()),
+            Op::MakeClosure { func, .. } => Expr::MakeClosure {
+                func: func.clone(),
+                captures: operands.collect(),
+            },
             Op::GlobalRef(name) => Expr::GlobalRef(name.clone()),
-            Op::Spread(v) => Expr::Spread(Box::new(self.build_val(*v))),
+            Op::Spread(_) => Expr::Spread(next()),
             Op::Alloc(_) | Op::Store { .. } | Op::SetField { .. } | Op::SetIndex { .. } => {
-                return None
+                unreachable!("{op:?} is a statement")
             }
-        })
+        }
     }
 
-    /// Map a core builtin name to a target-language expression.
-    ///
-    /// The `op_name` argument is the full builtin name (e.g. `"add_f64"`
-    /// or `"not_bool"`).  Every match arm uses the full op name including the
-    /// type suffix — no suffix stripping.  Binary ops take exactly 2 args;
-    /// unary ops take 1.
-    ///
-    fn build_builtin_expr(&mut self, op_name: &str, args: &[ValueId]) -> Expr {
-        // Short-circuit boolean ops and select are control flow, not arithmetic — emit
-        // as dedicated AST variants rather than opaque builtin calls.
-        match op_name {
-            "and_bool" => {
-                return Expr::LogicalAnd {
-                    lhs: Box::new(self.build_val(args[0])),
-                    rhs: Box::new(self.build_val(args[1])),
-                };
-            }
-            "or_bool" => {
-                return Expr::LogicalOr {
-                    lhs: Box::new(self.build_val(args[0])),
-                    rhs: Box::new(self.build_val(args[1])),
-                };
-            }
-            "select" => {
-                return Expr::Ternary {
-                    cond: Box::new(self.build_val(args[0])),
-                    then_val: Box::new(self.build_val(args[1])),
-                    else_val: Box::new(self.build_val(args[2])),
-                };
+    /// `object[index]`, or `object.index` for a constant that is a name.
+    fn element(&mut self, collection: ValueId, object: Expr, index: Expr) -> Expr {
+        match self.type_of(collection) {
+            // The target representation of a map is a backend decision core
+            // cannot make.
+            Type::Map(_, _) => self.refuse("index access on a map-typed collection"),
+            // The source program is ill-typed here.
+            ty @ (Type::Int(_) | Type::UInt(_) | Type::Float(_)) => {
+                self.refuse(format!("index access on numeric collection of type {ty:?}"));
             }
             _ => {}
         }
-
-        let effective_name = op_name;
-
-        Expr::Call {
-            func: effective_name.to_string(),
-            args: args.iter().map(|&a| self.build_val(a)).collect(),
+        let object = Box::new(object);
+        match index {
+            Expr::Literal(Constant::String(field)) if is_js_ident(&field) => {
+                Expr::Field { object, field }
+            }
+            index => Expr::Index {
+                collection: object,
+                index: Box::new(index),
+            },
         }
     }
 
-    /// Build a condition expression. A void-typed condition is ill-typed
-    /// and refused.
-    fn build_bool_cond(&mut self, cond: ValueId) -> Expr {
-        let expr = self.build_val(cond);
-        if matches!(self.func.value_types[cond], Type::Void) {
-            let function = self.func.name.clone();
-            self.fail(CoreError::UnsupportedLowering {
-                function,
-                message: "void-typed value used as a condition".into(),
-            });
-        }
-        expr
-    }
-
-    fn negate_cond(&mut self, cond: ValueId) -> Expr {
-        if let Some(&inst_id) = self.pending_lazy.get(&cond) {
-            // `cmp_*(a, b)` — flip to the inverse comparison builtin.
-            if let Op::Call { func: fid, args } = &self.func.insts[inst_id].op {
-                let fname = self
-                    .config
-                    .func_names
-                    .get(fid)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let inv = match fname {
-                    "cmp_eq" => Some("cmp_ne"),
-                    "cmp_ne" => Some("cmp_eq"),
-                    "cmp_lt" => Some("cmp_ge"),
-                    "cmp_ge" => Some("cmp_lt"),
-                    "cmp_gt" => Some("cmp_le"),
-                    "cmp_le" => Some("cmp_gt"),
-                    _ => None,
-                };
-                // Flipping an ordered comparison is only equivalent to `!` for
-                // totally ordered operands (not NaN/undefined).
-                let exact = |a: ValueId, b: ValueId| {
-                    crate::ir::inst::CmpKind::from_builtin_name(fname).is_some_and(|k| {
-                        k.inverse_is_exact(&self.func.value_types[a], &self.func.value_types[b])
+    /// The opposite of `cond`, which `inst` computes if it was pending.
+    fn negate(&self, cond: Expr, inst: Option<InstId>) -> Expr {
+        let builtin = match inst.map(|id| &self.func.insts[id].op) {
+            Some(Op::Call { func, args }) => self.core_builtin(*func).map(|name| (name, args)),
+            _ => None,
+        };
+        match (builtin, cond) {
+            // `not_bool(x)` is boolean NOT — unwrap the inner value instead of
+            // double-negating.
+            (Some(("not_bool", _)), Expr::Call { mut args, .. }) if args.len() == 1 => {
+                args.remove(0)
+            }
+            // `cmp_*(a, b)` — flip to the inverse comparison builtin. Flipping
+            // an ordered comparison is only equivalent to `!` for totally
+            // ordered operands (not NaN/undefined).
+            (Some((name, operands)), Expr::Call { func, args }) => {
+                let inverse = CmpKind::from_builtin_name(name)
+                    .filter(|kind| {
+                        kind.inverse_is_exact(self.type_of(operands[0]), self.type_of(operands[1]))
                     })
-                };
-                if let (Some(inv_name), [a, b]) = (inv, args.as_slice()) {
-                    let a = *a;
-                    let b = *b;
-                    if !exact(a, b) {
-                        return Expr::Not(Box::new(self.build_val(cond)));
-                    }
-                    self.pending_lazy.remove(&cond);
-                    return Expr::Call {
-                        func: inv_name.to_string(),
-                        args: vec![self.build_val(a), self.build_val(b)],
-                    };
+                    .map(|kind| kind.inverse().builtin_name().to_string());
+                match inverse {
+                    Some(func) => Expr::Call { func, args },
+                    None => Expr::Not(Box::new(Expr::Call { func, args })),
                 }
             }
-            // `not_bool(x)` is boolean NOT — unwrap the inner value
-            // instead of double-negating.
-            if let Op::Call { func: fid, args } = &self.func.insts[inst_id].op {
-                let fname = self
-                    .config
-                    .func_names
-                    .get(fid)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                if fname == "not_bool" && args.len() == 1 {
-                    let inner = args[0];
-                    self.pending_lazy.remove(&cond);
-                    return self.build_val(inner);
-                }
-            }
-        }
-        Expr::Not(Box::new(self.build_val(cond)))
-    }
-
-    /// Whether `inst_id` is a core `and_bool`/`or_bool`/`select` call whose
-    /// conditionally-evaluated operands (the right operand; both select arms)
-    /// would build a pending side-effecting inline.
-    fn conditional_operands_reach_se_inline(&self, inst_id: InstId) -> bool {
-        let Op::Call { func: fid, args } = &self.func.insts[inst_id].op else {
-            return false;
-        };
-        if !self.config.pure_fids.contains(fid) {
-            return false;
-        }
-        let conditional: &[ValueId] = match self.config.func_names.get(fid).map(|s| s.as_str()) {
-            Some("and_bool" | "or_bool") if args.len() == 2 => &args[1..],
-            Some("select") if args.len() == 3 => &args[1..],
-            _ => return false,
-        };
-        conditional.iter().any(|&v| self.reaches_se_inline(v))
-    }
-
-    /// Whether building `v` would consume a pending side-effecting inline,
-    /// directly or through deferred (lazy / always-inline) operands.
-    fn reaches_se_inline(&self, v: ValueId) -> bool {
-        if self.side_effecting_inlines.contains_key(&v) {
-            return true;
-        }
-        let deferred = self
-            .pending_lazy
-            .get(&v)
-            .or_else(|| self.always_inline_map.get(&v));
-        match deferred {
-            Some(&inst_id) => value_operands(&self.func.insts[inst_id].op)
-                .into_iter()
-                .any(|o| self.reaches_se_inline(o)),
-            None => false,
+            (_, cond) => Expr::Not(Box::new(cond)),
         }
     }
 
-    /// Flush all pending side-effecting inline expressions as statements.
-    fn flush_side_effecting_inlines(&mut self, stmts: &mut Vec<Stmt>) {
-        let mut to_flush: Vec<_> = self.side_effecting_inlines.drain().collect();
-        to_flush.sort_by_key(|(v, _)| v.index());
-        for (v, expr) in to_flush {
-            self.se_flush_declared.insert(v);
-            let name = self.value_name(v);
-            if self.all_block_params.contains(&v) {
-                // True block param: ensure collect_block_param_decls emits
-                // `let name;` by inserting into referenced_block_params now,
-                // then emit Assign (not VarDecl) to avoid a duplicate decl if
-                // the phi is also assigned in a branch that runs later (which
-                // would also insert into referenced_block_params there).
-                self.referenced_block_params.insert(v);
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else if self.shared_names.contains(&name) {
-                // Shared name: a `let name;` will come from collect_block_param_decls
-                // (via the shared_names loop). Emit Assign only.
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else {
-                // Non-block-param with no pre-existing declaration (e.g. a
-                // side-effecting value that fell through build_val during an
-                // emit_logical_and/or rhs_body). Emit a self-contained VarDecl.
-                stmts.push(Stmt::VarDecl {
-                    name,
-                    ty: None,
-                    init: Some(expr),
-                    mutable: false,
-                });
-            }
-        }
-    }
+    // -------------------------------------------------------------------
+    // Declarations
+    // -------------------------------------------------------------------
 
-    /// Flush deferred memory-read lazy inlines into real statements.
-    fn flush_pending_reads(&mut self, stmts: &mut Vec<Stmt>) {
-        let mut to_flush: Vec<(ValueId, InstId)> = self
-            .pending_lazy
-            .iter()
-            .filter(|(&v, &iid)| {
-                !self.flush_protected.contains(&v)
-                    && matches!(
-                        self.func.insts[iid].op,
-                        Op::GetField { .. } | Op::GetIndex { .. } | Op::Load(..)
-                    )
-            })
-            .map(|(&v, &iid)| (v, iid))
-            .collect();
-        // Sort by ValueId for deterministic flush order.
-        to_flush.sort_by_key(|(v, _)| v.index());
-
-        // Build map: unnamed flush value -> named Cast consumer in pending_lazy.
-        // When a GetField is flushed but its only consumer is a named Cast (e.g.
-        // Mem2Reg named the Cast from an alloc's stored value), absorb the Cast
-        // into the flush so the materialized variable gets the source-level name.
-        let named_consumers: HashMap<ValueId, (ValueId, InstId)> = self
-            .pending_lazy
-            .iter()
-            .filter_map(|(&w, &wiid)| {
-                if !self.value_names.contains_key(&w) {
-                    return None;
-                }
-                match &self.func.insts[wiid].op {
-                    Op::Cast(src, ..) => Some((*src, (w, wiid))),
-                    _ => None,
-                }
-            })
-            .collect();
-
-        for (v, iid) in to_flush {
-            if !self.pending_lazy.contains_key(&v) {
-                continue;
-            }
-
-            // If this value has no name but has a named Cast consumer in
-            // pending_lazy, materialize the consumer instead.  build_expr_from_op
-            // on the Cast will call build_val(v) which consumes v from pending_lazy.
-            if !self.value_names.contains_key(&v) {
-                if let Some(&(consumer_v, _)) = named_consumers.get(&v) {
-                    if let Some(consumer_iid) = self.pending_lazy.remove(&consumer_v) {
-                        let op = self.func.insts[consumer_iid].op.clone();
-                        if let Some(expr) = self.build_expr_from_op(&op) {
-                            let name = self.value_name(consumer_v);
-                            if self.shared_names.contains(&name) {
-                                stmts.push(Stmt::Assign {
-                                    target: Expr::Var(name),
-                                    value: expr,
-                                });
-                            } else {
-                                stmts.push(Stmt::VarDecl {
-                                    name,
-                                    ty: None,
-                                    init: Some(expr),
-                                    mutable: false,
-                                });
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            // Normal flush: remove from pending and materialize.
-            if self.pending_lazy.remove(&v).is_none() {
-                continue;
-            }
-            let op = self.func.insts[iid].op.clone();
-            if let Some(expr) = self.build_expr_from_op(&op) {
-                let name = self.value_name(v);
-                if self.shared_names.contains(&name) {
-                    stmts.push(Stmt::Assign {
-                        target: Expr::Var(name),
-                        value: expr,
-                    });
-                } else {
-                    stmts.push(Stmt::VarDecl {
-                        name,
-                        ty: None,
-                        init: Some(expr),
-                        mutable: false,
-                    });
-                }
-            }
-        }
-    }
-
-    /// Either inline a single-use expression or emit it as a statement.
-    fn emit_or_inline(&mut self, v: ValueId, expr: Expr, stmts: &mut Vec<Stmt>) {
-        let count = self.use_count(v);
-        if count == 1 {
-            self.side_effecting_inlines.insert(v, expr);
-        } else if count == 0 {
-            stmts.push(Stmt::Expr(expr));
-        } else {
-            // count >= 2: materialize into a named variable.
-            let name = self.value_name(v);
-            if self.all_block_params.contains(&v) {
-                // Actual block params used across scope boundaries: hoist a `let`
-                // declaration to function scope and emit an Assign here.
-                // Do NOT add to or_inline_declared — build_val must still be
-                // able to insert into referenced_block_params on later uses.
-                self.referenced_block_params.insert(v);
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else {
-                self.or_inline_declared.insert(v);
-                if self.shared_names.contains(&name) {
-                    // A hoisted `let name;` exists — emit Assign only.
-                    stmts.push(Stmt::Assign {
-                        target: Expr::Var(name),
-                        value: expr,
-                    });
-                } else {
-                    stmts.push(Stmt::VarDecl {
-                        name,
-                        ty: None,
-                        init: Some(expr),
-                        mutable: false,
-                    });
-                }
-            }
-        }
-    }
-
-    /// Collect block-param declarations for non-entry blocks, plus any
-    /// shared names that lack a block-param declaration (from Cast
-    /// name propagation).
+    /// Declarations of the variables that are assigned where their values are
+    /// computed: the block parameters that were referenced and the shared
+    /// names.
     pub(super) fn collect_block_param_decls(&self) -> Vec<Stmt> {
         let mut decls = Vec::new();
-        let mut declared = HashSet::new();
-        for p in &self.func.blocks[self.func.entry].params {
-            declared.insert(self.value_name(p.value));
-        }
+        let mut declared: HashSet<String> = self
+            .entry_params
+            .iter()
+            .map(|&v| self.value_name(v))
+            .collect();
+        let mut declare = |name: String, ty: &Type| {
+            if declared.insert(name.clone()) {
+                decls.push(Stmt::VarDecl {
+                    name,
+                    ty: Some(ty.clone()),
+                    init: None,
+                    mutable: true,
+                });
+            }
+        };
         for (block_id, block) in self.func.blocks.iter() {
             if block_id == self.func.entry {
                 continue;
             }
             for param in &block.params {
-                let name = self.value_name(param.value);
-                if self.referenced_block_params.contains(&param.value)
-                    && declared.insert(name.clone())
-                {
-                    // Shared names have one type (see EmitCtx::new); other
-                    // names use the param's own type.
-                    let ty = self
-                        .coalesced_decl_types
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(|| self.func.value_types[param.value].clone());
-                    decls.push(Stmt::VarDecl {
-                        name,
-                        ty: Some(ty),
-                        init: None,
-                        mutable: true,
-                    });
+                if self.referenced_block_params.contains(&param.value) {
+                    declare(self.value_name(param.value), self.type_of(param.value));
                 }
             }
         }
-        // Shared names without a block-param declaration need an uninit let.
-        // This happens when Cast name propagation creates duplicate names
-        // for a Cast result and its source — both emit Assign, but neither
-        // generates a VarDecl.
-        // Sort for deterministic declaration order.
-        let mut sorted_shared: Vec<_> = self.shared_names.iter().collect();
-        sorted_shared.sort();
-        for name in sorted_shared {
-            if declared.insert(name.clone()) {
-                // Use coalesced_decl_types if available, else
-                // cross_scope_hoisted_types for closure-lifted variables, else
-                // no annotation.
-                let ty = self
-                    .coalesced_decl_types
-                    .get(name)
-                    .cloned()
-                    .or_else(|| self.cross_scope_hoisted_types.get(name).cloned());
-                decls.push(Stmt::VarDecl {
-                    name: name.clone(),
-                    ty,
-                    init: None,
-                    mutable: true,
-                });
-            }
+        let mut shared: Vec<_> = self.names.shared_types.iter().collect();
+        shared.sort_by_key(|(name, _)| *name);
+        for (name, ty) in shared {
+            declare(name.clone(), ty);
         }
         decls
     }
@@ -1078,70 +972,48 @@ impl<'a> EmitCtx<'a> {
     // Statement emission
     // -------------------------------------------------------------------
 
+    /// Emit the body of the function.
     pub(super) fn emit_stmts(&mut self, stmts: &[LinearStmt]) -> Vec<Stmt> {
-        let mut out = Vec::new();
-        self.emit_stmts_into(stmts, &mut out);
-        out
+        self.nested(Vec::new(), |ctx, out| ctx.emit_stmts_into(stmts, out))
+            .0
     }
 
     fn emit_stmts_into(&mut self, stmts: &[LinearStmt], out: &mut Vec<Stmt>) {
-        let mut i = 0;
-        while i < stmts.len() {
-            if matches!(stmts[i], LinearStmt::Assign { .. }) {
-                // The assignments of one branch edge are a parallel copy.
-                let start = i;
-                while i < stmts.len() && matches!(stmts[i], LinearStmt::Assign { .. }) {
-                    i += 1;
-                }
-                self.emit_assign_group(&stmts[start..i], out);
-            } else {
-                self.emit_one(&stmts[i], out);
-                i += 1;
-            }
+        for stmt in stmts {
+            self.emit_one(stmt, out);
         }
     }
 
-    /// Emit statements in a nested scope, protecting current pending reads
-    /// from being flushed by memory writes inside the body.
-    fn emit_stmts_protected(&mut self, stmts: &[LinearStmt]) -> Vec<Stmt> {
-        let newly_protected: Vec<ValueId> = self
-            .pending_lazy
-            .keys()
-            .filter(|v| !self.flush_protected.contains(v))
-            .copied()
-            .collect();
-        self.flush_protected.extend(newly_protected.iter().copied());
-        let result = self.emit_stmts(stmts);
-        for v in &newly_protected {
-            self.flush_protected.remove(v);
-        }
-        result
-    }
-
-    fn emit_one(&mut self, stmt: &LinearStmt, stmts: &mut Vec<Stmt>) {
+    fn emit_one(&mut self, stmt: &LinearStmt, out: &mut Vec<Stmt>) {
         match stmt {
-            LinearStmt::Def { result, inst_id } => self.emit_def(*result, *inst_id, stmts),
-            LinearStmt::Effect { inst_id } => self.emit_effect(*inst_id, stmts),
-            LinearStmt::Assign { .. } => self.emit_assign_group(std::slice::from_ref(stmt), stmts),
+            LinearStmt::Def { result, inst_id } => self.emit_def(*result, *inst_id, out),
+            LinearStmt::Effect { inst_id } => self.emit_effect(*inst_id, out),
+            LinearStmt::Assign { copies } => self.emit_copies(copies, out),
             LinearStmt::Return { value } => {
-                stmts.push(Stmt::Return(value.map(|v| self.build_val(v))));
+                let steps: Vec<Step> = value
+                    .iter()
+                    .map(|&v| Step::Operand(v))
+                    .chain([Step::Does(Effects::exits())])
+                    .collect();
+                let value = self.run(&steps, out).next();
+                out.push(Stmt::Return(value));
             }
-            LinearStmt::Break => stmts.push(Stmt::Break),
-            LinearStmt::Continue => stmts.push(Stmt::Continue),
+            LinearStmt::Break => self.emit_exit(Stmt::Break, out),
+            LinearStmt::Continue => self.emit_exit(Stmt::Continue, out),
             LinearStmt::LabeledBreak { depth } => {
-                stmts.push(Stmt::LabeledBreak { depth: *depth });
+                self.emit_exit(Stmt::LabeledBreak { depth: *depth }, out);
             }
             LinearStmt::If {
                 cond,
                 then_body,
                 else_body,
-            } => self.emit_if(*cond, then_body, else_body, stmts),
+            } => self.emit_if(*cond, then_body, else_body, out),
             LinearStmt::While {
                 header,
                 cond,
                 cond_negated,
                 body,
-            } => self.emit_while(header, *cond, *cond_negated, body, stmts),
+            } => self.emit_while(header, *cond, *cond_negated, body, &[], out),
             LinearStmt::For {
                 init,
                 header,
@@ -1149,289 +1021,182 @@ impl<'a> EmitCtx<'a> {
                 cond_negated,
                 update,
                 body,
-            } => self.emit_for(init, header, *cond, *cond_negated, update, body, stmts),
+            } => {
+                self.emit_stmts_into(init, out);
+                self.emit_while(header, *cond, *cond_negated, body, update, out);
+            }
             LinearStmt::Loop { body } => {
-                let body_stmts = self.emit_stmts_protected(body);
-                stmts.push(Stmt::Loop { body: body_stmts });
+                let mut summary = self.summarize(body);
+                summary.effects.add(&Effects::exits());
+                let sunk = self.sink(None, &[&summary], true, out).remove(0);
+                self.run(&[Step::Does(summary.effects)], out);
+                let (body, ()) = self.nested(sunk, |ctx, out| ctx.emit_stmts_into(body, out));
+                out.push(Stmt::Loop { body });
             }
             LinearStmt::LogicalOr {
                 cond,
                 phi,
                 rhs_body,
                 rhs,
-            } => self.emit_logical_or(*cond, *phi, rhs_body, *rhs, stmts),
+            } => self.emit_logical(true, *cond, *phi, rhs_body, *rhs, out),
             LinearStmt::LogicalAnd {
                 cond,
                 phi,
                 rhs_body,
                 rhs,
-            } => self.emit_logical_and(*cond, *phi, rhs_body, *rhs, stmts),
+            } => self.emit_logical(false, *cond, *phi, rhs_body, *rhs, out),
             LinearStmt::Switch {
                 value,
                 cases,
                 default_body,
             } => {
-                // Flush pending SE inlines before entering switch cases.
-                // A SE inline flushed inside a case body is only in scope for
-                // that case — uses in other cases would be undeclared (TS2304).
-                // Same pattern as emit_if.
-                self.flush_side_effecting_inlines(stmts);
-                let val = self.build_val(*value);
-                let mut case_stmts = Vec::new();
-                for (constant, body) in cases {
-                    let emitted = self.emit_stmts_protected(body);
-                    case_stmts.push((constant.clone(), emitted));
-                }
-                let default_stmts = self.emit_stmts_protected(default_body);
-                stmts.push(Stmt::Switch {
-                    value: val,
-                    cases: case_stmts,
-                    default_body: default_stmts,
+                let bodies: Vec<&[LinearStmt]> = cases
+                    .iter()
+                    .map(|(_, body)| body.as_slice())
+                    .chain([default_body.as_slice()])
+                    .collect();
+                let (value, _, mut emitted) = self.emit_branches(*value, &bodies, out);
+                let default_body = emitted.pop().unwrap_or_default();
+                out.push(Stmt::Switch {
+                    value,
+                    cases: cases.iter().map(|(c, _)| c.clone()).zip(emitted).collect(),
+                    default_body,
                 });
             }
         }
     }
 
-    fn emit_def(&mut self, result: ValueId, inst_id: InstId, stmts: &mut Vec<Stmt>) {
-        // `and_bool`/`or_bool`/`select` are lowered to `&&`/`||`/`?:`, which
-        // evaluate some operands conditionally, while the IR call evaluated
-        // all of them. If such an operand would pull in a pending
-        // side-effecting inline, materialize the pending inlines first so
-        // the side effect keeps running unconditionally, in order.
-        if self.conditional_operands_reach_se_inline(inst_id) {
-            self.flush_side_effecting_inlines(stmts);
+    fn emit_exit(&mut self, exit: Stmt, out: &mut Vec<Stmt>) {
+        self.run(&[Step::Does(Effects::exits())], out);
+        out.push(exit);
+    }
+
+    fn emit_def(&mut self, result: ValueId, inst_id: InstId, out: &mut Vec<Stmt>) {
+        if self.is_atom(result) || self.is_dead(result, inst_id) {
+            return;
         }
         let op = &self.func.insts[inst_id].op;
-
-        // Phase 2 classified — defer or skip.
-        if self.resolve.constant_inlines.contains_key(&result) {
-            return;
-        }
-        if self.resolve.always_inlines.contains(&result) {
-            self.always_inline_map.insert(result, inst_id);
-            return;
-        }
-        if self.resolve.lazy_inlines.contains(&result)
-            && !self.resolve.cross_scope_defs.contains(&result)
-        {
-            // If any operand is a pending SE inline, eagerly build the
-            // expression and store as SE inline. This chains pure wrappers
-            // (e.g. Cast) into their SE operand (e.g. Call) so the flush
-            // materializes the combined expression with the correct name.
-            let has_se_operand = value_operands(op)
-                .iter()
-                .any(|v| self.side_effecting_inlines.contains_key(v));
-            if has_se_operand {
-                let op_clone = op.clone();
-                if let Some(expr) = self.build_expr_from_op(&op_clone) {
-                    self.side_effecting_inlines.insert(result, expr);
-                    return;
-                }
-            }
-            self.pending_lazy.insert(result, inst_id);
-            return;
-        }
-
-        let count = self.use_count(result);
-
-        // Dead pure.
-        if count == 0 && is_deferrable(op, &self.config.pure_fids) {
-            return;
-        }
 
         // Alloc -> VarDecl.
         if let Op::Alloc(ty) = op {
-            let alloc_ty = ty.clone();
-            let alloc_init_v = self.resolve.alloc_inits.get(&result).copied();
-            let init = alloc_init_v.map(|iv| self.build_val(iv));
-            if let Some(init_v) = alloc_init_v {
-                let init_ty = self.func.value_types[init_v].clone();
-                if !types_coalesce_compatible(&alloc_ty, &init_ty) {
-                    let function = self.func.name.clone();
-                    self.fail(CoreError::UnsupportedLowering {
-                        function,
-                        message: format!(
-                            "alloc of type {alloc_ty:?} initialised with value of type {init_ty:?}"
-                        ),
-                    });
+            let init = self.resolve.alloc_inits.get(&result).copied();
+            let steps: Vec<Step> = init
+                .iter()
+                .map(|&v| Step::Operand(v))
+                .chain([Step::Does(self.write_effects(result))])
+                .collect();
+            let value = self.run(&steps, out).next();
+            if let Some(init) = init {
+                let init_ty = self.type_of(init);
+                if !types_coalesce_compatible(ty, init_ty) {
+                    self.refuse(format!(
+                        "alloc of type {ty:?} initialised with value of type {init_ty:?}"
+                    ));
                 }
             }
-            let ty_ann = Some(alloc_ty);
-            stmts.push(Stmt::VarDecl {
-                name: self.value_name(result),
-                ty: ty_ann,
-                init,
-                mutable: true,
-            });
+            let name = self.value_name(result);
+            if !self.names.shared_names.contains(&name) {
+                out.push(Stmt::VarDecl {
+                    name,
+                    ty: Some(ty.clone()),
+                    init: value,
+                    mutable: true,
+                });
+            } else if let Some(value) = value {
+                out.push(Stmt::Assign {
+                    target: Expr::Var(name),
+                    value,
+                });
+            }
             return;
         }
 
-        // Build expression.
-        let op_clone = op.clone();
-        let expr = self
-            .build_expr_from_op(&op_clone)
-            .unwrap_or_else(|| Expr::Var(self.value_name(result)));
-        let side_effecting = is_side_effecting_op(&op_clone);
-
-        if count == 0 && side_effecting {
-            stmts.push(Stmt::Expr(expr));
-        } else if count == 1 && side_effecting {
-            if self.resolve.cross_scope_defs.contains(&result) {
-                // Value defined in a nested scope (e.g. an if-branch body)
-                // but used in an outer scope (e.g. a sibling while loop).
-                // The SE-inline flush would declare it inside the branch,
-                // putting the name out of scope at the use site.  Instead,
-                // treat it as a shared name: emit an Assign here and let
-                // collect_block_param_decls hoist `let name!` to function
-                // scope.
-                let name = self.value_name(result);
-                self.shared_names.insert(name.clone());
-                // Record the type so collect_block_param_decls can emit
-                // `let name!: ty;` (with definite-assignment assertion) instead
-                // of the untyped `let name;` that would trigger TS2454.
-                let ty = self.func.value_types[result].clone();
-                self.cross_scope_hoisted_types.insert(name.clone(), ty);
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else {
-                self.side_effecting_inlines.insert(result, expr);
-            }
+        let steps = self.steps(op);
+        if self.resolve.use_count(result) == 0 {
+            let operands = self.run(&steps, out);
+            let expr = self.build(op, operands);
+            out.push(Stmt::Expr(expr));
         } else {
-            let name = self.value_name(result);
-            if self.shared_names.contains(&name) {
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else if self.resolve.cross_scope_defs.contains(&result) {
-                // Multi-use value defined in a nested scope (e.g. loop body)
-                // but used in an outer scope (e.g. after loop break).
-                // Hoist the declaration to function scope via shared_names.
-                self.shared_names.insert(name.clone());
-                let ty = self.func.value_types[result].clone();
-                self.cross_scope_hoisted_types.insert(name.clone(), ty);
-                stmts.push(Stmt::Assign {
-                    target: Expr::Var(name),
-                    value: expr,
-                });
-            } else {
-                stmts.push(Stmt::VarDecl {
-                    name,
-                    ty: None,
-                    init: Some(expr),
-                    mutable: false,
-                });
-            }
+            self.compute(result, Some(inst_id), steps, out, |ctx, operands| {
+                ctx.build(op, operands)
+            });
         }
     }
 
-    fn emit_effect(&mut self, inst_id: InstId, stmts: &mut Vec<Stmt>) {
-        let op = &self.func.insts[inst_id].op;
-
-        // Flush pending reads before memory writes.
-        if is_memory_write(op) {
-            self.flush_pending_reads(stmts);
-        }
-
-        // Skip merged stores.
+    fn emit_effect(&mut self, inst_id: InstId, out: &mut Vec<Stmt>) {
+        // Merged into the declaration before it.
         if self.resolve.skip_stores.contains(&inst_id) {
             return;
         }
-
-        let op = self.func.insts[inst_id].op.clone();
-        match &op {
-            Op::Store { ptr, value } => {
-                let target = Expr::Var(self.value_name(*ptr));
-                let val = self.build_val(*value);
-                stmts.push(Stmt::Assign { target, value: val });
-            }
-            Op::SetField {
-                object,
-                field,
-                value,
-            } => {
-                let target = Expr::Field {
-                    object: Box::new(self.build_val(*object)),
-                    field: field.clone(),
-                };
-                stmts.push(Stmt::Assign {
-                    target,
-                    value: self.build_val(*value),
-                });
-            }
-            Op::SetIndex {
-                collection,
-                index,
-                value,
-            } => {
-                if self.refuse_map_index(*collection) {
-                } else if let Some(Constant::String(s)) = self.resolve.constant_inlines.get(index) {
-                    let target = if is_js_ident(s) {
-                        let field = s.clone();
-                        Expr::Field {
-                            object: Box::new(self.build_val(*collection)),
-                            field,
-                        }
-                    } else {
-                        Expr::Index {
-                            collection: Box::new(self.build_val(*collection)),
-                            index: Box::new(self.build_val(*index)),
-                        }
-                    };
-                    let val = self.build_val(*value);
-                    stmts.push(Stmt::Assign { target, value: val });
-                } else {
-                    let target = Expr::Index {
-                        collection: Box::new(self.build_val(*collection)),
-                        index: Box::new(self.build_val(*index)),
-                    };
-                    let val = self.build_val(*value);
-                    stmts.push(Stmt::Assign { target, value: val });
-                }
+        let op = &self.func.insts[inst_id].op;
+        let mut operands = self.run(&self.steps(op), out);
+        let mut next = || operands.next().expect("an operand of the operation");
+        let target = match op {
+            Op::Store { .. } => next(),
+            Op::SetField { field, .. } => Expr::Field {
+                object: Box::new(next()),
+                field: field.clone(),
+            },
+            Op::SetIndex { collection, .. } => {
+                let (object, index) = (next(), next());
+                self.element(*collection, object, index)
             }
             _ => {
-                if let Some(expr) = self.build_expr_from_op(&op) {
-                    stmts.push(Stmt::Expr(expr));
-                }
+                let expr = self.build(op, operands);
+                out.push(Stmt::Expr(expr));
+                return;
             }
-        }
+        };
+        out.push(Stmt::Assign {
+            target,
+            value: next(),
+        });
     }
 
-    /// Emit a run of assignments to block parameters, which are one parallel
-    /// copy: every source is read before any destination is written.
+    /// Emit the assignments to block parameters of one branch edge, which are
+    /// one parallel copy: every source is read before any destination is
+    /// written.
     ///
-    /// A source built after an earlier assignment of the run reads the new value
-    /// of that destination when its expression mentions it (a deferred
-    /// `charCodeAt(i)` after `i = i + 1`, or `b = a` after `a = b`). Such a
-    /// source is evaluated into a constant before the first assignment.
-    fn emit_assign_group(&mut self, group: &[LinearStmt], stmts: &mut Vec<Stmt>) {
-        let mut built: Vec<(String, Expr)> = Vec::new();
-        for stmt in group {
-            let LinearStmt::Assign { dst, src } = stmt else {
-                continue;
-            };
-            // Skip identity assignments (same ValueId) — these are always no-ops.
-            if dst == src {
-                continue;
-            }
-            let target_name = self.value_name(*dst);
-            let value = self.build_val(*src);
-            // Name-based self-assignments are cleaned up by eliminate_self_assigns
-            // which runs before ternary rewrite.
-            self.referenced_block_params.insert(*dst);
-            built.push((target_name, value));
+    /// A source that reads a destination assigned before it (a pending
+    /// `charCodeAt(i)` after `i = i + 1`, or `b = a` after `a = b`) is
+    /// evaluated into a constant before the first assignment, as are those
+    /// before it that it cannot pass.
+    fn emit_copies(&mut self, copies: &[(ValueId, ValueId)], out: &mut Vec<Stmt>) {
+        let copies: Vec<(ValueId, ValueId)> =
+            copies.iter().copied().filter(|(d, s)| d != s).collect();
+        let mut writes = Effects::none();
+        for &(dst, _) in &copies {
+            self.referenced_block_params.insert(dst);
+            writes.add(&self.write_effects(dst));
         }
-        let mut written: Vec<String> = Vec::new();
-        let mut assigns: Vec<Stmt> = Vec::new();
-        for (name, value) in built {
-            let value = if written
-                .iter()
-                .any(|w| crate::ir::ast_passes::expr_references_var(&value, w))
-            {
+        let steps: Vec<Step> = copies
+            .iter()
+            .map(|&(_, src)| Step::Operand(src))
+            .chain([Step::Does(writes)])
+            .collect();
+        let taken = self.take(&steps, Place::Statement, out);
+        let assigns: Vec<(String, Expr, Effects)> = copies
+            .iter()
+            .zip(taken.operands)
+            .map(|(&(dst, _), (expr, effects))| (self.value_name(dst), expr, effects))
+            .filter(|(name, expr, _)| !matches!(expr, Expr::Var(v) if v == name))
+            .collect();
+
+        let mut early = vec![false; assigns.len()];
+        while let Some(i) = (0..assigns.len()).find(|&i| {
+            let effects = &assigns[i].2;
+            !early[i]
+                && (assigns[..i].iter().any(|(dst, ..)| effects.reads_var(dst))
+                    || (i + 1..assigns.len())
+                        .any(|j| early[j] && effects.conflicts_with(&assigns[j].2)))
+        }) {
+            early[i] = true;
+        }
+        let mut late = Vec::new();
+        for ((name, value, _), early) in assigns.into_iter().zip(early) {
+            let value = if early {
                 let temp = self.fresh_temp_name(&format!("{name}_next"));
-                stmts.push(Stmt::VarDecl {
+                out.push(Stmt::VarDecl {
                     name: temp.clone(),
                     ty: None,
                     init: Some(value),
@@ -1441,19 +1206,18 @@ impl<'a> EmitCtx<'a> {
             } else {
                 value
             };
-            written.push(name.clone());
-            assigns.push(Stmt::Assign {
+            late.push(Stmt::Assign {
                 target: Expr::Var(name),
                 value,
             });
         }
-        stmts.extend(assigns);
+        out.extend(late);
     }
 
     /// A name for a temporary that no value and no earlier temporary has.
     fn fresh_temp_name(&mut self, base: &str) -> String {
         let taken = |ctx: &Self, name: &str| {
-            ctx.hazard_temps.contains(name) || ctx.value_names.values().any(|n| n == name)
+            ctx.hazard_temps.contains(name) || ctx.names.value_names.values().any(|n| n == name)
         };
         let mut name = base.to_string();
         let mut i = 2;
@@ -1465,240 +1229,228 @@ impl<'a> EmitCtx<'a> {
         name
     }
 
+    /// Emit `bodies`, of which one runs, and the value that says which. Also
+    /// gives the instruction of that value, if it was pending.
+    fn emit_branches(
+        &mut self,
+        on: ValueId,
+        bodies: &[&[LinearStmt]],
+        out: &mut Vec<Stmt>,
+    ) -> (Expr, Option<InstId>, Vec<Vec<Stmt>>) {
+        let summaries: Vec<Summary> = bodies.iter().map(|body| self.summarize(body)).collect();
+        let sunk = self.sink(Some(on), &summaries.iter().collect::<Vec<_>>(), false, out);
+        let mut effects = Effects::none();
+        for summary in &summaries {
+            effects.add(&summary.effects);
+        }
+        let (value, inst) = self.take_condition(on, effects, out);
+        let emitted = bodies
+            .iter()
+            .zip(sunk)
+            .map(|(body, sunk)| {
+                self.nested(sunk, |ctx, out| ctx.emit_stmts_into(body, out))
+                    .0
+            })
+            .collect();
+        (value, inst, emitted)
+    }
+
+    /// The value a statement branches on and its instruction, if it was
+    /// pending. `then` is what the statement does afterwards.
+    fn take_condition(
+        &mut self,
+        cond: ValueId,
+        then: Effects,
+        out: &mut Vec<Stmt>,
+    ) -> (Expr, Option<InstId>) {
+        if matches!(self.type_of(cond), Type::Void) {
+            self.refuse("void-typed value used as a condition");
+        }
+        let inst = self
+            .pending_index(cond)
+            .and_then(|index| self.pending[index].inst);
+        let mut operands = self.run(&[Step::Operand(cond), Step::Does(then)], out);
+        (operands.next().expect("the condition"), inst)
+    }
+
     fn emit_if(
         &mut self,
         cond: ValueId,
         then_body: &[LinearStmt],
         else_body: &[LinearStmt],
-        stmts: &mut Vec<Stmt>,
+        out: &mut Vec<Stmt>,
     ) {
-        self.flush_side_effecting_inlines(stmts);
-
-        // Emit bodies first so we know whether to negate the condition.
-        // Use emit_stmts_protected so header-level pending reads aren't
-        // flushed by memory writes inside the bodies.
-        let then_stmts = self.emit_stmts_protected(then_body);
-        let else_stmts = self.emit_stmts_protected(else_body);
-
-        let then_empty = then_stmts.is_empty();
-        let else_empty = else_stmts.is_empty();
-
-        match (then_empty, else_empty) {
+        let (cond, inst, mut bodies) = self.emit_branches(cond, &[then_body, else_body], out);
+        let else_body = bodies.pop().unwrap_or_default();
+        let then_body = bodies.pop().unwrap_or_default();
+        out.push(match (then_body.is_empty(), else_body.is_empty()) {
             (true, true) => {
-                // Consume the condition so it doesn't become a dangling lazy.
-                let _ = self.build_val(cond);
+                if !crate::ir::effects::expr_effects(&cond, &self.escaped).changes_state() {
+                    return;
+                }
+                Stmt::Expr(cond)
             }
-            (false, true) => {
-                stmts.push(Stmt::If {
-                    cond: self.build_bool_cond(cond),
-                    then_body: then_stmts,
-                    else_body: Vec::new(),
-                });
-            }
-            (true, false) => {
-                // Negate condition and use else as then — can invert CmpKind.
-                // For void conditions, negate_cond would emit !void which also
-                // triggers TS1345; use build_bool_cond + Not instead.
-                let negated = if matches!(self.func.value_types[cond], Type::Void) {
-                    Expr::Not(Box::new(self.build_bool_cond(cond)))
-                } else {
-                    self.negate_cond(cond)
-                };
-                stmts.push(Stmt::If {
-                    cond: negated,
-                    then_body: else_stmts,
-                    else_body: Vec::new(),
-                });
-            }
-            (false, false) => {
-                stmts.push(Stmt::If {
-                    cond: self.build_bool_cond(cond),
-                    then_body: then_stmts,
-                    else_body: else_stmts,
-                });
-            }
-        }
+            (true, false) => Stmt::If {
+                cond: self.negate(cond, inst),
+                then_body: else_body,
+                else_body: Vec::new(),
+            },
+            (false, _) => Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            },
+        });
     }
 
+    /// Emit a loop that runs `header`, leaves unless `cond`, and then runs
+    /// `body` and `update`.
     fn emit_while(
         &mut self,
         header: &[LinearStmt],
         cond: ValueId,
         cond_negated: bool,
         body: &[LinearStmt],
-        stmts: &mut Vec<Stmt>,
-    ) {
-        // Flush any outer SE inlines before the loop. If we don't, nested
-        // emit_if calls inside the loop body will flush them into the body's
-        // stmts — creating declarations that are out of scope after the loop.
-        self.flush_side_effecting_inlines(stmts);
-        let mut header_stmts = Vec::new();
-        self.emit_stmts_into(header, &mut header_stmts);
-
-        if self.config.while_condition_hoisting && header_stmts.is_empty() {
-            let cond_expr = if cond_negated {
-                self.negate_cond(cond)
-            } else {
-                self.build_val(cond)
-            };
-            let mut body_stmts = self.emit_stmts_protected(body);
-            strip_trailing_continue(&mut body_stmts);
-            stmts.push(Stmt::While {
-                cond: cond_expr,
-                body: body_stmts,
-            });
-        } else {
-            let break_expr = if cond_negated {
-                self.build_val(cond)
-            } else {
-                self.negate_cond(cond)
-            };
-            header_stmts.push(Stmt::If {
-                cond: break_expr,
-                then_body: vec![Stmt::Break],
-                else_body: Vec::new(),
-            });
-            let mut body_stmts = self.emit_stmts_protected(body);
-            strip_trailing_continue(&mut body_stmts);
-            header_stmts.append(&mut body_stmts);
-            stmts.push(Stmt::Loop { body: header_stmts });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_for(
-        &mut self,
-        init: &[LinearStmt],
-        header: &[LinearStmt],
-        cond: ValueId,
-        cond_negated: bool,
         update: &[LinearStmt],
-        body: &[LinearStmt],
-        stmts: &mut Vec<Stmt>,
+        out: &mut Vec<Stmt>,
     ) {
-        // Flush any outer SE inlines before the loop (same reasoning as emit_while).
-        self.flush_side_effecting_inlines(stmts);
-        // Emit init assigns.
-        self.emit_stmts_into(init, stmts);
+        let mut inner = self.summarize(body);
+        self.summarize_into(update, &mut inner);
+        inner.effects.add(&Effects::exits());
+        let mut whole = self.summarize(header);
+        whole.uses.insert(cond);
+        whole.uses.extend(&inner.uses);
+        whole
+            .effects
+            .add(&self.read_effects(cond).and(&inner.effects));
+        let sunk = self.sink(None, &[&whole], true, out).remove(0);
+        self.run(&[Step::Does(whole.effects)], out);
 
-        let mut header_stmts = Vec::new();
-        self.emit_stmts_into(header, &mut header_stmts);
-
-        if self.config.while_condition_hoisting && header_stmts.is_empty() {
-            let cond_expr = if cond_negated {
-                self.negate_cond(cond)
-            } else {
-                self.build_val(cond)
-            };
-            let mut body_stmts = self.emit_stmts_protected(body);
-            strip_trailing_continue(&mut body_stmts);
-            self.emit_stmts_into(update, &mut body_stmts);
-            stmts.push(Stmt::While {
-                cond: cond_expr,
-                body: body_stmts,
+        let (mut stmts, (cond, inst, mut body)) = self.nested(sunk, |ctx, out| {
+            ctx.emit_stmts_into(header, out);
+            let sunk = ctx.sink(Some(cond), &[&inner], false, out).remove(0);
+            let (cond, inst) = ctx.take_condition(cond, inner.effects, out);
+            let (body, ()) = ctx.nested(sunk, |ctx, out| {
+                ctx.emit_stmts_into(body, out);
+                strip_trailing_continue(out);
+                ctx.emit_stmts_into(update, out);
             });
-        } else {
-            let break_expr = if cond_negated {
-                self.build_val(cond)
+            (cond, inst, body)
+        });
+
+        if self.config.while_condition_hoisting && stmts.is_empty() {
+            let cond = if cond_negated {
+                self.negate(cond, inst)
             } else {
-                self.negate_cond(cond)
+                cond
             };
-            header_stmts.push(Stmt::If {
-                cond: break_expr,
+            out.push(Stmt::While { cond, body });
+        } else {
+            let leave = if cond_negated {
+                cond
+            } else {
+                self.negate(cond, inst)
+            };
+            stmts.push(Stmt::If {
+                cond: leave,
                 then_body: vec![Stmt::Break],
                 else_body: Vec::new(),
             });
-            let mut body_stmts = self.emit_stmts_protected(body);
-            strip_trailing_continue(&mut body_stmts);
-            header_stmts.append(&mut body_stmts);
-            self.emit_stmts_into(update, &mut header_stmts);
-            stmts.push(Stmt::Loop { body: header_stmts });
+            stmts.append(&mut body);
+            out.push(Stmt::Loop { body: stmts });
         }
     }
 
-    fn emit_logical_or(
+    /// Emit `phi = cond || rhs` (`or`) or `phi = cond && rhs`.
+    fn emit_logical(
         &mut self,
+        or: bool,
         cond: ValueId,
         phi: ValueId,
         rhs_body: &[LinearStmt],
         rhs: ValueId,
-        stmts: &mut Vec<Stmt>,
+        out: &mut Vec<Stmt>,
     ) {
-        // Save SE inlines from header to prevent leaking into rhs_body.
-        let saved_se = std::mem::take(&mut self.side_effecting_inlines);
-        let body_stmts = self.emit_stmts_protected(rhs_body);
-        let rhs_se = std::mem::replace(&mut self.side_effecting_inlines, saved_se);
-        self.side_effecting_inlines.extend(rhs_se);
-
-        if self.config.logical_operators && body_stmts.is_empty() {
-            let expr = Expr::LogicalOr {
-                lhs: Box::new(self.build_val(cond)),
-                rhs: Box::new(self.build_val(rhs)),
-            };
-            self.emit_or_inline(phi, expr, stmts);
-        } else {
-            let cond_expr = self.build_val(cond);
-            let then_stmts = vec![Stmt::Assign {
-                target: Expr::Var(self.value_name(phi)),
-                // Reuse the already-built cond expression — build_val(cond)
-                // would fail here because the lazy inline was consumed above.
-                value: cond_expr.clone(),
-            }];
-            let mut else_stmts = body_stmts;
-            if rhs != phi {
-                else_stmts.push(Stmt::Assign {
-                    target: Expr::Var(self.value_name(phi)),
-                    value: self.build_val(rhs),
-                });
+        let mut summary = self.summarize(rhs_body);
+        let rhs_is_nested = rhs == phi;
+        if !rhs_is_nested {
+            summary.uses.insert(rhs);
+        }
+        let sunk = self.sink(Some(cond), &[&summary], false, out).remove(0);
+        for item in &sunk {
+            summary.effects.add(&item.effects);
+        }
+        let was_operand = rhs_is_nested && !self.operand_phis.insert(phi);
+        let (mut body, rhs_expr) = self.nested(sunk, |ctx, out| {
+            ctx.emit_stmts_into(rhs_body, out);
+            // A nested operation that needed statements has assigned `phi`.
+            if rhs_is_nested && ctx.pending_index(phi).is_none() {
+                return None;
             }
-            self.referenced_block_params.insert(phi);
-            stmts.push(Stmt::If {
-                cond: cond_expr,
-                then_body: then_stmts,
-                else_body: else_stmts,
+            ctx.take(&[Step::Operand(rhs)], Place::Statement, out)
+                .operands
+                .pop()
+        });
+        if rhs_is_nested && !was_operand {
+            self.operand_phis.remove(&phi);
+        }
+
+        let (rhs_expr, rhs_effects) = match rhs_expr {
+            Some((rhs, effects)) if self.config.logical_operators && body.is_empty() => {
+                let steps = vec![Step::Operand(cond), Step::Does(effects)];
+                self.compute(phi, None, steps, out, |_, mut operands| {
+                    let lhs = Box::new(operands.next().expect("the condition"));
+                    let rhs = Box::new(rhs);
+                    if or {
+                        Expr::LogicalOr { lhs, rhs }
+                    } else {
+                        Expr::LogicalAnd { lhs, rhs }
+                    }
+                });
+                return;
+            }
+            Some((rhs, effects)) => (Some(rhs), effects),
+            None => (None, Effects::none()),
+        };
+
+        let name = self.value_name(phi);
+        if let Some(rhs) = rhs_expr {
+            body.push(Stmt::Assign {
+                target: Expr::Var(name.clone()),
+                value: rhs,
             });
         }
-    }
-
-    fn emit_logical_and(
-        &mut self,
-        cond: ValueId,
-        phi: ValueId,
-        rhs_body: &[LinearStmt],
-        rhs: ValueId,
-        stmts: &mut Vec<Stmt>,
-    ) {
-        let saved_se = std::mem::take(&mut self.side_effecting_inlines);
-        let body_stmts = self.emit_stmts_protected(rhs_body);
-        let rhs_se = std::mem::replace(&mut self.side_effecting_inlines, saved_se);
-        self.side_effecting_inlines.extend(rhs_se);
-
-        if self.config.logical_operators && body_stmts.is_empty() {
-            let expr = Expr::LogicalAnd {
-                lhs: Box::new(self.build_val(cond)),
-                rhs: Box::new(self.build_val(rhs)),
+        // The right side may read what the variable of `phi` held before.
+        let reads_old = summary.effects.reads_var(&name)
+            || (rhs_effects.reads_var(&name) && !summary.defs.contains(&rhs));
+        let then = summary.effects.and(&self.write_effects(phi));
+        let (cond_expr, _) = self.take_condition(cond, then, out);
+        self.referenced_block_params.insert(phi);
+        let assign = |value: Expr| Stmt::Assign {
+            target: Expr::Var(name.clone()),
+            value,
+        };
+        if reads_old {
+            let tested = if matches!(cond_expr, Expr::Var(_) | Expr::Literal(_)) {
+                cond_expr
+            } else {
+                self.bind(cond, cond_expr, out);
+                self.read(cond)
             };
-            self.emit_or_inline(phi, expr, stmts);
+            let short = vec![assign(tested.clone())];
+            let (then_body, else_body) = if or { (short, body) } else { (body, short) };
+            out.push(Stmt::If {
+                cond: tested,
+                then_body,
+                else_body,
+            });
         } else {
-            let cond_expr = self.build_val(cond);
-            let mut then_stmts = body_stmts;
-            if rhs != phi {
-                then_stmts.push(Stmt::Assign {
-                    target: Expr::Var(self.value_name(phi)),
-                    value: self.build_val(rhs),
-                });
-            }
-            let else_stmts = vec![Stmt::Assign {
-                target: Expr::Var(self.value_name(phi)),
-                // Reuse the already-built cond expression — build_val(cond)
-                // would fail here because the lazy inline was consumed above.
-                value: cond_expr.clone(),
-            }];
-            self.referenced_block_params.insert(phi);
-            stmts.push(Stmt::If {
-                cond: cond_expr,
-                then_body: then_stmts,
-                else_body: else_stmts,
+            out.push(assign(cond_expr));
+            let phi = Expr::Var(name.clone());
+            out.push(Stmt::If {
+                cond: if or { Expr::Not(Box::new(phi)) } else { phi },
+                then_body: body,
+                else_body: Vec::new(),
             });
         }
     }

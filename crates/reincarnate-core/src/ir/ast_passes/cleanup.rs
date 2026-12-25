@@ -195,7 +195,7 @@ fn try_eliminate_one_stub(body: &mut Vec<Stmt>) -> bool {
         // Next statement must be: vM = vN;
         let is_forwarding = matches!(
             &body[i + 1],
-            Stmt::Assign { value: Expr::Var(v), .. } if v == &name
+            Stmt::Assign { target: Expr::Var(_), value: Expr::Var(v) } if v == &name
         );
         if !is_forwarding {
             continue;
@@ -228,6 +228,11 @@ fn try_eliminate_one_stub(body: &mut Vec<Stmt>) -> bool {
 /// which is a no-op. This runs BEFORE ternary detection so that self-assigns
 /// don't bloat if/else branches and prevent ternary pattern matching.
 pub fn eliminate_self_assigns(body: &mut Vec<Stmt>) {
+    remove_self_assigns(body);
+    remove_empty_ifs(body);
+}
+
+fn remove_self_assigns(body: &mut Vec<Stmt>) {
     for stmt in body.iter_mut() {
         match stmt {
             Stmt::If {
@@ -235,18 +240,18 @@ pub fn eliminate_self_assigns(body: &mut Vec<Stmt>) {
                 else_body,
                 ..
             } => {
-                eliminate_self_assigns(then_body);
-                eliminate_self_assigns(else_body);
+                remove_self_assigns(then_body);
+                remove_self_assigns(else_body);
             }
             Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-                eliminate_self_assigns(body);
+                remove_self_assigns(body);
             }
             Stmt::For {
                 init, update, body, ..
             } => {
-                eliminate_self_assigns(init);
-                eliminate_self_assigns(update);
-                eliminate_self_assigns(body);
+                remove_self_assigns(init);
+                remove_self_assigns(update);
+                remove_self_assigns(body);
             }
             Stmt::Switch {
                 cases,
@@ -254,18 +259,53 @@ pub fn eliminate_self_assigns(body: &mut Vec<Stmt>) {
                 ..
             } => {
                 for (_, case_body) in cases {
-                    eliminate_self_assigns(case_body);
+                    remove_self_assigns(case_body);
                 }
-                eliminate_self_assigns(default_body);
+                remove_self_assigns(default_body);
             }
             _ => {}
         }
     }
     body.retain(|stmt| !is_self_assign(stmt));
+}
 
-    // Fix empty-then-body if/else by flipping condition.
-    // After self-assign removal, some if-bodies become empty while their
-    // else-body is non-empty: `if (c) {} else { body }` -> `if (!c) { body }`.
+/// Turn `if (c) {} else { body }` into `if (!c) { body }`, and remove an `if`
+/// whose branches are both empty, as other passes leave them. A condition that
+/// does something is still evaluated.
+pub fn remove_empty_ifs(body: &mut Vec<Stmt>) {
+    for stmt in body.iter_mut() {
+        match stmt {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                remove_empty_ifs(then_body);
+                remove_empty_ifs(else_body);
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+                remove_empty_ifs(body);
+            }
+            Stmt::For {
+                init, update, body, ..
+            } => {
+                remove_empty_ifs(init);
+                remove_empty_ifs(update);
+                remove_empty_ifs(body);
+            }
+            Stmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, case_body) in cases {
+                    remove_empty_ifs(case_body);
+                }
+                remove_empty_ifs(default_body);
+            }
+            _ => {}
+        }
+    }
     for stmt in body.iter_mut() {
         if let Stmt::If {
             cond,
