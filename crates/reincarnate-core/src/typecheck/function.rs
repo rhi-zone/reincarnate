@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::entity::EntityRef;
-use crate::ir::func::MethodKind;
+use crate::ir::func::{FuncId, MethodKind};
 use crate::ir::inst::{CastKind, InstId};
 use crate::ir::module::TypeDecl;
 use crate::ir::structurize::build_cfg;
@@ -131,15 +131,12 @@ impl<'m> FunctionChecker<'_, 'm> {
     fn describe_inst(&self, block: BlockId, inst: InstId) -> String {
         let inst = &self.func.insts[inst];
         let target = match &inst.op {
-            Op::Call { func, .. } => match self.module.functions.get(*func) {
+            Op::Call { func, .. }
+            | Op::MakeClosure { func, .. }
+            | Op::CoroutineCreate { func, .. } => match self.module.functions.get(*func) {
                 Some(f) => format!(" of `{}`", f.name),
                 None => format!(" of function id {}", func.index()),
             },
-            Op::MakeClosure { func, .. } | Op::CoroutineCreate { func, .. } => {
-                format!(" of `{func}`")
-            }
-            Op::SystemCall { system, method, .. } => format!(" of `{system}`/`{method}`"),
-            Op::MethodCall { method, .. } => format!(" of `{method}`"),
             Op::GetField { field, .. } | Op::SetField { field, .. } => format!(" of `{field}`"),
             Op::StructInit { name, .. } | Op::GlobalRef(name) => format!(" of `{name}`"),
             Op::Cast(_, ty, kind) => format!(" ({kind:?}) to {}", self.name(ty)),
@@ -607,7 +604,7 @@ impl<'m> FunctionChecker<'_, 'm> {
                     );
                     return;
                 };
-                if self.module.core_builtin_fids.contains(func)
+                if self.module.primitive(*func).is_some()
                     && self.check_generic_builtin(&callee.name, args, result)
                 {
                     return;
@@ -642,22 +639,7 @@ impl<'m> FunctionChecker<'_, 'm> {
                 }
                 None => {}
             },
-            Op::MakeClosure { func, captures } => self.check_closure(func, captures, result),
-            Op::SystemCall { args, .. } => {
-                self.operands(args);
-                self.unestablished(
-                    None,
-                    "a system call names its target by strings, and no signature is attached to them",
-                );
-            }
-            Op::MethodCall { receiver, args, .. } => {
-                self.operand(*receiver);
-                self.operands(args);
-                self.unestablished(
-                    Some(*receiver),
-                    "a method call names its target by a string, and the IR does not say which function of the receiver's class that is",
-                );
-            }
+            Op::MakeClosure { func, captures } => self.check_closure(*func, captures, result),
 
             Op::Cast(v, ty, kind) => self.check_cast(*v, ty, *kind, result),
             Op::TypeCheck(v, ty) => {
@@ -688,8 +670,16 @@ impl<'m> FunctionChecker<'_, 'm> {
                     "the IR does not say what a coroutine receives when it is resumed",
                 );
             }
-            Op::CoroutineCreate { args, .. } => {
+            Op::CoroutineCreate { func, args } => {
                 self.operands(args);
+                if self.module.functions.get(*func).is_none() {
+                    self.refuse(
+                        Rule::UnknownReference,
+                        None,
+                        "the function of the coroutine does not exist",
+                    );
+                    return;
+                }
                 self.unestablished(
                     None,
                     "coroutine functions have no defined signature (see the function itself)",
@@ -964,17 +954,17 @@ impl<'m> FunctionChecker<'_, 'm> {
         }
     }
 
-    fn check_closure(&mut self, name: &str, captures: &[ValueId], result: Option<ValueId>) {
-        let Some(&id) = self.checker.functions_by_name.get(name) else {
+    fn check_closure(&mut self, func: FuncId, captures: &[ValueId], result: Option<ValueId>) {
+        let Some(target) = self.module.functions.get(func) else {
             self.operands(captures);
             self.refuse(
                 Rule::UnknownReference,
                 None,
-                format!("the module has no function `{name}`"),
+                "the function of the closure does not exist",
             );
             return;
         };
-        let target = &self.module.functions[id];
+        let name = &target.name;
         if target.method_kind != MethodKind::Closure {
             self.refuse(
                 Rule::OperandType,

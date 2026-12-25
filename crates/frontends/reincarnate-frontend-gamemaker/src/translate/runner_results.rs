@@ -402,6 +402,18 @@ fn placeholder(text: &str) -> String {
     }
 }
 
+/// The runtime the scripts of these tests run on: the `rt` of [`run_all`].
+pub(crate) fn runtime_config() -> reincarnate_core::project::RuntimeConfig {
+    serde_json::from_value(serde_json::json!({
+        "engine": "GameMaker",
+        "scaffold": {},
+        "function_bindings": {
+            "math_get_epsilon": { "method": ["math_get_epsilon"] },
+        },
+    }))
+    .expect("the runtime config is valid")
+}
+
 /// What running a translated case printed.
 fn run_all(name: &str, module_source: &str, count: usize) -> Vec<String> {
     let mut script = module_source.replace("export function", "function");
@@ -590,7 +602,7 @@ fn check_file(file: &str) -> Outcome {
     let source = emit_module_to_string(
         module,
         &LoweringConfig::default(),
-        None,
+        Some(&runtime_config()),
         &DebugConfig::none(),
     )
     .unwrap_or_else(|e| panic!("{file}: emit: {e}"));

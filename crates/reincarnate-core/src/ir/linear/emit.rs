@@ -14,7 +14,7 @@ use crate::entity::EntityRef;
 use crate::error::CoreError;
 use crate::ir::ast::{Expr, Stmt};
 use crate::ir::block::BlockId;
-use crate::ir::func::{Function, MethodKind};
+use crate::ir::func::{FuncId, Function, MethodKind};
 use crate::ir::inst::{InstId, Op, Terminator};
 use crate::ir::ty::Type;
 use crate::ir::value::{Constant, ValueId};
@@ -559,19 +559,7 @@ impl<'a> EmitCtx<'a> {
                 func: callee_fid,
                 args,
             } => {
-                // Resolve the FuncId to its canonical name via the config's func_names map.
-                // A callee with no name cannot be emitted and is refused.
-                let fname = match self.config.func_names.get(callee_fid).cloned() {
-                    Some(name) => name,
-                    None => {
-                        let function = self.func.name.clone();
-                        self.fail(CoreError::UnresolvedBuiltin {
-                            function,
-                            name: format!("{callee_fid:?}"),
-                        });
-                        String::new()
-                    }
-                };
+                let fname = self.callee_name(*callee_fid);
                 let fname = fname.as_str();
                 // Typed arithmetic / logic builtins are emitted as native
                 // target-language operators rather than function calls.
@@ -593,25 +581,6 @@ impl<'a> EmitCtx<'a> {
                     args: args.iter().map(|a| self.build_val(*a)).collect(),
                 }
             }
-            Op::SystemCall {
-                system,
-                method,
-                args,
-            } => Expr::SystemCall {
-                system: system.clone(),
-                method: method.clone(),
-                args: args.iter().map(|a| self.build_val(*a)).collect(),
-            },
-
-            Op::MethodCall {
-                receiver,
-                method,
-                args,
-            } => Expr::MethodCall {
-                receiver: Box::new(self.build_val(*receiver)),
-                method: method.clone(),
-                args: args.iter().map(|a| self.build_val(*a)).collect(),
-            },
 
             Op::Cast(v, ty, kind) => {
                 // Every value a function uses has a recorded type (the builder
@@ -649,14 +618,14 @@ impl<'a> EmitCtx<'a> {
             }
 
             Op::Yield(v) => Expr::Yield(v.map(|yv| Box::new(self.build_val(yv)))),
-            Op::CoroutineCreate { func: fname, args } => Expr::CoroutineCreate {
-                func: fname.clone(),
+            Op::CoroutineCreate { func, args } => Expr::CoroutineCreate {
+                func: self.callee_name(*func),
                 args: args.iter().map(|a| self.build_val(*a)).collect(),
             },
             Op::CoroutineResume(v) => Expr::CoroutineResume(Box::new(self.build_val(*v))),
 
             Op::MakeClosure { func, captures } => Expr::MakeClosure {
-                func: func.clone(),
+                func: self.callee_name(*func),
                 captures: captures.iter().map(|&c| self.build_val(c)).collect(),
             },
 
@@ -666,6 +635,22 @@ impl<'a> EmitCtx<'a> {
                 return None
             }
         })
+    }
+
+    /// The name `func` is emitted under. A function with no name cannot be
+    /// emitted and is refused.
+    fn callee_name(&mut self, func: FuncId) -> String {
+        match self.config.func_names.get(&func) {
+            Some(name) => name.clone(),
+            None => {
+                let function = self.func.name.clone();
+                self.fail(CoreError::UnresolvedBuiltin {
+                    function,
+                    name: format!("{func:?}"),
+                });
+                String::new()
+            }
+        }
     }
 
     /// Map a core builtin name to a target-language expression.

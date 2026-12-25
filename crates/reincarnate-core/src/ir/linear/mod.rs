@@ -146,11 +146,6 @@ pub fn lower_function_linear(
     }
 
     // AST-to-AST rewrite passes.
-    // Lower engine-specific output-node SystemCalls to MethodCall nodes before
-    // optimization, so passes see them as regular method calls.
-    if let Some((sys, recv)) = config.output_node_system.as_ref() {
-        ast_passes::lower_output_nodes(&mut full_body, sys, recv);
-    }
     // Cleanup first: self-assigns and stubs block ternary detection by adding
     // extra statements to if/else branches.
     ast_passes::eliminate_self_assigns(&mut full_body);
@@ -220,7 +215,7 @@ pub fn lower_function_linear(
 fn is_deferrable(op: &Op, pure_fids: &std::collections::HashSet<crate::ir::func::FuncId>) -> bool {
     // Core builtin arithmetic/logic calls are pure — they map to native operators
     // in the backend and carry no side effects.  The caller provides the set
-    // of pure FuncIds (from `Module::core_builtin_fids`).
+    // of pure FuncIds (from `Module::primitive_fids`).
     if let Op::Call { func: fid, .. } = op {
         if pure_fids.contains(fid) {
             return true;
@@ -244,12 +239,7 @@ fn is_deferrable(op: &Op, pure_fids: &std::collections::HashSet<crate::ir::func:
 fn is_side_effecting_op(op: &Op) -> bool {
     matches!(
         op,
-        Op::Call { .. }
-            | Op::CallIndirect { .. }
-            | Op::SystemCall { .. }
-            | Op::MethodCall { .. }
-            | Op::Yield(..)
-            | Op::CoroutineResume(..)
+        Op::Call { .. } | Op::CallIndirect { .. } | Op::Yield(..) | Op::CoroutineResume(..)
     )
 }
 

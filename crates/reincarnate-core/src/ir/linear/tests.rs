@@ -16,7 +16,7 @@ use crate::ir::TypeVarAllocator;
 /// Build a `pure_fids` set containing all core builtin FuncIds from a core module.
 fn core_pure_fids() -> std::collections::HashSet<crate::ir::func::FuncId> {
     let m = crate::ir::Module::new("__core__".to_string());
-    m.core_builtin_fids.clone()
+    m.primitive_fids()
 }
 
 #[test]
@@ -457,12 +457,7 @@ fn expr_contains_var(expr: &Expr, name: &str) -> bool {
                 || expr_contains_var(then_val, name)
                 || expr_contains_var(else_val, name)
         }
-        Expr::Call { args, .. } | Expr::SystemCall { args, .. } => {
-            args.iter().any(|a| expr_contains_var(a, name))
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_contains_var(receiver, name) || args.iter().any(|a| expr_contains_var(a, name))
-        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_contains_var(a, name)),
         Expr::Field { object, .. } => expr_contains_var(object, name),
         Expr::Index {
             collection, index, ..
@@ -1567,11 +1562,6 @@ fn expr_contains_var_ref(expr: &Expr, name: &str) -> bool {
             expr_contains_var_ref(callee, name)
                 || args.iter().any(|a| expr_contains_var_ref(a, name))
         }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_contains_var_ref(receiver, name)
-                || args.iter().any(|a| expr_contains_var_ref(a, name))
-        }
-        Expr::SystemCall { args, .. } => args.iter().any(|a| expr_contains_var_ref(a, name)),
         Expr::Field { object, .. } => expr_contains_var_ref(object, name),
         Expr::Index { collection, index } => {
             expr_contains_var_ref(collection, name) || expr_contains_var_ref(index, name)

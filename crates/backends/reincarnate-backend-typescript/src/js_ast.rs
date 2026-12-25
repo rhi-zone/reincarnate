@@ -2,10 +2,10 @@
 //!
 //! These types sit between the engine-agnostic core AST (`Stmt`/`Expr`) and
 //! TypeScript source output. The mechanical `lower` pass produces a 1:1
-//! `JsStmt`/`JsExpr` tree with `SystemCall` nodes preserved as-is. A separate
-//! engine-specific rewrite pass (e.g. `rewrites::flash`) then resolves those
-//! `SystemCall` nodes into concrete JS constructs (`new`, `typeof`, `throw`,
-//! `super`, etc.). The printer handles the final tree with zero engine knowledge.
+//! `JsStmt`/`JsExpr` tree. For GameMaker a separate pass (`rewrites::gamemaker`)
+//! then resolves the runtime calls that have no implementation of their own into
+//! concrete JS constructs. The printer handles the final tree with zero engine
+//! knowledge.
 
 use reincarnate_core::ir::{CastKind, CmpKind, Constant, MethodKind, Type, Visibility};
 
@@ -126,23 +126,11 @@ pub enum JsExpr {
     /// Yield expression.
     Yield(Option<Box<JsExpr>>),
 
-    // --- JS-specific constructs (lowered from SystemCalls) ---
+    // --- JS-specific constructs ---
     /// `new Ctor(args)`.
     New {
         callee: Box<JsExpr>,
         args: Vec<JsExpr>,
-    },
-    /// `typeof expr`.
-    TypeOf(Box<JsExpr>),
-    /// `key in object`.
-    In {
-        key: Box<JsExpr>,
-        object: Box<JsExpr>,
-    },
-    /// `delete object[key]`.
-    Delete {
-        object: Box<JsExpr>,
-        key: Box<JsExpr>,
     },
     /// `super(args)`: the call of the parent class's constructor.
     SuperCall { args: Vec<JsExpr> },
@@ -154,10 +142,8 @@ pub enum JsExpr {
     /// `arr.length = newSize` for `array_resize_arr`).
     Assign { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
     /// Loose equality: `lhs == rhs` (JavaScript coercing equality).
-    /// Lowered from `SugarCube.Engine.loose_eq` SystemCall.
     LooseEq { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
     /// Loose inequality: `lhs != rhs` (JavaScript coercing inequality).
-    /// Lowered from `SugarCube.Engine.loose_ne` SystemCall.
     LooseNe { lhs: Box<JsExpr>, rhs: Box<JsExpr> },
     /// Strict equality: `lhs === rhs`. Unlike [`JsExpr::Cmp`] with
     /// `CmpKind::Eq`, it is never printed as `==` when an operand is `null`.
@@ -188,14 +174,6 @@ pub enum JsExpr {
         /// can infer param types contextually from the call site.  Non-`Value`
         /// types are always printed regardless of this flag.
         infer_param_types: bool,
-    },
-
-    // --- Fallback ---
-    /// Unmapped system call (passthrough to runtime module).
-    SystemCall {
-        system: String,
-        method: String,
-        args: Vec<JsExpr>,
     },
 }
 

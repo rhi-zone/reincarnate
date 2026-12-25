@@ -14,7 +14,6 @@
 
 import type { DocumentFactory } from "../shared/render-root";
 import type { SugarCubeRuntime } from "./runtime";
-import type { PassageFn } from "./navigation";
 
 // HANDWRITTEN
 export class SCOutput {
@@ -71,9 +70,10 @@ export class SCOutput {
     this.appendNode(this.doc.createTextNode(s));
   }
 
-  /** `<<print>>` and `$var` interpolation: 2.36 converts with `Util.stringFrom` and wikifies the result; neither is implemented. */
-  print(_v: unknown): never {
-    throw new Error("[output] <<print>> and variable interpolation are not supported (2.36 wikifies the stringified value)");
+  /** `<<print>>` of a number or a boolean, as 2.36 `Util.stringFrom` converts it. 2.36 wikifies the
+   *  text, which has no markup in it. */
+  print(v: number | boolean): void {
+    this.text(Number.isNaN(v) ? "[number NaN]" : String(v));
   }
 
   // --- Structured HTML element functions ---
@@ -102,11 +102,6 @@ export class SCOutput {
     this.appendNode(el);
   }
 
-  /** `@attr` on an HTML tag is not supported: after a void element the element stack no longer holds the element the attribute belongs to. */
-  set_attribute(_name: string, _value: unknown): never {
-    throw new Error("[output] dynamic @attr attributes are not supported");
-  }
-
   /** Emit a line break. */
   break(): void {
     this.appendNode(this.doc.createElement("br"));
@@ -114,18 +109,30 @@ export class SCOutput {
 
   // --- Links ---
 
-  /** 2.36 builds internal links with `data-passage`, `link-internal`/`link-broken`/`link-visited` classes and `ariaClick`; none is implemented. */
-  link(_text: string, _passage?: string, _setter?: PassageFn): never {
-    throw new Error("[output] links are not supported (2.36 internal links carry data-passage, link classes and ariaClick)");
+  /** Link markup without a setter: an external link or one that plays a passage
+   *  (2.36 `Wikifier.createExternalLink`, `Wikifier.createInternalLink`). */
+  link(text: string, passage: string): void {
+    const exists = this.rt.Navigation.has(passage);
+    const a = this.doc.createElement("a") as HTMLAnchorElement;
+    if (!exists && isExternalLink(passage)) {
+      a.setAttribute("target", "_blank");
+      a.className = "link-external";
+      a.textContent = text;
+      a.setAttribute("href", passage);
+      a.setAttribute("tabindex", "0");
+    } else {
+      a.setAttribute("data-passage", passage);
+      a.className = exists ? "link-internal" : "link-broken";
+      if (text) a.appendChild(this.doc.createTextNode(text));
+      onAriaClick(a, () => this.rt.Navigation.goto(passage));
+    }
+    this.appendNode(a);
   }
 
   // --- Images ---
 
   /** Emit an inline image. */
-  image(src: string, link?: string): void {
-    if (link !== undefined) {
-      throw new Error("[output] linked images are not supported (2.36 distinguishes passage and external links)");
-    }
+  image(src: string): void {
     if (this.rt.Navigation.has(src) && this.rt.Navigation.getTags(src).includes("Twine.image")) {
       throw new Error("[output] images sourced from a Twine.image passage are not supported");
     }
@@ -133,38 +140,34 @@ export class SCOutput {
     img.src = src;
     this.appendNode(img);
   }
+}
 
-  // --- Link, timed and repeat blocks ---
+/** 2.36 `Patterns.url` at the start of a line, or a character that passage names in links should
+ *  not have; the caller has checked that no passage has the name. */
+function isExternalLink(link: string): boolean {
+  return /^(?:file|https?|mailto|ftp|javascript|irc|news|data):[^\s'"]+/im.test(link)
+    || /[/.?#]/.test(link);
+}
 
-  /** `<<link>>` with a body: 2.36 runs the body on click and builds an `ariaClick` anchor with link classes; none is implemented. */
-  link_block_start(_variant: string, _text: string, _passage?: string): never {
-    throw new Error("[output] <<link>> blocks are not supported");
-  }
-
-  link_block_end(): never {
-    throw new Error("[output] <<link>> blocks are not supported");
-  }
-
-  /** `<<timed>>`: 2.36 wikifies and inserts the content when the timer fires, with `<<next>>`, transitions and timer registration; none is implemented. */
-  timed_start(_delay: string, _transition?: string): never {
-    throw new Error("[output] <<timed>> is not supported");
-  }
-
-  timed_end(): never {
-    throw new Error("[output] <<timed>> is not supported");
-  }
-
-  /** `<<repeat>>`: 2.36 wikifies the content afresh on every tick, with `<<stop>>`; not implemented. */
-  repeat_start(_interval: string, _transition?: string): never {
-    throw new Error("[output] <<repeat>> is not supported");
-  }
-
-  repeat_end(): never {
-    throw new Error("[output] <<repeat>> is not supported");
-  }
-
-  /** `<<type>>` differs from 2.36 (cursor, skip key, per-character wikification) and is refused. */
-  type_start(_speed: string): never {
-    throw new Error("[output] <<type>> is not supported");
-  }
+/** 2.36 `jQuery.fn.ariaClick` with `one` on an anchor: a click, or Enter or Space, runs `handler`
+ *  once and leaves an anchor that is no link any more. */
+function onAriaClick(a: HTMLAnchorElement, handler: () => void): void {
+  a.setAttribute("role", "link");
+  a.setAttribute("tabindex", "0");
+  const onKeypress = (event: KeyboardEvent): void => {
+    if (event.which === 13 || event.which === 32) {
+      event.preventDefault();
+      a.click();
+    }
+  };
+  const onClick = (): void => {
+    if (a.hasAttribute("disabled")) return;
+    a.removeEventListener("keypress", onKeypress);
+    a.removeEventListener("click", onClick);
+    a.removeAttribute("role");
+    a.removeAttribute("tabindex");
+    handler();
+  };
+  a.addEventListener("keypress", onKeypress);
+  a.addEventListener("click", onClick);
 }

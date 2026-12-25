@@ -1,26 +1,98 @@
 {
-  "system_modules": {
-    "Harlowe.State": { "path": "harlowe/state", "stateful": true },
-    "Harlowe.H": { "path": "harlowe/context" },
-    "Harlowe.Navigation": { "path": "harlowe/navigation", "stateful": true },
-    "Harlowe.Engine": { "path": "harlowe/engine", "stateful": true },
-    "Harlowe.Audio": { "path": "harlowe/audio", "stateful": true }
-  },
-  "runtime_type": {
-    "name": "HarloweRuntime",
-    "path": "harlowe/runtime"
+  "engine": "Twine",
+  "function_bindings": {
+    "h_text": { "method": ["text"] },
+    "h_br": { "method": ["br"] },
+    "h_hr": { "method": ["hr"] },
+    "h_img": { "method": ["img"] },
+    "h_void_element": { "method": ["voidEl"] },
+    "h_element": { "method": ["el"] },
+    "h_element_with_attributes": { "method": ["elWithAttributes"] },
+    "h_strong": { "method": ["strong"] },
+    "h_em": { "method": ["em"] },
+    "h_del": { "method": ["del"] },
+    "h_sup": { "method": ["sup"] },
+    "h_sub": { "method": ["sub"] },
+    "h_link": { "method": ["link"] },
+    "h_print": { "method": ["printVal"] },
+    "h_display_passage": { "method": ["displayPassage"] },
+    "h_named_hook": { "method": ["namedHook"] },
+    "h_styled": { "method": ["styled"] },
+    "h_color": { "method": ["color"] },
+    "h_background": { "method": ["background"] },
+    "h_text_style": { "method": ["textStyle"] },
+    "h_font": { "method": ["font"] },
+    "h_css": { "method": ["css"] },
+    "h_transition": { "method": ["transition"] },
+    "h_transition_depart": { "method": ["transitionDepart"] },
+    "h_opacity": { "method": ["opacity"] },
+    "h_hover_style": { "method": ["hoverStyle"] },
+    "create_changer": { "method": ["Engine", "create_changer"] },
+    "state_get": { "method": ["State", "get"] },
+    "state_set": { "method": ["State", "set"] },
+    "state_check_temp_set": { "method": ["State", "check_temp_set"] },
+    "state_bind_ref": { "method": ["State", "bind_ref"] },
+    "state_current_visits": { "method": ["State", "current_visits"] },
+    "state_turns": { "method": ["State", "turns"] },
+    "navigation_goto": { "method": ["Navigation", "goto"] },
+    "navigation_undo": { "method": ["Navigation", "undo"] },
+    "navigation_current": { "method": ["Navigation", "current"] },
+    "open_url": { "method": ["Engine", "open_url"] },
+    "plus": { "method": ["Engine", "plus"] },
+    "minus": { "method": ["Engine", "minus"] },
+    "contains": { "method": ["Engine", "contains"] },
+    "is_in": { "method": ["Engine", "is_in"] },
+    "get_property": { "method": ["Engine", "get_property"] },
+    "set_property": { "method": ["Engine", "set_property"] },
+    "str": { "method": ["Engine", "str"] },
+    "primitive_to_str": { "global": ["String"] },
+    "array": { "method": ["Engine", "array"] },
+    "datamap": { "method": ["Engine", "datamap"] },
+    "dataset": { "method": ["Engine", "dataset"] },
+    "either": { "method": ["Engine", "either"] },
+    "either_num": { "method": ["Engine", "either"] },
+    "either_str": { "method": ["Engine", "either"] },
+    "either_bool": { "method": ["Engine", "either"] },
+    "passage_datamap": { "method": ["Engine", "datamap"] },
+    "num": { "method": ["Engine", "num"] },
+    "random": { "method": ["Engine", "random"] },
+    "math_round": { "global": ["Math", "round"] },
+    "math_sqrt": { "method": ["Engine", "sqrt"] },
+    "math_log": { "method": ["Engine", "log"] },
+    "math_log10": { "method": ["Engine", "log10"] },
+    "math_log2": { "method": ["Engine", "log2"] },
+    "math_pow": { "method": ["Engine", "pow"] },
+    "audio_define_track": { "method": ["Audio", "define_track"] },
+    "audio_define_playlist": { "method": ["Audio", "define_playlist"] },
+    "audio_define_group": { "method": ["Audio", "define_group"] },
+    "audio_track": { "method": ["Audio", "track"] },
+    "audio_group": { "method": ["Audio", "group"] },
+    "audio_master_audio": { "method": ["Audio", "master_audio"] }
   },
   "scaffold": {
-    "imports": [{ "names": ["createHarloweRuntime"], "path": "harlowe/runtime" }],
+    "imports": [
+      {
+        "names": [
+          "createHarloweRuntime"
+        ],
+        "path": "harlowe/runtime"
+      }
+    ],
     "entry": {
       "factory": "createHarloweRuntime",
       "method": "start"
     },
-    "dependencies": {
-    }
+    "dependencies": {}
   },
   "module_exports": {
-    "harlowe/context": ["Changer", "HarloweContext", "Node"]
+    "harlowe/context": [
+      "Changer",
+      "HarloweContext",
+      "Node"
+    ],
+    "harlowe/runtime": [
+      "HarloweRuntime"
+    ]
   },
   "class_preamble": null,
   "type_definitions": {},

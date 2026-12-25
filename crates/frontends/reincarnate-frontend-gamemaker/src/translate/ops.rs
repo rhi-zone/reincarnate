@@ -1541,7 +1541,13 @@ fn translate_new(
         // float constant and carries no usable information.
         let ctor_args = &popped[1..];
         let closure_ty = fb.fresh_var();
-        let ctor_ref = fb.make_closure(ctor_name, &[], closure_ty);
+        let ctor = *ctx.registry.get(ctor_name).ok_or_else(|| {
+            format!(
+                "{:#x}: the constructor `{ctor_name}` is not a declared function",
+                inst.offset
+            )
+        })?;
+        let ctor_ref = fb.make_closure(ctor, &[], closure_ty);
         let mut args = Vec::with_capacity(ctor_args.len() + 1);
         args.push(ctor_ref);
         args.extend_from_slice(ctor_args);

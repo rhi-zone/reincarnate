@@ -787,6 +787,7 @@ impl Transform for ConstantFolding {
         dirty: Option<&HashSet<FuncId>>,
     ) -> Result<TransformResult, CoreError> {
         // Build FuncId → name map for const_fold's name-based dispatch.
+        let core_builtins = module.primitive_fids();
         let func_names: HashMap<FuncId, String> = module
             .functions
             .keys()
@@ -798,11 +799,7 @@ impl Transform for ConstantFolding {
             if dirty.is_some_and(|d| !d.contains(&func_id)) {
                 continue;
             }
-            if fold_function(
-                &mut module.functions[func_id],
-                &func_names,
-                &module.core_builtin_fids,
-            )? {
+            if fold_function(&mut module.functions[func_id], &func_names, &core_builtins)? {
                 changed_funcs.insert(func_id);
             }
         }

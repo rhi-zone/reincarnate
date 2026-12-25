@@ -179,7 +179,7 @@ function applyChanger(el: HTMLElement, changer: Changer, doc: DocumentFactory = 
       break;
     }
     case "css":
-      el.setAttribute("style", (el.getAttribute("style") || "") + ";" + requireArg<string>(changer, "string"));
+      el.setAttribute("style", requireArg<string>(changer, "string"));
       break;
     case "hover-style": {
       const hoverChanger = changer.args[0];
@@ -378,7 +378,15 @@ export class HarloweContext {
 
   /** Generic element with children. */
   el(tag: string, ...children: Child[]): Node {
+    return this.elWithAttributes(tag, [], ...children);
+  }
+
+  /** Generic element with attributes, which are names, each followed by its value. */
+  elWithAttributes(tag: string, attrs: string[], ...children: Child[]): Node {
     const el = this.doc.createElement(tag);
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      el.setAttribute(attrs[i]!, attrs[i + 1]!);
+    }
     this.appendChildren(el, children);
     this.current().appendChild(el);
     this.prevBr = false;
@@ -410,6 +418,7 @@ export class HarloweContext {
     }
     const el = this.doc.createElement("tw-link") as HTMLElement;
     el.setAttribute("tabindex", "0");
+    if (this.rt.State.visited(passage)) el.className = "visited";
     el.textContent = text;
     el.addEventListener("click", () => this.rt.Navigation.goto(passage));
     el.addEventListener("keydown", (e) => {

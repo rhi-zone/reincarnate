@@ -9,6 +9,7 @@ pub mod expr;
 pub mod lexer;
 pub mod macros;
 pub mod parser;
+mod runtime_fns;
 pub mod translate;
 
 use ast::PassageAst;

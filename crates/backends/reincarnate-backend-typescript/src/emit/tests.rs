@@ -10,14 +10,13 @@ use std::collections::HashSet;
 use std::fs;
 
 use super::imports::relative_import_path;
+use reincarnate_core::entity::EntityRef;
 use reincarnate_core::ir::TypeVarAllocator;
 
-/// Runtime config declaring no system modules, as `runtime/flash/ts/runtime.json`
-/// does: the Flash frontend emits no system call that survives the rewrite.
 fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
     serde_json::from_str(
         r#"{
-            "system_modules": {},
+            "engine": "Flash",
             "function_modules": [{"path": "test", "names": ["use_val", "use_bool", "use_int64", "use_float", "use_string", "use_array", "use_point"]}],
             "scaffold": {}
         }"#,
@@ -267,7 +266,7 @@ fn imports() {
 }
 
 #[test]
-fn no_runtime_import_without_system_calls() {
+fn no_runtime_import_without_runtime_calls() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
             params: vec![],
@@ -1064,7 +1063,7 @@ fn emit_class_extending(
 fn superclass_provided_by_the_class_preamble_needs_no_import() {
     let config: reincarnate_core::project::RuntimeConfig = serde_json::from_str(
         r#"{
-            "system_modules": {},
+            "engine": "GameMaker",
             "scaffold": {},
             "class_preamble": { "path": "gamemaker/object", "names": ["GMLObject"] },
             "type_definitions": { "GMLObject": { "methods": {}, "fields": {} } }
@@ -1190,35 +1189,6 @@ fn emit_intra_module_imports() {
 }
 
 #[test]
-fn qualified_call_emits_method_dispatch() {
-    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
-        let sig = FunctionSig {
-            params: vec![Type::String],
-            return_ty: Type::String,
-            ..Default::default()
-        };
-        let mut fb =
-            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
-        let receiver = fb.param(0);
-        let arg1 = fb.const_string("text");
-        let arg2 = fb.const_bool(true);
-        // Method call: receiver.outputText("text", true)
-        let result = fb.call_method(receiver, "outputText", &[arg1, arg2], Type::String);
-        fb.ret(Some(result));
-        mb.add_function(fb.build()).unwrap();
-    });
-
-    assert!(
-        out.contains(".outputText("),
-        "Should emit method dispatch:\n{out}"
-    );
-    assert!(
-        !out.contains("classes_BaseContent__outputText"),
-        "Should not emit sanitized function call:\n{out}"
-    );
-}
-
-#[test]
 fn qualified_get_field_emits_short_name() {
     let out = build_and_emit_refused(&[Rule::UnknownReference], |mb| {
         let content = class_with_field(mb, "flags");
@@ -1270,53 +1240,6 @@ fn qualified_set_field_emits_short_name() {
     assert!(
         !out.contains("BaseContent"),
         "Should not have qualified name:\n{out}"
-    );
-}
-
-#[test]
-fn call_method_emits_receiver_dot_method() {
-    // MethodCall with explicit receiver → receiver.method(args).
-    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
-        let sig = FunctionSig {
-            params: vec![Type::Int(64), Type::Int(64)],
-            return_ty: Type::Int(64),
-            ..Default::default()
-        };
-        let mut fb =
-            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
-        let a = fb.param(0);
-        let b = fb.param(1);
-        let result = fb.call_method(a, "add", &[b], Type::Int(64));
-        fb.ret(Some(result));
-        mb.add_function(fb.build()).unwrap();
-    });
-
-    assert!(
-        out.contains("v0.add(v1)"),
-        "Should emit receiver.method(args) for MethodCall:\n{out}"
-    );
-}
-
-#[test]
-fn unqualified_callproperty_emits_receiver_dot_method() {
-    // MethodCall pattern: call_method(player, "isNaga", []) → player.isNaga()
-    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
-        let sig = FunctionSig {
-            params: vec![Type::String],
-            return_ty: Type::Bool,
-            ..Default::default()
-        };
-        let mut fb =
-            FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
-        let player = fb.param(0);
-        let result = fb.call_method(player, "isNaga", &[], Type::Bool);
-        fb.ret(Some(result));
-        mb.add_function(fb.build()).unwrap();
-    });
-
-    assert!(
-        out.contains("v0.isNaga()"),
-        "Should emit receiver.method() for MethodCall:\n{out}"
     );
 }
 
@@ -1897,100 +1820,6 @@ fn redundant_astype_eliminated() {
     );
 }
 
-/// A module with one class whose constructor calls `constructSuper(this)`.
-fn construct_super_module(super_class: Option<&str>) -> Module {
-    let mut mb = ModuleBuilder::new("test");
-    let type_id = mb
-        .add_struct(StructDef {
-            name: "Child".into(),
-            namespace: Vec::new(),
-            fields: vec![],
-            visibility: Visibility::Public,
-        })
-        .unwrap();
-    if super_class == Some("Object") {
-        mb.intern_type("Object");
-    }
-    // A named superclass other than `Object` must itself be a declared class.
-    if let Some(parent) = super_class.filter(|sc| *sc != "Object") {
-        let parent_type_id = mb
-            .add_struct(StructDef {
-                name: parent.into(),
-                namespace: Vec::new(),
-                fields: vec![],
-                visibility: Visibility::Public,
-            })
-            .unwrap();
-        mb.add_class(ClassDef {
-            name: parent.into(),
-            namespace: Vec::new(),
-            type_id: parent_type_id,
-            methods: vec![],
-            super_class: None,
-            visibility: Visibility::Public,
-            static_fields: vec![],
-            is_interface: false,
-            abstract_members: vec![],
-            is_dynamic: false,
-            zero_initialized: false,
-        })
-        .unwrap();
-    }
-    let sig = FunctionSig {
-        params: vec![Type::Instance(type_id, vec![])],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new(
-        "Child::new",
-        sig,
-        Visibility::Public,
-        &TypeVarAllocator::new(),
-    );
-    fb.set_class(Vec::new(), "Child".into(), MethodKind::Constructor);
-    let this = fb.param(0);
-    fb.system_call("Flash.Class", "constructSuper", &[this], Type::Void);
-    fb.ret(None);
-    let ctor_id = mb.add_function(fb.build()).unwrap();
-    mb.add_class(ClassDef {
-        name: "Child".into(),
-        namespace: Vec::new(),
-        type_id,
-        methods: vec![ctor_id],
-        super_class: super_class.map(Into::into),
-        visibility: Visibility::Public,
-        static_fields: vec![],
-        is_interface: false,
-        abstract_members: vec![],
-        is_dynamic: false,
-        zero_initialized: false,
-    })
-    .unwrap();
-    mb.build()
-}
-
-#[test]
-fn construct_super_of_object_is_dropped() {
-    for super_class in [None, Some("Object")] {
-        let module = construct_super_module(super_class);
-        let out = emit_refused(module, &[Rule::Unestablished]).unwrap();
-        assert!(
-            !out.contains("constructSuper") && !out.contains("super("),
-            "constructSuper of Object should leave no call:\n{out}"
-        );
-    }
-}
-
-#[test]
-fn construct_super_with_a_superclass_is_an_error() {
-    let module = construct_super_module(Some("Parent"));
-    let err = emit_refused(module, &[Rule::Unestablished]).unwrap_err();
-    assert!(
-        err.to_string().contains("constructSuper"),
-        "unexpected error: {err}"
-    );
-}
-
 /// A one-function module whose only parameter has type `ty`.
 fn module_with_param(mut mb: ModuleBuilder, ty: Type) -> Module {
     let sig = FunctionSig {
@@ -2021,25 +1850,6 @@ fn unprintable_types_are_errors() {
     let err = emit(module_with_param(mb, Type::ClassRef(class))).unwrap_err();
     assert!(
         err.to_string().contains("ClassRef"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn unresolved_flash_system_calls_are_errors() {
-    let mut mb = ModuleBuilder::new("test");
-    let sig = FunctionSig {
-        params: vec![],
-        return_ty: Type::Void,
-        ..Default::default()
-    };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
-    fb.system_call("renderer", "clear", &[], Type::Void);
-    fb.ret(None);
-    mb.add_function(fb.build()).unwrap();
-    let err = emit_refused(mb.build(), &[Rule::Unestablished]).unwrap_err();
-    assert!(
-        err.to_string().contains("unresolved Flash system call"),
         "unexpected error: {err}"
     );
 }
@@ -2083,22 +1893,19 @@ fn call_listed_in_function_modules_is_resolved() {
     assert!(out.contains("use_val();"), "{out}");
 }
 
+/// Functions the backend implements with a native construct, and one it does not.
 #[test]
-fn natively_lowered_builtins_are_exactly_the_lowering_arms() {
-    assert!(crate::lower::is_native_builtin("add_f64"));
-    assert!(crate::lower::is_native_builtin("min_f64"));
-    assert!(crate::lower::is_native_builtin("array_insert_arr"));
-    assert!(!crate::lower::is_native_builtin("use_val"));
-    assert!(!crate::lower::is_native_builtin(
-        "variable_struct_exists_rt"
-    ));
-    assert!(!crate::lower::is_native_builtin("string_digits_rt"));
+fn native_externals_are_known_by_name() {
+    assert!(crate::lower::is_native_external("array_pop_arr"));
+    assert!(crate::lower::is_native_external("instanceof_val"));
+    assert!(!crate::lower::is_native_external("use_val"));
 }
 
 /// `outer` returns the closure `inner`, which the module declares only if
 /// `declared`.
 fn closure_module(declared: bool) -> Module {
     let mut mb = ModuleBuilder::new("test");
+    let mut inner_id = FuncId::new(u32::MAX);
     if declared {
         let mut fb = FunctionBuilder::new(
             "inner",
@@ -2109,7 +1916,7 @@ fn closure_module(declared: bool) -> Module {
         fb.set_method_kind(MethodKind::Closure);
         fb.add_capture_params(vec![("n".into(), Type::Int(64), CaptureMode::ByValue)]);
         fb.ret(None);
-        mb.add_function(fb.build()).unwrap();
+        inner_id = mb.add_function(fb.build()).unwrap();
     }
     let inner = Type::Function(Box::default());
     let sig = FunctionSig {
@@ -2118,7 +1925,7 @@ fn closure_module(declared: bool) -> Module {
     };
     let mut fb = FunctionBuilder::new("outer", sig, Visibility::Public, &TypeVarAllocator::new());
     let c = fb.const_int64(1);
-    let f = fb.make_closure("inner", &[c], inner);
+    let f = fb.make_closure(inner_id, &[c], inner);
     fb.ret(Some(f));
     mb.add_function(fb.build()).unwrap();
     mb.build()
@@ -2138,7 +1945,10 @@ fn closure_reference_is_refused() {
     let err = emit_refused(closure_module(false), &[Rule::UnknownReference])
         .unwrap_err()
         .to_string();
-    assert!(err.contains("closure `inner`"), "unexpected error: {err}");
+    assert!(
+        err.contains(&format!("{:?}", FuncId::new(u32::MAX))),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -2288,50 +2098,6 @@ fn getter_and_setter_names_are_sanitized() {
     }
     assert!(out.contains("get _class()"), "{out}");
     assert!(out.contains("set a_b("), "{out}");
-}
-
-#[test]
-fn call_left_after_rewrites_is_refused() {
-    use crate::js_ast::{JsExpr, JsFunction, JsStmt};
-    let call = JsExpr::Call {
-        callee: Box::new(JsExpr::Field {
-            object: Box::new(JsExpr::Var("Engine".into())),
-            field: "doThing".into(),
-        }),
-        args: vec![],
-    };
-    let func = |body| JsFunction {
-        name: "f".into(),
-        params: vec![],
-        param_defaults: vec![],
-        return_ty: Type::Void,
-        body,
-        is_generator: false,
-        visibility: Visibility::Public,
-        method_kind: MethodKind::Free,
-        has_rest_param: false,
-        num_capture_params: 0,
-        capture_modes: vec![],
-    };
-    let dotted: std::collections::BTreeSet<String> = ["Engine.doThing".to_string()].into();
-    let nested = func(vec![JsStmt::Return(Some(JsExpr::Not(Box::new(
-        call.clone(),
-    ))))]);
-    let err = crate::ast_passes::check_no_unrewritten_calls(&nested, "outer", &dotted)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("Engine.doThing") && err.contains("outer"),
-        "unexpected error: {err}"
-    );
-    // A dotted call that is not a registered intrinsic (a native global) is fine.
-    let native = func(vec![JsStmt::Expr(call)]);
-    assert!(crate::ast_passes::check_no_unrewritten_calls(
-        &native,
-        "outer",
-        &std::collections::BTreeSet::new()
-    )
-    .is_ok());
 }
 
 /// `ushr` of two `Int(32)` parameters emits the native `>>>` and a `UInt(32)` result.
@@ -2828,39 +2594,103 @@ fn flat_output_imports_external_types() {
     assert!(emit("Ink").is_err());
 }
 
-/// The emitter adds `_rt` to every function of a module that uses the runtime's
-/// systems, so calls between those functions pass it on.
-#[test]
-fn calls_between_functions_pass_the_runtime() {
-    let config: reincarnate_core::project::RuntimeConfig = serde_json::from_str(
-        r#"{
-            "system_modules": {
-                "Harlowe.State": {"path": "harlowe/state", "stateful": true}
-            },
-            "runtime_type": {"name": "HarloweRuntime", "path": "harlowe/runtime"},
-            "scaffold": {}
-        }"#,
-    )
-    .unwrap();
+/// A module whose function `f(_rt: Runtime, s: String)` calls the external
+/// function `callee` with both, or with `s` alone, and its runtime config.
+fn module_calling_external(
+    name: &str,
+    with_runtime: bool,
+    binding: Option<reincarnate_core::project::FunctionBinding>,
+) -> (Module, reincarnate_core::project::RuntimeConfig) {
     let mut mb = ModuleBuilder::new("test");
+    mb.add_external_import(
+        "Runtime".into(),
+        reincarnate_core::ir::ExternalImport {
+            short_name: "Runtime".into(),
+            module_path: "lib/runtime".into(),
+        },
+    );
+    let runtime = Type::Instance(mb.intern_type("Runtime"), vec![]);
+    let mut params = vec![Type::String];
+    if with_runtime {
+        params.insert(0, runtime.clone());
+    }
+    let callee = mb
+        .register_runtime(
+            name,
+            FunctionSig {
+                params,
+                return_ty: Type::Void,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let sig = FunctionSig {
-        params: vec![],
-        return_ty: Type::Float(64),
+        params: vec![runtime, Type::String],
+        return_ty: Type::Void,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new(
-        "turns",
-        sig.clone(),
-        Visibility::Public,
-        &TypeVarAllocator::new(),
-    );
-    let turns = fb.system_call("Harlowe.State", "turns", &[], Type::Float(64));
-    fb.ret(Some(turns));
-    let callee = mb.add_function(fb.build()).unwrap();
-    let mut fb = FunctionBuilder::new("start", sig, Visibility::Public, &TypeVarAllocator::new());
-    let turns = fb.call(callee, &[], Type::Float(64));
-    fb.ret(Some(turns));
+    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+    let (rt, s) = (fb.param(0), fb.param(1));
+    fb.name_value(rt, "_rt".into());
+    let args = if with_runtime { vec![rt, s] } else { vec![s] };
+    fb.call(callee, &args, Type::Void);
+    fb.ret(None);
     mb.add_function(fb.build()).unwrap();
-    let out = emit_refused_with(mb.build(), &[Rule::Unestablished], &config).unwrap();
-    assert!(out.contains("return turns(_rt);"), "{out}");
+    let mut config = flash_runtime_config();
+    config
+        .module_exports
+        .insert("lib/runtime".into(), vec!["Runtime".into()]);
+    if let Some(binding) = binding {
+        config.function_bindings.insert(name.to_string(), binding);
+    }
+    (mb.build(), config)
+}
+
+fn emit_with(
+    (module, config): (Module, reincarnate_core::project::RuntimeConfig),
+) -> Result<String, CoreError> {
+    emit_module_to_string(
+        check_module(module)?,
+        &LoweringConfig::default(),
+        Some(&config),
+        &DebugConfig::none(),
+    )
+}
+
+#[test]
+fn an_external_function_is_called_where_it_is_bound() {
+    use reincarnate_core::project::FunctionBinding;
+    let method =
+        |path: &[&str]| FunctionBinding::Method(path.iter().map(|name| name.to_string()).collect());
+    let out = emit_with(module_calling_external(
+        "output_text",
+        true,
+        Some(method(&["Output", "text"])),
+    ))
+    .unwrap();
+    assert!(out.contains("_rt.Output.text(v1);"), "{out}");
+    let out = emit_with(module_calling_external(
+        "string_trim",
+        false,
+        Some(method(&["trim"])),
+    ))
+    .unwrap();
+    assert!(out.contains("v1.trim();"), "{out}");
+    let out = emit_with(module_calling_external(
+        "parse",
+        false,
+        Some(FunctionBinding::Global(vec!["JSON".into(), "parse".into()])),
+    ))
+    .unwrap();
+    assert!(out.contains("JSON.parse(v1);"), "{out}");
+}
+
+#[test]
+fn an_external_function_without_an_implementation_is_refused_by_name() {
+    for name in ["output_text", "Output.text"] {
+        let err = emit_with(module_calling_external(name, true, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("`f` calls `{name}`")), "{err}");
+    }
 }

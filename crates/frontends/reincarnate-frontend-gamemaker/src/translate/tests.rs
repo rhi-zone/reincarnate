@@ -4,7 +4,6 @@ use datawin::bytecode::encode::encode;
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, VariableRef};
 use datawin::chunks::code::CodeRef;
-use reincarnate_core::entity::EntityRef as _;
 use reincarnate_core::ir::inst::{CmpKind, Op, Terminator};
 use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::value::Constant;
@@ -128,6 +127,7 @@ pub(super) fn make_ctx<'a>(
         rt_ty: reincarnate_core::ir::ty::Type::Instance(TypeId::new(0), vec![]),
         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,
         gms23_constructor_names: &EMPTY_GMS23_CONSTRUCTOR_NAMES,
+        first_closure: FuncId::new(0),
     }
 }
 

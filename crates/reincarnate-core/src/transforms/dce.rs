@@ -123,7 +123,7 @@ fn find_reachable_blocks(func: &Function) -> HashSet<BlockId> {
 /// Returns true if the instruction has side effects and must be kept.
 ///
 /// `pure_fids` is the set of `FuncId`s for core builtin functions (from
-/// `Module::core_builtin_fids`). Such calls have no side effects and can be
+/// `Module::primitive_fids`). Such calls have no side effects and can be
 /// eliminated if their result is unused.
 fn has_side_effects(op: &Op, pure_fids: &HashSet<FuncId>) -> bool {
     match op {
@@ -137,8 +137,6 @@ fn has_side_effects(op: &Op, pure_fids: &HashSet<FuncId>) -> bool {
             // Calls (may have arbitrary side effects)
             | Op::Call { .. }
             | Op::CallIndirect { .. }
-            | Op::SystemCall { .. }
-            | Op::MethodCall { .. }
             // Coroutine operations
             | Op::CoroutineCreate { .. }
             | Op::CoroutineResume(_) => true,
@@ -439,9 +437,9 @@ impl Transform for DeadCodeElimination {
         mut module: Module,
         dirty: Option<&HashSet<FuncId>>,
     ) -> Result<TransformResult, CoreError> {
-        // Build set of pure builtin FuncIds from core_builtin_fids.
+        // Build set of pure builtin FuncIds from the core primitives.
         // These have no side effects and can be dead-code-eliminated when unused.
-        let pure_fids: HashSet<FuncId> = module.core_builtin_fids.clone();
+        let pure_fids: HashSet<FuncId> = module.primitive_fids();
 
         let mut changed_funcs: HashSet<FuncId> = HashSet::new();
         for func_id in module.functions.keys().collect::<Vec<_>>() {
@@ -855,26 +853,5 @@ mod tests {
             non_entry_blocks_with_params, 4,
             "all 4 merge blocks should keep their params"
         );
-    }
-
-    /// SystemCall result unused — call preserved due to side effects.
-    #[test]
-    fn system_call_kept() {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb = fb_with_registry("test", sig);
-        let _result = fb.system_call("Engine", "init", &[], Type::Void);
-        fb.ret(None);
-
-        let (func, _module) = apply_dce(fb.build());
-        let entry = func.entry;
-        let has_syscall = func.blocks[entry]
-            .insts
-            .iter()
-            .any(|&id| matches!(func.insts[id].op, Op::SystemCall { .. }));
-        assert!(has_syscall, "SystemCall should be kept as side effect");
     }
 }

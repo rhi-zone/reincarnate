@@ -5,8 +5,8 @@
 
 /** Harlowe engine — changers, data operations, runtime helpers.
  *
- * Implements the Harlowe.Engine system call methods dispatched from
- * the compiled passage code. Anything that differs from Harlowe 3.3.5
+ * `runtime.harlowe.json` says which function of the compiled passages each
+ * method implements. Anything that differs from Harlowe 3.3.5
  * throws; the frontend refuses the macros that would reach it.
  */
 
@@ -58,16 +58,6 @@ export class HarloweEngine {
     throw new Error(`[harlowe] cannot subtract ${describe(b)} from ${describe(a)}`);
   }
 
-  // --- Boolean/logic ---
-
-  /** Harlowe `not` operator — only defined for booleans. */
-  not(val: unknown): boolean {
-    if (typeof val !== "boolean") {
-      throw new Error(`[harlowe] \`not\` can only be used on booleans, not ${describe(val)}`);
-    }
-    return !val;
-  }
-
   // --- Collection operations ---
 
   /** `contains` operator: checks if a collection contains a value. */
@@ -82,29 +72,21 @@ export class HarloweEngine {
 
   // --- Value macros ---
 
-  /** `(random: min, max)` — only the two-integer form with `min <= max` is implemented
-   *  (Harlowe also accepts one argument, and swapped bounds). */
-  random(...args: unknown[]): number {
-    if (args.length !== 2) {
-      throw new Error(`[harlowe] (random:) is only implemented for two integer arguments, got ${args.length} argument(s)`);
+  /** `(random: a, [b])` for integers: between them, or between 0 and `a` if `b` is absent or 0. */
+  random(a: number, b: number): number {
+    if (!Number.isInteger(a) || !Number.isInteger(b)) {
+      throw new Error("[harlowe] (random:) requires integer arguments");
     }
-    const [min, max] = args;
-    if (!Number.isInteger(min) || !Number.isInteger(max)) {
-      throw new Error("[harlowe] (random:) requires two integer arguments");
-    }
-    const lo = min as number, hi = max as number;
-    if (lo > hi) {
-      throw new Error(`[harlowe] (random:) minimum ${lo} is greater than maximum ${hi}`);
-    }
-    return Math.floor(Math.random() * (hi - lo + 1)) + lo;
+    const [from, to] = b ? [Math.min(a, b), Math.max(a, b)] : [0, a];
+    return ~~(Math.random() * (to + 1 - from)) + from;
   }
 
   /** `(either: ...values)` — pick one at random. */
-  either(...args: unknown[]): unknown {
+  either<T>(...args: T[]): T {
     if (args.length === 0) {
       throw new Error("[harlowe] (either:) requires at least one value");
     }
-    return args[Math.floor(Math.random() * args.length)];
+    return args[Math.floor(Math.random() * args.length)]!;
   }
 
   /** `(str: value)` / `(string: value)` — strings, numbers, booleans and arrays only. */
@@ -118,8 +100,8 @@ export class HarloweEngine {
   }
 
   /** `(num: value)` / `(number: value)` — takes a string. */
-  num(value: unknown): number {
-    const n = +requireString("num", value);
+  num(value: string): number {
+    const n = +value;
     if (Number.isNaN(n)) {
       throw new Error(`[harlowe] (num:) cannot convert ${JSON.stringify(value)} to a number`);
     }
@@ -172,78 +154,19 @@ export class HarloweEngine {
 
   // --- Math ---
 
-  /** Require every argument to be a number (and exactly `count` of them, or at least one if `count` is undefined). */
-  private numberArgs(name: string, args: unknown[], count: number | undefined): number[] {
-    if (count === undefined ? args.length === 0 : args.length !== count) {
-      throw new Error(`[harlowe] (${name}:) got ${args.length} argument(s)`);
-    }
-    for (const a of args) {
-      if (typeof a !== "number" || Number.isNaN(a)) {
-        throw new Error(`[harlowe] (${name}:) requires number arguments, got ${JSON.stringify(a)}`);
-      }
-    }
-    return args as number[];
-  }
+  // The number macros whose result may not be a number.
 
-  /** Math functions dispatched by name. */
-  math(name: string, ...args: unknown[]): number {
-    const arity: Record<string, number> = {
-      round: 1, floor: 1, ceil: 1, abs: 1, sqrt: 1, sin: 1, cos: 1, tan: 1, log: 1,
-      log10: 1, log2: 1, sign: 1, trunc: 1, exp: 1, pow: 2,
-    };
-    const nums = name === "min" || name === "max"
-      ? this.numberArgs(name, args, undefined)
-      : this.numberArgs(name, args, arity[name]);
-    switch (name) {
-      case "round": return Math.round(nums[0]!);
-      case "floor": return Math.floor(nums[0]!);
-      case "ceil": return Math.ceil(nums[0]!);
-      case "abs": return Math.abs(nums[0]!);
-      case "min": return Math.min(...nums);
-      case "max": return Math.max(...nums);
-      case "sqrt": return notNaN(name, Math.sqrt(nums[0]!));
-      case "sin": return Math.sin(nums[0]!);
-      case "cos": return Math.cos(nums[0]!);
-      case "tan": return Math.tan(nums[0]!);
-      case "log": return notNaN(name, Math.log(nums[0]!));
-      case "log10": return notNaN(name, Math.log10(nums[0]!));
-      case "log2": return notNaN(name, Math.log2(nums[0]!));
-      case "pow": return notNaN(name, Math.pow(nums[0]!, nums[1]!));
-      case "sign": return Math.sign(nums[0]!);
-      case "trunc": return Math.trunc(nums[0]!);
-      case "exp": return Math.exp(nums[0]!);
-      default:
-        throw new Error(`[harlowe] unknown math function: ${name}`);
-    }
-  }
-
-  /** Generic value macro dispatcher, keyed by the frontend's normalised macro names. */
-  value_macro(name: string, ...args: unknown[]): unknown {
-    switch (name) {
-      // Primitive constructors
-      case "str": case "string": return this.str(...args);
-      case "num": case "number": return this.num(args[0]);
-      case "random": return this.random(...args);
-      case "either": return this.either(...args);
-      case "a": case "array": return this.array(...args);
-      case "dm": case "datamap": return this.datamap(...args);
-      case "ds": case "dataset": return this.dataset(...args);
-      // Math — delegate to math() dispatcher
-      case "round": case "floor": case "ceil": case "abs":
-      case "min": case "max": case "sqrt": case "sin": case "cos":
-      case "tan": case "log": case "log10": case "log2": case "pow":
-      case "sign": case "trunc": case "exp":
-        return this.math(name, ...args);
-      default:
-        throw new Error(`[harlowe] unknown value macro: ${name}`);
-    }
-  }
+  sqrt(n: number): number { return notNaN("sqrt", Math.sqrt(n)); }
+  log(n: number): number { return notNaN("log", Math.log(n)); }
+  log10(n: number): number { return notNaN("log10", Math.log10(n)); }
+  log2(n: number): number { return notNaN("log2", Math.log2(n)); }
+  pow(base: number, exponent: number): number { return notNaN("pow", Math.pow(base, exponent)); }
 
   // --- Navigation macros ---
 
   /** `(open-url:)` — open a URL in a new window. */
-  open_url(url: unknown): void {
-    window.open(requireString("open-url", url), "");
+  open_url(url: string): void {
+    window.open(url, "");
   }
 }
 
@@ -251,13 +174,6 @@ export class HarloweEngine {
 
 function describe(v: unknown): string {
   return typeof v === "object" && v !== null ? v.constructor.name : JSON.stringify(v) ?? String(v);
-}
-
-function requireString(macro: string, v: unknown): string {
-  if (typeof v !== "string") {
-    throw new Error(`[harlowe] (${macro}:) requires a string, got ${describe(v)}`);
-  }
-  return v;
 }
 
 /** Harlowe compares collection elements structurally (`is`); the runtime compares by identity,

@@ -7,9 +7,10 @@ use crate::pipeline::Diagnostic;
 use crate::project::{ExternalMethodSig, ExternalTypeDef};
 
 use super::block::{Block, BlockId};
-use super::func::{FuncId, Function, InlineHint, MethodKind, Visibility};
+use super::func::{FuncId, Function, Implementation, InlineHint, MethodKind, Visibility};
 use super::inst::Terminator;
 use super::name_table::NameTable;
+use super::primitive::Primitive;
 use super::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
 use super::value::Constant;
 
@@ -376,13 +377,6 @@ pub struct Module {
     /// Not serialised — rebuilt by the frontend on every run.
     #[serde(skip)]
     pub runtime_registry: HashMap<String, FuncId>,
-    /// Set of `FuncId`s for core builtins registered by [`Module::register_core_builtins`].
-    ///
-    /// Used by transforms and backends to identify pure, side-effect-free
-    /// arithmetic/logic/math functions without relying on a name prefix.
-    /// Not serialised — rebuilt by `register_core_builtins` on every run.
-    #[serde(skip)]
-    pub core_builtin_fids: HashSet<FuncId>,
     /// Passage names: original display name → sanitized function name.
     /// Populated by the Twine frontend so the scaffold can build a passage
     /// registry mapping names to callable functions.
@@ -422,6 +416,23 @@ impl Module {
     /// Panics if the `FuncId` is not in the name table.
     pub fn func_name(&self, id: FuncId) -> &str {
         self.name_table.func_name(id)
+    }
+
+    /// The core primitive that `id` declares, if it declares one.
+    pub fn primitive(&self, id: FuncId) -> Option<Primitive> {
+        match self.functions.get(id)?.implementation {
+            Implementation::Primitive(primitive) => Some(primitive),
+            Implementation::Body | Implementation::External => None,
+        }
+    }
+
+    /// The declarations of the core primitives, whose calls have no side
+    /// effects.
+    pub fn primitive_fids(&self) -> HashSet<FuncId> {
+        self.functions
+            .keys()
+            .filter(|&id| self.primitive(id).is_some())
+            .collect()
     }
 
     /// Rebuild the `NameTable` from the `name` fields on `Function` structs.
@@ -655,7 +666,6 @@ impl Module {
             external_type_defs: BTreeMap::new(),
             external_function_sigs: BTreeMap::new(),
             runtime_registry: HashMap::new(),
-            core_builtin_fids: HashSet::new(),
             passage_names: BTreeMap::new(),
             passage_tags: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -684,53 +694,51 @@ impl Module {
             ..Default::default()
         };
         let f64t = Type::Float(64);
-        let reg = |m: &mut Self, name: &str, sig: FunctionSig| -> FuncId {
-            let fid = m.push_runtime_stub(name, sig);
-            m.core_builtin_fids.insert(fid);
-            fid
+        let reg = |m: &mut Self, primitive: Primitive, sig: FunctionSig| -> FuncId {
+            m.push_declaration(primitive.name(), sig, Implementation::Primitive(primitive))
         };
 
         // Arithmetic: add, sub, mul, div, rem — f64 only (no source's f32 arithmetic is
         // representable as a plain f64 operation).
-        let add_f64 = reg(self, "add_f64", bin(f64t.clone()));
-        let sub_f64 = reg(self, "sub_f64", bin(f64t.clone()));
-        let mul_f64 = reg(self, "mul_f64", bin(f64t.clone()));
-        let div_f64 = reg(self, "div_f64", bin(f64t.clone()));
-        let rem_f64 = reg(self, "rem_f64", bin(f64t.clone()));
+        let add_f64 = reg(self, Primitive::AddF64, bin(f64t.clone()));
+        let sub_f64 = reg(self, Primitive::SubF64, bin(f64t.clone()));
+        let mul_f64 = reg(self, Primitive::MulF64, bin(f64t.clone()));
+        let div_f64 = reg(self, Primitive::DivF64, bin(f64t.clone()));
+        let rem_f64 = reg(self, Primitive::RemF64, bin(f64t.clone()));
         // Wrapping 32-bit addition: only called explicitly by name (the
         // arithmetic helpers refuse Int(32) operands).
-        reg(self, "add_i32", bin(Type::Int(32)));
+        reg(self, Primitive::AddI32, bin(Type::Int(32)));
         // Wrapping 32-bit subtraction and multiplication: the two's-complement
         // result modulo 2^32 of two int32 operands (the multiplication is exact
         // in 32 bits, not a double product rounded and then wrapped).
-        reg(self, "sub_i32", bin(Type::Int(32)));
-        reg(self, "mul_i32", bin(Type::Int(32)));
+        reg(self, Primitive::SubI32, bin(Type::Int(32)));
+        reg(self, Primitive::MulI32, bin(Type::Int(32)));
         // String concatenation
-        reg(self, "concat_str", bin(Type::String));
+        reg(self, Primitive::ConcatStr, bin(Type::String));
 
         // Negation: neg — f64
-        let neg_f64 = reg(self, "neg_f64", un(f64t.clone()));
+        let neg_f64 = reg(self, Primitive::NegF64, un(f64t.clone()));
 
         // Boolean
-        let not_bool = reg(self, "not_bool", un(Type::Bool));
-        let and_bool = reg(self, "and_bool", bin(Type::Bool));
-        let or_bool = reg(self, "or_bool", bin(Type::Bool));
+        let not_bool = reg(self, Primitive::NotBool, un(Type::Bool));
+        let and_bool = reg(self, Primitive::AndBool, bin(Type::Bool));
+        let or_bool = reg(self, Primitive::OrBool, bin(Type::Bool));
 
         // Bitwise: bitand, bitor, bitxor, shl, shr, lshr — i32 operands only.
         // Float(64) operands are a GML-specific behaviour (bitwise on Reals via
         // implicit ToInt32 coercion).  The GML frontend coerces Float(64) → Int(32)
         // before emitting these ops and coerces the Int(32) result back to Float(64).
-        let bitand = reg(self, "bitand_i32", bin(Type::Int(32)));
-        let bitor = reg(self, "bitor_i32", bin(Type::Int(32)));
-        let bitxor = reg(self, "bitxor_i32", bin(Type::Int(32)));
-        let shl = reg(self, "shl_i32", bin(Type::Int(32)));
-        let shr = reg(self, "shr_i32", bin(Type::Int(32)));
+        let bitand = reg(self, Primitive::BitandI32, bin(Type::Int(32)));
+        let bitor = reg(self, Primitive::BitorI32, bin(Type::Int(32)));
+        let bitxor = reg(self, Primitive::BitxorI32, bin(Type::Int(32)));
+        let shl = reg(self, Primitive::ShlI32, bin(Type::Int(32)));
+        let shr = reg(self, Primitive::ShrI32, bin(Type::Int(32)));
         // Logical (zero-filling) right shift of the 32-bit pattern: the count is
         // the low 5 bits of the right operand and the result is the unsigned
         // 32-bit value, so its type is `UInt(32)` (`-1 lshr 0` is 4294967295).
         let lshr = reg(
             self,
-            "lshr_i32",
+            Primitive::LshrI32,
             FunctionSig {
                 params: vec![Type::Int(32), Type::Int(32)],
                 return_ty: Type::UInt(32),
@@ -739,38 +747,38 @@ impl Module {
         );
 
         // Bitwise NOT — i32 only (same rationale as above).
-        let bitnot = reg(self, "bitnot_i32", un(Type::Int(32)));
+        let bitnot = reg(self, Primitive::BitnotI32, un(Type::Int(32)));
 
         // 64-bit bitwise operations on `Int(64)` operands, exact in the full
         // 64 bits (no ToInt32 narrowing). `shl_i64` takes the count as the
         // low 6 bits of its right operand (two's complement, so a negative
         // count is masked too) and wraps the result to 64 bits.
-        reg(self, "bitand_i64", bin(Type::Int(64)));
-        reg(self, "bitor_i64", bin(Type::Int(64)));
-        reg(self, "bitxor_i64", bin(Type::Int(64)));
-        reg(self, "shl_i64", bin(Type::Int(64)));
-        reg(self, "bitnot_i64", un(Type::Int(64)));
+        reg(self, Primitive::BitandI64, bin(Type::Int(64)));
+        reg(self, Primitive::BitorI64, bin(Type::Int(64)));
+        reg(self, Primitive::BitxorI64, bin(Type::Int(64)));
+        reg(self, Primitive::ShlI64, bin(Type::Int(64)));
+        reg(self, Primitive::BitnotI64, un(Type::Int(64)));
         // Arithmetic right shift of a signed 64-bit integer: the sign bit is
         // copied into the vacated bits, and the count is the low 6 bits of the
         // right operand (two's complement, so a negative count is masked too).
         // The result is always in range, so it needs no wrapping.
-        reg(self, "shr_i64", bin(Type::Int(64)));
+        reg(self, Primitive::ShrI64, bin(Type::Int(64)));
         // Wrapping 64-bit addition, subtraction and multiplication: the
         // two's-complement result modulo 2^64 of two `Int(64)` operands.
-        reg(self, "add_i64", bin(Type::Int(64)));
-        reg(self, "sub_i64", bin(Type::Int(64)));
-        reg(self, "mul_i64", bin(Type::Int(64)));
+        reg(self, Primitive::AddI64, bin(Type::Int(64)));
+        reg(self, Primitive::SubI64, bin(Type::Int(64)));
+        reg(self, Primitive::MulI64, bin(Type::Int(64)));
         // Signed 64-bit division, truncating toward zero, wrapped to 64 bits
         // (`i64::MIN / -1` is `i64::MIN`). The divisor must not be zero: the
         // result is not defined, and a bigint division by zero throws.
-        reg(self, "div_i64", bin(Type::Int(64)));
+        reg(self, Primitive::DivI64, bin(Type::Int(64)));
         // Truncation of a finite `Float(64)` toward zero to an `Int(64)`. The
         // caller guarantees that the operand is finite and that its truncation
         // is within the 64-bit signed range; the result for any other operand
         // is not defined (a bigint conversion of one throws).
         reg(
             self,
-            "trunc_f64_i64",
+            Primitive::TruncF64I64,
             FunctionSig {
                 params: vec![Type::Float(64)],
                 return_ty: Type::Int(64),
@@ -787,7 +795,7 @@ impl Module {
         // `string_length_str(s)` is the number of units of `s`.
         reg(
             self,
-            "string_length_str",
+            Primitive::StringLengthStr,
             FunctionSig {
                 params: vec![Type::String],
                 return_ty: Type::Int(32),
@@ -800,7 +808,7 @@ impl Module {
         // defined.
         reg(
             self,
-            "string_code_unit_at_str",
+            Primitive::StringCodeUnitAtStr,
             FunctionSig {
                 params: vec![Type::String, Type::Int(32)],
                 return_ty: Type::Int(32),
@@ -813,7 +821,7 @@ impl Module {
         // is not defined.
         reg(
             self,
-            "string_slice_str",
+            Primitive::StringSliceStr,
             FunctionSig {
                 params: vec![Type::String, Type::Int(32), Type::Int(32)],
                 return_ty: Type::String,
@@ -834,7 +842,7 @@ impl Module {
         // argument is not defined.
         reg(
             self,
-            "format_e_f64",
+            Primitive::FormatEF64,
             FunctionSig {
                 params: vec![Type::Float(64), Type::Int(32)],
                 return_ty: Type::String,
@@ -849,7 +857,7 @@ impl Module {
         // defined.
         reg(
             self,
-            "parse_f64_str",
+            Primitive::ParseF64Str,
             FunctionSig {
                 params: vec![Type::String],
                 return_ty: Type::Float(64),
@@ -858,64 +866,82 @@ impl Module {
         );
 
         // Math: single-argument f64 → f64.
-        for op in &[
-            "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "exp", "ln", "log2", "log10",
-            "abs", "floor", "ceil", "trunc", "sign",
+        for op in [
+            Primitive::SinF64,
+            Primitive::CosF64,
+            Primitive::TanF64,
+            Primitive::AsinF64,
+            Primitive::AcosF64,
+            Primitive::AtanF64,
+            Primitive::SqrtF64,
+            Primitive::ExpF64,
+            Primitive::LnF64,
+            Primitive::Log2F64,
+            Primitive::Log10F64,
+            Primitive::AbsF64,
+            Primitive::FloorF64,
+            Primitive::CeilF64,
+            Primitive::TruncF64,
+            Primitive::SignF64,
         ] {
-            let fid = self.push_runtime_stub(format!("{op}_f64"), un(Type::Float(64)));
-            self.core_builtin_fids.insert(fid);
+            reg(self, op, un(Type::Float(64)));
         }
 
         // Math: two-argument (f64, f64) → f64.
-        for op in &["atan2", "pow", "hypot", "min", "max"] {
-            let fid = self.push_runtime_stub(format!("{op}_f64"), bin(Type::Float(64)));
-            self.core_builtin_fids.insert(fid);
+        for op in [
+            Primitive::Atan2F64,
+            Primitive::PowF64,
+            Primitive::HypotF64,
+            Primitive::MinF64,
+            Primitive::MaxF64,
+        ] {
+            reg(self, op, bin(Type::Float(64)));
         }
 
         // string_split: (String, String) -> Array(String)  [s, sep]
-        let fid = self.push_runtime_stub(
-            "string_split_str",
+        reg(
+            self,
+            Primitive::StringSplitStr,
             FunctionSig {
                 params: vec![Type::String, Type::String],
                 return_ty: Type::Array(Box::new(Type::String)),
                 ..Default::default()
             },
         );
-        self.core_builtin_fids.insert(fid);
         // array_length: (Array(Value)) -> Float(64)
-        let fid = self.push_runtime_stub(
-            "array_length_arr",
+        reg(
+            self,
+            Primitive::ArrayLengthArr,
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::Value))],
                 return_ty: Type::Float(64),
                 ..Default::default()
             },
         );
-        self.core_builtin_fids.insert(fid);
         // array_contains: (Array(Value), Value) -> Bool
-        let fid = self.push_runtime_stub(
-            "array_contains_arr",
+        reg(
+            self,
+            Primitive::ArrayContainsArr,
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::Value)), Type::Value],
                 return_ty: Type::Bool,
                 ..Default::default()
             },
         );
-        self.core_builtin_fids.insert(fid);
         // string_join_arr: (Array(String), String) -> String  — emit as arr.join(sep)
-        let fid = self.push_runtime_stub(
-            "string_join_arr",
+        reg(
+            self,
+            Primitive::StringJoinArr,
             FunctionSig {
                 params: vec![Type::Array(Box::new(Type::String)), Type::String],
                 return_ty: Type::String,
                 ..Default::default()
             },
         );
-        self.core_builtin_fids.insert(fid);
         // select: (Bool, Value, Value) -> Value  — emit as cond ? on_true : on_false
         let select = reg(
             self,
-            "select",
+            Primitive::Select,
             FunctionSig {
                 params: vec![Type::Bool, Type::Value, Type::Value],
                 return_ty: Type::Value,
@@ -931,12 +957,12 @@ impl Module {
             return_ty: Type::Bool,
             ..Default::default()
         };
-        let cmp_eq = reg(self, "cmp_eq", cmp_sig());
-        let cmp_ne = reg(self, "cmp_ne", cmp_sig());
-        let cmp_lt = reg(self, "cmp_lt", cmp_sig());
-        let cmp_le = reg(self, "cmp_le", cmp_sig());
-        let cmp_ge = reg(self, "cmp_ge", cmp_sig());
-        let cmp_gt = reg(self, "cmp_gt", cmp_sig());
+        let cmp_eq = reg(self, Primitive::CmpEq, cmp_sig());
+        let cmp_ne = reg(self, Primitive::CmpNe, cmp_sig());
+        let cmp_lt = reg(self, Primitive::CmpLt, cmp_sig());
+        let cmp_le = reg(self, Primitive::CmpLe, cmp_sig());
+        let cmp_ge = reg(self, Primitive::CmpGe, cmp_sig());
+        let cmp_gt = reg(self, Primitive::CmpGt, cmp_sig());
 
         CoreFuncs {
             add_f64,
@@ -975,8 +1001,7 @@ impl Module {
     /// Frontends call this before translation to declare typed arithmetic,
     /// logic, and stdlib builtins they will emit as `Op::Call`.
     ///
-    /// The linear emitter dispatches on exact name membership (via
-    /// `core_builtin_fids`) to emit the corresponding target-language operator
+    /// The linear emitter dispatches on the core primitives to emit the corresponding target-language operator
     /// rather than a function call.
     ///
     /// # Errors
@@ -1000,16 +1025,21 @@ impl Module {
                 "register_runtime: '{name}' is already defined as a function"
             )));
         }
-        Ok(self.push_runtime_stub(name, sig))
+        Ok(self.push_declaration(name, sig, Implementation::External))
     }
 
-    /// Push a runtime stub without checking the registry for a duplicate.
+    /// Push a declaration without checking the registry for a duplicate.
     ///
     /// Only for [`Module::register_core_builtins`], which registers distinct
     /// literal names into an empty registry (the `core_builtin_count` test
     /// asserts every one of them landed); every other caller goes through
     /// [`Module::register_runtime`].
-    fn push_runtime_stub(&mut self, name: impl Into<String>, sig: FunctionSig) -> FuncId {
+    fn push_declaration(
+        &mut self,
+        name: impl Into<String>,
+        sig: FunctionSig,
+        implementation: Implementation,
+    ) -> FuncId {
         let name = name.into();
         let entry_block = Block {
             params: Vec::new(),
@@ -1033,6 +1063,7 @@ impl Module {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
+            implementation,
             inline_hint: InlineHint::Default,
         };
         let id = self.push_function_unchecked(func);
@@ -1124,6 +1155,7 @@ impl Module {
         stub.insts = built.insts;
         stub.value_types = built.value_types;
         stub.entry = built.entry;
+        stub.implementation = Implementation::Body;
         stub.inline_hint = hint;
         Ok(())
     }

@@ -5,8 +5,7 @@
 
 /** Harlowe Audio (HAL) runtime module.
  *
- * Implements `Harlowe.Audio.*` system calls for the HAL (Harlowe Audio
- * Library) macros: `(track:)`, `(masteraudio:)`, `(newtrack:)`,
+ * Implements the HAL (Harlowe Audio Library) macros: `(track:)`, `(masteraudio:)`, `(newtrack:)`,
  * `(newplaylist:)`, `(newgroup:)`, `(playlist:)`, `(group:)`.
  *
  * HAL is a third-party library by ChapelR (https://github.com/ChapelR/harlowe-audio).

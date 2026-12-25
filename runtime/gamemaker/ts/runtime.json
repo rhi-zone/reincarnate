@@ -1,9 +1,5 @@
 {
-  "system_modules": {
-    "GameMaker.Argument": {
-      "path": "gamemaker/argument"
-    }
-  },
+  "engine": "GameMaker",
   "runtime_type": {
     "name": "GameRuntime",
     "path": "gamemaker/runtime"

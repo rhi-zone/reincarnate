@@ -150,6 +150,18 @@ fn fmt_method_kind(kind: MethodKind, f: &mut fmt::Formatter<'_>) -> fmt::Result 
     }
 }
 
+/// The name of a function, or its id if it has none here.
+fn fmt_func(
+    func: FuncId,
+    func_names: &HashMap<FuncId, String>,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    match func_names.get(&func) {
+        Some(name) => write!(f, "{name:?}"),
+        None => write!(f, "func{}", func.index()),
+    }
+}
+
 fn fmt_op(
     op: &Op,
     f: &mut fmt::Formatter<'_>,
@@ -213,7 +225,7 @@ fn fmt_op(
         } => {
             // Pretty-print builtin-looking ops with their mnemonic (e.g.
             // `add_i64` → `add`), stripping the type suffix. This is a name
-            // heuristic, not `core_builtin_fids` membership: any callee whose
+            // heuristic, not whether it is a core primitive: any callee whose
             // name ends in one of the suffixes below is printed as `base args`
             // without `call`.
             let fname = func_names.get(callee_fid).map(|s| s.as_str()).unwrap_or("");
@@ -247,26 +259,6 @@ fn fmt_op(
             write!(f, "call_indirect ")?;
             fmt_value(*callee, f)?;
             write!(f, "(")?;
-            fmt_value_list(args, f)?;
-            write!(f, ")")
-        }
-        Op::SystemCall {
-            system,
-            method,
-            args,
-        } => {
-            write!(f, "syscall {system:?}.{method:?}(")?;
-            fmt_value_list(args, f)?;
-            write!(f, ")")
-        }
-        Op::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            write!(f, "call_method ")?;
-            fmt_value(*receiver, f)?;
-            write!(f, ".{method:?}(")?;
             fmt_value_list(args, f)?;
             write!(f, ")")
         }
@@ -315,7 +307,9 @@ fn fmt_op(
             Ok(())
         }
         Op::CoroutineCreate { func, args } => {
-            write!(f, "coroutine_create {func:?}(")?;
+            write!(f, "coroutine_create ")?;
+            fmt_func(*func, func_names, f)?;
+            write!(f, "(")?;
             fmt_value_list(args, f)?;
             write!(f, ")")
         }
@@ -324,7 +318,8 @@ fn fmt_op(
             fmt_value(*val, f)
         }
         Op::MakeClosure { func, captures } => {
-            write!(f, "make_closure {func:?}")?;
+            write!(f, "make_closure ")?;
+            fmt_func(*func, func_names, f)?;
             for cap in captures {
                 write!(f, ", ")?;
                 fmt_value(*cap, f)?;
@@ -927,25 +922,6 @@ fn consts() -> void {
         assert!(output.contains("v1: {string -> bool}"));
         assert!(output.contains("v2: ?f64"));
         assert!(output.contains("v3: (i64, bool)"));
-    }
-
-    #[test]
-    fn print_syscall() {
-        let sig = FunctionSig {
-            params: vec![],
-            return_ty: Type::Void,
-            ..Default::default()
-        };
-        let mut fb =
-            FunctionBuilder::new("draw", sig, Visibility::Private, &TypeVarAllocator::new());
-        let x = fb.const_int64(10);
-        let y = fb.const_int64(20);
-        fb.system_call("Graphics", "drawRect", &[x, y], Type::Void);
-        fb.ret(None);
-        let func = fb.build();
-
-        let output = format!("{func}");
-        assert!(output.contains(r#"v2: void = syscall "Graphics"."drawRect"(v0, v1)"#));
     }
 
     #[test]

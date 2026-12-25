@@ -136,28 +136,17 @@ pub enum Op {
     },
 
     // -- Calls --
-    /// Direct function call.
+    /// Call of a declared function, by id. How it is implemented is the
+    /// function's own ([`Implementation`](super::func::Implementation)).
     Call { func: FuncId, args: Vec<ValueId> },
     /// Create a closure: packages a function with captured outer-scope values.
     /// `captures` are bound to the function's capture params (in declaration order).
     MakeClosure {
-        func: String,
+        func: FuncId,
         captures: Vec<ValueId>,
     },
     /// Indirect call through a value (function pointer / closure).
     CallIndirect { callee: ValueId, args: Vec<ValueId> },
-    /// System trait method call — string-based, resolved at codegen.
-    SystemCall {
-        system: String,
-        method: String,
-        args: Vec<ValueId>,
-    },
-    /// Method call on a receiver: `receiver.method(args...)`.
-    MethodCall {
-        receiver: ValueId,
-        method: String,
-        args: Vec<ValueId>,
-    },
 
     // -- Type operations --
     /// Cast a value to a type.
@@ -179,8 +168,8 @@ pub enum Op {
     // -- Coroutines --
     /// Yield a value from a coroutine.
     Yield(Option<ValueId>),
-    /// Create a coroutine from a function reference.
-    CoroutineCreate { func: String, args: Vec<ValueId> },
+    /// Create a coroutine that runs a declared function.
+    CoroutineCreate { func: FuncId, args: Vec<ValueId> },
     /// Resume a coroutine, returning the yielded value.
     CoroutineResume(ValueId),
 
@@ -207,8 +196,6 @@ impl Op {
             Op::Call { .. } => "Call",
             Op::MakeClosure { .. } => "MakeClosure",
             Op::CallIndirect { .. } => "CallIndirect",
-            Op::SystemCall { .. } => "SystemCall",
-            Op::MethodCall { .. } => "MethodCall",
             Op::Cast(..) => "Cast",
             Op::TypeCheck(..) => "TypeCheck",
             Op::StructInit { .. } => "StructInit",

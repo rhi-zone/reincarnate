@@ -246,7 +246,7 @@ mod tests {
         module
             .runtime_registry
             .get(name)
-            .is_some_and(|fid| module.functions[*fid].inline_hint.has_body())
+            .is_some_and(|fid| module.functions[*fid].has_body())
     }
 
     #[test]

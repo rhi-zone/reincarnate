@@ -995,7 +995,7 @@ fn translate_op(
             let obj = pop1(stack, loc)?;
             // The only constructsuper translated is the zero-argument call of
             // an `Object`-derived constructor on `this`: Object's constructor
-            // has no effect, and the target omits the call. A call to a
+            // has no effect, so nothing is emitted for it. A call to a
             // program class's constructor is not checked against that
             // constructor's required and optional parameter counts, nor
             // against the target's rule that `super()` precede any use of
@@ -1009,7 +1009,6 @@ fn translate_op(
             if !args.is_empty() {
                 return Err(unrepresentable(loc, SUPER_ARGS));
             }
-            fb.system_call("Flash.Class", "constructSuper", &[obj], Type::Void);
         }
 
         // ====================================================================
@@ -1022,14 +1021,16 @@ fn translate_op(
             // A key must be a string constant: the target builds an object
             // literal, and a `__proto__` key in one sets the prototype instead
             // of defining a property.
-            for key in pairs.chunks_exact(2).map(|pair| pair[0]) {
-                match fb.try_get_const(key) {
-                    Some(Constant::String(name)) if name != "__proto__" => {}
+            let mut fields = Vec::with_capacity(pairs.len() / 2);
+            for pair in pairs.chunks_exact(2) {
+                match fb.try_get_const(pair[0]) {
+                    Some(Constant::String(name)) if name != "__proto__" => {
+                        fields.push((name.clone(), pair[1]));
+                    }
                     _ => return Err(unrepresentable(loc, OBJECT_KEY)),
                 }
             }
-            let ty = fb.fresh_var();
-            let v = fb.system_call("Flash.Object", "newObject", &pairs, ty);
+            let v = fb.struct_init("Object", fields);
             stack.push(v);
         }
         Op::NewArray { .. } => {
@@ -2259,8 +2260,8 @@ mod tests {
         .unwrap();
         let output = format!("{func}");
         assert!(
-            output.contains("syscall \"Flash.Object\".\"newObject\""),
-            "expected newObject syscall in:\n{output}"
+            output.contains("struct_init"),
+            "expected an object literal in:\n{output}"
         );
         assert!(
             output.contains("\"x\""),
@@ -2512,7 +2513,7 @@ mod tests {
     }
 
     #[test]
-    fn untranslatable_system_calls_are_rejected() {
+    fn untranslatable_operations_are_rejected() {
         // (code, expected fragment of the error)
         let cases: Vec<(Vec<u8>, &str)> = vec![
             (vec![0x24, 1, 0x95, 0x48], "typeof"),
@@ -2608,7 +2609,7 @@ mod tests {
     }
 
     #[test]
-    fn construct_super_of_object_is_translated() {
+    fn construct_super_of_object_does_nothing() {
         // getlocal 0, constructsuper argc:0, returnvoid
         let func = translate_on_this(
             empty_pool(),
@@ -2617,11 +2618,11 @@ mod tests {
             MethodContext::ObjectConstructor,
         )
         .unwrap();
-        let output = format!("{func}");
-        assert!(
-            output.contains("constructSuper"),
-            "unexpected output:\n{output}"
-        );
+        let calls = func
+            .insts
+            .values()
+            .any(|inst| matches!(inst.op, reincarnate_core::ir::Op::Call { .. }));
+        assert!(!calls, "{func}");
     }
 
     #[test]

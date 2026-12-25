@@ -2,7 +2,7 @@
 //!
 //! Prints `JsFunction` → TypeScript source. Handles all TS-specific formatting:
 //! type annotations, identifier sanitization, precedence-based parenthesization.
-//! Contains zero engine knowledge — all SystemCall resolution happened during
+//! Contains zero engine knowledge — all engine-specific resolution happened during
 //! the `lower` pass.
 
 use std::cell::{Cell, RefCell};
@@ -564,16 +564,8 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                         // the source expression may return `unknown` (e.g. State.get),
                         // and TypeScript requires an explicit `as T` to assign
                         // `unknown → T`. A type annotation alone causes TS2322.
-                        //
-                        // SystemCall inits must also NOT be stripped: runtime functions
-                        // like `State.get(name)` return `unknown` in TypeScript regardless
-                        // of what type inference narrowed the IR value to.  Stripping
-                        // `as any[]` or `as string` leaves `unknown` assigned to a typed
-                        // variable → TS2322.
-                        let is_syscall_init = matches!(expr.as_ref(), JsExpr::SystemCall { .. });
                         let is_ts_assertion = matches!(kind, CastKind::NullableCoerce)
-                            && !matches!(ty, Type::Instance(..))
-                            && !is_syscall_init;
+                            && !matches!(ty, Type::Instance(..));
                         if cast_ty == ty && is_ts_assertion {
                             let _ = writeln!(
                                 out,
@@ -600,11 +592,8 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
                         // the (Some(ty), Some(init)) branch above.  Coerce (struct/
                         // enum TS assertions) must keep the `as T` in the expression
                         // even when there is no existing type annotation.
-                        // SystemCall inits must also NOT be stripped (see above comment).
-                        let is_syscall_init = matches!(expr.as_ref(), JsExpr::SystemCall { .. });
                         let is_ts_assertion = matches!(kind, CastKind::NullableCoerce)
-                            && !matches!(ty, Type::Instance(..))
-                            && !is_syscall_init;
+                            && !matches!(ty, Type::Instance(..));
                         if is_ts_assertion {
                             // Strip TS assertion, use type annotation + inner expr.
                             let _ = writeln!(
@@ -656,23 +645,7 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
         }
 
         JsStmt::Expr(expr) => {
-            let s = if let JsExpr::SystemCall {
-                system,
-                method,
-                args,
-            } = expr
-            {
-                let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
-                let sys_ident = ident(cx, system);
-                let safe_method = if is_valid_js_ident(method) {
-                    format!(".{method}")
-                } else {
-                    format!("[\"{}\"]", escape_js_string(method))
-                };
-                format!("{sys_ident}{safe_method}({})", args_str.join(", "))
-            } else {
-                print_expr(cx, expr)
-            };
+            let s = print_expr(cx, expr);
             if s.starts_with('{') {
                 let _ = writeln!(out, "{indent}({s});");
             } else {
@@ -1132,32 +1105,12 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             //   `new (f(a,b))()` not `new f(a,b)()`
             //   `new (x as T)()` not `new x as T()`
             let callee_str = match callee.as_ref() {
-                JsExpr::Call { .. } | JsExpr::SystemCall { .. } | JsExpr::Cast { .. } => {
+                JsExpr::Call { .. } | JsExpr::Cast { .. } => {
                     format!("({})", print_expr(cx, callee))
                 }
                 _ => print_expr(cx, callee),
             };
             format!("new {}({})", callee_str, args_str.join(", "))
-        }
-
-        JsExpr::TypeOf(inner) => {
-            format!("typeof {}", print_expr_operand(cx, inner))
-        }
-
-        JsExpr::In { key, object } => {
-            format!(
-                "{} in {}",
-                print_expr_operand(cx, key),
-                print_expr_operand(cx, object),
-            )
-        }
-
-        JsExpr::Delete { object, key } => {
-            format!(
-                "delete {}[{}]",
-                print_expr_operand(cx, object),
-                print_expr(cx, key)
-            )
         }
 
         JsExpr::SuperCall { args } => {
@@ -1195,22 +1148,6 @@ fn print_expr(cx: &Printer<'_>, expr: &JsExpr) -> String {
             print_stmts(cx, body, &mut out, "  ");
             out.push('}');
             out
-        }
-
-        // --- Fallback: unmapped system call ---
-        JsExpr::SystemCall {
-            system,
-            method,
-            args,
-        } => {
-            let args_str: Vec<_> = args.iter().map(|e| print_expr(cx, e)).collect();
-            let sys_ident = ident(cx, system);
-            let safe_method = if is_valid_js_ident(method) {
-                format!(".{method}")
-            } else {
-                format!("[\"{}\"]", escape_js_string(method))
-            };
-            format!("{sys_ident}{safe_method}({})", args_str.join(", "))
         }
     }
 }
@@ -1271,7 +1208,6 @@ fn needs_parens(expr: &JsExpr) -> bool {
         | JsExpr::LogicalAnd { .. }
         | JsExpr::Unary { .. }
         | JsExpr::Not(_)
-        | JsExpr::In { .. }
         | JsExpr::Assign { .. }
         | JsExpr::ArrowFunction { .. } => true,
         _ => false,

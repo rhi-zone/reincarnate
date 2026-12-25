@@ -1199,7 +1199,7 @@ mod tests {
         let source = emit_module_to_string(
             module,
             &LoweringConfig::default(),
-            None,
+            Some(&crate::translate::runner_results::runtime_config()),
             &DebugConfig::none(),
         )
         .expect("the module emits");

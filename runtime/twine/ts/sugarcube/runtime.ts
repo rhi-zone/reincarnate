@@ -15,10 +15,8 @@ import { SCState } from "./state";
 import { SCOutput } from "./output";
 import { SCAudio } from "./audio";
 import { SCDOM } from "./dom";
-import { SCWidget } from "./widget";
 import { SCNavigation } from "./navigation";
 import { SCSetup } from "./setup";
-import { SCEngine } from "./engine";
 import { Wikifier } from "./wikifier";
 
 // HANDWRITTEN
@@ -28,9 +26,7 @@ export class SugarCubeRuntime {
   readonly Output: SCOutput;
   readonly Audio: SCAudio;
   readonly DOM: SCDOM;
-  readonly Widget: SCWidget;
   readonly Navigation: SCNavigation;
-  readonly Engine: SCEngine;
 
   constructor() {
     this.Setup = new SCSetup();
@@ -39,9 +35,7 @@ export class SugarCubeRuntime {
     this.Output = new SCOutput(this);
     this.Audio = new SCAudio();
     this.DOM = new SCDOM(this);
-    this.Widget = new SCWidget();
     this.Navigation = new SCNavigation(this);
-    this.Engine = new SCEngine();
   }
 
   /**

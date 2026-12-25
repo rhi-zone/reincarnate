@@ -14,7 +14,7 @@ use super::ty::Type;
 use super::value::Constant;
 
 /// A high-level expression. Side effects come from calls (`Call`,
-/// `CallIndirect`, `SystemCall`, `MethodCall`, `CoroutineCreate`),
+/// `CallIndirect`, `CoroutineCreate`),
 /// `CoroutineResume`, `Yield` and `PostIncrement`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -39,18 +39,6 @@ pub enum Expr {
     Call { func: String, args: Vec<Expr> },
     /// Indirect call: `callee(args...)`.
     CallIndirect { callee: Box<Expr>, args: Vec<Expr> },
-    /// System call: `system.method(args...)`.
-    SystemCall {
-        system: String,
-        method: String,
-        args: Vec<Expr>,
-    },
-    /// Method call: `receiver.method(args...)`.
-    MethodCall {
-        receiver: Box<Expr>,
-        method: String,
-        args: Vec<Expr>,
-    },
     /// Ternary: `cond ? then_val : else_val`.
     Ternary {
         cond: Box<Expr>,

@@ -7,7 +7,7 @@
 //! - an IR body attached by `register_runtime_bodies` (`InlineHint::Always`);
 //! - the runtime library, signalled in the IR by `_rt: GameRuntime` as
 //!   parameter 0 (injected for every function in `STATEFUL_RUNTIME_FUNS`);
-//! - a core arithmetic builtin (`Module::core_builtin_fids`);
+//! - a core arithmetic builtin (`Module::primitive`);
 //! - a function this frontend itself declared as lowered by the backend
 //!   (backend primitives, syscall intrinsics, `@@NewGMLObject@@`).
 //!
@@ -39,9 +39,9 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 
     let is_implemented = |fid: FuncId| -> bool {
         let f = &module.functions[fid];
-        f.inline_hint.has_body()
+        f.has_body()
             || declared.contains(&fid)
-            || module.core_builtin_fids.contains(&fid)
+            || module.primitive(fid).is_some()
             || (rt_ty.is_some() && f.sig.params.first() == rt_ty.as_ref())
     };
 
@@ -64,7 +64,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
             if !runtime_fids.contains(func) {
                 continue;
             }
-            if module.functions[*func].inline_hint.has_body() {
+            if module.functions[*func].has_body() {
                 work.push(*func);
             } else if !is_implemented(*func) {
                 // Name every spelling the program may have used (aliases share a FuncId).

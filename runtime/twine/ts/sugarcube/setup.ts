@@ -6,8 +6,7 @@
 /** SugarCube `setup` namespace — a plain, freely writable object in 2.36.
  *
  * Game authors store configuration data (item lists, lookup tables, etc.) on
- * `setup.*`. This class is its only store and backs the `SugarCube.Setup.get/set` SystemCalls emitted by the
- * translator for `setup.X` property accesses.
+ * `setup.*`. This class is its only store.
  */
 // HANDWRITTEN
 export class SCSetup {

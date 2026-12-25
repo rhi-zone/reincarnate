@@ -295,7 +295,6 @@ impl Frontend for GameMakerFrontend {
             bc_version,
             &combined_registry,
             &declared_returns,
-            &user_func_registry,
             &user_func_names,
             &rt_ty,
             &input.source,
@@ -369,6 +368,7 @@ impl Frontend for GameMakerFrontend {
                 let local_names = resolve_local_names(locals, &dw)
                     .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
 
+                let first_closure = mb.next_function_id();
                 let ctx = TranslateCtx {
                     function_names: &function_names,
                     asset_ref_names: &asset_ref_names,
@@ -402,20 +402,15 @@ impl Frontend for GameMakerFrontend {
                     rt_ty: rt_ty.clone(),
                     stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
                     gms23_constructor_names: &gms23_constructor_names,
+                    first_closure,
                 };
 
-                let (func, extra_funcs) =
+                let (func, closures) =
                     translate::translate_code_entry(entry_code.bytes, func_name, &ctx).map_err(
                         |e| translate_err(&input.source, format!("stub {func_name}: {e}")),
                     )?;
+                translate::add_closures(&mut mb, first_closure, closures)?;
                 mb.replace_function(*fid, func)?;
-                for extra in extra_funcs {
-                    if let Some(&efid) = user_func_registry.get(&extra.name) {
-                        mb.replace_function(efid, extra)?;
-                    } else {
-                        mb.add_function(extra)?;
-                    }
-                }
                 stub_count += 1;
             }
             if stub_count > 0 {
@@ -614,6 +609,7 @@ fn translate_scripts(
         let local_names = resolve_local_names(locals, dw)
             .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
 
+        let first_closure = mb.next_function_id();
         let ctx = TranslateCtx {
             function_names,
             asset_ref_names,
@@ -634,6 +630,7 @@ fn translate_scripts(
             ancestor_indices: HashSet::new(),
             script_names,
             gms23_constructor_names,
+            first_closure,
             is_event_handler: false,
             is_with_body: false,
             bytecode_version: bc_version.bytecode,
@@ -649,7 +646,7 @@ fn translate_scripts(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        let (mut func, extra_funcs) =
+        let (mut func, closures) =
             translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
                 .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
         // Tag GMS2.3+ constructors, but skip anonymous/nested ones
@@ -658,18 +655,12 @@ fn translate_scripts(
         if is_constructor && !func_name.starts_with("___struct___") {
             func.method_kind = MethodKind::Constructor;
         }
+        translate::add_closures(mb, first_closure, closures)?;
         // Use replace_function for pre-registered stubs, add_function for new ones.
         if let Some(&fid) = user_func_registry.get(&func.name) {
             mb.replace_function(fid, func)?;
         } else {
             mb.add_function(func)?;
-        }
-        for extra in extra_funcs {
-            if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra)?;
-            } else {
-                mb.add_function(extra)?;
-            }
         }
         translated += 1;
     }
@@ -696,7 +687,6 @@ fn translate_global_inits(
     bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
     declared_returns: &HashMap<FuncId, Type>,
-    user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
     source: &Path,
@@ -749,6 +739,7 @@ fn translate_global_inits(
         let local_names = resolve_local_names(locals, dw)
             .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
 
+        let first_closure = mb.next_function_id();
         let ctx = TranslateCtx {
             function_names,
             asset_ref_names,
@@ -769,6 +760,7 @@ fn translate_global_inits(
             ancestor_indices: HashSet::new(),
             script_names,
             gms23_constructor_names,
+            first_closure,
             is_event_handler: false,
             is_with_body: false,
             bytecode_version: bc_version.bytecode,
@@ -784,17 +776,10 @@ fn translate_global_inits(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        let (func, extra_funcs) =
-            translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
-                .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        let (func, closures) = translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        translate::add_closures(mb, first_closure, closures)?;
         mb.add_function(func)?;
-        for extra in extra_funcs {
-            if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra)?;
-            } else {
-                mb.add_function(extra)?;
-            }
-        }
         count += 1;
     }
     Ok(count)

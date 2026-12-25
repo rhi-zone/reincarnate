@@ -5,7 +5,7 @@ use super::*;
 use crate::entity::EntityRef;
 use crate::ir::builder::{FunctionBuilder, ModuleBuilder};
 use crate::ir::coroutine::CoroutineInfo;
-use crate::ir::func::{CaptureMode, InlineHint, MethodKind, Visibility};
+use crate::ir::func::{CaptureMode, Implementation, MethodKind, Visibility};
 use crate::ir::inst::{CastKind, CmpKind, Inst, Op, Terminator};
 use crate::ir::module::{ClassDef, FieldDef, Global, StaticField, StructDef};
 use crate::ir::ty::FunctionSig;
@@ -431,7 +431,7 @@ fn an_uncalled_declaration_with_value_is_not_code() {
 fn a_runtime_function_with_a_body_is_checked() {
     let mut mb = ModuleBuilder::new("m");
     let id = mb.register_runtime("body", sig(&[], F64)).unwrap();
-    mb.module_mut().functions[id].inline_hint = InlineHint::Never;
+    mb.module_mut().functions[id].implementation = Implementation::Body;
     refused_module(mb, Rule::MissingReturn, &["function `body`"]);
 }
 
@@ -552,10 +552,10 @@ fn closure_module(mode: CaptureMode, captured: Type) -> ModuleBuilder {
     fb.set_method_kind(MethodKind::Closure);
     let c = fb.add_capture_params(vec![("n".into(), F64, mode)]);
     fb.ret(Some(c[0]));
-    mb.add_function(fb.build()).unwrap();
+    let body = mb.add_function(fb.build()).unwrap();
     add(&mut mb, &[captured], Type::Void, |fb| {
         let p = fb.param(0);
-        fb.make_closure("body", &[p], Type::Function(Box::new(sig(&[], F64))));
+        fb.make_closure(body, &[p], Type::Function(Box::new(sig(&[], F64))));
     });
     mb
 }
@@ -577,10 +577,10 @@ fn closures_are_checked_against_their_captures() {
     refused(
         &[],
         |fb| {
-            fb.make_closure("missing", &[], r);
+            fb.make_closure(FuncId::new(u32::MAX), &[], r);
         },
         Rule::UnknownReference,
-        &["no function `missing`"],
+        &["the function of the closure does not exist"],
     );
 }
 
@@ -1146,26 +1146,6 @@ fn indexing_is_refused_after_its_operands_are_checked() {
 }
 
 #[test]
-fn calls_that_name_their_target_by_string_are_refused() {
-    refused(
-        &[],
-        |fb| {
-            fb.system_call("Sys", "go", &[], Type::Void);
-        },
-        Rule::Unestablished,
-        &["SystemCall of `Sys`/`go`"],
-    );
-    refused_module(
-        with_point(Type::Void, |fb| {
-            let p = fb.param(0);
-            fb.call_method(p, "go", &[], Type::Void);
-        }),
-        Rule::Unestablished,
-        &["MethodCall of `go`"],
-    );
-}
-
-#[test]
 fn spread_is_refused() {
     refused(
         &[array(F64)],
@@ -1235,7 +1215,7 @@ fn coroutines_are_refused() {
     refused(
         &[],
         |fb| {
-            fb.coroutine_create("f", &[], F64, Type::Void);
+            fb.coroutine_create(FuncId::new(0), &[], F64, Type::Void);
         },
         Rule::Unestablished,
         &["CoroutineCreate"],

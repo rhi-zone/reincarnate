@@ -7,18 +7,6 @@ use reincarnate_core::ir::{Type, TypeId};
 
 use crate::emit::sanitize_ident;
 
-/// Find a [`TypeId`] by name in `module_types` via a linear scan.
-///
-/// Used in emission contexts where only `module_types` (not the full `Module`) is
-/// available but a name → TypeId lookup is needed (e.g. for runtime type names).
-/// Returns `None` if no entry with the given name exists.
-pub fn find_type_id(module_types: &PrimaryMap<TypeId, TypeDecl>, name: &str) -> Option<TypeId> {
-    module_types
-        .iter()
-        .find(|(_, decl)| decl.name() == Some(name))
-        .map(|(id, _)| id)
-}
-
 /// The named declaration behind a `TypeId`. A type reference that is not in
 /// `module_types`, or names no type, is an inference/IR defect and must not be
 /// printed as a type.

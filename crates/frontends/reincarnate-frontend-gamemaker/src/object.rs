@@ -152,6 +152,7 @@ pub fn translate_objects(
 
                     let local_names = crate::resolve_local_names(locals, dw)
                         .map_err(|e| format!("{func_name}: {e}"))?;
+                    let first_closure = mb.next_function_id();
                     let ctx = TranslateCtx {
                         function_names,
                         asset_ref_names,
@@ -188,10 +189,11 @@ pub fn translate_objects(
                         rt_ty: rt_ty.clone(),
                         stateful_runtime_names: &crate::stateful_funs::STATEFUL_RUNTIME_FUNS,
                         gms23_constructor_names,
+                        first_closure,
                     };
 
                     match translate::translate_code_entry(entry_code.bytes, &func_name, &ctx) {
-                        Ok((mut func, extra_funcs)) => {
+                        Ok((mut func, mut closures)) => {
                             func.namespace = ns.clone();
                             func.class = Some(obj_name.clone());
                             // Create events initialize instance fields and are
@@ -201,22 +203,20 @@ pub fn translate_objects(
                             } else {
                                 MethodKind::Instance
                             };
+                            // The closures of the with-bodies are in the namespace and
+                            // class of the event handler (`translate_with_body` has set
+                            // their method kind).
+                            for closure in &mut closures {
+                                closure.namespace = ns.clone();
+                                closure.class = Some(obj_name.clone());
+                            }
+                            let closure_ids = translate::add_closures(mb, first_closure, closures)
+                                .map_err(|e| format!("{obj_name}: {e}"))?;
                             let fid = mb
                                 .add_function(func)
                                 .map_err(|e| format!("{obj_name}: {e}"))?;
                             method_ids.push(fid);
-                            // Closure functions extracted from with-bodies: same
-                            // namespace/class as the event handler so that
-                            // `compile_closures` finds them in the same class group.
-                            for mut extra in extra_funcs {
-                                extra.namespace = ns.clone();
-                                extra.class = Some(obj_name.clone());
-                                // method_kind = Closure already set by translate_with_body
-                                let fid = mb
-                                    .add_function(extra)
-                                    .map_err(|e| format!("{obj_name}: {e}"))?;
-                                method_ids.push(fid);
-                            }
+                            method_ids.extend(closure_ids);
                             translated += 1;
                         }
                         Err(e) => {

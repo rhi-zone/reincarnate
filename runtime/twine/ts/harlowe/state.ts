@@ -44,11 +44,6 @@ export class HarloweState {
     }
   }
 
-  /** `it` is an identifier scoped to the expression being evaluated in Harlowe, not a store-wide value. */
-  get_it(): never {
-    throw new Error("[harlowe] the `it` identifier is not implemented");
-  }
-
   /**
    * Create a bind-ref descriptor for interactive macros like `(checkbox:)`,
    * `(dropdown:)`, `(cycling-link:)`, etc.
@@ -103,6 +98,11 @@ export class HarloweState {
   current_visits(): number {
     const cur = this.history.peek();
     return cur ? this.history.countVisits(cur) : 0;
+  }
+
+  /** Whether the passage has been visited, the current visit included. */
+  visited(passage: string): boolean {
+    return this.history.countVisits(passage) > 0;
   }
 
   /** `turns` keyword — number of passage transitions so far. */
