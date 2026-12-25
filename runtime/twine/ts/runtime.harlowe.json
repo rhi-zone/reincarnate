@@ -19,6 +19,9 @@
     "dependencies": {
     }
   },
+  "module_exports": {
+    "harlowe/context": ["Changer", "HarloweContext", "Node"]
+  },
   "class_preamble": null,
   "type_definitions": {},
   "function_signatures": {}

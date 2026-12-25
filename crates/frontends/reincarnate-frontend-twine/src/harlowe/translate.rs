@@ -56,7 +56,7 @@ pub struct RuntimeTypes {
 }
 
 impl RuntimeTypes {
-    /// Declare the types in the module, importing those the runtime defines
+    /// Declare the types in the module, imported from the runtime
     /// (`runtime/twine/ts/harlowe/context.ts`).
     pub fn declare(mb: &mut ModuleBuilder) -> Self {
         let mut runtime_type = |name: &str| {
@@ -72,7 +72,7 @@ impl RuntimeTypes {
         Self {
             context: runtime_type("HarloweContext"),
             changer: runtime_type("Changer"),
-            node: Type::Instance(mb.intern_type("Node"), vec![]),
+            node: runtime_type("Node"),
         }
     }
 }

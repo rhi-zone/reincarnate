@@ -22,6 +22,9 @@ import type { HarloweRuntime } from "./runtime";
 import { cancelInterval } from "../platform";
 import type { DocumentFactory } from "../shared/render-root";
 
+/** The DOM's `Node`, exported so that emitted passages can import it. */
+export type Node = globalThis.Node;
+
 // Re-export Changer type so engine.ts and other modules can import from here.
 // HANDWRITTEN
 export interface Changer {
