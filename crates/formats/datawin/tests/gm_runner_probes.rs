@@ -37,6 +37,8 @@
 // Only `corpora` is used here; the module's other helpers belong to the corpus tests.
 #[allow(dead_code)]
 mod common;
+#[path = "common/gm_function_probe.rs"]
+mod gm_function_probe;
 #[path = "common/gm_probe.rs"]
 mod gm_probe;
 
@@ -188,6 +190,8 @@ fn kill_scope(unit: &str) {
 fn ensure_prefix() {
     let prefix = work_dir().join("prefix");
     if !prefix.join("system.reg").exists() {
+        // wine does not create the parent of its prefix.
+        std::fs::create_dir_all(&prefix).unwrap();
         let (mut cmd, unit) = scoped("wine");
         let mut child = cmd
             .arg("wineboot")
@@ -642,31 +646,36 @@ fn describe_stop(s: &Staged, case: &Case, printed: &str, run: &Run) -> String {
     parts.join("; ")
 }
 
+/// The most cases put in one data file: a case that stops the runner costs building the file of
+/// the cases after it.
+const BATCH: usize = 1000;
+
 /// Run `cases` on the runner: in one process while it keeps going, and after a case that
-/// stops the runner (a runtime error ends the game), in a new process from the next case.
+/// stops the runner (a runtime error ends the game) or a full [`BATCH`], in a new process from
+/// the next case.
 fn run_cases(s: &Staged, cases: &[Case]) -> Vec<(Case, Outcome)> {
     let v = (s.runner.version)();
     let mut done = Vec::new();
     let mut rest: Vec<Case> = cases.to_vec();
     while !rest.is_empty() {
-        let bytes = build(v, &rest);
+        let batch = &rest[..rest.len().min(BATCH)];
+        let bytes = build(v, batch);
         let run = run_once(s, &bytes, false);
-        let ids: Vec<String> = rest.iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<String> = batch.iter().map(|c| c.id.clone()).collect();
         let mut outcomes = parse(&ids, &run.stdout);
         let finished = outcomes.len();
         let stopped_at = outcomes.last().is_some_and(|o| o.stopped.is_some());
         if stopped_at {
             let o = outcomes.last_mut().unwrap();
             let printed = o.stopped.take().unwrap_or_default();
+            eprintln!("{}: stopped at {}", s.runner.id, ids[finished - 1]);
             o.stopped = Some(describe_stop(s, &rest[finished - 1], &printed, &run));
         }
         for (c, o) in rest.iter().zip(outcomes) {
             done.push((c.clone(), o));
         }
-        if stopped_at {
+        if stopped_at || finished == ids.len() {
             rest.drain(..finished);
-        } else if finished == rest.len() {
-            break;
         } else {
             // Stopped before the next begin marker: nothing was printed for it.
             let c = rest[finished].clone();
@@ -706,7 +715,7 @@ fn hello() -> Vec<Case> {
         what: "push.d 42.0, printed".into(),
         code: vec![I::PushD(42.0)],
         result: DataType::Double,
-        readback_g: false,
+        readback: Readback::None,
     }]
 }
 
@@ -721,6 +730,7 @@ fn probes_build() {
         build(v, &non_ascii_cases(Profile::Reduced));
         build(v, &non_ascii_cases(Profile::Prefixes));
         build(v, &non_ascii_cases(Profile::Bools));
+        build(v, &gm_function_probe::cases());
         assert!(bytes.len() > 1000);
         push_probe(v, DataType::Float, &[DataType::Int32]);
         push_probe(v, DataType::Bool, &[DataType::Int32]);
@@ -790,7 +800,7 @@ fn runner_push_operand_size() {
                 ),
                 code: Vec::new(),
                 result: ty,
-                readback_g: false,
+                readback: Readback::None,
             };
             let mut outcome = parse(std::slice::from_ref(&name), &run.stdout)
                 .pop()
@@ -855,7 +865,7 @@ fn runner_needed_chunks() {
                 what: format!("hello probe without the {name} chunk"),
                 code: Vec::new(),
                 result: DataType::Double,
-                readback_g: false,
+                readback: Readback::None,
             };
             let outcome = Outcome {
                 lines: vec![if ok {
@@ -922,5 +932,57 @@ fn runner_non_ascii_cases() {
         let rows = run_cases(&s, &cases);
         assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
         record("nonascii", &s, &rows);
+    }
+}
+
+/// Which of `names` the runner has no built-in function for: its executable does not hold the
+/// name as a C string or as the end of one (a linker may store a string as the tail of a longer
+/// one, so a name that is found can still be missing: its call then stops the runner).
+fn missing_functions(s: &Staged, names: &[&'static str]) -> Vec<&'static str> {
+    let file = match s.runner.host {
+        Host::Wine => "runner.exe",
+        Host::Linux => "runner",
+    };
+    let exe = std::fs::read(s.dir.join(file)).unwrap();
+    let mut missing = names.to_vec();
+    for c_string in exe.split(|b| *b == 0) {
+        missing.retain(|name| !c_string.ends_with(name.as_bytes()));
+    }
+    missing
+}
+
+/// Calls of built-in functions whose arguments and result are numbers and strings
+/// (`gm_function_probe::cases`). `GM_PROBE_CASES` takes a list separated by commas here, each the
+/// beginning of a case id after `fn.`.
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_function_cases() {
+    let only: Option<Vec<String>> = std::env::var("GM_PROBE_CASES")
+        .ok()
+        .map(|f| f.split(',').map(|n| format!("fn.{n}")).collect());
+    let wanted: Vec<Case> = gm_function_probe::cases()
+        .into_iter()
+        .filter(|c| {
+            only.as_ref()
+                .is_none_or(|o| o.iter().any(|f| c.id.starts_with(f.as_str())))
+        })
+        .collect();
+    for s in stage_runners("runner_function_cases") {
+        let absent = missing_functions(&s, &gm_function_probe::names(&wanted));
+        for name in &absent {
+            eprintln!("{}: no function {name}", s.runner.id);
+        }
+        let cases: Vec<Case> = hello()
+            .into_iter()
+            .chain(
+                wanted
+                    .iter()
+                    .filter(|c| !absent.contains(&gm_function_probe::name_of(c)))
+                    .cloned(),
+            )
+            .collect();
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("functions", &s, &rows);
     }
 }

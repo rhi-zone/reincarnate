@@ -7,7 +7,7 @@ runs the instructions under test and prints what they leave on the stack with
 `show_debug_message`. No game file is modified; runner executables are copied out of the game
 directories into a work directory.
 
-Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24). Statements marked *inferred* are readings of the
+Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24, the functions on 2026-12-25). Statements marked *inferred* are readings of the
 observations, not observations. Full per-case output: `docs/gamemaker-runner-probes/results/`
 (tab separated: runner, case id, description, output; `| ` separates the printed value from the
 printed kind).
@@ -115,7 +115,7 @@ whose result type the compiler model (`BinaryResultWith`) does not settle, the p
 with several result types (`@d`, `@v`, `@s`, `@i`), and only the type that prints sensibly is
 cited below.
 
-"All" below means all six runners. A runtime error is written `error "<message>"`.
+"All" below means all six runners (the functions section names its own). A runtime error is written `error "<message>"`.
 
 ### `Rem` (GML `div`) and `Mod`
 
@@ -489,6 +489,57 @@ runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_
   platform being read from the input file (`game.unx` is Linux, a `.exe` or a `data.win` beside one is Windows, anything else
   unknown and refused).
 
+### Functions of numbers and strings (`fn.` rows, `*.functions.tsv`; `runner_function_cases`)
+
+Observed on 2026-12-25: 38 built-in functions (47 on bytecode 17) with number and string arguments that read no state of the game,
+12,165 calls per runner (13,589 on bytecode 17), on all eight runners. A row's id is the call (`fn.string_pos "a" "banana"`); the output of
+a number is `value | kind | the 64 bits of the double, as an Int64`, of a string `<text> | kind | string_byte_length`.
+The IR bodies are in the frontend's `function_bodies.rs`, and `translate/function_results.rs` compares each one with every row.
+
+"15W" is `bc15-1.0.0.1255`, "15L" the two Linux bytecode 15 runners, "16" `bc16-1.0.0.1539`, "17" the four bytecode 17 runners.
+
+**A number argument read as an integer** (positions, counts, colors) truncates. On 15 and 16 what is outside 32 bits is
+-2^31; a NaN and an infinity are 0 on 15 and -2^31 on 16. On 17 it is the low 32 bits of the number, and 0 for a NaN,
+an infinity and what is outside 64 bits.
+
+| function | rule | differs by runner |
+|---|---|---|
+| `round` | nearest, ties to even | 15, 16: outside 32 bits -2^31, a NaN too, but 0 on 1757; 17: a NaN and an infinity unchanged, 2^63 is -2^63, beyond 0 |
+| `string_length` | code points | no |
+| `string_char_at`, `string_ord_at` | a position below 1 is the first character | past the end `""`, -1; on 17 `string_ord_at` just after the end is 0 |
+| `string_copy` | count below 1 is `""` | 15L 1757 ends the copy with an extra NUL when it reaches the end; 16 and 1763 return other memory from a start after the end; 15W and 16 stop for a start of 2^31 - 1 |
+| `string_insert` | | only for a position of -2^31 |
+| `string_delete` | | 15, 16: a start outside the string deletes nothing, a count below 1 returns the end of the string alone; 2023.8, 2024.4 and 2024.11 have three rules for a position outside the string and a negative start or count (2024.13 is as 2024.11) |
+| `string_pos` | 0 when absent | an empty string is at 0 on 15 and 16, at 1 on 17 |
+| `string_count` | occurrences overlap; an empty string counts the characters | no |
+| `string_replace`, `string_replace_all` | an empty string to replace changes nothing | no |
+| `string_digits`, `string_letters`, `string_lettersdigits` | ASCII only | no |
+| `ord` | `""` is 0 | no |
+| `chr` | 0 is `""` | 15, 16: the low 16 bits (the low 7 of a negative number), so some results are not UTF-8; 17: code points, a negative number or one above U+10FFFF gives bytes that are not UTF-8 |
+| `string_format` | `%{total + decimals}.0{decimals}f` with `printf` on 15 and 16, so a negative total pads on the right | 15W rounds the 17-digit expansion half up and writes `1.#INF`; the others round the exact value, ties to even; a negative number of decimals gives `-2f` on 15W, `%10.0-2f` on 15L and 16, and is 0 on 17; a NaN and an infinity are 0 on 1757; 17 counts the point in the width |
+| `color_get_value`, `color_get_saturation`, `color_get_hue` | single precision | 15, 16 round to an integer, 17 does not; 15W has the wider intermediates of the x87 unit |
+| `make_color_hsv` | single precision | 15, 16 take the low 8 bits of each component, 17 clamps it to 0 to 255 without rounding |
+| `merge_color` | each channel rounded to even, its low 8 bits kept | 15W in double precision, the others single; a NaN or infinite amount is 0 on 15 and gives color 0 on 16 and 17 |
+| `rectangle_in_circle` | corners given the wrong way round are not swapped | a NaN and an infinity are 0 on 15 |
+| `dot_product_normalised`, `dot_product_3d_normalised` | single precision | 15W only stores singles; a NaN and an infinity are 0 on 15 |
+| `filename_name` | after the last separator | 15 looks for `/` only when there is no `\\`, 16 and 17 take the later one |
+| `filename_ext` | from the last point | 15W looks in the name only; 1763 stops on most arguments |
+| `filename_change_ext` | | 15 and 16 return `""` or stop; 17 replaces from the last point, and adds a point only when there was none |
+| `string_starts_with`, `string_ends_with`, `string_last_pos`, `string_pos_ext`, `string_last_pos_ext` | a search back from after the end returns a position as much too large | 17 only |
+| `db_to_lin`, `time_bpm_to_seconds`, `time_seconds_to_bpm` | `pow(10, x / 20)`; `60 / x`, infinity for `x` of 0 or less or a NaN | 17 only |
+
+**Not compared.** The checker leaves out rows by their arguments, and counts them: on 15 and 16 a string with a character
+above U+FFFF (the runner reads its four UTF-8 bytes as if they were three; 732 rows, 430 on 1757), and `string_copy` from after the end (211 rows,
+memory after the string); `string_format` of 1e300 on all but 2024.13 (the text overflows a buffer: garbled on Linux, a stop on
+Windows; 11 rows) and with a width or number of decimals of 10^9 or more (mostly stops; 4 to 7 rows). For the 3 (15, 16) or 4 (17) `chr` rows whose result
+is not UTF-8 the body returns U+FFFD.
+
+**Probed, with no body:** `string_upper` and `string_lower` (outside ASCII the runner asks the host's tables, so
+the rows show wine's and glibc's), `string_byte_at` (reads memory before or after the string), `ansi_char` and `base64_decode` (results that are not
+UTF-8), `filename_path`, `filename_dir` and `filename_drive` (part of the results depends on the save directory), `rectangle_in_triangle`
+and `base64_encode` (not fitted or not written yet), `lin_to_db` (20 times the correctly rounded logarithm, which no IR primitive promises: `Math.log10` differs in the last bit for 44 of 217 values), `string_delete` on 17 below 2024.11
+(the version is known only as a lower bound), `string_copy` on 1757, `filename_ext` on 1763.
+
 ## What this settles or contradicts in TODO.md and the translation
 
 The frontend's translation of these operators follows these results since the commits after this
@@ -560,4 +611,4 @@ GM_PROBE_DISPLAY=:77 GM_PROBE_WORK=/tmp/gm-probes GM_PROBE_LINUX_RUNNER_DIR=/tmp
 
 Without `GM_PROBE_DISPLAY` the ignored tests print `SKIPPED` and pass. The disputed cases take
 about 20 minutes per Windows runner and about an hour for the Linux runner (each runtime error
-costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.
+costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds. `runner_function_cases` takes 1 to 3 minutes per runner and writes `<work>/results/<runner>.functions.tsv`.
