@@ -815,10 +815,9 @@ impl TranslateCtx {
                     "tagged template literal (the tag receives the string parts and values separately)",
                 )
             }
-            js::Expression::ChainExpression(chain) => {
-                // Optional chaining: a?.b, a?.(), a?.[b]
-                self.lower_oxc_chain(&chain.expression, pp)
-            }
+            js::Expression::ChainExpression(_) => self.unhandled(
+                "optional chaining (`a?.b`): it gives `undefined`, which the IR has no constant for",
+            ),
             js::Expression::YieldExpression(_)
             | js::Expression::AwaitExpression(_)
             | js::Expression::ClassExpression(_)
@@ -1348,120 +1347,6 @@ impl TranslateCtx {
                 let span = other.span();
                 let text = &pp.js[span.start as usize..span.end as usize];
                 self.unhandled(format!("JavaScript statement `{text}`"));
-            }
-        }
-    }
-
-    fn lower_oxc_chain(&mut self, expr: &js::ChainElement<'_>, pp: &Preprocessed) -> ValueId {
-        match expr {
-            js::ChainElement::CallExpression(call) => {
-                let callee = self.lower_oxc_expr(&call.callee, pp);
-                let args: Vec<ValueId> = call
-                    .arguments
-                    .iter()
-                    .map(|a| self.lower_oxc_argument(a, pp))
-                    .collect();
-                if call.optional {
-                    // Optional call: callee?.()
-                    let is_null = self.fb.system_call(
-                        "SugarCube.Engine",
-                        "is_nullish",
-                        &[callee],
-                        Type::Bool,
-                    );
-                    let call_block = self.fb.create_block();
-                    let merge_block = self.fb.create_block();
-                    let null = self.fb.const_null();
-                    let ty = self.fb.fresh_var();
-                    let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                    let merge_param = merge_params[0];
-                    if let Err(e) = self
-                        .fb
-                        .br_if(is_null, merge_block, &[null], call_block, &[])
-                    {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(call_block);
-                    let ty = self.fb.fresh_var();
-                    let result = self.fb.call_indirect(callee, &args, ty);
-                    if let Err(e) = self.fb.br(merge_block, &[result]) {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(merge_block);
-                    merge_param
-                } else {
-                    let ty = self.fb.fresh_var();
-                    self.fb.call_indirect(callee, &args, ty)
-                }
-            }
-            js::ChainElement::StaticMemberExpression(mem) => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                if mem.optional {
-                    let is_null =
-                        self.fb
-                            .system_call("SugarCube.Engine", "is_nullish", &[obj], Type::Bool);
-                    let access_block = self.fb.create_block();
-                    let merge_block = self.fb.create_block();
-                    let null = self.fb.const_null();
-                    let ty = self.fb.fresh_var();
-                    let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                    let merge_param = merge_params[0];
-                    if let Err(e) = self
-                        .fb
-                        .br_if(is_null, merge_block, &[null], access_block, &[])
-                    {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(access_block);
-                    let field_ty = self.fb.fresh_var();
-                    let result = self.fb.get_field(obj, mem.property.name.as_str(), field_ty);
-                    if let Err(e) = self.fb.br(merge_block, &[result]) {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(merge_block);
-                    merge_param
-                } else {
-                    let ty = self.fb.fresh_var();
-                    self.fb.get_field(obj, mem.property.name.as_str(), ty)
-                }
-            }
-            js::ChainElement::ComputedMemberExpression(mem) => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let idx = self.lower_oxc_expr(&mem.expression, pp);
-                if mem.optional {
-                    let is_null =
-                        self.fb
-                            .system_call("SugarCube.Engine", "is_nullish", &[obj], Type::Bool);
-                    let access_block = self.fb.create_block();
-                    let merge_block = self.fb.create_block();
-                    let null = self.fb.const_null();
-                    let ty = self.fb.fresh_var();
-                    let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                    let merge_param = merge_params[0];
-                    if let Err(e) = self
-                        .fb
-                        .br_if(is_null, merge_block, &[null], access_block, &[])
-                    {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(access_block);
-                    let ty = self.fb.fresh_var();
-                    let result = self.fb.get_index(obj, idx, ty);
-                    if let Err(e) = self.fb.br(merge_block, &[result]) {
-                        self.record_core_error(e);
-                    }
-                    self.fb.switch_to_block(merge_block);
-                    merge_param
-                } else {
-                    let ty = self.fb.fresh_var();
-                    self.fb.get_index(obj, idx, ty)
-                }
-            }
-            js::ChainElement::PrivateFieldExpression(_) => {
-                self.unhandled("private field access in optional chain")
-            }
-            js::ChainElement::TSNonNullExpression(_) => {
-                self.unhandled("TypeScript non-null assertion in optional chain")
             }
         }
     }
@@ -2600,6 +2485,14 @@ mod tests {
                 .filter(|i| matches!(i.op, Op::Cast(_, Type::Float(64), CastKind::Coerce)))
                 .count();
             assert_eq!(found, conversions, "{expr}");
+        }
+    }
+
+    #[test]
+    fn optional_chaining_is_refused() {
+        for expr in ["$x?.b", "$x?.[0]", "$x?.()", "$x?.b.c"] {
+            let error = refusal(&format!("<<print {expr}>>"));
+            assert!(error.contains("optional chaining"), "{expr}: {error}");
         }
     }
 
