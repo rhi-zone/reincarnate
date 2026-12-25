@@ -15,7 +15,9 @@ use crate::rewrites::take_arg;
 /// the frontend never emits. The runtime has no function to pass such a call to.
 fn check_arity(method: &str, n_args: usize) -> Result<(), CoreError> {
     let ok = match method {
-        "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" => n_args == 1,
+        "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" | "to_numeric" => {
+            n_args == 1
+        }
         "in" | "pow" | "loose_eq" | "loose_ne" => n_args == 2,
         "new" => n_args >= 1,
         _ => true,
@@ -130,6 +132,16 @@ pub(super) fn try_rewrite(
             let v = take_arg(args, "SugarCube.Engine.to_string")?;
             Some(JsExpr::Call {
                 callee: Box::new(JsExpr::Var("String".into())),
+                args: vec![v],
+            })
+        }
+
+        // to_numeric(v) → Number(v). `ToNumeric` differs for a BigInt only, whose type the
+        // IR does not have, so that a value of one is never emitted.
+        "to_numeric" => {
+            let v = take_arg(args, "SugarCube.Engine.to_numeric")?;
+            Some(JsExpr::Call {
+                callee: Box::new(JsExpr::Var("Number".into())),
                 args: vec![v],
             })
         }

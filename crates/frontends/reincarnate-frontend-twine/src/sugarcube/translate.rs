@@ -390,6 +390,19 @@ impl TranslateCtx {
         }
     }
 
+    /// ECMA-262 `ToNumeric`: a Number, or the value itself if it is a BigInt.
+    fn to_numeric(&mut self, value: ValueId) -> ValueId {
+        match types::to_numeric(&self.operand(value)) {
+            types::Numeric::Number => value,
+            types::Numeric::Converted => self.fb.coerce(value, Type::Float(64)),
+            types::Numeric::Unknown => {
+                let ty = self.fb.fresh_var();
+                self.fb
+                    .system_call("SugarCube.Engine", "to_numeric", &[value], ty)
+            }
+        }
+    }
+
     /// A JavaScript arithmetic operator other than `+`, as the engine method `name`.
     fn arithmetic(&mut self, name: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
         let ty = types::arithmetic(&self.operand(lhs), &self.operand(rhs));
@@ -951,11 +964,20 @@ impl TranslateCtx {
             return self.fb.const_null();
         };
         let val = self.read_place(&place);
+        let val = self.to_numeric(val);
         let one = self.fb.const_float(1.0);
-        let new_val = match update.operator {
-            js::UpdateOperator::Increment => self.addition(val, one),
-            js::UpdateOperator::Decrement => self.arithmetic("sub", val, one),
+        // A BigInt is added a BigInt, so the result is what an unknown operand is.
+        let ty = match self.fb.value_type(val) {
+            unknown @ Type::InferVar(_) => unknown,
+            _ => Type::Float(64),
         };
+        let method = match update.operator {
+            js::UpdateOperator::Increment => "add",
+            js::UpdateOperator::Decrement => "sub",
+        };
+        let new_val = self
+            .fb
+            .system_call("SugarCube.Engine", method, &[val, one], ty);
         self.write_place(&place, new_val);
         if update.prefix {
             new_val
@@ -2524,6 +2546,20 @@ mod tests {
                 ["get $a", "get $f", "call", "get []", "set []"],
                 "{source}"
             );
+        }
+    }
+
+    /// ECMA-262 `UpdateExpression`: the operand goes through `ToNumeric`, and a
+    /// postfix operator gives that value.
+    #[test]
+    fn an_update_converts_its_operand() {
+        let func = translate("<<run $x++>>");
+        assert!(matches!(
+            syscall_types(&func, "to_numeric")[..],
+            [Type::InferVar(_)]
+        ));
+        for expr in ["$x++", "--$x"] {
+            assert!(matches!(printed_type(expr), Type::InferVar(_)), "{expr}");
         }
     }
 
