@@ -111,13 +111,13 @@ impl Frontend for FlashFrontend {
     }
 }
 
-/// Every class the SWF defines; a reference to any other class names one
+/// Every class the SWF defines, by qualified name, with its bare name; a reference to any other class names one
 /// outside the program. Types are interned by bare name, so a second class
 /// with the same bare name, in any ABC tag, is an error.
 fn program_classes(
     abcs: &[(String, swf::avm2::types::AbcFile)],
-) -> Result<std::collections::HashSet<String>, String> {
-    let mut classes = std::collections::HashSet::new();
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut classes = std::collections::BTreeMap::new();
     let mut first_definition: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
     for (module_name, abc) in abcs {
@@ -132,7 +132,7 @@ fn program_classes(
                     class.short, class.qualified
                 ));
             }
-            classes.insert(class.qualified);
+            classes.insert(class.qualified, class.short);
         }
     }
     Ok(classes)
