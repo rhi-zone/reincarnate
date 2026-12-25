@@ -29,6 +29,8 @@
 //!   dialog (the text is then not recorded).
 //! - `GM_PROBE_RUNNERS`: a comma-separated list of runner ids to use (default: all present).
 //! - `GM_PROBE_CASES`: only the disputed cases whose id contains this text.
+//! - `GM_PROBE_PATIENCE`: a whole number that multiplies every time limit, for a loaded machine
+//!   (default 1).
 //! - `GM_PROBE_PART=k/n`, `GM_PROBE_PREFIXES_ONLY`, `GM_PROBE_BOOLS_ONLY`: parts of `runner_non_ascii_cases`.
 //!
 //! `cargo test -p datawin --test gm_runner_probes -- --include-ignored --nocapture`
@@ -174,7 +176,9 @@ fn scoped(program: &str) -> (Command, String) {
             "-p",
             "TasksMax=2000",
         ])
-        .args(["--", "timeout", "-s", "KILL", "300", program]);
+        .args(["--", "timeout", "-s", "KILL"])
+        .arg((300 * patience()).to_string())
+        .arg(program);
     (c, unit)
 }
 
@@ -335,11 +339,19 @@ const IDLE: Duration = Duration::from_secs(4);
 const START_LIMIT: Duration = Duration::from_secs(25);
 const TOTAL_LIMIT: Duration = Duration::from_secs(240);
 
+/// The factor on every limit (`GM_PROBE_PATIENCE`, default 1).
+fn patience() -> u32 {
+    std::env::var("GM_PROBE_PATIENCE").map_or(1, |p| {
+        p.parse().expect("GM_PROBE_PATIENCE is a whole number")
+    })
+}
+
 fn wait_idle(
     child: &mut std::process::Child,
     unit: &str,
     out_path: &Path,
 ) -> (Option<i32>, Option<&'static str>) {
+    let patience = patience();
     let start = Instant::now();
     let mut last_len = 0;
     let mut last_growth = Instant::now();
@@ -355,12 +367,12 @@ fn wait_idle(
         let started = std::fs::read(out_path)
             .map(|b| b.windows(2).any(|w| w == b"[["))
             .unwrap_or(false);
-        let reason = if start.elapsed() > TOTAL_LIMIT {
+        let reason = if start.elapsed() > TOTAL_LIMIT * patience {
             Some("no exit in the total time limit")
-        } else if started && last_growth.elapsed() > IDLE {
-            Some("no output for 4 s after the first marker")
-        } else if !started && last_growth.elapsed() > START_LIMIT {
-            Some("no output at all for 25 s")
+        } else if started && last_growth.elapsed() > IDLE * patience {
+            Some("no further output after the first marker")
+        } else if !started && last_growth.elapsed() > START_LIMIT * patience {
+            Some("no output at all")
         } else {
             None
         };
