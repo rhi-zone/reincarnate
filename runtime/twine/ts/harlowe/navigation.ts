@@ -72,7 +72,7 @@ export class HarloweNavigation {
     try {
       fn(this.rt, h);
     } finally {
-      h.closeAll();
+      h.end();
     }
     // Capture depart transition for use when navigating away from this passage.
     this.lastDepart = h.departTransition;

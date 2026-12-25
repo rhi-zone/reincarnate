@@ -3,27 +3,17 @@
 // add new functionality here — implement it in the appropriate runtime_bodies.rs
 // (or equivalent source-engine registration file) instead.
 
-/** HarloweContext — hyperscript-style content emission for Harlowe passages.
+/** HarloweContext — content emission for Harlowe passages.
  *
- * Passage functions receive an `h: HarloweContext` parameter and produce
- * output via method calls: `h.text("Hello")`, `h.em(h.strong("world"))`,
- * `h.link("Go", "Next")`. No intermediate ContentNode tree — methods
- * create and append DOM elements directly.
- *
- * Nesting convention:
- * - Return-value style: `h.em(h.strong("world"))` — inner appends first,
- *   outer moves it via appendChild (DOM move semantics).
- * - Callback style: `h.em(() => { h.text("a"); h.strong("b"); })` — for
- *   complex nesting with multiple sequential children.
- * - String children: `h.em("hello")` — shorthand for text node.
+ * Passage functions receive an `h: HarloweContext` parameter and draw with calls to it:
+ * `h.text("Hello")`. What is drawn between a call of a method `open*` and the `close` of it
+ * is in the element that the method draws.
  */
 
 import type { HarloweRuntime } from "./runtime";
 import { cancelInterval } from "../platform";
+import { collapse } from "./collapse";
 import type { DocumentFactory } from "../shared/render-root";
-
-/** The DOM's `Node`, exported so that emitted passages can import it. */
-export type Node = globalThis.Node;
 
 // Re-export Changer type so engine.ts and other modules can import from here.
 // HANDWRITTEN
@@ -31,9 +21,6 @@ export interface Changer {
   name: string;
   args: unknown[];
 }
-
-/** A child argument to an element method. */
-type Child = Node | string | (() => void);
 
 // --- Color resolution ---
 
@@ -213,25 +200,6 @@ function isChangerValue(v: unknown): v is Changer {
   return v != null && typeof v === "object" && !Array.isArray(v) && typeof (v as Changer).name === "string" && Array.isArray((v as Changer).args);
 }
 
-interface TransitionInfo { arrive?: string; depart?: string }
-
-function applyChangerToHook(el: HTMLElement, c: unknown, populate?: () => void, doc: DocumentFactory = document): TransitionInfo {
-  const t: TransitionInfo = {};
-  if (!isChangerValue(c)) {
-    throw new Error("[harlowe] only a single changer can be attached to a hook");
-  }
-  if (c.name === "transition") {
-    t.arrive = requireArg<string>(c, "string");
-  } else if (c.name === "transition-depart") {
-    t.depart = requireArg<string>(c, "string");
-  } else {
-    applyChanger(el, c, doc);
-  }
-  if (populate) populate();
-  if (t.arrive) wrapInTransitionContainer(el, t.arrive, doc);
-  return t;
-}
-
 // --- Timer management ---
 
 /** Cancel all active (live:) timers in the given timer list. */
@@ -263,11 +231,25 @@ export function departOldPassage(story: Element, depart?: { name: string }, doc:
 
 // --- HarloweContext ---
 
+interface Container {
+  node: Element | DocumentFragment;
+  /** The transition its content arrives with. */
+  arrive?: string;
+}
+
+/** What there is to do when a passage, with those that it displays, is drawn. */
+interface Ending {
+  /** Whether to collapse whitespace, and if so whether like Harlowe 3.0. */
+  collapse?: { isHarlowe30: boolean };
+  /** Elements that are only there for that. */
+  wrappers: Element[];
+}
+
 // HANDWRITTEN
 export class HarloweContext {
-  private containerStack: (Element | DocumentFragment)[];
-  private prevBr = false;
+  private containerStack: Container[];
   private rt: HarloweRuntime;
+  private ending: Ending = { wrappers: [] };
 
   /** Document-like factory for creating DOM nodes. */
   doc: DocumentFactory;
@@ -276,228 +258,145 @@ export class HarloweContext {
   departTransition?: { name: string };
 
   constructor(container: Element | DocumentFragment, rt: HarloweRuntime, doc?: DocumentFactory) {
-    this.containerStack = [container];
+    this.containerStack = [{ node: container }];
     this.rt = rt;
     this.doc = doc ?? (container instanceof Element ? container.ownerDocument : document);
   }
 
-  /** Current container (top of stack). */
-  private current(): Element | DocumentFragment {
-    return this.containerStack[this.containerStack.length - 1]!;
+  private append(node: Node): void {
+    this.containerStack[this.containerStack.length - 1]!.node.appendChild(node);
   }
 
-  /** Push a new container onto the stack. */
-  private push(el: Element | DocumentFragment): void {
-    this.containerStack.push(el);
+  private open(el: Element, arrive?: string): void {
+    this.append(el);
+    this.containerStack.push({ node: el, arrive });
   }
 
-  /** Pop the current container from the stack. */
-  private pop(): void {
+  /** Close the element opened last. */
+  close(): void {
     if (this.containerStack.length <= 1) {
       throw new Error("[harlowe] cannot close the root container");
     }
-    this.containerStack.pop();
+    const { node, arrive } = this.containerStack.pop()!;
+    if (arrive !== undefined) wrapInTransitionContainer(node as HTMLElement, arrive, this.doc);
   }
 
-  /** Close all open containers (safety net for early exit). */
+  /** Close what a passage that was left early has open. */
   closeAll(): void {
-    while (this.containerStack.length > 1) {
-      this.containerStack.pop();
-    }
+    while (this.containerStack.length > 1) this.close();
   }
 
-  // --- Child processing ---
-
-  /** Append children to an element. */
-  private appendChildren(parent: Element, children: Child[]): void {
-    for (const child of children) {
-      if (typeof child === "string") {
-        parent.appendChild(this.doc.createTextNode(child));
-      } else if (typeof child === "function") {
-        this.push(parent);
-        child();
-        this.pop();
-      } else if (child instanceof Node) {
-        parent.appendChild(child);
-      } else {
-        throw new Error(`[harlowe] cannot use ${typeof child} as hook content`);
-      }
-    }
+  /** End the drawing of a passage that no other displays. */
+  end(): void {
+    this.closeAll();
+    const { collapse: how, wrappers } = this.ending;
+    if (how) collapse(this.containerStack[0]!.node as Element, how.isHarlowe30);
+    for (const wrapper of wrappers) wrapper.replaceWith(...wrapper.childNodes);
   }
 
   // --- Content methods ---
 
-  /** Create and append a text node. */
-  text(s: string): Node {
-    const node = this.doc.createTextNode(s);
-    this.current().appendChild(node);
-    this.prevBr = false;
-    return node;
+  text(s: string): void {
+    this.append(this.doc.createTextNode(s));
   }
 
-  /** Create and append a <br> or <tw-consecutive-br>. */
-  br(): Node {
-    if (this.prevBr) {
-      const el = this.doc.createElement("tw-consecutive-br");
-      this.current().appendChild(el);
-      return el;
-    }
-    const el = this.doc.createElement("br");
-    this.current().appendChild(el);
-    this.prevBr = true;
-    return el;
+  br(): void {
+    this.append(this.doc.createElement("br"));
   }
 
-  /** Create and append an <hr>. */
-  hr(): Node {
-    const el = this.doc.createElement("hr");
-    this.current().appendChild(el);
-    return el;
-  }
-
-  /** Create and append an <img>. */
-  img(src: string): Node {
-    const el = this.doc.createElement("img") as HTMLImageElement;
-    el.src = src;
-    this.current().appendChild(el);
-    return el;
-  }
-
-  /** Generic void element (no children). */
-  voidEl(tag: string, ...attrs: string[]): Node {
+  /** `attrs` are the names of attributes, each followed by its value. */
+  private element(tag: string, attrs: string[]): HTMLElement {
     if (attrs.length % 2 !== 0) {
       throw new Error(`[harlowe] <${tag}> attributes must be name/value pairs, got ${attrs.length} value(s)`);
     }
-    const el = this.doc.createElement(tag);
-    for (let i = 0; i + 1 < attrs.length; i += 2) {
+    const el = this.doc.createElement(tag) as HTMLElement;
+    for (let i = 0; i < attrs.length; i += 2) {
       el.setAttribute(attrs[i]!, attrs[i + 1]!);
     }
-    this.current().appendChild(el);
     return el;
   }
 
-  /** Generic element with children. */
-  el(tag: string, ...children: Child[]): Node {
-    return this.elWithAttributes(tag, [], ...children);
+  voidElement(tag: string, ...attrs: string[]): void {
+    this.append(this.element(tag, attrs));
   }
 
-  /** Generic element with attributes, which are names, each followed by its value. */
-  elWithAttributes(tag: string, attrs: string[], ...children: Child[]): Node {
-    const el = this.doc.createElement(tag);
-    for (let i = 0; i + 1 < attrs.length; i += 2) {
-      el.setAttribute(attrs[i]!, attrs[i + 1]!);
-    }
-    this.appendChildren(el, children);
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
+  openElement(tag: string, ...attrs: string[]): void {
+    this.open(this.element(tag, attrs));
   }
 
-  /** <strong> */
-  strong(...children: Child[]): Node { return this.el("strong", ...children); }
-  /** <em> */
-  em(...children: Child[]): Node { return this.el("em", ...children); }
-  /** <del> */
-  del(...children: Child[]): Node { return this.el("del", ...children); }
-  /** <sup> */
-  sup(...children: Child[]): Node { return this.el("sup", ...children); }
-  /** <sub> */
-  sub(...children: Child[]): Node { return this.el("sub", ...children); }
+  /** Open a `tw-collapsed`. In a passage that has any, an `openWrapper` must be around every
+   *  macro, variable and hook that has no element of its own. */
+  openCollapsed(isHarlowe30: boolean): void {
+    this.ending.collapse = { isHarlowe30 };
+    this.openElement("tw-collapsed");
+  }
 
-  // --- Interactive elements ---
+  /** Open an element of Harlowe (`tw-expression`, `tw-hook`) that is only there until the
+   *  passage is drawn. */
+  openWrapper(tag: string): void {
+    const el = this.element(tag, []);
+    this.ending.wrappers.push(el);
+    this.open(el);
+  }
 
-  /** Passage navigation link (or broken link if passage doesn't exist). */
-  link(text: string, passage: string): Node {
+  /** Passage navigation link (or broken link if passage doesn't exist). `includesPresent`: whether
+   *  being shown now makes the passage a visited one. */
+  openLink(passage: string, includesPresent: boolean): void {
     if (!this.rt.Navigation.has(passage)) {
-      const el = this.doc.createElement("tw-broken-link") as HTMLElement;
-      el.textContent = text;
-      el.setAttribute("passage-name", passage);
-      this.current().appendChild(el);
-      this.prevBr = false;
-      return el;
+      return this.openElement("tw-broken-link", "passage-name", passage, "data-raw", "");
     }
-    const el = this.doc.createElement("tw-link") as HTMLElement;
-    el.setAttribute("tabindex", "0");
-    if (this.rt.State.visited(passage)) el.className = "visited";
-    el.textContent = text;
+    const el = this.element("tw-link", ["tabindex", "0"]);
+    if (this.rt.State.visited(passage, includesPresent)) el.className = "visited";
+    el.setAttribute("data-raw", "");
     el.addEventListener("click", () => this.rt.Navigation.goto(passage));
     el.addEventListener("keydown", (e) => {
       if (e.key === "Enter") this.rt.Navigation.goto(passage);
     });
-    this.current().appendChild(el);
-    this.prevBr = false;
-    return el;
+    this.open(el);
   }
 
   /** Print a value as text. Harlowe prints datamaps as tables and other values (changers,
    *  colours) in ways that are not implemented, so anything but strings, numbers, booleans and
    *  arrays/datasets of them throws. */
-  printVal(v: unknown): Node {
-    const node = this.doc.createTextNode(printable(v));
-    this.current().appendChild(node);
-    this.prevBr = false;
-    return node;
+  printVal(v: unknown): void {
+    this.text(printable(v));
   }
 
   /** Display (embed) another passage inline. */
   displayPassage(name: string): void {
-    const include = this.doc.createElement("tw-include") as HTMLElement;
-    include.setAttribute("passage", name);
-    this.current().appendChild(include);
-    this.prevBr = false;
+    const include = this.element("tw-include", ["passage", name]);
+    this.append(include);
     const subH = new HarloweContext(include, this.rt, this.doc);
+    subH.ending = this.ending;
     this.rt.Navigation.display(name, subH);
     subH.closeAll();
   }
 
-  // --- Styled content ---
+  // --- Hooks with a changer ---
 
-  /** Apply a changer (or changer array) to a tw-hook wrapping children. */
-  styled(changer: unknown, ...children: Child[]): Node {
-    const hook = this.doc.createElement("tw-hook") as HTMLElement;
-    const t = applyChangerToHook(hook, changer, () => this.appendChildren(hook, children), this.doc);
-    if (t.depart) this.departTransition = { name: t.depart };
-    this.current().appendChild(hook);
-    this.prevBr = false;
-    return hook;
-  }
-
-  /** Create a named hook `<tw-hook name="...">` for DOM targeting via `?name` selectors. */
-  namedHook(name: string, ...children: Child[]): Node {
-    const hook = this.doc.createElement("tw-hook") as HTMLElement;
-    hook.setAttribute("name", name);
-    this.appendChildren(hook, children);
-    this.current().appendChild(hook);
-    this.prevBr = false;
-    return hook;
+  openStyled(changer: unknown): void {
+    if (!isChangerValue(changer)) {
+      throw new Error("[harlowe] only a single changer can be attached to a hook");
+    }
+    const hook = this.element("tw-hook", []);
+    if (changer.name === "transition") {
+      return this.open(hook, requireArg<string>(changer, "string"));
+    }
+    if (changer.name === "transition-depart") {
+      this.departTransition = { name: requireArg<string>(changer, "string") };
+    } else {
+      applyChanger(hook, changer, this.doc);
+    }
+    this.open(hook);
   }
 
-  /** Shorthand changer+content methods. */
-  color(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "color", args: [v] }, ...children);
-  }
-  background(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "background", args: [v] }, ...children);
-  }
-  textStyle(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "text-style", args: [v] }, ...children);
-  }
-  font(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "font", args: [v] }, ...children);
-  }
-  opacity(v: number, ...children: Child[]): Node {
-    return this.styled({ name: "opacity", args: [v] }, ...children);
-  }
-  css(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "css", args: [v] }, ...children);
-  }
-  transition(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "transition", args: [v] }, ...children);
-  }
-  transitionDepart(v: string, ...children: Child[]): Node {
-    return this.styled({ name: "transition-depart", args: [v] }, ...children);
-  }
-  hoverStyle(v: Changer, ...children: Child[]): Node {
-    return this.styled({ name: "hover-style", args: [v] }, ...children);
-  }
+  openColor(v: string): void { this.openStyled({ name: "color", args: [v] }); }
+  openBackground(v: string): void { this.openStyled({ name: "background", args: [v] }); }
+  openTextStyle(v: string): void { this.openStyled({ name: "text-style", args: [v] }); }
+  openFont(v: string): void { this.openStyled({ name: "font", args: [v] }); }
+  openOpacity(v: number): void { this.openStyled({ name: "opacity", args: [v] }); }
+  openCss(v: string): void { this.openStyled({ name: "css", args: [v] }); }
+  openTransition(v: string): void { this.openStyled({ name: "transition", args: [v] }); }
+  openTransitionDepart(v: string): void { this.openStyled({ name: "transition-depart", args: [v] }); }
+  openHoverStyle(v: Changer): void { this.openStyled({ name: "hover-style", args: [v] }); }
 }
