@@ -2778,3 +2778,43 @@ fn int64_type_check_is_bigint() {
     .unwrap();
     assert!(out.contains("typeof v0 === \"bigint\""), "{out}");
 }
+
+/// Flat output imports a type of the runtime that a signature names.
+#[test]
+fn flat_output_imports_external_types() {
+    use reincarnate_core::ir::ExternalImport;
+    let emit = |exports: &str| {
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_external_import(
+            "Pen".into(),
+            ExternalImport {
+                short_name: "Pen".into(),
+                module_path: "lib/pen".into(),
+            },
+        );
+        let sig = FunctionSig {
+            params: vec![Type::Instance(mb.intern_type("Pen"), vec![])],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+        let mut config = flash_runtime_config();
+        config
+            .module_exports
+            .insert("lib/pen".into(), vec![exports.into()]);
+        emit_module_to_string(
+            &mut mb.build(),
+            &LoweringConfig::default(),
+            Some(&config),
+            &DebugConfig::none(),
+        )
+    };
+    let out = emit("Pen").unwrap();
+    assert!(
+        out.contains("import type { Pen } from \"./runtime/lib/pen\";"),
+        "{out}"
+    );
+    assert!(emit("Ink").is_err());
+}

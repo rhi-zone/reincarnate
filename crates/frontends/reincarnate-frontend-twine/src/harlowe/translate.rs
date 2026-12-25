@@ -17,8 +17,8 @@ use std::collections::HashMap;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Function, FunctionBuilder, FunctionSig, Type, TypeVarAllocator, ValueId,
-    Visibility,
+    BlockId, CmpKind, Constant, ExternalImport, Function, FunctionBuilder, FunctionSig,
+    ModuleBuilder, Type, TypeVarAllocator, ValueId, Visibility,
 };
 
 use super::ast::*;
@@ -45,18 +45,49 @@ pub fn passage_func_name(name: &str) -> String {
     format!("passage_{sanitized}")
 }
 
+/// The types the runtime library declares that passages use.
+pub struct RuntimeTypes {
+    /// The renderer a passage receives (`HarloweContext`).
+    context: Type,
+    /// A changer value (`Changer`).
+    changer: Type,
+    /// The DOM's `Node`, which the content methods of the renderer return.
+    node: Type,
+}
+
+impl RuntimeTypes {
+    /// Declare the types in the module, imported from the runtime
+    /// (`runtime/twine/ts/harlowe/context.ts`).
+    pub fn declare(mb: &mut ModuleBuilder) -> Self {
+        let mut runtime_type = |name: &str| {
+            mb.add_external_import(
+                name.to_string(),
+                ExternalImport {
+                    short_name: name.to_string(),
+                    module_path: "harlowe/context".to_string(),
+                },
+            );
+            Type::Instance(mb.intern_type(name), vec![])
+        };
+        Self {
+            context: runtime_type("HarloweContext"),
+            changer: runtime_type("Changer"),
+            node: runtime_type("Node"),
+        }
+    }
+}
+
 /// Translate a parsed Harlowe passage AST into an IR Function.
 pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     source: &str,
+    types: &RuntimeTypes,
     type_vars: &TypeVarAllocator,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    // The h param is the Harlowe renderer — supplied by the TypeScript runtime,
-    // not by passage source. Its type is not known to this frontend: untyped.
     let sig = FunctionSig {
-        params: vec![type_vars.fresh_var()],
+        params: vec![types.context.clone()],
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
@@ -66,6 +97,7 @@ pub fn translate_passage(
     fb.name_value(h_param, "h".to_string());
     let mut ctx = TranslateCtx {
         fb,
+        types,
         temp_vars: HashMap::new(),
         set_target: None,
         passage_name: name.to_string(),
@@ -85,8 +117,9 @@ pub fn translate_passage(
     })
 }
 
-struct TranslateCtx {
+struct TranslateCtx<'a> {
     fb: FunctionBuilder,
+    types: &'a RuntimeTypes,
     temp_vars: HashMap<String, ValueId>,
     /// Nesting depth of closure bodies being lowered.
     /// Inside `(set: $x to ...)`, holds the target expression so that
@@ -135,7 +168,71 @@ fn source_context(source: &str, start: usize, end: usize) -> String {
     }
 }
 
-impl TranslateCtx {
+impl TranslateCtx<'_> {
+    /// Emit content through a method of the renderer, which returns the DOM node
+    /// it created. (`displayPassage`, which returns nothing, is not one.)
+    fn content(&mut self, method: &str, args: &[ValueId]) -> ValueId {
+        let ty = self.types.node.clone();
+        self.fb.system_call("Harlowe.H", method, args, ty)
+    }
+
+    /// The type of the value a value macro returns: the one Harlowe 3.3.5 declares
+    /// for it (`Macros.add(name, returnType, ...)` in `macrolib/values` and
+    /// `macrolib/datastructures`), as far as the IR has it.
+    fn value_macro_type(&mut self, name: &str, args: &[ValueId]) -> Type {
+        match name {
+            "str" | "string" => Type::String,
+            "num" | "number" | "random" | "round" | "floor" | "ceil" | "abs" | "min" | "max"
+            | "sqrt" | "sin" | "cos" | "tan" | "log" | "log10" | "log2" | "pow" | "sign"
+            | "trunc" | "exp" => Type::Float(64),
+            // The arguments may be of any types, and the array may be given others.
+            "a" | "array" => Type::Array(Box::new(self.fb.fresh_var())),
+            // `utils/operationutils`, `isValidDatamapName`: "Only strings and
+            // numbers can be used as data names".
+            "dm" | "datamap" => Type::Map(
+                Box::new(Type::Union(vec![Type::String, Type::Float(64)])),
+                Box::new(self.fb.fresh_var()),
+            ),
+            // `(either:)` returns one of its arguments.
+            "either" => {
+                let types: Vec<Type> = args.iter().map(|&a| self.fb.value_type(a)).collect();
+                match types.split_first() {
+                    Some((first, rest)) if rest.iter().all(|ty| ty == first) => first.clone(),
+                    _ => self.fb.fresh_var(),
+                }
+            }
+            // A dataset has no IR type. `(passage:)` is a datamap in Harlowe, but the
+            // runtime returns a plain object.
+            _ => self.fb.fresh_var(),
+        }
+    }
+
+    /// The type of `lhs + rhs` or `lhs - rhs`. Harlowe raises an error for operands
+    /// of different types (`twinescript/operations`), and either operator on two
+    /// numbers or two strings gives a value of that type, so one known operand
+    /// settles the result.
+    fn plus_minus_type(&mut self, lhs: ValueId, rhs: ValueId) -> Type {
+        [lhs, rhs]
+            .into_iter()
+            .map(|v| self.fb.value_type(v))
+            .find(|ty| matches!(ty, Type::Float(64) | Type::String))
+            .unwrap_or_else(|| self.fb.fresh_var())
+    }
+
+    /// The type of `object`'s `property`, which the object's type settles only for
+    /// the length of a sequence.
+    fn property_type(&mut self, object: ValueId, property: ValueId) -> Type {
+        let is_length = matches!(
+            self.fb.try_get_const(property),
+            Some(Constant::String(name)) if name == "length"
+        );
+        if is_length && matches!(self.fb.value_type(object), Type::Array(_) | Type::String) {
+            Type::Float(64)
+        } else {
+            self.fb.fresh_var()
+        }
+    }
+
     /// Record a construct that has no faithful lowering. The returned value is a
     /// placeholder for the caller's data flow; it is never emitted, because a
     /// recorded error makes the enclosing translation fail.
@@ -255,8 +352,7 @@ impl TranslateCtx {
                 args.push(self.fb.const_string(k));
                 args.push(self.fb.const_string(v));
             }
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "el", &args, ty);
+            self.content("el", &args);
         } else {
             let mut args = child_vals;
             // Shorthand tags shouldn't have extra attrs, but pass them through el() if present
@@ -267,11 +363,9 @@ impl TranslateCtx {
                     args.push(self.fb.const_string(k));
                     args.push(self.fb.const_string(v));
                 }
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "el", &args, ty);
+                self.content("el", &args);
             } else {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", method, &args, ty);
+                self.content(method, &args);
             }
         }
 
@@ -340,9 +434,8 @@ impl TranslateCtx {
             self.collect_html_children_as_values(nodes, open_idx + 1, tag);
 
         let val = if method != "el" && attrs.is_empty() {
-            let ty = self.fb.fresh_var();
             // Shorthand (strong, em, etc.) without extra attrs
-            self.fb.system_call("Harlowe.H", method, &child_vals, ty)
+            self.content(method, &child_vals)
         } else {
             // Generic el() or shorthand with attrs → fall back to el()
             let tag_val = self.fb.const_string(tag);
@@ -352,8 +445,7 @@ impl TranslateCtx {
                 args.push(self.fb.const_string(k));
                 args.push(self.fb.const_string(v));
             }
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "el", &args, ty)
+            self.content("el", &args)
         };
 
         (val, children_end)
@@ -366,8 +458,7 @@ impl TranslateCtx {
                 self.require_plain_text(text);
                 if !text.is_empty() {
                     let s = self.fb.const_string(text);
-                    let ty = self.fb.fresh_var();
-                    self.fb.system_call("Harlowe.H", "text", &[s], ty);
+                    self.content("text", &[s]);
                 }
             }
             NodeKind::Macro(mac) => {
@@ -380,14 +471,11 @@ impl TranslateCtx {
             NodeKind::Link(link) => {
                 let text = self.fb.const_string(&link.text);
                 let passage = self.fb.const_string(&link.passage);
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("Harlowe.H", "link", &[text, passage], ty);
+                self.content("link", &[text, passage]);
             }
             NodeKind::VarInterp(name) => {
                 let val = self.load_variable(name);
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "printVal", &[val], ty);
+                self.content("printVal", &[val]);
             }
             NodeKind::HtmlOpen { tag, attrs } => {
                 // Standalone open tag without matching close — emit as element
@@ -404,8 +492,7 @@ impl TranslateCtx {
                 self.emit_changer_apply(name, hook);
             }
             NodeKind::LineBreak => {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "br", &[], ty);
+                self.content("br", &[]);
             }
             NodeKind::NamedHook { name, body } => {
                 if name.is_empty() {
@@ -418,8 +505,7 @@ impl TranslateCtx {
                     let children = self.lower_children_as_values(body);
                     let mut args = vec![name_val];
                     args.extend(children);
-                    let ty = self.fb.fresh_var();
-                    self.fb.system_call("Harlowe.H", "namedHook", &args, ty);
+                    self.content("namedHook", &args);
                 }
             }
         }
@@ -434,8 +520,7 @@ impl TranslateCtx {
                     None
                 } else {
                     let s = self.fb.const_string(text);
-                    let ty = self.fb.fresh_var();
-                    Some(self.fb.system_call("Harlowe.H", "text", &[s], ty))
+                    Some(self.content("text", &[s]))
                 }
             }
             NodeKind::Macro(mac) => self.lower_macro_as_value(mac),
@@ -449,16 +534,11 @@ impl TranslateCtx {
             NodeKind::Link(link) => {
                 let text = self.fb.const_string(&link.text);
                 let passage = self.fb.const_string(&link.passage);
-                let ty = self.fb.fresh_var();
-                Some(
-                    self.fb
-                        .system_call("Harlowe.H", "link", &[text, passage], ty),
-                )
+                Some(self.content("link", &[text, passage]))
             }
             NodeKind::VarInterp(name) => {
                 let val = self.load_variable(name);
-                let ty = self.fb.fresh_var();
-                Some(self.fb.system_call("Harlowe.H", "printVal", &[val], ty))
+                Some(self.content("printVal", &[val]))
             }
             NodeKind::HtmlOpen { tag, attrs } => {
                 Some(self.lower_standalone_element_as_value(tag, attrs))
@@ -469,10 +549,7 @@ impl TranslateCtx {
             NodeKind::ChangerApply { name, hook } => {
                 Some(self.lower_changer_apply_as_value(name, hook))
             }
-            NodeKind::LineBreak => {
-                let ty = self.fb.fresh_var();
-                Some(self.fb.system_call("Harlowe.H", "br", &[], ty))
-            }
+            NodeKind::LineBreak => Some(self.content("br", &[])),
             NodeKind::NamedHook { name, body } => {
                 if name.is_empty() {
                     // Anonymous right-sided hook — emit body inline, no value
@@ -485,8 +562,7 @@ impl TranslateCtx {
                     let children = self.lower_children_as_values(body);
                     let mut args = vec![name_val];
                     args.extend(children);
-                    let ty = self.fb.fresh_var();
-                    Some(self.fb.system_call("Harlowe.H", "namedHook", &args, ty))
+                    Some(self.content("namedHook", &args))
                 } else {
                     None
                 }
@@ -517,8 +593,7 @@ impl TranslateCtx {
             args.push(self.fb.const_string(k));
             args.push(self.fb.const_string(v));
         }
-        let ty = self.fb.fresh_var();
-        self.fb.system_call("Harlowe.H", "el", &args, ty);
+        self.content("el", &args);
     }
 
     fn lower_standalone_element_as_value(
@@ -532,8 +607,7 @@ impl TranslateCtx {
             args.push(self.fb.const_string(k));
             args.push(self.fb.const_string(v));
         }
-        let ty = self.fb.fresh_var();
-        self.fb.system_call("Harlowe.H", "el", &args, ty)
+        self.content("el", &args)
     }
 
     fn emit_void_element(&mut self, tag: &str, attrs: &[(String, String)]) {
@@ -542,14 +616,8 @@ impl TranslateCtx {
 
     fn lower_void_element(&mut self, tag: &str, attrs: &[(String, String)]) -> ValueId {
         match tag {
-            "br" => {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "br", &[], ty)
-            }
-            "hr" => {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "hr", &[], ty)
-            }
+            "br" => self.content("br", &[]),
+            "hr" => self.content("hr", &[]),
             "img" if attrs.iter().any(|(k, _)| k != "src") => {
                 self.unhandled("`<img>` with attributes other than `src`")
             }
@@ -560,8 +628,7 @@ impl TranslateCtx {
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("");
                 let src_val = self.fb.const_string(src);
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "img", &[src_val], ty)
+                self.content("img", &[src_val])
             }
             _ => {
                 let tag_val = self.fb.const_string(tag);
@@ -570,8 +637,7 @@ impl TranslateCtx {
                     args.push(self.fb.const_string(k));
                     args.push(self.fb.const_string(v));
                 }
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "voidEl", &args, ty)
+                self.content("voidEl", &args)
             }
         }
     }
@@ -615,8 +681,7 @@ impl TranslateCtx {
         let children: Vec<ValueId> = self.lower_children_as_values(hook);
         let mut args = vec![changer];
         args.extend(children);
-        let ty = self.fb.fresh_var();
-        self.fb.system_call("Harlowe.H", "styled", &args, ty)
+        self.content("styled", &args)
     }
 
     /// Lower children as values (for element method arguments).
@@ -840,8 +905,7 @@ impl TranslateCtx {
             "print" => {
                 if let Some(arg) = mac.args.first() {
                     let val = self.lower_expr(arg);
-                    let ty = self.fb.fresh_var();
-                    Some(self.fb.system_call("Harlowe.H", "printVal", &[val], ty))
+                    Some(self.content("printVal", &[val]))
                 } else {
                     None
                 }
@@ -1070,8 +1134,7 @@ impl TranslateCtx {
     fn emit_print(&mut self, mac: &MacroNode) {
         if let Some(arg) = mac.args.first() {
             let val = self.lower_expr(arg);
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "printVal", &[val], ty);
+            self.content("printVal", &[val]);
         } else {
             self.unhandled_macro(mac, "without an argument");
         }
@@ -1090,8 +1153,7 @@ impl TranslateCtx {
             if mac.hook.is_some() {
                 self.refuse_closure("(link:)", "its hook")
             } else {
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("Harlowe.H", "printVal", &[text], ty)
+                self.content("printVal", &[text])
             }
         } else {
             self.unhandled_macro(mac, "without an argument")
@@ -1106,13 +1168,10 @@ impl TranslateCtx {
         if mac.args.len() >= 2 {
             let text = self.lower_expr(&mac.args[0]);
             let passage = self.lower_expr(&mac.args[1]);
-            let ty = self.fb.fresh_var();
-            self.fb
-                .system_call("Harlowe.H", "link", &[text, passage], ty)
+            self.content("link", &[text, passage])
         } else if let Some(arg) = mac.args.first() {
             let text = self.lower_expr(arg);
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "link", &[text, text], ty)
+            self.content("link", &[text, text])
         } else {
             self.unhandled_macro(mac, "without arguments")
         }
@@ -1188,12 +1247,7 @@ impl TranslateCtx {
                 .collect();
             let children: Vec<ValueId> = self.lower_children_as_values(hook);
             call_args.extend(children);
-            let ty = self.fb.fresh_var();
-
-            Some(
-                self.fb
-                    .system_call("Harlowe.H", builder_name, &call_args, ty),
-            )
+            Some(self.content(builder_name, &call_args))
         } else if !matches!(
             mac.name.as_str(),
             "color" | "colour" | "background" | "font" | "opacity" | "css" | "transition"
@@ -1214,7 +1268,7 @@ impl TranslateCtx {
                 .collect();
             let mut call_args = vec![changer_name];
             call_args.extend(args);
-            let ty = self.fb.fresh_var();
+            let ty = self.types.changer.clone();
             Some(
                 self.fb
                     .system_call("Harlowe.Engine", "create_changer", &call_args, ty),
@@ -1244,10 +1298,9 @@ impl TranslateCtx {
 
     fn emit_value_macro_standalone(&mut self, mac: &MacroNode) {
         let val = self.lower_value_macro_as_value(mac);
-        let ty = self.fb.fresh_var();
         // If it has a hook, the styled call already emitted; otherwise print it
         if mac.hook.is_none() {
-            self.fb.system_call("Harlowe.H", "printVal", &[val], ty);
+            self.content("printVal", &[val]);
         }
     }
 
@@ -1260,7 +1313,7 @@ impl TranslateCtx {
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
         let mut call_args = vec![name];
         call_args.extend(args);
-        let ty = self.fb.fresh_var();
+        let ty = self.value_macro_type(&mac.name, &call_args[1..]);
         let result = self
             .fb
             .system_call("Harlowe.Engine", "value_macro", &call_args, ty);
@@ -1269,8 +1322,7 @@ impl TranslateCtx {
             let children: Vec<ValueId> = self.lower_children_as_values(hook);
             let mut styled_args = vec![result];
             styled_args.extend(children);
-            let ty = self.fb.fresh_var();
-            self.fb.system_call("Harlowe.H", "styled", &styled_args, ty)
+            self.content("styled", &styled_args)
         } else {
             result
         }
@@ -1387,14 +1439,14 @@ impl TranslateCtx {
                 // Harlowe keyword variables: special built-in values usable without ()
                 match name.as_str() {
                     "visits" => {
-                        let ty = self.fb.fresh_var();
+                        // Harlowe's `visits` counts passages and `turns` counts moves
+                        // (`State.turns`, `Identifiers.visits`): both are numbers.
                         self.fb
-                            .system_call("Harlowe.State", "current_visits", &[], ty)
+                            .system_call("Harlowe.State", "current_visits", &[], Type::Float(64))
                     }
-                    "turns" => {
-                        let ty = self.fb.fresh_var();
-                        self.fb.system_call("Harlowe.State", "turns", &[], ty)
-                    }
+                    "turns" => self
+                        .fb
+                        .system_call("Harlowe.State", "turns", &[], Type::Float(64)),
                     _ => self.unhandled(format!("bareword `{name}`")),
                 }
             }
@@ -1420,14 +1472,14 @@ impl TranslateCtx {
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
                 let prop = self.lower_expr(property);
-                let ty = self.fb.fresh_var();
+                let ty = self.property_type(obj, prop);
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
             }
             ExprKind::Of { property, object } => {
                 let obj = self.lower_expr(object);
                 let prop = self.lower_expr(property);
-                let ty = self.fb.fresh_var();
+                let ty = self.property_type(obj, prop);
                 self.fb
                     .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
             }
@@ -1500,8 +1552,7 @@ impl TranslateCtx {
 
     fn lower_binary(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> ValueId {
         match op {
-            BinaryOp::And => return self.lower_logical_and(left, right),
-            BinaryOp::Or => return self.lower_logical_or(left, right),
+            BinaryOp::And | BinaryOp::Or => return self.lower_logical(op, left, right),
             BinaryOp::IsA | BinaryOp::IsNotA => {
                 return self.unhandled(
                     "`is a` / `is not a`: Harlowe's right-hand side is a datatype value, which the \
@@ -1525,16 +1576,18 @@ impl TranslateCtx {
 
         let lhs = self.lower_expr(left);
         let rhs = self.lower_expr(right);
-        let ty = self.fb.fresh_var();
 
         match op {
             BinaryOp::Add | BinaryOp::Plus => {
+                let ty = self.plus_minus_type(lhs, rhs);
                 self.fb
                     .system_call("Harlowe.Engine", "plus", &[lhs, rhs], ty)
             }
-            BinaryOp::Sub => self
-                .fb
-                .system_call("Harlowe.Engine", "minus", &[lhs, rhs], ty),
+            BinaryOp::Sub => {
+                let ty = self.plus_minus_type(lhs, rhs);
+                self.fb
+                    .system_call("Harlowe.Engine", "minus", &[lhs, rhs], ty)
+            }
             BinaryOp::Lt => self.fb.cmp(CmpKind::Lt, lhs, rhs),
             BinaryOp::Lte => self.fb.cmp(CmpKind::Le, lhs, rhs),
             BinaryOp::Gt => self.fb.cmp(CmpKind::Gt, lhs, rhs),
@@ -1585,48 +1638,41 @@ impl TranslateCtx {
         }
     }
 
-    fn lower_logical_and(&mut self, left: &Expr, right: &Expr) -> ValueId {
+    fn lower_logical(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> ValueId {
         let lhs = self.lower_expr(left);
-
+        let lhs_block = self.fb.current_block();
         let rhs_block = self.fb.create_block();
         let merge_block = self.fb.create_block();
-        let ty = self.fb.fresh_var();
-        let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-        let merge_param = merge_params[0];
-
-        if let Err(e) = self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]) {
-            self.record_core_error(e);
-        }
 
         self.fb.switch_to_block(rhs_block);
         let rhs = self.lower_expr(right);
+        let rhs_end = self.fb.current_block();
+
+        // Harlowe raises an error unless both operands are booleans. Nothing checks
+        // that here, so the result is a boolean only if both are known to be.
+        let known = [lhs, rhs]
+            .iter()
+            .all(|&v| self.fb.value_type(v) == Type::Bool);
+        let ty = if known {
+            Type::Bool
+        } else {
+            self.fb.fresh_var()
+        };
+        let merge_param = self.fb.add_block_params(merge_block, &[ty])[0];
+
+        self.fb.switch_to_block(lhs_block);
+        let branch = if matches!(op, BinaryOp::And) {
+            self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs])
+        } else {
+            self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[])
+        };
+        if let Err(e) = branch {
+            self.record_core_error(e);
+        }
+        self.fb.switch_to_block(rhs_end);
         if let Err(e) = self.fb.br(merge_block, &[rhs]) {
             self.record_core_error(e);
         }
-
-        self.fb.switch_to_block(merge_block);
-        merge_param
-    }
-
-    fn lower_logical_or(&mut self, left: &Expr, right: &Expr) -> ValueId {
-        let lhs = self.lower_expr(left);
-
-        let rhs_block = self.fb.create_block();
-        let merge_block = self.fb.create_block();
-        let ty = self.fb.fresh_var();
-        let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-        let merge_param = merge_params[0];
-
-        if let Err(e) = self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]) {
-            self.record_core_error(e);
-        }
-
-        self.fb.switch_to_block(rhs_block);
-        let rhs = self.lower_expr(right);
-        if let Err(e) = self.fb.br(merge_block, &[rhs]) {
-            self.record_core_error(e);
-        }
-
         self.fb.switch_to_block(merge_block);
         merge_param
     }
@@ -1656,7 +1702,7 @@ impl TranslateCtx {
             .iter()
             .map(|a| self.lower_changer_arg(name, a))
             .collect();
-        let ty = self.fb.fresh_var();
+        let ty = self.value_macro_type(name, &lowered_args);
 
         match name {
             "random" => self
@@ -1685,7 +1731,6 @@ impl TranslateCtx {
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
-                let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "math", &call_args, ty)
             }
@@ -1698,7 +1743,6 @@ impl TranslateCtx {
                  (it is also refused as a standalone macro)"
             )),
             "passage" => {
-                let ty = self.fb.fresh_var();
                 self.fb
                     .system_call("Harlowe.Engine", "current_passage", &lowered_args, ty)
             }
@@ -1715,7 +1759,7 @@ impl TranslateCtx {
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
-                let ty = self.fb.fresh_var();
+                let ty = self.types.changer.clone();
                 self.fb
                     .system_call("Harlowe.Engine", "create_changer", &call_args, ty)
             }
@@ -1728,6 +1772,13 @@ impl TranslateCtx {
 mod tests {
     use super::*;
     use crate::harlowe::parser;
+
+    /// Translate a passage on its own, in a module that only it uses.
+    fn translate(name: &str, ast: &PassageAst, source: &str) -> Result<TranslateResult, CoreError> {
+        let mut mb = ModuleBuilder::new("test");
+        let types = RuntimeTypes::declare(&mut mb);
+        translate_passage(name, ast, source, &types, mb.type_vars())
+    }
 
     /// Temp variables are shared by reference with hooks and lambdas, which are
     /// lowered as separate functions: every closure that could see one is refused.
@@ -1742,7 +1793,7 @@ mod tests {
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("test", &ast, "", &TypeVarAllocator::new()).is_err(),
+                translate("test", &ast, "").is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1751,19 +1802,114 @@ mod tests {
     #[test]
     fn test_plain_text_emits_h_text() {
         let ast = parser::parse("Hello world");
-        let result = translate_passage("test", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test");
         // Passage takes the h param, returns void
         assert_eq!(result.func.sig.params.len(), 1);
-        assert!(matches!(result.func.sig.params[0], Type::InferVar(_)));
+        assert!(matches!(result.func.sig.params[0], Type::Instance(..)));
         assert_eq!(result.func.sig.return_ty, Type::Void);
+    }
+
+    /// The types of the results of the calls to `method` in a passage, in order.
+    fn result_types(src: &str, method: &str) -> Vec<Type> {
+        use reincarnate_core::ir::inst::Op;
+        let func = translate("test", &parser::parse(src), src).unwrap().func;
+        func.insts
+            .values()
+            .filter(|i| matches!(&i.op, Op::SystemCall { method: m, .. } if m == method))
+            .map(|i| func.value_types[i.result.unwrap()].clone())
+            .collect()
+    }
+
+    #[test]
+    fn content_is_a_dom_node() {
+        let mut mb = ModuleBuilder::new("test");
+        let types = RuntimeTypes::declare(&mut mb);
+        let ast = parser::parse("Hello\n(print: 1)");
+        let func = translate_passage("test", &ast, "", &types, mb.type_vars())
+            .unwrap()
+            .func;
+        let module = mb.build();
+        let name = |ty: &Type| match ty {
+            Type::Instance(id, _) => module.type_name_opt(*id).map(str::to_string),
+            _ => None,
+        };
+        assert_eq!(name(&func.sig.params[0]).as_deref(), Some("HarloweContext"));
+        let mut calls = 0;
+        for inst in func.insts.values() {
+            if let reincarnate_core::ir::Op::SystemCall { system, method, .. } = &inst.op {
+                assert_eq!(system, "Harlowe.H");
+                let ty = &func.value_types[inst.result.unwrap()];
+                assert_eq!(name(ty).as_deref(), Some("Node"), "{method}");
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 3);
+    }
+
+    /// The return types Harlowe 3.3.5 declares for its macros.
+    #[test]
+    fn value_macros_have_their_declared_types() {
+        for (src, method, ty) in [
+            ("(set: $x to (random: 1, 6))", "random", Type::Float(64)),
+            ("(set: $x to (num: \"6\"))", "num", Type::Float(64)),
+            ("(set: $x to (str: 6))", "str", Type::String),
+            ("(set: $x to (round: $y))", "math", Type::Float(64)),
+            ("(set: $x to (either: 1, 2))", "either", Type::Float(64)),
+            ("(random: 1, 6)", "value_macro", Type::Float(64)),
+        ] {
+            assert_eq!(result_types(src, method), [ty], "{src}");
+        }
+        let array = result_types("(set: $x to (a: 1, 2))", "array");
+        assert!(
+            matches!(&array[..], [Type::Array(elem)] if matches!(**elem, Type::InferVar(_))),
+            "{array:?}"
+        );
+        for (src, method) in [
+            ("(set: $x to (either: 1, \"a\"))", "either"),
+            ("(set: $x to (ds: 1))", "dataset"),
+        ] {
+            let ty = result_types(src, method);
+            assert!(matches!(ty[..], [Type::InferVar(_)]), "{src}: {ty:?}");
+        }
+    }
+
+    /// Harlowe's `+` and `-` raise an error for operands of different types.
+    #[test]
+    fn plus_and_minus_have_the_type_of_a_known_operand() {
+        for (src, method, ty) in [
+            ("(set: $x to $x + 1)", "plus", Type::Float(64)),
+            ("(set: $x to \"a\" + $x)", "plus", Type::String),
+            ("(set: $x to $x - 1)", "minus", Type::Float(64)),
+        ] {
+            assert_eq!(result_types(src, method), [ty], "{src}");
+        }
+        let unknown = result_types("(set: $x to $x + $y)", "plus");
+        assert!(matches!(unknown[..], [Type::InferVar(_)]), "{unknown:?}");
+    }
+
+    #[test]
+    fn and_of_two_booleans_is_a_boolean() {
+        let merged = |src: &str| {
+            let func = translate("test", &parser::parse(src), src).unwrap().func;
+            let types: Vec<Type> = func
+                .blocks
+                .iter()
+                .filter(|(id, _)| *id != func.entry)
+                .flat_map(|(_, b)| b.params.iter().map(|p| p.ty.clone()))
+                .collect();
+            types
+        };
+        assert_eq!(merged("(set: $x to $a > 1 and $b > 1)"), [Type::Bool]);
+        let unknown = merged("(set: $x to $a > 1 or $b)");
+        assert!(matches!(unknown[..], [Type::InferVar(_)]), "{unknown:?}");
     }
 
     #[test]
     fn test_h_text_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello");
-        let result = translate_passage("test_text", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_text", &ast, "").unwrap();
         let func = &result.func;
         let has_h_text = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1777,14 +1923,14 @@ mod tests {
     #[test]
     fn test_set_produces_state_set() {
         let ast = parser::parse("(set: $x to 1)");
-        let result = translate_passage("test_set", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_set", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_set");
     }
 
     #[test]
     fn test_if_creates_blocks() {
         let ast = parser::parse("(if: $x < 1)[yes](else:)[no]");
-        let result = translate_passage("test_if", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_if", &ast, "").unwrap();
         // Should have multiple blocks for the if/else
         assert!(result.func.blocks.len() >= 3);
     }
@@ -1793,7 +1939,7 @@ mod tests {
     fn test_link_produces_syscall() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("[[Start->Begin]]");
-        let result = translate_passage("test_link", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_link", &ast, "").unwrap();
         let func = &result.func;
         let has_h_link = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1807,7 +1953,7 @@ mod tests {
     #[test]
     fn test_goto_produces_navigation() {
         let ast = parser::parse("(goto: \"Some Passage\")");
-        let result = translate_passage("test_goto", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_goto", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_goto");
     }
 
@@ -1815,7 +1961,7 @@ mod tests {
     fn test_color_changer() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(color: green)[Hello]");
-        let result = translate_passage("test_color", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_color", &ast, "").unwrap();
         let func = &result.func;
         let has_h_color = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1839,7 +1985,7 @@ You are at the plaza
 
 (if: $fearStat < 70)[Normal text](else:)[(color: magenta+white)[Spooked text]]"#;
         let ast = parser::parse(src);
-        let result = translate_passage("complex", &ast, src, &TypeVarAllocator::new()).unwrap();
+        let result = translate("complex", &ast, src).unwrap();
         assert!(!result.func.blocks.is_empty());
     }
 
@@ -1849,8 +1995,7 @@ You are at the plaza
         // (color: red) + (text-style: "bold") must route through Harlowe.Engine.plus(),
         // not JS `+`. Changer composition is type-dispatched at runtime.
         let ast = parser::parse("(set: $ch to (color: red) + (background: blue))");
-        let result =
-            translate_passage("test_changer_plus", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_changer_plus", &ast, "").unwrap();
         let func = &result.func;
         let has_plus = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -1888,7 +2033,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
+                translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1953,7 +2098,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
+                translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -1963,7 +2108,7 @@ You are at the plaza
     fn test_it_in_set_reads_target_variable() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("(set: $x to it + 1)");
-        let result = translate_passage("test_it_set", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_it_set", &ast, "").unwrap();
         let func = &result.func;
         let has_get_it = func.blocks.values().any(|block| {
             block.insts.iter().any(|&inst_id| {
@@ -2000,7 +2145,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
+                translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2010,8 +2155,7 @@ You are at the plaza
     fn test_no_content_array_in_ir() {
         use reincarnate_core::ir::inst::Op;
         let ast = parser::parse("Hello world");
-        let result =
-            translate_passage("test_no_array", &ast, "", &TypeVarAllocator::new()).unwrap();
+        let result = translate("test_no_array", &ast, "").unwrap();
         let func = &result.func;
         // Should NOT have content_array, new_buffer, push, text_node
         let has_old_output = func.blocks.values().any(|block| {
@@ -2040,7 +2184,7 @@ You are at the plaza
         ] {
             let ast = parser::parse(src);
             assert!(
-                translate_passage("t", &ast, src, &TypeVarAllocator::new()).is_err(),
+                translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
             );
         }
