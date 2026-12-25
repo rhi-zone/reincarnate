@@ -10,6 +10,10 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill-typed or incomplete code. User's rationale: "the typescript backend is an excuse for claude to be sloppy". Variant, representation of `Type::Value`, memory management and which runtime bodies must exist in IR first are undecided.
 
+### Ill-typed IR is emitted, not refused
+
+No pass checks that operand types match what an op accepts. An agent fed 20 ill-typed or unsound cases through the default pipeline (2026-12-25, throwaway harness, not in the repo): 19 were emitted, and `tsgo` with the project's settings accepted 12 of those. Reported causes, not rechecked: the builder takes result types from the caller (`reincarnate-core/src/ir/builder.rs:814`), `check_edge` compares argument counts but not types (`:691`), and `validate_no_escaped_type_vars` looks only for type variables and lets `Value` through. `cmd_emit` (`reincarnate-cli/src/main.rs:641`) reports success without running the target's type checker; only `check` does.
+
 ### Engine names in `reincarnate-core` (CLAUDE.md Law 2)
 
 Verified present in the working tree (2026-10-18):
@@ -325,7 +329,7 @@ Remaining, none of them lets arbitrary text through as code, each is a design vi
 - UNVERIFIED: how `type_definitions` keys and `function_signatures` names are printed was not checked; they are runtime.json text that may reach type annotations.
 - `ExternalImport` (`add_external_import`) has no caller outside tests, yet the backend emits imports for it.
 - `rewrites/gamemaker.rs` (`GameMaker.Instance.getField` etc., around `:111-117`) recovers a system and a method by splitting a builtin's name at its last `.`; the GameMaker frontend registers runtime functions under dotted names (`lib.rs`, `register_gml_syscall_intrinsics`). CLAUDE.md: "No string manipulation of builtin names. No fake namespacing via `.`".
-- `rewrite_minmax` (`ast_passes/control_flow.rs`) puts the JavaScript names `Math.max`/`Math.min` into the core AST (above). UNVERIFIED: it rewrites `a > b ? a : b` to `Math.max(a, b)`, which differs when an operand is NaN or the operands are `-0` and `+0`.
+- `rewrite_minmax` (`ast_passes/control_flow.rs`) puts the JavaScript names `Math.max`/`Math.min` into the core AST (above). It rewrites `a > b ? a : b` to `Math.max(a, b)` with no operand type check (`match_minmax`, read 2026-12-25), which differs when `a` is NaN (the ternary gives `b`, `Math.max` gives NaN) or the operands are `-0` and `+0`: emitted code is not equivalent to the source.
 - `is_js_ident` in `reincarnate-core/src/ir/linear/mod.rs` decides in core whether a constant-string index becomes a field access: a JavaScript rule in core.
 - `LoweringConfig::intrinsic_calls` is documented as read by the linear emitter and is not (`linear/emit.rs`); the arm that uses it in `emit/imports.rs` has no caller that passes `Some`.
 - The backend names the GameMaker runtime type `GameRuntime` (`emit/mod.rs`, the import of the `_rt` type).
