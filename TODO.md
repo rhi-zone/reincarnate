@@ -6,9 +6,12 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 ## Architecture and cross-cutting design
 
-### Native, strictly validated backend
+### Backends beyond TypeScript
 
-Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill-typed or incomplete code. User's rationale: "the typescript backend is an excuse for claude to be sloppy". Variant, representation of `Type::Value`, memory management and which runtime bodies must exist in IR first are undecided.
+User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started; the build order is undecided.
+- Strictly validated: C# (NativeAOT), Kotlin/Native, Rust with a garbage-collected heap (the user pointed to Ruffle as evidence that Rust can hold these object graphs).
+- LuaJIT on LÖVE: an idea from the user, not evaluated. LÖVE brings its own graphics, audio, input and file layer; Lua checks no types, so the IR type checker would be the only check.
+- Host layer: emitted code and runtimes depend on interfaces for graphics, audio, input and files, never on a library directly (the user suggested dependency inversion). SDL is one candidate implementation for the native backends; which parts it should cover is open.
 
 ### The IR type checker refuses what has no established typing rule
 
