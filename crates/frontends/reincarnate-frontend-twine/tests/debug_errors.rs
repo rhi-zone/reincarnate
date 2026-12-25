@@ -13,7 +13,7 @@ fn analyze_errors(html: &str, label: &str) {
     let mut total_errors = 0;
 
     for passage in &story.passages {
-        let ast = sugarcube::parse_passage(&passage.source);
+        let ast = sugarcube::parse_passage(&passage.source, &story.format_version);
         for err in &ast.errors {
             total_errors += 1;
             // Categorize by first few words of the error message

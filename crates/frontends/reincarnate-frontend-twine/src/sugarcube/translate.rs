@@ -61,10 +61,6 @@ struct TranslateCtx<'a> {
     fb: FunctionBuilder,
     /// Whether we're inside a `<<silently>>` block.
     suppress_output: bool,
-    /// Whether we're inside a `<<nobr>>` block, which makes line breaks spaces.
-    in_nobr: bool,
-    /// The HTML elements the current node is in.
-    open_tags: Vec<String>,
     /// Extracted widget definitions (name, body nodes, source) accumulated during translation.
     widgets: Vec<(String, Vec<Node>, String)>,
     /// The passage/widget function name (for diagnostic messages).
@@ -87,12 +83,6 @@ enum Place {
     Field(ValueId, String),
     Index(ValueId, ValueId),
 }
-
-/// The elements in which SugarCube ignores line breaks (`htmlTag` parser, `nobrTags`).
-const NOBR_TAGS: &[&str] = &[
-    "audio", "colgroup", "datalist", "dl", "figure", "meter", "ol", "optgroup", "picture",
-    "progress", "ruby", "select", "table", "tbody", "tfoot", "thead", "tr", "ul", "video",
-];
 
 /// Whether the text of a link or the name of a passage that does not exist is what
 /// SugarCube shows for it. It evaluates the text as TwineScript, and shows the text itself
@@ -131,8 +121,6 @@ impl<'a> TranslateCtx<'a> {
             rt,
             fb,
             suppress_output: false,
-            in_nobr: false,
-            open_tags: Vec::new(),
             widgets: Vec::new(),
             func_name: name.to_string(),
             source: source.to_string(),
@@ -208,53 +196,16 @@ impl<'a> TranslateCtx<'a> {
         self.runtime(name, &[value]);
     }
 
-    fn emit_structured_open(
-        &mut self,
-        tag: &str,
-        attrs: &[(String, String)],
-        dynamic_attrs: &[(String, String)],
-    ) {
-        if self.suppress_output {
-            return;
-        }
-        let tag_val = self.fb.const_string(tag);
-        let mut args = vec![tag_val];
-        for (k, v) in attrs {
-            args.push(self.fb.const_string(k));
-            args.push(self.fb.const_string(v));
-        }
-        self.runtime("output_open_element", &args);
-
-        // Apply dynamic @attr="expr" attributes
-        self.emit_dynamic_attrs(dynamic_attrs);
-    }
-
-    fn emit_structured_close(&mut self) {
-        if self.suppress_output {
-            return;
-        }
-        self.runtime("output_close_element", &[]);
-    }
-
-    fn emit_structured_void(
-        &mut self,
-        tag: &str,
-        attrs: &[(String, String)],
-        dynamic_attrs: &[(String, String)],
-    ) {
-        if self.suppress_output {
-            return;
-        }
-        let tag_val = self.fb.const_string(tag);
-        let mut args = vec![tag_val];
-        for (k, v) in attrs {
-            args.push(self.fb.const_string(k));
-            args.push(self.fb.const_string(v));
-        }
-        self.runtime("output_void_element", &args);
-
-        // Apply dynamic @attr="expr" attributes
-        self.emit_dynamic_attrs(dynamic_attrs);
+    /// `attrs` are names and values.
+    fn element_args(&mut self, tag: &str, attrs: &[(String, String)]) -> Vec<ValueId> {
+        std::iter::once(tag)
+            .chain(
+                attrs
+                    .iter()
+                    .flat_map(|(name, value)| [name.as_str(), value]),
+            )
+            .map(|s| self.fb.const_string(s))
+            .collect()
     }
 
     fn emit_dynamic_attrs(&mut self, dynamic_attrs: &[(String, String)]) {
@@ -268,31 +219,9 @@ impl<'a> TranslateCtx<'a> {
         }
     }
 
-    fn in_nobr_tag(&self) -> bool {
-        self.open_tags
-            .last()
-            .is_some_and(|tag| NOBR_TAGS.contains(&tag.as_str()))
-    }
-
     fn emit_line_break(&mut self) {
-        if self.suppress_output || self.in_nobr_tag() {
-            return;
-        }
-        self.runtime("output_break", &[]);
-    }
-
-    /// Refuse a tag that SugarCube's `htmlTag` parser gives more than its attributes.
-    fn check_html_tag(&mut self, tag: &str, attrs: &[(String, String)]) {
-        if matches!(tag, "script" | "style" | "svg" | "nowiki" | "html") {
-            self.unhandled(format!("`<{tag}>` (SugarCube does not wikify its content)"));
-        }
-        for (name, _) in attrs {
-            if name == "data-passage" || name.starts_with("sc-eval:") {
-                self.unhandled(format!(
-                    "`{name}` attribute of `<{tag}>` (SugarCube makes the element a link, or \
-                     evaluates the value)"
-                ));
-            }
+        if !self.suppress_output {
+            self.runtime("output_break", &[]);
         }
     }
 
@@ -1350,11 +1279,6 @@ impl<'a> TranslateCtx<'a> {
                 self.emit_print(val);
             }
             NodeKind::Image { src, link } => {
-                if src.contains('|') {
-                    self.unhandled(
-                        "`[img[title|src]]` image title (the whole text is used as the src)",
-                    );
-                }
                 let src_val = self.fb.const_string(src.as_str());
                 let args = vec![src_val];
                 if let Some(link_target) = link {
@@ -1364,38 +1288,34 @@ impl<'a> TranslateCtx<'a> {
                     ));
                 }
                 self.check_evaluated(src);
-                self.runtime("output_image", &args);
+                if !self.suppress_output {
+                    self.runtime("output_image", &args);
+                }
             }
-            NodeKind::HtmlOpen {
+            NodeKind::Element {
                 tag,
                 attrs,
                 dynamic_attrs,
+                children,
             } => {
-                self.check_html_tag(tag, attrs);
-                self.emit_structured_open(tag, attrs, dynamic_attrs);
-                self.open_tags.push(tag.clone());
-            }
-            NodeKind::HtmlClose(tag) => {
-                if self.open_tags.last() != Some(tag) {
-                    self.unhandled(format!("`</{tag}>` that does not close the innermost tag"));
+                if !self.suppress_output {
+                    let args = self.element_args(tag, attrs);
+                    let function = match children {
+                        Some(_) => "output_open_element",
+                        None => "output_void_element",
+                    };
+                    self.runtime(function, &args);
+                    self.emit_dynamic_attrs(dynamic_attrs);
                 }
-                self.open_tags.pop();
-                self.emit_structured_close();
-            }
-            NodeKind::HtmlVoid {
-                tag,
-                attrs,
-                dynamic_attrs,
-            } => {
-                if tag == "br" && attrs.is_empty() && dynamic_attrs.is_empty() {
-                    self.emit_line_break();
-                } else {
-                    self.check_html_tag(tag, attrs);
-                    self.emit_structured_void(tag, attrs, dynamic_attrs);
+                if let Some(children) = children {
+                    self.lower_nodes(children);
+                    if !self.suppress_output {
+                        self.runtime("output_close_element", &[]);
+                    }
                 }
             }
-            NodeKind::Comment(_) => {
-                // Comments produce no output
+            NodeKind::Unsupported(what) => {
+                self.unhandled(what);
             }
             NodeKind::LineBreak => {
                 self.emit_line_break();
@@ -1403,51 +1323,9 @@ impl<'a> TranslateCtx<'a> {
         }
     }
 
-    /// Lower the content of a passage, a widget or a macro. SugarCube wikifies each on its
-    /// own, so the HTML elements opened in it are closed in it.
     fn lower_nodes(&mut self, nodes: &[Node]) {
-        let outside = self.open_tags.len();
-        let mut after_break = false;
         for node in nodes {
-            let is_break = matches!(node.kind, NodeKind::LineBreak);
-            if is_break && self.in_nobr {
-                // `<<nobr>>` replaces each run of line breaks with a space.
-                if !after_break {
-                    self.emit_text(" ");
-                }
-            } else {
-                if let NodeKind::Text(text) = &node.kind {
-                    self.reject_wiki_markup(text);
-                }
-                if matches!(node.kind, NodeKind::HtmlClose(_)) && self.open_tags.len() == outside {
-                    self.unhandled("closing HTML tag without an opening one");
-                }
-                self.lower_node(node);
-            }
-            after_break = is_break;
-        }
-        if self.open_tags.len() > outside {
-            self.unhandled("HTML tag that is not closed where it is opened");
-            self.open_tags.truncate(outside);
-        }
-    }
-
-    /// Text is emitted literally, but SugarCube wikifies it. Text is lowered only when
-    /// it is provably plain: every character is one that cannot begin any wikifier
-    /// rule (a letter, a digit, whitespace, or one of `, . ( ) + %`). Anything else
-    /// may be markup (formatting, links, lists, entities, templates, URLs, ...).
-    fn reject_wiki_markup(&mut self, text: &str) {
-        let provably_plain = |c: char| {
-            c.is_alphanumeric()
-                || c.is_whitespace()
-                || matches!(c, ',' | '.' | '(' | ')' | '+' | '%')
-        };
-        if let Some(c) = text.chars().find(|&c| !provably_plain(c)) {
-            self.unhandled(format!(
-                "text `{}` contains `{c}`, which may begin SugarCube wikifier markup that is \
-                 not lowered",
-                text.trim()
-            ));
+            self.lower_node(node);
         }
     }
 
@@ -1455,36 +1333,46 @@ impl<'a> TranslateCtx<'a> {
     /// `<<done>>`) run later in SugarCube but are lowered inline, so they are only
     /// faithful when the body has no executable content.
     fn require_inert_body(&mut self, mac: &MacroNode) {
-        for clause in &mac.clauses {
-            for node in &clause.body {
-                let bad: Option<String> = match &node.kind {
+        fn executable(nodes: &[Node], found: &mut Vec<String>) {
+            for node in nodes {
+                match &node.kind {
                     NodeKind::Text(_)
                     | NodeKind::LineBreak
-                    | NodeKind::Comment(_)
-                    | NodeKind::HtmlClose(_) => None,
-                    NodeKind::Image { src, .. } if !src.contains('|') => None,
-                    NodeKind::HtmlOpen { dynamic_attrs, .. }
-                    | NodeKind::HtmlVoid { dynamic_attrs, .. }
-                        if dynamic_attrs.is_empty() =>
-                    {
-                        None
+                    | NodeKind::Image { .. }
+                    | NodeKind::Unsupported(_) => {}
+                    NodeKind::Element {
+                        dynamic_attrs,
+                        children,
+                        ..
+                    } => {
+                        for (name, value) in dynamic_attrs {
+                            found.push(format!("`@{name}=\"{value}\"`"));
+                        }
+                        executable(children.as_deref().unwrap_or_default(), found);
                     }
                     NodeKind::Link(l)
-                        if l.setters.is_empty() && matches!(l.target, LinkTarget::Name(_)) =>
-                    {
-                        None
-                    }
-                    NodeKind::Macro(m) => Some(format!("`<<{}>>`", m.name)),
-                    other => Some(format!("{other:?}")),
-                };
-                if let Some(what) = bad {
-                    self.unhandled(format!(
-                        "{what} inside the deferred body of `<<{}>>` (the body runs later in \
-                         SugarCube but is lowered inline; a `<<next>>` delay would also be lost)",
-                        mac.name
-                    ));
+                        if l.setter.is_none() && matches!(l.target, LinkTarget::Name(_)) => {}
+                    NodeKind::Macro(m) => found.push(format!("`<<{}>>`", m.name)),
+                    other => found.push(format!("{other:?}")),
                 }
             }
+        }
+        let mut found = Vec::new();
+        for clause in &mac.clauses {
+            executable(&clause.body, &mut found);
+        }
+        for what in found {
+            self.unhandled(format!(
+                "{what} inside the deferred body of `<<{}>>` (the body runs later in SugarCube \
+                 but is lowered inline)",
+                mac.name
+            ));
+        }
+        if mac.clauses.len() > 1 {
+            self.unhandled(format!(
+                "a child tag of `<<{}>>` (its delay would be lost)",
+                mac.name
+            ));
         }
     }
 
@@ -1529,14 +1417,16 @@ impl<'a> TranslateCtx<'a> {
         // 2.36 builds the setter with `createShadowSetterCallback`, which captures the temporary
         // variables when the link is created and runs the setter on click; a setter lowered
         // inline would read the temporaries at click time instead.
-        if !link.setters.is_empty() {
+        if link.setter.is_some() {
             self.unhandled("link setter (2.36 runs it against temporary variables captured when the link is created)");
             return;
         }
 
         let args = vec![text_val, target_val];
 
-        self.runtime("output_link", &args);
+        if !self.suppress_output {
+            self.runtime("output_link", &args);
+        }
     }
 
     // ── Macro lowering ─────────────────────────────────────────────────
@@ -1594,7 +1484,12 @@ impl<'a> TranslateCtx<'a> {
             "include" => self.lower_include(mac),
 
             // Output suppression
-            "nobr" => self.lower_nobr(mac),
+            "nobr" => {
+                // The parser reads the content as `<<nobr>>` changes it.
+                for clause in &mac.clauses {
+                    self.lower_nodes(&clause.body);
+                }
+            }
             "silently" => self.lower_silently(mac),
 
             // Capture: the captured variable list is not honoured by this lowering.
@@ -1835,12 +1730,24 @@ impl<'a> TranslateCtx<'a> {
             self.lower_expr(init_expr);
         }
 
-        let header_block = self.fb.create_block();
+        // The header is told whether it starts the first iteration if the others show a line
+        // break first.
+        let breaks = !self.suppress_output && clauses.iter().any(|c| c.repeats_after_break);
+        let (header_block, params) = if breaks {
+            self.fb.create_block_with_params(&[Type::Bool])
+        } else {
+            (self.fb.create_block(), vec![])
+        };
+        let is_first = |ctx: &mut Self, first: bool| match breaks {
+            true => vec![ctx.fb.const_bool(first)],
+            false => vec![],
+        };
         let body_block = self.fb.create_block();
         let latch_block = self.fb.create_block();
         let exit_block = self.fb.create_block();
 
-        if let Err(e) = self.fb.br(header_block, &[]) {
+        let first = is_first(self, true);
+        if let Err(e) = self.fb.br(header_block, &first) {
             self.record_core_error(e);
         }
 
@@ -1855,6 +1762,19 @@ impl<'a> TranslateCtx<'a> {
         }
 
         self.fb.switch_to_block(body_block);
+        if let &[first] = &params[..] {
+            let break_block = self.fb.create_block();
+            let content_block = self.fb.create_block();
+            if let Err(e) = self.fb.br_if(first, content_block, &[], break_block, &[]) {
+                self.record_core_error(e);
+            }
+            self.fb.switch_to_block(break_block);
+            self.emit_line_break();
+            if let Err(e) = self.fb.br(content_block, &[]) {
+                self.record_core_error(e);
+            }
+            self.fb.switch_to_block(content_block);
+        }
         for clause in clauses {
             self.lower_nodes(&clause.body);
         }
@@ -1866,7 +1786,8 @@ impl<'a> TranslateCtx<'a> {
         if let Some(update_expr) = update {
             self.lower_expr(update_expr);
         }
-        if let Err(e) = self.fb.br(header_block, &[]) {
+        let first = is_first(self, false);
+        if let Err(e) = self.fb.br(header_block, &first) {
             self.record_core_error(e);
         }
 
@@ -1968,30 +1889,6 @@ impl<'a> TranslateCtx<'a> {
                 self.unhandled(format!("`<<include>>` with arguments {other:?}"));
             }
         }
-    }
-
-    /// `<<nobr>>` removes the line breaks at the ends of its content, and replaces each run
-    /// of the others with a space. In another `<<nobr>>` there are none left.
-    fn lower_nobr(&mut self, mac: &MacroNode) {
-        let outer = std::mem::replace(&mut self.in_nobr, true);
-        for clause in &mac.clauses {
-            let mut body = &clause.body[..];
-            let is_break = |node: &Node| matches!(node.kind, NodeKind::LineBreak);
-            while let ([first, rest @ ..], false) = (body, outer) {
-                if !is_break(first) {
-                    break;
-                }
-                body = rest;
-            }
-            while let ([rest @ .., last], false) = (body, outer) {
-                if !is_break(last) {
-                    break;
-                }
-                body = rest;
-            }
-            self.lower_nodes(body);
-        }
-        self.in_nobr = outer;
     }
 
     fn lower_silently(&mut self, mac: &MacroNode) {
@@ -2291,8 +2188,16 @@ mod tests {
 
     /// Translate a passage of a story that has the widget `mystery` and a passage `next`.
     fn try_translate(source: &str) -> Result<Translated, CoreError> {
-        let ast = parser::parse(source);
+        let ast = parser::parse(source, parser::Dialect::of_version("2.36.1"));
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
+        try_translate_as(source, "2.36.1")
+    }
+
+    fn try_translate_as(source: &str, version: &str) -> Result<Translated, CoreError> {
+        let ast = parser::parse(source, parser::Dialect::of_version(version));
+        if !ast.errors.is_empty() {
+            return Err(CoreError::Project(format!("{:?}", ast.errors)));
+        }
         let story = StoryContext {
             widgets: ["mystery".to_string()].into(),
             passages: ["next".to_string()].into(),
@@ -2596,7 +2501,11 @@ mod tests {
 
     #[test]
     fn ushr_and_ushr_assign_call_lshr_i32_returning_uint32() {
-        for src in ["<<set $y to ($x >>> 1)>>", "<<set ($y >>>= 1)>>"] {
+        // `>>` ends a macro outside of a string.
+        for src in [
+            "<<set $y to `${$x >>> 1}`>>",
+            "<<set $y to `${$y >>>= 1}`>>",
+        ] {
             let func = translate(src);
             assert_eq!(func.result_types("lshr_i32"), [Type::UInt(32)], "{src}");
         }
@@ -2640,55 +2549,139 @@ mod tests {
         }
     }
 
-    /// The text and line breaks a passage shows.
-    fn shown(source: &str) -> String {
-        let translated = translate(source);
+    /// The HTML that a passage without control flow draws.
+    fn drawn(source: &str, version: &str) -> String {
+        let translated = try_translate_as(source, version).unwrap();
         let constant = |v: &ValueId| {
             let mut insts = translated.func.insts.values();
             match insts.find(|i| i.result == Some(*v)).map(|i| &i.op) {
                 Some(Op::Const(Constant::String(s))) => s.clone(),
-                _ => String::new(),
+                _ => panic!("an argument that is not a string"),
             }
         };
-        let calls = translated.calls().into_iter();
-        calls
-            .map(|(name, args, _)| match name {
-                "output_text" => constant(&args[1]),
-                "output_break" => "/".to_string(),
-                _ => String::new(),
-            })
-            .collect()
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let mut html = String::new();
+        let mut open = Vec::new();
+        for (name, args, _) in translated.calls() {
+            let args: Vec<String> = args[1..].iter().map(constant).collect();
+            match name {
+                "output_text" => html += &escape(&args[0]),
+                "output_break" => html += "<br>",
+                "output_open_element" | "output_void_element" => {
+                    html += &format!("<{}", args[0]);
+                    for attr in args[1..].chunks(2) {
+                        html += &format!(" {}=\"{}\"", attr[0], attr[1].replace('"', "&quot;"));
+                    }
+                    html += ">";
+                    if name == "output_open_element" {
+                        open.push(args[0].clone());
+                    }
+                }
+                "output_close_element" => html += &format!("</{}>", open.pop().unwrap()),
+                _ => panic!("call of {name}"),
+            }
+        }
+        html
+    }
+
+    /// The HTML is what SugarCube 2.36.1 draws for the text in Chrome.
+    #[test]
+    fn text_is_drawn_as_sugarcube_draws_it() {
+        #[rustfmt::skip]
+        let cases = [
+            (r#""Don't," she said: it's 50/50 -- at best; isn't it?"#, r#""Don't," she said: it's 50/50 — at best; isn't it?"#),
+            ("A ''bold'' //claim//, __twice__: E = mc^^2^^, H~~2~~O, ==no==!", "A <strong>bold</strong> <em>claim</em>, <u>twice</u>: E = mc<sup>2</sup>, H<sub>2</sub>O, <s>no</s>!"),
+            (r"a = b, * c, # d, 5 > 3 < 4 & more | \$5 @ 'x' [y] {z} `w` ~ _ ^ /", r"a = b, * c, # d, 5 &gt; 3 &lt; 4 &amp; more | \$5 @ 'x' [y] {z} `w` ~ _ ^ /"),
+            (r#"{{{''code''}}} and """//raw//""" and <nowiki>__x__</nowiki>"#, r#"<code>''code''</code> and <span class="verbatim">//raw//</span> and <span class="verbatim">__x__</span>"#),
+            ("AT&amp;T &mdash; &#39;so&#x27; &bogus; &copy", "AT&amp;T — 'so' &amp;bogus; &amp;copy"),
+            ("one\\\ntwo\n  \\three \\", "onetwothree "),
+            ("a/* gone */b/% gone %/c<!-- gone -->d", "abcd"),
+            ("!A title\nText\n!!Another // one //", "<h1>A title</h1>Text<br><h2>Another <em> one </em></h2>"),
+            ("* one\n* two\n** three\n# four\nafter", "<ul><li> one</li><li> two</li><ul><li> three</li></ul><li> four</li></ul>after"),
+            ("> quoted\n>> more\nplain", "<blockquote> quoted<br><blockquote> more<br></blockquote></blockquote>plain"),
+            ("text ! not * a # heading", "text ! not * a # heading"),
+            ("a\n----\nb<hr>c", "a<br><hr>b<hr>c"),
+            ("see https://example.com/a?b=c, ok", r#"see <a target="_blank" class="link-external" href="https://example.com/a?b=c," tabindex="0">https://example.com/a?b=c,</a> ok"#),
+            ("@@.red;warn@@ and @@plain@@", r#"<span class="red">warn</span> and <span class="marked">plain</span>"#),
+            ("@@#box.red;\nin a block\n@@", r#"<div class="red" id="box">in a block</div>"#),
+            ("//unfinished ''business", "<em>unfinished <strong>business</strong></em>"),
+            ("$$5 and 5$ and ?who", "$5 and 5$ and ?who"),
+            ("a</b> <3 [[x", "a&lt;/b&gt; &lt;3 [[x"),
+            ("<<silently>>it's [[next]] [img[a b.png]]<</silently>>!", "!"),
+            ("<<nobr>>\nit's\n\none line.\n<</nobr>>", "it's one line."),
+            ("<b><i>a</b></i>", "<b><i>a&lt;/b&gt;</i></b>"),
+            (r#"<b title="it's &quot;so&quot;">x</b>"#, r#"<b title="it's &quot;so&quot;">x</b>"#),
+            ("<table>\n<tr>\n<td>it's\nso</td></tr></table>", "<table><tr><td>it's<br>so</td></tr></table>"),
+        ];
+        for (source, html) in cases {
+            assert_eq!(drawn(source, "2.36.1"), html, "{source:?}");
+        }
+    }
+
+    /// SugarCube 2.36.1 and 2.31.1.
+    #[test]
+    fn versions_read_custom_elements_and_comments_in_arguments_differently() {
+        let element = "<my-tag>x</my-tag>";
+        assert_eq!(drawn(element, "2.36.1"), element);
+        assert_eq!(drawn(element, "2.31.1"), "&lt;my-tag&gt;x&lt;/my-tag&gt;");
+        let comment = "<<if /* >> */ 1 lt 2>>x<</if>>";
+        assert!(try_translate_as(comment, "2.36.1").is_ok());
+        assert!(try_translate_as(comment, "2.31.1").is_err());
+        for source in [element, comment] {
+            let error = try_translate_as(source, "2.33.0").err().unwrap();
+            assert!(error.to_string().contains("read differently"), "{error}");
+        }
     }
 
     /// SugarCube 2.36.1: the `nobr` macro, the `nobr` tag and `nobrTags`.
     #[test]
     fn line_breaks_are_sugarcubes() {
-        for (source, text) in [
-            ("a\n\nb<br>", "a//b/"),
-            ("<<nobr>>\na\n\nb<br>c\n<</nobr>>\n", "a b/c/"),
+        for (source, html) in [
+            ("a\n\nb<br>", "a<br><br>b<br>"),
+            ("<<nobr>>\na\n\nb<br>c\n<</nobr>>\n", "a b<br>c<br>"),
             ("<<nobr>>a<<nobr>>\nb\n<</nobr>>c<</nobr>>", "a b c"),
-            ("<table>\n<tr>\n<td>a\nb</td></tr></table>", "a/b"),
         ] {
-            assert_eq!(shown(source), text, "{source:?}");
+            assert_eq!(drawn(source, "2.36.1"), html, "{source:?}");
         }
         let nobr = ["nobr".to_string()];
         assert_eq!(processed_text("\n\na\n\n b\n", &nobr), "a  b");
         assert_eq!(processed_text("\na", &[]), "\na");
     }
 
-    /// SugarCube reports a tag without an end, and shows an end without a tag as text.
+    /// SugarCube shows an error for these, or what it shows is not known here.
     #[test]
-    fn unbalanced_html_is_refused() {
-        translate("<b>a <i>b</i></b>");
-        for source in [
-            "<b>a",
-            "a</b>",
-            "<b><i>a</b></i>",
-            "<<if $x>><b><</if>>a</b>",
-            "<a data-passage=\"next\">x</a>",
+    fn markup_without_a_translation_is_refused() {
+        for (source, reason) in [
+            ("<b>a", "without a closing tag"),
+            ("<<if $x>><b><</if>>a</b>", "without a closing tag"),
+            ("<a data-passage=\"next\">x</a>", "`data-passage` attribute"),
+            ("<td>x</td>", "drops the tag"),
+            ("|a|b|", "table markup"),
+            ("@@color:red;x@@", "CSS property"),
+            ("<svg></svg>", "`<svg` markup"),
+            (
+                "<<print 1>>\\\n!Title",
+                "a heading, which is only markup if",
+            ),
         ] {
-            refusal(source);
+            let error = refusal(source);
+            assert!(error.contains(reason), "{source}: {error}");
         }
+    }
+
+    /// SugarCube leaves out the line break that starts the content of `<<for>>` in the first
+    /// iteration only.
+    #[test]
+    fn for_shows_its_first_line_break_from_the_second_iteration_on() {
+        let func = translate("<<for ; visited() lt 9; >>\nx\n<</for>>");
+        let calls = func.calls().into_iter();
+        assert_eq!(calls.filter(|call| call.0 == "output_break").count(), 1);
+        let mut params = func.blocks.values().flat_map(|block| &block.params);
+        assert!(params.any(|param| param.ty == Type::Bool));
     }
 
     #[test]
@@ -2704,7 +2697,7 @@ mod tests {
     #[test]
     fn widget_extraction() {
         let source = "<<widget \"myWidget\">>body<</widget>>";
-        let ast = parser::parse(source);
+        let ast = parser::parse(source, parser::Dialect::of_version("2.36.1"));
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
         assert_eq!(ast.body.len(), 1, "expected 1 node, got: {:#?}", ast.body);
         if let NodeKind::Macro(m) = &ast.body[0].kind {
@@ -2796,12 +2789,7 @@ mod tests {
     }
 
     #[test]
-    fn unprovable_text_is_an_error() {
-        for src in ["don't", "a //b// c", "<<for _i range [1, 2]>>x<</for>>"] {
-            assert!(
-                try_translate(src).is_err(),
-                "expected a hard error for {src}"
-            );
-        }
+    fn range_loops_are_an_error() {
+        assert!(try_translate("<<for _i range [1, 2]>>x<</for>>").is_err());
     }
 }

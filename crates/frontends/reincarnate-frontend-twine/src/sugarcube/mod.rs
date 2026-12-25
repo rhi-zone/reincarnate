@@ -14,10 +14,10 @@ mod types;
 
 use ast::PassageAst;
 
-/// Parse a SugarCube passage source string into an AST.
+/// Parse the source of a passage of SugarCube `version` (`2.36.1`) into an AST.
 ///
 /// Errors are accumulated in `PassageAst.errors` rather than aborting —
 /// a single broken passage must not prevent parsing the other 9,999.
-pub fn parse_passage(source: &str) -> PassageAst {
-    parser::parse(source)
+pub fn parse_passage(source: &str, version: &str) -> PassageAst {
+    parser::parse(source, parser::Dialect::of_version(version))
 }

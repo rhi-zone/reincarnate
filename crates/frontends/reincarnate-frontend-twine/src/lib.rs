@@ -178,7 +178,7 @@ impl TwineFrontend {
                 continue;
             }
             let source = translate::processed_text(&passage.source, &passage.tags);
-            let ast = sugarcube::parse_passage(&source);
+            let ast = sugarcube::parse_passage(&source, &story.format_version);
             for err in &ast.errors {
                 let snippet = source_context_snippet(&source, err.span.start, err.span.end);
                 parse_errors.push(format!(

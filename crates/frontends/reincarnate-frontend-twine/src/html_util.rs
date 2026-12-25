@@ -29,6 +29,66 @@ const VOID_ELEMENTS: &[&str] = &[
     "track", "wbr",
 ];
 
+/// The text of HTML that has no tags in it, with its character references decoded.
+pub fn decode_text(html: &str) -> String {
+    #[derive(Default)]
+    struct TextSink(RefCell<String>);
+
+    impl TokenSink for TextSink {
+        type Handle = ();
+
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            if let Token::CharacterTokens(text) = token {
+                self.0.borrow_mut().push_str(&text);
+            }
+            TokenSinkResult::Continue
+        }
+    }
+
+    let tokenizer = Tokenizer::new(TextSink::default(), TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(html));
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.0.into_inner()
+}
+
+/// Why a browser may not make an element `tag` of a tag that is parsed as the content of the
+/// element `parent`, or of an element without special content if that is `None`.
+pub fn tag_refusal(tag: &str, parent: Option<&str>) -> Option<&'static str> {
+    const TABLE_PARTS: &[&str] = &["table", "tbody", "tfoot", "thead"];
+    let parent = parent.unwrap_or_default();
+    let is_dropped = match parent {
+        "iframe" | "noembed" | "noframes" | "noscript" | "plaintext" | "script" | "style"
+        | "textarea" | "title" | "xmp" => {
+            return Some("tags are text in the element it is in");
+        }
+        "colgroup" => tag != "col",
+        "select" => !matches!(tag, "option" | "optgroup"),
+        _ => match tag {
+            "html" | "head" | "body" | "frame" | "frameset" | "image" => true,
+            "svg" | "math" | "template" => {
+                return Some("its content is not made of HTML elements in it");
+            }
+            "td" | "th" => parent != "tr" && !TABLE_PARTS.contains(&parent),
+            "tr" => !TABLE_PARTS.contains(&parent),
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => parent != "table",
+            "table" => parent == "tr" || TABLE_PARTS.contains(&parent),
+            "form" => parent == "form",
+            _ => false,
+        },
+    };
+    is_dropped.then_some("a browser drops the tag where it is")
+}
+
+/// Whether `setAttribute` takes `name` in every browser.
+pub fn is_attribute_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | ':'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
+}
+
 /// Tokenize a raw HTML tag string (e.g. `<div class="foo">` or `</div>`)
 /// into structured tag info.
 pub fn tokenize_html_tag(raw: &str) -> Option<HtmlTagInfo> {
