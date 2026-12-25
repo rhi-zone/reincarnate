@@ -2805,7 +2805,7 @@ fn flat_output_imports_external_types() {
             .module_exports
             .insert("lib/pen".into(), vec![exports.into()]);
         emit_module_to_string(
-            &mut mb.build(),
+            check_module(mb.build())?,
             &LoweringConfig::default(),
             Some(&config),
             &DebugConfig::none(),
