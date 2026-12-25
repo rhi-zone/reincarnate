@@ -353,6 +353,17 @@ impl TwineFrontend {
         let start_passage_name = find_start_passage(story, input)?;
         refuse_user_scripts(story, input)?;
 
+        let current_passage =
+            harlowe::translate::current_passage_datamap(&story.passages, version, mb.type_vars())?
+                .map(|func| mb.add_function(func))
+                .transpose()?;
+        let context = harlowe::translate::StoryContext {
+            types: &types,
+            version,
+            passages: &story.passages,
+            current_passage,
+        };
+
         // Translate each passage → Function
         for passage in &story.passages {
             // The HAL configuration passages feed the audio runtime through an init call
@@ -397,8 +408,7 @@ impl TwineFrontend {
                 &passage.name,
                 &ast,
                 &passage.source,
-                &types,
-                version,
+                &context,
                 mb.type_vars(),
             )?;
             let func_id = mb.add_function(result.func)?;

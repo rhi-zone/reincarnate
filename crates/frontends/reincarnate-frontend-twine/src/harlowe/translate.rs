@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Constant, ExternalImport, Function, FunctionBuilder, FunctionSig,
+    BlockId, CmpKind, Constant, ExternalImport, FuncId, Function, FunctionBuilder, FunctionSig,
     ModuleBuilder, Type, TypeVarAllocator, ValueId, Visibility,
 };
 
@@ -25,6 +25,7 @@ use super::ast::*;
 use super::expr;
 use super::macros::{self, MacroKind};
 use super::FormatVersion;
+use crate::extract::Passage;
 
 /// Result of translating a Harlowe passage.
 pub struct TranslateResult {
@@ -79,18 +80,142 @@ impl RuntimeTypes {
     }
 }
 
+/// What the translation of a passage takes from the story it is in.
+pub struct StoryContext<'a> {
+    pub types: &'a RuntimeTypes,
+    pub version: FormatVersion,
+    pub passages: &'a [Passage],
+    /// The function returning the datamap of the current passage
+    /// (`current_passage_datamap`), if the story has any use for it.
+    pub current_passage: Option<FuncId>,
+}
+
+/// Whether a passage's source has a call to one of the macros `names`.
+fn calls_macro(source: &str, names: &[&str]) -> bool {
+    source.match_indices('(').any(|(i, _)| {
+        source[i + 1..]
+            .split_once(':')
+            .is_some_and(|(name, _)| names.contains(&macros::normalize_macro_name(name).as_str()))
+    })
+}
+
+/// `(passage:)` gives a datamap of strings and, for the tags, an array of strings.
+fn passage_datamap_type() -> Type {
+    Type::Map(
+        Box::new(Type::Union(vec![Type::String, Type::Float(64)])),
+        Box::new(Type::Union(vec![
+            Type::String,
+            Type::Array(Box::new(Type::String)),
+        ])),
+    )
+}
+
+/// Emit the datamap that `(passage:)` returns for a passage (`passages`, 3.0.2 to 3.3.9).
+fn passage_datamap(
+    fb: &mut FunctionBuilder,
+    passage: &Passage,
+    version: FormatVersion,
+) -> Result<ValueId, String> {
+    // 3.0.2 has none of these; which version before 3.2.1 added them is not known.
+    if version > FormatVersion::new(3, 0, 2)
+        && calls_macro(
+            &passage.source,
+            &["metadata", "storylet", "exclusivity", "urgency"],
+        )
+    {
+        return Err(format!(
+            "(passage:) of `{}`, whose metadata macros add entries to its datamap",
+            passage.name
+        ));
+    }
+    let tags: Vec<ValueId> = passage
+        .tags_attribute
+        .split(is_js_whitespace)
+        .map(|tag| fb.const_string(tag))
+        .collect();
+    let tags = fb.system_call(
+        "Harlowe.Engine",
+        "array",
+        &tags,
+        Type::Array(Box::new(Type::String)),
+    );
+    let entries = [
+        fb.const_string("source"),
+        fb.const_string(passage.source.as_str()),
+        fb.const_string("tags"),
+        tags,
+        fb.const_string("name"),
+        fb.const_string(passage.name.as_str()),
+    ];
+    Ok(fb.system_call(
+        "Harlowe.Engine",
+        "datamap",
+        &entries,
+        passage_datamap_type(),
+    ))
+}
+
+/// The characters `\s` matches in a JavaScript regular expression.
+fn is_js_whitespace(c: char) -> bool {
+    c == '\u{feff}' || c != '\u{85}' && c.is_whitespace()
+}
+
+/// Build the function that returns the datamap of the passage that is current when it
+/// is called, if some passage uses it and every passage's datamap can be built.
+pub fn current_passage_datamap(
+    passages: &[Passage],
+    version: FormatVersion,
+    type_vars: &TypeVarAllocator,
+) -> Result<Option<Function>, CoreError> {
+    if !passages
+        .iter()
+        .any(|p| calls_macro(&p.source, &["passage"]))
+    {
+        return Ok(None);
+    }
+    let sig = FunctionSig {
+        params: vec![],
+        return_ty: passage_datamap_type(),
+        defaults: vec![],
+        has_rest_param: false,
+    };
+    let mut fb = FunctionBuilder::new(
+        "current_passage_datamap",
+        sig,
+        Visibility::Public,
+        type_vars,
+    );
+    let name = fb.system_call("Harlowe.Navigation", "current", &[], Type::String);
+    let start = fb.current_block();
+    let mut cases = Vec::new();
+    for passage in passages {
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+        let Ok(datamap) = passage_datamap(&mut fb, passage, version) else {
+            return Ok(None);
+        };
+        fb.ret(Some(datamap));
+        cases.push((Constant::String(passage.name.clone()), block, vec![]));
+    }
+    fb.switch_to_block(start);
+    // The current passage is one of the story's, so it is the last if no other.
+    if let Some((_, last, _)) = cases.pop() {
+        fb.switch(name, cases, (last, vec![]))?;
+    }
+    Ok(Some(fb.build()))
+}
+
 /// Translate a parsed Harlowe passage AST into an IR Function.
 pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
     source: &str,
-    types: &RuntimeTypes,
-    version: FormatVersion,
+    story: &StoryContext,
     type_vars: &TypeVarAllocator,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
     let sig = FunctionSig {
-        params: vec![types.context.clone()],
+        params: vec![story.types.context.clone()],
         return_ty: Type::Void,
         defaults: vec![],
         has_rest_param: false,
@@ -100,10 +225,9 @@ pub fn translate_passage(
     fb.name_value(h_param, "h".to_string());
     let mut ctx = TranslateCtx {
         fb,
-        types,
+        story,
         temp_vars: HashMap::new(),
         it: None,
-        version,
         passage_name: name.to_string(),
         source: source.to_string(),
         errors: Vec::new(),
@@ -132,11 +256,10 @@ enum It {
 
 struct TranslateCtx<'a> {
     fb: FunctionBuilder,
-    types: &'a RuntimeTypes,
+    story: &'a StoryContext<'a>,
     temp_vars: HashMap<String, ValueId>,
     /// What `it` stands for at this point of the evaluation of a macro's arguments.
     it: Option<It>,
-    version: FormatVersion,
     /// Passage name, for diagnostic messages.
     passage_name: String,
     /// Raw passage source text, for span-based diagnostic context.
@@ -152,7 +275,7 @@ struct TranslateCtx<'a> {
 const RUNTIME_VALUE_MACROS: &[&str] = &[
     "str", "string", "num", "number", "random", "either", "a", "array", "dm", "datamap", "ds",
     "dataset", "round", "floor", "ceil", "abs", "min", "max", "sqrt", "sin", "cos", "tan", "log",
-    "log10", "log2", "pow", "sign", "trunc", "exp", "passage",
+    "log10", "log2", "pow", "sign", "trunc", "exp",
 ];
 
 /// Extract a short snippet of source text around a span for diagnostic messages.
@@ -196,6 +319,32 @@ fn swappable(expr: &Expr, op: BinaryOp) -> Option<(&Expr, &Expr)> {
     (!missing && !regroups).then_some((left, right))
 }
 
+/// The entry of a passage's datamap that `property` of `object` is, with its type, if
+/// `object` is a call to `(passage:)` and always has it.
+fn passage_entry(object: &Expr, property: &Expr) -> Option<(&'static str, Type)> {
+    let (ExprKind::Ident(property) | ExprKind::Str(property)) = &property.kind else {
+        return None;
+    };
+    match &object.kind {
+        ExprKind::Paren(inner) => {
+            let property = Expr {
+                kind: ExprKind::Str(property.clone()),
+                span: object.span,
+            };
+            passage_entry(inner, &property)
+        }
+        ExprKind::Call { name, .. } if macros::normalize_macro_name(name) == "passage" => {
+            match property.as_str() {
+                "source" => Some(("source", Type::String)),
+                "name" => Some(("name", Type::String)),
+                "tags" => Some(("tags", Type::Array(Box::new(Type::String)))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The operands of a chain of the logical operator `op`.
 fn collect_operands<'e>(expr: &'e Expr, op: BinaryOp, operands: &mut Vec<&'e Expr>) {
     match &expr.kind {
@@ -215,7 +364,7 @@ impl TranslateCtx<'_> {
     /// Emit content through a method of the renderer, which returns the DOM node
     /// it created. (`displayPassage`, which returns nothing, is not one.)
     fn content(&mut self, method: &str, args: &[ValueId]) -> ValueId {
-        let ty = self.types.node.clone();
+        let ty = self.story.types.node.clone();
         self.fb.system_call("Harlowe.H", method, args, ty)
     }
 
@@ -244,8 +393,7 @@ impl TranslateCtx<'_> {
                     _ => self.fb.fresh_var(),
                 }
             }
-            // A dataset has no IR type. `(passage:)` is a datamap in Harlowe, but the
-            // runtime returns a plain object.
+            // A dataset has no IR type.
             _ => self.fb.fresh_var(),
         }
     }
@@ -1330,7 +1478,7 @@ impl TranslateCtx<'_> {
                 .collect();
             let mut call_args = vec![changer_name];
             call_args.extend(args);
-            let ty = self.types.changer.clone();
+            let ty = self.story.types.changer.clone();
             Some(
                 self.fb
                     .system_call("Harlowe.Engine", "create_changer", &call_args, ty),
@@ -1524,19 +1672,8 @@ impl TranslateCtx<'_> {
             ExprKind::Unary { op, operand } => self.lower_unary(op, operand),
             ExprKind::Assign { target, value } => self.lower_assign(target, value),
             ExprKind::Call { name, args } => self.lower_call(name, args),
-            ExprKind::Possessive { object, property } => {
-                let obj = self.lower_expr(object);
-                let prop = self.lower_expr(property);
-                let ty = self.property_type(obj, prop);
-                self.fb
-                    .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
-            }
-            ExprKind::Of { property, object } => {
-                let obj = self.lower_expr(object);
-                let prop = self.lower_expr(property);
-                let ty = self.property_type(obj, prop);
-                self.fb
-                    .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
+            ExprKind::Possessive { object, property } | ExprKind::Of { property, object } => {
+                self.lower_property(object, property)
             }
             ExprKind::Paren(inner) => self.lower_expr(inner),
             // Named hook selector `?name` → CSS selector string for querySelectorAll
@@ -1591,6 +1728,54 @@ impl TranslateCtx<'_> {
             ExprKind::Error(msg) => {
                 self.unhandled(format!("expression that failed to parse: {msg:?}"))
             }
+        }
+    }
+
+    fn lower_property(&mut self, object: &Expr, property: &Expr) -> ValueId {
+        let obj = self.lower_expr(object);
+        let (prop, ty) = if let Some((entry, ty)) = passage_entry(object, property) {
+            (self.fb.const_string(entry), ty)
+        } else {
+            let prop = self.lower_expr(property);
+            (prop, self.property_type(obj, prop))
+        };
+        self.fb
+            .system_call("Harlowe.Engine", "get_property", &[obj, prop], ty)
+    }
+
+    /// `(passage:)`, `(passage: "")` and `(passage: name)`.
+    fn lower_passage(&mut self, args: &[Expr]) -> ValueId {
+        let story = self.story;
+        let name = match args {
+            [] => "",
+            [Expr {
+                kind: ExprKind::Str(name),
+                ..
+            }] => name,
+            _ => {
+                return self.unhandled(
+                    "`(passage:)` with a computed name: Harlowe reports an error if no passage \
+                     has it",
+                );
+            }
+        };
+        if name.is_empty() {
+            return match story.current_passage {
+                Some(func) => self.fb.call(func, &[], passage_datamap_type()),
+                None => self.unhandled(
+                    "`(passage:)` of the current passage: a passage of the story has metadata \
+                     macros, which add entries to its datamap",
+                ),
+            };
+        }
+        let Some(passage) = story.passages.iter().find(|p| p.name == name) else {
+            return self.unhandled(format!(
+                "`(passage: \"{name}\")`: no passage has the name, which Harlowe reports as an error"
+            ));
+        };
+        match passage_datamap(&mut self.fb, passage, story.version) {
+            Ok(datamap) => datamap,
+            Err(e) => self.unhandled(e),
         }
     }
 
@@ -1663,7 +1848,7 @@ impl TranslateCtx<'_> {
                 if op == BinaryOp::IsIn {
                     return is_in;
                 }
-                if self.version < FormatVersion::new(3, 2, 1) {
+                if self.story.version < FormatVersion::new(3, 2, 1) {
                     return self.unhandled(
                         "`is not in`: Harlowe 3.0.2 has no such operator, and which version \
                          before 3.2.1 added it is not known",
@@ -1820,9 +2005,10 @@ impl TranslateCtx<'_> {
         }
         let through_both = search(operand, &[BinaryOp::And, BinaryOp::Or]);
         let through_same = search(operand, &[op]);
-        if self.version <= FormatVersion::new(3, 2, 2) {
+        if self.story.version <= FormatVersion::new(3, 2, 2) {
             through_both
-        } else if self.version >= FormatVersion::new(3, 3, 1) || through_both == through_same {
+        } else if self.story.version >= FormatVersion::new(3, 3, 1) || through_both == through_same
+        {
             through_same
         } else {
             self.unhandled("mixed `and` and `or` with a comparison: which Harlowe 3.3 versions look for the comparison through both is not known");
@@ -1849,6 +2035,10 @@ impl TranslateCtx<'_> {
             "find" | "somepass" | "allpass" | "nonepass" | "sortedby"
         ) {
             return self.refuse_closure(&format!("({name}:)"), "its lambda");
+        }
+
+        if name == "passage" {
+            return self.lower_passage(args);
         }
 
         let lowered_args: Vec<ValueId> = args
@@ -1895,10 +2085,6 @@ impl TranslateCtx<'_> {
                 "function call `({name}:)`: the runtime has no implementation of it \
                  (it is also refused as a standalone macro)"
             )),
-            "passage" => {
-                self.fb
-                    .system_call("Harlowe.Engine", "current_passage", &lowered_args, ty)
-            }
             "macro" | "output" | "outputdata" => self.unhandled("custom macros have no lowering"),
             name if macros::macro_kind(name) == MacroKind::Changer => {
                 if !matches!(
@@ -1912,7 +2098,7 @@ impl TranslateCtx<'_> {
                 let n = self.fb.const_string(name);
                 let mut call_args = vec![n];
                 call_args.extend(lowered_args);
-                let ty = self.types.changer.clone();
+                let ty = self.story.types.changer.clone();
                 self.fb
                     .system_call("Harlowe.Engine", "create_changer", &call_args, ty)
             }
@@ -1926,6 +2112,16 @@ mod tests {
     use super::*;
     use crate::harlowe::parser;
 
+    /// A story of no other passages.
+    fn story(types: &RuntimeTypes, version: FormatVersion) -> StoryContext<'_> {
+        StoryContext {
+            types,
+            version,
+            passages: &[],
+            current_passage: None,
+        }
+    }
+
     fn translate_in(
         version: FormatVersion,
         name: &str,
@@ -1934,7 +2130,7 @@ mod tests {
     ) -> Result<TranslateResult, CoreError> {
         let mut mb = ModuleBuilder::new("test");
         let types = RuntimeTypes::declare(&mut mb);
-        translate_passage(name, ast, source, &types, version, mb.type_vars())
+        translate_passage(name, ast, source, &story(&types, version), mb.type_vars())
     }
 
     /// Translate a passage on its own, in a module that only it uses.
@@ -1992,8 +2188,7 @@ mod tests {
             "test",
             &ast,
             "",
-            &types,
-            FormatVersion::new(3, 3, 5),
+            &story(&types, FormatVersion::new(3, 3, 5)),
             mb.type_vars(),
         )
         .unwrap()
@@ -2065,7 +2260,8 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let types = RuntimeTypes::declare(&mut mb);
         let ast = parser::parse(&src);
-        let func = translate_passage("test", &ast, &src, &types, version, mb.type_vars())?.func;
+        let func =
+            translate_passage("test", &ast, &src, &story(&types, version), mb.type_vars())?.func;
         let id = mb.add_function(func).unwrap();
         let pipeline =
             reincarnate_core::transforms::build_pipeline(&PassConfig::default()).unwrap();
@@ -2140,6 +2336,87 @@ mod tests {
         assert!(!ok("(if: 5 > 1 and \"a\")[x]"));
         assert!(!ok("(if: 1)[x]"));
         assert!(!ok("(unless: \"\")[x]"));
+    }
+
+    fn passage(name: &str, tags: &str, source: &str) -> Passage {
+        Passage {
+            pid: 1,
+            name: name.to_string(),
+            tags_attribute: tags.to_string(),
+            tags: tags.split_whitespace().map(String::from).collect(),
+            source: source.to_string(),
+        }
+    }
+
+    /// `(passage:)` in a story of `passages`, translated by `version`.
+    fn translate_story(
+        version: FormatVersion,
+        src: &str,
+        passages: &[Passage],
+    ) -> Result<Function, CoreError> {
+        let mut mb = ModuleBuilder::new("test");
+        let types = RuntimeTypes::declare(&mut mb);
+        let current = current_passage_datamap(passages, version, mb.type_vars())?
+            .map(|func| mb.add_function(func).unwrap());
+        let story = StoryContext {
+            types: &types,
+            version,
+            passages,
+            current_passage: current,
+        };
+        Ok(translate_passage("test", &parser::parse(src), src, &story, mb.type_vars())?.func)
+    }
+
+    #[test]
+    fn passage_is_a_datamap() {
+        let old = FormatVersion::new(3, 0, 2);
+        let new = FormatVersion::new(3, 3, 9);
+        let passages = [
+            passage("A", "x  y", "(print: (passage:)'s name)"),
+            passage("B", "", "(metadata: \"k\", 1)b"),
+        ];
+        let ok = |version, src: &str| translate_story(version, src, &passages).is_ok();
+        // The entries that every passage has have the types of their values.
+        for (src, ty) in [
+            ("(set: $x to (passage: \"A\")'s name)", Type::String),
+            ("(set: $x to source of (passage: \"A\"))", Type::String),
+            (
+                "(set: $x to (passage: \"\")'s tags)",
+                Type::Array(Box::new(Type::String)),
+            ),
+        ] {
+            let func = translate_story(old, src, &passages).unwrap();
+            let types: Vec<_> = func
+                .insts
+                .values()
+                .filter(|i| {
+                    matches!(&i.op, reincarnate_core::ir::inst::Op::SystemCall { method, .. }
+                        if method == "get_property")
+                })
+                .map(|i| func.value_types[i.result.unwrap()].clone())
+                .collect();
+            assert_eq!(types, [ty], "{src}");
+        }
+        // Metadata macros add entries, but not in 3.0.2.
+        assert!(ok(old, "(set: $x to (passage: \"B\"))"));
+        assert!(!ok(new, "(set: $x to (passage: \"B\"))"));
+        assert!(ok(new, "(set: $x to (passage: \"A\"))"));
+        assert!(!ok(new, "(set: $x to (passage:))"));
+        // Harlowe reports an error if no passage has the name.
+        assert!(!ok(old, "(set: $x to (passage: \"C\"))"));
+        assert!(!ok(old, "(set: $x to (passage: $y))"));
+    }
+
+    /// `(attr("tags") || "").split(/\\s/)`
+    #[test]
+    fn tags_split_like_javascript() {
+        let split = |tags: &str| {
+            tags.split(is_js_whitespace)
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(split(""), [""]);
+        assert_eq!(split("a  b\u{feff}c\u{85}d"), ["a", "", "b", "c\u{85}d"]);
     }
 
     #[test]

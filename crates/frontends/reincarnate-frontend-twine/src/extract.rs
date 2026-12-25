@@ -37,7 +37,9 @@ pub struct Passage {
     pub pid: u32,
     /// The passage name (used for linking).
     pub name: String,
-    /// Space-separated tags.
+    /// The `tags` attribute as written, empty if there is none.
+    pub tags_attribute: String,
+    /// The tags in `tags_attribute`.
     pub tags: Vec<String>,
     /// The raw passage source text (macros, links, HTML, plain text).
     pub source: String,
@@ -84,14 +86,16 @@ pub fn extract_story(html: &str) -> Result<Story, ExtractError> {
                 .ok_or(ExtractError::MissingPassageAttr("name"))?
                 .to_string();
             // `tags` is omitted by Twine when a passage has none.
-            let tags: Vec<String> = pd
-                .attr("tags")
-                .map(|t| t.split_whitespace().map(String::from).collect())
-                .unwrap_or_default();
+            let tags_attribute = pd.attr("tags").unwrap_or_default().to_string();
+            let tags = tags_attribute
+                .split_whitespace()
+                .map(String::from)
+                .collect();
             let source: String = pd.text().collect();
             Ok(Passage {
                 pid,
                 name: pname,
+                tags_attribute,
                 tags,
                 source,
             })
