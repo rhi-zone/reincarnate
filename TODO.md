@@ -8,7 +8,7 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 ### Backends beyond TypeScript
 
-User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started. `docs/design/shared-backend.md` designs what they share and the build steps; it is not implemented.
+User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started. `docs/design/shared-backend.md` designs what they share and the build steps; step 1 (calls by id) is implemented.
 - Strictly validated: C# (NativeAOT), Kotlin/Native, Rust with a garbage-collected heap (the user pointed to Ruffle as evidence that Rust can hold these object graphs).
 - LuaJIT on LÖVE: an idea from the user, not evaluated. LÖVE brings its own graphics, audio, input and file layer; Lua checks no types, so the IR type checker would be the only check.
 - Host layer: emitted code and runtimes depend on interfaces for graphics, audio, input and files, never on a library directly (the user suggested dependency inversion). SDL is one candidate implementation for the native backends; which parts it should cover is open.
@@ -18,7 +18,6 @@ User's rationale: "the typescript backend is an excuse for claude to be sloppy".
 `check_module` (`crates/reincarnate-core/src/typecheck/`) runs after the last pass, and a backend accepts only the `CheckedModule` it returns. An operation whose typing rule nothing in the code base settles is refused as `Rule::Unestablished`. Each of these needs a decision about what the IR means before code that uses it can be emitted:
 
 - `Op::GetIndex` / `Op::SetIndex`: what an index outside an array, or a key that is not in a map, gives or does. No indexing passes the checker until this is settled.
-- `Op::MethodCall` and `Op::SystemCall`: both name their target by string and carry no signature.
 - `CastKind::NullableCoerce` that can fail: its comment (`ir/inst.rs`) gives null, `FunctionBuilder::cast` records the target type without null, and the TypeScript backend prints `asType(..)!`.
 - `Constant::Null`: its type is `Option(Value)`, and there is no type for null alone, so every null constant is refused.
 - `Op::Alloc` / `Op::Load` / `Op::Store` left after `mem2reg`, and `CaptureMode::ByRef`: no type for a reference to a cell.
@@ -55,18 +54,23 @@ Two more differences in folding, not casts:
 
 A Flash field access names the field with its namespace (`classes:BaseContent::flags`), and the TypeScript backend drops everything up to the last `::` (`lower.rs:357`, `emit/imports.rs:524`). The type checker looks the name up as written, so an access whose class declares the short name is refused as an unknown field. Which form the IR holds must be settled in the frontend; two fields that differ only in namespace print alike today.
 
-### Flat output emits a runtime function without a body as an empty function
-
-In flat mode `emit_functions` (`crates/backends/reincarnate-backend-typescript/src/emit/class.rs`) prints every function of the module, including the bodiless declarations of the runtime registry, as functions that do nothing.
-
 ### Engine names in `reincarnate-core` (CLAUDE.md Law 2)
 
 Verified present in the working tree (2026-10-18):
 - `crates/reincarnate-core/src/ir/ast_passes/control_flow.rs` (`rewrite_minmax`, `:252`): emits the JavaScript names `Math.max` / `Math.min` (`:286-297`) (target-language knowledge in core).
 
-### Code violates the builtins-as-FuncIds rule
+### Runtime functions whose signatures are not known (2026-12-25)
 
-CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate path. The Flash, SugarCube and Harlowe frontends still emit string-keyed `Op::SystemCall` (`system_call` in their `translate.rs`). The rule stands; the code is wrong.
+Every call goes to a declared function. These are declared with an unresolved type or with `Value`, so the type checker refuses each call of one by name:
+
+- SugarCube (`sugarcube/runtime_fns.rs`): `state_get`, `state_set`, `setup_get`, `setup_set` (no story variable has a declared type), `output_print_markup`, `output_set_attribute`, `audio_audio`, `audio_masteraudio`, `js_global`, `js_new`, `js_regexp`, the JavaScript operators on operands of unknown type (`js_add` and the other `js_*` but `js_string_to_number` and `js_primitive_to_string`), `instanceof_val`, `global_number`, `global_string`, `array_is_array`.
+- Harlowe (`harlowe/runtime_fns.rs`): `state_get`, `state_set`, `state_check_temp_set`, `state_bind_ref`, `h_print_markup`, `plus`, `minus`, `contains`, `is_in`, `get_property`, `set_property`, `str`, `array`, `datamap`, `dataset`, `either`, and `audio_track`, `audio_playlist`, `audio_group`, `audio_master_audio`.
+- GameMaker (`register_gml_syscall_intrinsics`, `lib.rs`): `GameMaker.Instance.*`, `GameMaker.Global.get`, `GameMaker.Global.set`, `getInstances`, `getInstancesOf`, `@@NewGMLObject@@`. Their signatures do not say what they return. They wait for `docs/design/gamemaker-instances.md`.
+- Flash (`primitives.rs`): see "Flash `Value`-operand primitives exist only in the TypeScript backend".
+
+### Twine runtime functions that no backend implements (2026-12-25)
+
+These have a signature but no entry in `runtime/twine/ts/runtime.json` or `runtime.harlowe.json`, so the TypeScript backend refuses a program that calls one: `navigation_goto`, `navigation_back`, `navigation_return`, `visited`, `output_link_block_start`, `output_passage_link_block_start`, `output_link_block_end`, `output_timed_*`, `output_repeat_*`, `math_clamp`, `math_ease_in_out` (all SugarCube; `<<goto>>` and `<<back>>` need `Engine.play`), `string_replace_all` (not in the ES2020 library the output is checked against) and Harlowe `audio_playlist`.
 
 ### Closures are refused end to end
 
@@ -80,7 +84,7 @@ CLAUDE.md Hard Constraints: builtins are functions with FuncIds, no separate pat
 Found during that survey (2026-10-18, read from the code, not run):
 - The IR has no type for an `Alloc` pointer or a cell (the `Alloc` result is a fresh `InferVar`, `reincarnate-core/src/ir/builder.rs:731-736`), so `CaptureMode::ByRef` has no representation. `stmt_may_clobber` (`ir/ast_passes/mod.rs:1077-1078`) assumes by-value capture.
 - `MakeClosure::func` is a `String`, not a `FuncId` (`ir/inst.rs:143`; `ir/name_table.rs:13-17`).
-- `JsExpr::ArrowFunction` is printed and rewritten (`ast_printer.rs:1099`, `rewrites/flash.rs:297`, `rewrites/gamemaker.rs:546`, `rewrites/twine/mod.rs:182`) but nothing constructs it (grep for constructors).
+- `JsExpr::ArrowFunction` is printed and rewritten (`ast_printer.rs:1099`, `rewrites/gamemaker.rs`) but nothing constructs it (grep for constructors).
 
 ### Coroutines are refused
 
@@ -378,13 +382,12 @@ Flash corpus `flashcc` refuses translation with the error `the SWF header (stage
 
 ### Removed with no replacement and no refusal
 
-- Duplicate object-literal keys: `crates/backends/reincarnate-backend-typescript/src/rewrites/flash.rs:163-164` says duplicates are left for the `dedup_object_keys` pass, which was deleted in `6aa03edc`; `flash/translate.rs:1019-1034` checks only that keys are string constants other than `__proto__`. Duplicates reach the output. That this is a TypeScript error (TS1117) is SPECULATION.
+- Duplicate object-literal keys: `flash/translate.rs` (`Op::NewObject`) checks only that keys are string constants other than `__proto__`. Duplicates reach the output. That this is a TypeScript error (TS1117) is SPECULATION.
 - A program-defined `implements` is validated and then dropped (`flash/class.rs:61-64`; `ClassDef.interfaces` was deleted in `ea89a140`). It is masked today because `is` and `as` to a program class are refused (`translate.rs:815-840`).
 - AS3 `null` under `strictNullChecks`: `NULL_ASSERT` (`null!`) was deleted (`6aa03edc`); `PushNull` is translated (`translate.rs:501`); the tsconfig has `strictNullChecks: true` (`scaffold.rs:292`); `ast_printer.rs:1276` prints bare `null`. Whether a currently accepted program reaches it is UNVERIFIED.
 - `zero_initialized`: `reincarnate-core/src/ir/module.rs:318-320` says it is true for AS3, `emit/class.rs:309-313` emits `!` on it, and the Flash frontend sets it false (`flash/class.rs:712`), so that branch is dead for Flash.
 - `isType` and `asType` printer paths (`ast_printer.rs:937`, `js_ast.rs:101`) have no runtime definition (removed in `f1098165`, `65e7fdb4`). The Flash frontend cannot produce them now (`translate.rs:802-824`). Whether any backend check catches an undefined call if another frontend produced one is UNVERIFIED.
 - `ClassDef.is_dynamic` is produced (`flash/class.rs:233`, `:709`) and read by nothing.
-- Engine detection: `emit/mod.rs:67` falls back to `EngineKind::Flash` when no known system-module key is present, and `runtime/flash/ts/runtime.json` now has empty `system_modules`.
 - Flash `Vector`, `Dictionary`, XML and `Class` typing and the Alchemy domain-memory path have no IR representation (refused at `multiname.rs:199`, `:283-288`, `translate.rs:1319-1356`).
 - Whether `ValidateNoEscapedTypeVars` stops nearly all Flash methods (any parameter, declared type or untyped local leaves an `InferVar`) is SPECULATION; nothing was run.
 - Whether any output still avoids TS2365 and TS1345 after `bool_coerce.rs` was deleted (`adf16660`) is UNVERIFIED.
@@ -399,17 +402,30 @@ SugarCube 2.36.1 `clone(orig)` (format.js, `Util.clone`): returns non-objects an
 
 Neither is decided: whether `FunctionSig` gets type parameters, and which host primitives are added and with what signatures.
 
-### SugarCube method calls drop the receiver
+### SugarCube calls of methods and widgets are refused
 
-`obj.method(args)` is translated as a read of the property followed by a plain `call_indirect` (`crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs:569-570`, `lower_oxc_callee` about `:335`), so the function runs without `this`. Found by reading.
+- A method is called only if its receiver is a string or a number, or a global such as `Math`. Any other (`$items.push(1)`, `setup.f()`) is refused: the IR has no call of a function value with a `this`, and the type of the receiver is not known.
+- A call of a `<<widget>>` is refused: the widget reads its arguments from `_args` / `$args`, which the translation has no place for. On the corpora this is an error in 11519 of the 24921 refused passages and the only kind of error in 1291.
+
+### SugarCube link and image text that parses as TwineScript is refused
+
+SugarCube evaluates the text and the target of `[[text|target]]` and the source of `[img[source]]` as TwineScript unless a passage has that name, and shows the text itself if that fails (`Wikifier.helpers.evalText`). Text that parses as an expression or a program is therefore refused, but for one word with a capital letter first (`evaluates_to_itself`, `sugarcube/translate.rs`). UNVERIFIED: that no property of a browser's global object with such a name is a string, or a number that prints otherwise.
+
+### SugarCube 2.31 differs from the 2.36 runtime
+
+The runtime follows 2.36.1. Corpus `trc` is a 2.31.1 story: there `NaN` prints as nothing where 2.36.1 prints `[number NaN]`, and links get no `role="link"` attribute. Nothing refuses a story for its version.
+
+### Harlowe: what the runtime draws differs from the real format in wrappers
+
+Harlowe 3.3.7 wraps a macro's output in `<tw-expression>` and a passage in `<tw-transition-container>`, sets `data-raw` on elements, writes a `tags` attribute even without tags, and gives a hook with a `(background:)` a `display`; `(display:)` gets a `<tw-expression>` where the runtime draws a `<tw-include>`. The runtime does none of this (compared with the real format in Chrome, 2026-12-25). Text, line breaks and links are the same. CSS that selects these elements would not apply.
+
+### Harlowe Audio Library: signatures come from the runtime only
+
+The signatures of `audio_define_track` and the other `audio_*` functions of Harlowe are those of `runtime/twine/ts/harlowe/audio.ts`, not checked against the library's source.
 
 ### Harlowe: a write past the end of an array raises, Harlowe grows the array
 
 `set_property` in `runtime/twine/ts/harlowe/engine.ts:366` resolves the position with `resolve_index`, which throws outside the array. Harlowe 3.3.5 and 3.3.8 assign `obj[prop] = value` after checking only that the position is a whole number (`js/internaltypes/varref.js:476`, `:502-520`): `(set: $a's 5th to 1)` on an array of 2 makes it 5 long with absent elements between, which then give an error when read. A position further from the end than the array is long silently sets a named property. Also, a Harlowe error is a value: the operation evaluates its other operands first and the passage goes on after the error is printed (`js/twinescript/operations.js:43-49`, `js/section.js:405-415`), where the runtime throws. See `docs/design/shared-backend.md` §2.
-
-### `instanceof_val` takes `Value` for the constructor
-
-`crates/frontends/reincarnate-frontend-twine/src/sugarcube/mod.rs` registers `instanceof_val(Value, Value) -> Bool`, emitted as `value instanceof constructor`. A right operand whose static type is `Value` makes TypeScript report TS2359 (the right-hand side must be `any` or a function type). Whether that is the intended surface of a source-level dynamic constructor, or the primitive needs a narrower parameter type, has not been decided.
 
 ### Twine corpus `dol` refuses with "story JavaScript is not supported"
 
@@ -421,18 +437,15 @@ Twine corpus `dol` refuses translation with the error `user script 0: story Java
 - Harlowe `(passage:)` is refused with a name that is not a literal, or that no passage has, and for a passage with metadata, storylet, exclusivity or urgency macros in versions after 3.0.2 (the datamap then has more entries).
 - UNVERIFIED: Harlowe versions between those read. of 3.0.2 and 3.2.1, which were read, only the later has `is not in` and the macros that add to `(passage:)`. `is not in` is refused before 3.2.1, and the macros are taken to exist in every version after 3.0.2. How far 3.3.0 looks for the comparison in `$a > 1 and 5 or 6` is not known (3.2.2 and 3.3.1 differ), so it is refused where the two disagree.
 - Harlowe operators the expression parser does not know (`matches`, `does not contain`) are refused as unexpected tokens.
-- SugarCube: optional chaining (no `undefined` in the IR), bitwise operators whose operands may both be BigInts, and a call of a method or an indexed function whose arguments have side effects and print as statements (the IR has no call of a function value with a `this`).
-- SugarCube `setup.f(args)` is `Setup.get("f")(args)`, so `f` does not get `setup` as `this`. Story JavaScript, where such a function would be defined, is refused.
+- SugarCube: optional chaining (no `undefined` in the IR), bitwise operators whose operands may both be BigInts.
 
 ### Removed with no replacement and no refusal
 
-- `<<return>>` has no runtime method: the frontend lowers `back` and `return` alike (`sugarcube/translate.rs:1537`, `lower_nav` at `:1846-1862`), and `SCNavigation.return` was deleted in `e41d1145`. Nothing refuses it at translate time.
-- Members the SugarCube runtime used to add to built-ins (`Array.prototype.count`, `includesAny`, `pluck`, `random`, `shuffle`; `Math.clamp`; `String.prototype.toUpperFirst`) have no refusal at a member-call site; `extensions.ts` was deleted in `a96ef27a` and its installer had no caller before the arc.
 - An unknown key in the options map is not rejected; only `hal_audio` is read (`twine/src/lib.rs:322`).
 - The Harlowe temp-variable store (`runtime/twine/ts/harlowe/state.ts:8-9`, `:58-80`) is bypassed: emitted code keeps temps as IR locals (`harlowe/translate.rs:1345-1360`) and temp binds are refused (`:1465`). SPECULATION: the remaining `bind_ref` calls (`:1476`) feed only refused interactive macros.
 - Harlowe `($var: args)` dynamic calls assume a `(macro:)` callee (`harlowe/translate.rs:656-672`, `:1449-1455`); `(macro:)` is refused, so such a value cannot be produced. SPECULATION: these calls can then fail only at run time.
 - Runtime: `SugarCubeRuntime.start` reaches `renderPassage`, which always throws (`runtime/twine/ts/sugarcube/navigation.ts:201-212`, `runtime.ts:82`), and `HarloweRuntime.start()` always throws (`harlowe/runtime.ts:37-39`). A run-time throw, not a translate-time refusal.
-- `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus.
+- `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus. `crates/reincarnate-cli/tests/twine_stories.rs` translates and runs two small stories.
 - Special passages (StoryInit, PassageReady, PassageDone, header, footer, startup and similar) were not found in the Twine frontend sources by grep (UNVERIFIED). SPECULATION: they translate as ordinary named passages and get no special semantics.
 - SugarCube `reject_wiki_markup` (`sugarcube/translate.rs:1362-1371`) and Harlowe `require_plain_text` (`harlowe/translate.rs:593`) refuse any text with a character outside a small set. SPECULATION: this refuses most real prose.
 
@@ -440,7 +453,7 @@ Twine corpus `dol` refuses translation with the error `user script 0: story Java
 
 ### TypeScript backend branches on source engine
 
-`detect_engine` (`crates/backends/reincarnate-backend-typescript/src/emit/mod.rs:62`) finds GameMaker by a `GameMaker.` system-module key prefix. Earlier statement (per user): the GameMaker frontend no longer produces such a key and the prefix is a dead stub. `runtime/gamemaker/ts/runtime.json` still contains `system_modules."GameMaker.Argument"` (kept deliberately in `1f49fb10` for detection), so the two statements conflict and which is current is unresolved. A backend branching on source engine conflicts with Law 2. Undecided: delete the GameMaker backend path, or add a detection input to the IR.
+`runtime.json` names the engine (`engine`), and the backend runs `rewrites/gamemaker.rs` when it is GameMaker. A backend that branches on the source engine conflicts with Law 2. The rewrites go when the runtime functions they rewrite have true signatures and bindings, which waits for `docs/design/gamemaker-instances.md`.
 
 ### Raw target text: the escape hatches found 2026-10-23 and what remains
 
@@ -448,17 +461,18 @@ Audit of core, the three frontends and the TypeScript backend for ways raw targe
 
 Remaining, none of them lets arbitrary text through as code, each is a design violation or a doubt:
 - UNVERIFIED: how `type_definitions` keys and `function_signatures` names are printed was not checked; they are runtime.json text that may reach type annotations.
-- `ExternalImport` (`add_external_import`) has no caller outside tests, yet the backend emits imports for it.
 - `rewrites/gamemaker.rs` (`GameMaker.Instance.getField` etc., around `:111-117`) recovers a system and a method by splitting a builtin's name at its last `.`; the GameMaker frontend registers runtime functions under dotted names (`lib.rs`, `register_gml_syscall_intrinsics`). CLAUDE.md: "No string manipulation of builtin names. No fake namespacing via `.`".
 - `rewrite_minmax` (`ast_passes/control_flow.rs`) puts the JavaScript names `Math.max`/`Math.min` into the core AST (above). It rewrites `a > b ? a : b` to `Math.max(a, b)` with no operand type check (`match_minmax`, read 2026-12-25), which differs when `a` is NaN (the ternary gives `b`, `Math.max` gives NaN) or the operands are `-0` and `+0`: emitted code is not equivalent to the source.
 - `is_js_ident` in `reincarnate-core/src/ir/linear/mod.rs` decides in core whether a constant-string index becomes a field access: a JavaScript rule in core.
 - `LoweringConfig::intrinsic_calls` is documented as read by the linear emitter and is not (`linear/emit.rs`); the arm that uses it in `emit/imports.rs` has no caller that passes `Some`.
 - The backend names the GameMaker runtime type `GameRuntime` (`emit/mod.rs`, the import of the `_rt` type).
-- UNVERIFIED: SugarCube and Harlowe lower some macros to calls that dispatch on a string name at run time (`SugarCube.Widget.call(name, ...)`, Harlowe `create_changer` and `value_macro`); CLAUDE.md says to avoid interpreters. Not read in this audit beyond the call sites.
+- Harlowe `create_changer(name, value)` makes a changer that the runtime applies by its name (`applyChanger`, `context.ts`), and the HAL functions take a command by name (`audio.ts`); CLAUDE.md says to avoid interpreters.
+- The length of a string prints as `Number(s.length)`: the printer writes a conversion from `Int(32)` to `Float(64)` as a call, although both are numbers in TypeScript (`ast_printer.rs`, `Coerce` to `Float`).
+- A Harlowe passage module imports the type `Node`, which it does not name (`emit/imports.rs` imports the type of every value).
 
 ### Removed with no replacement and no refusal
 
-- Deleted AST passes with no replacement (`6aa03edc`): if-chain to `switch` recovery and the AVM2 ternary-discriminant form, `strip_redundant_casts`, `coalesce_text_calls`, `coalesce_array_strings`, `rewrite_compound_assign`, `rewrite_post_increment`, `promote_while_to_for`, stripping `return <expr>` in void functions, `dedup_object_keys`, `check_switch_duplicate_cases`. Only `simplify_boolean_returns` and `hoist_else_after_terminal` remain. `JsStmt::CompoundAssign` and `JsExpr::PostIncrement` are still printed and rewritten (`ast_printer.rs:562`, `emit/rewrites.rs:59`, `:69`, `rewrites/gamemaker.rs:188`, `rewrites/twine/mod.rs:42`) while their producers are gone (SPECULATION: from grepping constructors only).
+- Deleted AST passes with no replacement (`6aa03edc`): if-chain to `switch` recovery and the AVM2 ternary-discriminant form, `strip_redundant_casts`, `coalesce_text_calls`, `coalesce_array_strings`, `rewrite_compound_assign`, `rewrite_post_increment`, `promote_while_to_for`, stripping `return <expr>` in void functions, `dedup_object_keys`, `check_switch_duplicate_cases`. Only `simplify_boolean_returns` and `hoist_else_after_terminal` remain. `JsStmt::CompoundAssign` and `JsExpr::PostIncrement` are still printed and rewritten (`ast_printer.rs:562`, `emit/rewrites.rs:59`, `:69`, `rewrites/gamemaker.rs:188`) while their producers are gone (SPECULATION: from grepping constructors only).
 - `RcDiagnostic::DuplicateCase` and `DuplicateObjectKey` are still defined (`reincarnate-core/src/pipeline/checker.rs:38-40`, `:48-49`) with no producer.
 - Printer annotations that made the output typecheck are gone: `let x!: T`, `T | null` widening of null-initialized declarations, `Record<string, any>` and `unknown[]` annotations, `as any` casts. Overload signatures, struct index signatures, member-access validation warnings and `implicit_gml_return` are also gone. SPECULATION: `implicit_gml_return` was largely redundant with `ensure_trailing_unreachable` (`emit/class.rs:636-661`).
 - GML call-site coercion `coerce_bool_args`, GML event-return discarding, the typed `global` cast, inferred create-event fields emitted as `declare`, and the statement-level `global.set` and `setOn` interception are gone.
@@ -503,11 +517,10 @@ Support for GSD, PJADV, and Valkyria engines, listed in github.com/Dir-A/ReVN as
 Comments, messages and docs that still describe code removed in the arc. Recorded by file; the line numbers are the audit's.
 - The name "RC0006" does not exist: `RcDiagnostic` (`reincarnate-core/src/pipeline/checker.rs:34-51`) has only RC0001 to RC0003, and the failure `ValidateNoEscapedTypeVars` reports is `CoreError::UnresolvedInference` (`error.rs:23`). Sites that still say RC0006: `reincarnate-core/src/ir/ty.rs:52`, `ir/builder.rs:939`, `ir/module.rs:1009`, `pipeline/frontend.rs:36`, `crates/frontends/reincarnate-frontend-gamemaker/src/object.rs:70`, `CONTEXT.md:55`, `docs/design/type-inference.md:494`, `docs/design/exceptions.md:283`.
 - `reincarnate-core/src/ir/ty.rs:52` and `ir/builder.rs:939`, `ir/module.rs:1009`, `pipeline/frontend.rs:36` (RC0006, see the first bullet); `ir/builder.rs:731-733`, `:875-877`, `:942`, `:986`, `:1118`, `:1147-1149` (a collector and an arena that no longer exist, "type inference resolves", `freshen_unknown_types_in_sig`, a solvable placeholder); `ir/ty.rs:150-152` (`TypeConstraint`); `ir/module.rs:259-268`, `:352` (`external_imports` "populated by frontends" with Flash examples), `:318-320` (`zero_initialized` true for AS3), `:625` (polymorphic `_any` stubs); `ir/structurize.rs:5` (irreducible subgraphs); `transforms/inline.rs:35` (runs after `builtin-overload-select`); `transforms/red_cast_elim.rs:15` ("after type inference refines types"); `transforms/mod.rs` and `pipeline/transform.rs:28` (type inference as an example transform); `project/runtime.rs:15`, `:34`, `:70`, `:84`, `:123`, `:154` (Flash system-module examples, "type inference will be incomplete", `ExternalTypeDef` "used by transforms to continue type inference"); `ir/ast_passes/control_flow.rs:512` (names `promote_while_to_for`).
-- `crates/backends/reincarnate-backend-typescript/src/`: `rewrites/gamemaker.rs:598` (a `SugarCube.Engine.closure` rewrite to `ArrowFunction`), `:609`, `:747`, `:758` (statement-level `global.set` and `setOn` interception); `rewrites/flash.rs:164` (`dedup_object_keys`); `rewrites/mod.rs:5` (Flash rewrites activated when a Flash runtime is present); `emit/mod.rs:734` (`_traits.ts`); `types.rs:214` and `emit/imports.rs:1093` (`normalize_struct_types`).
+- `crates/backends/reincarnate-backend-typescript/src/`: `rewrites/gamemaker.rs:598` (a `SugarCube.Engine.closure` rewrite to `ArrowFunction`), `:609`, `:747`, `:758` (statement-level `global.set` and `setOn` interception); `emit/mod.rs:734` (`_traits.ts`); `types.rs:214` and `emit/imports.rs:1093` (`normalize_struct_types`).
 - `crates/frontends/reincarnate-frontend-twine/src/`: `sugarcube/translate.rs:1-14` (module header lists `eval` and `clone`), `:248-253` (bare names resolved through `globalThis`), `:1529-1532` (a sentinel the runtime throws), `:1634-1637` (offers a `Macro.add` registration), `:2026-2032` (`content_start`/`content_end`; the branch also looks unreachable because unknown macros parse with empty clauses, an inference from `sugarcube/parser.rs:285-296`); `sugarcube/macros.rs:37`, `sugarcube/ast.rs:141` (user-defined or custom macros); `harlowe/translate.rs:6` (the `h` parameter is `HarloweContext`); `harlowe/macros.rs:87-89` (`(output:)` inside `(macro:)` bodies), `harlowe/ast.rs:190-192` (callback takes `(item, acc)`).
 - `crates/frontends/reincarnate-frontend-gamemaker/src/`: `translate/ops.rs:1057-1059` ("solved from the elements"), `object.rs:68-70` (RC0006), `lib.rs:1496` (the `extension_stubfunc_*` names are "already in the runtime"; they are in no builtin table or runtime file; see the GameMaker entry on `extension_stubfunc_real`), `lib.rs:66-69` and the other `is_gms23_plus` equivalence sites listed above; `tools/gen-gml-builtins/src/main.rs:261-263` ("typed by inference").
 - `runtime/`: `gamemaker/ts/runtime.ts:224-225`, `:256-257` (the emitter injects casts "type inference resolved via ResolveInstanceField constraints"; that constraint kind was in the deleted `constraint_collect.rs`); `flash/ts/flash/utils.ts:1-4` (points at a deleted `runtime_bodies.rs`); `twine/ts/index.ts:9-10` (a scaffold importing `startStory`, which does not exist; whether this predates the arc was not checked).
-- `docs/`: `docs/targets/sugarcube.md:44` (says the e2e tests "parse and translate"; `tests/sugarcube_e2e.rs` only parses); `docs/targets/harlowe.md:25` (dynamic `(macro:)` calls); `docs/adr/001-harlowe-h-parameter.md:66` (`h` is `HarloweContext`).
+- `docs/`: `docs/targets/harlowe.md:25` (dynamic `(macro:)` calls); `docs/adr/001-harlowe-h-parameter.md:66` (`h` is `HarloweContext`).
 - Coroutine lowering: `CONTEXT.md:61-64` and `docs/architecture.md:44` describe the state-machine lowering removed in `d5bb07ff` as present.
 - `crates/frontends/reincarnate-frontend-twine/src/harlowe/translate.rs:89`: orphaned doc comment "Nesting depth of closure bodies being lowered." above the `set_target` field.
-- `docs/targets/sugarcube.md` (row for `timed`, `repeat`) does not say that `require_inert_body` (`sugarcube/translate.rs:1434-1467`) refuses any executable body.

@@ -1,6 +1,6 @@
 # What every backend builds on
 
-**Status: design only. Not implemented.**
+**Status: [step 1](#_7-build-steps) is implemented. The rest is design only.**
 
 Two things that every backend needs and none should decide for itself: a meaning for each IR operation
 the type checker refuses today, and a typed syntax tree between the checked IR and the backends. GameMaker
@@ -28,12 +28,20 @@ real runners ([gamemaker-runner-probes.md](../gamemaker-runner-probes.md)). Path
 - **Each function states how it is implemented**, one of:
   - an IR body;
   - a core primitive, from a closed list that every backend matches exhaustively;
-  - an abstract method;
-  - an external function. A backend that lacks it refuses the program and names it.
+  - an abstract method. It comes with the class hierarchy in step 5: until then nothing dispatches, so there is
+    neither such a function nor a call that dispatches from one;
+  - an external function, of the runtime library or the target. A backend that lacks it refuses the program and
+    names it.
+- **An external function whose signature is not fully known is declared with an unresolved type** at that place. The
+  checker refuses a call of it and names it. Such a type says that nobody knows the type, so type inference must not
+  settle it from the calls.
+- **A runtime configuration says where each external function is**: a method of its first argument, or a function of
+  the target's global scope. So the IR name of a function says nothing about the target.
 - **A method call names a function, not a string.** It either calls exactly that function
-  (`super.hit()`) or dispatches from that declaration by the receiver's class. No frontend emits the present
-  `Op::MethodCall`, so nothing depends on its shape.
+  (`super.hit()`) or dispatches from that declaration by the receiver's class.
 - **Methods of strings, numbers and arrays** are runtime functions that take the receiver as an argument.
+- **A function held in a value** is called without a `this`. SugarCube called such methods by name; a method whose
+  receiver has no known type is refused now, because no call passes a `this`.
 
 | Engine | Change |
 |---|---|
@@ -218,8 +226,8 @@ cd tests/lowering
 
 ## 7. Build steps
 
-1. **Calls by id.** Remove system calls and method calls. TypeScript binds the declared functions to the present runtime files. Literal Twine text
-   then passes the checker.
+1. **Calls by id.** Done. System calls and method calls are removed. TypeScript binds the declared functions to the present runtime files. Literal Twine text
+   passes the checker.
 2. **Values:** null and undefined, array literals, rest parameters, conversions, string unit.
 3. **Raising, handlers and stated outcomes.** What GameMaker refuses only because the IR cannot raise can then be translated.
 4. **Cells and closures.**

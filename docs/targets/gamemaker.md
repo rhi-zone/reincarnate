@@ -25,7 +25,7 @@ Frontend: `crates/frontends/reincarnate-frontend-gamemaker`. Format parser: `cra
 
 ## Backend rewrites
 
-`rewrites/gamemaker.rs` rewrites `GameMaker.*` system calls into runtime calls, among them `GameMaker.Instance.getInstances`, `GameMaker.Instance.withInstances`, `GameMaker.Instance.getOn`, `GameMaker.Global.set` (to `_rt.variable_global_set`) and `GameMaker.Global.get` with a constant name (to `global.<name>`).
+`rewrites/gamemaker.rs` rewrites calls of the declared functions named `GameMaker.*` into runtime calls, among them `GameMaker.Instance.getInstances`, `GameMaker.Instance.withInstances`, `GameMaker.Instance.getOn`, `GameMaker.Global.set` (to `_rt.variable_global_set`) and `GameMaker.Global.get` with a constant name (to `global.<name>`).
 
 ## Runtime
 

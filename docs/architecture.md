@@ -30,7 +30,7 @@ No frontend crate exists for other engines.
 
 The `Frontend` trait (`pipeline/frontend.rs`) has `supported_engines` and `extract`, which returns a `FrontendOutput`: `modules`, `assets`, `runtime_variant`, and `frontend_passes: Vec<Box<dyn PureIrPass>>`. `PureIrPass` is a marker trait on `Transform` (`pipeline/transform.rs`). The CLI appends `frontend_passes` after the whole standard pipeline, so they run after `validate-no-escaped-type-vars` and before structurization.
 
-Frontends assign the types they know (e.g. `fb.system_call("Flash.Object", "newObject", &pairs, ty)` in `reincarnate-frontend-flash/src/translate.rs`) and use `fresh_var()` placeholders elsewhere (e.g. `reincarnate-frontend-gamemaker/src/translate/mod.rs`). Each placeholder is a distinct `InferVar`, drawn from the module's `TypeVarAllocator` (`ModuleBuilder::type_vars()`), which `FunctionBuilder::new` takes so that functions built outside the module still allocate from it.
+Frontends assign the types they know (e.g. `fb.struct_init("Object", fields)` in `reincarnate-frontend-flash/src/translate.rs`) and use `fresh_var()` placeholders elsewhere (e.g. `reincarnate-frontend-gamemaker/src/translate/mod.rs`). Each placeholder is a distinct `InferVar`, drawn from the module's `TypeVarAllocator` (`ModuleBuilder::type_vars()`), which `FunctionBuilder::new` takes so that functions built outside the module still allocate from it.
 
 ## Transform pipeline
 
@@ -61,8 +61,8 @@ Source: `crates/reincarnate-core/src/ir/`.
 
 - Nodes live in typed arenas (`PrimaryMap`, `entity.rs`) and are referenced by `u32` newtype ids (`define_entity!`: `FuncId`, `BlockId`, `ValueId`, ...). Ids are scoped to their module.
 - Control flow uses block parameters and branch arguments instead of phi nodes. Each block ends in a `Terminator`: `Br`, `BrIf`, `Switch`, `Return` (`ir/inst.rs`).
-- `Op` variants (`ir/inst.rs`): `Const`; `Alloc`, `Load`, `Store`, `GetField`, `SetField`, `GetIndex`, `SetIndex`, `GlobalRef`; `Call`, `MakeClosure`, `CallIndirect`, `SystemCall`, `MethodCall`; `Cast`, `TypeCheck`; `StructInit`, `ArrayInit`, `TupleInit`, `Spread`; `Yield`, `CoroutineCreate`, `CoroutineResume`. There are no arithmetic, comparison or bitwise `Op` variants; those are `Op::Call` to builtin `FuncId`s.
-- `SystemCall { system, method, args }` is string-keyed. The `system` names frontends emit are engine runtime namespaces, e.g. `Flash.Class`, `Flash.Object`, `SugarCube.Engine`, `Harlowe.Engine`, `Harlowe.H`.
+- `Op` variants (`ir/inst.rs`): `Const`; `Alloc`, `Load`, `Store`, `GetField`, `SetField`, `GetIndex`, `SetIndex`, `GlobalRef`; `Call`, `MakeClosure`, `CallIndirect`; `Cast`, `TypeCheck`; `StructInit`, `ArrayInit`, `TupleInit`, `Spread`; `Yield`, `CoroutineCreate`, `CoroutineResume`. There are no arithmetic, comparison or bitwise `Op` variants; those are `Op::Call` to builtin `FuncId`s. No operation names the function it calls by a string.
+- `Function::implementation` (`ir/func.rs`) says how a function is implemented: an IR body, a core primitive (the closed enum `Primitive`, `ir/primitive.rs`), or externally, by the runtime library or the target. The Twine frontend declares an external function when a passage first calls it (`runtime_fns.rs`, a table of signatures per story format).
 - `Type::InferVar` is a location with no type yet. `Type::Value` is the type of a genuinely dynamic value. See `ir/ty.rs` and CLAUDE.md.
 - `Module::runtime_registry: HashMap<String, FuncId>` maps names of runtime-provided functions (builtins, stdlib) to `FuncId`s (`register_runtime`/`lookup_runtime` in `ir/module.rs`); `attach_runtime_body` attaches an IR body to a registered function. `Module::core_builtin_fids` holds the core arithmetic/logic builtins.
 - `Module::types: PrimaryMap<TypeId, TypeDecl>` is the authoritative type representation; `TypeDecl::Object` carries `name`, `namespace`, `visibility`, `parent`, `fields`, `methods` and `class_ref`. Instance-side entries are keyed by plain name in `Module::type_names` (`"Foo"`); static-side (classref) entries by `"classref::Foo"`; both have `name: Some("Foo")`. `ClassDef.type_id` is the instance-side `TypeId`; a pure struct is a `TypeDecl::Object` whose `TypeId` is no `ClassDef.type_id`. Frontends write types through `ModuleBuilder::add_struct(StructDef)` and `intern_type()`.
@@ -79,7 +79,7 @@ Per function (`emit/class.rs`):
 1. `structurize::structurize` (core) produces a `Shape`.
 2. `linear::lower_function_linear` (core, `ir/linear/mod.rs`) emits the core AST and runs the core AST passes below.
 3. `lower::lower_function` (`lower.rs`) converts the core AST to the backend AST (`JsStmt`/`JsExpr`, `js_ast.rs`).
-4. An engine rewrite runs on the backend AST: `rewrites/gamemaker.rs`, `rewrites/flash.rs`, or `rewrites/twine/`.
+4. For GameMaker, `rewrites/gamemaker.rs` runs on the backend AST.
 5. `rewrite_global_assignments`, then `simplify_boolean_returns` and `hoist_else_after_terminal` (`ast_passes.rs`).
 6. The printer (`ast_printer.rs`) writes the output.
 
@@ -87,17 +87,16 @@ Per function (`emit/class.rs`):
 
 Driver: `lower_function_linear`, passes in `ir/ast_passes/`. Order:
 
-1. `lower_output_nodes`, only when `LoweringConfig::output_node_system` is set (the TypeScript backend sets it to `("Harlowe.H", "h")` for Twine, `emit/mod.rs`).
-2. One-shot cleanup: `eliminate_self_assigns`, `eliminate_duplicate_assigns`, `eliminate_forwarding_stubs`, `invert_empty_then`, `eliminate_unreachable_after_exit`, `rewrite_ternary` (if `config.ternary`), `rewrite_minmax` (if `config.minmax`).
-3. Loop until the statement count stops changing: `forward_substitute`, `rewrite_ternary` (if `config.ternary`), `simplify_ternary_to_logical`, `absorb_phi_condition`, `fold_identical_branch_assigns`, `narrow_var_scope`, `merge_decl_init`, `fold_single_use_consts`.
-4. `inline_ordered_single_use`.
-5. `rewrite_loop_to_while`.
+1. One-shot cleanup: `eliminate_self_assigns`, `eliminate_duplicate_assigns`, `eliminate_forwarding_stubs`, `invert_empty_then`, `eliminate_unreachable_after_exit`, `rewrite_ternary` (if `config.ternary`), `rewrite_minmax` (if `config.minmax`).
+2. Loop until the statement count stops changing: `forward_substitute`, `rewrite_ternary` (if `config.ternary`), `simplify_ternary_to_logical`, `absorb_phi_condition`, `fold_identical_branch_assigns`, `narrow_var_scope`, `merge_decl_init`, `fold_single_use_consts`.
+3. `inline_ordered_single_use`.
+4. `rewrite_loop_to_while`.
 
 `LoweringConfig` has two presets, `literal` (`minmax: false`) and `optimized` (`minmax: true`); `Default` is `optimized`. `rewrite_minmax` emits calls named `Math.max` / `Math.min` (`ir/ast_passes/control_flow.rs`).
 
 ## Runtime packages
 
-`runtime/<engine>/ts/` holds the TypeScript runtime for each engine (`flash`, `gamemaker`, `twine`). Each has a `runtime.json` (Twine also `runtime.harlowe.json`, selected through `FrontendOutput::runtime_variant`) that deserializes into `RuntimeConfig` (`reincarnate-core/src/project/runtime.rs`): `system_modules` (SystemCall name to module path), `scaffold`, `class_preamble`, `type_definitions`, `function_signatures`, `module_exports`, `function_modules`, `runtime_type`. The backend uses it to generate imports and scaffold code.
+`runtime/<engine>/ts/` holds the TypeScript runtime for each engine (`flash`, `gamemaker`, `twine`). Each has a `runtime.json` (Twine also `runtime.harlowe.json`, selected through `FrontendOutput::runtime_variant`) that deserializes into `RuntimeConfig` (`reincarnate-core/src/project/runtime.rs`): `engine`, `function_bindings` (external function to a method of its first argument or a function of the global scope), `scaffold`, `class_preamble`, `type_definitions`, `function_signatures`, `module_exports`, `function_modules`, `runtime_type`. The backend uses it to generate imports and scaffold code. A program that calls an external function with no binding, no `function_modules` entry and no native construct in the backend (`is_native_external`, `lower.rs`) is refused, and the error names the caller and the function.
 
 Platform code is split per concern into TypeScript modules:
 
