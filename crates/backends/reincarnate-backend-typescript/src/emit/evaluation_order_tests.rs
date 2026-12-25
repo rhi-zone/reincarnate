@@ -5,20 +5,23 @@
 //! record every call with its arguments, and both give the final state.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::inst::Terminator;
+use reincarnate_core::ir::structurize::{compute_dominators_lt, structurize};
 use reincarnate_core::ir::value::ValueId;
 use reincarnate_core::ir::{
-    CmpKind, Constant, FieldDef, FuncId, Function, FunctionSig, Module, Op, StructDef, Type,
-    Visibility,
+    BlockId, CmpKind, Constant, FieldDef, FuncId, Function, FunctionSig, Module, Op, StructDef,
+    Type, Visibility,
 };
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig, Transform};
 use reincarnate_core::project::RuntimeConfig;
+use reincarnate_core::transforms::util::{branch_targets, dom_tree_preorder};
 use reincarnate_core::transforms::Mem2Reg;
 use reincarnate_core::typecheck::{check_module, Rule};
 
@@ -154,17 +157,24 @@ impl Programs {
             self.mb.add_function(function.clone()).unwrap();
         }
         let module: Module = self.mb.build();
-        let expected: Vec<String> = self
+        // None for a program that is not worth running.
+        let expected: Vec<Option<String>> = self
             .functions
             .iter()
             .map(|f| Reference::run(&module, &names, f))
             .collect();
-        let printed: Vec<String> = self.functions.iter().map(|f| format!("{f}")).collect();
         let mut module = if promote {
             Mem2Reg.apply(module, None).unwrap().module
         } else {
             module
         };
+        let printed: Vec<String> = (0..self.functions.len())
+            .map(|i| {
+                let name = format!("case{i}");
+                let mut functions = module.functions.values();
+                functions.find(|f| f.name == name).unwrap().to_string()
+            })
+            .collect();
         let runtime: RuntimeConfig = serde_json::from_str(
             r#"{
                 "engine": "Twine",
@@ -195,20 +205,43 @@ impl Programs {
             &code[start..end]
         };
         let mut script = String::from(PROBES);
-        for i in 0..expected.len() {
-            writeln!(script, "{}console.log(run(case{i}));", case(i)).unwrap();
+        let ending: Vec<(usize, &String)> = (0..)
+            .zip(&expected)
+            .filter_map(|(i, e)| Some((i, e.as_ref()?)))
+            .collect();
+        assert!(
+            ending.len() * 2 >= expected.len(),
+            "most of these programs do not end"
+        );
+        for (i, _) in &ending {
+            writeln!(script, "{}console.log(run(case{i}));", case(*i)).unwrap();
         }
-        let got = run_script(&script);
-        assert_eq!(got.len(), expected.len());
+        let mut got = run_script(&script);
+        if got.len() < ending.len() {
+            got.push("does not end".to_string());
+        }
         // The smallest of the programs that differ says the most.
-        let differing: Vec<usize> = (0..got.len()).filter(|&i| got[i] != expected[i]).collect();
+        let results: HashMap<usize, (&String, &String)> = ending
+            .iter()
+            .zip(&got)
+            .map(|(&(i, expected), got)| (i, (expected, got)))
+            .collect();
+        let differing: Vec<usize> = ending
+            .iter()
+            .map(|&(i, _)| i)
+            .filter(|i| {
+                results
+                    .get(i)
+                    .is_some_and(|(expected, got)| expected != got)
+            })
+            .collect();
         if let Some(&i) = differing.iter().min_by_key(|&&i| printed[i].len()) {
             panic!(
                 "{} of {} programs differ; case {i}\n  IR:      {}\n  emitted: {}\n{}\n{}",
                 differing.len(),
                 got.len(),
-                expected[i],
-                got[i],
+                results[&i].0,
+                results[&i].1,
                 printed[i],
                 case(i)
             );
@@ -217,21 +250,33 @@ impl Programs {
     }
 }
 
+/// The lines that `script` prints. If it does not end, those until then.
 fn run_script(script: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("programs.ts");
+    let printed = dir.path().join("printed");
     std::fs::write(&file, script).unwrap();
-    let output = std::process::Command::new("bun")
+    let mut bun = std::process::Command::new("bun")
         .arg("run")
         .arg(&file)
-        .output()
+        .stdout(std::fs::File::create(&printed).unwrap())
+        .spawn()
         .expect("bun is required for this test");
-    assert!(
-        output.status.success(),
-        "bun failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
+    let start = Instant::now();
+    loop {
+        if let Some(status) = bun.try_wait().unwrap() {
+            assert!(status.success(), "bun failed");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            bun.kill().unwrap();
+            bun.wait().unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::read_to_string(&printed)
+        .unwrap()
         .lines()
         .map(str::to_string)
         .collect()
@@ -345,7 +390,7 @@ struct Reference<'a> {
 }
 
 impl Reference<'_> {
-    fn run(module: &Module, probes: &HashMap<FuncId, &str>, func: &Function) -> String {
+    fn run(module: &Module, probes: &HashMap<FuncId, &str>, func: &Function) -> Option<String> {
         let num = |n: f64| Value::Num(n);
         let object = BTreeMap::from([("a".to_string(), num(2.0)), ("b".to_string(), num(3.0))]);
         let mut state = Reference {
@@ -364,8 +409,9 @@ impl Reference<'_> {
             Value::Bool(true),
         ];
         let result = match state.function(func, args.to_vec()) {
-            Ok(Value::Num(n)) => n.to_string(),
-            Ok(other) => panic!("returned {other:?}"),
+            Ok(Some(Value::Num(n))) => n.to_string(),
+            Ok(Some(other)) => panic!("returned {other:?}"),
+            Ok(None) => return None,
             Err(Raised) => "raised".to_string(),
         };
         let mut end = vec![state.hidden];
@@ -374,24 +420,29 @@ impl Reference<'_> {
         let end: Vec<String> = end.iter().map(f64::to_string).collect();
         state.trace.push(format!("-> {result}"));
         state.trace.push(format!("end {}", end.join(" ")));
-        state.trace.join("; ")
+        Some(state.trace.join("; "))
     }
 
-    fn function(&mut self, func: &Function, args: Vec<Value>) -> Result<Value, Raised> {
+    /// None if the function does not seem to end, or its numbers get too large.
+    fn function(&mut self, func: &Function, args: Vec<Value>) -> Result<Option<Value>, Raised> {
         let (mut block, mut args) = (func.entry, args);
-        for _ in 0..10_000 {
+        for _ in 0..500 {
             for (param, arg) in func.blocks[block].params.iter().zip(args) {
                 self.values.insert(param.value, arg);
             }
             for &inst in &func.blocks[block].insts {
                 let inst = &func.insts[inst];
                 let value = self.op(&inst.op)?;
+                // Larger ones are not exact, and written in another way.
+                if matches!(value, Value::Num(n) if n.abs() > 9e15) {
+                    return Ok(None);
+                }
                 if let Some(result) = inst.result {
                     self.values.insert(result, value);
                 }
             }
             let (target, sources) = match &func.blocks[block].terminator {
-                Terminator::Return(v) => return Ok(self.get(v.unwrap())),
+                Terminator::Return(v) => return Ok(Some(self.get(v.unwrap()))),
                 Terminator::Br { target, args } => (*target, args),
                 Terminator::BrIf {
                     cond,
@@ -421,7 +472,7 @@ impl Reference<'_> {
             args = sources.iter().map(|&v| self.get(v)).collect();
             block = target;
         }
-        panic!("the program does not end");
+        Ok(None)
     }
 
     fn get(&self, v: ValueId) -> Value {
@@ -890,6 +941,391 @@ fn an_old_value_survives_a_new_one_of_the_same_name() {
     );
 }
 
+/// Check that a program does what its graph says, whatever `n` and `c` are.
+/// Gives the emitted code. `build` gets the two values.
+#[track_caller]
+fn check_paths(build: impl Fn(&mut Program, ValueId, ValueId)) -> String {
+    let mut emitted = String::new();
+    for n in 0..4 {
+        for c in [false, true] {
+            for promote in [false, true] {
+                let mut programs = Programs::new();
+                programs.add(|p| {
+                    // Not constants, so that every path is emitted.
+                    let n = p.num(n as f64);
+                    let n = p.call("set", &[n]);
+                    let limit = p.num(if c { 3.0 } else { 0.0 });
+                    let c = p.call("flag", &[limit]);
+                    build(p, n, c);
+                });
+                emitted = programs.check_with(&LoweringConfig::default(), promote);
+            }
+        }
+    }
+    emitted
+}
+
+fn say(p: &mut Program, a: f64) {
+    let a = p.num(a);
+    p.call("say", &[a, a]);
+}
+
+fn blocks<const N: usize>(p: &mut Program) -> [BlockId; N] {
+    std::array::from_fn(|_| p.fb.create_block())
+}
+
+/// `1` and the default meet again after the `switch`, and `2` returns.
+#[test]
+fn a_switch_case_returns_and_the_others_meet() {
+    let code = check_paths(|p, n, _| {
+        let [one, two, other, after] = blocks(p);
+        let cases = vec![
+            (Constant::Float(1.0), one, vec![]),
+            (Constant::Float(2.0), two, vec![]),
+        ];
+        p.fb.switch(n, cases, (other, vec![])).unwrap();
+        for (block, v) in [(one, 1.0), (other, 3.0)] {
+            p.fb.switch_to_block(block);
+            say(p, v);
+            p.fb.br(after, &[]).unwrap();
+        }
+        p.fb.switch_to_block(two);
+        p.ret(n);
+        p.fb.switch_to_block(after);
+        say(p, 4.0);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(4.0").count(), 1, "{code}");
+    assert!(!code.contains("unreachable"), "{code}");
+}
+
+/// The loop's test and a `break` lead to one block, and the body returns too.
+#[test]
+fn a_loop_breaks_and_returns() {
+    let code = check_paths(|p, n, c| {
+        let [header, body, rest, leave, next, after, join] = blocks(p);
+        let one = p.num(1.0);
+        let equal = p.fb.cmp(CmpKind::Eq, n, one);
+        p.fb.br_if(equal, join, &[], header, &[]).unwrap();
+        p.fb.switch_to_block(header);
+        let times = p.call("bump", &[one]);
+        let four = p.num(4.0);
+        let more = p.fb.cmp(CmpKind::Lt, times, four);
+        p.fb.br_if(more, body, &[], after, &[]).unwrap();
+        p.fb.switch_to_block(body);
+        p.fb.br_if(c, leave, &[], rest, &[]).unwrap();
+        p.fb.switch_to_block(leave);
+        say(p, 1.0);
+        p.ret(times);
+        p.fb.switch_to_block(rest);
+        let equal = p.fb.cmp(CmpKind::Eq, times, n);
+        p.fb.br_if(equal, after, &[], next, &[]).unwrap();
+        p.fb.switch_to_block(next);
+        say(p, 2.0);
+        p.fb.br(header, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        say(p, 3.0);
+        p.fb.br(join, &[]).unwrap();
+        p.fb.switch_to_block(join);
+        say(p, 4.0);
+        p.ret(p.n);
+    });
+    for said in ["say(3.0", "say(4.0"] {
+        assert_eq!(code.matches(said).count(), 1, "{code}");
+    }
+}
+
+/// `if (c) { if (..) { while (..) {..} return } .. } ..`
+#[test]
+fn a_return_after_a_loop_in_a_nested_branch() {
+    let code = check_paths(|p, n, c| {
+        let [outer, header, body, end, rest, after] = blocks(p);
+        let one = p.num(1.0);
+        p.fb.br_if(c, outer, &[], after, &[]).unwrap();
+        p.fb.switch_to_block(outer);
+        let equal = p.fb.cmp(CmpKind::Eq, n, one);
+        p.fb.br_if(equal, header, &[], rest, &[]).unwrap();
+        p.fb.switch_to_block(header);
+        let times = p.call("bump", &[one]);
+        let four = p.num(4.0);
+        let more = p.fb.cmp(CmpKind::Lt, times, four);
+        p.fb.br_if(more, body, &[], end, &[]).unwrap();
+        p.fb.switch_to_block(body);
+        say(p, 1.0);
+        p.fb.br(header, &[]).unwrap();
+        p.fb.switch_to_block(end);
+        p.ret(n);
+        p.fb.switch_to_block(rest);
+        say(p, 2.0);
+        p.fb.br(after, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        say(p, 3.0);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(3.0").count(), 1, "{code}");
+}
+
+/// `switch (n) { case 1: break; case 2: ..; default: .. }`
+#[test]
+fn an_empty_case_does_not_run_the_next_one() {
+    let code = check_paths(|p, n, _| {
+        let [two, other, after] = blocks(p);
+        let cases = vec![
+            (Constant::Float(1.0), after, vec![]),
+            (Constant::Float(2.0), two, vec![]),
+        ];
+        p.fb.switch(n, cases, (other, vec![])).unwrap();
+        for (block, v) in [(two, 2.0), (other, 3.0)] {
+            p.fb.switch_to_block(block);
+            say(p, v);
+            p.fb.br(after, &[]).unwrap();
+        }
+        p.fb.switch_to_block(after);
+        p.ret(p.n);
+    });
+    assert!(code.contains("case 1.0:"), "{code}");
+}
+
+/// Values that lead to one block are cases of one body.
+#[test]
+fn values_share_a_case() {
+    let code = check_paths(|p, n, _| {
+        let [shared, other, after] = blocks(p);
+        let cases = vec![
+            (Constant::Float(1.0), shared, vec![]),
+            (Constant::Float(2.0), other, vec![]),
+            (Constant::Float(3.0), shared, vec![]),
+        ];
+        p.fb.switch(n, cases, (after, vec![])).unwrap();
+        for (block, v) in [(shared, 1.0), (other, 2.0)] {
+            p.fb.switch_to_block(block);
+            say(p, v);
+            p.fb.br(after, &[]).unwrap();
+        }
+        p.fb.switch_to_block(after);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(1.0").count(), 1, "{code}");
+}
+
+/// `switch (n) { case 1: ..; case 2: ..; break; default: .. }`
+#[test]
+fn a_case_runs_into_the_next_one() {
+    let code = check_paths(|p, n, _| {
+        let [one, two, other, after] = blocks(p);
+        let cases = vec![
+            (Constant::Float(1.0), one, vec![]),
+            (Constant::Float(2.0), two, vec![]),
+        ];
+        p.fb.switch(n, cases, (other, vec![])).unwrap();
+        for (block, v, next) in [(one, 1.0, two), (two, 2.0, after), (other, 3.0, after)] {
+            p.fb.switch_to_block(block);
+            say(p, v);
+            p.fb.br(next, &[]).unwrap();
+        }
+        p.fb.switch_to_block(after);
+        say(p, 4.0);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(2.0").count(), 1, "{code}");
+}
+
+/// `if (a || b) {..}` as two tests that lead to one block.
+#[test]
+fn two_tests_lead_to_one_block() {
+    let code = check_paths(|p, n, c| {
+        let [second, then, after] = blocks(p);
+        p.fb.br_if(c, then, &[], second, &[]).unwrap();
+        p.fb.switch_to_block(second);
+        let two = p.num(2.0);
+        let equal = p.fb.cmp(CmpKind::Eq, n, two);
+        p.fb.br_if(equal, then, &[], after, &[]).unwrap();
+        p.fb.switch_to_block(then);
+        say(p, 1.0);
+        p.fb.br(after, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(1.0").count(), 1, "{code}");
+    assert_eq!(code.matches("if (").count(), 1, "{code}");
+}
+
+/// The inner loop leaves the outer one, or goes on with it.
+#[test]
+fn an_inner_loop_breaks_and_continues_the_outer_one() {
+    let code = check_paths(|p, n, c| {
+        let [outer, inner, test, rest, next, after] = blocks(p);
+        let one = p.num(1.0);
+        p.fb.br(outer, &[]).unwrap();
+        p.fb.switch_to_block(outer);
+        say(p, 1.0);
+        p.fb.br(inner, &[]).unwrap();
+        p.fb.switch_to_block(inner);
+        let times = p.call("bump", &[one]);
+        let eight = p.num(8.0);
+        let stop = p.fb.cmp(CmpKind::Ge, times, eight);
+        p.fb.br_if(stop, after, &[], test, &[]).unwrap();
+        p.fb.switch_to_block(test);
+        let six = p.num(6.0);
+        let sixth = p.fb.cmp(CmpKind::Eq, times, six);
+        p.fb.br_if(sixth, outer, &[], rest, &[]).unwrap();
+        p.fb.switch_to_block(rest);
+        say(p, 2.0);
+        let equal = p.fb.cmp(CmpKind::Eq, times, n);
+        p.fb.br_if(equal, next, &[], inner, &[]).unwrap();
+        p.fb.switch_to_block(next);
+        say(p, 3.0);
+        p.fb.br_if(c, outer, &[], after, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        p.ret(p.n);
+    });
+    assert_eq!(code.matches("say(").count(), 3, "{code}");
+}
+
+/// A block that nothing leads to stores and goes to a reachable one.
+#[test]
+fn an_unreachable_block_stores() {
+    check_paths(|p, n, c| {
+        let [then, unreachable, after] = blocks(p);
+        let cell = p.cell("m", n);
+        p.fb.br_if(c, then, &[], after, &[]).unwrap();
+        for block in [then, unreachable] {
+            p.fb.switch_to_block(block);
+            let v = p.load(cell);
+            let v = p.add(v, n);
+            p.fb.store(cell, v);
+            p.fb.br(after, &[]).unwrap();
+        }
+        p.fb.switch_to_block(after);
+        let v = p.load(cell);
+        p.ret(v);
+    });
+}
+
+/// One branch leads to a block twice, and a promoted local is live in it.
+#[test]
+fn a_switch_leads_to_a_block_twice() {
+    check_paths(|p, n, _| {
+        let [one, after] = blocks(p);
+        let cell = p.cell("m", n);
+        let nine = p.set(9.0);
+        p.fb.store(cell, nine);
+        let cases = vec![
+            (Constant::Float(1.0), one, vec![]),
+            (Constant::Float(2.0), after, vec![]),
+        ];
+        p.fb.switch(n, cases, (after, vec![])).unwrap();
+        p.fb.switch_to_block(one);
+        p.fb.store(cell, n);
+        p.fb.br(after, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        let v = p.load(cell);
+        p.ret(v);
+    });
+}
+
+/// The second value passed to the entry block reads the first one.
+#[test]
+fn a_loop_through_the_entry_block_assigns_the_parameters() {
+    let mut programs = Programs::new();
+    programs.add(|p| {
+        let [again, done] = blocks(p);
+        let one = p.num(1.0);
+        let times = p.call("bump", &[one]);
+        let three = p.num(3.0);
+        let cell = p.cell("m", p.n);
+        p.call("say", &[p.n, times]);
+        let more = p.fb.cmp(CmpKind::Lt, times, three);
+        p.fb.br_if(more, again, &[], done, &[]).unwrap();
+        p.fb.switch_to_block(again);
+        let greater = p.fb.cmp(CmpKind::Gt, times, p.n);
+        let zero = p.set(0.0);
+        p.fb.store(cell, zero);
+        let entry = p.fb.entry_block();
+        p.fb.br(entry, &[p.o, p.list, zero, greater]).unwrap();
+        p.fb.switch_to_block(done);
+        let [then, otherwise] = blocks(p);
+        p.fb.br_if(p.c, then, &[], otherwise, &[]).unwrap();
+        p.fb.switch_to_block(then);
+        p.ret(times);
+        p.fb.switch_to_block(otherwise);
+        let v = p.load(cell);
+        p.ret(v);
+    });
+    let functions = programs.functions.clone();
+    programs.check();
+    let mut programs = Programs::new();
+    programs.functions = functions;
+    programs.check_with(&LoweringConfig::default(), true);
+}
+
+/// A loop follows another one, and assigns its own parameter in each round.
+#[test]
+fn a_loop_after_a_loop_assigns_its_parameter() {
+    check_paths(|p, n, _| {
+        let [first] = blocks(p);
+        let (second, v) = p.fb.create_block_with_params(&[NUM]);
+        let done = p.fb.create_block();
+        let one = p.num(1.0);
+        p.fb.br(first, &[]).unwrap();
+        p.fb.switch_to_block(first);
+        let times = p.call("bump", &[one]);
+        let four = p.num(4.0);
+        let more = p.fb.cmp(CmpKind::Lt, times, four);
+        p.fb.br_if(more, first, &[], second, &[n]).unwrap();
+        p.fb.switch_to_block(second);
+        let times = p.call("bump", &[one]);
+        let eight = p.num(8.0);
+        let more = p.fb.cmp(CmpKind::Lt, times, eight);
+        let next = p.add(v[0], one);
+        p.fb.br_if(more, second, &[next], done, &[]).unwrap();
+        p.fb.switch_to_block(done);
+        p.ret(v[0]);
+    });
+}
+
+/// Two values of one variable. The branch needs only the second one, and what
+/// is computed from the first is needed after it.
+#[test]
+fn a_value_moved_into_a_branch_keeps_the_old_one_of_the_same_name() {
+    check_paths(|p, n, c| {
+        let [then, after] = blocks(p);
+        let old = p.call("get", &[]);
+        let difference = p.sub(n, old);
+        p.call("say", &[old, old]);
+        let new = p.element(2);
+        p.fb.name_value(old, "y".into());
+        p.fb.name_value(new, "y".into());
+        p.fb.br_if(c, then, &[], after, &[]).unwrap();
+        p.fb.switch_to_block(then);
+        p.call("get", &[]);
+        p.call("set", &[new]);
+        p.fb.br(after, &[]).unwrap();
+        p.fb.switch_to_block(after);
+        p.ret(difference);
+    });
+}
+
+/// Two loops that enter each other in the middle.
+#[test]
+fn an_irreducible_graph_is_refused() {
+    let mut programs = Programs::new();
+    programs.add(|p| {
+        let [a, b, done] = blocks(p);
+        p.fb.br_if(p.c, a, &[], b, &[]).unwrap();
+        p.fb.switch_to_block(a);
+        let v = p.call("flag", &[p.n]);
+        p.fb.br_if(v, b, &[], done, &[]).unwrap();
+        p.fb.switch_to_block(b);
+        p.fb.br(a, &[]).unwrap();
+        p.fb.switch_to_block(done);
+        p.ret(p.n);
+    });
+    assert!(!is_reducible(&programs.functions[0]));
+    let refusal = structurize(&programs.functions[0]).unwrap_err().to_string();
+    assert!(refusal.contains("irreducible"), "{refusal}");
+}
+
 // ---------------------------------------------------------------------------
 // Random programs
 // ---------------------------------------------------------------------------
@@ -918,10 +1354,19 @@ struct Generator<'p, 'a> {
     cells: Vec<ValueId>,
     /// Statements left to generate.
     budget: usize,
-    /// Whether a `return` may be generated here: only in the branches of the
-    /// outermost `if`s. The structurizer loses or repeats what follows deeper
-    /// ones (TODO.md).
-    may_return: bool,
+    /// The depth of the outermost statements.
+    depth: usize,
+    /// The blocks around the code being generated that it may go to: what
+    /// follows a branch, `switch` or loop, and the next iteration of a loop.
+    targets: Vec<Target>,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    /// A block that takes a number of any values.
+    Join(BlockId, usize),
+    /// The header of a counted loop, with the counter.
+    Header(BlockId, ValueId),
 }
 
 /// What is in scope, to go back to at the end of a branch.
@@ -1068,9 +1513,31 @@ impl Generator<'_, '_> {
         }
     }
 
-    /// Generate statements. Returns whether the code after them is reached.
+    /// Go to one of the targets around, or return.
+    fn leave(&mut self) {
+        if self.targets.is_empty() || self.random.one_in(3) {
+            let v = self.num();
+            self.p.ret(v);
+            return;
+        }
+        let target = self.targets[self.random.below(self.targets.len())];
+        self.go_to(target);
+    }
+
+    fn go_to(&mut self, target: Target) {
+        let (block, args) = match target {
+            Target::Join(block, passed) => (block, (0..passed).map(|_| self.num()).collect()),
+            Target::Header(block, counter) => {
+                let one = self.p.num(1.0);
+                let next = self.p.add(counter, one);
+                (block, vec![next, self.num()])
+            }
+        };
+        self.p.fb.br(block, &args).unwrap();
+    }
+
+    /// Generate statements. Returns whether more can come after them.
     fn statements(&mut self, depth: usize) -> bool {
-        let may_return = std::mem::take(&mut self.may_return);
         for _ in 0..1 + self.random.below(5) {
             if self.budget == 0 {
                 break;
@@ -1079,7 +1546,7 @@ impl Generator<'_, '_> {
             for _ in 0..self.random.below(4) {
                 self.value();
             }
-            match self.random.below(13) {
+            match self.random.below(14) {
                 0 | 1 => {
                     let (a, b) = (self.num(), self.num());
                     self.p.call("say", &[a, b]);
@@ -1107,7 +1574,7 @@ impl Generator<'_, '_> {
                     }
                 }
                 7 | 8 if depth > 0 => {
-                    if !self.branch(depth - 1, depth == 3) {
+                    if !self.branch(depth - 1) {
                         return false;
                     }
                 }
@@ -1120,10 +1587,14 @@ impl Generator<'_, '_> {
                         self.switch(depth - 1);
                     }
                 }
-                12 if may_return && self.random.one_in(3) => {
-                    let v = self.num();
-                    self.p.ret(v);
-                    return false;
+                12 if depth < self.depth && self.random.one_in(2) => {
+                    self.leave();
+                    if !self.random.one_in(4) {
+                        return false;
+                    }
+                    // What follows is not reached, but may lead back to what is.
+                    let unreachable = self.p.fb.create_block();
+                    self.p.fb.switch_to_block(unreachable);
                 }
                 _ => {}
             }
@@ -1131,9 +1602,9 @@ impl Generator<'_, '_> {
         true
     }
 
-    /// `if`, with up to two values passed to what follows. Returns whether that
-    /// is reached.
-    fn branch(&mut self, depth: usize, may_return: bool) -> bool {
+    /// `if`, with up to two values passed to what follows. Returns whether more
+    /// can come after it.
+    fn branch(&mut self, depth: usize) -> bool {
         let c = self.truth();
         let (then, otherwise) = (self.p.fb.create_block(), self.p.fb.create_block());
         let passed = self.random.below(3);
@@ -1143,6 +1614,12 @@ impl Generator<'_, '_> {
         let target = if direct { done } else { otherwise };
         self.p.fb.br_if(c, then, &[], target, &[]).unwrap();
         let mut reached = direct;
+        let leavable = !self.random.one_in(3);
+        if leavable {
+            self.targets.push(Target::Join(done, passed));
+            // A branch may go there from the inside.
+            reached = true;
+        }
         for block in [then, otherwise] {
             self.p.fb.switch_to_block(block);
             if direct && block == otherwise {
@@ -1152,13 +1629,15 @@ impl Generator<'_, '_> {
                 continue;
             }
             let mark = self.mark();
-            self.may_return = may_return;
             if self.statements(depth) {
                 let args: Vec<ValueId> = (0..passed).map(|_| self.num()).collect();
                 self.p.fb.br(done, &args).unwrap();
                 reached = true;
             }
             self.reset(&mark);
+        }
+        if leavable {
+            self.targets.pop();
         }
         self.p.fb.switch_to_block(done);
         for v in params {
@@ -1235,6 +1714,8 @@ impl Generator<'_, '_> {
             self.p.fb.br(header, &[next, x]).unwrap();
             self.p.fb.switch_to_block(rest);
         }
+        self.targets.push(Target::Join(done, 0));
+        self.targets.push(Target::Header(header, params[0]));
         if self.statements(depth) {
             let next = self.p.add(params[0], one);
             if self.random.one_in(3) {
@@ -1243,12 +1724,14 @@ impl Generator<'_, '_> {
             let x = self.num();
             self.p.fb.br(header, &[next, x]).unwrap();
         }
+        self.targets.truncate(self.targets.len() - 2);
         self.reset(&mark);
         self.p.fb.switch_to_block(done);
     }
 
-    /// A loop of one block, whose values are used after it.
-    fn do_while(&mut self, _depth: usize) {
+    /// A loop that tests at its end. If it is one block, its values are used
+    /// after it.
+    fn do_while(&mut self, depth: usize) {
         let (zero, one, limit) = (self.p.num(0.0), self.p.num(1.0), self.p.num(3.0));
         let start = self.num();
         let (body, params) = self.p.fb.create_block_with_params(&[NUM, NUM]);
@@ -1260,56 +1743,228 @@ impl Generator<'_, '_> {
         for _ in 0..1 + self.random.below(4) {
             self.value();
         }
-        let next = self.p.add(params[0], one);
-        let more = self.p.fb.cmp(CmpKind::Lt, next, limit);
-        let x = self.num();
-        self.p.fb.br_if(more, body, &[next, x], done, &[]).unwrap();
+        let mark = self.mark();
+        let one_block = self.random.one_in(2);
+        let mut to_end = true;
+        if !one_block {
+            self.targets.push(Target::Join(done, 0));
+            to_end = self.statements(depth);
+            self.targets.pop();
+        }
+        if to_end {
+            let next = self.p.add(params[0], one);
+            let more = self.p.fb.cmp(CmpKind::Lt, next, limit);
+            let x = self.num();
+            self.p.fb.br_if(more, body, &[next, x], done, &[]).unwrap();
+        }
+        if !one_block {
+            self.reset(&mark);
+        }
         self.p.fb.switch_to_block(done);
     }
 
+    /// `switch`, where several values may lead to one case, a case may be empty
+    /// or run into the next one, and a value may lead past all of them.
     fn switch(&mut self, depth: usize) {
         let on = self.num();
-        let cases: Vec<_> = (0..3).map(|_| self.p.fb.create_block()).collect();
+        let blocks: Vec<BlockId> = (0..1 + self.random.below(4))
+            .map(|_| self.p.fb.create_block())
+            .collect();
         let (done, params) = self.p.fb.create_block_with_params(&[NUM]);
-        let targets = (0..2)
-            .map(|i| {
-                (
-                    Constant::Float(f64::from(i) + 1.0),
-                    cases[i as usize],
-                    vec![],
-                )
+        let target = |generator: &mut Self| {
+            if generator.random.one_in(5) {
+                (done, vec![generator.num()])
+            } else {
+                (blocks[generator.random.below(blocks.len())], vec![])
+            }
+        };
+        let cases = (0..self.random.below(6))
+            .map(|_| {
+                let value = Constant::Float(self.random.below(5) as f64);
+                let (block, args) = target(self);
+                (value, block, args)
             })
             .collect();
-        self.p.fb.switch(on, targets, (cases[2], vec![])).unwrap();
-        for block in cases {
+        let default = target(self);
+        self.p.fb.switch(on, cases, default).unwrap();
+        self.targets.push(Target::Join(done, 1));
+        for (i, &block) in blocks.iter().enumerate() {
             self.p.fb.switch_to_block(block);
             let mark = self.mark();
-            // A case that turns out empty would fall through to the next: the
-            // printer leaves out its `break` (TODO.md).
-            let n = self.p.n;
-            self.p.call("say", &[n, n]);
-            if self.statements(depth) {
-                let v = self.num();
-                self.p.fb.br(done, &[v]).unwrap();
+            if self.random.one_in(4) || self.statements(depth) {
+                match blocks.get(i + 1) {
+                    Some(&following) if self.random.one_in(3) => {
+                        self.p.fb.br(following, &[]).unwrap();
+                    }
+                    _ => {
+                        let v = self.num();
+                        self.p.fb.br(done, &[v]).unwrap();
+                    }
+                }
             }
             self.reset(&mark);
         }
+        self.targets.pop();
         self.p.fb.switch_to_block(done);
         self.new_num(params[0]);
     }
 }
 
+impl<'p, 'a> Generator<'p, 'a> {
+    fn new(p: &'p mut Program<'a>, seed: u64, depth: usize) -> Self {
+        Generator {
+            random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            nums: vec![p.n],
+            bools: vec![p.c],
+            cells: Vec::new(),
+            budget: 14,
+            depth,
+            targets: Vec::new(),
+            p,
+        }
+    }
+
+    /// Generate blocks with edges between any two of them. The graph may be
+    /// irreducible, and the program need not end.
+    fn graph(&mut self) {
+        let entry = self.p.fb.entry_block();
+        for name in ["m", "k"] {
+            let n = self.p.n;
+            let cell = self.p.cell(name, n);
+            self.cells.push(cell);
+        }
+        let count = 2 + self.random.below(10);
+        let mut blocks = vec![(entry, Vec::new())];
+        for _ in 0..count {
+            let params = self.random.below(3).saturating_sub(1) + self.random.below(2);
+            blocks.push(self.p.fb.create_block_with_params(&vec![NUM; params]));
+        }
+        // The edges first: they say which values each block can use.
+        let targets: Vec<Vec<usize>> = (0..=count)
+            .map(|from| {
+                let edges = match self.random.below(8) {
+                    _ if from == count => 0,
+                    0 if from > 0 => 0,
+                    1 | 2 => 1,
+                    3 => 2 + self.random.below(4),
+                    _ => 2,
+                };
+                (0..edges)
+                    .map(|_| match self.random.below(24) {
+                        0 => 0,
+                        1..=5 if edges > 1 => 1 + self.random.below(count),
+                        // Close ones, so that paths meet again.
+                        _ => (from + 1 + self.random.below(3)).min(count),
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut succs = HashMap::new();
+        let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for (from, targets) in targets.iter().enumerate() {
+            let from = blocks[from].0;
+            let targets: Vec<BlockId> = targets.iter().map(|&to| blocks[to].0).collect();
+            for &to in &targets {
+                preds.entry(to).or_default().push(from);
+            }
+            succs.insert(from, targets);
+        }
+        let idom = compute_dominators_lt(entry, &preds, &succs);
+        let mut order = dom_tree_preorder(entry, &idom);
+        let unreachable = blocks.iter().map(|b| b.0).filter(|b| !idom.contains_key(b));
+        order.extend(unreachable);
+
+        let mut in_scope: HashMap<BlockId, (Vec<ValueId>, Vec<ValueId>)> = HashMap::new();
+        for block in order {
+            let i = blocks.iter().position(|b| b.0 == block).unwrap();
+            let dominator = idom.get(&block).unwrap_or(&entry);
+            if block != entry {
+                (self.nums, self.bools) = in_scope[dominator].clone();
+            }
+            self.p.fb.switch_to_block(block);
+            for &param in &blocks[i].1 {
+                self.new_num(param);
+            }
+            if !self.random.one_in(4) {
+                for _ in 0..self.random.below(4) {
+                    self.value();
+                }
+                match self.random.below(4) {
+                    0 | 1 => {
+                        let (a, b) = (self.p.num(i as f64), self.num());
+                        self.p.call("say", &[a, b]);
+                    }
+                    2 => {
+                        let cell = self.cells[self.random.below(2)];
+                        let v = self.num();
+                        self.p.fb.store(cell, v);
+                    }
+                    _ => {}
+                }
+            }
+            self.graph_terminator(&blocks, &targets[i], i);
+            in_scope.insert(block, (self.nums.clone(), self.bools.clone()));
+        }
+    }
+
+    fn graph_terminator(
+        &mut self,
+        blocks: &[(BlockId, Vec<ValueId>)],
+        targets: &[usize],
+        from: usize,
+    ) {
+        let mut edges: Vec<(BlockId, Vec<ValueId>)> = targets
+            .iter()
+            .map(|&to| {
+                let args = if to == 0 {
+                    vec![self.p.o, self.p.list, self.num(), self.truth()]
+                } else {
+                    blocks[to].1.iter().map(|_| self.num()).collect()
+                };
+                (blocks[to].0, args)
+            })
+            .collect();
+        match edges.len() {
+            0 => {
+                let v = self.num();
+                self.p.ret(v);
+            }
+            1 => self.p.fb.br(edges[0].0, &edges[0].1).unwrap(),
+            2 => {
+                let c = if targets[0] <= from || self.random.one_in(3) {
+                    // Holds a number of times, then no more.
+                    let one = self.p.num(1.0);
+                    let times = self.p.call("bump", &[one]);
+                    let limit = self.random.below(12);
+                    let limit = self.p.num(limit as f64);
+                    self.p.fb.cmp(CmpKind::Lt, times, limit)
+                } else {
+                    self.truth()
+                };
+                let (then, otherwise) = (&edges[0], &edges[1]);
+                self.p
+                    .fb
+                    .br_if(c, then.0, &then.1, otherwise.0, &otherwise.1)
+                    .unwrap();
+            }
+            _ => {
+                let on = self.num();
+                let default = edges.remove(0);
+                let cases = edges
+                    .into_iter()
+                    .map(|(block, args)| {
+                        let value = Constant::Float(self.random.below(4) as f64);
+                        (value, block, args)
+                    })
+                    .collect();
+                self.p.fb.switch(on, cases, default).unwrap();
+            }
+        }
+    }
+}
+
 fn random_program(p: &mut Program, seed: u64, depth: usize) {
-    let (n, c) = (p.n, p.c);
-    let mut generator = Generator {
-        random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
-        nums: vec![n],
-        bools: vec![c],
-        cells: Vec::new(),
-        budget: 14,
-        may_return: false,
-        p,
-    };
+    let mut generator = Generator::new(p, seed, depth);
     if generator.statements(depth) {
         let (a, b) = (generator.num(), generator.num());
         let r = generator.p.call("sum", &[a, b]);
@@ -1317,39 +1972,137 @@ fn random_program(p: &mut Program, seed: u64, depth: usize) {
     }
 }
 
+/// Whether the graph of `func` comes down to one block by taking each block
+/// with one predecessor into that, and removing edges from a block to itself.
+fn is_reducible(func: &Function) -> bool {
+    let mut succs: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    let mut reached = vec![func.entry];
+    while let Some(block) = reached.pop() {
+        if succs.contains_key(&block) {
+            continue;
+        }
+        let targets: BTreeSet<BlockId> = match &func.blocks[block].terminator {
+            // Only the first case for a value can be taken.
+            Terminator::Switch { cases, default, .. } => (0..cases.len())
+                .filter(|&i| cases[..i].iter().all(|earlier| earlier.0 != cases[i].0))
+                .map(|i| cases[i].1)
+                .chain([default.0])
+                .collect(),
+            other => branch_targets(other).into_iter().collect(),
+        };
+        reached.extend(&targets);
+        succs.insert(block, targets);
+    }
+    loop {
+        for (block, succs) in &mut succs {
+            succs.remove(block);
+        }
+        let single = succs.keys().copied().find_map(|block| {
+            let mut preds = succs.iter().filter(|(_, s)| s.contains(&block));
+            let (&pred, _) = preds.next()?;
+            (block != func.entry && preds.next().is_none()).then_some((block, pred))
+        });
+        let Some((block, pred)) = single else {
+            return succs.len() == 1;
+        };
+        let targets = succs.remove(&block).unwrap();
+        let into = succs.get_mut(&pred).unwrap();
+        into.remove(&block);
+        into.extend(targets);
+    }
+}
+
+/// How many programs a test runs with each setting: `normally`, or what
+/// `REINCARNATE_RANDOM_PROGRAMS` says.
+fn count(normally: u64) -> u64 {
+    match std::env::var("REINCARNATE_RANDOM_PROGRAMS") {
+        Ok(n) => n.parse().unwrap(),
+        Err(_) => normally,
+    }
+}
+
 #[track_caller]
-fn check_random(seeds: std::ops::Range<u64>, depth: usize, config: &LoweringConfig, promote: bool) {
-    let seeds: Vec<u64> = seeds.collect();
+fn check_random(
+    programs: u64,
+    config: &LoweringConfig,
+    promote: bool,
+    build: impl Fn(&mut Program, u64),
+) {
+    // Other programs than without `promote`.
+    let first = if promote { 1 << 40 } else { 0 };
+    let seeds: Vec<u64> = (first..first + programs).collect();
     for seeds in seeds.chunks(1000) {
         let mut programs = Programs::new();
         for &seed in seeds {
-            programs.add(|p| random_program(p, seed, depth));
+            programs.add(|p| build(p, seed));
+            let function = programs.functions.last().unwrap();
+            if !is_reducible(function) {
+                let refusal = structurize(function).unwrap_err().to_string();
+                assert!(refusal.contains("irreducible"), "{refusal}");
+                programs.functions.pop();
+            }
         }
+        assert!(programs.functions.len() * 2 >= seeds.len());
         programs.check_with(config, promote);
     }
 }
 
-#[test]
-fn random_expressions() {
-    check_random(0..1500, 0, &LoweringConfig::default(), false);
-    check_random(1500..3000, 0, &LoweringConfig::default(), true);
-}
-
-#[test]
-fn random_control_flow() {
-    check_random(0..1500, 3, &LoweringConfig::default(), false);
-    check_random(1500..3000, 3, &LoweringConfig::default(), true);
-}
-
-#[test]
-fn random_control_flow_without_optional_rewrites() {
-    let config = LoweringConfig {
+fn without_optional_rewrites() -> LoweringConfig {
+    LoweringConfig {
         ternary: false,
         minmax: false,
         logical_operators: false,
         while_condition_hoisting: false,
         ..LoweringConfig::default()
-    };
-    check_random(0..1000, 3, &config, false);
-    check_random(1000..2000, 3, &config, true);
+    }
+}
+
+#[test]
+fn random_expressions() {
+    for promote in [false, true] {
+        let config = LoweringConfig::default();
+        check_random(count(1500), &config, promote, |p, seed| {
+            random_program(p, seed, 0)
+        });
+    }
+}
+
+#[test]
+fn random_control_flow() {
+    for promote in [false, true] {
+        let config = LoweringConfig::default();
+        check_random(count(3000), &config, promote, |p, seed| {
+            random_program(p, seed, 3)
+        });
+    }
+}
+
+#[test]
+fn random_control_flow_without_optional_rewrites() {
+    for promote in [false, true] {
+        let config = without_optional_rewrites();
+        check_random(count(1000), &config, promote, |p, seed| {
+            random_program(p, seed, 3)
+        });
+    }
+}
+
+#[test]
+fn random_graphs() {
+    for promote in [false, true] {
+        let config = LoweringConfig::default();
+        check_random(count(3000), &config, promote, |p, seed| {
+            Generator::new(p, seed, 0).graph()
+        });
+    }
+}
+
+#[test]
+fn random_graphs_without_optional_rewrites() {
+    for promote in [false, true] {
+        let config = without_optional_rewrites();
+        check_random(count(1000), &config, promote, |p, seed| {
+            Generator::new(p, seed, 0).graph()
+        });
+    }
 }

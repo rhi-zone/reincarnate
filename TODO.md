@@ -177,22 +177,9 @@ The lowering and the core syntax tree passes keep the IR's order of effects (`ir
 - Leftover block parameter assignments that nothing reads (`n = n_next`) are printed.
 - `rewrite_minmax` matches only `Expr::Cmp`, which the lowering does not construct, so it does nothing on lowered IR.
 
-### Structurizer loses or repeats code after a join when another path returns
+### Fallthrough between switch cases is printed with a labeled block
 
-`ir/structurize.rs`, seen 2026-12-25 with generated programs:
-- `switch n { 1 -> b1 -> b4, 2 -> return, default -> b3 -> b4 }` prints `b4` only in case 1; the default case ends in `throw new Error("unreachable")`.
-- A loop's exit block shared by its header and a `break` in the body is wrong when the body also returns.
-- A return after a loop inside a nested branch falls into the loop's code.
-
-The random order tests avoid these shapes: they return only in branches of outermost `if`s.
-
-### An empty switch case falls through
-
-The TypeScript printer omits `break` for a case with no statements (`reincarnate-backend-typescript/src/ast_printer.rs`, about line 801), so it runs the next case. The random order tests put a statement in every case.
-
-### Mem2Reg leaves a store to a removed alloc in an unreachable block
-
-Seen 2026-12-25 on a generated program with an unreachable block; the checker refuses the result.
+A case that runs into the next one comes out right, but not as anyone would write it: `case 1: a; case 2: b; break; default: c` prints `a` and `c` in the `switch`, `b` after it, and a labeled `break` in the default (`a_case_runs_into_the_next_one` in the backend's order tests). `Stmt::Switch` and `Shape::Switch` have no way to say that a case goes on with the next one. Whoever adds it has to see to the passes that take the end of a case for the end of the `switch`, and to `sink` in `ir/linear/emit.rs`, which moves a value into the one case that uses it.
 
 ### Removed with no replacement and no refusal
 
@@ -204,7 +191,6 @@ Deleted by `6ace1554` and neighbors; nothing replaces the responsibility and not
 - `transforms/mem2reg.rs:405-411` leaves an alloc unpromoted without an error; the null-sentinel initial value for a load with no reaching store is gone.
 - The emit-time TypeScript-compile casts (`wrap_class_refs_as_any`, `cast_narrowed_syscall_results_for` and others) are gone; whether the output still typechecks is UNVERIFIED.
 - `foreach` to `for-of`, the XML index coercion and the struct-indexed-by-dynamic-key refusal were deleted from linear lowering (`ea89a140`); whether Flash still produces those ops is UNVERIFIED.
-- `ir/structurize.rs:5` says irreducible subgraphs are refused; no separate irreducibility check was found. Irreducible input reaches only the nesting-depth refusal (`:573`) or the non-loop-header refusal (`:1117`), or neither (UNVERIFIED).
 - `TypeConstraint` (`ir/ty.rs:150-152`) has no user besides its re-export (`ir/mod.rs:31`).
 
 ## GameMaker
@@ -403,7 +389,7 @@ The Steam runtime copied with some Linux games lacks OpenSSL 1.0.0, which their 
 
 - Call-site arity widening (`call_site_arity_widen`): the number of arguments at a call is not checked against the callee in core (only for `InlineHint::Always` callees, `transforms/inline.rs:86`). The frontend's own syscall intrinsics are registered with one parameter and called with 3-4 arguments (`lib.rs:1676-1699`, `translate/variable_access.rs`). Whether a later stage flags it is UNVERIFIED.
 - Optional-parameter default recovery (`default_arg`): `FunctionSig.defaults` is always `None` (`translate/mod.rs:316-318`, `:186`) and the `argumentN === undefined` body check stays in the output.
-- `||` and `&&` normalization (`logical_op`): `translate_conditional_branch` (`translate/ops.rs:737-815`) emits the blocks literally. How the structurizer renders them is UNVERIFIED; SPECULATION: a ternary or `if/else`, not `||`.
+- `||` and `&&` normalization (`logical_op`): `translate_conditional_branch` (`translate/ops.rs:737-815`) emits the blocks literally. The order tests cover two tests that lead to one block (`a || b`, printed as one `if`); the output for the blocks of the GameMaker translation is UNVERIFIED, because no game reaches `emit`.
 - Switch detection (`detect_switches`): nothing builds `Op::Switch` in the frontend. A switch on Variable-typed values is blocked by the `Cmp` refusal (`translate/ops.rs:603`); which types the common bytecode uses is SPECULATION.
 - Bool and number interchange: `bool_arith_coerce` (Bool-returning callee used as a Double operand; Bool flowing through `Br`/`BrIf` arguments into Int/Float block params) and the backend `coerce_bool_args` have no replacement. `Conv` from Bool to Double falls to a plain `coerce` (`translate/ops.rs:1334-1337`); how the backend prints a Bool-to-Float coerce is UNVERIFIED.
 - The parent type of GMS 2.3 constructor classes (`gml_constructor_parent`, `ConstructorStructInfer`). GMS 2.3 constructor scripts become `MethodKind::Constructor` functions (`lib.rs`); what is emitted for them is UNVERIFIED.
