@@ -1,0 +1,7 @@
+mul	ALL	2 | 2 | 2
+mul.child	ALL	2 | 2 | 2
+read	ALL	1
+readwrite	ALL	2 | 2 | 2
+uservar	ALL	2 | 2 | 2 | 2
+arr	ALL	11 | 11 | 11
+destroyfirst	ALL	2 | 4 | 4

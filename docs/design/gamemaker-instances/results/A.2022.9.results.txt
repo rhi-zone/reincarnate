@@ -1,0 +1,57 @@
+num	ALL	ref | 1 | 1 | ERR: DoAdd :2: Malformed variable
+num.id	ALL	ref 100002 | ref 100002 | ref 100002
+lit	ALL	1 | number | 1 | 2
+lit.oi	ALL	1 | number | 1 | 0 | obj_b
+kw	ALL	-4 -3 | number | 1 | 0 | 1 | 0 | 0
+self.print	ALL	struct | 0 | 1 | 0 | ref | ref 100005
+self.str	ALL	{  }
+other.print	ALL	struct | 0 | 1 | 1
+self.late	ALL	10
+other.late	ALL	10
+self.arith	ALL	ERR: DoAdd :2: Malformed variable
+self.cmpnum	ALL	0 | 1 | 0
+obj.read	ALL	1 | 2 | 4 | 1 | 2 | 3 | 4
+obj.write	ALL	9 | 9 | 9 | 9 | 7 | 9 | 7 | 9
+obj.compound	ALL	11 | 11 | 11
+with.order	ALL	4 | 2 | 1 | -- | 4 | 3 | 2 | 1
+with.create	ALL	1 | 2
+with.destroylater	ALL	3 | 2 | 1
+with.destroyself	ALL	3 | 0 | 2 | 0 | 1 | 0
+with.id.dead	ALL	after
+dead.read	ALL	0 | 0 | ERR: Unable to find instance for object index 100042
+dead.obj	ALL	ERR: Unable to find any instance for object index '0' name 'obj_a'
+dead.obj2	ALL	2 | ERR: Unable to find instance for object index 100044
+none.obj	ALL	ERR: Unable to find any instance for object index '3' name 'obj_zero'
+none.objw	ALL	ERR: Unable to find any instance for object index '3' name 'obj_zero'
+none.id	ALL	ERR: Unable to find instance for object index 100999
+none.idw	ALL	ERR: Unable to find any instance for object index '100999'
+noone.read	ALL	ERR: Unable to find instance for object index -4
+noone.write	ALL	ERR: Pop :: Execution Error - Variable set failed x - read only variable?
+noone.lit	ALL	ERR: Variable <unknown_object>.x(0, -2147483648) not set before reading it.
+all.read	ALL	1
+all.write	ALL	5 | 5
+minus1.read	ALL	1
+minus2.read	ALL	2
+with.minus1	ALL	1 | e
+with.minus2	ALL	2 | e
+with.noone	ALL	e
+with.bad	ALL	e
+with.badobj	ALL	e
+frac	ALL	ERR: DoAdd :2: Malformed variable
+str	ALL	ERR: unable to convert string "abc" to integer
+strnum	ALL	7
+num0	ALL	3
+unset.self	ALL	ERR: Variable obj_a.nofield(100003, -2147483648) not set before reading it.
+unset.inst	ALL	ERR: Variable <unknown_object>.nofield(100003, -2147483648) not set before reading it.
+unset.obj	ALL	ERR: Variable obj_a.nofield(100003, -2147483648) not set before reading it.
+unset.global	ALL	ERR: global variable name 'nofield' index (100003) not set before reading it.
+unset.local	ALL	ERR: local variable q(100010) not set before reading it.
+unset.arr	ALL	0 | 5 | ERR: Push :: Execution Error - Variable Index [2] out of range [2] - -1.aa(100004,2)
+exists	ALL	1 | 0 | 1
+undef.x	ALL	ERR: Variable <unknown_object>.x(0, -2147483648) cannot be resolved.
+exists.kinds	ALL	1 | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0
+near	ALL	1 | -4 | number | ref | -4 | -4 | 0
+reuse	ALL	1 | ERR: DoSub :1: Malformed variable
+bool	ALL	T | 0 | F
+arrkey	ALL	v | v | 1 | ref | 0 | 1
+switch	ALL	a | d

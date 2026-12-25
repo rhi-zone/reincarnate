@@ -292,6 +292,12 @@ The frontend gives a value the type its declaration or its operands establish; t
 - An extension function with the same name as a script of the game is shadowed by the script; which one the runner calls is not known.
 - Seven corpus tests of `datawin` fail on the installed Chronicon only: `chronicon_values`, `push_high_nibble_counts`, `reference_chains_resolve_on_corpora`, `code_ids_name_code_entries_on_corpora`, `version_probes_of_this_group`, `agrp_tags_feat_values`, `uilr_values_on_corpora`. The local `data.win` is dated 2026-11-23, after the tests were written (2026-10-18), and is now version 2024.14.1 without a CODE chunk (compiled to native code, probably; not checked). The "no 2024.14 data" corpus gap below may be coverable with it.
 
+### GameMaker instances: implement `docs/design/gamemaker-instances.md`, and errors it found (2026-12-25)
+
+- The recorded bytecode 17 results for references are wrong. The harness converts each result to its own type (`conv.v.v`) before printing it, which strips a reference: without that instruction `instance_create` gives `ref instance 100001` on 2023.8, 2024.4 and 2024.13, not a number. The `instance.create*`, `handle.*` and `instance.field.*` rows of `docs/gamemaker-runner-probes.md`, and every entry here that rests on them, need a rerun. On bytecode 15 and 16 an id is a number.
+- `scope_of_code` (`translate/variable_access.rs:145`) takes an object's own index, or a parent's, as `self`. On bytecode 15, 2022.9 and 2024.13 such an access reads the first instance and writes all of them, so emitted code is wrong when there is more than one. 533 such accesses in the decompiled text of 8 games.
+- `GMLObject.id` returns `this`; on every runner `self == id` is false.
+
 ### GameMaker closures, function references and method values
 
 Found 2026-10-18 during the closure survey (`docs/design/closures.md`); read from the code, not run.

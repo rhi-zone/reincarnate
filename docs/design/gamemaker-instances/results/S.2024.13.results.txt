@@ -1,0 +1,45 @@
+new	ALL	3 | 5 | 6 | struct | anon@0@gml_Room_room0_Create | { a : 3 } | 1 | 1 | 0 | 0
+inherit	ALL	BK | Km5 | Bn | 5 | Kid@gml_Room_room0_Create | 1 | 9 | 1 | { sv : 9, ka : 5 } | 1
+static.write	ALL	77
+ctor.dead	ALL	0 | 1 | 1 | 1
+missing	ALL	ERR: Variable <unknown_object>.b(100012, -2147483648) not set before reading it.
+missing.get	ALL	undefined | 0 | 3
+struct.arith	ALL	ERR: DoAdd :2: Malformed variable
+struct.lt	ALL	0
+struct.eq	ALL	0 | 0 | 0 | 0 | 0
+struct.truth	ALL	T
+with.struct	ALL	2 | ERR: Variable <unknown_object>.x(0, -2147483648) not set before reading it.
+with.struct.break	ALL	done
+other.method	ALL	50/50
+method.bind	ALL	1 | 1 | 1 | 1 | ref
+method.inst	ALL	1/1 | method
+method.dead	ALL	4
+self.in.struct	ALL	1 | struct
+self.store.inst	ALL	0 | 0 | struct | 0 | 1 | 1 | 1 | in 1 | 0 | 0 | 1
+undefined.with	ALL	after
+weak	ALL	0 | 0 | 1 | 1
+ref.num	ALL	1 | 1 | number | 1 | 1 | 1
+ref.ops.sub	ALL	ERR: DoSub :2: Malformed variable
+ref.ops.mul	ALL	ERR: Variable is malformed
+ref.ops.neg	ALL	ERR: DoNeg :1: illegal reference use
+ref.ops.mod	ALL	ERR: DoMod :2: Malformed variable
+ref.ops.div	ALL	ERR: DoDiv :2: Malformed variable
+ref.ops.idiv	ALL	ERR: DoRem :2: Malformed variable
+ref.ops.and	ALL	0
+ref.ops.not	ALL	0 | T | 1 | 1
+ref.ops.radd	ALL	ERR: DoAdd :1: Malformed variable
+ref.ops.lt	ALL	1 | 1 | 1 | 1
+ref.inc	ALL	ERR: DoAdd :2: Malformed variable
+ref.addassign	ALL	ERR: DoAdd :2: Malformed variable
+ref.stradd	ALL	ERR: DoAdd :1: Malformed variable
+ref.index	ALL	ERR: Push :: Execution Error - Variable Index [100025] out of range [2] - -7.a(100001,100025)
+ref.fn	ALL	ref instance 100026 | 100026 | 100026 | 1
+ref.dslist	ALL	ref | 1 | 0
+ref.dsmap	ALL	4 | 4
+ref.dsgrid	ALL	ref | 1
+ref.json	ALL	{"q":"@ref instance(100030)"}
+ref.array	ALL	[ ref instance 100031 ] | { q : ref instance 100031 }
+asset.arith	ALL	ERR: DoAdd :2: Malformed variable
+oi.kinds	ALL	1 | ref | 1 | ref object obj_a | ref
+instvar.unset	ALL	undefined
+id.write	ALL	ERR: unable to set built in variable id | 
