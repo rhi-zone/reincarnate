@@ -1936,9 +1936,12 @@ fn translate_conv_op(
         }
         DataType::Bool if inst.type1 == DataType::String => string_conversion(fb, inst, val, ctx)?,
         // To String: a whole number is its decimal digits (`tostr.conv.i.s`
-        // rows, all six runners).
+        // rows, all six runners). The number is in a Real-typed slot
+        // (`datatype_to_ir_type`); the narrowing to the Int32 it is exact, and
+        // only an integer has a defined conversion to a string.
         DataType::String if matches!(inst.type1, DataType::Int32 | DataType::Int16) => {
-            fb.coerce(val, Type::String)
+            let whole = fb.coerce(val, Type::Int(32));
+            fb.coerce(whole, Type::String)
         }
         // An Int64 is its decimal digits (`tostr.conv.l.s` rows: 5, the
         // maximum and the minimum, all six runners).
