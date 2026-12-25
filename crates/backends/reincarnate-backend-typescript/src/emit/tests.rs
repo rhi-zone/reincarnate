@@ -48,7 +48,16 @@ fn emit(module: Module) -> Result<String, CoreError> {
 /// that uses this fails when the checker starts to accept its module, and then
 /// has to go through [`emit`].
 #[track_caller]
-fn emit_refused(mut module: Module, rules: &[Rule]) -> Result<String, CoreError> {
+fn emit_refused(module: Module, rules: &[Rule]) -> Result<String, CoreError> {
+    emit_refused_with(module, rules, &flash_runtime_config())
+}
+
+#[track_caller]
+fn emit_refused_with(
+    mut module: Module,
+    rules: &[Rule],
+    config: &reincarnate_core::project::RuntimeConfig,
+) -> Result<String, CoreError> {
     let refused: HashSet<Rule> = match check_module(module.clone()) {
         Err(CoreError::IllTyped { refusals, .. }) => refusals.iter().map(|r| r.rule).collect(),
         Err(e) => panic!("wrong refusal: {e}"),
@@ -58,7 +67,7 @@ fn emit_refused(mut module: Module, rules: &[Rule]) -> Result<String, CoreError>
     write_flat(
         &mut module,
         &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
+        Some(config),
         &DebugConfig::none(),
     )
 }
@@ -2817,4 +2826,41 @@ fn flat_output_imports_external_types() {
         "{out}"
     );
     assert!(emit("Ink").is_err());
+}
+
+/// The emitter adds `_rt` to every function of a module that uses the runtime's
+/// systems, so calls between those functions pass it on.
+#[test]
+fn calls_between_functions_pass_the_runtime() {
+    let config: reincarnate_core::project::RuntimeConfig = serde_json::from_str(
+        r#"{
+            "system_modules": {
+                "Harlowe.State": {"path": "harlowe/state", "stateful": true}
+            },
+            "runtime_type": {"name": "HarloweRuntime", "path": "harlowe/runtime"},
+            "scaffold": {}
+        }"#,
+    )
+    .unwrap();
+    let mut mb = ModuleBuilder::new("test");
+    let sig = FunctionSig {
+        params: vec![],
+        return_ty: Type::Float(64),
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new(
+        "turns",
+        sig.clone(),
+        Visibility::Public,
+        &TypeVarAllocator::new(),
+    );
+    let turns = fb.system_call("Harlowe.State", "turns", &[], Type::Float(64));
+    fb.ret(Some(turns));
+    let callee = mb.add_function(fb.build()).unwrap();
+    let mut fb = FunctionBuilder::new("start", sig, Visibility::Public, &TypeVarAllocator::new());
+    let turns = fb.call(callee, &[], Type::Float(64));
+    fb.ret(Some(turns));
+    mb.add_function(fb.build()).unwrap();
+    let out = emit_refused_with(mb.build(), &[Rule::Unestablished], &config).unwrap();
+    assert!(out.contains("return turns(_rt);"), "{out}");
 }

@@ -13,29 +13,12 @@
 import type { Changer } from "./context";
 import type { HarloweRuntime } from "./runtime";
 
-/** Passage info object returned by `(passage:)`. */
-// HANDWRITTEN
-export interface PassageInfo {
-  name: string;
-  source: string;
-  tags: string[];
-}
-
 // HANDWRITTEN
 export class HarloweEngine {
   private rt: HarloweRuntime;
 
   constructor(rt: HarloweRuntime) {
     this.rt = rt;
-  }
-
-  /** Passage info whose `source` throws when read: no passage source is recorded. */
-  private passageInfo(name: string, tags: string[]): PassageInfo {
-    return {
-      name,
-      get source(): string { throw new Error(`[harlowe] no source recorded for passage "${name}"`); },
-      tags,
-    };
   }
 
   // --- Changers ---
@@ -144,16 +127,16 @@ export class HarloweEngine {
   }
 
   /** `(a: ...values)` / `(array: ...values)` */
-  array(...args: unknown[]): unknown[] {
+  array<T>(...args: T[]): T[] {
     return [...args];
   }
 
   /** `(dm: key, value, ...)` / `(datamap: key, value, ...)` */
-  datamap(...args: unknown[]): Map<unknown, unknown> {
+  datamap<V>(...args: (string | number | V)[]): Map<string | number, V> {
     if (args.length % 2 !== 0) {
       throw new Error(`[harlowe] (datamap:) requires name/value pairs, got ${args.length} argument(s)`);
     }
-    const m = new Map<unknown, unknown>();
+    const m = new Map<string | number, V>();
     for (let i = 0; i < args.length; i += 2) {
       const name = args[i];
       if (typeof name !== "string" && typeof name !== "number") {
@@ -164,7 +147,7 @@ export class HarloweEngine {
       if (m.has(name) || (!Number.isNaN(alt) && m.has(alt))) {
         throw new Error(`[harlowe] (datamap:) the data name ${describe(name)} is used twice`);
       }
-      m.set(name, args[i + 1]);
+      m.set(name, args[i + 1] as V);
     }
     return m;
   }
@@ -251,28 +234,9 @@ export class HarloweEngine {
       case "tan": case "log": case "log10": case "log2": case "pow":
       case "sign": case "trunc": case "exp":
         return this.math(name, ...args);
-      // Passage queries
-      case "passage":
-        if (args.length > 1 || (args.length === 1 && typeof args[0] !== "string")) {
-          throw new Error("[harlowe] (passage:) takes an optional passage name");
-        }
-        return this.current_passage(args[0] as string | undefined);
       default:
         throw new Error(`[harlowe] unknown value macro: ${name}`);
     }
-  }
-
-  /** `(passage:)` — returns the current (or named) passage info. */
-  current_passage(name?: string): PassageInfo {
-    const title = name ?? this.rt.Navigation.current();
-    if (!this.rt.Navigation.passages.has(title)) {
-      throw new Error(`[harlowe] (passage:) there is no passage named "${title}"`);
-    }
-    const tags = this.rt.Navigation.passageTags.get(title);
-    if (tags === undefined) {
-      throw new Error(`[harlowe] (passage:) no tags recorded for passage "${title}"`);
-    }
-    return this.passageInfo(title, tags);
   }
 
   // --- Navigation macros ---

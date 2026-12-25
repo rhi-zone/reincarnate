@@ -31,6 +31,27 @@ impl Operand {
     }
 }
 
+/// What `ToNumeric` does to an operand.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Numeric {
+    /// Nothing: it is a Number.
+    Number,
+    /// It makes it a Number.
+    Converted,
+    /// The result may be a BigInt.
+    Unknown,
+}
+
+pub fn to_numeric(operand: &Operand) -> Numeric {
+    if is_number(&operand.ty) {
+        Numeric::Number
+    } else if operand.is_not_bigint() {
+        Numeric::Converted
+    } else {
+        Numeric::Unknown
+    }
+}
+
 /// `-`, `*`, `/`, `%` and `**` (ECMA-262 `ApplyStringOrNumericBinaryOperator`).
 ///
 /// Both operands go through `ToNumeric`, and a Number mixed with a BigInt

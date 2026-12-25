@@ -130,7 +130,7 @@ The design is not implemented. The old inference engine is being deleted from `c
 
 ### Repository formatting and hooks
 
-- At HEAD, `cargo fmt --all` rewrites `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs`, `crates/frontends/reincarnate-frontend-gamemaker/src/translate/tests.rs` and `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs` without any edit to them, so the tree is not rustfmt-clean.
+- At HEAD, `cargo fmt --all` rewrites `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` and `crates/frontends/reincarnate-frontend-gamemaker/src/translate/tests.rs` without any edit to them, so the tree is not rustfmt-clean.
 - `.git/hooks/pre-commit` says the live hook is `.githooks/pre-commit`, and `.githooks/` does not exist, so no pre-commit hook runs.
 
 ### `Op::ArrayInit` element type has no inference rule
@@ -153,7 +153,7 @@ An agent is deleting them and replacing unhandled cases with hard errors. `cargo
 
 Each is the claim of a comment that cites TODO.md; none was re-checked against the code on 2026-10-18.
 - `reincarnate-core/src/ir/ast_passes/variables.rs:38` (`fold_single_use_consts`): the order of the init relative to other side-effecting subexpressions evaluated before the read inside the use statement is not covered, because the AST defines no evaluation order.
-- `reincarnate-core/src/ir/linear/mod.rs:18` (phase 3, `emit`): remaining side-effecting single-use values are flushed only before control-flow statements, so a call can be moved past a later call or store.
+- `reincarnate-core/src/ir/linear/mod.rs:18` (phase 3, `emit`): remaining side-effecting single-use values are flushed only before control-flow statements, so a call can be moved past a later call or store. CONFIRMED 2026-12-25 on emitted SugarCube code, where the IR has the reads in the right order: `$r = $n + ($n = 9)` is printed as `State.set("n", 9); State.set("r", State.get("n") + 9)`; also `$f($n) + $f($n = 7)`, `[$n++, $n, $n++]`, `$n + $n++ + $n`, `$n -= $n -= 1` and `$arr[$i] = $i = 2`. SugarCube 2.31.1 and 2.36.1 use the value from before the write in each. Such functions are refused at emit today because `$n` has no known type; they will be wrong when it has one.
 - `reincarnate-core/src/ir/module.rs:170`: `TypeDecl::Object.methods` is not populated; no frontend or core code pushes to it, so it is always empty.
 - `reincarnate-core/src/ir/module.rs:176`: `TypeDecl::Object.class_ref` is not populated; no frontend or core code sets it, so it is always `None`.
 - `reincarnate-core/src/ir/module.rs:339`: `Module::type_names` is not serialized and nothing rebuilds it after deserialization, so a deserialized module has an empty index.
@@ -256,13 +256,6 @@ Values still untyped because the IR has no type for them. Each needs a decision 
 Found while typing them:
 - AS3 `add` with a string operand gives a String (avmplus `Verifier.cpp`, `OP_add`), but `add_val` is declared to return `Value`, so its result says nothing.
 - `Type::ClassRef` has no TypeScript type (`types.rs`, `ts_type_with_module`), so a value printed with one is refused at emit. A Flash static method's `this` has that type; whether its translation reaches such a print is UNVERIFIED.
-- SugarCube `$x++` is `Engine.add($x, 1)`, which concatenates when `$x` is a string; JavaScript converts to a number first. `$x++` and `$x--` used as a value also give the old value unconverted (`lower_oxc_update`). A faithful lowering needs `ToNumeric`.
-- SugarCube `a ** b` is `Engine.pow`, which the backend prints as `Math.pow`, and the bitwise operators convert to Int32: both differ from JavaScript for BigInt operands.
-- SugarCube calls lower the arguments before the callee, and compound assignment lowers the right side before it reads the target (`lower_oxc_expr`, `lower_oxc_assign`). JavaScript evaluates in the opposite order, which shows when one side changes what the other reads.
-- SugarCube `a?.b` gives `null` where JavaScript gives `undefined` (`lower_oxc_chain`).
-- Harlowe `and` and `or` raise an error unless both operands are booleans (`twinescript/operations`); the translation passes any value through, and does not evaluate the right operand when the left decides, where Harlowe evaluates both. Harlowe also reads `$a > 1 and 5` as `$a > 1 and $a > 5` when only one side is a comparison (`twinescript/runner`, `elidedComparisonOperator`); the translation does not (`lower_logical`).
-- Harlowe: the space between two macros in `(print: 1) (print: visits)` is not emitted (seen in the output of a small story).
-- Harlowe `(passage:)` is a datamap (`macrolib/datastructures`); the runtime's `current_passage` returns a plain object, so `contains` and datamap `+` fail on it, and its `source` throws. A datamap needs the passage sources and `(metadata:)`, which nothing records.
 
 ### `datawin` corpus tests fail on `chronicon` (seen 2026-12-25)
 
@@ -294,7 +287,6 @@ The frontend gives a value the type its declaration or its operands establish; t
 - The object index in an own-variable reference (`self_object_index`, `ancestor_indices`) is taken as self. No source or probe was found for this.
 - An extension function with the same name as a script of the game is shadowed by the script; which one the runner calls is not known.
 - Seven corpus tests of `datawin` fail on the installed Chronicon only: `chronicon_values`, `push_high_nibble_counts`, `reference_chains_resolve_on_corpora`, `code_ids_name_code_entries_on_corpora`, `version_probes_of_this_group`, `agrp_tags_feat_values`, `uilr_values_on_corpora`. The local `data.win` is dated 2026-11-23, after the tests were written (2026-10-18), and is now version 2024.14.1 without a CODE chunk (compiled to native code, probably; not checked). The "no 2024.14 data" corpus gap below may be coverable with it.
-- `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs` is not formatted as `cargo fmt` formats it.
 
 ### GameMaker closures, function references and method values
 
@@ -423,13 +415,21 @@ Neither is decided: whether `FunctionSig` gets type parameters, and which host p
 
 Twine corpus `dol` refuses translation with the error `user script 0: story JavaScript is not supported`.
 
+### Engine errors and values the IR cannot express (2026-12-25)
+
+- Harlowe raises an error for a non-boolean operand of `and`, `or`, `not` and `(if:)`, and for a non-number operand of `<` and its like. The IR cannot raise one, so an operand known to have the wrong type is refused. An operand of unknown type is left as it is: such a function is not emitted, but whatever later determines the type must not pick a type the engine rejects.
+- Harlowe `(passage:)` is refused with a name that is not a literal, or that no passage has, and for a passage with metadata, storylet, exclusivity or urgency macros in versions after 3.0.2 (the datamap then has more entries).
+- UNVERIFIED: Harlowe versions between those read. of 3.0.2 and 3.2.1, which were read, only the later has `is not in` and the macros that add to `(passage:)`. `is not in` is refused before 3.2.1, and the macros are taken to exist in every version after 3.0.2. How far 3.3.0 looks for the comparison in `$a > 1 and 5 or 6` is not known (3.2.2 and 3.3.1 differ), so it is refused where the two disagree.
+- Harlowe operators the expression parser does not know (`matches`, `does not contain`) are refused as unexpected tokens.
+- SugarCube: optional chaining (no `undefined` in the IR), bitwise operators whose operands may both be BigInts, and a call of a method or an indexed function whose arguments have side effects and print as statements (the IR has no call of a function value with a `this`).
+- SugarCube `setup.f(args)` is `Setup.get("f")(args)`, so `f` does not get `setup` as `this`. Story JavaScript, where such a function would be defined, is refused.
+
 ### Removed with no replacement and no refusal
 
 - `<<return>>` has no runtime method: the frontend lowers `back` and `return` alike (`sugarcube/translate.rs:1537`, `lower_nav` at `:1846-1862`), and `SCNavigation.return` was deleted in `e41d1145`. Nothing refuses it at translate time.
 - Members the SugarCube runtime used to add to built-ins (`Array.prototype.count`, `includesAny`, `pluck`, `random`, `shuffle`; `Math.clamp`; `String.prototype.toUpperFirst`) have no refusal at a member-call site; `extensions.ts` was deleted in `a96ef27a` and its installer had no caller before the arc.
 - An unknown key in the options map is not rejected; only `hal_audio` is read (`twine/src/lib.rs:322`).
 - The Harlowe temp-variable store (`runtime/twine/ts/harlowe/state.ts:8-9`, `:58-80`) is bypassed: emitted code keeps temps as IR locals (`harlowe/translate.rs:1345-1360`) and temp binds are refused (`:1465`). SPECULATION: the remaining `bind_ref` calls (`:1476`) feed only refused interactive macros.
-- `SugarCube.Engine.add/sub/mul/div/rem/neg` are emitted (`sugarcube/translate.rs:609`, `:692-728`) but are not in the rewrite pass (`crates/backends/reincarnate-backend-typescript/src/rewrites/twine/sugarcube.rs:17-20`) or in `runtime/twine/ts/sugarcube/engine.ts:270-301`. The pre-arc runtime also lacked them; whether a deleted core pass lowered them is UNVERIFIED.
 - Harlowe `($var: args)` dynamic calls assume a `(macro:)` callee (`harlowe/translate.rs:656-672`, `:1449-1455`); `(macro:)` is refused, so such a value cannot be produced. SPECULATION: these calls can then fail only at run time.
 - Runtime: `SugarCubeRuntime.start` reaches `renderPassage`, which always throws (`runtime/twine/ts/sugarcube/navigation.ts:201-212`, `runtime.ts:82`), and `HarloweRuntime.start()` always throws (`harlowe/runtime.ts:37-39`). A run-time throw, not a translate-time refusal.
 - `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus.
