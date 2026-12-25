@@ -6,15 +6,17 @@ use crate::ir::inst::Terminator;
 use crate::ir::{BlockId, Constant, Function, InstId, Module, Op, ValueId};
 use crate::pipeline::{Transform, TransformResult};
 
-use super::util::{branch_targets, terminator_operands, value_operands};
+use super::util::{
+    clear_unreachable_blocks, reachable_blocks, terminator_operands, value_operands,
+};
 
 /// Dead code elimination transform — removes unused instructions and unreachable blocks.
 ///
 /// Five phases per function:
 /// 1. Simplify constant branches (`BrIf`/`Switch` with known conditions → `Br`)
-/// 2. Mark reachable blocks via CFG walk from entry
+/// 2. Clear unreachable blocks
 /// 3. Mark live instructions backward from side-effectful roots
-/// 4. Remove dead instructions and clear unreachable blocks
+/// 4. Remove dead instructions
 /// 5. Remove dead block parameters from reachable blocks
 pub struct DeadCodeElimination;
 
@@ -102,24 +104,6 @@ fn simplify_constant_branches(func: &mut Function) {
     }
 }
 
-/// Phase 2: Find all blocks reachable from the entry block via CFG walk.
-fn find_reachable_blocks(func: &Function) -> HashSet<BlockId> {
-    let mut reachable = HashSet::new();
-    let mut worklist = VecDeque::new();
-    worklist.push_back(func.entry);
-    reachable.insert(func.entry);
-
-    while let Some(block_id) = worklist.pop_front() {
-        for target in branch_targets(&func.blocks[block_id].terminator) {
-            if reachable.insert(target) {
-                worklist.push_back(target);
-            }
-        }
-    }
-
-    reachable
-}
-
 /// Returns true if the instruction has side effects and must be kept.
 ///
 /// `pure_fids` is the set of `FuncId`s for core builtin functions (from
@@ -150,8 +134,9 @@ fn eliminate_dead_code(func: &mut Function, pure_fids: &HashSet<FuncId>) -> bool
     // Phase 1: Simplify constant branches.
     simplify_constant_branches(func);
 
-    // Phase 2: Find reachable blocks.
-    let reachable = find_reachable_blocks(func);
+    // Phase 2: Clear unreachable blocks.
+    let reachable = reachable_blocks(func);
+    let mut changed = clear_unreachable_blocks(func);
 
     // Build producer map: ValueId → InstId (which instruction produces each value).
     let mut producer: HashMap<ValueId, InstId> = HashMap::new();
@@ -198,24 +183,11 @@ fn eliminate_dead_code(func: &mut Function, pure_fids: &HashSet<FuncId>) -> bool
         }
     }
 
-    // Phase 4: Rewrite — filter instructions in reachable blocks, clear unreachable blocks.
-    let mut changed = false;
-    for block_id in func.blocks.keys().collect::<Vec<_>>() {
-        if reachable.contains(&block_id) {
-            let before = func.blocks[block_id].insts.len();
-            func.blocks[block_id]
-                .insts
-                .retain(|inst_id| live.contains(inst_id));
-            if func.blocks[block_id].insts.len() != before {
-                changed = true;
-            }
-        } else {
-            if !func.blocks[block_id].insts.is_empty() || !func.blocks[block_id].params.is_empty() {
-                changed = true;
-            }
-            func.blocks[block_id].insts.clear();
-            func.blocks[block_id].params.clear();
-        }
+    // Phase 4: Remove dead instructions.
+    for block in func.blocks.values_mut() {
+        let before = block.insts.len();
+        block.insts.retain(|inst_id| live.contains(inst_id));
+        changed |= block.insts.len() != before;
     }
 
     // Phase 5: Remove unused block parameters from reachable blocks.

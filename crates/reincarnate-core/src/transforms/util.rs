@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::entity::EntityRef;
 use crate::ir::inst::Terminator;
-use crate::ir::{BlockId, Op, ValueId};
+use crate::ir::{BlockId, Function, Op, ValueId};
 
 /// Extract branch targets from a block terminator.
 pub fn branch_targets(term: &Terminator) -> Vec<BlockId> {
@@ -20,6 +20,40 @@ pub fn branch_targets(term: &Terminator) -> Vec<BlockId> {
         }
         Terminator::Return(_) => vec![],
     }
+}
+
+/// All blocks reachable from the entry block.
+pub fn reachable_blocks(func: &Function) -> HashSet<BlockId> {
+    let mut reachable = HashSet::from([func.entry]);
+    let mut worklist = vec![func.entry];
+    while let Some(block) = worklist.pop() {
+        for target in branch_targets(&func.blocks[block].terminator) {
+            if reachable.insert(target) {
+                worklist.push(target);
+            }
+        }
+    }
+    reachable
+}
+
+/// Make the blocks that never run empty: no instructions, no parameters and no
+/// edges to other blocks. Returns whether that changed anything.
+pub fn clear_unreachable_blocks(func: &mut Function) -> bool {
+    let reachable = reachable_blocks(func);
+    let mut changed = false;
+    for id in func.blocks.keys().collect::<Vec<_>>() {
+        if reachable.contains(&id) {
+            continue;
+        }
+        let block = &mut func.blocks[id];
+        changed |= !block.insts.is_empty()
+            || !block.params.is_empty()
+            || !matches!(block.terminator, Terminator::Return(None));
+        block.insts.clear();
+        block.params.clear();
+        block.terminator = Terminator::Return(None);
+    }
+    changed
 }
 
 /// Extract all ValueId operands from an Op.

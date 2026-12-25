@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::entity::EntityRef;
 use crate::error::CoreError;
@@ -9,8 +9,8 @@ use crate::ir::{BlockId, Function, InstId, Module, Op, Type, ValueId};
 use crate::pipeline::{Transform, TransformResult};
 
 use super::util::{
-    append_branch_arg_for_target, compute_dominance_frontiers, dom_tree_preorder,
-    substitute_values_in_op, value_operands,
+    append_branch_arg_for_target, clear_unreachable_blocks, compute_dominance_frontiers,
+    dom_tree_preorder, substitute_values_in_op, value_operands,
 };
 
 /// Mem2Reg transform — promotes Alloc/Store/Load patterns into direct value
@@ -25,9 +25,12 @@ pub struct Mem2Reg;
 
 /// Promote alloc/store/load chains in a function.
 fn promote_function(func: &mut Function) -> Result<bool, CoreError> {
+    // Promotion follows the paths from the entry. It gives code that no path
+    // leads to neither the stored values nor arguments for new parameters.
+    let cleared = clear_unreachable_blocks(func);
     let single_changed = promote_single_store(func);
     let multi_changed = promote_multi_store(func)?;
-    Ok(single_changed || multi_changed)
+    Ok(cleared || single_changed || multi_changed)
 }
 
 // -------------------------------------------------------------------------
@@ -493,8 +496,12 @@ fn promote_multi_store(func: &mut Function) -> Result<bool, CoreError> {
 
             reaching_at_exit.insert(block, current_def);
 
-            // For each successor with a phi: append current value as branch arg.
-            let targets: Vec<BlockId> = super::util::branch_targets(&func.blocks[block].terminator);
+            // For each successor with a phi: append the current value to the
+            // arguments of every edge to it.
+            let targets: BTreeSet<BlockId> =
+                super::util::branch_targets(&func.blocks[block].terminator)
+                    .into_iter()
+                    .collect();
             for succ in targets {
                 if phi_values.contains_key(&(succ, alloc_idx)) {
                     let def = current_def.ok_or_else(|| {
@@ -542,6 +549,10 @@ fn reaches_uninitialized_read(
     dom_order: &[BlockId],
     idom: &HashMap<BlockId, BlockId>,
 ) -> bool {
+    // A call of the function is an edge to the entry block that passes nothing.
+    if phi_blocks.contains(&func.entry) {
+        return true;
+    }
     let mut defined_at_exit: HashMap<BlockId, bool> = HashMap::new();
     for &block in dom_order {
         let mut defined = match idom.get(&block) {
@@ -1295,5 +1306,41 @@ mod tests {
             !func.blocks[header].params.is_empty(),
             "header should have phi params from loop back-edge"
         );
+    }
+
+    /// A block that nothing leads to loads, stores and goes to a join.
+    #[test]
+    fn unreachable_block_uses_the_alloc() {
+        let sig = FunctionSig {
+            params: vec![Type::Bool, Type::Int(64)],
+            return_ty: Type::Int(64),
+            ..Default::default()
+        };
+        let mut fb =
+            FunctionBuilder::new("test", sig, Visibility::Private, &TypeVarAllocator::new());
+        let (cond, init) = (fb.param(0), fb.param(1));
+        let ptr = fb.alloc(Type::Int(64));
+        fb.store(ptr, init);
+        let [then, unreachable, join] = std::array::from_fn(|_| fb.create_block());
+        fb.br_if(cond, then, &[], join, &[]).unwrap();
+        fb.switch_to_block(then);
+        let one = fb.const_int64(1);
+        fb.store(ptr, one);
+        fb.br(join, &[]).unwrap();
+        fb.switch_to_block(unreachable);
+        let loaded = fb.load(ptr, Type::Int(64));
+        fb.store(ptr, loaded);
+        fb.br(join, &[]).unwrap();
+        fb.switch_to_block(join);
+        let loaded = fb.load(ptr, Type::Int(64));
+        fb.ret(Some(loaded));
+
+        let func = apply_mem2reg(fb.build());
+        assert!(func.blocks[unreachable].insts.is_empty());
+        assert!(matches!(
+            func.blocks[unreachable].terminator,
+            Terminator::Return(None)
+        ));
+        assert_eq!(func.blocks[join].params.len(), 1);
     }
 }
