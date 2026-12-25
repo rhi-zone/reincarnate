@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use super::checker::Diagnostic;
 use super::{DebugConfig, LoweringConfig};
 use crate::error::CoreError;
-use crate::ir::Module;
 use crate::project::{AssetCatalog, RuntimeConfig};
+use crate::typecheck::CheckedModule;
 
 /// A resolved runtime package: source directory + parsed config.
 pub struct RuntimePackage {
@@ -16,8 +16,8 @@ pub struct RuntimePackage {
 
 /// Input to a backend.
 pub struct BackendInput {
-    /// The typed, optimized IR modules to compile.
-    pub modules: Vec<Module>,
+    /// The optimized IR modules to compile, each accepted by the type checker.
+    pub modules: Vec<CheckedModule>,
     /// Extracted assets to include in the output.
     pub assets: AssetCatalog,
     /// Output directory for generated code.

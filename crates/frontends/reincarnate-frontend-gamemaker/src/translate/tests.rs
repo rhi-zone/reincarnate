@@ -7,6 +7,7 @@ use datawin::chunks::code::CodeRef;
 use reincarnate_core::entity::EntityRef as _;
 use reincarnate_core::ir::inst::{CmpKind, Op, Terminator};
 use reincarnate_core::ir::module::Module;
+use reincarnate_core::ir::value::Constant;
 
 static EMPTY_ASSET_REF_NAMES: std::sync::LazyLock<HashMap<u32, String>> =
     std::sync::LazyLock::new(HashMap::new);
@@ -59,6 +60,16 @@ fn gml_func_name(fid: FuncId) -> &'static str {
         .unwrap_or("<unknown>")
 }
 
+/// The declared return types of the runtime functions of [`GML_MODULE`].
+static DECLARED_RETURNS: std::sync::LazyLock<HashMap<FuncId, Type>> =
+    std::sync::LazyLock::new(|| {
+        GML_MODULE
+            .runtime_registry
+            .values()
+            .map(|&id| (id, GML_MODULE.functions[id].sig.return_ty.clone()))
+            .collect()
+    });
+
 /// The CODE position of byte `offset` of entry 0.
 fn at(offset: u32) -> CodeRef {
     CodeRef { entry: 0, offset }
@@ -90,6 +101,8 @@ pub(super) fn make_ctx<'a>(
         string_table: &[],
         has_self,
         has_other: false,
+        self_is_object: false,
+        other_is_object: false,
         arg_count,
         obj_names,
         class_name: None,
@@ -107,6 +120,7 @@ pub(super) fn make_ctx<'a>(
         // TypeId::new(0) is a harmless sentinel for the struct field requirement.
         gml_object_type_id: TypeId::new(0),
         registry,
+        declared_returns: &DECLARED_RETURNS,
         type_vars: &GML_MODULE.type_vars,
         user_func_names: &EMPTY_USER_FUNC_NAMES,
         // Tests use a dummy GameRuntime TypeId (0); the type is only used for
@@ -166,6 +180,20 @@ fn pop_var(instance: i16, ref_type: u8) -> Instruction {
             instance,
         },
     }
+}
+
+/// Build a Pop.i.v instruction, the write of a compound assignment.
+fn compound_pop_var(instance: i16, ref_type: u8) -> Instruction {
+    Instruction {
+        type1: DataType::Int32,
+        ..pop_var(instance, ref_type)
+    }
+}
+
+/// Instructions that push a Variable whose type the bytecode does not give: an element
+/// of something that is not a typed array.
+fn push_unknown() -> Vec<Instruction> {
+    vec![pushi(0), pushi(0), break_inst(0xFFFE)]
 }
 
 /// Build an Exit instruction (no-value return).
@@ -257,64 +285,6 @@ fn test_2d_array_write_nonscalar_emits_set_index() {
     );
 }
 
-/// Scalar 2D array write: `myfield[# -1, -1] = 42` (dim1 = -1 → scalar access).
-///
-/// When dim1 == -1 (the "don't care" sentinel), the translator treats the access
-/// as a plain field write: `SetField(self, "myfield", 42)`.
-#[test]
-fn test_2d_array_write_scalar_emits_set_field() {
-    // offset 0:  PushI.i 42   (value)
-    // offset 4:  PushI.i -1   (dim2)
-    // offset 8:  PushI.i -1   (dim1 = -1 → scalar)
-    // offset 12: Pop.v.v var
-    // offset 20: Exit
-    let instructions = vec![
-        pushi(42),
-        pushi(-1),
-        pushi(-1), // dim1 = -1 → is_scalar = true
-        pop_var(3, 0),
-        exit_inst(),
-    ];
-    let bytecode = encode(&instructions).expect("encode");
-
-    let vars: Vec<(String, i32)> = vec![("myfield".into(), -1)];
-    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0)].into_iter().collect();
-    let fn_names: HashMap<u32, String> = HashMap::new();
-    let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
-    let obj_names: Vec<String> = vec!["Obj0".into(); 4];
-    let script_names: HashSet<String> = HashSet::new();
-    let mut ctx = make_ctx(
-        true,
-        0,
-        &vars,
-        &vari_ref_map,
-        &func_ref_map,
-        &obj_names,
-        &fn_names,
-        &script_names,
-        &EMPTY_REGISTRY,
-    );
-    // instance=3 in bytecode is the VARI owner (self) — set self_object_index so
-    // is_own resolves correctly with the new instance-check logic.
-    ctx.self_object_index = Some(3);
-
-    let (func, _) = translate_code_entry(&bytecode, "test_fn", &ctx).expect("translation failed");
-    let ops = collect_ops(&func);
-
-    let has_set_field = ops
-        .iter()
-        .any(|op| matches!(op, Op::SetField { field, .. } if field == "myfield"));
-    let has_set_index = ops.iter().any(|op| matches!(op, Op::SetIndex { .. }));
-    assert!(
-        has_set_field,
-        "expected SetField for scalar 2D array write; ops: {ops:?}"
-    );
-    assert!(
-        !has_set_index,
-        "unexpected SetIndex for scalar 2D array write; ops: {ops:?}"
-    );
-}
-
 // -----------------------------------------------------------------------
 // argument[N] variable mapping — 2D array pattern (GMS1)
 // -----------------------------------------------------------------------
@@ -345,39 +315,19 @@ fn add_inst(type1: DataType) -> Instruction {
 // 2D array compound assignment — correct stack layout (value on top)
 // -----------------------------------------------------------------------
 
-/// Compound 2D array write: `myarray[5] += 10`
-///
-/// GML bytecode for compound assignment uses the Dup pattern:
-///   push dim2 (artifact), push dim1 (index), Dup, Push.v.v (read), arithmetic, Pop.v.v (write)
-///
-/// After the Dup+read+arithmetic, the stack is `[dim2, dim1, new_value]` with
-/// new_value on TOP — the OPPOSITE of simple assignment `[value, dim2, dim1]`.
-/// The `compound_2d_pending` flag, set by translate_push_variable, causes
-/// translate_pop to use the reversed pop order: value=top, dim1=next, dim2=bottom.
-///
-/// This test guards that:
-/// 1. A `SetIndex` (not `SetField`) is emitted — index was non-scalar.
-/// 2. The index passed to `SetIndex` is the ORIGINAL dim1 constant (5), not
-///    the Add result — confirming the new_value is stored, not used as index.
+/// Compound array write: `myarray[5] += 10`, as the compiler emits it: the operands
+/// are duplicated for the read, and the write is `pop.i.v`, which has the new value on
+/// top of the instance and the index (the reverse of a plain assignment).
 #[test]
 fn test_2d_array_compound_write_uses_correct_operands() {
-    // Bytecode sequence for `myarray[5] += 10`:
-    // offset  0: PushI.i16 3  (dim2 artifact, 1 unit)    → 4 bytes
-    // offset  4: PushI.i16 5  (dim1 = array index 5)     → 4 bytes
-    // offset  8: Dup.i16 1    (dup top 2 items: 2 units)  → 4 bytes
-    // offset 12: Push.v.v     (VARI read: pops dim1_copy+dim2_copy, pushes current) → 8 bytes
-    // offset 20: PushI.i16 10 (value to add)              → 4 bytes
-    // offset 24: Add.i16      (sum = current + 10)        → 4 bytes
-    // offset 28: Pop.v.v      (VARI write, compound)      → 8 bytes
-    // offset 36: Exit                                      → 4 bytes
     let instructions = vec![
-        pushi(-1),                    // dim2 = -1 (self scope; GMS1 1D self-array sentinel)
-        pushi(5),                     // dim1 = index
-        dup_inst(1, DataType::Int16), // dup top 2 Int16 items (2 * 1 unit each)
-        push_var(3, 0),               // 2D VARI read (ref_type=0, instance=3 ≥ 0)
-        pushi(10),                    // value to add
-        add_inst(DataType::Double),   // sum
-        pop_var(3, 0),                // 2D VARI write (same variable)
+        pushi(-1),                    // offset  0: instance (self)
+        pushi(5),                     // offset  4: index
+        dup_inst(1, DataType::Int32), // offset  8: two Int32 slots
+        push_var(0, 0),               // offset 12: read (array reference)
+        pushi(10),                    // offset 20
+        add_inst(DataType::Double),   // offset 24
+        compound_pop_var(0, 0),       // offset 28: write
         exit_inst(),
     ];
     let bytecode = encode(&instructions).expect("encode");
@@ -641,16 +591,11 @@ fn test_argument_2d_array_push_maps_to_param() {
 /// Reading a self-field (instance=-1, Own) produces `GetField(self, "hp")`.
 #[test]
 fn test_self_field_read_emits_get_field() {
-    let instructions = vec![
-        pushi(-1),      // dim2 = -1 (self scope)
-        pushi(-1),      // dim1 = -1 (scalar)
-        push_var(0, 0), // ref_type=0, instance=0 → 2D array
-        ret_inst(),
-    ];
+    let instructions = vec![push_var(-1, 0xA0), ret_inst()];
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<CodeRef, usize> = [(at(8), 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
     let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
@@ -693,11 +638,11 @@ fn test_self_field_read_emits_get_field() {
 /// Writing a self-field: `self.hp = 100` emits SetField(self, "hp", 100).
 #[test]
 fn test_self_field_write_emits_set_field() {
-    let instructions = vec![pushi(100), pushi(-1), pushi(-1), pop_var(0, 0), exit_inst()];
+    let instructions = vec![pushi(100), pop_var(-1, 0xA0), exit_inst()];
     let bytecode = encode(&instructions).expect("encode");
 
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<CodeRef, usize> = [(at(12), 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
     let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
@@ -1138,13 +1083,7 @@ fn test_unestablished_cmp_operand_pairs_are_errors() {
             (DataType::Int64, DataType::Int64),
             (DataType::Float, DataType::Float),
         ] {
-            let err = translate_expecting_error(vec![
-                pushi(1),
-                pushi(2),
-                cmp_inst(kind, t1, t2),
-                popz_any(),
-                exit_inst(),
-            ]);
+            let err = translate_expecting_error(binary_operands(t1, t2, cmp_inst(kind, t1, t2)));
             assert!(
                 err.contains(&format!(
                     "Cmp {kind:?} on {t1:?} and {t2:?} operands is not translated"
@@ -1588,8 +1527,12 @@ fn test_unestablished_conversions_are_errors() {
         (DataType::Bool, DataType::Bool),
         (DataType::String, DataType::Int64),
     ] {
-        let err =
-            translate_expecting_error(vec![pushi(1), conv_inst(from, to), popz_any(), exit_inst()]);
+        let mut code = match from {
+            DataType::Variable => push_unknown(),
+            _ => vec![pushi(1)],
+        };
+        code.extend([conv_inst(from, to), popz_any(), exit_inst()]);
+        let err = translate_expecting_error(code);
         assert!(
             err.contains(&format!("Conv {from:?} to {to:?} is not translated")),
             "{from:?}->{to:?}: {err}"
@@ -1597,29 +1540,22 @@ fn test_unestablished_conversions_are_errors() {
     }
 }
 
-/// Arithmetic on a Variable-typed operand has no translation.
+/// Arithmetic on a Variable of unknown type has no translation.
 #[test]
 fn test_variable_arithmetic_is_an_error() {
-    let err = translate_expecting_error(vec![
-        pushi(1),
-        pushi(2),
-        Instruction {
-            offset: 0,
-            opcode: Opcode::Add,
-            type1: DataType::Variable,
-            type2: DataType::Variable,
-            operand: Operand::None,
-        },
-        popz_any(),
-        exit_inst(),
-    ]);
+    let err = translate_expecting_error(binary_arith(
+        Opcode::Add,
+        DataType::Variable,
+        DataType::Variable,
+    ));
     assert!(err.contains("Variable-typed operand"), "{err}");
 }
 
+/// `opcode` on two operands: the number 1 or 2, or an unknown value for a Variable.
 fn binary_arith(opcode: Opcode, type1: DataType, type2: DataType) -> Vec<Instruction> {
-    vec![
-        pushi(1),
-        pushi(2),
+    binary_operands(
+        type1,
+        type2,
         Instruction {
             offset: 0,
             opcode,
@@ -1627,13 +1563,21 @@ fn binary_arith(opcode: Opcode, type1: DataType, type2: DataType) -> Vec<Instruc
             type2,
             operand: Operand::None,
         },
-        popz_any(),
-        exit_inst(),
-    ]
+    )
 }
 
-/// The callee is chosen from type1 alone, so an Int32 operand combined with a
-/// Variable operand is not translated.
+fn binary_operands(type1: DataType, type2: DataType, operation: Instruction) -> Vec<Instruction> {
+    let operand = |ty: DataType, value: i16| match ty {
+        DataType::Variable => push_unknown(),
+        _ => vec![pushi(value)],
+    };
+    let mut code = operand(type2, 1);
+    code.extend(operand(type1, 2));
+    code.extend([operation, popz_any(), exit_inst()]);
+    code
+}
+
+/// One operand of unknown type is enough to refuse the operation.
 #[test]
 fn test_mixed_int32_variable_arithmetic_is_an_error() {
     for (t1, t2) in [
@@ -1905,7 +1849,7 @@ fn test_argument_write_is_an_error() {
     // pushi at offset 0 (4 bytes); the Pop.v.v is at offset 4.
     let vari_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
-        vec![pushi(1), pop_var(-1, 0), exit_inst()],
+        vec![pushi(1), pop_var(-1, 0xA0), exit_inst()],
         1,
         &vars,
         &vari_ref_map,
@@ -1922,7 +1866,7 @@ fn test_argument_count_with_formal_parameters_is_an_error() {
     let vars: Vec<(String, i32)> = vec![("argument_count".into(), -1)];
     let vari_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
-        vec![push_var(-1, 0), popz_any(), exit_inst()],
+        vec![push_var(-1, 0xA0), popz_any(), exit_inst()],
         1,
         &vars,
         &vari_ref_map,
@@ -1938,7 +1882,7 @@ fn test_pointer_constant_is_an_error() {
     let vars: Vec<(String, i32)> = vec![("pointer_null".into(), -1)];
     let vari_ref_map: HashMap<CodeRef, usize> = [(at(0), 0)].into_iter().collect();
     let err = translate_tables_expecting_error(
-        vec![push_var(-1, 0), popz_any(), exit_inst()],
+        vec![push_var(-1, 0xA0), popz_any(), exit_inst()],
         0,
         &vars,
         &vari_ref_map,
@@ -1957,7 +1901,7 @@ fn test_single_precision_builtin_write_is_an_error() {
             let vars: Vec<(String, i32)> = vec![((*name).into(), instance as i32)];
             let vari_ref_map: HashMap<CodeRef, usize> = [(at(4), 0)].into_iter().collect();
             let err = translate_tables_expecting_error(
-                vec![pushi(1), pop_var(instance, 0), exit_inst()],
+                vec![pushi(1), pop_var(instance, 0xA0), exit_inst()],
                 0,
                 &vars,
                 &vari_ref_map,
@@ -2028,12 +1972,12 @@ fn test_runtime_single_precision_builtins_match_the_translator_list() {
 ///
 /// Bytecode layout:
 ///   offset  0: PushI 5                  -- with target
-///   offset  4: PushEnv -> 24
-///   offset  8: PushI -1, offset 12: PushI -1, offset 16: Push.v.v hp (self)
-///   offset 24: Popz
-///   offset 28: PopEnv -> 8
-///   offset 32: Exit
-/// (the body is instructions 8..28; PopEnv is at 28)
+///   offset  4: PushEnv -> 20
+///   offset  8: Push.v.v hp (self)
+///   offset 16: Popz
+///   offset 20: PopEnv -> 8
+///   offset 24: Exit
+/// (the body is instructions 8..20; PopEnv is at 20)
 #[test]
 fn test_with_body_self_field_read_uses_iteration_target() {
     let branch = |opcode, byte_offset| Instruction {
@@ -2045,17 +1989,15 @@ fn test_with_body_self_field_read_uses_iteration_target() {
     };
     let instructions = vec![
         pushi(5),
-        branch(Opcode::PushEnv, 24),
-        pushi(-1),
-        pushi(-1),
-        push_var(0, 0),
+        branch(Opcode::PushEnv, 16),
+        push_var(-1, 0xA0),
         popz_any(),
-        branch(Opcode::PopEnv, -20),
+        branch(Opcode::PopEnv, -12),
         exit_inst(),
     ];
     let bytecode = encode(&instructions).expect("encode");
     let vars: Vec<(String, i32)> = vec![("hp".into(), -1)];
-    let vari_ref_map: HashMap<CodeRef, usize> = [(at(16), 0)].into_iter().collect();
+    let vari_ref_map: HashMap<CodeRef, usize> = [(at(8), 0)].into_iter().collect();
     let fn_names: HashMap<u32, String> = HashMap::new();
     let func_ref_map: HashMap<CodeRef, usize> = HashMap::new();
     let obj_names: Vec<String> = vec![];
@@ -3319,8 +3261,8 @@ fn test_mixed_width_shift_is_refused() {
     }
 }
 
-/// An operand of type Variable keeps every operation refused (user decision,
-/// 2026-10-18), on every bytecode version.
+/// A Variable operand whose value has an unknown type keeps every operation refused
+/// (user decision, 2026-10-18), on every bytecode version.
 #[test]
 fn test_variable_operands_stay_refused_on_every_version() {
     for version in [15, 16, 17] {
@@ -3341,13 +3283,11 @@ fn test_variable_operands_stay_refused_on_every_version() {
         for kind in all_comparison_kinds() {
             let err = translate_expecting_error_for(
                 version,
-                vec![
-                    pushi(1),
-                    pushi(2),
+                binary_operands(
+                    DataType::Variable,
+                    DataType::Variable,
                     cmp_inst(kind, DataType::Variable, DataType::Variable),
-                    popz_any(),
-                    exit_inst(),
-                ],
+                ),
             );
             assert!(err.contains("Variable operand"), "{kind:?}: {err}");
         }
@@ -3357,15 +3297,9 @@ fn test_variable_operands_stay_refused_on_every_version() {
             DataType::String,
             DataType::Int64,
         ] {
-            let err = translate_expecting_error_for(
-                version,
-                vec![
-                    pushi(1),
-                    conv_inst(DataType::Variable, to),
-                    popz_any(),
-                    exit_inst(),
-                ],
-            );
+            let mut code = push_unknown();
+            code.extend([conv_inst(DataType::Variable, to), popz_any(), exit_inst()]);
+            let err = translate_expecting_error_for(version, code);
             assert!(err.contains("only known at run time"), "{to:?}: {err}");
         }
     }
@@ -3472,4 +3406,457 @@ fn test_c_library_conversions_are_shared_runtime_functions() {
         let f = &module.functions[module.runtime_registry[name]];
         assert_eq!(f.inline_hint, InlineHint::Always, "{name}");
     }
+}
+
+// -----------------------------------------------------------------------
+// Types known from a declaration or an operand
+// -----------------------------------------------------------------------
+
+/// What a test translation refers to: `variables[i]` is the variable of the instruction at
+/// `variable_uses[i].0`, `functions[i]` the function of the one at `function_uses[i]`.
+#[derive(Default)]
+struct Names<'a> {
+    variables: &'a [(&'a str, u32)],
+    functions: &'a [(&'a str, u32)],
+}
+
+/// A module with the whole builtin table, as a translated game has.
+static BUILTIN_MODULE: std::sync::LazyLock<Module> = std::sync::LazyLock::new(|| {
+    use reincarnate_core::ir::builder::ModuleBuilder;
+    let mut mb = ModuleBuilder::new("test_builtins");
+    let rt_type_id = mb.intern_type("GameRuntime");
+    let rt_ty = Type::Instance(rt_type_id, vec![]);
+    crate::register_gml_builtins(&mut mb, rt_type_id).unwrap();
+    crate::register_gml_syscall_intrinsics(mb.module_mut(), rt_ty.clone()).unwrap();
+    crate::register_gml_operator_builtins(mb.module_mut(), rt_ty).unwrap();
+    mb.build()
+});
+
+/// Translate `instructions` with the builtin table; `adjust` edits the context.
+fn translate_named(
+    names: Names,
+    instructions: Vec<Instruction>,
+    adjust: impl FnOnce(&mut TranslateCtx),
+) -> Result<
+    (
+        reincarnate_core::ir::func::Function,
+        Vec<reincarnate_core::ir::func::Function>,
+    ),
+    String,
+> {
+    let bytecode = encode(&instructions).expect("encode");
+    let variables: Vec<(String, i32)> = names
+        .variables
+        .iter()
+        .map(|&(name, _)| (name.to_string(), -1))
+        .collect();
+    let positions = |uses: &[(&str, u32)]| -> HashMap<CodeRef, usize> {
+        uses.iter()
+            .enumerate()
+            .map(|(i, &(_, offset))| (at(offset), i))
+            .collect()
+    };
+    let vari_ref_map = positions(names.variables);
+    let func_ref_map = positions(names.functions);
+    let function_names: HashMap<u32, String> = names
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, _))| (i as u32, name.to_string()))
+        .collect();
+    let object_names = vec!["Obj0".to_string(); 4];
+    let script_names = HashSet::new();
+    let declared: HashMap<FuncId, Type> = BUILTIN_MODULE
+        .runtime_registry
+        .values()
+        .map(|&id| (id, BUILTIN_MODULE.functions[id].sig.return_ty.clone()))
+        .collect();
+    let mut ctx = make_ctx(
+        true,
+        0,
+        &variables,
+        &vari_ref_map,
+        &func_ref_map,
+        &object_names,
+        &function_names,
+        &script_names,
+        &BUILTIN_MODULE.runtime_registry,
+    );
+    ctx.declared_returns = &declared;
+    ctx.type_vars = &BUILTIN_MODULE.type_vars;
+    adjust(&mut ctx);
+    translate_code_entry(&bytecode, "test_named", &ctx)
+}
+
+fn call_inst(argc: u16) -> Instruction {
+    Instruction {
+        offset: 0,
+        opcode: Opcode::Call,
+        type1: DataType::Int32,
+        type2: DataType::Double,
+        operand: Operand::Call {
+            function_id: 0,
+            argc,
+        },
+    }
+}
+
+/// The type of the value the function returns.
+fn returned_type(func: &reincarnate_core::ir::func::Function) -> Type {
+    let value = func
+        .blocks
+        .values()
+        .find_map(|block| match block.terminator {
+            Terminator::Return(Some(v)) => Some(v),
+            _ => None,
+        })
+        .expect("a returned value");
+    func.value_types[value].clone()
+}
+
+/// The names of the builtins `func` calls, with the types of the results.
+fn builtin_calls(func: &reincarnate_core::ir::func::Function) -> Vec<(&'static str, Type)> {
+    func.insts
+        .values()
+        .filter_map(|i| match &i.op {
+            Op::Call { func: f, .. } => Some((
+                BUILTIN_MODULE.functions[*f].name.as_str(),
+                i.result.map_or(Type::Void, |r| func.value_types[r].clone()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A call has the return type its callee declares. Where the declaration says only
+/// `Value` nothing is known, so the result is a type variable.
+#[test]
+fn test_call_result_has_the_declared_type() {
+    let result = |name, argc: u16| {
+        let mut code: Vec<Instruction> = (0..argc)
+            .flat_map(|_| [pushi(1), conv_inst(DataType::Int32, DataType::Variable)])
+            .collect();
+        let offset = u32::from(argc) * 8;
+        code.extend([call_inst(argc), ret_inst()]);
+        let names = Names {
+            functions: &[(name, offset)],
+            ..Names::default()
+        };
+        returned_type(&translate_named(names, code, |_| {}).expect(name).0)
+    };
+    assert_eq!(result("sqrt", 1), Type::Float(64));
+    assert_eq!(result("string", 1), Type::String);
+    assert_eq!(result("is_real", 1), Type::Bool);
+    assert_eq!(result("ds_list_create", 0), Type::Int(32));
+    assert!(matches!(
+        result("instance_create_depth", 4),
+        Type::InferVar(_)
+    ));
+}
+
+/// A call of a function that declares no result has none when the program drops it, and
+/// an unknown one when the program uses it (the runner gives a value in that case).
+#[test]
+fn test_void_call_has_a_result_only_when_it_is_used() {
+    let names = || Names {
+        functions: &[("game_end", 0)],
+        ..Names::default()
+    };
+    let (dropped, _) =
+        translate_named(names(), vec![call_inst(0), popz_any(), exit_inst()], |_| {}).unwrap();
+    assert_eq!(builtin_calls(&dropped), [("game_end", Type::Void)]);
+    let (used, _) = translate_named(names(), vec![call_inst(0), ret_inst()], |_| {}).unwrap();
+    assert!(matches!(returned_type(&used), Type::InferVar(_)));
+}
+
+/// A builtin instance variable of an object has its declared type; a variable of a struct
+/// with the same name, a variable the game defines and one with an unmeasured type do not.
+#[test]
+fn test_builtin_instance_variable_has_its_declared_type() {
+    let read = |name, self_is_object| {
+        let names = Names {
+            variables: &[(name, 0)],
+            ..Names::default()
+        };
+        let (func, _) = translate_named(names, vec![push_var(-1, 0xA0), ret_inst()], |ctx| {
+            ctx.self_is_object = self_is_object
+        })
+        .unwrap();
+        returned_type(&func)
+    };
+    assert_eq!(read("x", true), Type::Float(64));
+    assert_eq!(read("alarm", true), Type::Array(Box::new(Type::Float(64))));
+    assert!(matches!(read("x", false), Type::InferVar(_)));
+    assert!(matches!(read("hp", true), Type::InferVar(_)));
+    assert!(matches!(read("visible", true), Type::InferVar(_)));
+}
+
+/// `alarm[0]` of an object is a Real, so arithmetic on it translates.
+#[test]
+fn test_alarm_element_is_a_real() {
+    let names = Names {
+        variables: &[("alarm", 8)],
+        ..Names::default()
+    };
+    let code = vec![pushi(-1), pushi(0), push_var(0, 0), ret_inst()];
+    let (func, _) = translate_named(names, code, |ctx| ctx.self_is_object = true).unwrap();
+    assert_eq!(returned_type(&func), Type::Float(64));
+}
+
+/// The rules of a Variable operand whose kind is known, on every bytecode version
+/// (docs/gamemaker-runner-probes.md, "A value of a known kind in a Variable").
+#[test]
+fn test_variable_operands_of_a_known_kind_are_translated() {
+    let variable = |ty, value| vec![pushi(value), conv_inst(ty, DataType::Variable)];
+    let binary = |operand: Vec<Instruction>, opcode| {
+        let mut code = operand;
+        code.extend([
+            pushi(2),
+            Instruction {
+                offset: 0,
+                opcode,
+                type1: DataType::Int32,
+                type2: DataType::Variable,
+                operand: Operand::None,
+            },
+            popz_any(),
+            exit_inst(),
+        ]);
+        code
+    };
+    for version in [15, 16, 17] {
+        for (opcode, name) in [
+            (Opcode::Add, "add_f64"),
+            (Opcode::Sub, "sub_f64"),
+            (Opcode::Mul, "mul_f64"),
+            (Opcode::Div, "div_f64"),
+        ] {
+            // An Int32 in a Variable is computed as a Real: it does not wrap.
+            let func = translate_gml_for(version, binary(variable(DataType::Int32, 1), opcode));
+            let names: Vec<_> = named_calls(&func).into_iter().map(|c| c.0).collect();
+            assert_eq!(names, [name], "{version}");
+        }
+        // A Boolean in a Variable is the number 1 or 0.
+        let mut boolean = vec![pushi(1), conv_inst(DataType::Int32, DataType::Bool)];
+        boolean.push(conv_inst(DataType::Bool, DataType::Variable));
+        let func = translate_gml_for(version, binary(boolean, Opcode::Add));
+        let names: Vec<_> = named_calls(&func).into_iter().map(|c| c.0).collect();
+        assert!(names.ends_with(&["select", "add_f64"]), "{names:?}");
+    }
+}
+
+/// An Int64 in a Variable keeps its 64-bit arithmetic on the runners, which the Real the
+/// IR stores does not carry, so it stays refused.
+#[test]
+fn test_an_int64_in_a_variable_stays_refused() {
+    let err = translate_expecting_error(vec![
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Push,
+            type1: DataType::Int64,
+            type2: DataType::Double,
+            operand: Operand::Int64(1 << 60),
+        },
+        conv_inst(DataType::Int64, DataType::Variable),
+        pushi(1),
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Add,
+            type1: DataType::Int32,
+            type2: DataType::Variable,
+            operand: Operand::None,
+        },
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert!(err.contains("Variable-typed operand"), "{err}");
+}
+
+/// `Neg` of an Int32 wraps at 32 bits, `Neg` of a number in a Variable does not (results,
+/// `mixed.neg.i -2147483648i` and `mixed.neg.v -2147483648i`).
+#[test]
+fn test_neg_by_operand_type() {
+    let neg = |ty| Instruction {
+        offset: 0,
+        opcode: Opcode::Neg,
+        type1: ty,
+        type2: DataType::Double,
+        operand: Operand::None,
+    };
+    let int32 = Instruction {
+        opcode: Opcode::Push,
+        type1: DataType::Int32,
+        operand: Operand::Int32(i32::MIN),
+        ..pushi(0)
+    };
+    let func = translate_gml(vec![
+        int32.clone(),
+        neg(DataType::Int32),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "sub_i32");
+    let func = translate_gml(vec![
+        int32,
+        conv_inst(DataType::Int32, DataType::Variable),
+        neg(DataType::Variable),
+        popz_any(),
+        exit_inst(),
+    ]);
+    assert_eq!(named_calls(&func)[0].0, "neg_f64");
+}
+
+/// A shift of a Variable is computed at 64 bits by every runner (results, `shift.shl.v.v 1i
+/// 31i`), so it is not the 32-bit shift of an Int32, even when the operand is a known number.
+#[test]
+fn test_a_shift_of_a_variable_is_refused() {
+    for version in [15, 16, 17] {
+        for opcode in [Opcode::Shl, Opcode::Shr] {
+            for (t1, t2) in [
+                (DataType::Int32, DataType::Variable),
+                (DataType::Variable, DataType::Int32),
+                (DataType::Variable, DataType::Variable),
+            ] {
+                let err = translate_expecting_error_for(version, binary_arith(opcode, t1, t2));
+                assert!(err.contains("at 64 bits"), "{version} {opcode:?}: {err}");
+            }
+        }
+    }
+}
+
+/// A handle in a Variable stays refused: adding to one is an error on the bytecode 17
+/// runners (results `bc17-*.tsv`, `handle.ds_list_create add.d.v 0.5`).
+#[test]
+fn test_arithmetic_on_a_handle_stays_refused() {
+    let names = Names {
+        functions: &[("ds_list_create", 0)],
+        ..Names::default()
+    };
+    let code = vec![
+        call_inst(0),
+        pushi(1),
+        Instruction {
+            offset: 0,
+            opcode: Opcode::Add,
+            type1: DataType::Int32,
+            type2: DataType::Variable,
+            operand: Operand::None,
+        },
+        popz_any(),
+        exit_inst(),
+    ];
+    let err = translate_named(names, code, |_| {}).unwrap_err();
+    assert!(err.contains("Variable-typed operand"), "{err}");
+}
+
+// -----------------------------------------------------------------------
+// The stack-top marker (-9) and the order of a compound write
+// -----------------------------------------------------------------------
+
+/// `with (<call>)` in bytecode 17 is the target, `-9`, `pushenv`: the block runs for the
+/// target (results `bc17-*.tsv`, `instance.with`), not for self.
+#[test]
+fn test_with_on_a_marked_target_iterates_the_target() {
+    let branch = |opcode, byte_offset| Instruction {
+        offset: 0,
+        opcode,
+        type1: DataType::Double,
+        type2: DataType::Double,
+        operand: Operand::Branch(byte_offset),
+    };
+    let code = vec![
+        call_inst(0),                // 0
+        pushi(-9),                   // 8
+        branch(Opcode::PushEnv, 16), // 12, to 28
+        push_var(-1, 0xA0),          // 16
+        popz_any(),                  // 24
+        branch(Opcode::PopEnv, -12), // 28, to 16
+        exit_inst(),                 // 32
+    ];
+    let names = Names {
+        variables: &[("hp", 16)],
+        functions: &[("instance_create_depth", 0)],
+    };
+    let (func, closures) = translate_named(names, code, |_| {}).unwrap();
+    assert_eq!(closures.len(), 1, "the body is a closure, not inlined");
+    let target = func
+        .insts
+        .values()
+        .find_map(|i| match &i.op {
+            Op::Call { func: f, .. }
+                if BUILTIN_MODULE.functions[*f].name == "instance_create_depth" =>
+            {
+                i.result
+            }
+            _ => None,
+        })
+        .unwrap();
+    let iterated = func.insts.values().any(|i| match &i.op {
+        Op::Call { func: f, args } => {
+            BUILTIN_MODULE.functions[*f].name == "GameMaker.Instance.withInstances"
+                && args.contains(&target)
+        }
+        _ => false,
+    });
+    assert!(iterated, "{:?}", builtin_calls(&func));
+}
+
+/// `inst.hp += 5` leaves the new value above the instance and writes with `pop.i.v`
+/// (results, `instance.compound`: 37 becomes 42).
+#[test]
+fn test_compound_member_write_takes_the_value_from_the_top() {
+    let code = vec![
+        call_inst(0),                 // 0
+        pushi(-9),                    // 8
+        dup_inst(4, DataType::Int32), // 12
+        push_var(0, 0x80),            // 16
+        popz_any(),                   // 24
+        push_double(5.0),             // 28
+        compound_pop_var(0, 0x80),    // 40
+        exit_inst(),
+    ];
+    let names = Names {
+        variables: &[("hp", 16), ("hp", 40)],
+        functions: &[("instance_create_depth", 0)],
+    };
+    let (func, _) = translate_named(names, code, |_| {}).unwrap();
+    let args = func
+        .insts
+        .values()
+        .find_map(|i| match &i.op {
+            Op::Call { func: f, args }
+                if BUILTIN_MODULE.functions[*f].name == "GameMaker.Instance.setField" =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .expect("setField");
+    let created = func.insts.values().find_map(|i| match &i.op {
+        Op::Call { func: f, .. }
+            if BUILTIN_MODULE.functions[*f].name == "instance_create_depth" =>
+        {
+            i.result
+        }
+        _ => None,
+    });
+    assert_eq!(Some(args[1]), created, "the target is the instance");
+    assert_eq!(float_const_of(&func, args[3]), Some(5.0), "the value is 5");
+}
+
+/// An array reference to a global names the global, not a field of self.
+#[test]
+fn test_global_array_element_is_read_from_the_global() {
+    let names = Names {
+        variables: &[("scores", 8)],
+        ..Names::default()
+    };
+    let code = vec![pushi(-5), pushi(0), push_var(0, 0), ret_inst()];
+    let (func, _) = translate_named(names, code, |_| {}).unwrap();
+    assert!(builtin_calls(&func)
+        .iter()
+        .any(|(name, _)| *name == "GameMaker.Global.get"));
+    assert!(!collect_ops(&func)
+        .iter()
+        .any(|op| matches!(op, Op::GetField { .. })));
 }

@@ -55,6 +55,16 @@ pub enum CoreError {
         params: usize,
     },
 
+    #[error(
+        "module `{module}` is ill-typed in {} place(s); refusing to emit:\n  {}",
+        .refusals.len(),
+        .refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n  ")
+    )]
+    IllTyped {
+        module: String,
+        refusals: Vec<crate::typecheck::Refusal>,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

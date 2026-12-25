@@ -3,18 +3,18 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use datawin::bytecode::decode::Instruction;
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::{DataType, InstanceType};
-use datawin::chunks::code::CodeRef;
+use datawin::bytecode::types::DataType;
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::ty::Type;
 use reincarnate_core::ir::value::ValueId;
 
 use datawin::bytecode::decode::Operand;
+use datawin::BytecodeVersion;
 
-use super::{
-    is_2d_array_access, is_cross_obj_2d_read, is_next_stacktop_ref_access, is_stacktop_ref,
-};
+use super::operand_stack::{gml_slot_units, is_stack_top_marker, OperandStack, Slot};
+use super::with_body::InlinedWith;
+
 /// A `PopEnv` branch offset below this value is the exit sentinel (≈ -4194304)
 /// the compiler emits for `break`/`exit`/`return` inside a with-block, not a
 /// branch target.
@@ -158,440 +158,306 @@ pub(super) fn find_block_starts(
     starts
 }
 
+/// The operand stack a block is entered with: what is known of each slot
+/// without its value.
+pub(super) type EntryStack = Vec<Slot<()>>;
+
+/// The IR blocks of a set of instructions.
+pub(super) struct Blocks {
+    /// The IR block of each block start.
+    pub map: HashMap<usize, BlockId>,
+    /// The IR parameters of each block that has any: one per slot of its entry
+    /// stack that carries a value, bottom first.
+    pub params: HashMap<usize, Vec<ValueId>>,
+    /// The entry stack of each reachable block start.
+    pub entry_stacks: HashMap<usize, EntryStack>,
+}
+
+impl Blocks {
+    /// The arguments of a branch to `target` from code whose stack is `stack`:
+    /// the values of the slots `target` is entered with.
+    pub fn branch_args(&self, stack: &OperandStack<ValueId>, target: usize) -> Vec<ValueId> {
+        let depth = self.entry_stacks.get(&target).map_or(0, Vec::len);
+        stack
+            .slots()
+            .iter()
+            .take(depth)
+            .filter(|slot| !slot.stack_top_marker)
+            .map(|slot| slot.value)
+            .collect()
+    }
+
+    /// The operand stack at the start of the block at `offset`, holding its
+    /// parameters. A stack-top marker is not passed as a parameter: it is the
+    /// same constant on every path.
+    pub fn enter(&self, offset: usize, fb: &mut FunctionBuilder) -> OperandStack<ValueId> {
+        let mut params = self.params.get(&offset).into_iter().flatten().copied();
+        let slots = self
+            .entry_stacks
+            .get(&offset)
+            .into_iter()
+            .flatten()
+            .map(|slot| Slot {
+                value: if slot.stack_top_marker {
+                    fb.const_float(-9.0)
+                } else {
+                    params
+                        .next()
+                        .expect("setup_blocks makes a parameter for every slot with a value")
+                },
+                units: slot.units,
+                stack_top_marker: slot.stack_top_marker,
+            })
+            .collect();
+        OperandStack::from_slots(slots)
+    }
+}
+
 /// Create IR blocks for a set of instructions, skipping with-body offsets.
-///
-/// Returns `(block_map, block_params, block_entry_depths)`.
 ///
 /// - `entry_offset`: the bytecode offset that maps to the entry block (0 for
 ///   outer functions, the first body instruction's offset for inner closures).
-/// - With-body offsets (inside any PushEnv/PopEnv range in `with_ranges`) are
-///   excluded from block creation — they will be handled by separate closure
-///   functions and must not appear as dead blocks in the outer function's CFG.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+/// - The bodies of the with-blocks not in `inlined_withs` (the instructions of
+///   their range in `with_ranges`, PopEnv included) get no block — they are
+///   separate closure functions and must not appear as dead blocks in the outer
+///   function's CFG.
 pub(super) fn setup_blocks(
     fb: &mut FunctionBuilder,
     instructions: &[Instruction],
     with_ranges: &HashMap<usize, usize>,
-    self_with_indices: &HashSet<usize>,
+    inlined_withs: &HashMap<usize, InlinedWith>,
     entry_offset: usize,
-    function_names: &HashMap<u32, String>,
-    code_base: CodeRef,
-    func_ref_map: &HashMap<CodeRef, usize>,
-    all_with_indices: &HashSet<usize>,
-    classref_with_indices: &HashSet<usize>,
-) -> Result<
-    (
-        HashMap<usize, BlockId>,
-        HashMap<usize, Vec<ValueId>>,
-        HashMap<usize, usize>,
-    ),
-    String,
-> {
+    version: BytecodeVersion,
+) -> Result<Blocks, String> {
     let block_starts = find_block_starts(instructions, entry_offset);
-    let block_entry_depths = compute_block_stack_depths(
-        instructions,
-        &block_starts,
-        function_names,
-        code_base,
-        func_ref_map,
-        entry_offset,
-    )?;
+    let entry_stacks = compute_entry_stacks(instructions, &block_starts, version, entry_offset)?;
 
-    // Collect offsets that belong to with-body ranges (body + PopEnv).
-    // Blocks at these offsets are owned by extracted closures, not the outer function.
-    // Self-with ranges (target = -9) are excluded: their bodies are inlined into the
-    // outer CFG and must not be filtered out.
     let body_offsets: HashSet<usize> = with_ranges
         .iter()
-        .filter(|(&pi, _)| {
-            !self_with_indices.contains(&pi)
-                && !all_with_indices.contains(&pi)
-                && !classref_with_indices.contains(&pi)
-        })
+        .filter(|(pushenv_idx, _)| !inlined_withs.contains_key(pushenv_idx))
         .flat_map(|(&pi, &popi)| instructions[pi + 1..=popi].iter().map(|i| i.offset))
         .collect();
 
-    let mut block_map: HashMap<usize, BlockId> = HashMap::new();
-    let mut block_params: HashMap<usize, Vec<ValueId>> = HashMap::new();
-    block_map.insert(entry_offset, fb.entry_block());
+    let mut map: HashMap<usize, BlockId> = HashMap::new();
+    let mut params: HashMap<usize, Vec<ValueId>> = HashMap::new();
+    map.insert(entry_offset, fb.entry_block());
     for &off in &block_starts {
         if off != entry_offset && !body_offsets.contains(&off) {
             let block = fb.create_block();
-            block_map.insert(off, block);
-            let depth = block_entry_depths.get(&off).copied().unwrap_or(0);
-            if depth > 0 {
-                let types: Vec<Type> = (0..depth).map(|_| fb.fresh_var()).collect();
-                let params = fb.add_block_params(block, &types);
-                block_params.insert(off, params);
+            map.insert(off, block);
+            let types: Vec<Type> = entry_stacks
+                .get(&off)
+                .into_iter()
+                .flatten()
+                .filter(|slot| !slot.stack_top_marker)
+                .map(|_| fb.fresh_var())
+                .collect();
+            if !types.is_empty() {
+                params.insert(off, fb.add_block_params(block, &types));
             }
         }
     }
-    Ok((block_map, block_params, block_entry_depths))
+    Ok(Blocks {
+        map,
+        params,
+        entry_stacks,
+    })
 }
 
-/// Return the GML stack slot size of a DataType in 4-byte units.
-///
-/// The GML VM stack uses variable-width slots:
-///   - Int16, Int32, Boolean, String: 4 bytes (1 unit)
-///   - Double, Int64: 8 bytes (2 units)
-///   - Variable (RValue): 16 bytes (4 units)
-///
-/// This matters for `Dup(N)` which duplicates `(N+1) * sizeof(type1)` bytes,
-/// not `N+1` items.
-pub(super) fn gml_slot_units(dt: DataType) -> u8 {
-    match dt {
-        DataType::Variable => 4,
-        DataType::Double | DataType::Int64 => 2,
-        _ => 1, // Int16, Int32, Boolean, String
-    }
-}
-
-/// Record the operand stack depth on entry to the block at `offset`, as seen from
-/// one predecessor path. Two paths that disagree on the depth leave the block
-/// with no single set of block arguments, which is an error.
-fn record_depth(
-    depths: &mut HashMap<usize, usize>,
+/// Record the operand stack on entry to the block at `offset`, as seen from one
+/// predecessor path. Two paths that disagree leave the block with no single set
+/// of block arguments, which is an error.
+fn record_entry(
+    entries: &mut HashMap<usize, EntryStack>,
     offset: usize,
-    depth: usize,
+    stack: &OperandStack<()>,
 ) -> Result<(), String> {
-    match depths.entry(offset) {
-        Entry::Occupied(e) if *e.get() != depth => Err(format!(
-            "the operand stack depth on entry to the block at {offset:#x} is {} on one path and {depth} on another",
-            e.get()
+    match entries.entry(offset) {
+        Entry::Occupied(e) if e.get().len() != stack.slots().len() => Err(format!(
+            "the operand stack depth on entry to the block at {offset:#x} is {} on one path and {} on another",
+            e.get().len(),
+            stack.slots().len()
+        )),
+        Entry::Occupied(e) if e.get() != stack.slots() => Err(format!(
+            "the operand stack slots on entry to the block at {offset:#x} differ between two paths"
         )),
         Entry::Occupied(_) => Ok(()),
         Entry::Vacant(e) => {
-            e.insert(depth);
+            e.insert(stack.slots().to_vec());
             Ok(())
         }
     }
 }
 
-/// Pop `n` items from the width stack; popping more than it holds is an error.
-fn ws_pop(ws: &mut Vec<u8>, n: usize, inst: &Instruction) -> Result<(), String> {
-    if n > ws.len() {
-        return Err(format!(
-            "{:#x}: {:?} pops {n} operand stack items from a stack of depth {}",
-            inst.offset,
-            inst.opcode,
-            ws.len()
-        ));
-    }
-    ws.truncate(ws.len() - n);
-    Ok(())
-}
-
-/// Compute block entry depths using a width-aware stack simulation.
-///
-/// The GML VM stack uses variable-width slots (1/2/4 units per item depending
-/// on DataType). Most opcodes have fixed item-count effects, but `Dup(N)`
-/// duplicates `(N+1) * gml_slot_units(type1)` *bytes* — the actual number of
-/// items depends on the byte widths of items already on the stack. This
-/// function tracks a `Vec<u8>` of per-item slot widths so that Dup computes
-/// the same item count as the actual translator in `translate_stack_op`.
-pub(super) fn compute_block_stack_depths(
+/// Compute the operand stack every block is entered with, on the stack model the
+/// translator uses ([`OperandStack`]).
+pub(super) fn compute_entry_stacks(
     instructions: &[Instruction],
     block_starts: &BTreeSet<usize>,
-    function_names: &HashMap<u32, String>,
-    code_base: CodeRef,
-    func_ref_map: &HashMap<CodeRef, usize>,
+    version: BytecodeVersion,
     entry_offset: usize,
-) -> Result<HashMap<usize, usize>, String> {
-    let mut depths: HashMap<usize, usize> = HashMap::new();
-    depths.insert(entry_offset, 0);
+) -> Result<HashMap<usize, EntryStack>, String> {
+    let mut entries: HashMap<usize, EntryStack> = HashMap::new();
+    entries.insert(entry_offset, Vec::new());
 
-    // Width stack: each entry is the gml_slot_units of that stack item.
-    let mut ws: Vec<u8> = Vec::new();
+    let mut stack: OperandStack<()> = OperandStack::new();
     let mut terminated = false;
-    // Track pushac state: when pushac captures an array index, the
-    // subsequent popaf pops only 2 items (value + array) instead of 3.
-    let mut pushac_pending = false;
-    // Track @@Global@@ scope: Call @@Global@@ sets this; PushI -9
-    // sentinel is skipped unconditionally when this flag is set.
-    let mut global_scope_on_stack = false;
 
     for (i, inst) in instructions.iter().enumerate() {
         if block_starts.contains(&inst.offset) && i > 0 {
             if !terminated {
-                record_depth(&mut depths, inst.offset, ws.len())?;
+                record_entry(&mut entries, inst.offset, &stack)?;
             }
-            if let Some(&d) = depths.get(&inst.offset) {
-                // Reconstruct: block params are Variable-width (4 units each)
-                ws = vec![4u8; d];
-                terminated = false;
-                pushac_pending = false;
-                global_scope_on_stack = false;
-            } else {
-                // Unreachable block (no incoming edge recorded a depth).
-                ws.clear();
-                terminated = true;
-                pushac_pending = false;
-                global_scope_on_stack = false;
-            }
+            // A block no edge has reached yet has no entry stack: unreachable.
+            terminated = match entries.get(&inst.offset) {
+                Some(entry) => {
+                    stack = OperandStack::from_slots(entry.clone());
+                    false
+                }
+                None => true,
+            };
         }
-
         if terminated {
             continue;
         }
 
-        let rest = &instructions[i + 1..];
+        apply_stack_effect(&mut stack, inst, version)?;
 
-        // Apply stack effect with per-item width tracking.
-        // For branch/terminator instructions only pops are applied here;
-        // depths are recorded at targets below (pushes are always 0 for those).
-        match inst.opcode {
-            Opcode::PushI | Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn => {
-                if let datawin::bytecode::decode::Operand::Variable {
-                    var_ref, instance, ..
-                } = &inst.operand
-                {
-                    if matches!(
-                        InstanceType::from_i16(*instance),
-                        Some(InstanceType::Stacktop)
-                    ) || is_stacktop_ref(var_ref, *instance)
-                    {
-                        ws_pop(&mut ws, 1, inst)?; // pop instance
-                        ws.push(4); // push Variable-width result
-                    } else if is_2d_array_access(var_ref, *instance)
-                        || is_cross_obj_2d_read(var_ref, *instance, rest)
-                    {
-                        ws_pop(&mut ws, 2, inst)?; // pop dim1+dim2
-                        ws.push(4); // push Variable-width result
-                    } else {
-                        ws.push(4); // variable access → Variable (4 units)
-                    }
-                } else if matches!(inst.operand, Operand::Int16(-9))
-                    && i > 0
-                    && matches!(
-                        instructions[i - 1].opcode,
-                        Opcode::PushLoc
-                            | Opcode::PushGlb
-                            | Opcode::Push
-                            | Opcode::PushBltn
-                            | Opcode::PushI
-                            | Opcode::Call
-                            | Opcode::CallV
-                            | Opcode::Break
-                    )
-                    && (is_next_stacktop_ref_access(rest) || global_scope_on_stack)
-                {
-                    // PushI -9 sentinel — skipped (net zero).
-                    // Matches translation logic: skip when previous instruction is a
-                    // push/call/break AND next is a stacktop ref access or @@Global@@.
-                    global_scope_on_stack = false;
-                } else {
-                    ws.push(gml_slot_units(inst.type1));
+        // Record the stack at branch targets.
+        let record_target = |entries: &mut HashMap<usize, EntryStack>, offset: i32| {
+            let target = (inst.offset as i64 + i64::from(offset)) as usize;
+            record_entry(entries, target, &stack)
+        };
+        match (inst.opcode, &inst.operand) {
+            (Opcode::B, Operand::Branch(offset)) => {
+                record_target(&mut entries, *offset)?;
+                terminated = true;
+            }
+            (
+                Opcode::Bt | Opcode::Bf | Opcode::PushEnv | Opcode::PopEnv,
+                Operand::Branch(offset),
+            ) => {
+                if inst.opcode != Opcode::PopEnv || *offset >= POPENV_EXIT_SENTINEL_BELOW {
+                    record_target(&mut entries, *offset)?;
                 }
-            }
-
-            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem | Opcode::Mod => {
-                ws_pop(&mut ws, 2, inst)?;
-                ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
-            }
-
-            Opcode::Neg | Opcode::Not => {
-                ws_pop(&mut ws, 1, inst)?;
-                ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
-            }
-
-            Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr | Opcode::Cmp => {
-                ws_pop(&mut ws, 2, inst)?;
-                ws.push(gml_slot_units(inst.type1).max(gml_slot_units(inst.type2)));
-            }
-
-            Opcode::Conv => {
-                ws_pop(&mut ws, 1, inst)?;
-                ws.push(gml_slot_units(inst.type2));
-            }
-
-            Opcode::Dup => {
-                if let datawin::bytecode::decode::Operand::Dup(n) = inst.operand {
-                    let dup_extra = (n >> 8) & 0xFF;
-                    let dup_size = (n & 0xFF) as usize;
-                    if dup_extra == 0 {
-                        // Normal dup: duplicate (dup_size+1) * type_unit bytes.
-                        // Walk backwards by per-item widths to find actual item count,
-                        // matching the logic in translate_stack_op (ops.rs).
-                        let type_unit = gml_slot_units(inst.type1) as usize;
-                        let total_units = (dup_size + 1) * type_unit;
-
-                        let mut units_remaining = total_units;
-                        let mut item_count = 0;
-                        for &w in ws.iter().rev() {
-                            if units_remaining == 0 {
-                                break;
-                            }
-                            let item_units = w as usize;
-                            if item_units > units_remaining {
-                                item_count += 1;
-                                break;
-                            }
-                            units_remaining -= item_units;
-                            item_count += 1;
-                        }
-
-                        // Duplicate the widths of the top item_count items.
-                        let start = ws.len().saturating_sub(item_count);
-                        let duped: Vec<u8> = ws[start..].to_vec();
-                        ws.extend(duped);
-                    }
-                    // dup_extra != 0 → GMS2.3+ swap/no-op, no net stack change
-                }
-            }
-
-            Opcode::Popz => {
-                ws_pop(&mut ws, 1, inst)?;
-            }
-
-            Opcode::Pop => {
-                if let datawin::bytecode::decode::Operand::Variable {
-                    var_ref, instance, ..
-                } = &inst.operand
-                {
-                    if matches!(
-                        InstanceType::from_i16(*instance),
-                        Some(InstanceType::Stacktop)
-                    ) || is_stacktop_ref(var_ref, *instance)
-                    {
-                        ws_pop(&mut ws, 2, inst)?; // value + instance
-                    } else if is_2d_array_access(var_ref, *instance) {
-                        ws_pop(&mut ws, 3, inst)?; // value + 2D indices
-                    } else {
-                        ws_pop(&mut ws, 1, inst)?;
-                    }
-                } else {
-                    ws_pop(&mut ws, 1, inst)?;
-                }
-            }
-
-            Opcode::Call => {
-                if let Operand::Call { argc, .. } = inst.operand {
-                    ws_pop(&mut ws, argc as usize, inst)?;
-                    // Detect Call @@Global@@ (argc=0) to set global_scope_on_stack.
-                    // Use func_ref_map (CODE position → FUNC index) for resolution,
-                    // matching the translation path in translate_call_op.
-                    if argc == 0 {
-                        let name = func_ref_map
-                            .get(&crate::code_refs::code_ref_at(code_base, inst.offset))
-                            .and_then(|&idx| function_names.get(&(idx as u32)));
-                        if matches!(name, Some(n) if n == "@@Global@@") {
-                            global_scope_on_stack = true;
-                        }
-                    }
-                }
-                ws.push(4); // return value = Variable
-            }
-
-            Opcode::CallV => {
-                if let datawin::bytecode::decode::Operand::Call { argc, .. } = inst.operand {
-                    ws_pop(&mut ws, argc as usize + 2, inst)?;
-                } else {
-                    ws_pop(&mut ws, 2, inst)?;
-                }
-                ws.push(4); // return value = Variable
-            }
-
-            // Branch/terminator pops (pushes are always 0):
-            Opcode::Bt | Opcode::Bf => {
-                ws_pop(&mut ws, 1, inst)?;
-            }
-            Opcode::PushEnv => {
-                ws_pop(&mut ws, 1, inst)?;
-            }
-            Opcode::Ret => {
-                ws_pop(&mut ws, 1, inst)?;
-            }
-            Opcode::B | Opcode::Exit | Opcode::PopEnv => {}
-
-            Opcode::Break => {
-                if let datawin::bytecode::decode::Operand::Break { signal, .. } = inst.operand {
-                    match signal {
-                        0xFFFF => {} // chkindex
-                        0xFFFC => {
-                            // pushac — captures array index for upcoming popaf.
-                            ws_pop(&mut ws, 1, inst)?;
-                            pushac_pending = true;
-                        }
-                        0xFFFB => ws_pop(&mut ws, 1, inst)?, // setowner
-                        0xFFFE => {
-                            // pushaf
-                            ws_pop(&mut ws, 2, inst)?;
-                            ws.push(4);
-                        }
-                        0xFFFD => {
-                            // popaf — array element set.
-                            // If pushac captured the index, popaf pops 2 (value + array).
-                            // Otherwise (simple or compound write), popaf pops 3
-                            // (value + array + index).
-                            if pushac_pending {
-                                ws_pop(&mut ws, 2, inst)?;
-                                pushac_pending = false;
-                            } else {
-                                ws_pop(&mut ws, 3, inst)?;
-                            }
-                        }
-                        0xFFF6 => ws.push(1), // chknullish (bool)
-                        0xFFF5 => ws.push(4), // pushref
-                        0xFFFA => ws.push(1), // isstaticok (bool)
-                        0xFFF7..=0xFFF9 => {} // setstatic, savearef, restorearef
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // Record depths at branch targets.
-        match inst.opcode {
-            Opcode::B => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len())?;
+                if let Some(next) = instructions.get(i + 1) {
+                    record_entry(&mut entries, next.offset, &stack)?;
                 }
                 terminated = true;
             }
-            Opcode::Bt | Opcode::Bf => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len())?;
-                    if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len())?;
-                    }
-                }
-                terminated = true;
-            }
-            Opcode::PushEnv => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    record_depth(&mut depths, target, ws.len())?;
-                    if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len())?;
-                    }
-                }
-                terminated = true;
-            }
-            Opcode::PopEnv => {
-                if let datawin::bytecode::decode::Operand::Branch(offset) = inst.operand {
-                    let target = (inst.offset as i64 + offset as i64) as usize;
-                    if offset >= POPENV_EXIT_SENTINEL_BELOW {
-                        record_depth(&mut depths, target, ws.len())?;
-                    }
-                    if let Some(next) = instructions.get(i + 1) {
-                        record_depth(&mut depths, next.offset, ws.len())?;
-                    }
-                }
-                terminated = true;
-            }
-            Opcode::Ret | Opcode::Exit => {
-                terminated = true;
-            }
+            (Opcode::Ret | Opcode::Exit, _) => terminated = true,
             _ => {}
         }
     }
 
-    Ok(depths)
+    Ok(entries)
 }
 
-/// Build branch arguments from the current stack based on target block's entry depth.
-pub(super) fn get_branch_args(stack: &[ValueId], target_depth: usize) -> Vec<ValueId> {
-    stack.iter().take(target_depth).copied().collect()
+/// Apply the effect of one instruction to a stack without values.
+fn apply_stack_effect(
+    stack: &mut OperandStack<()>,
+    inst: &Instruction,
+    version: BytecodeVersion,
+) -> Result<(), String> {
+    // The result of a binary operation is as large as its larger operand type.
+    let result_units = gml_slot_units(inst.type1).max(gml_slot_units(inst.type2));
+    match inst.opcode {
+        Opcode::PushI | Opcode::Push | Opcode::PushLoc | Opcode::PushGlb | Opcode::PushBltn => {
+            if matches!(inst.operand, Operand::Variable { .. }) {
+                stack.pop_reference(inst)?;
+                stack.push_variable(());
+            } else {
+                stack.push_slot(Slot {
+                    value: (),
+                    units: gml_slot_units(inst.type1),
+                    stack_top_marker: is_stack_top_marker(inst, version),
+                });
+            }
+        }
+        Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Div
+        | Opcode::Rem
+        | Opcode::Mod
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Shl
+        | Opcode::Shr => {
+            stack.pop(inst)?;
+            stack.pop(inst)?;
+            stack.push((), result_units);
+        }
+        Opcode::Cmp => {
+            stack.pop(inst)?;
+            stack.pop(inst)?;
+            stack.push((), gml_slot_units(DataType::Bool));
+        }
+        // The second type of a unary instruction is not an operand type
+        // (Underanalyzer `UnaryNode`: the result has the operand's type).
+        Opcode::Neg | Opcode::Not => {
+            stack.pop(inst)?;
+            stack.push((), gml_slot_units(inst.type1));
+        }
+        Opcode::Conv => {
+            stack.pop(inst)?;
+            stack.push((), gml_slot_units(inst.type2));
+        }
+        Opcode::Dup => stack.dup(inst)?,
+        Opcode::Popz | Opcode::Bt | Opcode::Bf | Opcode::Ret => {
+            stack.pop(inst)?;
+        }
+        Opcode::PushEnv => {
+            stack.pop_instance(inst)?;
+        }
+        Opcode::Pop => {
+            stack.pop_store(inst)?;
+        }
+        Opcode::Call | Opcode::CallV => {
+            // `CallV` also takes the function and the instance it is called on.
+            let callee = if inst.opcode == Opcode::CallV { 2 } else { 0 };
+            let Operand::Call { argc, .. } = inst.operand else {
+                return Err(format!(
+                    "{:#x}: {:?} without a call operand",
+                    inst.offset, inst.opcode
+                ));
+            };
+            for _ in 0..usize::from(argc) + callee {
+                stack.pop(inst)?;
+            }
+            stack.push_variable(());
+        }
+        Opcode::B | Opcode::Exit | Opcode::PopEnv => {}
+        Opcode::Break => {
+            if let Operand::Break { signal, .. } = inst.operand {
+                match signal {
+                    // pushaf, pushac: array and index, then the element.
+                    0xFFFE | 0xFFFC => {
+                        stack.pop(inst)?;
+                        stack.pop(inst)?;
+                        stack.push_variable(());
+                    }
+                    // popaf: value, array and index.
+                    0xFFFD => {
+                        stack.pop(inst)?;
+                        stack.pop(inst)?;
+                        stack.pop(inst)?;
+                    }
+                    // setowner
+                    0xFFFB => {
+                        stack.pop(inst)?;
+                    }
+                    // chknullish, isstaticok: a Boolean.
+                    0xFFF6 | 0xFFFA => stack.push((), gml_slot_units(DataType::Bool)),
+                    // pushref
+                    0xFFF5 => stack.push_variable(()),
+                    // chkindex, setstatic, savearef, restorearef. An unknown signal is
+                    // an error of the translator.
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }

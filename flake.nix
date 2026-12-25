@@ -21,9 +21,6 @@
             rust-analyzer
             clippy
             rustfmt
-            # Fast linker for incremental builds
-            mold
-            clang
             # JS tooling for docs
             bun
             # Runtime for the parsers generated from the Kaitai Struct specs

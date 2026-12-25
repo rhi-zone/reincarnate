@@ -1,36 +1,29 @@
-use std::collections::HashMap;
-
 use datawin::bytecode::decode::{Instruction, Operand};
+use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::InstanceType;
 use reincarnate_core::ir::builder::FunctionBuilder;
+use reincarnate_core::ir::inst::Op;
 use reincarnate_core::ir::ty::Type;
 use reincarnate_core::ir::value::{Constant, ValueId};
 
 use super::{
     constants::{gml_builtin_constant, is_pointer_constant},
-    is_2d_array_access, is_cross_obj_2d_read, is_stacktop_ref, parse_argument_index, pop,
-    resolve_variable_name, TranslateCtx,
+    object_fields::declared_field_type,
+    operand_stack::{gml_slot_units, is_stack_top_marker, OperandStack, Slot},
+    parse_argument_index, resolve_variable_name, CodeUnit, TranslateCtx, Variables,
 };
 
 /// Coerce a compile-time constant to an `i64` integer value.
 ///
-/// GML integers stored as `Operand::Int32` were historically emitted as
-/// `Constant::Int`, but since we now emit them as `Constant::Float` (because
-/// GML has only one numeric type — `Real` — at the source level), instance
-/// sentinels such as `-9` (self) and `-1` (scalar) arrive as
-/// `Constant::Float(-9.0)` / `Constant::Float(-1.0)`.  This helper accepts
-/// both forms so that downstream pattern-matching is forward-compatible.
-fn const_as_i64(c: &Constant) -> Option<i64> {
+/// An integer operand is a `Constant::Float`: GML has one numeric type at the
+/// source level. An `Int64` operand is a `Constant::Int64`.
+pub(super) fn const_as_i64(c: &Constant) -> Option<i64> {
     match c {
         Constant::Int(n) => Some(i64::from(*n)),
         Constant::Int64(n) => Some(*n),
         Constant::Float(f) => {
             let i = *f as i64;
-            if i as f64 == *f {
-                Some(i)
-            } else {
-                None
-            }
+            (i as f64 == *f).then_some(i)
         }
         _ => None,
     }
@@ -57,47 +50,30 @@ fn const_instance_id(
     Ok(fb.const_int(id))
 }
 
-/// The name of the function a `Push` refers to, when the instruction's own
-/// address is an occurrence in the FUNC chunk's reference chain.
-fn function_reference_name<'a>(inst: &Instruction, ctx: &'a TranslateCtx) -> Option<&'a String> {
-    ctx.func_ref_map
-        .get(&ctx.code_ref(inst.offset))
-        .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
-}
-
 /// Whether the value pushed before `rest` is the constructor reference of an
 /// `@@NewGMLObject@@` call: only `Conv`s lie between the push and the call.
 fn feeds_new_gml_object(rest: &[Instruction], ctx: &TranslateCtx) -> bool {
     rest.iter()
-        .find(|i| i.opcode != datawin::bytecode::opcode::Opcode::Conv)
+        .find(|i| i.opcode != Opcode::Conv)
         .is_some_and(|next| {
-            next.opcode == datawin::bytecode::opcode::Opcode::Call
-                && ctx
-                    .func_ref_map
-                    .get(&ctx.code_ref(next.offset))
-                    .and_then(|&idx| ctx.function_names.get(&(idx as u32)))
-                    .is_some_and(|n| n == "@@NewGMLObject@@")
+            next.opcode == Opcode::Call && ctx.function_name_at(next) == Some("@@NewGMLObject@@")
         })
 }
 
 /// Translate a push instruction.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn translate_push(
-    inst: &Instruction,
-    rest: &[Instruction],
+    unit: &CodeUnit,
+    inst_idx: usize,
     fb: &mut FunctionBuilder,
-    stack: &mut Vec<ValueId>,
-    locals: &mut HashMap<String, ValueId>,
+    stack: &mut OperandStack<ValueId>,
+    vars: &mut Variables,
     ctx: &TranslateCtx,
-    compound_2d_pending: &mut bool,
-    global_arg_count: u16,
-    preceded_by_dup: bool,
-    rt_val: ValueId,
 ) -> Result<(), String> {
-    match &inst.operand {
-        Operand::Int16(v) => stack.push(fb.const_float(*v as f64)),
+    let inst = &unit.instructions[inst_idx];
+    let value = match &inst.operand {
+        Operand::Int16(v) => fb.const_float(*v as f64),
         Operand::Int32(v) => {
-            if let Some(name) = function_reference_name(inst, ctx) {
+            if let Some(name) = ctx.function_name_at(inst) {
                 // The operand bits of a function reference are not a number: the
                 // compiler overwrites them with the next link of the FUNC
                 // chunk's occurrence chain (UndertaleModTool `UndertaleCode.cs`
@@ -106,17 +82,17 @@ pub(super) fn translate_push(
                 // value for `name`; the only consumer translated is the
                 // constructor reference of `@@NewGMLObject@@`, which reads the
                 // function from the instruction's address and discards this value.
-                if !feeds_new_gml_object(rest, ctx) {
+                if !feeds_new_gml_object(&unit.instructions[inst_idx + 1..], ctx) {
                     return Err(format!(
                         "{:#x}: reference to function {name} used as a value is not translated (function values are not supported)",
                         inst.offset
                     ));
                 }
             }
-            stack.push(fb.const_float(*v as f64));
+            fb.const_float(*v as f64)
         }
-        Operand::Int64(v) => stack.push(fb.const_int64(*v)),
-        Operand::Double(v) => stack.push(fb.const_float(*v)),
+        Operand::Int64(v) => fb.const_int64(*v),
+        Operand::Double(v) => fb.const_float(*v),
         Operand::StringIndex(idx) => {
             let s = ctx.string_table.get(*idx as usize).ok_or_else(|| {
                 format!(
@@ -125,23 +101,12 @@ pub(super) fn translate_push(
                     ctx.string_table.len()
                 )
             })?;
-            stack.push(fb.const_string(s));
+            fb.const_string(s)
         }
-        Operand::Variable { var_ref, instance } => {
-            translate_push_variable(
-                inst,
-                rest,
-                fb,
-                stack,
-                locals,
-                ctx,
-                var_ref,
-                *instance,
-                compound_2d_pending,
-                global_arg_count,
-                preceded_by_dup,
-                rt_val,
-            )?;
+        Operand::Variable { .. } => {
+            let value = read_variable(unit, inst, fb, stack, vars, ctx)?;
+            stack.push_variable(value);
+            return Ok(());
         }
         _ => {
             return Err(format!(
@@ -149,360 +114,329 @@ pub(super) fn translate_push(
                 inst.offset, inst.operand
             ));
         }
-    }
+    };
+    stack.push_slot(Slot {
+        value,
+        units: gml_slot_units(inst.type1),
+        stack_top_marker: is_stack_top_marker(inst, ctx.bytecode_version),
+    });
     Ok(())
 }
 
-/// Translate a Push with Variable operand (load from variable).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn translate_push_variable(
+/// Whose variable an access names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// `self`, or a builtin variable (`InstanceType.Builtin`).
+    Own,
+    Local,
+    Global,
+    Other,
+    All,
+    /// The arguments of the function (`InstanceType.Argument`).
+    Argument,
+    /// The instances of an object, or a room instance, by id.
+    Object(i64),
+    /// An instance or a struct in a value.
+    Value(ValueId),
+}
+
+/// The scope an instance code names: the instance field of the instruction, or
+/// a constant instance operand on the stack.
+fn scope_of_code(
+    code: i64,
     inst: &Instruction,
-    rest: &[Instruction],
-    fb: &mut FunctionBuilder,
-    stack: &mut Vec<ValueId>,
-    locals: &mut HashMap<String, ValueId>,
+    vars: &Variables,
     ctx: &TranslateCtx,
-    var_ref: &datawin::bytecode::types::VariableRef,
-    instance: i16,
-    compound_2d_pending: &mut bool,
-    global_arg_count: u16,
-    preceded_by_dup: bool,
-    rt_val: ValueId,
-) -> Result<(), String> {
-    let var_name = resolve_variable_name(inst, ctx)?;
-
-    // Handle stacktop-via-ref_type (ref_type == 0x80 with instance >= 0).
-    // The target instance is on the stack (pushed before this instruction).
-    // In GMS2.3+, Push Int32(-9) followed by a stacktop variable access is
-    // the "self" pattern — resolve to the self parameter directly.
-    if is_stacktop_ref(var_ref, instance) {
-        let raw_target = pop(stack, inst)?;
-        // the self parameter, only when has_self.
-        let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
-        if self_param == Some(target) {
-            let ty = fb.fresh_var();
-            let val = fb.get_field(target, &var_name, ty);
-            stack.push(val);
-        } else if let Some(obj_idx) = fb.try_resolve_const(target).and_then(|c| const_as_i64(&c)) {
-            // Constant integer target = object index pushed before stacktop access.
-            // Resolve to getOn(objName, field) for clean class-based access.
-            if obj_idx >= 0 {
-                let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                    fb.const_string(name)
-                } else {
-                    const_instance_id(fb, obj_idx, inst)?
-                };
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            } else {
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named(
-                        "GameMaker.Instance.getField",
-                        &[rt_val, target, name_val],
-                        ty,
-                    )
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        } else {
-            let name_val = fb.const_string(&var_name);
-            let ty = fb.fresh_var();
-            let val = fb
-                .try_call_named(
-                    "GameMaker.Instance.getField",
-                    &[rt_val, target, name_val],
-                    ty,
-                )
-                .map_err(|e| e.to_string())?;
-            stack.push(val);
-        }
-        return Ok(());
-    }
-
-    // Handle cross-object 2D array READ (ref_type != 0, ref_type != 0x80,
-    // instance >= 0, and the next array-index signal is `pushaf`).
-    // E.g. `AceDoll.charSelect[selected]` where the result is then indexed
-    // at `[8]` via `pushaf`.  The GML VM pushes dim2 and dim1 before the
-    // VARI Push; we consume them here and include dim1 in the getOn call
-    // so the result is `charSelect[selected]` (a 1-D slice) ready for the
-    // outer pushaf to pick element [8].
-    // In a WRITE context (popaf follows) dim1 must remain on the stack for
-    // popaf to use as the array index, so we fall through to the normal
-    // cross-object dispatch below.
-    if is_cross_obj_2d_read(var_ref, instance, rest) {
-        let dim1 = pop(stack, inst)?; // first-dimension index (top of stack)
-        let _dim2 = pop(stack, inst)?; // orphan dim2 (not used for 1-D slice)
-        let is_scalar = fb.try_get_const(dim1).and_then(const_as_i64) == Some(-1);
-        let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
-            fb.const_string(name)
-        } else {
-            const_instance_id(fb, instance as i64, inst)?
-        };
-        let name_val = fb.const_string(&var_name);
-        let args: Vec<ValueId> = if is_scalar {
-            vec![rt_val, obj_id, name_val]
-        } else {
-            vec![rt_val, obj_id, name_val, dim1]
-        };
-        let ty = fb.fresh_var();
-        let val = fb
-            .try_call_named("GameMaker.Instance.getOn", &args, ty)
-            .map_err(|e| e.to_string())?;
-        stack.push(val);
-        return Ok(());
-    }
-
-    // Handle 2D array access (ref_type == 0 with non-negative instance).
-    // The instruction pops 2 indices from the stack (dim1, dim2).
-    if is_2d_array_access(var_ref, instance) {
-        // Stack layout: [dim2, dim1] with dim1 on top.
-        // dim1 is the first-dimension array index.
-        // dim2 encodes the scope (GMS1 two-argument array encoding):
-        //   dim2 == -1  → 1D access (no second dimension, scalar element)
-        //   dim2 >= 0   → cross-object access: dim2 is the OBJT index of the
-        //                 target object (e.g., obj_stats.advantages[0] pushes
-        //                 dim2=3 for Stats's OBJT index, then dim1=0)
-        //   dim2 >= 0 and is_scalar(dim1) → cross-object scalar field access
-        //               (analogous to obj.field with no array index)
+) -> Result<Scope, String> {
+    if code >= 0 {
+        // The GameMaker compiler sometimes uses the owning object's index (or a
+        // parent's index) as the instance type for self-references instead of -1
+        // (Own). Normalize here. (Unverified, TODO.md.)
         //
-        // Note: `instance` in the Push.v instruction is always 0 for this
-        // ref_type and is NOT the object type — dim2 carries the scope.
-        let dim1 = pop(stack, inst)?;
-        let dim2 = pop(stack, inst)?;
-        // A normal Dup immediately before this VARI-read signals a compound
-        // assignment pattern (e.g. `arr[i,j] += x`):
-        //   push dim2, push dim1, Dup, VARI-read (← here), arithmetic, VARI-write
-        // The Dup left original indices below the copies we just popped.
-        // The subsequent Pop must use reversed order: new_value=top, dim1, dim2.
-        // Only applies to ref_type==0 (self-context 2D arrays) — GMS2.3+ cross-object
-        // accesses (ref_type=0x10, 0x90, etc.) use Dup(swap)+popaf instead and must
-        // never set this flag.
-        if var_ref.ref_type == 0 && preceded_by_dup {
-            *compound_2d_pending = true;
-        }
-        if var_name == "argument" {
-            // argument[N] → function parameter (or captured argument in a with-body).
-            if let Some(idx) = fb.try_get_const(dim1).and_then(const_as_i64) {
-                let n = idx as usize;
-                if let Some(&slot) = locals.get(&format!("_argument{n}")) {
-                    // Inside a with-body: argument was captured as a local slot.
-                    let ty = fb.fresh_var();
-                    stack.push(fb.load(slot, ty));
-                } else {
-                    let param = ctx.argument_param(fb, n).ok_or_else(|| {
-                        format!(
-                            "{:#x}: read of argument[{n}], which the function does not declare",
-                            inst.offset
-                        )
-                    })?;
-                    stack.push(param);
-                }
+        // Exception: in a with-block, `self` is the iteration target, not the
+        // instance the event belongs to.
+        let own = usize::try_from(code).is_ok_and(|index| {
+            ctx.self_object_index == Some(index) || ctx.ancestor_indices.contains(&index)
+        });
+        return Ok(
+            if own && ctx.has_self && !ctx.is_with_body && vars.with_self.is_none() {
+                Scope::Own
             } else {
-                // Unknown index: the function has a rest param, so index into it:
-                // `argument[expr]` → `args[expr]`.
-                let &rest_id = locals.get("_args").ok_or_else(|| {
-                    format!(
-                        "{:#x}: argument[expr] in code that has no rest parameter (e.g. inside a with-body)",
-                        inst.offset
-                    )
-                })?;
-                let ty = fb.fresh_var();
-                let val = fb.get_index(rest_id, dim1, ty);
-                stack.push(val);
-            }
-        } else if var_ref.ref_type == 0 {
-            // In GMS1, dim2 encodes the scope for ref_type==0 array accesses:
-            //   dim2 < 0  → self-array access (dim2 == -1 for 1D arrays)
-            //   dim2 >= 0 → cross-object access; dim2 is the OBJT index of the
-            //               target object
-            let dim2_scope = fb.try_get_const(dim2).cloned();
-            let is_self_scope = dim2_scope
-                .as_ref()
-                .and_then(const_as_i64)
-                .is_some_and(|n| n < 0);
-            let is_scalar = fb.try_get_const(dim1).and_then(const_as_i64) == Some(-1);
-            if is_self_scope {
-                // Self-array read: check locals first (GML resolves locals
-                // before instance fields).
-                if let Some(&slot) = locals.get(&var_name) {
-                    if is_scalar {
-                        let ty = fb.fresh_var();
-                        stack.push(fb.load(slot, ty));
-                    } else {
-                        let ty = fb.fresh_var();
-                        let arr = fb.load(slot, ty);
-                        let ty = fb.fresh_var();
-                        let indexed = fb.get_index(arr, dim1, ty);
-                        stack.push(indexed);
-                    }
-                } else if ctx.has_self {
-                    let self_param = ctx.self_param(fb);
-                    if is_scalar {
-                        let ty = fb.fresh_var();
-                        let field_val = fb.get_field(self_param, &var_name, ty);
-                        stack.push(field_val);
-                    } else {
-                        let ty = fb.fresh_var();
-                        let field_val = fb.get_field(self_param, &var_name, ty);
-                        let ty = fb.fresh_var();
-                        let indexed = fb.get_index(field_val, dim1, ty);
-                        stack.push(indexed);
-                    }
-                } else {
-                    return Err(format!(
-                        "{:#x}: read of self.{var_name} in code that has no self",
-                        inst.offset
-                    ));
-                }
-            } else if let Some(obj_idx) = dim2_scope.as_ref().and_then(const_as_i64) {
-                // Cross-object: dim2 is the OBJT index of the target object.
-                let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                    fb.const_string(name)
-                } else {
-                    const_instance_id(fb, obj_idx, inst)?
-                };
-                let name_val = fb.const_string(&var_name);
-                let args: Vec<ValueId> = if is_scalar {
-                    vec![rt_val, obj_id, name_val]
-                } else {
-                    vec![rt_val, obj_id, name_val, dim1]
-                };
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Instance.getOn", &args, ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            } else {
-                // Unknown dim2: emit a runtime getOn with the dim2 value as the object.
-                let name_val = fb.const_string(&var_name);
-                let args: Vec<ValueId> = if is_scalar {
-                    vec![rt_val, dim2, name_val]
-                } else {
-                    vec![rt_val, dim2, name_val, dim1]
-                };
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Instance.getOn", &args, ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        } else {
-            // Cross-object indexed access (ref_type != 0, or script context):
-            // the instance field identifies the actual target object.
-            // E.g. `AceDoll.charSelect[selected]` uses ref_type=0x10 with
-            // instance=AceDoll and dim1=selected pushed on the stack.
-            let is_scalar = fb.try_get_const(dim1).and_then(const_as_i64) == Some(-1);
-            let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
-                fb.const_string(name)
-            } else {
-                const_instance_id(fb, instance as i64, inst)?
-            };
-            let name_val = fb.const_string(&var_name);
-            let args: Vec<ValueId> = if is_scalar {
-                vec![rt_val, obj_id, name_val]
-            } else {
-                vec![rt_val, obj_id, name_val, dim1]
-            };
-            let ty = fb.fresh_var();
-            let val = fb
-                .try_call_named("GameMaker.Instance.getOn", &args, ty)
-                .map_err(|e| e.to_string())?;
-            stack.push(val);
-        }
-        return Ok(());
+                Scope::Object(code)
+            },
+        );
     }
-
-    // The GameMaker compiler sometimes uses the owning object's index (or a
-    // parent's index) as the instance type for self-references instead of -1
-    // (Own). Normalize here.
-    //
-    // Exception: inside a with-body closure, the self parameter is the iteration target
-    // (_self), NOT the outer object. A cross-object access to the outer object
-    // (instance == outer_obj_idx) must NOT be normalized to Own here — it
-    // belongs to the outer instance and should go through the setOn/getOn path.
-    let instance = if instance >= 0
-        && ctx.has_self
-        && !ctx.is_with_body
-        && (ctx.self_object_index == Some(instance as usize)
-            || ctx.ancestor_indices.contains(&(instance as usize)))
-    {
-        -1 // Treat as Own (self)
-    } else {
-        instance
+    let instance_type = i16::try_from(code).ok().and_then(InstanceType::from_i16);
+    let refusal = |what: &str| {
+        Err(format!(
+            "{:#x}: {:?} of a variable of {what} is not translated",
+            inst.offset, inst.opcode
+        ))
     };
+    match instance_type {
+        Some(InstanceType::Own | InstanceType::Builtin) => Ok(Scope::Own),
+        Some(InstanceType::Other) => Ok(Scope::Other),
+        Some(InstanceType::All) => Ok(Scope::All),
+        Some(InstanceType::Global) => Ok(Scope::Global),
+        Some(InstanceType::Local) => Ok(Scope::Local),
+        Some(InstanceType::Arg) => Ok(Scope::Argument),
+        // The runner raises an error for an instance that does not exist, which the
+        // IR cannot express.
+        Some(InstanceType::Noone) => refusal("noone (-4)"),
+        // A static belongs to the function, not to `self`; the IR has no storage
+        // for it.
+        Some(InstanceType::Static) => refusal("a function's statics (instance type -16)"),
+        _ => refusal(&format!("instance type {code}")),
+    }
+}
 
-    // `argument_count` is the number of arguments passed to the current script
-    // call. A script that reads it takes a rest parameter (stored as "_args" in
-    // locals), so it is `args.length`.
-    if var_name == "argument_count"
-        && matches!(
-            InstanceType::from_i16(instance),
-            Some(
-                InstanceType::Own
-                    | InstanceType::Builtin
-                    | InstanceType::Global
-                    | InstanceType::Static
-            )
+/// The operands of a variable reference, resolved.
+struct Reference {
+    name: String,
+    scope: Scope,
+    index: Option<ValueId>,
+}
+
+fn resolve_reference(
+    inst: &Instruction,
+    operands: super::operand_stack::ReferenceOperands<ValueId>,
+    fb: &mut FunctionBuilder,
+    vars: &Variables,
+    ctx: &TranslateCtx,
+) -> Result<Reference, String> {
+    let Operand::Variable { instance, .. } = inst.operand else {
+        return Err(format!(
+            "{:#x}: {:?} has no variable operand",
+            inst.offset, inst.opcode
+        ));
+    };
+    let scope = match operands.instance {
+        None => scope_of_code(i64::from(instance), inst, vars, ctx)?,
+        Some(target) => match fb.try_resolve_const(target).and_then(|c| const_as_i64(&c)) {
+            Some(code) => scope_of_code(code, inst, vars, ctx)?,
+            None => scope_of_value(target, fb, vars, ctx),
+        },
+    };
+    Ok(Reference {
+        name: resolve_variable_name(inst, ctx)?,
+        scope,
+        index: operands.index,
+    })
+}
+
+/// The scope of an instance held in a value: `self`, `other` and `global` when
+/// the value is one of them (`@@This@@`, `@@Other@@`, `@@Global@@`).
+fn scope_of_value(
+    target: ValueId,
+    fb: &FunctionBuilder,
+    vars: &Variables,
+    ctx: &TranslateCtx,
+) -> Scope {
+    let loaded_from = match fb.defining_op(target) {
+        Some(Op::Load(slot)) => Some(*slot),
+        Some(Op::Call { func, .. }) if ctx.registry.get("@@Global@@") == Some(func) => {
+            return Scope::Global;
+        }
+        _ => None,
+    };
+    let is_self = match vars.with_self {
+        Some(slot) => loaded_from == Some(slot),
+        None => ctx.has_self && ctx.self_param(fb) == target,
+    };
+    let is_other = match vars.with_other {
+        Some((slot, _)) => loaded_from == Some(slot),
+        None => ctx.has_other && ctx.other_param(fb) == target,
+    };
+    if is_self {
+        Scope::Own
+    } else if is_other {
+        Scope::Other
+    } else {
+        Scope::Value(target)
+    }
+}
+
+/// The type of a variable read: the declared type of a builtin instance variable
+/// when the receiver is an object instance, otherwise untyped (the source does
+/// not declare the type of a variable).
+fn variable_type(fb: &mut FunctionBuilder, name: &str, receiver_is_object: bool) -> Type {
+    receiver_is_object
+        .then(|| declared_field_type(name))
+        .flatten()
+        .unwrap_or_else(|| fb.fresh_var())
+}
+
+/// The type of an element of an array of type `array`.
+pub(super) fn element_type(fb: &mut FunctionBuilder, array: &Type) -> Type {
+    match array {
+        Type::Array(element) => (**element).clone(),
+        _ => fb.fresh_var(),
+    }
+}
+
+/// `array[index]`.
+pub(super) fn read_element(fb: &mut FunctionBuilder, array: ValueId, index: ValueId) -> ValueId {
+    let array_ty = fb.value_type(array);
+    let ty = element_type(fb, &array_ty);
+    fb.get_index(array, index, ty)
+}
+
+/// The operand that names an object or a room instance for `getOn` and `setOn`.
+fn object_operand(
+    fb: &mut FunctionBuilder,
+    id: i64,
+    inst: &Instruction,
+    ctx: &TranslateCtx,
+) -> Result<ValueId, String> {
+    match usize::try_from(id).ok().and_then(|i| ctx.obj_names.get(i)) {
+        Some(name) => Ok(fb.const_string(name)),
+        None => const_instance_id(fb, id, inst),
+    }
+}
+
+/// The value of argument `n`: the copy a with-body closure captured, or the
+/// formal parameter.
+fn read_argument(
+    inst: &Instruction,
+    n: usize,
+    fb: &mut FunctionBuilder,
+    vars: &Variables,
+    ctx: &TranslateCtx,
+) -> Result<ValueId, String> {
+    if let Some(&slot) = vars.locals.get(&format!("_argument{n}")) {
+        return Ok(super::load_slot(fb, slot));
+    }
+    ctx.argument_param(fb, n).ok_or_else(|| {
+        format!(
+            "{:#x}: read of argument{n}, which the function does not declare",
+            inst.offset
         )
-    {
-        let &rest_id = locals.get("_args").ok_or_else(|| {
+    })
+}
+
+/// The slot of local `name`, created when the code has no declaration of it.
+fn local_slot(fb: &mut FunctionBuilder, vars: &mut Variables, name: &str) -> ValueId {
+    if let Some(&slot) = vars.locals.get(name) {
+        return slot;
+    }
+    let ty = fb.fresh_var();
+    let slot = fb.alloc(ty);
+    fb.name_value(slot, name.to_string());
+    vars.locals.insert(name.to_string(), slot);
+    slot
+}
+
+/// Read a value through one of the runtime's variable getters.
+fn call_getter(
+    fb: &mut FunctionBuilder,
+    getter: &str,
+    args: &[ValueId],
+    ty: Type,
+) -> Result<ValueId, String> {
+    fb.try_call_named(getter, args, ty)
+        .map_err(|e| e.to_string())
+}
+
+/// The function argument a reference in `scope` names, if it names one:
+/// `argumentN`.
+fn argument_index(name: &str, scope: Scope, unit: &CodeUnit, vars: &Variables) -> Option<usize> {
+    let n = parse_argument_index(name)?;
+    match scope {
+        Scope::Own | Scope::Argument => Some(n),
+        // `global.argumentN` is the argument when the scan of the whole function
+        // found it to be: see `ImplicitArgScan::global_arg_count`.
+        Scope::Global
+            if unit.global_arg_count > 0 || vars.locals.contains_key(&format!("_argument{n}")) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+/// Translate a Push with Variable operand (load from variable).
+fn read_variable(
+    unit: &CodeUnit,
+    inst: &Instruction,
+    fb: &mut FunctionBuilder,
+    stack: &mut OperandStack<ValueId>,
+    vars: &mut Variables,
+    ctx: &TranslateCtx,
+) -> Result<ValueId, String> {
+    let operands = stack.pop_reference(inst)?;
+    let Reference { name, scope, index } = resolve_reference(inst, operands, fb, vars, ctx)?;
+
+    let rest_parameter = |what: &str| {
+        vars.locals.get("_args").copied().ok_or_else(|| {
             format!(
-                "{:#x}: argument_count is read in code that has no rest parameter (e.g. inside a with-body)",
+                "{:#x}: {what} in code that has no rest parameter (e.g. inside a with-body)",
                 inst.offset
             )
-        })?;
-        let ty = fb.fresh_var();
-        let val = fb.get_field(rest_id, "length", ty);
-        stack.push(val);
-        return Ok(());
+        })
+    };
+    if let (Some(index), "argument") = (index, name.as_str()) {
+        // `argument[N]` is the parameter; `argument[expr]` indexes the rest
+        // parameter the function has.
+        return match fb.try_resolve_const(index).and_then(|c| const_as_i64(&c)) {
+            Some(n) => {
+                let n = usize::try_from(n)
+                    .map_err(|_| format!("{:#x}: negative argument index {n}", inst.offset))?;
+                read_argument(inst, n, fb, vars, ctx)
+            }
+            None => {
+                let rest = rest_parameter("argument[expr]")?;
+                Ok(read_element(fb, rest, index))
+            }
+        };
+    }
+    if name == "argument_count"
+        && matches!(scope, Scope::Own | Scope::Global | Scope::Argument)
+        && index.is_none()
+    {
+        // The number of arguments passed to the current script call. A script that
+        // reads it takes a rest parameter.
+        let rest = rest_parameter("argument_count is read")?;
+        return Ok(fb.get_field(rest, "length", Type::Float(64)));
     }
 
-    match InstanceType::from_i16(instance) {
-        Some(InstanceType::Local) => {
-            // Local variable: load from alloc slot.
-            if let Some(&slot) = locals.get(&var_name) {
-                let ty = fb.fresh_var();
-                let val = fb.load(slot, ty);
-                stack.push(val);
-            } else {
-                // Fallback: create an on-the-fly alloc and register it for reuse.
-                let ty = fb.fresh_var();
-                let slot = fb.alloc(ty);
-                fb.name_value(slot, var_name.clone());
-                locals.insert(var_name, slot);
-                let ty = fb.fresh_var();
-                let val = fb.load(slot, ty);
-                stack.push(val);
-            }
-        }
-        Some(InstanceType::Own) | Some(InstanceType::Builtin) => {
-            if let Some(arg_idx) = parse_argument_index(&var_name) {
-                // Implicit argument variable → function parameter (or captured slot).
-                if let Some(&slot) = locals.get(&format!("_argument{arg_idx}")) {
-                    let ty = fb.fresh_var();
-                    stack.push(fb.load(slot, ty));
-                } else {
-                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
-                        format!(
-                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
-                            inst.offset
-                        )
-                    })?;
-                    stack.push(param);
+    let base = if let Some(n) = argument_index(&name, scope, unit, vars) {
+        read_argument(inst, n, fb, vars, ctx)?
+    } else {
+        // The runtime's `getOn` takes the index itself.
+        let on_object = |fb: &mut FunctionBuilder, target: ValueId, is_object: bool| {
+            let name_val = fb.const_string(&name);
+            let ty = variable_type(fb, &name, is_object);
+            match index {
+                Some(index) => {
+                    let ty = element_type(fb, &ty);
+                    call_getter(
+                        fb,
+                        "GameMaker.Instance.getOn",
+                        &[unit.rt_val, target, name_val, index],
+                        ty,
+                    )
                 }
-            } else if is_pointer_constant(&var_name) {
+                None => call_getter(
+                    fb,
+                    "GameMaker.Instance.getOn",
+                    &[unit.rt_val, target, name_val],
+                    ty,
+                ),
+            }
+        };
+        match scope {
+            Scope::Local => {
+                let slot = local_slot(fb, vars, &name);
+                super::load_slot(fb, slot)
+            }
+            Scope::Own if is_pointer_constant(&name) => {
                 return Err(format!(
-                    "{:#x}: the pointer constant {var_name} is not translated (the IR has no pointer type)",
+                    "{:#x}: the pointer constant {name} is not translated (the IR has no pointer type)",
                     inst.offset
                 ));
-            } else if let Some(constant) = gml_builtin_constant(&var_name) {
-                let val = match constant {
+            }
+            Scope::Own => match gml_builtin_constant(&name) {
+                Some(constant) => match constant {
                     Constant::Null => fb.const_null(),
                     Constant::Bool(b) => fb.const_bool(b),
                     Constant::Int(n) => fb.const_int(n),
@@ -510,232 +444,102 @@ pub(super) fn translate_push_variable(
                     Constant::UInt(n) => fb.const_uint(n),
                     Constant::Float(f) => fb.const_float(f),
                     Constant::String(s) => fb.const_string(s),
-                };
-                stack.push(val);
-            } else if ctx.has_self {
-                let self_val = if let Some(&slot) = locals.get("__with_self__") {
-                    let ty = fb.fresh_var();
-                    fb.load(slot, ty)
-                } else {
-                    ctx.self_param(fb)
-                };
-                let ty = fb.fresh_var();
-                let val = fb.get_field(self_val, &var_name, ty);
-                stack.push(val);
-            } else {
-                // Script context without self: variable is a global.
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        }
-        Some(InstanceType::Global) => {
-            // GMS2.3+: global.argumentN references are really this function's
-            // formal parameters — the VM copies stack args into globals before
-            // entry.  Rewrite to use the formal param directly.
-            if global_arg_count > 0 {
-                if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
-                        format!(
-                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
+                },
+                None => match vars.self_value(fb, ctx) {
+                    Some(self_val) => {
+                        let ty = variable_type(fb, &name, vars.self_is_object(ctx));
+                        fb.get_field(self_val, &name, ty)
+                    }
+                    None if index.is_some() => {
+                        return Err(format!(
+                            "{:#x}: read of self.{name} in code that has no self",
                             inst.offset
-                        )
-                    })?;
-                    stack.push(param);
-                    return Ok(());
-                }
-            }
-            let name_val = fb.const_string(&var_name);
-            let ty = fb.fresh_var();
-            let val = fb
-                .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
-                .map_err(|e| e.to_string())?;
-            stack.push(val);
-        }
-        Some(InstanceType::Other) => {
-            if ctx.has_other {
-                let other_param = ctx.other_param(fb);
-                let ty = fb.fresh_var();
-                let val = fb.get_field(other_param, &var_name, ty);
-                stack.push(val);
-            } else if let Some(&slot) = locals.get("__with_other__") {
-                let obj_ty = fb.fresh_var();
-                let other_val = fb.load(slot, obj_ty);
-                let ty = fb.fresh_var();
-                let val = fb.get_field(other_val, &var_name, ty);
-                stack.push(val);
-            } else {
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Instance.getOther", &[rt_val, name_val], ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        }
-        Some(InstanceType::All) => {
-            let name_val = fb.const_string(&var_name);
-            let ty = fb.fresh_var();
-            let val = fb
-                .try_call_named("GameMaker.Instance.getAll", &[rt_val, name_val], ty)
-                .map_err(|e| e.to_string())?;
-            stack.push(val);
-        }
-        Some(InstanceType::Stacktop) => {
-            let raw_target = pop(stack, inst)?;
-            // In GMS2.3+ struct methods, `Push Int32(-9)` followed by a Stacktop
-            // variable access is the "push current struct self" pattern.
-            // Resolve to self parameter instead of emitting the literal -9.
-            // the self parameter, only when has_self.
-            let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
-            if var_name == "argument" {
-                // argument[N] → function parameter access
-                if let Some(idx) = fb.try_get_const(target).and_then(const_as_i64) {
-                    let param = ctx.argument_param(fb, idx as usize).ok_or_else(|| {
-                        format!(
-                            "{:#x}: read of argument[{idx}], which the function does not declare",
-                            inst.offset
-                        )
-                    })?;
-                    stack.push(param);
-                } else if let Some(&rest_id) = locals.get("_args") {
-                    // Unknown index with rest param — `argument[expr]` → `args[expr]`.
-                    let ty = fb.fresh_var();
-                    let val = fb.get_index(rest_id, target, ty);
-                    stack.push(val);
-                } else {
-                    return Err(format!(
-                        "{:#x}: argument[expr] in code that has no rest parameter (e.g. inside a with-body)",
-                        inst.offset
-                    ));
-                }
-            } else if self_param == Some(target) {
-                // Self-field read in struct method — use get_field for clean output.
-                let ty = fb.fresh_var();
-                let val = fb.get_field(target, &var_name, ty);
-                stack.push(val);
-            } else if let Some(obj_idx) =
-                fb.try_resolve_const(target).and_then(|c| const_as_i64(&c))
-            {
-                if obj_idx >= 0 {
-                    let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                        fb.const_string(name)
-                    } else {
-                        const_instance_id(fb, obj_idx, inst)?
-                    };
-                    let name_val = fb.const_string(&var_name);
-                    let ty = fb.fresh_var();
-                    let val = fb
-                        .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
-                        .map_err(|e| e.to_string())?;
-                    stack.push(val);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    let ty = fb.fresh_var();
-                    let val = fb
-                        .try_call_named(
-                            "GameMaker.Instance.getField",
-                            &[rt_val, target, name_val],
-                            ty,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    stack.push(val);
-                }
-            } else {
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named(
-                        "GameMaker.Instance.getField",
-                        &[rt_val, target, name_val],
-                        ty,
-                    )
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        }
-        Some(InstanceType::Arg) => {
-            // Argument variable: map to function parameter (or captured slot).
-            // variable_id is reference-chain data, not the argument index —
-            // resolve the VARI entry through the chain and extract the actual
-            // index from its name ("argument3" → 3).
-            if let Some(arg_idx) = parse_argument_index(&var_name) {
-                if let Some(&slot) = locals.get(&format!("_argument{arg_idx}")) {
-                    let ty = fb.fresh_var();
-                    stack.push(fb.load(slot, ty));
-                } else {
-                    let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
-                        format!(
-                            "{:#x}: read of argument{arg_idx}, which the function does not declare",
-                            inst.offset
-                        )
-                    })?;
-                    stack.push(param);
-                }
-            } else if ctx.has_self {
-                // Haxe-emitted `argument.field` read on a struct constructor's
-                // class descriptor: route to self-field read.
-                let self_param = ctx.self_param(fb);
-                let ty = fb.fresh_var();
-                let val = fb.get_field(self_param, &var_name, ty);
-                stack.push(val);
-            } else {
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Global.get", &[rt_val, name_val], ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            }
-        }
-        _ => {
-            // Positive value = specific object ID.
-            if instance >= 0 {
-                let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
-                    fb.const_string(name)
-                } else {
-                    const_instance_id(fb, instance as i64, inst)?
-                };
-                let name_val = fb.const_string(&var_name);
-                let ty = fb.fresh_var();
-                let val = fb
-                    .try_call_named("GameMaker.Instance.getOn", &[rt_val, obj_id, name_val], ty)
-                    .map_err(|e| e.to_string())?;
-                stack.push(val);
-            } else {
-                // GMS2.3+ Static (-15) or other unknown negative instance type.
-                // Check for argumentN → formal param or captured slot rewrite.
-                if let Some(arg_idx) = parse_argument_index(&var_name) {
-                    // With-body: captured outer argument as _argumentN local.
-                    let captured_key = format!("_argument{arg_idx}");
-                    if let Some(&slot) = locals.get(&captured_key) {
+                        ));
+                    }
+                    // Code without self: the variable is a global.
+                    None => {
+                        let name_val = fb.const_string(&name);
                         let ty = fb.fresh_var();
-                        stack.push(fb.load(slot, ty));
-                        return Ok(());
+                        call_getter(fb, "GameMaker.Global.get", &[unit.rt_val, name_val], ty)?
                     }
-                    // Direct function: rewrite to formal param.
-                    if global_arg_count > 0 {
-                        let param = ctx.argument_param(fb, arg_idx).ok_or_else(|| {
-                            format!(
-                                "{:#x}: read of argument{arg_idx}, which the function does not declare",
-                                inst.offset
-                            )
-                        })?;
-                        stack.push(param);
-                        return Ok(());
-                    }
+                },
+            },
+            Scope::Global => {
+                let name_val = fb.const_string(&name);
+                let ty = fb.fresh_var();
+                call_getter(fb, "GameMaker.Global.get", &[unit.rt_val, name_val], ty)?
+            }
+            Scope::Other => match vars.other_value(fb, ctx) {
+                Some((other, is_object)) => {
+                    let ty = variable_type(fb, &name, is_object);
+                    fb.get_field(other, &name, ty)
                 }
-                return Err(format!(
-                    "{:#x}: read of {var_name} with instance type {instance} is not translated",
-                    inst.offset
-                ));
+                None => {
+                    let name_val = fb.const_string(&name);
+                    let ty = variable_type(fb, &name, !ctx.has_structs());
+                    call_getter(
+                        fb,
+                        "GameMaker.Instance.getOther",
+                        &[unit.rt_val, name_val],
+                        ty,
+                    )?
+                }
+            },
+            Scope::All if index.is_some() => return Err(indexed_all_error(inst, &name)),
+            Scope::All => {
+                let name_val = fb.const_string(&name);
+                let ty = variable_type(fb, &name, true);
+                call_getter(
+                    fb,
+                    "GameMaker.Instance.getAll",
+                    &[unit.rt_val, name_val],
+                    ty,
+                )?
+            }
+            Scope::Argument => return Err(argument_scope_error(inst, &name)),
+            Scope::Object(id) => {
+                let target = object_operand(fb, id, inst, ctx)?;
+                return on_object(fb, target, true);
+            }
+            Scope::Value(target) => {
+                let is_object =
+                    !ctx.has_structs() || matches!(fb.value_type(target), Type::ClassRef(_));
+                if matches!(fb.value_type(target), Type::Instance(..)) {
+                    let ty = variable_type(fb, &name, is_object);
+                    fb.get_field(target, &name, ty)
+                } else if index.is_some() {
+                    return on_object(fb, target, is_object);
+                } else {
+                    let name_val = fb.const_string(&name);
+                    let ty = variable_type(fb, &name, is_object);
+                    call_getter(
+                        fb,
+                        "GameMaker.Instance.getField",
+                        &[unit.rt_val, target, name_val],
+                        ty,
+                    )?
+                }
             }
         }
-    }
-    Ok(())
+    };
+    Ok(match index {
+        Some(index) => read_element(fb, base, index),
+        None => base,
+    })
+}
+
+fn indexed_all_error(inst: &Instruction, name: &str) -> String {
+    format!(
+        "{:#x}: {:?} of an element of all.{name} is not translated (the runtime has no indexed access to every instance)",
+        inst.offset, inst.opcode
+    )
+}
+
+fn argument_scope_error(inst: &Instruction, name: &str) -> String {
+    format!(
+        "{:#x}: {:?} of {name} with the argument instance type (-15) is not translated: it names no argument",
+        inst.offset, inst.opcode
+    )
 }
 
 /// Builtin variables the manual states are single precision floating point
@@ -795,386 +599,150 @@ pub(super) const SINGLE_PRECISION_BUILTINS: &[&str] = &[
 ];
 
 /// Translate a Pop instruction (store to variable).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn translate_pop(
+    unit: &CodeUnit,
     inst: &Instruction,
     fb: &mut FunctionBuilder,
-    stack: &mut Vec<ValueId>,
-    locals: &mut HashMap<String, ValueId>,
+    stack: &mut OperandStack<ValueId>,
+    vars: &mut Variables,
     ctx: &TranslateCtx,
-    compound_2d_pending: &mut bool,
-    rt_val: ValueId,
 ) -> Result<(), String> {
-    if let Operand::Variable { var_ref, instance } = &inst.operand {
-        let var_name = resolve_variable_name(inst, ctx)?;
+    let (operands, value) = stack.pop_store(inst)?;
+    let Reference { name, scope, index } = resolve_reference(inst, operands, fb, vars, ctx)?;
 
-        // A local of the same name is not the builtin.
-        let is_local = matches!(InstanceType::from_i16(*instance), Some(InstanceType::Local))
-            || locals.contains_key(&var_name);
-        if !is_local && SINGLE_PRECISION_BUILTINS.contains(&var_name.as_str()) {
-            return Err(format!(
-                "{:#x}: write to {var_name} (a single precision floating point builtin variable; the IR cannot express float32 rounding) is not translated",
-                inst.offset
-            ));
-        }
-
-        // Handle stacktop-via-ref_type (ref_type == 0x80 with instance >= 0).
-        // The target instance is on the stack (top), value to store is below.
-        // In GMS2.3+, Push Int32(-9) is the "self" sentinel — resolve to the
-        // self parameter directly.
-        if is_stacktop_ref(var_ref, *instance) {
-            let raw_target = pop(stack, inst)?; // instance (top of stack)
-            let value = pop(stack, inst)?; // value to store (below)
-                                           // the self parameter, only when has_self.
-            let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
-            if self_param == Some(target) {
-                fb.set_field(target, &var_name, value);
-            } else if let Some(obj_idx) =
-                fb.try_resolve_const(target).and_then(|c| const_as_i64(&c))
-            {
-                // Constant integer target = object index pushed before stacktop access.
-                // Resolve to setOn(objName, field, value) for clean class-based access.
-
-                if obj_idx >= 0 {
-                    let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                        fb.const_string(name)
-                    } else {
-                        const_instance_id(fb, obj_idx, inst)?
-                    };
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Instance.setOn",
-                        &[rt_val, obj_id, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Instance.setField",
-                        &[rt_val, target, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            } else {
-                let name_val = fb.const_string(&var_name);
-                fb.try_call_named(
-                    "GameMaker.Instance.setField",
-                    &[rt_val, target, name_val, value],
-                    Type::Void,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            return Ok(());
-        }
-
-        // Handle 2D array access (ref_type == 0 with non-negative instance).
-        //
-        // Simple assignment: stack is [value, dim2, dim1] with dim1 on top.
-        // The value was pushed first, then the indices.
-        //
-        // Compound assignment (+=, -=, etc.): the compiler Dups the indices
-        // before the VARI read, leaving originals below. After the read and
-        // arithmetic, the stack becomes [dim2, dim1, new_value] with new_value
-        // on top. The `compound_2d_pending` flag is set by translate_push_variable
-        // when it detects the originals remaining after the 2D read.
-        if is_2d_array_access(var_ref, *instance) {
-            let (dim1, dim2, value) = if var_ref.ref_type == 0 && *compound_2d_pending {
-                *compound_2d_pending = false;
-                // Compound: new_value=top, dim1=next, dim2=bottom
-                let value = pop(stack, inst)?;
-                let dim1 = pop(stack, inst)?;
-                let dim2 = pop(stack, inst)?;
-                (dim1, dim2, value)
-            } else {
-                // Simple: dim1=top, dim2=next, value=bottom
-                let dim1 = pop(stack, inst)?;
-                let dim2 = pop(stack, inst)?;
-                let value = pop(stack, inst)?;
-                (dim1, dim2, value)
-            };
-            if var_name == "argument" {
-                return Err(argument_write_error(inst, "argument[]"));
-            } else if var_ref.ref_type == 0 {
-                // In GMS1, dim2 encodes the scope for ref_type==0 array writes:
-                //   dim2 < 0  → self-array write
-                //   dim2 >= 0 → cross-object write; dim2 is the OBJT index of
-                //               the target object
-                let dim2_scope = fb.try_get_const(dim2).cloned();
-                let is_self_scope = dim2_scope
-                    .as_ref()
-                    .and_then(const_as_i64)
-                    .is_some_and(|n| n < 0);
-                let is_scalar = fb.try_get_const(dim1).and_then(const_as_i64) == Some(-1);
-                if is_self_scope {
-                    // Self-array write: check locals first (GML resolves
-                    // locals before instance fields).
-                    if let Some(&slot) = locals.get(&var_name) {
-                        if is_scalar {
-                            fb.store(slot, value);
-                        } else {
-                            // Local array write: load the array from the local slot and
-                            // write through it. JS arrays are reference-typed so no store-back needed.
-                            let ty = fb.fresh_var();
-                            let arr = fb.load(slot, ty);
-                            fb.set_index(arr, dim1, value);
-                        }
-                    } else if ctx.has_self {
-                        let self_param = ctx.self_param(fb);
-                        if is_scalar {
-                            fb.set_field(self_param, &var_name, value);
-                        } else {
-                            let ty = fb.fresh_var();
-                            let field_val = fb.get_field(self_param, &var_name, ty);
-                            fb.set_index(field_val, dim1, value);
-                        }
-                    } else {
-                        // No self param (e.g. room creation code): use setField syscall.
-                        let self_id = fb.const_int(-1);
-                        let name_val = fb.const_string(&var_name);
-                        let args: Vec<ValueId> = if is_scalar {
-                            vec![rt_val, self_id, name_val, value]
-                        } else {
-                            vec![rt_val, self_id, name_val, dim1, value]
-                        };
-                        fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
-                            .map_err(|e| e.to_string())?;
-                    }
-                } else if let Some(obj_idx) = dim2_scope.as_ref().and_then(const_as_i64) {
-                    // Cross-object: dim2 is the OBJT index of the target object.
-                    let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                        fb.const_string(name)
-                    } else {
-                        const_instance_id(fb, obj_idx, inst)?
-                    };
-                    let name_val = fb.const_string(&var_name);
-                    let args: Vec<ValueId> = if is_scalar {
-                        vec![rt_val, obj_id, name_val, value]
-                    } else {
-                        vec![rt_val, obj_id, name_val, dim1, value]
-                    };
-                    fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    // Unknown dim2: emit a runtime setOn with the dim2 value as the object.
-                    let name_val = fb.const_string(&var_name);
-                    let args: Vec<ValueId> = if is_scalar {
-                        vec![rt_val, dim2, name_val, value]
-                    } else {
-                        vec![rt_val, dim2, name_val, dim1, value]
-                    };
-                    fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
-                        .map_err(|e| e.to_string())?;
-                }
-            } else {
-                // Cross-object indexed write (ref_type != 0, or script context):
-                // instance identifies the actual target object.
-                let is_scalar = fb.try_get_const(dim1).and_then(const_as_i64) == Some(-1);
-                let obj_id = if let Some(name) = ctx.obj_names.get(*instance as usize) {
-                    fb.const_string(name)
-                } else {
-                    const_instance_id(fb, *instance as i64, inst)?
-                };
-                let name_val = fb.const_string(&var_name);
-                let args: Vec<ValueId> = if is_scalar {
-                    vec![rt_val, obj_id, name_val, value]
-                } else {
-                    vec![rt_val, obj_id, name_val, dim1, value]
-                };
-                fb.try_call_named("GameMaker.Instance.setOn", &args, Type::Void)
-                    .map_err(|e| e.to_string())?;
-            }
-            return Ok(());
-        }
-
-        // Non-2D-array Pop: single value on top of stack.
-        let value = pop(stack, inst)?;
-
-        // Normalize self-referencing instance types (see translate_push_variable).
-        // Not applied inside with-body closures: the self parameter there is the iteration
-        // target, not the outer object. Cross-object writes to the outer object
-        // must go through setOn, not set_field(self parameter).
-        let instance = if *instance >= 0
-            && ctx.has_self
-            && !ctx.is_with_body
-            && (ctx.self_object_index == Some(*instance as usize)
-                || ctx.ancestor_indices.contains(&(*instance as usize)))
-        {
-            -1
-        } else {
-            *instance
-        };
-
-        match InstanceType::from_i16(instance) {
-            Some(InstanceType::Local) => {
-                if let Some(&slot) = locals.get(&var_name) {
-                    fb.store(slot, value);
-                } else {
-                    // Orphan local — create slot and register for reuse.
-                    let ty = fb.fresh_var();
-                    let slot = fb.alloc(ty);
-                    fb.name_value(slot, var_name.clone());
-                    locals.insert(var_name, slot);
-                    fb.store(slot, value);
-                }
-            }
-            Some(InstanceType::Own) | Some(InstanceType::Builtin) => {
-                if parse_argument_index(&var_name).is_some() {
-                    return Err(argument_write_error(inst, &var_name));
-                } else if ctx.has_self {
-                    let self_val = if let Some(&slot) = locals.get("__with_self__") {
-                        let ty = fb.fresh_var();
-                        fb.load(slot, ty)
-                    } else {
-                        ctx.self_param(fb)
-                    };
-                    fb.set_field(self_val, &var_name, value);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Global.set",
-                        &[rt_val, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            Some(InstanceType::Arg) => {
-                if parse_argument_index(&var_name).is_some() {
-                    return Err(argument_write_error(inst, &var_name));
-                } else if ctx.has_self {
-                    // Haxe-emitted `argument.field = ...` write on a struct
-                    // constructor's class descriptor: self-field write.
-                    let self_param = ctx.self_param(fb);
-                    fb.set_field(self_param, &var_name, value);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Global.set",
-                        &[rt_val, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            Some(InstanceType::Global) => {
-                // GMS2.3+: global.argumentN is this function's formal parameter.
-                if parse_argument_index(&var_name).is_some() {
-                    return Err(argument_write_error(inst, &var_name));
-                }
-                let name_val = fb.const_string(&var_name);
-                fb.try_call_named(
-                    "GameMaker.Global.set",
-                    &[rt_val, name_val, value],
-                    Type::Void,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            Some(InstanceType::Other) => {
-                if ctx.has_other {
-                    // +1 for _rt at param 0; then +1 if has_self.
-                    let other_param = ctx.other_param(fb);
-                    fb.set_field(other_param, &var_name, value);
-                } else if let Some(&slot) = locals.get("__with_other__") {
-                    let obj_ty = fb.fresh_var();
-                    let other_val = fb.load(slot, obj_ty);
-                    fb.set_field(other_val, &var_name, value);
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Instance.setOther",
-                        &[rt_val, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            Some(InstanceType::All) => {
-                let name_val = fb.const_string(&var_name);
-                fb.try_call_named(
-                    "GameMaker.Instance.setAll",
-                    &[rt_val, name_val, value],
-                    Type::Void,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            Some(InstanceType::Stacktop) => {
-                let raw_target = pop(stack, inst)?;
-                // In GMS2.3+ struct methods, -9 is the self-reference sentinel.
-                // the self parameter, only when has_self.
-                let (target, self_param) = resolve_stacktop_target(fb, ctx, raw_target);
-                if var_name == "argument" {
-                    return Err(argument_write_error(inst, "argument[]"));
-                } else if self_param == Some(target) {
-                    // Self-field write in struct method — use set_field for clean output.
-                    fb.set_field(target, &var_name, value);
-                } else if let Some(obj_idx) =
-                    fb.try_resolve_const(target).and_then(|c| const_as_i64(&c))
-                {
-                    if obj_idx >= 0 {
-                        let obj_id = if let Some(name) = ctx.obj_names.get(obj_idx as usize) {
-                            fb.const_string(name)
-                        } else {
-                            const_instance_id(fb, obj_idx, inst)?
-                        };
-                        let name_val = fb.const_string(&var_name);
-                        fb.try_call_named(
-                            "GameMaker.Instance.setOn",
-                            &[rt_val, obj_id, name_val, value],
-                            Type::Void,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    } else {
-                        let name_val = fb.const_string(&var_name);
-                        fb.try_call_named(
-                            "GameMaker.Instance.setField",
-                            &[rt_val, target, name_val, value],
-                            Type::Void,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                } else {
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Instance.setField",
-                        &[rt_val, target, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            _ => {
-                if instance >= 0 {
-                    let obj_id = if let Some(name) = ctx.obj_names.get(instance as usize) {
-                        fb.const_string(name)
-                    } else {
-                        const_instance_id(fb, instance as i64, inst)?
-                    };
-                    let name_val = fb.const_string(&var_name);
-                    fb.try_call_named(
-                        "GameMaker.Instance.setOn",
-                        &[rt_val, obj_id, name_val, value],
-                        Type::Void,
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    // GMS2.3+ Static (-15) or other unknown negative instance.
-                    if parse_argument_index(&var_name).is_some() {
-                        return Err(argument_write_error(inst, &var_name));
-                    }
-                    return Err(format!(
-                        "{:#x}: write to {var_name} with instance type {instance} is not translated",
-                        inst.offset
-                    ));
-                }
-            }
-        }
-    } else {
-        // Pop without variable destination: just discard.
-        let _ = pop(stack, inst)?;
+    // A local of the same name is not the builtin.
+    if scope != Scope::Local && SINGLE_PRECISION_BUILTINS.contains(&name.as_str()) {
+        return Err(format!(
+            "{:#x}: write to {name} (a single precision floating point builtin variable; the IR cannot express float32 rounding) is not translated",
+            inst.offset
+        ));
     }
-    Ok(())
+    if index.is_some() && name == "argument" {
+        return Err(argument_write_error(inst, "argument[]"));
+    }
+    if parse_argument_index(&name).is_some()
+        && matches!(scope, Scope::Own | Scope::Argument | Scope::Global)
+    {
+        return Err(argument_write_error(inst, &name));
+    }
+
+    let set = |fb: &mut FunctionBuilder, setter: &str, args: &[ValueId]| {
+        fb.try_call_named(setter, args, Type::Void)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    // The runtime's `setOn` takes the index itself.
+    let on_object = |fb: &mut FunctionBuilder, target: ValueId| {
+        let name_val = fb.const_string(&name);
+        let mut args = vec![unit.rt_val, target, name_val];
+        args.extend(index);
+        args.push(value);
+        set(fb, "GameMaker.Instance.setOn", &args)
+    };
+    let on_field = |fb: &mut FunctionBuilder, receiver: ValueId, is_object: bool| match index {
+        Some(index) => {
+            let ty = variable_type(fb, &name, is_object);
+            let array = fb.get_field(receiver, &name, ty);
+            fb.set_index(array, index, value);
+        }
+        None => fb.set_field(receiver, &name, value),
+    };
+
+    match scope {
+        Scope::Local => {
+            let slot = local_slot(fb, vars, &name);
+            match index {
+                Some(index) => {
+                    let array = super::load_slot(fb, slot);
+                    fb.set_index(array, index, value);
+                }
+                None => fb.store(slot, value),
+            }
+            Ok(())
+        }
+        Scope::Own => match vars.self_value(fb, ctx) {
+            Some(self_val) => {
+                on_field(fb, self_val, vars.self_is_object(ctx));
+                Ok(())
+            }
+            // Code without self (room creation code).
+            None if index.is_some() => {
+                let self_id = fb.const_int(-1);
+                on_object(fb, self_id)
+            }
+            None => {
+                let name_val = fb.const_string(&name);
+                set(fb, "GameMaker.Global.set", &[unit.rt_val, name_val, value])
+            }
+        },
+        Scope::Global => {
+            let name_val = fb.const_string(&name);
+            match index {
+                Some(index) => {
+                    let ty = fb.fresh_var();
+                    let array =
+                        call_getter(fb, "GameMaker.Global.get", &[unit.rt_val, name_val], ty)?;
+                    fb.set_index(array, index, value);
+                    Ok(())
+                }
+                None => set(fb, "GameMaker.Global.set", &[unit.rt_val, name_val, value]),
+            }
+        }
+        Scope::Other => match vars.other_value(fb, ctx) {
+            Some((other, is_object)) => {
+                on_field(fb, other, is_object);
+                Ok(())
+            }
+            None => {
+                let name_val = fb.const_string(&name);
+                match index {
+                    Some(index) => {
+                        let ty = variable_type(fb, &name, !ctx.has_structs());
+                        let array = call_getter(
+                            fb,
+                            "GameMaker.Instance.getOther",
+                            &[unit.rt_val, name_val],
+                            ty,
+                        )?;
+                        fb.set_index(array, index, value);
+                        Ok(())
+                    }
+                    None => set(
+                        fb,
+                        "GameMaker.Instance.setOther",
+                        &[unit.rt_val, name_val, value],
+                    ),
+                }
+            }
+        },
+        Scope::All if index.is_some() => Err(indexed_all_error(inst, &name)),
+        Scope::All => {
+            let name_val = fb.const_string(&name);
+            set(
+                fb,
+                "GameMaker.Instance.setAll",
+                &[unit.rt_val, name_val, value],
+            )
+        }
+        Scope::Argument => Err(argument_scope_error(inst, &name)),
+        Scope::Object(id) => {
+            let target = object_operand(fb, id, inst, ctx)?;
+            on_object(fb, target)
+        }
+        Scope::Value(target) if matches!(fb.value_type(target), Type::Instance(..)) => {
+            on_field(fb, target, !ctx.has_structs());
+            Ok(())
+        }
+        Scope::Value(target) if index.is_some() => on_object(fb, target),
+        Scope::Value(target) => {
+            let name_val = fb.const_string(&name);
+            set(
+                fb,
+                "GameMaker.Instance.setField",
+                &[unit.rt_val, target, name_val, value],
+            )
+        }
+    }
 }
 
 /// Error for a write to a function argument (`argumentN`, `argument[N]`).
@@ -1188,31 +756,4 @@ fn argument_write_error(inst: &Instruction, name: &str) -> String {
         "{:#x}: write to {name} (assignment to a function argument) is not translated",
         inst.offset
     )
-}
-
-/// Resolve the target instance of a stacktop variable access.
-///
-/// Returns the target and, when the code has a `self`, the `self` parameter
-/// (param 1, after `_rt`). The GMS2.3+ sentinel `-9` as the pushed target means
-/// the current struct `self`. Code without a `self` has no such parameter, so
-/// none is looked up.
-fn resolve_stacktop_target(
-    fb: &mut FunctionBuilder,
-    ctx: &TranslateCtx,
-    raw_target: ValueId,
-) -> (ValueId, Option<ValueId>) {
-    if !ctx.has_self {
-        return (raw_target, None);
-    }
-    let self_param = ctx.self_param(fb);
-    let is_self_sentinel = fb
-        .try_resolve_const(raw_target)
-        .and_then(|c| const_as_i64(&c))
-        == Some(-9);
-    let target = if is_self_sentinel {
-        self_param
-    } else {
-        raw_target
-    };
-    (target, Some(self_param))
 }

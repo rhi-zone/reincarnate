@@ -2,9 +2,9 @@
 //! results (`docs/gamemaker-runner-probes/results/*.tsv`).
 //!
 //! Each row of a result file is one probe case run on one real VM runner:
-//! `runner`, `case id`, `description`, `output`. For every row whose
-//! instruction has no `Variable` operand (those stay refused, the user's
-//! decision of 2026-10-18), this test
+//! `runner`, `case id`, `description`, `output`. A `v` operand is the literal
+//! converted to Variable, so its type is known to the translator. For every
+//! row that is one instruction on literals, this test
 //!
 //! 1. rebuilds the instructions of the case from its id (`arith.add.i.i
 //!    2147483647i 1i` is `push.i 2147483647; push.i 1; add.i.i`),
@@ -27,6 +27,7 @@ use datawin::bytecode::encode::encode;
 use reincarnate_backend_typescript::emit::emit_module_to_string;
 use reincarnate_core::ir::builder::ModuleBuilder;
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
+use reincarnate_core::typecheck::check_module;
 
 /// A literal operand of a probe case.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,7 @@ fn data_type(letter: &str) -> Option<DataType> {
         "d" => DataType::Double,
         "s" => DataType::String,
         "b" => DataType::Bool,
+        "v" => DataType::Variable,
         _ => return None,
     })
 }
@@ -182,7 +184,7 @@ fn literal(token: &str) -> Option<Literal> {
 }
 
 /// Rebuild the instruction of a case from its id, or `None` for a case this
-/// test does not run (a `Variable` operand, a probe of the data file, ...).
+/// test does not run (a call, a probe of the data file, ...).
 fn parse_case(id: &str) -> Option<Case> {
     use datawin::bytecode::types::ComparisonKind;
     let (head, rest) = id.split_once(' ').unwrap_or((id, ""));
@@ -194,13 +196,14 @@ fn parse_case(id: &str) -> Option<Case> {
     let group = *parts.first()?;
     let (opcode, comparison, t1, t2) = match group {
         "arith" | "str" | "rem" | "remx" | "mod" | "shift" | "shiftc" | "shiftbig"
-        | "shiftsweep"
+        | "shiftsweep" | "mixed" | "div"
             if parts.len() == 4 =>
         {
             let opcode = match parts[1] {
                 "add" => Opcode::Add,
                 "sub" => Opcode::Sub,
                 "mul" => Opcode::Mul,
+                "div" => Opcode::Div,
                 "rem" => Opcode::Rem,
                 "mod" => Opcode::Mod,
                 "shl" => Opcode::Shl,
@@ -209,7 +212,8 @@ fn parse_case(id: &str) -> Option<Case> {
             };
             (opcode, None, parts[2], parts[3])
         }
-        "cmp" | "cmpx" if parts.len() == 5 => {
+        "mixed" if parts.len() == 3 && parts[1] == "neg" => (Opcode::Neg, None, parts[2], "d"),
+        "cmp" | "cmpx" | "mixed" if parts.len() == 5 => {
             let kind = match parts[2] {
                 "Less" => ComparisonKind::Less,
                 "LessEqual" => ComparisonKind::LessEqual,
@@ -230,24 +234,34 @@ fn parse_case(id: &str) -> Option<Case> {
         _ => return None,
     };
     let (type1, type2) = (data_type(t1)?, data_type(t2)?);
-    if group == "str" {
-        // Keep the one reading of the result that is a value of the
-        // operation: a String for the concatenation, a Double otherwise.
-        let wanted =
-            if opcode == Opcode::Add && type1 == DataType::String && type2 == DataType::String {
-                "s"
-            } else {
-                "d"
-            };
-        if read_back != Some(wanted) {
-            return None;
-        }
-    }
     let operands: Vec<Literal> = tokens(rest)
         .iter()
         .map(|t| literal(t))
         .collect::<Option<_>>()?;
-    let expected = if opcode == Opcode::Conv { 1 } else { 2 };
+    if group == "str" {
+        // Keep the one reading of the result that is a value of the
+        // operation: a Variable if an operand is one, else a String for the
+        // concatenation and a Double otherwise.
+        let concatenation = opcode == Opcode::Add
+            && operands
+                .iter()
+                .all(|operand| matches!(operand, Literal::Str(_)));
+        let variable = type1 == DataType::Variable || type2 == DataType::Variable;
+        let wanted = if variable {
+            "v"
+        } else if concatenation {
+            "s"
+        } else {
+            "d"
+        };
+        if read_back != Some(wanted) {
+            return None;
+        }
+    }
+    let expected = match opcode {
+        Opcode::Conv | Opcode::Neg => 1,
+        _ => 2,
+    };
     (operands.len() == expected).then_some(Case {
         opcode,
         comparison,
@@ -279,7 +293,12 @@ fn rows(file: &str) -> Vec<Row> {
 fn instructions(case: &Case) -> (Vec<Instruction>, Vec<String>) {
     let mut out = Vec::new();
     let mut strings = Vec::new();
-    for lit in &case.operands {
+    // `type1` is the last operand pushed, except that `Conv` has only one.
+    let types = match case.operands.len() {
+        1 => vec![case.type1],
+        _ => vec![case.type2, case.type1],
+    };
+    for (lit, ty) in case.operands.iter().zip(types) {
         let push = |ty: DataType, operand: Operand| Instruction {
             offset: 0,
             opcode: Opcode::Push,
@@ -302,6 +321,16 @@ fn instructions(case: &Case) -> (Vec<Instruction>, Vec<String>) {
                 ));
                 strings.push(s.clone());
             }
+        }
+        if ty == DataType::Variable {
+            let from = match lit {
+                Literal::Int32(_) => DataType::Int32,
+                Literal::Int64(_) => DataType::Int64,
+                Literal::Double(_) => DataType::Double,
+                Literal::Bool(_) => DataType::Bool,
+                Literal::Str(_) => DataType::String,
+            };
+            out.push(conv_inst(from, DataType::Variable));
         }
     }
     out.push(Instruction {
@@ -337,7 +366,8 @@ fn parse_c_number(text: &str) -> Option<f64> {
     };
     let body = body.split('(').next().unwrap_or("").to_string();
     match body.as_str() {
-        "1.#inf" | "inf" => Some(if negative {
+        // The Windows bytecode 15 runner prints two decimals of `1.#INF`.
+        "1.#inf" | "1.#j" | "inf" => Some(if negative {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
@@ -553,11 +583,12 @@ fn check_file(file: &str) -> Outcome {
         &reincarnate_core::pipeline::PassConfig::default(),
     )
     .unwrap();
-    let mut module = pipeline
+    let module = pipeline
         .run(module)
         .unwrap_or_else(|e| panic!("{file}: transforms: {e}"));
+    let module = check_module(module).unwrap_or_else(|e| panic!("{file}: {e}"));
     let source = emit_module_to_string(
-        &mut module,
+        module,
         &LoweringConfig::default(),
         None,
         &DebugConfig::none(),
@@ -618,42 +649,42 @@ fn check(file: &str, min_matched: usize, min_error_refusals: usize) -> Outcome {
 
 #[test]
 fn bytecode_15_windows_runner_results() {
-    check("bc15-1.0.0.1255.tsv", 11400, 26);
+    check("bc15-1.0.0.1255.tsv", 12900, 54);
 }
 
 #[test]
 fn bytecode_15_linux_1757_runner_results() {
-    check("bc15-linux-1.0.0.1757.tsv", 10400, 2);
+    check("bc15-linux-1.0.0.1757.tsv", 11700, 12);
 }
 
 #[test]
 fn bytecode_15_linux_1763_runner_results() {
-    check("bc15-linux-1.0.0.1763.tsv", 10400, 2);
+    check("bc15-linux-1.0.0.1763.tsv", 11700, 12);
 }
 
 #[test]
 fn bytecode_16_runner_results() {
-    check("bc16-1.0.0.1539.tsv", 11700, 26);
+    check("bc16-1.0.0.1539.tsv", 13300, 54);
 }
 
 #[test]
 fn bytecode_17_2023_8_runner_results() {
-    check("bc17-2023.8.tsv", 1940, 28);
+    check("bc17-2023.8.tsv", 2960, 1429);
 }
 
 #[test]
 fn bytecode_17_2024_4_runner_results() {
-    check("bc17-2024.4.tsv", 2070, 28);
+    check("bc17-2024.4.tsv", 3080, 1438);
 }
 
 #[test]
 fn bytecode_17_2024_11_runner_results() {
-    check("bc17-2024.11.tsv", 1940, 36);
+    check("bc17-2024.11.tsv", 2960, 3852);
 }
 
 #[test]
 fn bytecode_17_2024_13_runner_results() {
-    check("bc17-2024.13.tsv", 2070, 36);
+    check("bc17-2024.13.tsv", 3080, 3852);
 }
 
 /// The `nonascii` rows of one result file explained by one rule, on every runner: a conversion

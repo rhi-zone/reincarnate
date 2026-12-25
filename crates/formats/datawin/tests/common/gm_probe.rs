@@ -15,7 +15,7 @@
 use datawin::bytecode::decode::{Instruction, Operand};
 use datawin::bytecode::encode;
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::{ComparisonKind, DataType};
+use datawin::bytecode::types::{ComparisonKind, DataType, VariableRef};
 use datawin::chunks::agrp::Agrp;
 use datawin::chunks::audo::Audo;
 use datawin::chunks::bgnd::Bgnd;
@@ -29,12 +29,12 @@ use datawin::chunks::font::Font;
 use datawin::chunks::func::{CodeLocals, Func, FuncBody, FunctionEntry};
 use datawin::chunks::gen8::{FunctionClassification, Gen8, Gms2Info, InfoFlags};
 use datawin::chunks::lang::Lang;
-use datawin::chunks::objt::Objt;
+use datawin::chunks::objt::{ObjectEntry, Objt, PhysicsShape};
 use datawin::chunks::optn::{OptionsFlags, Optn, OptnFormat};
 use datawin::chunks::path::Path;
 use datawin::chunks::psem::Psem;
 use datawin::chunks::psys::Psys;
-use datawin::chunks::room::{Room, RoomEntry};
+use datawin::chunks::room::{room_flags, Room, RoomEntry};
 use datawin::chunks::scpt::Scpt;
 use datawin::chunks::seqn::Seqn;
 use datawin::chunks::shdr::Shdr;
@@ -46,7 +46,7 @@ use datawin::chunks::tgin::Tgin;
 use datawin::chunks::tmln::Tmln;
 use datawin::chunks::tpag::Tpag;
 use datawin::chunks::txtr::Txtr;
-use datawin::chunks::vari::{Vari, VariBody, VariCounts};
+use datawin::chunks::vari::{Vari, VariBody, VariCounts, VariableEntry, VariableScope};
 use datawin::form::{Form, FormChunk};
 use datawin::{Branch, BytecodeVersion, FormatVersion, RuntimeVersion, StringRef};
 
@@ -81,6 +81,20 @@ pub enum I {
     Call(&'static str, u16),
     /// `popz.v`
     Popz,
+    /// `dup.<type>` with its operand (sizes in units of the type).
+    Dup(T, u16),
+    /// `push.v` of the built-in variable `name`, with the reference type byte and the instance
+    /// field of the instruction.
+    PushVar(&'static str, u8, i16),
+    /// `pop.<type1>.v` to the built-in variable `name`, as [`I::PushVar`].
+    PopVar(T, &'static str, u8, i16),
+    /// The index of the probe's object. A program that uses it has one object, `obj_probe`, with
+    /// no events; every other probe has none.
+    PushObject,
+    /// `pushenv` with a body of this many instructions before its `popenv`.
+    PushEnv(usize),
+    /// `popenv` back to the first of this many body instructions.
+    PopEnv(usize),
     /// `exit.i`
     Exit,
 }
@@ -118,7 +132,7 @@ pub enum V {
 }
 
 impl V {
-    fn ty(&self) -> T {
+    pub fn ty(&self) -> T {
         match self {
             V::D(_) | V::DBits(_) => T::Double,
             V::I(_) => T::Int32,
@@ -129,7 +143,7 @@ impl V {
     }
 
     /// The instructions that push it.
-    fn push(&self, variable: bool) -> Vec<I> {
+    pub fn push(&self, variable: bool) -> Vec<I> {
         let mut out = match self {
             V::D(d) => vec![I::PushD(*d)],
             V::DBits(b) => vec![I::PushD(f64::from_bits(*b))],
@@ -149,7 +163,7 @@ impl V {
         out
     }
 
-    fn show(&self) -> String {
+    pub fn show(&self) -> String {
         match self {
             V::D(d) => format!("{d:?}"),
             V::DBits(b) => format!("d{b:#018x}"),
@@ -196,7 +210,7 @@ impl V {
     }
 }
 
-fn tname(t: T) -> &'static str {
+pub fn tname(t: T) -> &'static str {
     match t {
         T::Double => "d",
         T::Float => "f",
@@ -252,7 +266,7 @@ pub fn bin(tag: &str, op: Opcode, a: V, b: V, variable: bool, result: Option<T>)
 }
 
 /// `Underanalyzer.VMDataTypeExtensions.BinaryResultWith` for `type1 = left`, `type2 = right`.
-fn binary_result(op: Opcode, left: T, right: T) -> T {
+pub fn binary_result(op: Opcode, left: T, right: T) -> T {
     let string = left == T::String || right == T::String;
     match op {
         Opcode::Sub
@@ -400,6 +414,12 @@ struct Asm {
     functions: Vec<&'static str>,
     /// (function id, offset) of each call.
     calls: Vec<(usize, u32)>,
+    /// Built-in variable names in first-use order.
+    variables: Vec<&'static str>,
+    /// (index in `variables`, offset) of each reference.
+    variable_references: Vec<(usize, u32)>,
+    /// (index in `out` of a branch, index in `out` of its target).
+    branches: Vec<(usize, usize)>,
 }
 
 impl Asm {
@@ -424,6 +444,32 @@ impl Asm {
                 self.functions.push(name);
                 self.functions.len() - 1
             }
+        }
+    }
+
+    /// The operand of a reference to the built-in variable `name` by the next instruction.
+    fn variable(&mut self, name: &'static str, ref_type: u8, instance: i16) -> Operand {
+        let id = match self.variables.iter().position(|v| *v == name) {
+            Some(i) => i,
+            None => {
+                self.variables.push(name);
+                self.variables.len() - 1
+            }
+        };
+        self.variable_references.push((id, self.offset as u32));
+        // The id is a link of the VARI reference chain, which `Vari` writes.
+        let var_ref = VariableRef {
+            variable_id: 0,
+            ref_type,
+        };
+        Operand::Variable { var_ref, instance }
+    }
+
+    /// Give every branch its byte offset.
+    fn resolve_branches(&mut self) {
+        for (from, to) in std::mem::take(&mut self.branches) {
+            let distance = self.out[to].offset as i32 - self.out[from].offset as i32;
+            self.out[from].operand = Operand::Branch(distance);
         }
     }
 
@@ -469,6 +515,26 @@ impl Asm {
                 );
             }
             I::Popz => self.emit(Opcode::Popz, T::Variable, T::Double, Operand::None),
+            I::Dup(ty, n) => self.emit(Opcode::Dup, *ty, T::Double, Operand::Dup(*n)),
+            I::PushVar(name, ref_type, instance) => {
+                let operand = self.variable(name, *ref_type, *instance);
+                self.emit(Opcode::Push, T::Variable, T::Double, operand);
+            }
+            I::PopVar(type1, name, ref_type, instance) => {
+                let operand = self.variable(name, *ref_type, *instance);
+                self.emit(Opcode::Pop, *type1, T::Variable, operand);
+            }
+            I::PushObject => self.emit(Opcode::PushI, T::Int16, T::Double, Operand::Int16(0)),
+            I::PushEnv(body) => {
+                let at = self.out.len();
+                self.branches.push((at, at + 1 + body));
+                self.emit(Opcode::PushEnv, T::Double, T::Double, Operand::Branch(0));
+            }
+            I::PopEnv(body) => {
+                let at = self.out.len();
+                self.branches.push((at, at - body));
+                self.emit(Opcode::PopEnv, T::Double, T::Double, Operand::Branch(0));
+            }
             I::Exit => self.emit(Opcode::Exit, T::Int32, T::Double, Operand::None),
         }
     }
@@ -617,10 +683,18 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
         offset: 0,
         functions: Vec::new(),
         calls: Vec::new(),
+        variables: Vec::new(),
+        variable_references: Vec::new(),
+        branches: Vec::new(),
     };
     for i in instructions {
         asm.add(&mut st, i);
     }
+    asm.resolve_branches();
+    let object = instructions
+        .iter()
+        .any(|i| matches!(i, I::PushObject))
+        .then(|| probe_object(version, st.get("obj_probe")));
     let raws = std::mem::take(&mut st.raw);
     let bytes = encode::encode(&asm.out).expect("the probe program encodes");
 
@@ -681,7 +755,7 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
         timelines: Vec::new(),
     });
     form.push(Objt {
-        objects: Vec::new(),
+        objects: object.iter().cloned().map(Some).collect(),
     });
     // The GameMaker 2 chunks, each from the version `datawin` accepts it in.
     if version.is_at_least(2022, 1, 0, 0) {
@@ -713,7 +787,15 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
             background_color: 0,
             draw_background_color: true,
             creation_code_id: 0,
-            flags: 0,
+            // The probes without an object run without flags; creating an instance in a room
+            // without these is a null pointer fault of the 2023.8 runner.
+            flags: match object {
+                Some(_) if version.is_at_least(2024, 13, 0, 0) => {
+                    room_flags::IS_GMS2 | room_flags::IS_GMS2_3 | room_flags::IS_GM2024_13
+                }
+                Some(_) if version.is_gms2() => room_flags::IS_GMS2 | room_flags::IS_GMS2_3,
+                _ => 0,
+            },
             backgrounds: Vec::new(),
             views: Vec::new(),
             objects: Vec::new(),
@@ -762,14 +844,34 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
             body: CodeBody::Root(bytes),
         }]),
     });
+    let variables: Vec<VariableEntry> = asm
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(id, name)| VariableEntry {
+            name: st.get(name),
+            // The scope of a built-in variable: `self`, id -6.
+            scope: Some(VariableScope {
+                instance_type: -1,
+                var_id: -6,
+            }),
+            references: asm
+                .variable_references
+                .iter()
+                .filter(|(variable, _)| *variable == id)
+                .map(|&(_, offset)| CodeRef { entry: 0, offset })
+                .collect(),
+            name_string_id: None,
+        })
+        .collect();
     form.push(Vari {
         body: Some(VariBody {
             counts: Some(VariCounts {
-                instance_var_count: 0,
-                instance_var_count_max: 0,
+                instance_var_count: variables.len() as u32,
+                instance_var_count_max: variables.len() as u32,
                 max_local_var_count: 0,
             }),
-            variables: Vec::new(),
+            variables,
         }),
     });
     let mut functions: Vec<FunctionEntry> = asm
@@ -825,6 +927,36 @@ pub fn build_omitting(version: FormatVersion, instructions: &[I], omit: &[[u8; 4
     }
     patch_raw_strings(&mut bytes, &raws);
     bytes
+}
+
+/// An object with no sprite and no events.
+fn probe_object(version: FormatVersion, name: StringRef) -> ObjectEntry {
+    ObjectEntry {
+        name,
+        sprite_index: -1,
+        visible: true,
+        managed: version.is_at_least(2022, 5, 0, 0).then_some(false),
+        solid: false,
+        depth: 0,
+        persistent: false,
+        parent_index: -100,
+        mask_index: -1,
+        physics_enabled: false,
+        physics_sensor: false,
+        physics_shape: PhysicsShape::Circle,
+        physics_density: 0.5,
+        physics_restitution: 0.1,
+        physics_group: 0,
+        physics_linear_damping: 0.1,
+        physics_angular_damping: 0.1,
+        physics_vertices: Vec::new(),
+        physics_friction: 0.2,
+        physics_awake: true,
+        physics_kinematic: false,
+        // An empty list for each event type: 15 since GameMaker 2.3, 12 before
+        // (`EventType`, UndertaleGameObject.cs).
+        events: vec![Vec::new(); if version.is_gms2() { 15 } else { 12 }],
+    }
 }
 
 /// Overwrite the placeholder of each string in `raws` with its bytes. The `STRG` chunk is a

@@ -30,6 +30,7 @@ pub fn translate_objects(
     gms23_constructor_names: &HashSet<String>,
     bc_version: crate::translate::runner::Target,
     registry: &HashMap<String, FuncId>,
+    declared_returns: &HashMap<FuncId, Type>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
 ) -> Result<usize, String> {
@@ -162,6 +163,9 @@ pub fn translate_objects(
                         string_table,
                         has_self: true,
                         has_other: is_collision,
+                        self_is_object: true,
+                        // The other instance of a collision event.
+                        other_is_object: true,
                         arg_count: code_entry.header.map_or(0, |h| h.args_count),
                         obj_names,
                         class_name: Some(obj_name),
@@ -178,6 +182,7 @@ pub fn translate_objects(
                         instance_types: &instance_types,
                         gml_object_type_id: gml_object_id,
                         registry,
+                        declared_returns,
                         type_vars: &type_vars,
                         user_func_names,
                         rt_ty: rt_ty.clone(),
