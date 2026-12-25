@@ -216,6 +216,10 @@ Found while typing them:
 - Harlowe: the space between two macros in `(print: 1) (print: visits)` is not emitted (seen in the output of a small story).
 - Harlowe `(passage:)` is a datamap (`macrolib/datastructures`); the runtime's `current_passage` returns a plain object, so `contains` and datamap `+` fail on it, and its `source` throws. A datamap needs the passage sources and `(metadata:)`, which nothing records.
 
+### `datawin` corpus tests fail on `chronicon` (seen 2026-12-25)
+
+Seven tests in `chronicon_corpus`, `code_corpus`, `linkage_corpus`, `meta_corpus` and `world_corpus` fail on the installed `chronicon` file: it has no `CODE` chunk, has a `UILR` chunk, and is detected as runtime 2024.14.1, none of which the tests expect. SPECULATION: the game was updated to a build compiled with YYC.
+
 ### GameMaker translation errors found by the type count (2026-12-25)
 
 - `with (variable)` in newer games compiles to the target, then `-9`, then `PushEnv` (nubbys `scr_PopPeg@0x00a8`). `find_self_with_indices` (`translate/with_body.rs:71`) treats `-9` as `self`, so the target is ignored. 5,201 cases; whether it causes the stack-depth refusals is UNVERIFIED.
