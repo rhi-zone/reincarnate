@@ -2,17 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use datawin::bytecode::decode::{self, Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
-use datawin::bytecode::types::{DataType, InstanceType, VariableRef};
+use datawin::bytecode::types::{DataType, InstanceType};
 use datawin::chunks::code::CodeRef;
 use reincarnate_core::ir::block::BlockId;
 use reincarnate_core::ir::builder::FunctionBuilder;
 use reincarnate_core::ir::func::{FuncId, Function, Visibility};
-use reincarnate_core::ir::inst::CmpKind;
+use reincarnate_core::ir::inst::{CmpKind, Op};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
-use reincarnate_core::ir::value::{Constant, ValueId};
+use reincarnate_core::ir::value::ValueId;
 
 mod cfg;
 mod constants;
+pub(crate) mod object_fields;
+mod operand_stack;
 mod ops;
 pub(crate) mod runner;
 #[cfg(test)]
@@ -22,12 +24,12 @@ mod tests;
 mod variable_access;
 pub(crate) mod with_body;
 
-use cfg::{get_branch_args, setup_blocks};
+use cfg::{setup_blocks, Blocks};
+use operand_stack::{is_array_reference, OperandStack};
 use ops::translate_instruction;
 use with_body::{
-    find_all_with_indices, find_classref_with_indices, find_self_with_indices, find_with_ranges,
-    scan_body_argument_indices, scan_body_local_names, scan_body_uses_other, translate_with_body,
-    WithBodyCtx,
+    find_inlined_withs, find_with_ranges, scan_body_argument_indices, scan_body_local_names,
+    scan_body_uses_other, translate_with_body, InlinedWith, WithBodyCtx,
 };
 
 /// Context for translating a single code entry.
@@ -57,6 +59,13 @@ pub struct TranslateCtx<'a> {
     pub has_self: bool,
     /// Whether this is a collision event (has other param).
     pub has_other: bool,
+    /// Whether `self` is always an instance of an object, never a struct: an
+    /// event handler, or any code of a version without structs (before 2.3). The
+    /// builtin instance variables (`x`, `alarm`) are typed only on an object
+    /// instance; on a struct the same name is a field the program defines.
+    pub self_is_object: bool,
+    /// The same for `other`, when [`Self::has_other`].
+    pub other_is_object: bool,
     /// Number of declared arguments.
     pub arg_count: u16,
     /// Object names indexed by object ID (for resolving numeric instance IDs).
@@ -113,6 +122,10 @@ pub struct TranslateCtx<'a> {
     /// Callers build this from `mb.runtime_registry()` plus any pre-registered
     /// user function stubs.  Tests may pass an empty map if no named calls appear.
     pub registry: &'a HashMap<String, FuncId>,
+    /// The declared return type of the functions that have one: the runtime
+    /// functions and the extension functions. A user function's return type is
+    /// not declared; the return type of its stub is a placeholder.
+    pub declared_returns: &'a HashMap<FuncId, Type>,
     /// Source of `InferVar` ids for the module the translated functions will be
     /// added to. Callers pass the module's own allocator, so every placeholder
     /// the translation creates is distinct from every other in that module.
@@ -151,6 +164,21 @@ impl TranslateCtx<'_> {
     /// bytecode.
     pub(crate) fn code_ref(&self, offset: usize) -> CodeRef {
         crate::code_refs::code_ref_at(self.code_base, offset)
+    }
+
+    /// The function the instruction refers to, when it is an occurrence in the FUNC
+    /// chunk's reference chain.
+    pub(super) fn function_name_at(&self, inst: &Instruction) -> Option<&str> {
+        self.func_ref_map
+            .get(&self.code_ref(inst.offset))
+            .and_then(|&idx| self.function_names.get(&(idx as u32)))
+            .map(String::as_str)
+    }
+
+    /// Whether the code belongs to a GameMaker version that has structs (2.3, which
+    /// is bytecode 17; 2.2 may be too, and is treated as if it had them).
+    pub(super) fn has_structs(&self) -> bool {
+        has_structs(self.bytecode_version)
     }
 
     /// The entry-block parameter that holds `self`.
@@ -200,6 +228,91 @@ impl TranslateCtx<'_> {
     }
 }
 
+/// Whether a GameMaker version may have structs; see [`TranslateCtx::has_structs`].
+pub(crate) fn has_structs(version: datawin::BytecodeVersion) -> bool {
+    version >= datawin::BytecodeVersion::V17
+}
+
+/// The variables a code unit reads and writes by slot.
+#[derive(Debug, Clone)]
+struct Variables {
+    /// Local variable name → alloc slot. `_argumentN` holds a captured argument
+    /// and `_args` the rest parameter (a value, not a slot).
+    pub locals: HashMap<String, ValueId>,
+    /// `self` inside an inlined with-loop: the slot of the iteration target.
+    pub with_self: Option<ValueId>,
+    /// `other` inside an inlined with-loop: the slot of the enclosing `self`, and
+    /// whether that is an object instance ([`TranslateCtx::self_is_object`]).
+    pub with_other: Option<(ValueId, bool)>,
+}
+
+impl Variables {
+    pub fn new(locals: HashMap<String, ValueId>) -> Self {
+        Self {
+            locals,
+            with_self: None,
+            with_other: None,
+        }
+    }
+
+    /// The current `self`, or `None` when the code has none.
+    pub fn self_value(&self, fb: &mut FunctionBuilder, ctx: &TranslateCtx) -> Option<ValueId> {
+        match self.with_self {
+            Some(slot) => Some(load_slot(fb, slot)),
+            None => ctx.has_self.then(|| ctx.self_param(fb)),
+        }
+    }
+
+    /// Whether [`Self::self_value`] is an object instance. An inlined with-loop
+    /// iterates over the instances of an object.
+    pub fn self_is_object(&self, ctx: &TranslateCtx) -> bool {
+        self.with_self.is_some() || ctx.self_is_object
+    }
+
+    /// The current `other` and whether it is an object instance, or `None` when
+    /// only the runtime knows it.
+    pub fn other_value(
+        &self,
+        fb: &mut FunctionBuilder,
+        ctx: &TranslateCtx,
+    ) -> Option<(ValueId, bool)> {
+        match self.with_other {
+            Some((slot, is_object)) => Some((load_slot(fb, slot), is_object)),
+            None => ctx
+                .has_other
+                .then(|| (ctx.other_param(fb), ctx.other_is_object)),
+        }
+    }
+}
+
+/// Load an alloc slot with the type it was allocated with, or untyped when it was
+/// allocated without one.
+fn load_slot(fb: &mut FunctionBuilder, slot: ValueId) -> ValueId {
+    let ty = match fb.defining_op(slot) {
+        Some(Op::Alloc(ty)) if !matches!(ty, Type::InferVar(_)) => ty.clone(),
+        _ => fb.fresh_var(),
+    };
+    fb.load(slot, ty)
+}
+
+/// The instructions translated into one IR function (a code entry, or the body of
+/// a with-block that becomes a closure) and what was computed from them.
+struct CodeUnit<'a> {
+    pub instructions: &'a [Instruction],
+    pub func_name: &'a str,
+    pub blocks: &'a Blocks,
+    /// PushEnv index → PopEnv index.
+    pub with_ranges: &'a HashMap<usize, usize>,
+    /// The with-blocks translated in this function's CFG, by PushEnv index.
+    pub inlined_withs: &'a HashMap<usize, InlinedWith>,
+    /// Number of arguments the code reads as `global.argumentN`.
+    pub global_arg_count: u16,
+    /// The `_rt` handle.
+    pub rt_val: ValueId,
+    /// In a with-body, the offset of the with-block's loop-back PopEnv.
+    pub with_exit_offset: Option<usize>,
+}
+
 /// Translate a single code entry's bytecode into an IR Function.
 ///
 /// Returns `(main_func, extra_funcs)` where `extra_funcs` are closure
@@ -225,8 +338,7 @@ pub fn translate_code_entry(
 
     // Pre-detect with-block ranges so we can exclude their blocks from the outer CFG.
     let with_ranges = find_with_ranges(&instructions)?;
-    let self_with_indices = find_self_with_indices(&instructions, &with_ranges);
-    let all_with_indices = find_all_with_indices(&instructions, &with_ranges);
+    let inlined_withs = find_inlined_withs(&instructions, &with_ranges, ctx);
 
     // Pass 1 & 2: Create IR blocks, excluding with-body offsets.
     // Old-style scripts may use argumentN without declaring parameters —
@@ -293,19 +405,13 @@ pub fn translate_code_entry(
         None
     };
 
-    let classref_with_indices = find_classref_with_indices(&instructions, &with_ranges);
-
-    let (block_map, block_params, block_entry_depths) = setup_blocks(
+    let blocks = setup_blocks(
         &mut fb,
         &instructions,
         &with_ranges,
-        &self_with_indices,
+        &inlined_withs,
         0,
-        ctx.function_names,
-        ctx.code_base,
-        ctx.func_ref_map,
-        &all_with_indices,
-        &classref_with_indices,
+        ctx.bytecode_version,
     )?;
 
     // Allocate locals.
@@ -320,22 +426,20 @@ pub fn translate_code_entry(
     fb.switch_to_block(fb.entry_block());
     let mut extra_funcs = Vec::new();
     let terminated = run_translation_loop(
-        &instructions,
-        func_name,
+        &CodeUnit {
+            instructions: &instructions,
+            func_name,
+            blocks: &blocks,
+            with_ranges: &with_ranges,
+            inlined_withs: &inlined_withs,
+            global_arg_count,
+            rt_val,
+            with_exit_offset: None,
+        },
         &mut fb,
-        &block_map,
-        &block_params,
-        &block_entry_depths,
-        &with_ranges,
-        &self_with_indices,
-        &all_with_indices,
-        &classref_with_indices,
-        &mut locals,
+        &mut Variables::new(locals),
         ctx,
         &mut extra_funcs,
-        global_arg_count,
-        rt_val,
-        None,
     )?;
 
     if !terminated {
@@ -416,88 +520,97 @@ struct ImplicitArgScan {
     /// (to determine how many args were passed at runtime) or reads `argument[N]`
     /// with a non-constant index. Such scripts take a rest parameter.
     uses_dynamic_args: bool,
-    /// Number of arguments detected via `InstanceType::Global` references to
-    /// `argumentN` variables.  In GMS2.3+, the VM copies call-stack arguments
-    /// into `global.argument0`..`global.argumentN` before entering the function,
-    /// so the bytecode reads/writes them as globals rather than using
-    /// `InstanceType::Own`/`Builtin`.  When this is non-zero, the translation
-    /// loop must rewrite `global.argumentN` accesses to use formal parameters
-    /// instead of emitting `GameMaker.Global.get/set` calls.
+    /// The same as `count` for references with the global instance type. When this
+    /// is non-zero, `global.argumentN` accesses are the formal parameters, not
+    /// `GameMaker.Global.get/set` calls.
     global_arg_count: u16,
 }
 
-/// Scan instructions for implicit `argument0`..`argumentN` references
-/// (variables with Builtin/Own instance type whose name matches `argumentN`)
-/// and `argument[N]` references (Stacktop instance type with name "argument"
-/// preceded by a constant integer push).
+/// How an instruction refers to the arguments of the function.
+enum ArgumentReference {
+    /// `argumentN`, an element of the array it holds (`argumentN[i]`), or
+    /// `argument[N]` with a constant index.
+    Index {
+        index: usize,
+        /// The reference has the global instance type.
+        global: bool,
+    },
+    /// `argument[expr]` or `argument_count`: the whole argument list.
+    WholeList,
+}
+
+/// The argument reference instruction `i` of `instructions` makes, if any.
 ///
-/// Also detects dynamic argument access patterns (`argument_count` reads or
-/// `argument[N]` with a non-constant index) which require a rest parameter.
+/// Arguments are variables named `argument0` to `argument15` with the instance
+/// type self, builtin or argument (-15), and elements of an array named
+/// `argument` (Underanalyzer `SimpleVariableNode.CreateArgumentVariable`).
+fn argument_reference(
+    instructions: &[Instruction],
+    i: usize,
+    inst: &Instruction,
+    ctx: &TranslateCtx,
+) -> Result<Option<ArgumentReference>, String> {
+    let Operand::Variable { var_ref, instance } = &inst.operand else {
+        return Ok(None);
+    };
+    let is_array = is_array_reference(var_ref);
+    let scope = InstanceType::from_i16(*instance);
+    let global = !is_array && scope == Some(InstanceType::Global);
+    if !is_array
+        && !global
+        && !matches!(
+            scope,
+            Some(InstanceType::Own | InstanceType::Builtin | InstanceType::Arg)
+        )
+    {
+        return Ok(None);
+    }
+    let name = resolve_variable_name(inst, ctx)?;
+    if let Some(index) = parse_argument_index(&name) {
+        return Ok(Some(ArgumentReference::Index { index, global }));
+    }
+    if is_array && name == "argument" {
+        // The index is the operand pushed last.
+        return Ok(Some(match preceding_const_int(instructions, i) {
+            Some(index) => ArgumentReference::Index {
+                index: usize::try_from(index)
+                    .map_err(|_| format!("{:#x}: negative argument index {index}", inst.offset))?,
+                global,
+            },
+            None => ArgumentReference::WholeList,
+        }));
+    }
+    Ok((!is_array && name == "argument_count").then_some(ArgumentReference::WholeList))
+}
+
+/// Scan instructions for the arguments the code refers to without declaring them.
 fn scan_implicit_args(
     instructions: &[Instruction],
     ctx: &TranslateCtx,
 ) -> Result<ImplicitArgScan, String> {
-    let mut max_idx: Option<usize> = None;
-    let mut global_max_idx: Option<usize> = None;
-    let mut uses_dynamic_args = false;
+    let mut scan = ImplicitArgScan {
+        count: 0,
+        uses_dynamic_args: false,
+        global_arg_count: 0,
+    };
     for (i, inst) in instructions.iter().enumerate() {
-        if let Operand::Variable { var_ref, instance } = &inst.operand {
-            let it = InstanceType::from_i16(*instance);
-            if matches!(it, Some(InstanceType::Own) | Some(InstanceType::Builtin)) {
-                let name = resolve_variable_name(inst, ctx)?;
-                if let Some(idx) = parse_argument_index(&name) {
-                    max_idx = Some(max_idx.map_or(idx, |m: usize| m.max(idx)));
-                } else if name == "argument_count" {
-                    // Script reads how many arguments were passed — must be variadic.
-                    uses_dynamic_args = true;
-                }
-            } else if matches!(it, Some(InstanceType::Global) | Some(InstanceType::Static)) {
-                // GMS2.3+ pattern: arguments are passed via global/static variables.
-                // The VM copies call-stack args into global.argument0..N before
-                // entering the function.  Static (-15) is used in GMS2.3+ for
-                // argument references within struct/constructor functions.
-                // Detect these so we can rewrite them to formal parameters in
-                // the translation loop.
-                let name = resolve_variable_name(inst, ctx)?;
-                if let Some(idx) = parse_argument_index(&name) {
-                    global_max_idx = Some(global_max_idx.map_or(idx, |m: usize| m.max(idx)));
-                } else if name == "argument_count" {
-                    uses_dynamic_args = true;
-                }
-            } else if matches!(it, Some(InstanceType::Stacktop)) {
-                let name = resolve_variable_name(inst, ctx)?;
-                if name == "argument" {
-                    if let Some(idx) = preceding_const_int(instructions, i) {
-                        // argument[N] pattern (GMS2): preceding instruction pushes the index.
-                        let idx = idx as usize;
-                        max_idx = Some(max_idx.map_or(idx, |m: usize| m.max(idx)));
-                    } else {
-                        // Unknown index — script accesses argument[variable].
-                        uses_dynamic_args = true;
-                    }
-                }
-            } else if is_2d_array_access(var_ref, *instance) {
-                let name = resolve_variable_name(inst, ctx)?;
-                if name == "argument" {
-                    // argument[N] pattern (GM:S): 2D array access, dim2 is the index.
-                    // Pattern: pushi -1, pushi N, push/pop [obj].argument
-                    // dim2 is 1 instruction back from this one.
-                    if let Some(idx) = preceding_const_int(instructions, i) {
-                        let idx = idx as usize;
-                        max_idx = Some(max_idx.map_or(idx, |m: usize| m.max(idx)));
-                    } else {
-                        // Unknown index — script accesses argument[variable].
-                        uses_dynamic_args = true;
-                    }
-                }
+        match argument_reference(instructions, i, inst, ctx)? {
+            Some(ArgumentReference::Index { index, global }) => {
+                let needed = u16::try_from(index + 1).map_err(|_| {
+                    format!("{:#x}: argument index {index} is out of range", inst.offset)
+                })?;
+                let count = if global {
+                    &mut scan.global_arg_count
+                } else {
+                    &mut scan.count
+                };
+                *count = needed.max(*count);
             }
+            Some(ArgumentReference::WholeList) => scan.uses_dynamic_args = true,
+            None => {}
         }
     }
-    Ok(ImplicitArgScan {
-        count: max_idx.map_or(0, |m| (m + 1) as u16),
-        uses_dynamic_args,
-        global_arg_count: global_max_idx.map_or(0, |m| (m + 1) as u16),
-    })
+    Ok(scan)
 }
 
 /// Extract a constant integer from the instruction preceding `idx`, if any.
@@ -597,114 +710,6 @@ fn datatype_to_ir_type(
     }
 }
 
-/// Check if a variable operand represents a 2D array access.
-///
-/// Two index values (dim1, dim2) are popped from the stack before the
-/// variable is accessed. This applies whenever the instance field is a
-/// non-negative object ID — which covers:
-///
-/// - `ref_type == 0x00`: self-context 2D array access (GMS1/GMS2). The
-///   `instance` field is the VARI table's scope owner (NOT the actual
-///   target); the real target is always `self` in an event handler.
-///
-/// Cross-object accesses (`ref_type == 0x10`, etc.) with `instance >= 0`
-/// are handled separately via `is_cross_obj_2d_read`, which additionally
-/// requires that the next array-index signal in the stream is `pushaf` (not
-/// `popaf`).  For WRITE context (popaf follows), the VM leaves `dim1` on the
-/// stack for `popaf` to consume directly — the VARI Push itself is a plain
-/// non-consuming field load.
-///
-/// `ref_type == 0x80` (stacktop) is excluded because it pops a *target
-/// instance* from the stack instead of indices.
-/// `ref_type == 0xA0` (singleton/Builtin) always uses `instance < 0`, so
-/// it is excluded by the `instance >= 0` check.
-fn is_2d_array_access(var_ref: &VariableRef, instance: i16) -> bool {
-    instance >= 0 && var_ref.ref_type == 0
-}
-
-/// Returns `true` when the next pushaf/popaf signal in the remaining
-/// instruction stream is `pushaf` (0xFFFE), indicating a READ context.
-/// Returns `false` for `popaf` (WRITE context), block boundaries, Dup
-/// instructions, or if no array-index signal is found before the end of the
-/// basic block.
-///
-/// Dup triggers an early return of `false` because the only context in which
-/// a Dup appears between a cross-object VARI Push and a pushaf is a compound
-/// assignment (e.g. `arr[i] += v`).  In that case the VARI Push should NOT
-/// consume dim1/dim2 from the translation stack — the compound write path
-/// needs those values for the popaf write-back.
-fn lookahead_next_af_is_pushaf(rest: &[Instruction]) -> bool {
-    for inst in rest {
-        match inst.opcode {
-            Opcode::B
-            | Opcode::Bt
-            | Opcode::Bf
-            | Opcode::Ret
-            | Opcode::Exit
-            | Opcode::PushEnv
-            | Opcode::PopEnv
-            | Opcode::Dup => return false,
-            Opcode::Break => {
-                if let Operand::Break { signal, .. } = inst.operand {
-                    match signal {
-                        0xFFFE => return true,  // pushaf = READ
-                        0xFFFD => return false, // popaf = WRITE
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Returns `true` when a cross-object variable access (`ref_type != 0`,
-/// `ref_type != 0x80`, `instance >= 0`) is used in a 2D array READ context,
-/// i.e. the GML VM pushed `dim1` and `dim2` onto the stack before this VARI
-/// Push and the next array-index signal is `pushaf`.
-///
-/// Example: `AceDoll.charSelect[selected]` (ref_type=0x10) where the result
-/// is then indexed at `[8]` via `pushaf`.
-///
-/// In a WRITE context (popaf follows), `dim1` must be left on the stack for
-/// `popaf` to consume, so this returns `false` and the VARI Push is treated
-/// as a plain field load.
-fn is_cross_obj_2d_read(var_ref: &VariableRef, instance: i16, rest: &[Instruction]) -> bool {
-    instance >= 0
-        && var_ref.ref_type != 0
-        && var_ref.ref_type != 0x80
-        && lookahead_next_af_is_pushaf(rest)
-}
-
-/// Check if a variable operand uses stacktop-via-ref_type encoding.
-///
-/// In older GameMaker bytecode (pre-GMS2), `ref_type == 0x80` with a
-/// non-negative instance type indicates that the target instance is on the
-/// operand stack, similar to the GMS2 Stacktop instance type (-9). The
-/// `instance` field provides a type hint (which object type to expect) but
-/// the actual instance ID is popped from the stack at runtime.
-fn is_stacktop_ref(var_ref: &VariableRef, instance: i16) -> bool {
-    instance >= 0 && var_ref.ref_type == 0x80
-}
-
-/// Check if the next instruction is a stacktop variable access via
-/// `ref_type=0x80` only (not `InstanceType::Stacktop`).
-///
-/// Used by the cross-object sentinel skip in `translate_push_instruction`
-/// where `InstanceType::Stacktop` needs a separate, more precise check
-/// (@@Global@@ only) to avoid false positives on self-access.
-pub(super) fn is_next_stacktop_ref_access(rest: &[Instruction]) -> bool {
-    if let Some(next) = rest.first() {
-        if matches!(next.opcode, Opcode::Push | Opcode::Pop) {
-            if let Operand::Variable { var_ref, instance } = &next.operand {
-                return is_stacktop_ref(var_ref, *instance);
-            }
-        }
-    }
-    false
-}
-
 /// Resolve a branch target offset to (target_offset, BlockId).
 fn resolve_branch_target(
     inst: &Instruction,
@@ -719,13 +724,6 @@ fn resolve_branch_target(
         )
     })?;
     Ok((target, block))
-}
-
-/// Pop a value from the operand stack.
-fn pop(stack: &mut Vec<ValueId>, inst: &Instruction) -> Result<ValueId, String> {
-    stack
-        .pop()
-        .ok_or_else(|| format!("{:#x}: stack underflow on {:?}", inst.offset, inst.opcode))
 }
 
 /// Resolve the fall-through target to (target_offset, BlockId).
@@ -750,86 +748,308 @@ fn resolve_fallthrough(
 // Core translation loop
 // ---------------------------------------------------------------------------
 
-/// Metadata for an active Phase C all-with while-loop.
-struct WithAllLoopMeta {
-    loop_header: BlockId,
-    counter_slot: ValueId,
-    has_other: bool,
+/// An inlined with-block being translated.
+struct OpenWith {
+    /// Index of its loop-back PopEnv.
     popenv_idx: usize,
+    /// The loop, for the kinds that iterate.
+    iteration: Option<WithLoop>,
 }
 
-/// Metadata for an active Phase B classref-with while-loop.
-struct WithClassrefLoopMeta {
-    loop_header: BlockId,
+/// The counted loop over the instances of an inlined with-block.
+struct WithLoop {
+    header: BlockId,
     counter_slot: ValueId,
-    has_other: bool,
+    /// The enclosing `self` and `other`, restored after the loop.
+    outer_self: Option<ValueId>,
+    outer_other: Option<(ValueId, bool)>,
+}
+
+/// The block control reaches after the with-block that ends at `popenv_idx`.
+/// Running off the end of the code ends the function.
+fn block_after_with(
+    unit: &CodeUnit,
+    fb: &mut FunctionBuilder,
     popenv_idx: usize,
+    stack: &OperandStack<ValueId>,
+) -> Result<(BlockId, Vec<ValueId>), String> {
+    let Some(next) = unit.instructions.get(popenv_idx + 1) else {
+        let current = fb.current_block();
+        let end = fb.create_block();
+        fb.switch_to_block(end);
+        fb.ret(None);
+        fb.switch_to_block(current);
+        return Ok((end, Vec::new()));
+    };
+    let block = unit.blocks.map.get(&next.offset).copied().ok_or_else(|| {
+        format!(
+            "{}: no block at post-with offset {:#x}",
+            unit.func_name, next.offset
+        )
+    })?;
+    Ok((block, unit.blocks.branch_args(stack, next.offset)))
+}
+
+/// Start the inlined with-block at `pushenv_idx`: branch into its body, through
+/// the head of a loop over the target's instances when it iterates.
+#[allow(clippy::too_many_arguments)]
+fn open_inlined_with(
+    unit: &CodeUnit,
+    kind: InlinedWith,
+    pushenv_idx: usize,
+    popenv_idx: usize,
+    target: ValueId,
+    fb: &mut FunctionBuilder,
+    stack: &OperandStack<ValueId>,
+    vars: &mut Variables,
+    ctx: &TranslateCtx,
+) -> Result<OpenWith, String> {
+    let body = &unit.instructions[pushenv_idx + 1..popenv_idx];
+    let body_offset = unit.instructions[pushenv_idx + 1].offset;
+    let body_block = unit.blocks.map.get(&body_offset).copied().ok_or_else(|| {
+        format!(
+            "{}: no block at with-body entry {body_offset:#x}",
+            unit.func_name
+        )
+    })?;
+    let body_args = unit.blocks.branch_args(stack, body_offset);
+
+    let (list_function, args, element_ty) = match kind {
+        InlinedWith::SelfOnce => {
+            fb.br(body_block, &body_args).map_err(|e| e.to_string())?;
+            return Ok(OpenWith {
+                popenv_idx,
+                iteration: None,
+            });
+        }
+        // `all`: any instance, whose common base is GMLObject.
+        InlinedWith::All => (
+            "getInstances",
+            vec![],
+            Type::Instance(ctx.gml_object_type_id, vec![]),
+        ),
+        InlinedWith::Class => {
+            let Type::ClassRef(class) = fb.value_type(target) else {
+                return Err(format!(
+                    "{}: with-target of the PushEnv at {:#x} is not an object reference",
+                    unit.func_name, unit.instructions[pushenv_idx].offset
+                ));
+            };
+            (
+                "getInstancesOf",
+                vec![target],
+                Type::Instance(class, vec![]),
+            )
+        }
+    };
+
+    // The runtime declares both as an array of instances (`runtime.ts`).
+    let instances = fb
+        .try_call_named(
+            list_function,
+            &args,
+            Type::Array(Box::new(element_ty.clone())),
+        )
+        .map_err(|e| e.to_string())?;
+    let count = fb.get_field(instances, "length", Type::Float(64));
+    let counter_slot = fb.alloc(Type::Float(64));
+    fb.name_value(counter_slot, "_with_i".to_string());
+    let zero = fb.const_float(0.0);
+    fb.store(counter_slot, zero);
+    let self_slot = fb.alloc(element_ty.clone());
+    fb.name_value(self_slot, "_with_self".to_string());
+
+    let (outer_self, outer_other) = (vars.with_self, vars.with_other);
+    if scan_body_uses_other(body, ctx) {
+        if let Some(value) = vars.self_value(fb, ctx) {
+            let ty = fb.value_type(value).clone();
+            let slot = fb.alloc(ty);
+            fb.name_value(slot, "_with_other".to_string());
+            fb.store(slot, value);
+            vars.with_other = Some((slot, vars.self_is_object(ctx)));
+        }
+    }
+    vars.with_self = Some(self_slot);
+
+    let (exit_block, exit_args) = block_after_with(unit, fb, popenv_idx, stack)?;
+    let header = fb.create_block();
+    fb.br(header, &[]).map_err(|e| e.to_string())?;
+
+    fb.switch_to_block(header);
+    let i = fb.load(counter_slot, Type::Float(64));
+    let more = fb.cmp(CmpKind::Lt, i, count);
+    let iterate = fb.create_block();
+    fb.br_if(more, iterate, &[], exit_block, &exit_args)
+        .map_err(|e| e.to_string())?;
+
+    fb.switch_to_block(iterate);
+    let i = fb.load(counter_slot, Type::Float(64));
+    let instance = fb.get_index(instances, i, element_ty);
+    fb.store(self_slot, instance);
+    fb.br(body_block, &body_args).map_err(|e| e.to_string())?;
+
+    Ok(OpenWith {
+        popenv_idx,
+        iteration: Some(WithLoop {
+            header,
+            counter_slot,
+            outer_self,
+            outer_other,
+        }),
+    })
+}
+
+/// End an inlined with-block at its loop-back PopEnv: branch to the next
+/// iteration, or past the block when it runs once.
+fn close_inlined_with(
+    unit: &CodeUnit,
+    open: OpenWith,
+    fb: &mut FunctionBuilder,
+    stack: &OperandStack<ValueId>,
+    vars: &mut Variables,
+) -> Result<(), String> {
+    match open.iteration {
+        None => {
+            let (block, args) = block_after_with(unit, fb, open.popenv_idx, stack)?;
+            fb.br(block, &args).map_err(|e| e.to_string())
+        }
+        Some(iteration) => {
+            let i = fb.load(iteration.counter_slot, Type::Float(64));
+            let one = fb.const_float(1.0);
+            let next = fb.add(i, one).map_err(|e| e.to_string())?;
+            fb.store(iteration.counter_slot, next);
+            vars.with_self = iteration.outer_self;
+            vars.with_other = iteration.outer_other;
+            fb.br(iteration.header, &[]).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Translate the with-block at `pushenv_idx` as a closure over its body, called
+/// for each instance of `target`: `withInstances(target, closure)`.
+#[allow(clippy::too_many_arguments)]
+fn translate_with_closure(
+    unit: &CodeUnit,
+    pushenv_idx: usize,
+    popenv_idx: usize,
+    target: ValueId,
+    fb: &mut FunctionBuilder,
+    vars: &Variables,
+    ctx: &TranslateCtx,
+    extra_funcs: &mut Vec<Function>,
+) -> Result<(), String> {
+    let func_name = unit.func_name;
+    let offset = unit.instructions[pushenv_idx].offset;
+    let body_insts = &unit.instructions[pushenv_idx + 1..popenv_idx];
+
+    // Always capture _rt (the runtime handle) as the first capture so the
+    // with-body closure can pass it to GameMaker.* intrinsic calls.
+    let mut captured_names: Vec<String> = vec!["_rt".to_string()];
+    let mut capture_vals: Vec<ValueId> = vec![unit.rt_val];
+    // The enclosing self is the body's `other`, the capture after `_rt`.
+    let enclosing_self = vars.self_value(fb, ctx);
+    let other = enclosing_self.filter(|_| scan_body_uses_other(body_insts, ctx));
+    if let Some(value) = other {
+        captured_names.push("_other".to_string());
+        capture_vals.push(value);
+    }
+    // Capture any argument[N] variables the with-body reads from the outer
+    // function.  The inner closure has no argument params of its own, so
+    // each outer argument[N] must be passed in as a named capture.
+    for n in scan_body_argument_indices(body_insts, ctx)? {
+        let captured_key = format!("_argument{n}");
+        // In a nested with-body, the outer argument is already in
+        // locals as `_argumentN` (an alloc slot).  Load from there.
+        let value = if let Some(&slot) = vars.locals.get(&captured_key) {
+            load_slot(fb, slot)
+        } else {
+            // Top-level: argument is a formal param of the outer function.
+            ctx.argument_param(fb, n).ok_or_else(|| {
+                format!(
+                    "{func_name}: with-body at {offset:#x} reads argument{n}, which the enclosing function does not declare"
+                )
+            })?
+        };
+        captured_names.push(captured_key);
+        capture_vals.push(value);
+    }
+    for name in scan_body_local_names(body_insts, ctx, &vars.locals)? {
+        let &slot = vars
+            .locals
+            .get(&name)
+            .expect("captured local must have an alloc slot");
+        capture_vals.push(load_slot(fb, slot));
+        captured_names.push(name);
+    }
+
+    // What the target says about the iteration target `_self`.
+    let target_const = fb
+        .try_resolve_const(target)
+        .and_then(|c| variable_access::const_as_i64(&c));
+    let (instance_class, self_is_object) = if let Type::ClassRef(class) = fb.value_type(target) {
+        let name = ctx
+            .classref_types
+            .iter()
+            .find_map(|(name, id)| (*id == class).then_some(name.as_str()));
+        (name, true)
+    } else if Some(target) == enclosing_self {
+        (ctx.class_name, vars.self_is_object(ctx))
+    } else if target_const == Some(-3) {
+        // `-3 = all`: any instance, whose common base is GMLObject.
+        (Some("GMLObject"), true)
+    } else {
+        (None, !ctx.has_structs())
+    };
+
+    // Build the inner closure function (may recursively extract nested withs).
+    let inner_name = format!("{func_name}_with_{offset:04x}");
+    let inner_func = translate_with_body(
+        &WithBodyCtx {
+            body_insts,
+            inner_name: &inner_name,
+            ctx,
+            captured_names: &captured_names,
+            other_ty: other.map(|value| fb.value_type(value).clone()),
+            other_is_object: vars.self_is_object(ctx),
+            instance_class,
+            self_is_object,
+            exit_offset: unit.instructions[popenv_idx].offset,
+        },
+        extra_funcs,
+    )?;
+    extra_funcs.push(inner_func);
+
+    let closure_ty = fb.fresh_var();
+    let closure_val = fb.make_closure(&inner_name, &capture_vals, closure_ty);
+    fb.try_call_named(
+        "GameMaker.Instance.withInstances",
+        &[unit.rt_val, target, closure_val],
+        Type::Void,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Core translation loop shared by [`translate_code_entry`] and [`translate_with_body`].
 ///
-/// Handles the `skip_until` mechanism that skips over with-body instruction ranges
-/// (they are extracted into separate closure functions instead of being translated
-/// inline).  Returns `true` if the last block was terminated.
-#[allow(clippy::too_many_arguments)]
+/// Skips the bodies of with-blocks that are extracted into closure functions
+/// instead of being translated inline.  Returns `true` if the last block was
+/// terminated.
 fn run_translation_loop(
-    instructions: &[Instruction],
-    func_name: &str,
+    unit: &CodeUnit<'_>,
     fb: &mut FunctionBuilder,
-    block_map: &HashMap<usize, BlockId>,
-    block_params: &HashMap<usize, Vec<ValueId>>,
-    block_entry_depths: &HashMap<usize, usize>,
-    with_ranges: &HashMap<usize, usize>,
-    self_with_indices: &HashSet<usize>,
-    all_with_indices: &HashSet<usize>,
-    classref_with_indices: &HashSet<usize>,
-    locals: &mut HashMap<String, ValueId>,
+    vars: &mut Variables,
     ctx: &TranslateCtx<'_>,
     extra_funcs: &mut Vec<Function>,
-    global_arg_count: u16,
-    rt_val: ValueId,
-    with_exit_offset: Option<usize>,
 ) -> Result<bool, String> {
-    // Loop-back PopEnv of every inlined self-with (`with (self)`): the body runs
-    // once, so the PopEnv falls through to the code after the with-block.
-    let self_with_popenvs: HashSet<usize> = with_ranges
-        .iter()
-        .filter(|(pushenv_idx, _)| self_with_indices.contains(pushenv_idx))
-        .map(|(_, &popenv_idx)| popenv_idx)
-        .collect();
-    let mut stack: Vec<ValueId> = Vec::new();
-    // Track GML type sizes (in 4-byte units) for each value on the stack.
-    // Used by Dup to compute correct item count when items have different sizes
-    // (e.g., Variable = 4 units vs Int16 = 1 unit).
-    let mut gml_sizes: HashMap<ValueId, u8> = HashMap::new();
+    let instructions = unit.instructions;
+    let mut stack: OperandStack<ValueId> = OperandStack::new();
     let mut terminated = false;
-    // Phase C: stack of active all-with while-loops (with(-3) inlined as loops).
-    let mut with_all_loop_stack: Vec<WithAllLoopMeta> = Vec::new();
-    // Phase B: stack of active classref-with while-loops (with(ClassName) inlined as loops).
-    let mut with_classref_loop_stack: Vec<WithClassrefLoopMeta> = Vec::new();
-    // Set to true when a 2D array VARI read leaves the original dim indices on
-    // the stack (compound assignment Dup pattern). The subsequent Pop must use
-    // reversed pop order: value on top, dim1 below, _dim2 at bottom.
-    let mut compound_2d_pending = false;
-    // Array INDEX captured by pushac (0xFFFC) for use by popaf (0xFFFD).
-    // pushac saves the index so popaf can pop ARRAY and VALUE from the
-    // stack independently, then write ARRAY[INDEX] = VALUE.
-    let mut pushac_array: Option<ValueId> = None;
-    // Set to true by Dup(swap) (DupExtra != 0 with dup_size > 0) which appears
-    // immediately before popaf in compound array element writes (e.g. `arr[i] += x`).
-    // In the compound pattern the stack order at popaf time is [..., ARRAY, INDEX, VALUE]
-    // (ARRAY below INDEX), which is the REVERSE of the simple-write order
-    // [..., INDEX, ARRAY, VALUE].  This flag tells popaf to pop INDEX before ARRAY.
-    let mut compound_popaf_pending = false;
+    // The inlined with-blocks around the current instruction, innermost last.
+    let mut open_withs: Vec<OpenWith> = Vec::new();
     // When Some(n), skip instructions with index < n (with-body instructions
     // that have been extracted into a closure).
     let mut skip_until: Option<usize> = None;
-    // Track pushref OBJT values: ValueId → class name. Populated by translate_instruction
-    // for signal 0xFFF5 with type_tag==0, consumed at PushEnv to type the with-body _self.
-    let mut obj_ref_values: HashMap<ValueId, String> = HashMap::new();
-    // Set when Call @@Global@@ pushes the global scope. The PushI -9 skip uses this
-    // to also check InstanceType::Stacktop (not just ref_type=0x80).
-    let mut global_scope_on_stack = false;
 
     for (inst_idx, inst) in instructions.iter().enumerate() {
         // Skip instructions that belong to a with-body extracted as a closure.
@@ -842,431 +1062,61 @@ fn run_translation_loop(
 
         // Check if this instruction starts a new block.
         if inst_idx > 0 {
-            if let Some(&block) = block_map.get(&inst.offset) {
+            if let Some(&block) = unit.blocks.map.get(&inst.offset) {
                 // Emit fall-through branch if previous block wasn't terminated.
                 if !terminated {
-                    let depth = block_entry_depths.get(&inst.offset).copied().unwrap_or(0);
-                    let args = get_branch_args(&stack, depth);
-                    fb.br(block, &args).unwrap();
+                    let args = unit.blocks.branch_args(&stack, inst.offset);
+                    fb.br(block, &args).map_err(|e| e.to_string())?;
                 }
                 fb.switch_to_block(block);
-                stack.clear();
-                compound_2d_pending = false;
-                pushac_array = None;
-                compound_popaf_pending = false;
-                if let Some(params) = block_params.get(&inst.offset) {
-                    for &p in params {
-                        // Block params are Variable-sized (16 bytes = 4 units).
-                        gml_sizes.insert(p, 4);
-                    }
-                    stack.extend(params.iter().copied());
-                }
+                stack = unit.blocks.enter(inst.offset, fb);
                 terminated = false;
             }
+        }
+
+        // The loop-back PopEnv of the innermost inlined with-block. When the code
+        // before it is terminated, the block is left another way.
+        if open_withs.last().is_some_and(|w| w.popenv_idx == inst_idx) {
+            if let Some(open) = open_withs.pop() {
+                close_inlined_with(unit, open, fb, &stack, vars)?;
+            }
+            terminated = true;
+            continue;
         }
 
         if terminated {
             continue;
         }
 
-        // Special handling for PushEnv: extract the with-body as a closure.
         if inst.opcode == Opcode::PushEnv {
-            if let Some(&popenv_idx) = with_ranges.get(&inst_idx) {
-                let target_obj = pop(&mut stack, inst)?;
-
-                // Self-with (-9 sentinel): inline body into outer CFG, no closure needed.
-                if self_with_indices.contains(&inst_idx) {
-                    let body_entry_inst = instructions.get(inst_idx + 1).ok_or_else(|| {
-                        format!("{func_name}: PushEnv at {:#x} has empty body", inst.offset)
-                    })?;
-                    let body_entry_block =
-                        *block_map.get(&body_entry_inst.offset).ok_or_else(|| {
-                            format!(
-                                "{func_name}: no block at self-with body entry {:#x}",
-                                body_entry_inst.offset
-                            )
-                        })?;
-                    let depth = block_entry_depths
-                        .get(&body_entry_inst.offset)
-                        .copied()
-                        .unwrap_or(0);
-                    let args = get_branch_args(&stack, depth);
-                    fb.br(body_entry_block, &args).unwrap();
-                    terminated = true;
-                    continue;
-                }
-
-                // Phase C: all-with (-3 sentinel) — inline body as a while-loop.
-                if all_with_indices.contains(&inst_idx) {
-                    let body_entry_off = instructions[inst_idx + 1].offset;
-                    let body_entry_block = *block_map.get(&body_entry_off).ok_or_else(|| {
-                        format!("{func_name}: no block at all-with body entry {body_entry_off:#x}")
-                    })?;
-                    let loop_exit_off = instructions
-                        .get(popenv_idx + 1)
-                        .ok_or_else(|| {
-                            format!(
-                                "{func_name}: with-block loop at {:#x} is the last code of the entry",
-                                inst.offset
-                            )
-                        })?
-                        .offset;
-                    let loop_exit_block = *block_map.get(&loop_exit_off).ok_or_else(|| {
-                        format!("{func_name}: no block at all-with loop exit {loop_exit_off:#x}")
-                    })?;
-
-                    // Emit pre-loop setup in the current block.
-                    let instances_ty = fb.fresh_var();
-                    let instances_val = fb
-                        .try_call_named("getInstances", &[], instances_ty)
-                        .map_err(|e| e.to_string())?;
-                    let n_ty = fb.fresh_var();
-                    let n_val = fb.get_field(instances_val, "length", n_ty);
-                    let counter_slot = fb.alloc(Type::Float(64));
-                    fb.name_value(counter_slot, "_with_i".to_string());
-                    let i_init = fb.const_float(0.0);
-                    fb.store(counter_slot, i_init);
-                    let gml_obj_ty = Type::Instance(ctx.gml_object_type_id, vec![]);
-                    let self_slot = fb.alloc(gml_obj_ty.clone());
-                    fb.name_value(self_slot, "_with_self".to_string());
-                    let body_insts = &instructions[inst_idx + 1..popenv_idx];
-                    let has_outer_self = ctx.has_self && scan_body_uses_other(body_insts, ctx);
-                    if has_outer_self {
-                        let outer_self_ty = ctx
-                            .class_name
-                            .and_then(|n| ctx.instance_types.get(n).copied())
-                            .map(|id| Type::Instance(id, vec![]))
-                            .unwrap_or_else(|| fb.fresh_var());
-                        let other_slot = fb.alloc(outer_self_ty);
-                        fb.name_value(other_slot, "_with_other".to_string());
-                        let outer_self = ctx.self_param(fb);
-                        fb.store(other_slot, outer_self);
-                        locals.insert("__with_other__".to_string(), other_slot);
-                    }
-
-                    // Create loop_header block (no params → WhileLoop shape).
-                    let loop_header = fb.create_block();
-                    fb.br(loop_header, &[]).unwrap();
-
-                    // Emit loop_header: load counter, compare, conditional branch.
-                    fb.switch_to_block(loop_header);
-                    let i_h = fb.load(counter_slot, Type::Float(64));
-                    let cond = fb.cmp(CmpKind::Lt, i_h, n_val);
-                    let with_init_block = fb.create_block();
-                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[])
-                        .unwrap();
-
-                    // Emit with_init_block: load current instance and store into self_slot.
-                    fb.switch_to_block(with_init_block);
-                    let i_b = fb.load(counter_slot, Type::Float(64));
-                    let self_i = fb.get_index(instances_val, i_b, gml_obj_ty);
-                    fb.store(self_slot, self_i);
-                    fb.br(body_entry_block, &[]).unwrap();
-
-                    // Make self_slot accessible to body translation.
-                    locals.insert("__with_self__".to_string(), self_slot);
-                    with_all_loop_stack.push(WithAllLoopMeta {
-                        loop_header,
-                        counter_slot,
-                        has_other: has_outer_self,
-                        popenv_idx,
-                    });
-                    terminated = true;
-                    continue;
-                }
-
-                // Phase B: class-ref with — inline as a filtered instance loop.
-                if classref_with_indices.contains(&inst_idx) {
-                    let body_entry_off = instructions[inst_idx + 1].offset;
-                    let body_entry_block = *block_map.get(&body_entry_off).ok_or_else(|| {
-                        format!(
-                            "{func_name}: no block at classref-with body entry {body_entry_off:#x}"
-                        )
-                    })?;
-                    let loop_exit_off = instructions
-                        .get(popenv_idx + 1)
-                        .ok_or_else(|| {
-                            format!(
-                                "{func_name}: with-block loop at {:#x} is the last code of the entry",
-                                inst.offset
-                            )
-                        })?
-                        .offset;
-                    let loop_exit_block = *block_map.get(&loop_exit_off).ok_or_else(|| {
-                        format!(
-                            "{func_name}: no block at classref-with loop exit {loop_exit_off:#x}"
-                        )
-                    })?;
-
-                    // The loop variable is an instance of the with-target's class.
-                    let class_name = obj_ref_values.get(&target_obj).ok_or_else(|| {
-                        format!(
-                            "{func_name}: with-target of the PushEnv at {:#x} is not an object reference",
-                            inst.offset
-                        )
-                    })?;
-                    let self_ty = ctx
-                        .classref_types
-                        .get(class_name.as_str())
-                        .copied()
-                        .map(|id| Type::Instance(id, vec![]))
-                        .ok_or_else(|| {
-                            format!("{func_name}: with-target class {class_name} is not in OBJT")
-                        })?;
-
-                    // Emit pre-loop setup.
-                    let instances_ty = fb.fresh_var();
-                    let instances_val = fb
-                        .try_call_named("getInstancesOf", &[target_obj], instances_ty)
-                        .map_err(|e| e.to_string())?;
-                    let n_ty = fb.fresh_var();
-                    let n_val = fb.get_field(instances_val, "length", n_ty);
-                    let counter_slot = fb.alloc(Type::Float(64));
-                    fb.name_value(counter_slot, "_with_i".to_string());
-                    let i_init = fb.const_float(0.0);
-                    fb.store(counter_slot, i_init);
-                    let self_slot = fb.alloc(self_ty.clone());
-                    fb.name_value(self_slot, "_with_self".to_string());
-                    let body_insts_b = &instructions[inst_idx + 1..popenv_idx];
-                    let has_outer_self = ctx.has_self && scan_body_uses_other(body_insts_b, ctx);
-                    if has_outer_self {
-                        let outer_self_ty = ctx
-                            .class_name
-                            .and_then(|n| ctx.instance_types.get(n).copied())
-                            .map(|id| Type::Instance(id, vec![]))
-                            .unwrap_or_else(|| fb.fresh_var());
-                        let other_slot = fb.alloc(outer_self_ty);
-                        fb.name_value(other_slot, "_with_other".to_string());
-                        let outer_self = ctx.self_param(fb);
-                        fb.store(other_slot, outer_self);
-                        locals.insert("__with_other__".to_string(), other_slot);
-                    }
-
-                    let loop_header = fb.create_block();
-                    fb.br(loop_header, &[]).unwrap();
-
-                    fb.switch_to_block(loop_header);
-                    let i_h = fb.load(counter_slot, Type::Float(64));
-                    let cond = fb.cmp(CmpKind::Lt, i_h, n_val);
-                    let with_init_block = fb.create_block();
-                    fb.br_if(cond, with_init_block, &[], loop_exit_block, &[])
-                        .unwrap();
-
-                    fb.switch_to_block(with_init_block);
-                    let i_b = fb.load(counter_slot, Type::Float(64));
-                    let self_i = fb.get_index(instances_val, i_b, self_ty);
-                    fb.store(self_slot, self_i);
-                    fb.br(body_entry_block, &[]).unwrap();
-
-                    locals.insert("__with_self__".to_string(), self_slot);
-                    with_classref_loop_stack.push(WithClassrefLoopMeta {
-                        loop_header,
-                        counter_slot,
-                        has_other: has_outer_self,
-                        popenv_idx,
-                    });
-                    terminated = true;
-                    continue;
-                }
-
-                let body_insts = &instructions[inst_idx + 1..popenv_idx];
-
-                // Determine which outer locals the body needs to capture.
-                let scanned_names = scan_body_local_names(body_insts, ctx, locals)?;
-                // If the outer context has a self and the body accesses `other`, capture
-                // the outer self as _other (prepended so it becomes the first capture param).
-                let has_outer_self = ctx.has_self && scan_body_uses_other(body_insts, ctx);
-                // Always capture _rt (the runtime handle) as the first capture so the
-                // with-body closure can pass it to GameMaker.* intrinsic calls.
-                let mut captured_names: Vec<String> = vec!["_rt".to_string()];
-                let mut capture_vals: Vec<ValueId> = vec![rt_val];
-                if has_outer_self {
-                    captured_names.push("_other".to_string());
-                    capture_vals.push(ctx.self_param(fb));
-                }
-                // Capture any argument[N] variables the with-body reads from the outer
-                // function.  The inner closure has no argument params of its own, so
-                // each outer argument[N] must be passed in as a named capture.
-                for n in scan_body_argument_indices(body_insts, ctx)? {
-                    let captured_key = format!("_argument{n}");
-                    // In a nested with-body, the outer argument is already in
-                    // locals as `_argumentN` (an alloc slot).  Load from there.
-                    if let Some(&slot) = locals.get(&captured_key) {
-                        captured_names.push(captured_key);
-                        let ty = fb.fresh_var();
-                        capture_vals.push(fb.load(slot, ty));
-                    } else {
-                        // Top-level: argument is a formal param of the outer function.
-                        let Some(outer_param) = ctx.argument_param(fb, n) else {
-                            return Err(format!(
-                                "{func_name}: with-body at {:#x} reads argument{n}, which the enclosing function does not declare",
-                                inst.offset
-                            ));
-                        };
-                        captured_names.push(captured_key);
-                        capture_vals.push(outer_param);
-                    }
-                }
-                for name in &scanned_names {
-                    captured_names.push(name.clone());
-                    let &slot = locals
-                        .get(name)
-                        .expect("captured local must have an alloc slot");
-                    let ty = fb.fresh_var();
-                    capture_vals.push(fb.load(slot, ty));
-                }
-
-                // Determine the class of the with-target (if it's a typed OBJT pushref).
-                let mut instance_class: Option<&str> =
-                    obj_ref_values.get(&target_obj).map(String::as_str);
-                // `with (self)` pushes the GML self-sentinel (-9) as the target.
-                // In that case, use the outer context's class name so that `_self`
-                // is typed as the enclosing object rather than an anonymous type var.
-                if instance_class.is_none() {
-                    let target_const = fb.try_resolve_const(target_obj);
-                    let target_i64 = target_const.as_ref().and_then(|c| match c {
-                        Constant::Int(n) => Some(i64::from(*n)),
-                        Constant::Int64(n) => Some(*n),
-                        Constant::Float(f) => {
-                            let i = *f as i64;
-                            if i as f64 == *f {
-                                Some(i)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    });
-                    match target_i64 {
-                        Some(-9) => {
-                            // `with (self)` — type `_self` as the enclosing class.
-                            instance_class = ctx.class_name;
-                        }
-                        Some(-3) => {
-                            // `-3 = all`: any instance, whose common base is GMLObject.
-                            instance_class = Some("GMLObject");
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Build the inner closure function (may recursively extract nested withs).
-                let inner_name = format!("{func_name}_with_{:04x}", inst.offset);
-                let inner_func = translate_with_body(
-                    &WithBodyCtx {
-                        body_insts,
-                        inner_name: &inner_name,
-                        ctx,
-                        captured_names: &captured_names,
-                        has_outer_self,
-                        instance_class,
-                        exit_offset: instructions[popenv_idx].offset,
-                    },
-                    extra_funcs,
-                )?;
-                extra_funcs.push(inner_func);
-
-                // Emit: withInstances(target, closure).
-                let closure_ty = fb.fresh_var();
-                let closure_val = fb.make_closure(&inner_name, &capture_vals, closure_ty);
-                fb.try_call_named(
-                    "GameMaker.Instance.withInstances",
-                    &[rt_val, target_obj, closure_val],
-                    Type::Void,
-                )
-                .map_err(|e| e.to_string())?;
-
-                // Branch unconditionally to the post-with block; running off the
-                // end of the code after the with-block ends the function.
-                let post_with_idx = popenv_idx + 1;
-                if post_with_idx < instructions.len() {
-                    let post_with_off = instructions[post_with_idx].offset;
-                    let fall_block = block_map.get(&post_with_off).copied().ok_or_else(|| {
-                        format!("{func_name}: no block at post-with offset {post_with_off:#x}")
-                    })?;
-                    let depth = block_entry_depths.get(&post_with_off).copied().unwrap_or(0);
-                    let args = get_branch_args(&stack, depth);
-                    fb.br(fall_block, &args).unwrap();
+            if let Some(&popenv_idx) = unit.with_ranges.get(&inst_idx) {
+                let target = stack.pop_instance(inst)?;
+                if let Some(&kind) = unit.inlined_withs.get(&inst_idx) {
+                    open_withs.push(open_inlined_with(
+                        unit, kind, inst_idx, popenv_idx, target, fb, &stack, vars, ctx,
+                    )?);
                 } else {
-                    fb.ret(None);
+                    translate_with_closure(
+                        unit,
+                        inst_idx,
+                        popenv_idx,
+                        target,
+                        fb,
+                        vars,
+                        ctx,
+                        extra_funcs,
+                    )?;
+                    let (block, args) = block_after_with(unit, fb, popenv_idx, &stack)?;
+                    fb.br(block, &args).map_err(|e| e.to_string())?;
+                    // Skip the body instructions and the PopEnv; resume after PopEnv.
+                    skip_until = Some(popenv_idx + 1);
                 }
                 terminated = true;
-                // Skip the body instructions and the PopEnv; resume after PopEnv.
-                skip_until = Some(popenv_idx + 1);
                 continue;
             }
         }
 
-        // Loop-back PopEnv of an inlined self-with: fall through.
-        if inst.opcode == Opcode::PopEnv && self_with_popenvs.contains(&inst_idx) {
-            let (fall_off, fall) = resolve_fallthrough(instructions, inst_idx, block_map)?;
-            let args = get_branch_args(
-                &stack,
-                block_entry_depths.get(&fall_off).copied().unwrap_or(0),
-            );
-            fb.br(fall, &args).unwrap();
-            terminated = true;
-            continue;
-        }
-
-        // Phase C: intercept the back-edge PopEnv for all-with loops.
-        if inst.opcode == Opcode::PopEnv {
-            if let Some(meta) = with_all_loop_stack.last() {
-                if inst_idx == meta.popenv_idx {
-                    let i = fb.load(meta.counter_slot, Type::Float(64));
-                    let one = fb.const_float(1.0);
-                    let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
-                    fb.store(meta.counter_slot, i_next);
-                    fb.br(meta.loop_header, &[]).unwrap();
-                    terminated = true;
-                    locals.remove("__with_self__");
-                    if meta.has_other {
-                        locals.remove("__with_other__");
-                    }
-                    with_all_loop_stack.pop();
-                    continue;
-                }
-            }
-            // Phase B: intercept the back-edge PopEnv for classref-with loops.
-            if let Some(meta) = with_classref_loop_stack.last() {
-                if inst_idx == meta.popenv_idx {
-                    let i = fb.load(meta.counter_slot, Type::Float(64));
-                    let one = fb.const_float(1.0);
-                    let i_next = fb.add(i, one).map_err(|e| e.to_string())?;
-                    fb.store(meta.counter_slot, i_next);
-                    fb.br(meta.loop_header, &[]).unwrap();
-                    terminated = true;
-                    locals.remove("__with_self__");
-                    if meta.has_other {
-                        locals.remove("__with_other__");
-                    }
-                    with_classref_loop_stack.pop();
-                    continue;
-                }
-            }
-        }
-
-        translate_instruction(
-            inst,
-            instructions,
-            inst_idx,
-            fb,
-            &mut stack,
-            block_map,
-            locals,
-            ctx,
-            &mut terminated,
-            block_entry_depths,
-            &mut gml_sizes,
-            &mut compound_2d_pending,
-            &mut pushac_array,
-            &mut compound_popaf_pending,
-            global_arg_count,
-            &mut obj_ref_values,
-            &mut global_scope_on_stack,
-            rt_val,
-            with_exit_offset,
-        )?;
+        translate_instruction(unit, inst_idx, fb, &mut stack, vars, ctx, &mut terminated)?;
     }
 
     Ok(terminated)
