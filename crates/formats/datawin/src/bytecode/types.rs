@@ -92,10 +92,10 @@ pub enum InstanceType {
     Local = -7,
     /// Stack-top instance (GMS2).
     Stacktop = -9,
+    /// Argument variable (GMS2.3+; Underanalyzer `IGMInstruction.InstanceType`).
+    Arg = -15,
     /// Static variable (GMS2.3+).
-    Static = -15,
-    /// Argument variable.
-    Arg = -16,
+    Static = -16,
 }
 
 impl InstanceType {
@@ -109,8 +109,8 @@ impl InstanceType {
             -6 => Some(Self::Builtin),
             -7 => Some(Self::Local),
             -9 => Some(Self::Stacktop),
-            -15 => Some(Self::Static),
-            -16 => Some(Self::Arg),
+            -15 => Some(Self::Arg),
+            -16 => Some(Self::Static),
             _ => None,
         }
     }
