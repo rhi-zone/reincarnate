@@ -47,8 +47,8 @@ jobs:
 
       - name: Compile .ksy specs to Python
         run: |
-          /tmp/kaitai-struct-compiler-0.11/bin/ksc -t python game_maker_data.ksy
-          /tmp/kaitai-struct-compiler-0.11/bin/ksc -t python gml_bytecode.ksy
+          /tmp/kaitai-struct-compiler-0.11/bin/kaitai-struct-compiler -t python game_maker_data.ksy
+          /tmp/kaitai-struct-compiler-0.11/bin/kaitai-struct-compiler -t python gml_bytecode.ksy
 
       - name: Validate fixtures against Kaitai-parsed structure
         run: python3 tests/kaitai_validate.py

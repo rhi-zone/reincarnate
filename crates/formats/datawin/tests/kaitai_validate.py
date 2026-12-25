@@ -173,16 +173,17 @@ def check_glob(glob_kaitai, exp_glob):
 
 
 def check_lang(lang_kaitai, exp_lang):
-    """Validate LANG chunk: flat entry_count + count + entries (StringRefs skipped)."""
+    """Validate LANG chunk: counts, and list lengths per language (StringRefs skipped)."""
+    check("lang.unknown1", lang_kaitai.unknown1, exp_lang["_unknown1"])
     check("lang.entry_count", lang_kaitai.entry_count, exp_lang["entry_count"])
-    check("lang.count", lang_kaitai.actual_count, exp_lang["count"])
-    for i, exp_entry in enumerate(exp_lang.get("entries", [])):
-        prefix = f"lang.entries[{i}]"
-        # name and region are raw u32 StringRef offsets — cannot resolve without STRG seek
-        if "_name" in exp_entry:
-            print(f"  {SKIP}  {prefix}._name (StringRef — Kaitai limitation)")
-        if "_region" in exp_entry:
-            print(f"  {SKIP}  {prefix}._region (StringRef — Kaitai limitation)")
+    check("lang.count", lang_kaitai.language_count, exp_lang["count"])
+    check("lang.entry_ids", len(lang_kaitai.entry_ids), len(exp_lang["_entry_ids"]))
+    for i, exp_language in enumerate(exp_lang["_languages"]):
+        prefix = f"lang.languages[{i}]"
+        check(f"{prefix}.entries", len(lang_kaitai.languages[i].entries), len(exp_language["_entries"]))
+        # name, region and entries are raw u32 StringRef offsets — cannot resolve without STRG seek
+        print(f"  {SKIP}  {prefix} strings (StringRef — Kaitai limitation)")
+    check("lang bytes left", lang_kaitai._io.size() - lang_kaitai._io.pos(), 0)
 
 
 def check_seqn(seqn_kaitai, exp_seqn):

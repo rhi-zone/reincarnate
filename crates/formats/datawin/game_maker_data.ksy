@@ -1495,18 +1495,28 @@ types:
       Language and localization configuration.
       Present only when bytecode_version >= 16.
     seq:
+      - id: unknown1
+        type: u4
+        doc: Meaning unknown (UndertaleModTool names it Unknown1).
+      - id: language_count
+        type: u4
       - id: entry_count
         type: u4
-        doc: Declared entry count header (may differ from actual_count).
-      - id: actual_count
+        doc: Number of entry identifiers, and of strings in each language.
+      - id: entry_ids
         type: u4
-        doc: Actual number of lang_entry structs that follow.
-      - id: entries
-        type: lang_entry
         repeat: expr
-        repeat-expr: actual_count
+        repeat-expr: entry_count
+        doc: StringRefs — entry identifiers.
+      - id: languages
+        type: lang_language(entry_count)
+        repeat: expr
+        repeat-expr: language_count
 
-  lang_entry:
+  lang_language:
+    params:
+      - id: entry_count
+        type: u4
     seq:
       - id: name
         type: u4
@@ -1514,3 +1524,8 @@ types:
       - id: region
         type: u4
         doc: StringRef — region/locale code (e.g. "en-GB", "fr-FR").
+      - id: entries
+        type: u4
+        repeat: expr
+        repeat-expr: entry_count
+        doc: StringRefs — one per entry identifier, in the same order.
