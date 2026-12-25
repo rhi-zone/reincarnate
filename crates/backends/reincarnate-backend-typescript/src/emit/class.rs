@@ -99,7 +99,13 @@ pub(super) fn emit_functions(
     // downstream emit functions so they don't need direct module access.
     let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
     let effective_lowering_ref: &LoweringConfig = &effective_lowering;
-    let call_names = crate::lower::collect_call_names(module);
+    let mut call_names = crate::lower::collect_call_names(module);
+    if !stateful_system_aliases.is_empty() {
+        call_names.given_runtime = all_ids
+            .iter()
+            .map(|&id| module.name_table.func_name(id).to_string())
+            .collect();
+    }
     for id in all_ids {
         let func_name = module.name_table.func_name(id).to_string();
         emit_function(
@@ -150,6 +156,7 @@ pub(super) fn emit_function(
         self_param_name: None,
         stateful_names: call_names.stateful.clone(),
         rt_via_this: false,
+        given_runtime: call_names.given_runtime.clone(),
     };
     let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {
@@ -542,6 +549,7 @@ fn emit_class_method(
         stateful_names: call_names.stateful.clone(),
         // Class methods access the runtime via `this._rt`, not a JS parameter.
         rt_via_this: true,
+        given_runtime: call_names.given_runtime.clone(),
     };
     let js_func = crate::lower::lower_function(&ast, &ctx)?;
     let mut js_func = match engine {

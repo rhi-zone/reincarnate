@@ -93,25 +93,97 @@ fn try_parse_nth_str(s: &str) -> Option<u32> {
     None
 }
 
-/// Precedence levels for Harlowe operators.
+/// Precedence levels for Harlowe operators, from Harlowe's table (`precedenceTable` in
+/// the runner, 3.3; the same order in the compiler, 3.0 to 3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
-enum Prec {
+pub(super) enum Prec {
     None = 0,
     Assign = 1,   // `to`
-    Or = 2,       // `or`
-    And = 3,      // `and`
-    Equality = 4, // `is`, `is not`, `contains`, `is in`
-    Compare = 5,  // `<`, `>`, `<=`, `>=`
-    Add = 6,      // `+`, `-`
-    Mul = 7,      // `*`, `/`, `%`
-    Unary = 8,    // `not`, unary `-`
-    Access = 9,   // `'s`, `of`
+    Logic = 2,    // `and`, `or`
+    Equality = 3, // `is`, `is not`
+    Contains = 4, // `contains`, `is in`, `is not in`
+    IsA = 5,      // `is a`, `is not a`
+    Compare = 6,  // `<`, `>`, `<=`, `>=`
+    Add = 7,      // `+`, `-`
+    Mul = 8,      // `*`, `/`, `%`
+    Unary = 9,    // `not`, unary `-`
+    Access = 10,  // `'s`, `of`
+}
+
+impl Prec {
+    /// The lowest level the right operand of a left-associative operator may have.
+    fn next(self) -> Self {
+        match self {
+            Prec::None => Prec::Assign,
+            Prec::Assign => Prec::Logic,
+            Prec::Logic => Prec::Equality,
+            Prec::Equality => Prec::Contains,
+            Prec::Contains => Prec::IsA,
+            Prec::IsA => Prec::Compare,
+            Prec::Compare => Prec::Add,
+            Prec::Add => Prec::Mul,
+            Prec::Mul => Prec::Unary,
+            Prec::Unary | Prec::Access => Prec::Access,
+        }
+    }
+}
+
+/// The precedence of a binary operator.
+pub(super) fn precedence(op: BinaryOp) -> Prec {
+    match op {
+        BinaryOp::And | BinaryOp::Or => Prec::Logic,
+        BinaryOp::Is | BinaryOp::IsNot => Prec::Equality,
+        BinaryOp::Contains | BinaryOp::IsIn | BinaryOp::IsNotIn => Prec::Contains,
+        BinaryOp::IsA | BinaryOp::IsNotA => Prec::IsA,
+        BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte => Prec::Compare,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Plus => Prec::Add,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => Prec::Mul,
+    }
+}
+
+/// The binary operator a token stands for.
+fn binary_op(token: &TokenKind) -> Option<BinaryOp> {
+    Some(match token {
+        TokenKind::Or => BinaryOp::Or,
+        TokenKind::And => BinaryOp::And,
+        TokenKind::Is => BinaryOp::Is,
+        TokenKind::IsNot => BinaryOp::IsNot,
+        TokenKind::Contains => BinaryOp::Contains,
+        TokenKind::IsIn => BinaryOp::IsIn,
+        TokenKind::IsNotIn => BinaryOp::IsNotIn,
+        TokenKind::IsA => BinaryOp::IsA,
+        TokenKind::IsNotA => BinaryOp::IsNotA,
+        TokenKind::Lt => BinaryOp::Lt,
+        TokenKind::Gt => BinaryOp::Gt,
+        TokenKind::Lte => BinaryOp::Lte,
+        TokenKind::Gte => BinaryOp::Gte,
+        TokenKind::Plus => BinaryOp::Add,
+        TokenKind::Minus => BinaryOp::Sub,
+        TokenKind::Star => BinaryOp::Mul,
+        TokenKind::Slash => BinaryOp::Div,
+        TokenKind::Percent => BinaryOp::Mod,
+        _ => return None,
+    })
 }
 
 /// Parse a single Harlowe expression.
 pub fn parse_expr(lexer: &mut ExprLexer) -> Expr {
     parse_prec(lexer, Prec::None)
+}
+
+/// Parse an expression that the end of the input, a `,` or a `)` must follow. Tokens
+/// left over are an operator this parser does not know, such as `matches`.
+pub fn parse_argument(lexer: &mut ExprLexer) -> Expr {
+    let expr = parse_expr(lexer);
+    let next = lexer.peek_token();
+    match next.kind {
+        TokenKind::Eof | TokenKind::Comma | TokenKind::RParen => expr,
+        kind => Expr {
+            kind: ExprKind::Error(format!("unexpected token after an expression: {kind:?}")),
+            span: next.span,
+        },
+    }
 }
 
 /// Parse a comma-separated argument list (for macro args).
@@ -120,11 +192,11 @@ pub fn parse_args(lexer: &mut ExprLexer) -> Vec<Expr> {
     if lexer.peek_token().kind == TokenKind::Eof {
         return args;
     }
-    args.push(parse_expr(lexer));
+    args.push(parse_argument(lexer));
 
     while lexer.peek_token().kind == TokenKind::Comma {
         lexer.next_token(); // consume comma
-        args.push(parse_expr(lexer));
+        args.push(parse_argument(lexer));
     }
     args
 }
@@ -176,250 +248,38 @@ fn parse_prec(lexer: &mut ExprLexer, min_prec: Prec) -> Expr {
             continue;
         }
 
-        let (op, prec) = match &tok.kind {
-            TokenKind::To if min_prec <= Prec::Assign => (None, Prec::Assign),
-            TokenKind::Or if min_prec <= Prec::Or => (Some(BinaryOp::Or), Prec::Or),
-            TokenKind::And if min_prec <= Prec::And => (Some(BinaryOp::And), Prec::And),
-            TokenKind::Is if min_prec <= Prec::Equality => (Some(BinaryOp::Is), Prec::Equality),
-            TokenKind::IsNot if min_prec <= Prec::Equality => {
-                (Some(BinaryOp::IsNot), Prec::Equality)
-            }
-            TokenKind::Contains if min_prec <= Prec::Equality => {
-                (Some(BinaryOp::Contains), Prec::Equality)
-            }
-            TokenKind::IsIn if min_prec <= Prec::Equality => (Some(BinaryOp::IsIn), Prec::Equality),
-            TokenKind::IsNotIn if min_prec <= Prec::Equality => {
-                (Some(BinaryOp::IsNotIn), Prec::Equality)
-            }
-            TokenKind::IsA if min_prec <= Prec::Equality => (Some(BinaryOp::IsA), Prec::Equality),
-            TokenKind::IsNotA if min_prec <= Prec::Equality => {
-                (Some(BinaryOp::IsNotA), Prec::Equality)
-            }
-            TokenKind::Lt if min_prec <= Prec::Compare => (Some(BinaryOp::Lt), Prec::Compare),
-            TokenKind::Gt if min_prec <= Prec::Compare => (Some(BinaryOp::Gt), Prec::Compare),
-            TokenKind::Lte if min_prec <= Prec::Compare => (Some(BinaryOp::Lte), Prec::Compare),
-            TokenKind::Gte if min_prec <= Prec::Compare => (Some(BinaryOp::Gte), Prec::Compare),
-            TokenKind::Plus if min_prec <= Prec::Add => (Some(BinaryOp::Add), Prec::Add),
-            TokenKind::Minus if min_prec <= Prec::Add => (Some(BinaryOp::Sub), Prec::Add),
-            TokenKind::Star if min_prec <= Prec::Mul => (Some(BinaryOp::Mul), Prec::Mul),
-            TokenKind::Slash if min_prec <= Prec::Mul => (Some(BinaryOp::Div), Prec::Mul),
-            TokenKind::Percent if min_prec <= Prec::Mul => (Some(BinaryOp::Mod), Prec::Mul),
-            _ => break,
-        };
-
-        lexer.next_token(); // consume the operator
-
-        // Use next-higher precedence for left-associativity
-        let next_prec = match prec {
-            Prec::Assign => Prec::Or,
-            Prec::Or => Prec::And,
-            Prec::And => Prec::Equality,
-            Prec::Equality => Prec::Compare,
-            Prec::Compare => Prec::Add,
-            Prec::Add => Prec::Mul,
-            Prec::Mul => Prec::Unary,
-            _ => Prec::Access,
-        };
-
-        match op {
-            Some(bin_op) => {
-                let right = parse_prec(lexer, next_prec);
-
-                // Harlowe `is`/`is not` distribution: `$x is A or B` means
-                // `($x is A) or ($x is B)`. When or/and follows a comparison
-                // and the RHS is a bare value (not itself a comparison),
-                // distribute the comparison subject.
-                // For `and`/`or`, distribute the comparison subject to the right side
-                // when the right side is a comparison with implicit `it` as left operand.
-                let right = if matches!(bin_op, BinaryOp::Or | BinaryOp::And) {
-                    maybe_distribute_comparison(&left, right)
-                } else {
-                    right
-                };
-
-                // For `is`/`is not` followed by a comparison-type expression with implicit `it`,
-                // normalize to a direct comparison: `$x is > 5` → `$x > 5`.
-                let (bin_op, right) = if matches!(bin_op, BinaryOp::Is | BinaryOp::IsNot) {
-                    normalize_is_comparison_type(&left, bin_op, right)
-                } else {
-                    (bin_op, right)
-                };
-
-                let span = Span::new(left.span.start, right.span.end);
-                left = Expr {
-                    kind: ExprKind::Binary {
-                        op: bin_op,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    },
-                    span,
-                };
-            }
-            None => {
-                // `to` — assignment used in `(set:)`
-                let right = parse_prec(lexer, Prec::Or);
-                let span = Span::new(left.span.start, right.span.end);
-                left = Expr {
-                    kind: ExprKind::Assign {
-                        target: Box::new(left),
-                        value: Box::new(right),
-                    },
-                    span,
-                };
-            }
+        if matches!(tok.kind, TokenKind::To) && min_prec <= Prec::Assign {
+            // `to` — assignment used in `(set:)`
+            lexer.next_token();
+            let right = parse_prec(lexer, Prec::Logic);
+            let span = Span::new(left.span.start, right.span.end);
+            left = Expr {
+                kind: ExprKind::Assign {
+                    target: Box::new(left),
+                    value: Box::new(right),
+                },
+                span,
+            };
+            continue;
         }
+
+        let Some(op) = binary_op(&tok.kind).filter(|&op| min_prec <= precedence(op)) else {
+            break;
+        };
+        lexer.next_token(); // consume the operator
+        let right = parse_prec(lexer, precedence(op).next());
+        let span = Span::new(left.span.start, right.span.end);
+        left = Expr {
+            kind: ExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        };
     }
 
     left
-}
-
-/// Harlowe distributes comparisons across `or`/`and`:
-/// `$x is 0 or ""` → `($x is 0) or ($x is "")`.
-///
-/// Also handles implicit-it substitution for comparison-type expressions:
-/// `$x > 4 and < 10` → `($x > 4) and ($x < 10)`.
-/// When `right` is a comparison-type `Binary(CmpOp, It, rhs)`, substitute `It`
-/// with the subject of `left`'s comparison.
-fn maybe_distribute_comparison(left: &Expr, right: Expr) -> Expr {
-    // Extract subject of left comparison (if any).
-    let subject = match &left.kind {
-        ExprKind::Binary { op, left: subj, .. }
-            if matches!(
-                op,
-                BinaryOp::Is
-                    | BinaryOp::IsNot
-                    | BinaryOp::Lt
-                    | BinaryOp::Lte
-                    | BinaryOp::Gt
-                    | BinaryOp::Gte
-            ) =>
-        {
-            Some((op, subj))
-        }
-        _ => None,
-    };
-
-    if let Some((left_op, subject)) = subject {
-        // Case 1: right is a comparison-type with implicit `it` as left operand.
-        // e.g. `$x > 4 and < 10` → `($x > 4) and ($x < 10)`.
-        // Also handles `$x is "A" or is not "B"` → `($x is "A") or ($x is not "B")`.
-        if let ExprKind::Binary {
-            op:
-                right_op @ (BinaryOp::Lt
-                | BinaryOp::Lte
-                | BinaryOp::Gt
-                | BinaryOp::Gte
-                | BinaryOp::Is
-                | BinaryOp::IsNot),
-            left: ref right_left,
-            right: ref right_rhs,
-        } = right.kind
-        {
-            if matches!(right_left.kind, ExprKind::It) {
-                let span = Span::new(subject.span.start, right.span.end);
-                return Expr {
-                    kind: ExprKind::Binary {
-                        op: right_op,
-                        left: subject.clone(),
-                        right: right_rhs.clone(),
-                    },
-                    span,
-                };
-            }
-        }
-
-        // Case 2: `Is`/`IsNot` distribution for bare values.
-        // `$x is A or B` → `($x is A) or ($x is B)`.
-        // Harlowe decides at runtime whether the right operand is a boolean (plain
-        // `and`/`or`) or not (elided comparison). That is only knowable statically for
-        // literals and for operators that always produce booleans.
-        if matches!(left_op, BinaryOp::Is | BinaryOp::IsNot) {
-            let always_boolean = matches!(
-                right.kind,
-                ExprKind::Binary {
-                    op: BinaryOp::Is
-                        | BinaryOp::IsNot
-                        | BinaryOp::Lt
-                        | BinaryOp::Lte
-                        | BinaryOp::Gt
-                        | BinaryOp::Gte
-                        | BinaryOp::Contains
-                        | BinaryOp::IsIn
-                        | BinaryOp::IsNotIn,
-                    ..
-                }
-            );
-            if always_boolean {
-                return right;
-            }
-            let never_boolean = matches!(
-                right.kind,
-                ExprKind::Number(_)
-                    | ExprKind::Str(_)
-                    | ExprKind::TimeLiteral(_)
-                    | ExprKind::ColorLiteral(_)
-                    | ExprKind::Ordinal(_)
-            );
-            let span = Span::new(subject.span.start, right.span.end);
-            if never_boolean {
-                return Expr {
-                    kind: ExprKind::Binary {
-                        op: *left_op,
-                        left: subject.clone(),
-                        right: Box::new(right),
-                    },
-                    span,
-                };
-            }
-            return Expr {
-                kind: ExprKind::Error(
-                    "right operand of `and`/`or` after `is`: whether it is an elided comparison \
-                     depends on its runtime type"
-                        .to_string(),
-                ),
-                span,
-            };
-        }
-    }
-    right
-}
-
-/// Normalize `$x is > 5` → `$x > 5` (Harlowe comparison-type expressions).
-///
-/// When the right side of `is`/`is not` is a comparison-type `Binary(CmpOp, It, rhs)`,
-/// the caller will build `Binary(bin_op, subject, right)`. We redirect:
-/// - Return `(CmpOp, rhs)` so the caller builds `Binary(CmpOp, subject, rhs)` = `$x > 5`.
-/// - For `is not`: negate the comparison op (`is not > 5` → `<= 5`).
-fn normalize_is_comparison_type(subject: &Expr, is_op: BinaryOp, right: Expr) -> (BinaryOp, Expr) {
-    let _ = subject; // subject is threaded through by the caller; we only redirect op/rhs
-    if let ExprKind::Binary {
-        op: cmp_op @ (BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte),
-        left: ref right_left,
-        right: ref right_rhs,
-    } = right.kind
-    {
-        if matches!(right_left.kind, ExprKind::It) {
-            let op = if is_op == BinaryOp::IsNot {
-                negate_cmp(cmp_op)
-            } else {
-                cmp_op
-            };
-            // Caller builds Binary(op, subject, rhs) = `$x op rhs`.
-            return (op, *right_rhs.clone());
-        }
-    }
-    (is_op, right)
-}
-
-/// Negate a comparison operator: `>` → `<=`, `>=` → `<`, etc.
-fn negate_cmp(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Gte,
-        BinaryOp::Lte => BinaryOp::Gt,
-        BinaryOp::Gt => BinaryOp::Lte,
-        BinaryOp::Gte => BinaryOp::Lt,
-        other => other,
-    }
 }
 
 fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
@@ -548,7 +408,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             }
 
             // Otherwise, grouped expression
-            let inner = parse_expr(lexer);
+            let inner = parse_argument(lexer);
             let end_tok = lexer.peek_token();
             if matches!(end_tok.kind, TokenKind::RParen) {
                 lexer.next_token();
@@ -615,7 +475,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             // `when` is a no-op keyword that introduces the condition; strip it
             // and return the condition expression directly.
             if s == "when" {
-                return parse_prec(lexer, Prec::Or);
+                return parse_prec(lexer, Prec::Logic);
             }
             // `its X` — Harlowe sugar for `it's X` (possessive of the implicit `it`).
             // Harlowe allows both `it's year` and `its year`; we desugar to Possessive(It, X).
@@ -647,7 +507,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             // to the current element being transformed.
             if s == "via" {
                 let span_start = tok.span.start;
-                let body = parse_prec(lexer, Prec::Or);
+                let body = parse_prec(lexer, Prec::Logic);
                 let span = Span::new(span_start, body.span.end);
                 return Expr {
                     kind: ExprKind::ViaLambda,
@@ -737,7 +597,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
                         if let TokenKind::Ident(ref via_kw) = lexer.peek_token().kind.clone() {
                             if via_kw == "via" {
                                 lexer.next_token(); // consume `via`
-                                let body = parse_prec(lexer, Prec::Or);
+                                let body = parse_prec(lexer, Prec::Logic);
                                 let span = Span::new(start, body.span.end);
                                 return Expr {
                                     kind: ExprKind::FoldLambda {
@@ -754,7 +614,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             // Optional `where condition`
             if matches!(lexer.peek_token().kind, TokenKind::Where) {
                 lexer.next_token(); // consume `where`
-                parse_prec(lexer, Prec::Or);
+                parse_prec(lexer, Prec::Logic);
             }
             let span = Span::new(start, lexer.pos());
             Expr {
@@ -780,7 +640,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
         TokenKind::Where => {
             let start = tok.span.start;
             lexer.next_token(); // consume `where`
-            let filter = parse_prec(lexer, Prec::Or);
+            let filter = parse_prec(lexer, Prec::Logic);
             let span = Span::new(start, filter.span.end);
             Expr {
                 kind: ExprKind::Lambda {
@@ -789,53 +649,19 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
                 span,
             }
         }
-        // Implicit-it `is`/`is not` in prefix position: `or is not "X"` → `or (it is not "X")`.
-        // Harlowe allows `$x is "A" or is not "B"` meaning `($x is "A") or ($x is not "B")`.
-        // `is`/`is not` in prefix position inserts an implicit `it` as left operand.
-        // `maybe_distribute_comparison` then substitutes `it` with the subject of the left side.
-        TokenKind::Is | TokenKind::IsNot => {
+        // A comparison without a left operand compares `it`: `$x > 0 and <= $y`.
+        ref kind if binary_op(kind).is_some_and(BinaryOp::is_comparison) => {
             let start = tok.span.start;
-            let op = if matches!(tok.kind, TokenKind::IsNot) {
-                BinaryOp::IsNot
-            } else {
-                BinaryOp::Is
-            };
-            lexer.next_token(); // consume `is` / `is not`
-            let rhs = parse_prec(lexer, Prec::Equality);
+            lexer.next_token();
+            let op = binary_op(kind).expect("the arm's guard");
+            let rhs = parse_prec(lexer, precedence(op).next());
             let span = Span::new(start, rhs.span.end);
             Expr {
                 kind: ExprKind::Binary {
                     op,
                     left: Box::new(Expr {
                         kind: ExprKind::It,
-                        span: tok.span,
-                    }),
-                    right: Box::new(rhs),
-                },
-                span,
-            }
-        }
-        // Implicit-it partial comparisons: `<= expr`, `>= expr`, `< expr`, `> expr`.
-        // Harlowe allows `$x > 0 and <= $y` meaning `($x > 0) and (it <= $y)`.
-        // A comparison operator in prefix position inserts an implicit `it` as left operand.
-        TokenKind::Lte | TokenKind::Gte | TokenKind::Lt | TokenKind::Gt => {
-            let start = tok.span.start;
-            let op = match tok.kind {
-                TokenKind::Lte => BinaryOp::Lte,
-                TokenKind::Gte => BinaryOp::Gte,
-                TokenKind::Lt => BinaryOp::Lt,
-                TokenKind::Gt => BinaryOp::Gt,
-                _ => unreachable!(),
-            };
-            lexer.next_token(); // consume the operator
-            let rhs = parse_prec(lexer, Prec::Compare);
-            let span = Span::new(start, rhs.span.end);
-            Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    left: Box::new(Expr {
-                        kind: ExprKind::It,
-                        span: tok.span,
+                        span: Span::new(start, start),
                     }),
                     right: Box::new(rhs),
                 },
@@ -1098,58 +924,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_or_chain_distributes_is() {
-        // `$recover is 0 or ""` → `($recover is 0) or ($recover is "")`
-        let expr = parse("$recover is 0 or \"\"");
-        if let ExprKind::Binary { op, left, right } = &expr.kind {
-            assert_eq!(*op, BinaryOp::Or);
-            // Left: $recover is 0
-            assert!(matches!(
-                left.kind,
-                ExprKind::Binary {
-                    op: BinaryOp::Is,
-                    ..
-                }
-            ));
-            // Right: $recover is "" (distributed)
-            if let ExprKind::Binary {
-                op: right_op,
-                left: right_subject,
-                right: right_value,
-            } = &right.kind
-            {
-                assert_eq!(*right_op, BinaryOp::Is);
-                assert!(matches!(right_subject.kind, ExprKind::StoryVar(ref n) if n == "recover"));
-                assert!(matches!(right_value.kind, ExprKind::Str(ref s) if s.is_empty()));
-            } else {
-                panic!("expected distributed comparison on right");
+    /// The grouping of binary operators, as `(left op right)`.
+    fn grouping(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Binary { op, left, right } => {
+                format!("({} {op:?} {})", grouping(left), grouping(right))
             }
-        } else {
-            panic!("expected binary");
+            ExprKind::Unary { op, operand } => format!("({op:?} {})", grouping(operand)),
+            ExprKind::Paren(inner) => format!("[{}]", grouping(inner)),
+            ExprKind::Number(n) => n.to_string(),
+            ExprKind::StoryVar(name) => format!("${name}"),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::It => "it".to_string(),
+            other => format!("{other:?}"),
         }
     }
 
+    /// Harlowe's precedence table, in which `and` and `or` share a level.
     #[test]
-    fn test_or_no_distribution_when_rhs_is_comparison() {
-        // `$x is 0 or $y is 1` → no distribution (RHS already has `is`)
-        let expr = parse("$x is 0 or $y is 1");
-        if let ExprKind::Binary { op, right, .. } = &expr.kind {
-            assert_eq!(*op, BinaryOp::Or);
-            // Right should be `$y is 1`, not `$x is ($y is 1)`
-            if let ExprKind::Binary {
-                op: right_op,
-                left: right_subject,
-                ..
-            } = &right.kind
-            {
-                assert_eq!(*right_op, BinaryOp::Is);
-                assert!(matches!(right_subject.kind, ExprKind::StoryVar(ref n) if n == "y"));
-            } else {
-                panic!("expected comparison on right");
-            }
-        } else {
-            panic!("expected binary");
+    fn operators_group_by_harlowe_precedence() {
+        for (src, expected) in [
+            ("true or false and false", "((true Or false) And false)"),
+            ("$a and $b or $c", "(($a And $b) Or $c)"),
+            ("$a is $b contains 1", "($a Is ($b Contains 1))"),
+            ("$a contains 1 is true", "(($a Contains 1) Is true)"),
+            ("$a contains 1 > 2", "($a Contains (1 Gt 2))"),
+            ("not $a contains 1", "((Not $a) Contains 1)"),
+            ("$a > 1 + 2 * 3", "($a Gt (1 Add (2 Mul 3)))"),
+            ("$a is > 5", "($a Gt 5)"),
+            ("$a is not > 5 or 6", "(($a Lte 5) Or 6)"),
+            ("$a is not >= 5", "($a Lt 5)"),
+            ("$a > 1 and < 5", "(($a Gt 1) And (it Lt 5))"),
+            (
+                "$a contains 1 and contains 2",
+                "(($a Contains 1) And (it Contains 2))",
+            ),
+            ("$a > 1 and (5 > 2)", "(($a Gt 1) And [(5 Gt 2)])"),
+            ("$a is 0 or 1", "(($a Is 0) Or 1)"),
+        ] {
+            assert_eq!(grouping(&parse(src)), expected, "{src}");
         }
     }
 
