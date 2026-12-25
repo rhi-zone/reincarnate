@@ -522,6 +522,14 @@ pub fn is_native_external(name: &str) -> bool {
     matches!(lower_native_external(name, &probe, &ctx), Ok(Some(_)))
 }
 
+/// `Array.from(s)`: the characters (code points) of the string `s`.
+fn characters(s: JsExpr) -> JsExpr {
+    JsExpr::Call {
+        callee: Box::new(global_path(["Array", "from"])),
+        args: vec![s],
+    }
+}
+
 /// The TypeScript for a call of a core primitive.
 fn lower_primitive(
     primitive: Primitive,
@@ -659,6 +667,52 @@ fn lower_primitive(
         },
         Primitive::StringCodeUnitAtStr => method_call(op_name, 0, "charCodeAt", &[1], args, ctx)?,
         Primitive::StringSliceStr => method_call(op_name, 0, "slice", &[1, 2], args, ctx)?,
+        // The string iterator yields one string per code point.
+        Primitive::StringCharacterCountStr => JsExpr::Field {
+            object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+            field: "length".to_string(),
+        },
+        Primitive::StringCharacterSliceStr => {
+            let slice = JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+                    field: "slice".to_string(),
+                }),
+                args: vec![
+                    lower_expr(arg(op_name, args, 1)?, ctx)?,
+                    lower_expr(arg(op_name, args, 2)?, ctx)?,
+                ],
+            };
+            JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(slice),
+                    field: "join".to_string(),
+                }),
+                args: vec![JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::String(String::new()),
+                )],
+            }
+        }
+        // `s.codePointAt(i)!`: undefined only beyond the end, which the
+        // primitive excludes.
+        Primitive::StringCodePointAtStr => JsExpr::NonNull(Box::new(method_call(
+            op_name,
+            0,
+            "codePointAt",
+            &[1],
+            args,
+            ctx,
+        )?)),
+        Primitive::StringFromCodePointI32 => JsExpr::Call {
+            callee: Box::new(global_path(["String", "fromCodePoint"])),
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+        },
+        Primitive::StringIndexOfStr => method_call(op_name, 0, "indexOf", &[1, 2], args, ctx)?,
+        Primitive::RoundF64F32 => math_call_1(op_name, "fround", args, ctx)?,
+        // `x.toFixed(f)`: the rounding of `toExponential` below ("let n be an
+        // integer for which n / 10^f - x is as close to zero as possible. If
+        // there are two such n, pick the larger n"), with no exponent below 10^21.
+        Primitive::FormatFF64 => method_call(op_name, 0, "toFixed", &[1], args, ctx)?,
 
         // --- Numbers and their decimal digits ---
         // `x.toExponential(f)`: the digits of the exact value rounded to f + 1

@@ -1900,7 +1900,6 @@
         "struct_remove",
         "variable_instance_set",
         "is_instanceof",
-        "point_in_triangle",
         "object_get_name",
         "string_repeat",
         "window_get_fullscreen",

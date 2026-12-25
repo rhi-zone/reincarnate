@@ -4129,7 +4129,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_blue",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -4141,7 +4141,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_green",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -4153,7 +4153,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_hue",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -4165,7 +4165,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_red",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -4177,7 +4177,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_saturation",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -4189,7 +4189,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "colour_get_value",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Float(64),
                 defaults: vec![],
@@ -5957,8 +5957,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // r
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -5971,7 +5971,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_clear",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -5983,7 +5983,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_clear_alpha",
             FunctionSig {
                 params: vec![
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6008,7 +6008,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_clear_ext",
             FunctionSig {
                 params: vec![
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                     Type::Float(64), // depth
                     Type::Float(64), // stencil
@@ -6060,8 +6060,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y1
                     Type::Float(64), // x2
                     Type::Float(64), // y2
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -6154,7 +6154,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_get_colour",
             FunctionSig {
                 params: vec![],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -6247,7 +6247,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -6275,9 +6275,9 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x2
                     Type::Float(64), // y2
                     Type::Float(64), // amount
-                    Type::Int(32),   // backcol
-                    Type::Int(32),   // mincol
-                    Type::Int(32),   // maxcol
+                    Type::Float(64), // backcol
+                    Type::Float(64), // mincol
+                    Type::Float(64), // maxcol
                     Type::Float(64), // direction
                     Type::Bool,      // showback
                     Type::Bool,      // showborder
@@ -6307,7 +6307,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_light_define_ambient",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6323,7 +6323,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // z
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6340,7 +6340,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // z
                     Type::Float(64), // range
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6377,7 +6377,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_light_get_ambient",
             FunctionSig {
                 params: vec![],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -6406,8 +6406,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y1
                     Type::Float(64), // x2
                     Type::Float(64), // y2
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6440,8 +6440,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x2
                     Type::Float(64), // y2
                     Type::Float(64), // w
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6483,7 +6483,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Float(64), // x
                     Type::Float(64), // y
-                    Type::Int(32),   // col1
+                    Type::Float(64), // col1
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6550,10 +6550,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y1
                     Type::Float(64), // x2
                     Type::Float(64), // y2
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
-                    Type::Int(32),   // col3
-                    Type::Int(32),   // col4
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
+                    Type::Float(64), // col3
+                    Type::Float(64), // col4
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -6586,8 +6586,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y1
                     Type::Float(64), // x2
                     Type::Float(64), // y2
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -6606,8 +6606,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y2
                     Type::Float(64), // xrad
                     Type::Float(64), // yrad
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -6672,7 +6672,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "draw_set_colour",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6765,7 +6765,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6786,7 +6786,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6807,7 +6807,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6829,7 +6829,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -6863,7 +6863,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6887,10 +6887,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6932,7 +6932,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -6990,7 +6990,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // w
                     Type::Float(64), // h
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7024,7 +7024,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7057,7 +7057,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7080,10 +7080,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7123,7 +7123,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7157,7 +7157,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // w
                     Type::Float(64), // h
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7189,7 +7189,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7219,10 +7219,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::String,    // string
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7256,10 +7256,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::String,    // string
                     Type::Float(64), // sep
                     Type::Float(64), // w
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7299,10 +7299,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // angle
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7338,10 +7338,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // angle
-                    Type::Int(32),   // c1
-                    Type::Int(32),   // c2
-                    Type::Int(32),   // c3
-                    Type::Int(32),   // c4
+                    Type::Float(64), // c1
+                    Type::Float(64), // c2
+                    Type::Float(64), // c3
+                    Type::Float(64), // c4
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7418,9 +7418,9 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y2
                     Type::Float(64), // x3
                     Type::Float(64), // y3
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
-                    Type::Int(32),   // col3
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
+                    Type::Float(64), // col3
                     Type::Bool,      // outline
                 ],
                 return_ty: Type::Void,
@@ -7448,7 +7448,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Float(64), // x
                     Type::Float(64), // y
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -7465,7 +7465,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xtex
                     Type::Float(64), // ytex
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -9307,7 +9307,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // size
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -9323,7 +9323,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // size
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -9340,7 +9340,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // size
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -9357,7 +9357,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Float(64), // size
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -11871,7 +11871,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             FunctionSig {
                 params: vec![
                     Type::Float(64), // device
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -12370,7 +12370,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Float(64), // width
                     Type::Float(64), // height
-                    Type::Int(32),   // clear_colour
+                    Type::Float(64), // clear_colour
                 ],
                 return_ty: Type::Int(32),
                 defaults: vec![
@@ -13068,7 +13068,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             FunctionSig {
                 params: vec![
                     Type::Bool,      // enable
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // start
                     Type::Float(64), // end
                 ],
@@ -14829,8 +14829,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "layer_background_blend",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // background_element_id
-                    Type::Int(32), // blend
+                    Type::Int(32),   // background_element_id
+                    Type::Float(64), // blend
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -14894,7 +14894,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Int(32), // background_element_id
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -15586,8 +15586,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "layer_particle_blend",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // particle_element_id
-                    Type::Int(32), // colour
+                    Type::Int(32),   // particle_element_id
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -15625,7 +15625,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Int(32), // particle_element_id
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -16209,8 +16209,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "layer_sprite_blend",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // sprite_element_id
-                    Type::Int(32), // blend
+                    Type::Int(32),   // sprite_element_id
+                    Type::Float(64), // blend
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -16301,7 +16301,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                 params: vec![
                     Type::Int(32), // sprite_element_id
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -16512,8 +16512,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "layer_text_blend",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // text_element_id
-                    Type::Int(32), // colour
+                    Type::Int(32),   // text_element_id
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -17310,7 +17310,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // sat
                     Type::Float(64), // val
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -17324,7 +17324,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // green
                     Type::Float(64), // blue
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -17729,11 +17729,11 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "merge_colour",
             FunctionSig {
                 params: vec![
-                    Type::Int(32),   // col1
-                    Type::Int(32),   // col2
+                    Type::Float(64), // col1
+                    Type::Float(64), // col2
                     Type::Float(64), // amount
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -19299,7 +19299,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                     Type::Int(32),   // parttype
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // number
                 ],
                 return_ty: Type::Void,
@@ -19364,7 +19364,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             FunctionSig {
                 params: vec![
                     Type::Int(32),   // ind
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -19614,8 +19614,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "part_type_colour1",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // ind
-                    Type::Int(32), // colour1
+                    Type::Int(32),   // ind
+                    Type::Float(64), // colour1
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -19627,9 +19627,9 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "part_type_colour2",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // ind
-                    Type::Int(32), // colour1
-                    Type::Int(32), // colour2
+                    Type::Int(32),   // ind
+                    Type::Float(64), // colour1
+                    Type::Float(64), // colour2
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -19641,10 +19641,10 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "part_type_colour3",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // ind
-                    Type::Int(32), // colour1
-                    Type::Int(32), // colour2
-                    Type::Int(32), // colour3
+                    Type::Int(32),   // ind
+                    Type::Float(64), // colour1
+                    Type::Float(64), // colour2
+                    Type::Float(64), // colour3
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -19674,9 +19674,9 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "part_type_colour_mix",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // ind
-                    Type::Int(32), // colour1
-                    Type::Int(32), // colour2
+                    Type::Int(32),   // ind
+                    Type::Float(64), // colour1
+                    Type::Float(64), // colour2
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -21374,7 +21374,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // motor_speed
                     Type::Float(64), // freq_hz
                     Type::Float(64), // damping_ratio
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                 ],
                 return_ty: Type::Int(32),
                 defaults: vec![],
@@ -21416,7 +21416,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // y
                     Type::Float(64), // xv
                     Type::Float(64), // yv
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                     Type::Float(64), // category
                 ],
@@ -21505,7 +21505,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // ang
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -21628,7 +21628,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xv
                     Type::Float(64), // yv
                     Type::Float(64), // ang_velocity
-                    Type::Int(32),   // col
+                    Type::Float(64), // col
                     Type::Float(64), // alpha
                     Type::Float(64), // strength
                     Type::Float(64), // category
@@ -24053,7 +24053,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Float(64),
@@ -24129,7 +24129,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // xscale
                     Type::Float(64), // yscale
                     Type::Float(64), // rot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Float(64),
@@ -24351,7 +24351,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             FunctionSig {
                 params: vec![
                     Type::String,    // slot
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -26083,7 +26083,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
                     Type::Float(64), // x
                     Type::Float(64), // y
                 ],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -27679,8 +27679,8 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "vertex_argb",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // buffer
-                    Type::Int(32), // argb
+                    Type::Int(32),   // buffer
+                    Type::Float(64), // argb
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],
@@ -27718,7 +27718,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             FunctionSig {
                 params: vec![
                     Type::Int(32),   // buffer
-                    Type::Int(32),   // colour
+                    Type::Float(64), // colour
                     Type::Float(64), // alpha
                 ],
                 return_ty: Type::Void,
@@ -28717,7 +28717,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "window_get_colour",
             FunctionSig {
                 params: vec![],
-                return_ty: Type::Int(32),
+                return_ty: Type::Float(64),
                 defaults: vec![],
                 has_rest_param: false,
             },
@@ -28951,7 +28951,7 @@ pub fn gml_builtins() -> Vec<(&'static str, FunctionSig, &'static [&'static str]
             "window_set_colour",
             FunctionSig {
                 params: vec![
-                    Type::Int(32), // colour
+                    Type::Float(64), // colour
                 ],
                 return_ty: Type::Void,
                 defaults: vec![],

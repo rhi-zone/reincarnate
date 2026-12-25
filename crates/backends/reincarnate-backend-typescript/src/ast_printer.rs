@@ -1359,13 +1359,8 @@ fn escape_js_template(s: &str) -> String {
                 chars.next();
                 out.push_str("\\${");
             }
-            '\r' => {
-                // Normalize \r\n to \n, drop bare \r
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            }
+            // A carriage return written as itself is read as a line feed.
+            '\r' => out.push_str("\\r"),
             _ => out.push(ch),
         }
     }
@@ -1494,5 +1489,10 @@ mod tests {
         print_expr(cx, &cast);
         let err = cx.finish().unwrap_err().to_string();
         assert!(err.contains("erased"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn a_template_literal_keeps_carriage_returns() {
+        assert_eq!(escape_js_template("a\r\nb\rc\n"), "a\\r\nb\\rc\n");
     }
 }

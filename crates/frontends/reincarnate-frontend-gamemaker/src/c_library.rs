@@ -53,8 +53,8 @@ use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::ty::{FunctionSig, Type};
 use reincarnate_core::ir::value::ValueId;
 
-type Built<T> = Result<T, CoreError>;
-type B<'a> = &'a mut FunctionBuilder;
+pub(crate) type Built<T> = Result<T, CoreError>;
+pub(crate) type B<'a> = &'a mut FunctionBuilder;
 
 const INT: Type = Type::Int(32);
 const INT64: Type = Type::Int(64);
@@ -1022,15 +1022,15 @@ where
     module.attach_shared_runtime_body(name, params, ret, build)
 }
 
-fn call(b: B, name: &str, args: &[ValueId], ty: Type) -> Built<ValueId> {
+pub(crate) fn call(b: B, name: &str, args: &[ValueId], ty: Type) -> Built<ValueId> {
     b.try_call_named(name, args, ty)
 }
 
-fn string_length(b: B, s: ValueId) -> Built<ValueId> {
+pub(crate) fn string_length(b: B, s: ValueId) -> Built<ValueId> {
     b.try_call_named("string_length_str", &[s], INT)
 }
 
-fn code_unit_at(b: B, s: ValueId, i: ValueId) -> Built<ValueId> {
+pub(crate) fn code_unit_at(b: B, s: ValueId, i: ValueId) -> Built<ValueId> {
     b.try_call_named("string_code_unit_at_str", &[s, i], INT)
 }
 
@@ -1039,11 +1039,11 @@ fn unit_at(b: B, s: ValueId, i: ValueId) -> Built<ValueId> {
     b.try_call_named("c_library_unit_at", &[s, i], INT)
 }
 
-fn slice(b: B, s: ValueId, start: ValueId, end: ValueId) -> Built<ValueId> {
+pub(crate) fn slice(b: B, s: ValueId, start: ValueId, end: ValueId) -> Built<ValueId> {
     b.try_call_named("string_slice_str", &[s, start, end], STR)
 }
 
-fn concat(b: B, a: ValueId, c: ValueId) -> Built<ValueId> {
+pub(crate) fn concat(b: B, a: ValueId, c: ValueId) -> Built<ValueId> {
     b.try_call_named("concat_str", &[a, c], STR)
 }
 
@@ -1054,37 +1054,37 @@ fn digit_string(b: B, v: ValueId) -> Built<ValueId> {
     slice(b, digits, v, next)
 }
 
-fn add_const(b: B, v: ValueId, k: i32) -> Built<ValueId> {
+pub(crate) fn add_const(b: B, v: ValueId, k: i32) -> Built<ValueId> {
     let k = b.const_int(k);
     b.try_call_named("add_i32", &[v, k], INT)
 }
 
-fn eq_const(b: B, v: ValueId, k: i32) -> ValueId {
+pub(crate) fn eq_const(b: B, v: ValueId, k: i32) -> ValueId {
     let k = b.const_int(k);
     b.cmp(CmpKind::Eq, v, k)
 }
 
-fn gt_const(b: B, v: ValueId, k: i32) -> ValueId {
+pub(crate) fn gt_const(b: B, v: ValueId, k: i32) -> ValueId {
     let k = b.const_int(k);
     b.cmp(CmpKind::Gt, v, k)
 }
 
-fn ge_const(b: B, v: ValueId, k: i32) -> ValueId {
+pub(crate) fn ge_const(b: B, v: ValueId, k: i32) -> ValueId {
     let k = b.const_int(k);
     b.cmp(CmpKind::Ge, v, k)
 }
 
-fn lt_const(b: B, v: ValueId, k: i32) -> ValueId {
+pub(crate) fn lt_const(b: B, v: ValueId, k: i32) -> ValueId {
     let k = b.const_int(k);
     b.cmp(CmpKind::Lt, v, k)
 }
 
-fn or_const(b: B, v: ValueId, k: i32) -> ValueId {
+pub(crate) fn or_const(b: B, v: ValueId, k: i32) -> ValueId {
     let k = b.const_int(k);
     b.bit_or(v, k)
 }
 
-fn in_range(b: B, v: ValueId, low: i32, high: i32) -> ValueId {
+pub(crate) fn in_range(b: B, v: ValueId, low: i32, high: i32) -> ValueId {
     let at_least = ge_const(b, v, low);
     let high = b.const_int(high);
     let at_most = b.cmp(CmpKind::Le, v, high);
@@ -1115,7 +1115,7 @@ fn round_up(b: B, digits: ValueId, p: ValueId, exponent: ValueId) -> Built<Vec<V
 }
 
 /// `if cond { return then(b) }`: the code after it runs when `cond` is false.
-fn guard<F>(b: B, cond: ValueId, then: F) -> Built<()>
+pub(crate) fn guard<F>(b: B, cond: ValueId, then: F) -> Built<()>
 where
     F: FnOnce(B) -> Built<ValueId>,
 {
@@ -1131,7 +1131,13 @@ where
 
 /// `if cond { then } else { otherwise }`, each giving the values (of types
 /// `tys`) that the join block receives and returns.
-fn branch<T, E>(b: B, cond: ValueId, tys: &[Type], then: T, otherwise: E) -> Built<Vec<ValueId>>
+pub(crate) fn branch<T, E>(
+    b: B,
+    cond: ValueId,
+    tys: &[Type],
+    then: T,
+    otherwise: E,
+) -> Built<Vec<ValueId>>
 where
     T: FnOnce(B) -> Built<Vec<ValueId>>,
     E: FnOnce(B) -> Built<Vec<ValueId>>,
@@ -1152,7 +1158,13 @@ where
 
 /// `while cond(state) { state = body(state) }` over `state` of types `tys`
 /// starting from `init`; gives the state when `cond` is false.
-fn while_loop<C, L>(b: B, tys: &[Type], init: &[ValueId], cond: C, body: L) -> Built<Vec<ValueId>>
+pub(crate) fn while_loop<C, L>(
+    b: B,
+    tys: &[Type],
+    init: &[ValueId],
+    cond: C,
+    body: L,
+) -> Built<Vec<ValueId>>
 where
     C: FnOnce(B, &[ValueId]) -> Built<ValueId>,
     L: FnOnce(B, &[ValueId]) -> Built<Vec<ValueId>>,
@@ -1174,6 +1186,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::run_typescript::run_typescript;
     use reincarnate_backend_typescript::emit::emit_module_to_string;
     use reincarnate_core::ir::builder::ModuleBuilder;
     use reincarnate_core::ir::ty::Type;
@@ -1207,24 +1220,7 @@ mod tests {
             "{}\n{script}",
             source.replace("export function", "function")
         );
-        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("gml-c-library-{}-{run}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("c_library.ts");
-        std::fs::write(&file, &code).unwrap();
-        let output = std::process::Command::new("bun")
-            .arg("run")
-            .arg(&file)
-            .output()
-            .expect("bun is required for this test");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            output.status.success(),
-            "bun failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        run_typescript(&code).trim().to_string()
     }
 
     /// `c_library_format_g` is `printf("%.*g")`: the values the real runners

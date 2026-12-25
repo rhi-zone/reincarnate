@@ -2475,6 +2475,72 @@ fn string_primitives_and_digit_conversions_lower_to_native_constructs() {
     assert!(out.contains("Number("), "{out}");
 }
 
+/// The character primitives are the constructs of JavaScript that read a string by
+/// code point.
+#[test]
+fn character_primitives_lower_to_native_constructs() {
+    let out = emit_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
+        let s = fb.param(0);
+        let i = fb.param(1);
+        let count = fb
+            .try_call_named("string_character_count_str", &[s], Type::Int(32))
+            .unwrap();
+        let tail = fb
+            .try_call_named("string_character_slice_str", &[s, i, count], Type::String)
+            .unwrap();
+        let separator = fb.const_string("-");
+        let at = fb
+            .try_call_named("string_index_of_str", &[tail, separator, i], Type::Int(32))
+            .unwrap();
+        let point = fb
+            .try_call_named("string_code_point_at_str", &[s, at], Type::Int(32))
+            .unwrap();
+        let character = fb
+            .try_call_named("string_from_code_point_i32", &[point], Type::String)
+            .unwrap();
+        fb.ret(Some(character));
+    })
+    .unwrap();
+    assert!(
+        out.contains("Array.from(v0).slice(v1, Array.from(v0).length).join(\"\")"),
+        "{out}"
+    );
+    assert!(out.contains(".indexOf(\"-\", v1)"), "{out}");
+    assert!(
+        out.contains("String.fromCodePoint(v0.codePointAt("),
+        "{out}"
+    );
+    assert!(out.contains(")!)"), "{out}");
+}
+
+/// Digits with no exponent are `toFixed`.
+#[test]
+fn fixed_digits_lower_to_to_fixed() {
+    let params = vec![Type::Float(64), Type::Int(32)];
+    let out = emit_function(params, Type::String, |fb| {
+        let (x, digits) = (fb.param(0), fb.param(1));
+        let text = fb
+            .try_call_named("format_f_f64", &[x, digits], Type::String)
+            .unwrap();
+        fb.ret(Some(text));
+    })
+    .unwrap();
+    assert!(out.contains("v0.toFixed(v1)"), "{out}");
+}
+
+/// Rounding to a single is `Math.fround`.
+#[test]
+fn rounding_to_a_single_lowers_to_fround() {
+    let float = Type::Float(64);
+    let out = emit_function(vec![float.clone()], float.clone(), |fb| {
+        let x = fb.param(0);
+        let rounded = fb.try_call_named("round_f64_f32", &[x], float).unwrap();
+        fb.ret(Some(rounded));
+    })
+    .unwrap();
+    assert!(out.contains("Math.fround(v0)"), "{out}");
+}
+
 /// Conversions between a bigint and a number are explicit, and the one that
 /// narrows is exact in the low bits (`asIntN`) rather than going through a
 /// double.

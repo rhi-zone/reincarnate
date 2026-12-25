@@ -15,6 +15,8 @@ use reincarnate_core::ir::value::ValueId;
 
 mod cfg;
 mod constants;
+#[cfg(test)]
+mod function_results;
 pub(crate) mod object_fields;
 mod operand_stack;
 mod ops;

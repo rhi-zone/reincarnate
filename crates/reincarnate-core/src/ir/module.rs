@@ -641,9 +641,12 @@ impl Module {
     /// `shr_i64`, `add_i64`, `sub_i64`, `mul_i64`, `div_i64`, `trunc_f64_i64` → 63.
     /// `string_length_str`, `string_code_unit_at_str`, `string_slice_str`,
     /// `format_e_f64`, `parse_f64_str` → 68.
+    /// `string_character_count_str`, `string_character_slice_str`,
+    /// `string_code_point_at_str`, `string_from_code_point_i32`,
+    /// `string_index_of_str`, `round_f64_f32`, `format_f_f64` → 75.
     /// Polymorphic `_any` stubs are GML-specific and registered by the GML frontend,
     /// not by `register_core_builtins`, so they are not counted here.
-    pub const NUM_CORE_BUILTINS: u32 = 68;
+    pub const NUM_CORE_BUILTINS: u32 = 75;
 
     pub fn new(name: String) -> Self {
         Self::with_core_funcs(name).0
@@ -829,6 +832,77 @@ impl Module {
             },
         );
 
+        // Characters: a character is one Unicode code point, whatever number of
+        // units the backend stores it in, so these agree on every backend for
+        // every string that is well-formed Unicode.
+        //
+        // `string_character_count_str(s)` is the number of characters of `s`.
+        reg(
+            self,
+            Primitive::StringCharacterCountStr,
+            FunctionSig {
+                params: vec![Type::String],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
+        // `string_character_slice_str(s, start, end)` is the characters of `s`
+        // from the one at position `start` (the first is 0) up to, not including,
+        // the one at `end`; the positions past the last character hold none.
+        // They must satisfy `0 <= start <= end`: the result for any other is not
+        // defined.
+        reg(
+            self,
+            Primitive::StringCharacterSliceStr,
+            FunctionSig {
+                params: vec![Type::String, Type::Int(32), Type::Int(32)],
+                return_ty: Type::String,
+                ..Default::default()
+            },
+        );
+        // `string_code_point_at_str(s, i)` is the code point of the character
+        // that starts at the unit position `i` of `s`. A character must start
+        // there: the result for any other position is not defined.
+        reg(
+            self,
+            Primitive::StringCodePointAtStr,
+            FunctionSig {
+                params: vec![Type::String, Type::Int(32)],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
+        // `string_from_code_point_i32(c)` is the string of the one character
+        // `c`, which must be a Unicode scalar value (`0..=0x10FFFF` without
+        // `0xD800..=0xDFFF`): the result for any other is not defined.
+        reg(
+            self,
+            Primitive::StringFromCodePointI32,
+            FunctionSig {
+                params: vec![Type::Int(32)],
+                return_ty: Type::String,
+                ..Default::default()
+            },
+        );
+        // `string_index_of_str(s, sub, from)` is the first unit position at or
+        // after `from` where `sub` occurs in `s`, -1 when there is none. `from`
+        // must be in `0..=string_length_str(s)`; an empty `sub` occurs at `from`.
+        reg(
+            self,
+            Primitive::StringIndexOfStr,
+            FunctionSig {
+                params: vec![Type::String, Type::String, Type::Int(32)],
+                return_ty: Type::Int(32),
+                ..Default::default()
+            },
+        );
+
+        // `round_f64_f32(x)` is `x` rounded to the nearest IEEE 754 single (ties to
+        // even), as a double. A sum, difference, product, quotient or square root
+        // of singles computed in doubles and rounded by it is the correctly
+        // rounded single, so arithmetic in singles needs no other operation.
+        reg(self, Primitive::RoundF64F32, un(Type::Float(64)));
+
         // Conversions between a number and its decimal digits.
         //
         // `format_e_f64(x, fraction_digits)` writes a finite `x >= 0` with
@@ -843,6 +917,21 @@ impl Module {
         reg(
             self,
             Primitive::FormatEF64,
+            FunctionSig {
+                params: vec![Type::Float(64), Type::Int(32)],
+                return_ty: Type::String,
+                ..Default::default()
+            },
+        );
+        // `format_f_f64(x, fraction_digits)` writes a finite `x` with
+        // `0 <= x < 10^21` as its integer digits (`0` when it has none), then,
+        // unless `fraction_digits` is 0, `.` and that many digits, rounded from the
+        // exact value of `x`, a tie away from zero (`2.5` with 0 is `3`).
+        // `fraction_digits` must be in `0..=100`; the result for any other
+        // argument is not defined.
+        reg(
+            self,
+            Primitive::FormatFF64,
             FunctionSig {
                 params: vec![Type::Float(64), Type::Int(32)],
                 return_ty: Type::String,
