@@ -553,6 +553,14 @@ pub fn is_native_builtin(name: &str) -> bool {
     matches!(lower_builtin_opt(name, &probe, &ctx), Ok(Some(_)))
 }
 
+/// `Array.from(s)`: the characters (code points) of the string `s`.
+fn characters(s: JsExpr) -> JsExpr {
+    JsExpr::Call {
+        callee: Box::new(build_dotted_path("Array.from")),
+        args: vec![s],
+    }
+}
+
 /// Try to expand a core builtin name into the appropriate `JsExpr`.
 /// Returns `None` if the name is not a known core builtin.
 fn lower_builtin_opt(
@@ -728,6 +736,48 @@ fn lower_builtin_opt(
         "string_code_unit_at_str" => Some(method_call(op_name, 0, "charCodeAt", &[1], args, ctx)?),
         "string_slice_str" => Some(method_call(op_name, 0, "slice", &[1, 2], args, ctx)?),
 
+        // The string iterator yields one string per code point.
+        "string_character_count_str" => Some(JsExpr::Field {
+            object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+            field: "length".to_string(),
+        }),
+        "string_character_slice_str" => {
+            let slice = JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+                    field: "slice".to_string(),
+                }),
+                args: vec![
+                    lower_expr(arg(op_name, args, 1)?, ctx)?,
+                    lower_expr(arg(op_name, args, 2)?, ctx)?,
+                ],
+            };
+            Some(JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(slice),
+                    field: "join".to_string(),
+                }),
+                args: vec![JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::String(String::new()),
+                )],
+            })
+        }
+        // `s.codePointAt(i)!`: undefined only beyond the end, which the
+        // primitive excludes.
+        "string_code_point_at_str" => Some(JsExpr::NonNull(Box::new(method_call(
+            op_name,
+            0,
+            "codePointAt",
+            &[1],
+            args,
+            ctx,
+        )?))),
+        "string_from_code_point_i32" => Some(JsExpr::Call {
+            callee: Box::new(build_dotted_path("String.fromCodePoint")),
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+        }),
+        "string_index_of_str" => Some(method_call(op_name, 0, "indexOf", &[1, 2], args, ctx)?),
+
         // --- Numbers and their decimal digits ---
         // `x.toExponential(f)`: the digits of the exact value rounded to f + 1
         // significant digits, an exact tie rounded up ("let n be an integer for
@@ -735,6 +785,10 @@ fn lower_builtin_opt(
         // are two such n, pick the larger n", ECMAScript Number.prototype.
         // toExponential), in the `d.ddde+X` form `format_e_f64` defines.
         "format_e_f64" => Some(method_call(op_name, 0, "toExponential", &[1], args, ctx)?),
+        // `x.toFixed(f)`: the same rounding ("let n be an integer for which
+        // n / 10^f - x is as close to zero as possible. If there are two such n,
+        // pick the larger n"), with no exponent below 10^21.
+        "format_f_f64" => Some(method_call(op_name, 0, "toFixed", &[1], args, ctx)?),
         // `Number(s)`: the number nearest to the decimal string `s`, whose
         // grammar `parse_f64_str` restricts to what `Number` reads the same way.
         "parse_f64_str" => Some(JsExpr::Call {
@@ -767,6 +821,7 @@ fn lower_builtin_opt(
         "floor_f64" => Some(math_call_1(op_name, "floor", args, ctx)?),
         "ceil_f64" => Some(math_call_1(op_name, "ceil", args, ctx)?),
         "trunc_f64" => Some(math_call_1(op_name, "trunc", args, ctx)?),
+        "round_f64_f32" => Some(math_call_1(op_name, "fround", args, ctx)?),
         "sign_f64" => Some(math_call_1(op_name, "sign", args, ctx)?),
 
         // --- Math 2-arg ---
