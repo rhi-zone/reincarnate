@@ -149,7 +149,9 @@ pub enum ExprKind {
     StoryVar(String),
     /// A temporary variable: `_name`.
     TempVar(String),
-    /// `it` — refers to the most recently-set variable's value.
+    /// `it` — the target of the enclosing `to`, or the left operand of the last
+    /// comparison. A comparison written without a left operand has an `It` of an
+    /// empty span.
     It,
     /// Binary operation: `x + y`, `x is y`, `x contains y`, etc.
     Binary {
@@ -243,6 +245,42 @@ pub enum BinaryOp {
     // String/changer composition
     #[allow(dead_code)]
     Plus, // `+` on changers composes them (reuses Add for arithmetic)
+}
+
+impl BinaryOp {
+    /// Whether the operator is one of Harlowe's `comparisonOpTypes`.
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Is
+                | Self::IsNot
+                | Self::Lt
+                | Self::Lte
+                | Self::Gt
+                | Self::Gte
+                | Self::Contains
+                | Self::IsIn
+                | Self::IsNotIn
+                | Self::IsA
+                | Self::IsNotA
+        )
+    }
+
+    /// The operator `op` with `a op b` = `b op.reversed() a`, as Harlowe reverses it
+    /// (`reverseComparisonOperator`): `is not in` is left as it is, though it is not
+    /// symmetric. The reverse of `is a` has no syntax.
+    pub fn reversed(self) -> Option<Self> {
+        Some(match self {
+            Self::Lt => Self::Gt,
+            Self::Gt => Self::Lt,
+            Self::Lte => Self::Gte,
+            Self::Gte => Self::Lte,
+            Self::Contains => Self::IsIn,
+            Self::IsIn => Self::Contains,
+            Self::Is | Self::IsNot | Self::IsNotIn => self,
+            _ => return None,
+        })
+    }
 }
 
 /// Unary operators in Harlowe expressions.

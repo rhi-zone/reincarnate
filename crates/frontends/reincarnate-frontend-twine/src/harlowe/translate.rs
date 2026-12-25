@@ -22,7 +22,9 @@ use reincarnate_core::ir::{
 };
 
 use super::ast::*;
+use super::expr;
 use super::macros::{self, MacroKind};
+use super::FormatVersion;
 
 /// Result of translating a Harlowe passage.
 pub struct TranslateResult {
@@ -83,6 +85,7 @@ pub fn translate_passage(
     ast: &PassageAst,
     source: &str,
     types: &RuntimeTypes,
+    version: FormatVersion,
     type_vars: &TypeVarAllocator,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
@@ -99,7 +102,8 @@ pub fn translate_passage(
         fb,
         types,
         temp_vars: HashMap::new(),
-        set_target: None,
+        it: None,
+        version,
         passage_name: name.to_string(),
         source: source.to_string(),
         errors: Vec::new(),
@@ -117,14 +121,22 @@ pub fn translate_passage(
     })
 }
 
+/// What `it` stands for (`section.Identifiers.it`).
+#[derive(Clone)]
+enum It {
+    /// The current value of the target of the enclosing `to`.
+    Target(Expr),
+    /// The left operand of the last comparison.
+    Operand(ValueId),
+}
+
 struct TranslateCtx<'a> {
     fb: FunctionBuilder,
     types: &'a RuntimeTypes,
     temp_vars: HashMap<String, ValueId>,
-    /// Nesting depth of closure bodies being lowered.
-    /// Inside `(set: $x to ...)`, holds the target expression so that
-    /// `it` resolves to $x's current value rather than the global `it`.
-    set_target: Option<Expr>,
+    /// What `it` stands for at this point of the evaluation of a macro's arguments.
+    it: Option<It>,
+    version: FormatVersion,
     /// Passage name, for diagnostic messages.
     passage_name: String,
     /// Raw passage source text, for span-based diagnostic context.
@@ -165,6 +177,37 @@ fn source_context(source: &str, start: usize, end: usize) -> String {
         format!("{}…", &trimmed[..80])
     } else {
         trimmed.to_string()
+    }
+}
+
+/// The two sides of a comparison, if Harlowe's swapping them (as a token list, before
+/// parsing it) gives the comparison of the same two expressions: not if the left side is
+/// missing, or itself has an operator of the same precedence.
+fn swappable(expr: &Expr, op: BinaryOp) -> Option<(&Expr, &Expr)> {
+    let ExprKind::Binary { left, right, .. } = &expr.kind else {
+        return None;
+    };
+    let missing = matches!(left.kind, ExprKind::It) && left.span.start == left.span.end;
+    let regroups = matches!(
+        &left.kind,
+        ExprKind::Binary { op: inner, .. }
+            if expr::precedence(*inner) == expr::precedence(op)
+    );
+    (!missing && !regroups).then_some((left, right))
+}
+
+/// The operands of a chain of the logical operator `op`.
+fn collect_operands<'e>(expr: &'e Expr, op: BinaryOp, operands: &mut Vec<&'e Expr>) {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: inner,
+            left,
+            right,
+        } if *inner == op => {
+            collect_operands(left, op, operands);
+            collect_operands(right, op, operands);
+        }
+        _ => operands.push(expr),
     }
 }
 
@@ -722,6 +765,7 @@ impl TranslateCtx<'_> {
     // ── Macro emission (side-effect context) ────────────────────────
 
     fn emit_macro(&mut self, mac: &MacroNode) {
+        self.it = None;
         // Unknown macro call: `($storyVar: args)` or `(_tempVar: args)` in statement position.
         // The callee variable holds a custom macro closure created with `(macro:)`.
         if let Some(var_name) = mac.name.strip_prefix('$') {
@@ -858,6 +902,7 @@ impl TranslateCtx<'_> {
     // ── Macro lowering as value (for nesting inside elements) ───────
 
     fn lower_macro_as_value(&mut self, mac: &MacroNode) -> Option<ValueId> {
+        self.it = None;
         // Unknown macro call in value position: `($storyVar: args)` or `(_tempVar: args)`.
         if let Some(var_name) = mac.name.strip_prefix('$') {
             let callee_val = {
@@ -964,15 +1009,19 @@ impl TranslateCtx<'_> {
     fn lower_assignment(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Assign { target, value } => {
-                let prev_target = self.set_target.replace(*target.clone());
-                let val = self.lower_expr(value);
-                self.set_target = prev_target;
-                self.store_to_target(target, val);
+                self.lower_assign(target, value);
             }
             _ => {
                 self.unhandled("(set:)/(put:) argument that is not an assignment");
             }
         }
+    }
+
+    fn lower_assign(&mut self, target: &Expr, value: &Expr) -> ValueId {
+        self.it = Some(It::Target(target.clone()));
+        let val = self.lower_expr(value);
+        self.store_to_target(target, val);
+        val
     }
 
     fn store_to_target(&mut self, target: &Expr, value: ValueId) {
@@ -1016,9 +1065,9 @@ impl TranslateCtx<'_> {
             self.unhandled_macro(mac, "without a condition")
         } else {
             let raw_cond = self.lower_expr(&mac.args[0]);
+            self.check_boolean(raw_cond, &format!("the condition of `({}:)`", mac.name));
             if mac.name == "unless" {
-                self.fb
-                    .system_call("Harlowe.Engine", "not", &[raw_cond], Type::Bool)
+                self.fb.not(raw_cond)
             } else {
                 raw_cond
             }
@@ -1077,7 +1126,10 @@ impl TranslateCtx<'_> {
 
         // else-if
         let cond = if let Some(ref cond_expr) = clause.cond {
-            self.lower_expr(cond_expr)
+            self.it = None;
+            let cond = self.lower_expr(cond_expr);
+            self.check_boolean(cond, &format!("the condition of `({}:)`", clause.kind));
+            cond
         } else {
             self.unhandled(format!("`{}` clause without a condition", clause.kind))
         };
@@ -1429,16 +1481,13 @@ impl TranslateCtx<'_> {
             ExprKind::Number(n) => self.fb.const_float(*n),
             ExprKind::Str(s) => self.fb.const_string(s.as_str()),
             ExprKind::Bool(b) => self.fb.const_bool(*b),
-            ExprKind::It => {
-                if let Some(ref target) = self.set_target.clone() {
-                    self.lower_expr(target)
-                } else {
-                    self.unhandled(
-                        "`it` outside a `(set:)` target or lambda (the runtime's `get_it` is not \
-                         Harlowe's `it`)",
-                    )
-                }
-            }
+            ExprKind::It => match self.it.clone() {
+                Some(It::Target(target)) => self.lower_expr(&target),
+                Some(It::Operand(value)) => value,
+                None => self.unhandled(
+                    "`it` that neither a `to` nor a comparison in the same macro call sets",
+                ),
+            },
             ExprKind::StoryVar(name) => {
                 let n = self.fb.const_string(name.as_str());
                 let ty = self.fb.fresh_var();
@@ -1473,11 +1522,7 @@ impl TranslateCtx<'_> {
             ExprKind::Ordinal(ord) => self.lower_ordinal(ord),
             ExprKind::Binary { op, left, right } => self.lower_binary(op, left, right),
             ExprKind::Unary { op, operand } => self.lower_unary(op, operand),
-            ExprKind::Assign { target, value } => {
-                let val = self.lower_expr(value);
-                self.store_to_target(target, val);
-                val
-            }
+            ExprKind::Assign { target, value } => self.lower_assign(target, value),
             ExprKind::Call { name, args } => self.lower_call(name, args),
             ExprKind::Possessive { object, property } => {
                 let obj = self.lower_expr(object);
@@ -1560,30 +1605,22 @@ impl TranslateCtx<'_> {
         }
     }
 
-    fn lower_binary(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> ValueId {
-        match op {
-            BinaryOp::And | BinaryOp::Or => return self.lower_logical(op, left, right),
-            BinaryOp::IsA | BinaryOp::IsNotA => {
-                return self.unhandled(
-                    "`is a` / `is not a`: Harlowe's right-hand side is a datatype value, which the \
-                     IR has no representation for",
-                );
-            }
-            BinaryOp::Is | BinaryOp::IsNot => {
-                return self.unhandled(
-                    "`is` / `is not`: Harlowe compares structurally (arrays, datamaps, datasets), \
-                     which a plain equality comparison does not",
-                );
-            }
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                return self.unhandled(
-                    "`*` / `/` / `%`: Harlowe raises an error for non-number operands and for \
-                     results that are not finite numbers; plain arithmetic does neither",
-                );
-            }
-            _ => {}
+    /// Refuse a value that is known not to be the boolean Harlowe requires. A value of
+    /// a type that is not known yet is left to whatever determines the type: `fb.not`
+    /// and its like take booleans only.
+    fn check_boolean(&mut self, value: ValueId, what: &str) {
+        let ty = self.fb.value_type(value);
+        if !matches!(ty, Type::Bool | Type::InferVar(_)) {
+            self.unhandled(format!(
+                "{what} is not a boolean, which Harlowe reports as an error"
+            ));
         }
+    }
 
+    fn lower_binary(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> ValueId {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return self.lower_logical(*op, left, right);
+        }
         let lhs = self.lower_expr(left);
         let rhs = self.lower_expr(right);
 
@@ -1598,42 +1635,75 @@ impl TranslateCtx<'_> {
                 self.fb
                     .system_call("Harlowe.Engine", "minus", &[lhs, rhs], ty)
             }
-            BinaryOp::Lt => self.fb.cmp(CmpKind::Lt, lhs, rhs),
-            BinaryOp::Lte => self.fb.cmp(CmpKind::Le, lhs, rhs),
-            BinaryOp::Gt => self.fb.cmp(CmpKind::Gt, lhs, rhs),
-            BinaryOp::Gte => self.fb.cmp(CmpKind::Ge, lhs, rhs),
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => self.unhandled(
+                "`*` / `/` / `%`: Harlowe raises an error for non-number operands and for \
+                 results that are not finite numbers; plain arithmetic does neither",
+            ),
+            _ => self.lower_comparison(*op, lhs, rhs),
+        }
+    }
+
+    /// Lower a comparison, which makes its left operand `it`.
+    fn lower_comparison(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+        self.it = Some(It::Operand(lhs));
+        let inequality = match op {
+            BinaryOp::Lt => CmpKind::Lt,
+            BinaryOp::Lte => CmpKind::Le,
+            BinaryOp::Gt => CmpKind::Gt,
+            BinaryOp::Gte => CmpKind::Ge,
             BinaryOp::Contains => {
-                self.fb
-                    .system_call("Harlowe.Engine", "contains", &[lhs, rhs], Type::Bool)
+                return self
+                    .fb
+                    .system_call("Harlowe.Engine", "contains", &[lhs, rhs], Type::Bool);
             }
-            BinaryOp::IsIn => {
-                self.fb
-                    .system_call("Harlowe.Engine", "is_in", &[lhs, rhs], Type::Bool)
-            }
-            BinaryOp::IsNotIn => {
+            BinaryOp::IsIn | BinaryOp::IsNotIn => {
                 let is_in = self
                     .fb
                     .system_call("Harlowe.Engine", "is_in", &[lhs, rhs], Type::Bool);
-                self.fb.not(is_in)
+                if op == BinaryOp::IsIn {
+                    return is_in;
+                }
+                if self.version < FormatVersion::new(3, 2, 1) {
+                    return self.unhandled(
+                        "`is not in`: Harlowe 3.0.2 has no such operator, and which version \
+                         before 3.2.1 added it is not known",
+                    );
+                }
+                return self.fb.not(is_in);
             }
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::IsA
-            | BinaryOp::IsNotA
-            | BinaryOp::Is
-            | BinaryOp::IsNot
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod => unreachable!(),
+            BinaryOp::Is | BinaryOp::IsNot => {
+                return self.unhandled(
+                    "`is` / `is not`: Harlowe compares structurally (arrays, datamaps, datasets), \
+                     which a plain equality comparison does not",
+                );
+            }
+            BinaryOp::IsA | BinaryOp::IsNotA => {
+                return self.unhandled(
+                    "`is a` / `is not a`: Harlowe's right-hand side is a datatype value, which the \
+                     IR has no representation for",
+                );
+            }
+            _ => unreachable!("{op:?} is not a comparison"),
+        };
+        for operand in [lhs, rhs] {
+            let ty = self.fb.value_type(operand);
+            if !matches!(ty, Type::Float(64) | Type::InferVar(_)) {
+                return self.unhandled(format!(
+                    "`{inequality:?}` with an operand that is not a number, which Harlowe reports \
+                     as an error"
+                ));
+            }
         }
+        self.fb.cmp(inequality, lhs, rhs)
     }
 
     fn lower_unary(&mut self, op: &UnaryOp, operand: &Expr) -> ValueId {
         let val = self.lower_expr(operand);
         match op {
-            UnaryOp::Not => self
-                .fb
-                .system_call("Harlowe.Engine", "not", &[val], Type::Bool),
+            UnaryOp::Not => {
+                self.check_boolean(val, "the operand of `not`");
+                self.fb.not(val)
+            }
             UnaryOp::Neg if !matches!(operand.kind, ExprKind::Number(_)) => self.unhandled(
                 "unary `-` on a non-literal operand: Harlowe raises an error for a non-number \
                  operand; plain subtraction yields NaN",
@@ -1648,43 +1718,116 @@ impl TranslateCtx<'_> {
         }
     }
 
-    fn lower_logical(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> ValueId {
-        let lhs = self.lower_expr(left);
-        let lhs_block = self.fb.current_block();
-        let rhs_block = self.fb.create_block();
-        let merge_block = self.fb.create_block();
-
-        self.fb.switch_to_block(rhs_block);
-        let rhs = self.lower_expr(right);
-        let rhs_end = self.fb.current_block();
-
-        // Harlowe raises an error unless both operands are booleans. Nothing checks
-        // that here, so the result is a boolean only if both are known to be.
-        let known = [lhs, rhs]
-            .iter()
-            .all(|&v| self.fb.value_type(v) == Type::Bool);
-        let ty = if known {
-            Type::Bool
-        } else {
-            self.fb.fresh_var()
+    /// Lower `and` or `or`. Harlowe evaluates both operands and requires booleans of
+    /// both (`operations`, `and` and `or`). If only one side is a comparison, an operand
+    /// on the other side that is not a boolean is compared by the same operator:
+    /// `$x > 1 and 5` is `$x > 1 and it > 5` (`elidedComparisonOperator`).
+    fn lower_logical(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> ValueId {
+        let (lhs, rhs) = match (self.comparison_in(left, op), self.comparison_in(right, op)) {
+            (Some(comparison), None) => {
+                if self.refuse_ambiguous(comparison, op) {
+                    return self.fb.const_bool(false);
+                }
+                let lhs = self.lower_expr(left);
+                (lhs, self.lower_elided(op, comparison, &[right]))
+            }
+            (None, Some(comparison)) => {
+                if self.refuse_ambiguous(comparison, op) {
+                    return self.fb.const_bool(false);
+                }
+                // `5 < $x` is read as `$x > 5`, so that `it` is `$x`.
+                let (Some(reversed), Some((compared, it))) =
+                    (comparison.reversed(), swappable(right, comparison))
+                else {
+                    return self.unhandled(format!(
+                        "`{op:?}` with a comparison on its right side only, whose sides cannot be \
+                         swapped"
+                    ));
+                };
+                let it = self.lower_expr(it);
+                let compared = self.lower_expr(compared);
+                let lhs = self.lower_comparison(reversed, it, compared);
+                let mut operands = Vec::new();
+                collect_operands(left, op, &mut operands);
+                (lhs, self.lower_elided(op, reversed, &operands))
+            }
+            _ => (self.lower_expr(left), self.lower_expr(right)),
         };
-        let merge_param = self.fb.add_block_params(merge_block, &[ty])[0];
+        for operand in [lhs, rhs] {
+            self.check_boolean(operand, &format!("an operand of `{op:?}`"));
+        }
+        self.combine(op, lhs, rhs)
+    }
 
-        self.fb.switch_to_block(lhs_block);
-        let branch = if matches!(op, BinaryOp::And) {
-            self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs])
+    fn combine(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+        if op == BinaryOp::And {
+            self.fb.bool_and(lhs, rhs)
         } else {
-            self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[])
-        };
-        if let Err(e) = branch {
-            self.record_core_error(e);
+            self.fb.bool_or(lhs, rhs)
         }
-        self.fb.switch_to_block(rhs_end);
-        if let Err(e) = self.fb.br(merge_block, &[rhs]) {
-            self.record_core_error(e);
+    }
+
+    /// Lower the operands of `op` that are compared to `it` by `comparison` unless they
+    /// are booleans. A boolean replaces what the operands before it came to.
+    fn lower_elided(&mut self, op: BinaryOp, comparison: BinaryOp, operands: &[&Expr]) -> ValueId {
+        let values: Vec<ValueId> = operands.iter().map(|o| self.lower_expr(o)).collect();
+        let mut result = None;
+        for value in values {
+            result = Some(match self.fb.value_type(value) {
+                Type::Bool => value,
+                Type::InferVar(_) => self.unhandled(format!(
+                    "`{op:?}` with a comparison on one side only: whether the other side is \
+                     compared too depends on whether its value is a boolean, which is not known"
+                )),
+                _ => {
+                    let Some(It::Operand(it)) = self.it else {
+                        unreachable!("the comparison lowered before sets `it`")
+                    };
+                    let compared = self.lower_comparison(comparison, it, value);
+                    match result {
+                        Some(before) => self.combine(op, before, compared),
+                        None => compared,
+                    }
+                }
+            });
         }
-        self.fb.switch_to_block(merge_block);
-        merge_param
+        result.expect("`and` and `or` have an operand on either side")
+    }
+
+    /// Harlowe reports `__ is not __ and __` as ambiguous.
+    fn refuse_ambiguous(&mut self, comparison: BinaryOp, op: BinaryOp) -> bool {
+        let ambiguous = matches!(comparison, BinaryOp::IsNot | BinaryOp::IsNotA);
+        if ambiguous {
+            self.unhandled(format!(
+                "`{comparison:?}` on one side only of `{op:?}`, which Harlowe reports as ambiguous"
+            ));
+        }
+        ambiguous
+    }
+
+    /// The comparison an operand of the logical operator `op` consists of. It is looked
+    /// for through the operands of `and` and `or` up to 3.2.2 (`compiler`), and of `op`
+    /// alone from 3.3.1 (`runner`, `isComparisonOp`).
+    fn comparison_in(&mut self, operand: &Expr, op: BinaryOp) -> Option<BinaryOp> {
+        fn search(expr: &Expr, through: &[BinaryOp]) -> Option<BinaryOp> {
+            match &expr.kind {
+                ExprKind::Binary { op, .. } if op.is_comparison() => Some(*op),
+                ExprKind::Binary { op, left, right } if through.contains(op) => {
+                    search(left, through).or_else(|| search(right, through))
+                }
+                _ => None,
+            }
+        }
+        let through_both = search(operand, &[BinaryOp::And, BinaryOp::Or]);
+        let through_same = search(operand, &[op]);
+        if self.version <= FormatVersion::new(3, 2, 2) {
+            through_both
+        } else if self.version >= FormatVersion::new(3, 3, 1) || through_both == through_same {
+            through_same
+        } else {
+            self.unhandled("mixed `and` and `or` with a comparison: which Harlowe 3.3 versions look for the comparison through both is not known");
+            None
+        }
     }
 
     // ── Inline macro calls in expressions ──────────────────────────
@@ -1783,11 +1926,20 @@ mod tests {
     use super::*;
     use crate::harlowe::parser;
 
-    /// Translate a passage on its own, in a module that only it uses.
-    fn translate(name: &str, ast: &PassageAst, source: &str) -> Result<TranslateResult, CoreError> {
+    fn translate_in(
+        version: FormatVersion,
+        name: &str,
+        ast: &PassageAst,
+        source: &str,
+    ) -> Result<TranslateResult, CoreError> {
         let mut mb = ModuleBuilder::new("test");
         let types = RuntimeTypes::declare(&mut mb);
-        translate_passage(name, ast, source, &types, mb.type_vars())
+        translate_passage(name, ast, source, &types, version, mb.type_vars())
+    }
+
+    /// Translate a passage on its own, in a module that only it uses.
+    fn translate(name: &str, ast: &PassageAst, source: &str) -> Result<TranslateResult, CoreError> {
+        translate_in(FormatVersion::new(3, 3, 5), name, ast, source)
     }
 
     /// Temp variables are shared by reference with hooks and lambdas, which are
@@ -1836,9 +1988,16 @@ mod tests {
         let mut mb = ModuleBuilder::new("test");
         let types = RuntimeTypes::declare(&mut mb);
         let ast = parser::parse("Hello\n(print: 1)");
-        let func = translate_passage("test", &ast, "", &types, mb.type_vars())
-            .unwrap()
-            .func;
+        let func = translate_passage(
+            "test",
+            &ast,
+            "",
+            &types,
+            FormatVersion::new(3, 3, 5),
+            mb.type_vars(),
+        )
+        .unwrap()
+        .func;
         let module = mb.build();
         let name = |ty: &Type| match ty {
             Type::Instance(id, _) => module.type_name_opt(*id).map(str::to_string),
@@ -1898,21 +2057,89 @@ mod tests {
         assert!(matches!(unknown[..], [Type::InferVar(_)]), "{unknown:?}");
     }
 
+    /// Whether `condition`, which is made of literals only, is folded to true.
+    fn holds(version: FormatVersion, condition: &str) -> Result<bool, CoreError> {
+        use reincarnate_core::ir::inst::Op;
+        use reincarnate_core::pipeline::PassConfig;
+        let src = format!("(if: {condition})[Y](else:)[N]");
+        let mut mb = ModuleBuilder::new("test");
+        let types = RuntimeTypes::declare(&mut mb);
+        let ast = parser::parse(&src);
+        let func = translate_passage("test", &ast, &src, &types, version, mb.type_vars())?.func;
+        let id = mb.add_function(func).unwrap();
+        let pipeline =
+            reincarnate_core::transforms::build_pipeline(&PassConfig::default()).unwrap();
+        let module = pipeline.run(mb.build()).unwrap();
+        let func = &module.functions[id];
+        let shown: Vec<String> = func
+            .blocks
+            .values()
+            .flat_map(|block| &block.insts)
+            .filter_map(|&inst| match &func.insts[inst].op {
+                Op::Const(Constant::String(text)) => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
+        match &shown[..] {
+            [text] => Ok(text == "Y"),
+            _ => panic!("{src} is not folded: {shown:?}"),
+        }
+    }
+
+    /// What Harlowe 3.0.2, 3.2.1, 3.3.5 and 3.3.9 give; `None` is an error.
     #[test]
-    fn and_of_two_booleans_is_a_boolean() {
-        let merged = |src: &str| {
-            let func = translate("test", &parser::parse(src), src).unwrap().func;
-            let types: Vec<Type> = func
-                .blocks
-                .iter()
-                .filter(|(id, _)| *id != func.entry)
-                .flat_map(|(_, b)| b.params.iter().map(|p| p.ty.clone()))
-                .collect();
-            types
-        };
-        assert_eq!(merged("(set: $x to $a > 1 and $b > 1)"), [Type::Bool]);
-        let unknown = merged("(set: $x to $a > 1 or $b)");
-        assert!(matches!(unknown[..], [Type::InferVar(_)]), "{unknown:?}");
+    fn logical_operators_are_harlowes() {
+        let versions = [(3, 0, 2), (3, 2, 1), (3, 3, 5), (3, 3, 9)]
+            .map(|(major, minor, patch)| FormatVersion::new(major, minor, patch));
+        for (condition, expected) in [
+            ("not (2 > 1)", Some(false)),
+            ("true or false and false", Some(false)),
+            // An operand that is not a boolean is compared like the other side.
+            ("3 > 1 and 5", Some(false)),
+            ("3 > 1 and 2", Some(true)),
+            ("3 > 7 or 2", Some(true)),
+            ("5 and 6 < 7", Some(true)),
+            ("5 and 8 and 6 < 7", Some(false)),
+            ("9 or 8 < 7", Some(false)),
+            // A boolean replaces what the operands before it came to.
+            ("9 and true and 5 < 7", Some(true)),
+            ("3 > 1 and < 5", Some(true)),
+            ("3 > 1 and it < 2", Some(false)),
+            ("3 > 1 and (5 > 9)", Some(false)),
+            ("3 is not > 5 and 4", Some(true)),
+            ("1 and true", None),
+            ("not 1", None),
+            ("1 < 2 and 3 > 2 and 1 and 0 + 1", Some(false)),
+        ] {
+            for version in versions {
+                assert_eq!(
+                    holds(version, condition).ok(),
+                    expected,
+                    "{condition} in {version:?}"
+                );
+            }
+        }
+        // Up to 3.2.2 the comparison is looked for through `or` as well as `and`.
+        for (condition, old) in [
+            ("3 > 1 or 2 and 5", Some(false)),
+            ("3 > 1 or 2 and 1", Some(true)),
+        ] {
+            let results = versions.map(|version| holds(version, condition).ok());
+            assert_eq!(results, [old, old, None, None], "{condition}");
+        }
+        assert!(holds(FormatVersion::new(3, 3, 0), "3 > 1 or 2 and 5").is_err());
+    }
+
+    /// Whether the right side is compared too depends on its value.
+    #[test]
+    fn an_elided_comparison_needs_the_type_of_the_operand() {
+        let ok = |src: &str| translate("test", &parser::parse(src), src).is_ok();
+        assert!(ok("(if: $a > 1 and $b > 1)[x]"));
+        assert!(ok("(if: $a and $b)[x]"));
+        assert!(!ok("(if: $a > 1 and $b)[x]"));
+        assert!(!ok("(if: 5 > 1 and \"a\")[x]"));
+        assert!(!ok("(if: 1)[x]"));
+        assert!(!ok("(unless: \"\")[x]"));
     }
 
     #[test]

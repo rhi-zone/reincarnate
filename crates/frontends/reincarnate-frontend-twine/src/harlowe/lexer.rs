@@ -151,6 +151,24 @@ impl<'a> ExprLexer<'a> {
         None
     }
 
+    /// Harlowe reads any `is` and `is not` before `<`, `<=`, `>` or `>=` as part of
+    /// that operator (`patterns`, `inequality`). If the words from `start` are such,
+    /// move to the operator.
+    fn skip_to_inequality(&mut self, start: usize) -> bool {
+        let mut rest = self.input[start..].trim_start();
+        while let Some(after_is) = rest.strip_prefix("is") {
+            rest = after_is.trim_start();
+            if let Some(after_not) = rest.strip_prefix("not") {
+                rest = after_not.trim_start();
+            }
+        }
+        let found = rest.starts_with(['<', '>']);
+        if found {
+            self.pos = self.input.len() - rest.len();
+        }
+        found
+    }
+
     fn span(&self, start: usize) -> Span {
         Span::new(self.base_offset + start, self.base_offset + self.pos)
     }
@@ -577,6 +595,20 @@ impl<'a> ExprLexer<'a> {
         }
         let word = &self.input[start..self.pos];
         let kind = match word {
+            "is" if self.skip_to_inequality(start) => {
+                let negated = self.input[start..self.pos].contains("not");
+                let mut token = self.next_token();
+                if negated {
+                    token.kind = match token.kind {
+                        TokenKind::Lt => TokenKind::Gte,
+                        TokenKind::Lte => TokenKind::Gt,
+                        TokenKind::Gt => TokenKind::Lte,
+                        _ => TokenKind::Lt,
+                    };
+                }
+                token.span = self.span(start);
+                return token;
+            }
             "is" => {
                 // Check for "is not", "is in", "is a", "is an" (with whitespace)
                 let saved = self.pos;

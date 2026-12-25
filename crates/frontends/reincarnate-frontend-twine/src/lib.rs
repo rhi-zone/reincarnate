@@ -335,6 +335,15 @@ impl TwineFrontend {
 
         let mut mb = ModuleBuilder::new(&story.name);
         let types = harlowe::translate::RuntimeTypes::declare(&mut mb);
+        let version = harlowe::FormatVersion::parse(&story.format_version).ok_or_else(|| {
+            CoreError::Parse {
+                file: input.source.clone(),
+                message: format!(
+                    "`{}` is not a Harlowe version of the form `3.3.5`",
+                    story.format_version
+                ),
+            }
+        })?;
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
         let mut parse_errors: Vec<String> = Vec::new();
@@ -389,6 +398,7 @@ impl TwineFrontend {
                 &ast,
                 &passage.source,
                 &types,
+                version,
                 mb.type_vars(),
             )?;
             let func_id = mb.add_function(result.func)?;
