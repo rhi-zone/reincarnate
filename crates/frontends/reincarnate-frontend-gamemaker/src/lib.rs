@@ -5,6 +5,8 @@ pub mod code_refs;
 mod function_bodies;
 mod object;
 mod refuse;
+#[cfg(test)]
+mod run_typescript;
 mod runtime_bodies;
 mod stateful_funs;
 mod translate;
@@ -72,10 +74,12 @@ impl Frontend for GameMakerFrontend {
         // Build the reference-chain maps that name the variable or function each
         // instruction refers to: the operand words of those instructions hold chain
         // links, not indices (see `code_refs`).
+        let bytecode = dw.bytecode_version().map_err(parse_err)?;
+        let stored = dw.version().map_err(parse_err)?.runtime;
         let bc_version = translate::runner::Target {
-            bytecode: dw.bytecode_version().map_err(parse_err)?,
+            bytecode,
             platform: translate::runner::Platform::of_source(&input.source),
-            runtime: dw.version().map_err(parse_err)?.runtime,
+            runtime: translate::runner::shipped_runtime(&input.source, bytecode, stored),
         };
         let func_ref_map = code_refs::build_func_ref_map(func)
             .map_err(|e| parse_failure(&input.source, format!("FUNC reference chains: {e}")))?;
@@ -1283,7 +1287,7 @@ fn register_studio_1_builtins(
 /// itself, so no stub body is ever needed for it:
 ///
 /// - `@@This@@` is replaced by the `self` value; `max`, `min` and `mean` are
-///   folded into typed binary calls; `@@NewGMLArray@@` becomes `Op::ArrayInit`
+///   folded into calls of two arguments; `@@NewGMLArray@@` becomes `Op::ArrayInit`
 ///   (translate/ops.rs).
 /// - `@@Global@@` and `@@Other@@` are lowered by name by the TypeScript backend
 ///   (`rewrites/gamemaker.rs`), which never calls the stub.
@@ -1455,6 +1459,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
 ///   (`Cmp` on numeric operands), which use the `math_set_epsilon` epsilon.
 /// - `real_to_int32_f64`, `real_to_int64_f64`: the real conversions of the VM
 ///   runners.
+/// - `runner_{max,min,sum}_f64`: the steps of `max`, `min` and `mean`.
 /// - `real_to_string_{c99,old_windows}_f64`, `string_to_real_{c99,old_windows}_f64`,
 ///   `string_to_int_f64`: the C library conversions of the VM runners, shared
 ///   runtime functions (`c_library`).
@@ -1496,6 +1501,17 @@ pub(crate) fn register_gml_operator_builtins(
             ..Default::default()
         },
     )?;
+    // What a call of `max`, `min` or `mean` folds over its arguments (see `function_bodies`).
+    for name in ["runner_max_f64", "runner_min_f64", "runner_sum_f64"] {
+        module.register_runtime(
+            name,
+            FunctionSig {
+                params: vec![Type::Float(64), Type::Float(64)],
+                return_ty: Type::Float(64),
+                ..Default::default()
+            },
+        )?;
+    }
     // The C library conversions of the VM runners (see `c_library`).
     c_library::register(module)?;
     Ok(())

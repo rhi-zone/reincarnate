@@ -23,6 +23,7 @@ use std::path::Path;
 
 use super::tests::{conv_inst, make_ctx, pushi, ret_inst};
 use super::*;
+use crate::run_typescript::run_typescript;
 use datawin::bytecode::encode::encode;
 use reincarnate_backend_typescript::emit::emit_module_to_string;
 use reincarnate_core::ir::builder::ModuleBuilder;
@@ -404,7 +405,7 @@ fn placeholder(text: &str) -> String {
 }
 
 /// What running a translated case printed.
-fn run_all(name: &str, module_source: &str, count: usize) -> Vec<String> {
+fn run_all(module_source: &str, count: usize) -> Vec<String> {
     let mut script = module_source.replace("export function", "function");
     script
         .push_str("\nconst rt = { math_get_epsilon: () => 0.00001 };\nconst out: string[] = [];\n");
@@ -414,23 +415,7 @@ fn run_all(name: &str, module_source: &str, count: usize) -> Vec<String> {
         ));
     }
     script.push_str("console.log(out.join('\\n'));\n");
-    let dir =
-        std::env::temp_dir().join(format!("gml-runner-results-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("cases.ts");
-    std::fs::write(&file, &script).unwrap();
-    let output = std::process::Command::new("bun")
-        .arg("run")
-        .arg(&file)
-        .output()
-        .expect("bun is required for this test");
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        output.status.success(),
-        "bun failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
+    run_typescript(&script)
         .lines()
         .map(str::to_string)
         .collect()
@@ -595,7 +580,7 @@ fn check_file(file: &str) -> Outcome {
         &DebugConfig::none(),
     )
     .unwrap_or_else(|e| panic!("{file}: emit: {e}"));
-    let got = run_all(file, &source, translated.len());
+    let got = run_all(&source, translated.len());
     assert_eq!(got.len(), translated.len(), "{file}: one line per case");
     for ((id, printed), got) in translated.iter().zip(got) {
         if same_value(&got, printed) {

@@ -108,6 +108,7 @@ pub(crate) mod tests {
     use datawin::{BytecodeVersion, RuntimeVersion};
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
     use reincarnate_core::ir::func::Visibility;
+    use reincarnate_core::ir::inst::Terminator;
     use reincarnate_core::ir::ty::FunctionSig;
 
     fn src() -> &'static Path {
@@ -227,12 +228,18 @@ pub(crate) mod tests {
     const UNKNOWN_RUNNER: Target = Target {
         bytecode: BytecodeVersion(14),
         platform: None,
-        runtime: RuntimeVersion::new(1, 0, 0, 0),
+        runtime: Some(RuntimeVersion::new(1, 0, 0, 0)),
+    };
+
+    const MEASURED_RUNNER: Target = Target {
+        bytecode: BytecodeVersion(17),
+        platform: Some(Platform::Windows),
+        runtime: Some(RuntimeVersion::new(2024, 13, 1, 242)),
     };
 
     /// Build the module the way `extract` does, minus the data.win-derived parts.
     pub(crate) fn gml_module() -> (Module, HashSet<FuncId>) {
-        gml_module_for(UNKNOWN_RUNNER)
+        gml_module_for(MEASURED_RUNNER)
     }
 
     pub(crate) fn gml_module_for(target: Target) -> (Module, HashSet<FuncId>) {
@@ -296,7 +303,7 @@ pub(crate) mod tests {
         let linux_15 = |build| Target {
             bytecode: BytecodeVersion(15),
             platform: Some(Platform::Linux),
-            runtime: RuntimeVersion::new(1, 0, 0, build),
+            runtime: Some(RuntimeVersion::new(1, 0, 0, build)),
         };
         for name in ["round", "string_pos", "merge_color", "chr"] {
             assert_refused(UNKNOWN_RUNNER, name);
@@ -315,16 +322,71 @@ pub(crate) mod tests {
         assert_refused(linux_15(1700), "round");
         // The runner appends a NUL.
         assert_refused(linux_15(1757), "string_copy");
-        // The bytecode 17 runtimes differ in it, and the version is a lower bound.
-        let windows_17 = |major, minor| Target {
+        // Bytecode 17 data says at most the lowest version it can be.
+        let windows_17 = |runtime| Target {
             bytecode: BytecodeVersion(17),
             platform: Some(Platform::Windows),
-            runtime: RuntimeVersion::new(major, minor, 0, 0),
+            runtime,
         };
-        assert_refused(windows_17(2023, 8), "string_delete");
-        let (module, declared) = gml_module_for(windows_17(2024, 11));
-        let module = call_in_user_function(module, "string_delete");
-        refuse_unimplemented_runtime_calls(&module, &declared, src()).unwrap();
+        for unmeasured in [
+            None,
+            Some(RuntimeVersion::new(2024, 11, 0, 0)),
+            Some(RuntimeVersion::new(2024, 8, 1, 218)),
+        ] {
+            for name in ["round", "abs", "string_delete", "point_direction"] {
+                assert_refused(windows_17(unmeasured), name);
+            }
+        }
+        for runtime in crate::translate::runner::WINDOWS_17_RUNTIMES {
+            let (module, declared) = gml_module_for(windows_17(Some(runtime.1)));
+            let module = call_in_user_function(module, "string_delete");
+            refuse_unimplemented_runtime_calls(&module, &declared, src()).unwrap();
+        }
+    }
+
+    /// An inlined body never meets the type checker as a function, so a body of other types than the
+    /// declared ones is not seen there. The ones that disagree take a `Value`, an optional argument or
+    /// return a matrix (TODO.md).
+    #[test]
+    fn bodies_have_the_declared_types() {
+        let (module, _) = gml_module();
+        let mut disagree: Vec<&str> = Vec::new();
+        for func in module.functions.values() {
+            if !func.inline_hint.has_body() {
+                continue;
+            }
+            let params: Vec<_> = func.blocks[func.entry]
+                .params
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect();
+            let returned = func
+                .blocks
+                .values()
+                .filter_map(|block| match &block.terminator {
+                    Terminator::Return(value) => Some(value),
+                    _ => None,
+                })
+                .all(|value| {
+                    let ty = value.map_or(Type::Void, |v| func.value_types[v].clone());
+                    ty == func.sig.return_ty
+                });
+            if params != func.sig.params || !returned {
+                disagree.push(&func.name);
+            }
+        }
+        disagree.sort_unstable();
+        assert_eq!(
+            disagree,
+            [
+                "array_contains",
+                "array_get_index",
+                "array_insert",
+                "is_infinity",
+                "is_nan",
+                "matrix_build"
+            ]
+        );
     }
 
     #[test]

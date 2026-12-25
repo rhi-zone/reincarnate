@@ -170,7 +170,6 @@ static STATEFUL_RUNTIME_NAMES: &[&str] = &[
     "other",
     "path_add",
     "path_get_length",
-    "point_in_triangle",
     "setAllField",
     "setInstanceField",
     "setInstanceFieldIndex",

@@ -22,6 +22,7 @@
 //!   `string_format` of a number or width with hundreds of digits.
 //! - **The sign of a NaN**, which `string_format` prints and the IR does not carry.
 
+use datawin::RuntimeVersion;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::inst::CmpKind;
 use reincarnate_core::ir::module::Module;
@@ -32,41 +33,51 @@ use crate::c_library::{
     add_const, branch, call, code_unit_at, concat, eq_const, ge_const, gt_const, guard, in_range,
     lt_const, or_const, slice, string_length, while_loop, Built, B,
 };
-use crate::translate::runner::{Platform, Target};
+use crate::translate::runner::{self, Platform, Target};
+
+mod numbers;
 
 const INT: Type = Type::Int(32);
 const FLOAT: Type = Type::Float(64);
 const STR: Type = Type::String;
 const BOOL: Type = Type::Bool;
 
-/// A runner whose functions were run.
+/// A runner whose functions were run. The input has to establish the exact runtime: a build next to a
+/// measured one may differ from it, as 1.0.0.1757 and 1.0.0.1763 do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeasuredRunner {
-    /// Windows, bytecode 15 (1.0.0.1255).
-    Windows15,
-    /// Linux, bytecode 15. The two that were run, 1.0.0.1757 and 1.0.0.1763, differ in a few
-    /// functions, so the build is part of the runner; a data file of bytecode 15 records it.
+    /// Windows, bytecode 15: 1.0.0.466 and 1.0.0.1255.
+    Windows15 { build: u32 },
+    /// Linux, bytecode 15: 1.0.0.1757 and 1.0.0.1763.
     Linux15 { build: u32 },
-    /// Linux, bytecode 16 (1.0.0.1539).
+    /// Linux, bytecode 16: 1.0.0.1539.
     Linux16,
-    /// Windows, bytecode 17 (2023.8, 2024.4, 2024.11 and 2024.13). They differ in `string_delete`
-    /// and in what stops `string_format`. The data file gives only a lower bound of the version, so
-    /// `from_2024_11` false means that the version is not known.
-    Windows17 { from_2024_11: bool },
+    /// Windows, bytecode 17: a runtime of [`runner::is_measured_windows_17`].
+    Windows17 { runtime: RuntimeVersion },
 }
 
 impl MeasuredRunner {
     fn of(target: Target) -> Option<MeasuredRunner> {
-        let runtime = target.runtime;
-        match (target.bytecode.0, target.platform?) {
-            (15, Platform::Windows) => Some(MeasuredRunner::Windows15),
-            (15, Platform::Linux) => Some(MeasuredRunner::Linux15 {
-                build: runtime.build,
-            }),
-            (16, Platform::Linux) => Some(MeasuredRunner::Linux16),
-            (17, Platform::Windows) => Some(MeasuredRunner::Windows17 {
-                from_2024_11: (runtime.major, runtime.minor) >= (2024, 11),
-            }),
+        let runtime = target.runtime?;
+        let build = match runtime {
+            RuntimeVersion {
+                major: 1,
+                minor: 0,
+                release: 0,
+                build,
+            } => Some(build),
+            _ => None,
+        };
+        match (target.bytecode.0, target.platform?, build) {
+            (15, Platform::Windows, Some(build @ (466 | 1255))) => {
+                Some(MeasuredRunner::Windows15 { build })
+            }
+            (15, Platform::Linux, Some(build @ (1757 | 1763))) => {
+                Some(MeasuredRunner::Linux15 { build })
+            }
+            (16, Platform::Linux, Some(1539)) => Some(MeasuredRunner::Linux16),
+            (17, Platform::Windows, None) => runner::is_measured_windows_17(runtime)
+                .then_some(MeasuredRunner::Windows17 { runtime }),
             _ => None,
         }
     }
@@ -75,22 +86,52 @@ impl MeasuredRunner {
         matches!(self, MeasuredRunner::Windows17 { .. })
     }
 
+    /// Whether this is the bytecode 17 runtime `major`.`minor` or a later one.
+    fn is_17_from(self, major: u32, minor: u32) -> bool {
+        matches!(self, MeasuredRunner::Windows17 { runtime } if (runtime.major, runtime.minor) >= (major, minor))
+    }
+
+    /// Whether this is a runtime before 2023: the bytecode 17 ones keep many rules of bytecode 16.
+    fn is_before_2023(self) -> bool {
+        !self.is_17_from(2023, 1)
+    }
+
+    /// Whether this is 2022.1, whose sine, cosine and tangent are many units in the last place from the
+    /// exact ones and whose number format rounds 0.5 up; those have no body (TODO.md).
+    fn is_2022_1(self) -> bool {
+        self.is_17() && !self.is_17_from(2022, 2)
+    }
+
+    fn is_linux(self) -> bool {
+        matches!(
+            self,
+            MeasuredRunner::Linux15 { .. } | MeasuredRunner::Linux16
+        )
+    }
+
+    fn is_windows_15(self) -> bool {
+        matches!(self, MeasuredRunner::Windows15 { .. })
+    }
+
     /// Whether a function reads an argument that is a NaN or an infinity as 0.
     fn reads_non_finite_as_zero(self) -> bool {
         matches!(
             self,
-            MeasuredRunner::Windows15 | MeasuredRunner::Linux15 { .. }
+            MeasuredRunner::Windows15 { .. } | MeasuredRunner::Linux15 { .. }
         )
     }
 
-    /// Whether this is a Linux bytecode 15 runner other than the two that were run: where those two
-    /// differ, its behavior is not known.
-    fn is_unknown_build(self) -> bool {
-        matches!(self, MeasuredRunner::Linux15 { build } if build != 1757 && build != 1763)
+    /// Whether a function that computes in doubles also reads a NaN or an infinity as 0.
+    fn reads_non_finite_real_as_zero(self) -> bool {
+        self.is_466_or_1757()
     }
 
-    fn is_1757(self) -> bool {
-        matches!(self, MeasuredRunner::Linux15 { build: 1757 })
+    /// Whether this is one of the two earliest builds, which share rules the later ones changed.
+    fn is_466_or_1757(self) -> bool {
+        matches!(
+            self,
+            MeasuredRunner::Windows15 { build: 466 } | MeasuredRunner::Linux15 { build: 1757 }
+        )
     }
 }
 
@@ -105,12 +146,18 @@ pub(crate) fn attach(module: &mut Module, target: Target) -> Result<(), CoreErro
     attach_positions(module, runner)?;
     attach_searches(module, runner)?;
     attach_characters(module, runner)?;
-    attach_formatting(module, runner)?;
+    if !runner.is_2022_1() {
+        attach_formatting(module, runner)?;
+    }
     attach_colors(module, runner)?;
     attach_geometry(module, runner)?;
     attach_filenames(module, runner)?;
+    numbers::attach(module, runner)?;
+    if runner.is_17() || runner == MeasuredRunner::Linux16 {
+        attach_hash_to_newline(module, runner)?;
+    }
     if runner.is_17() {
-        attach_later_searches(module)?;
+        attach_later_searches(module, runner)?;
         attach_units(module)?;
     }
     Ok(())
@@ -122,6 +169,20 @@ where
     F: FnOnce(B) -> Built<()>,
 {
     module.attach_shared_runtime_body(name, params, ret, build)
+}
+
+/// As [`body`], inlined where it is called: for one that is an expression.
+fn inline_body<F>(
+    module: &mut Module,
+    name: &str,
+    params: &[Type],
+    ret: Type,
+    build: F,
+) -> Built<()>
+where
+    F: FnOnce(B) -> Built<()>,
+{
+    module.attach_runtime_body(name, params, ret, build)
 }
 
 /// Register `name`, a function only the bodies of this module call, with the shared body `build`.
@@ -297,13 +358,9 @@ fn attach_rounding(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         b.ret(Some(result));
         Ok(())
     })?;
-    if runner.is_unknown_build() {
-        // The two builds that were run differ in `round` of a NaN.
-        return Ok(());
-    }
     body(module, "round", &[FLOAT], FLOAT, |b| {
         let x = b.param(0);
-        if runner.is_17() {
+        if !runner.is_before_2023() {
             let finite = is_finite(b, x)?;
             let infinite_or_nan = b.not(finite);
             guard(b, infinite_or_nan, |_| Ok(x))?;
@@ -325,7 +382,7 @@ fn attach_rounding(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
             let limit = b.cmp(CmpKind::Eq, rounded, high);
             let zero = b.const_float(0.0);
             b.select(limit, low, zero, FLOAT)
-        } else if runner.is_1757() {
+        } else if runner.reads_non_finite_real_as_zero() {
             let finite = is_finite(b, x)?;
             let zero = b.const_float(0.0);
             b.select(finite, low, zero, FLOAT)
@@ -361,10 +418,7 @@ fn clamped_index(b: B, x: ValueId) -> Built<ValueId> {
 }
 
 fn attach_positions(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
-    let linux = matches!(
-        runner,
-        MeasuredRunner::Linux15 { .. } | MeasuredRunner::Linux16
-    );
+    let linux = runner.is_linux();
 
     body(module, "string_length", &[STR], FLOAT, |b| {
         let s = b.param(0);
@@ -398,7 +452,7 @@ fn attach_positions(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         let missing = is_empty(b, character);
         guard(b, missing, |b| {
             let none = b.const_float(-1.0);
-            if !runner.is_17() {
+            if runner.is_before_2023() {
                 return Ok(none);
             }
             let length = character_count(b, s)?;
@@ -413,15 +467,15 @@ fn attach_positions(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         Ok(())
     })?;
 
-    // Linux build 1757 ends a copy that reaches the end of the string with a second NUL, which cuts
+    // Builds 466 and 1757 end a copy that reaches the end of the string with a second NUL, which cuts
     // off whatever is appended to it; the IR's strings are not NUL-terminated.
-    if !runner.is_1757() && !runner.is_unknown_build() {
+    if !runner.is_466_or_1757() {
         body(module, "string_copy", &[STR, FLOAT, FLOAT], STR, |b| {
             let (s, x, n) = (b.param(0), b.param(1), b.param(2));
-            let start = if runner.is_17() {
-                wrapped_index(b, x)?
-            } else {
+            let start = if runner.is_before_2023() {
                 clamped_index(b, x)?
+            } else {
+                wrapped_index(b, x)?
             };
             let count = to_int(b, n)?;
             let count = at_least_zero(b, count);
@@ -454,13 +508,12 @@ fn attach_positions(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         Ok(())
     })?;
 
-    match runner {
-        // The versions of bytecode 17 have three rules for positions outside the string.
-        MeasuredRunner::Windows17 {
-            from_2024_11: false,
-        } => Ok(()),
-        MeasuredRunner::Windows17 { from_2024_11: true } => attach_string_delete_2024_11(module),
-        _ => attach_string_delete_before_17(module),
+    if !runner.is_17() {
+        attach_string_delete_before_17(module)
+    } else if runner.is_17_from(2024, 4) {
+        attach_string_delete_2024(module, runner)
+    } else {
+        attach_string_delete_to_2023_11(module)
     }
 }
 
@@ -499,10 +552,36 @@ fn attach_string_delete_before_17(module: &mut Module) -> Built<()> {
     })
 }
 
-/// `string_delete` of the runtimes from 2024.11 on. A negative position counts from the end (-1 is
-/// the last character), a position outside the string is its first or last character, and a negative
-/// count deletes backward from the position, that character included.
-fn attach_string_delete_2024_11(module: &mut Module) -> Built<()> {
+/// `string_delete` of the bytecode 17 runtimes up to 2023.11, which deletes nothing for a position
+/// outside the string or a count below 1.
+fn attach_string_delete_to_2023_11(module: &mut Module) -> Built<()> {
+    body(module, "string_delete", &[STR, FLOAT, FLOAT], STR, |b| {
+        let (s, x, n) = (b.param(0), b.param(1), b.param(2));
+        let position = to_int(b, x)?;
+        let count = to_int(b, n)?;
+        let length = character_count(b, s)?;
+        let before = lt_const(b, position, 1);
+        let after = b.cmp(CmpKind::Gt, position, length);
+        let nothing = lt_const(b, count, 1);
+        let outside = b.bool_or(before, after);
+        let unchanged = b.bool_or(outside, nothing);
+        guard(b, unchanged, |_| Ok(s))?;
+        let start = add_const(b, position, -1)?;
+        let rest = sub_int(b, length, start)?;
+        let count = min_int(b, count, rest);
+        let end = add_int(b, start, count)?;
+        let result = without(b, s, start, end, length)?;
+        b.ret(Some(result));
+        Ok(())
+    })
+}
+
+/// `string_delete` of the runtimes from 2024.4 on. A negative position counts from the end (-1 is
+/// the last character) and 0 is the first character. A position outside the string deletes nothing
+/// from 2024.14 on; before, one in front of the string is its first character and one after it its
+/// last, or up to 2024.4 the end of the string. A negative count deletes backward from the position,
+/// that character included.
+fn attach_string_delete_2024(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
     body(module, "string_delete", &[STR, FLOAT, FLOAT], STR, |b| {
         let (s, x, n) = (b.param(0), b.param(1), b.param(2));
         let position = to_int(b, x)?;
@@ -515,9 +594,20 @@ fn attach_string_delete_2024_11(module: &mut Module) -> Built<()> {
         let from_end = lt_const(b, position, 0);
         let counted_from_end = add_int(b, length, position)?;
         let counted_from_start = add_const(b, position, -1)?;
+        if runner.is_17_from(2024, 14) {
+            let in_front = lt_const(b, counted_from_end, 0);
+            let in_front = b.bool_and(from_end, in_front);
+            let after = b.cmp(CmpKind::Ge, counted_from_start, length);
+            let outside = b.bool_or(in_front, after);
+            guard(b, outside, |_| Ok(s))?;
+        }
         let index = b.select(from_end, counted_from_end, counted_from_start, INT);
         let index = at_least_zero(b, index);
-        let last = add_const(b, length, -1)?;
+        let last = if runner.is_17_from(2024, 11) {
+            add_const(b, length, -1)?
+        } else {
+            length
+        };
         let index = min_int(b, index, last);
         let backward = lt_const(b, count, 0);
         let after_index = add_const(b, index, 1)?;
@@ -551,7 +641,7 @@ fn attach_searches(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
     // bytecode 17 and not found before.
     body(module, "string_pos", &[STR, STR], FLOAT, |b| {
         let (sub, s) = (b.param(0), b.param(1));
-        if !runner.is_17() {
+        if runner.is_before_2023() {
             let nothing = is_empty(b, sub);
             guard(b, nothing, |b| Ok(b.const_float(0.0)))?;
         }
@@ -644,7 +734,49 @@ fn attach_searches(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
 }
 
 /// The searches that exist on the bytecode 17 runners only.
-fn attach_later_searches(module: &mut Module) -> Built<()> {
+/// `#` is a line break, CR and LF. `\#` is a `#`, before 2023 with its backslash.
+fn attach_hash_to_newline(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
+    body(module, "string_hash_to_newline", &[STR], STR, |b| {
+        let s = b.param(0);
+        let zero = b.const_int(0);
+        let empty = b.const_string("");
+        let hash = b.const_string("#");
+        let backslash = b.const_string("\\");
+        let newline = b.const_string("\r\n");
+        let first = index_of(b, s, hash, zero)?;
+        // The `#`, the end of the last one, and the result up to there.
+        let state = while_loop(
+            b,
+            &[INT, INT, STR],
+            &[first, zero, empty],
+            |b, state| Ok(ge_const(b, state[0], 0)),
+            |b, state| {
+                let before = add_const(b, state[0], -1)?;
+                let before = at_least_zero(b, before);
+                let previous = slice(b, s, before, state[0])?;
+                let escaped = b.cmp(CmpKind::Eq, previous, backslash);
+                let end = if runner.is_before_2023() {
+                    state[0]
+                } else {
+                    b.select(escaped, before, state[0], INT)
+                };
+                let replacement = b.select(escaped, hash, newline, STR);
+                let kept = slice(b, s, state[1], end)?;
+                let head = concat(b, state[2], kept)?;
+                let replaced = concat(b, head, replacement)?;
+                let after = add_const(b, state[0], 1)?;
+                Ok(vec![index_of(b, s, hash, after)?, after, replaced])
+            },
+        )?;
+        let length = string_length(b, s)?;
+        let rest = slice(b, s, state[1], length)?;
+        let result = concat(b, state[2], rest)?;
+        b.ret(Some(result));
+        Ok(())
+    })
+}
+
+fn attach_later_searches(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
     body(module, "string_starts_with", &[STR, STR], BOOL, |b| {
         let (s, sub) = (b.param(0), b.param(1));
         let length = string_length(b, s)?;
@@ -711,6 +843,11 @@ fn attach_later_searches(module: &mut Module) -> Built<()> {
         b.ret(Some(position));
         Ok(())
     })?;
+
+    // The searches from a position follow other rules in 2022 (TODO.md).
+    if runner.is_before_2023() {
+        return Ok(());
+    }
 
     // A search from a position on: nothing from a negative one, position 0 is 1, and an empty string
     // is found where the search starts, also after the end.
@@ -789,20 +926,24 @@ fn attach_characters(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         Ok(())
     })?;
 
-    // The runners before bytecode 17 write a number below 128 as its low 7 bits, one below 2048 in two
-    // bytes and any other as its low 16 bits in three; number 0 is the empty string.
+    // The runners before 2023 write a number below 128 as its low 7 bits, and those before bytecode 17 one
+    // from 2048 on as its low 16 bits in three bytes; number 0 is the empty string.
     body(module, "chr", &[FLOAT], STR, |b| {
         let x = b.param(0);
         let number = to_int(b, x)?;
-        let point = if runner.is_17() {
-            number
-        } else {
+        let point = if runner.is_before_2023() {
             let negative = lt_const(b, number, 0);
             let seven_bits = b.const_int(0x7f);
-            let sixteen_bits = b.const_int(0xffff);
             let low = b.bit_and(number, seven_bits);
-            let high = b.bit_and(number, sixteen_bits);
+            let high = if runner.is_17() {
+                number
+            } else {
+                let sixteen_bits = b.const_int(0xffff);
+                b.bit_and(number, sixteen_bits)
+            };
             b.select(negative, low, high, INT)
+        } else {
+            number
         };
         let nul = eq_const(b, number, 0);
         let low_nul = eq_const(b, point, 0);
@@ -892,10 +1033,6 @@ fn attach_characters(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
 ///
 /// The Windows bytecode 15 runner's C library has the 17 digits of the number and zeros after them.
 fn attach_formatting(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
-    if runner.is_unknown_build() {
-        // The two builds that were run differ for a NaN and an infinity.
-        return Ok(());
-    }
     // `s` padded with spaces to `width` units: before it, or after it when `width` is negative.
     helper(module, "runner_pad", &[STR, INT], STR, |b| {
         let (s, width) = (b.param(0), b.param(1));
@@ -942,14 +1079,15 @@ fn attach_formatting(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         Ok(())
     })?;
 
-    if runner == MeasuredRunner::Windows15 {
+    if runner.is_windows_15() {
         attach_format_of_17_digits(module)?;
     } else {
         attach_format_of_all_digits(module)?;
     }
 
     body(module, "string_format", &[FLOAT, FLOAT, FLOAT], STR, |b| {
-        let (mut x, total, decimals) = (b.param(0), b.param(1), b.param(2));
+        let x = numbers::real_param(b, 0, runner)?;
+        let (total, decimals) = (b.param(1), b.param(2));
         let zero = b.const_float(0.0);
         let one = b.const_float(1.0);
         let total = to_int(b, total)?;
@@ -968,7 +1106,7 @@ fn attach_formatting(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
                 let decimals = b.coerce(decimals, STR);
                 let letter = b.const_string("f");
                 let tail = concat(b, decimals, letter)?;
-                if runner == MeasuredRunner::Windows15 {
+                if runner.is_windows_15() {
                     return Ok(tail);
                 }
                 let percent = b.const_string("%");
@@ -980,10 +1118,6 @@ fn attach_formatting(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
             })?;
             (width, decimals)
         };
-        let finite = is_finite(b, x)?;
-        if runner.is_1757() {
-            x = b.select(finite, x, zero, FLOAT);
-        }
         let below = b.cmp(CmpKind::Lt, x, zero);
         let is_zero = b.cmp(CmpKind::Eq, x, zero);
         let reciprocal = b.div(one, x)?;
@@ -994,11 +1128,12 @@ fn attach_formatting(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         let minus = b.const_string("-");
         let none = b.const_string("");
         let sign = b.select(negative, minus, none, STR);
-        if !runner.is_1757() {
+        if !runner.reads_non_finite_real_as_zero() {
+            let finite = is_finite(b, x)?;
             let not_finite = b.not(finite);
             guard(b, not_finite, |b| {
                 let same = b.cmp(CmpKind::Eq, x, x);
-                let text = if runner == MeasuredRunner::Windows15 {
+                let text = if runner.is_windows_15() {
                     call(b, "runner_format_not_finite", &[same, decimals], STR)?
                 } else {
                     let infinity = b.const_string("inf");
@@ -1369,7 +1504,7 @@ fn attach_colors(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         let zero = b.const_float(0.0);
         let gray = b.cmp(CmpKind::Eq, range, zero);
         guard(b, gray, |b| Ok(b.const_float(0.0)))?;
-        let x87 = runner == MeasuredRunner::Windows15;
+        let x87 = runner.is_windows_15();
         // The difference of the two channels after the largest, and the angle of the largest.
         let is_red = b.cmp(CmpKind::Eq, red, max);
         let is_green = b.cmp(CmpKind::Eq, green, max);
@@ -1428,7 +1563,7 @@ fn attach_colors(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
         let mut mixed = from;
         let rest = single_sub(b, one, amount)?;
         for ((mixed, from), to) in mixed.iter_mut().zip(from).zip(to) {
-            let sum = if runner == MeasuredRunner::Windows15 {
+            let sum = if runner.is_windows_15() {
                 let from = b.mul(from, rest)?;
                 let to = b.mul(to, amount)?;
                 b.add(from, to)?
@@ -1615,7 +1750,7 @@ fn attach_geometry(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
                 *value = single_param(b, i, runner)?;
             }
             let (u, v) = p.split_at(size);
-            let x87 = runner == MeasuredRunner::Windows15;
+            let x87 = runner.is_windows_15();
             let product = |b: B, u: &[ValueId], v: &[ValueId]| -> Built<ValueId> {
                 let mut sum = None;
                 for (x, y) in u.iter().zip(v) {
@@ -1689,7 +1824,7 @@ fn attach_filenames(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
     // `\`.
     let bytecode_15 = matches!(
         runner,
-        MeasuredRunner::Windows15 | MeasuredRunner::Linux15 { .. }
+        MeasuredRunner::Windows15 { .. } | MeasuredRunner::Linux15 { .. }
     );
     body(module, "filename_name", &[STR], STR, |b| {
         let s = b.param(0);
@@ -1712,10 +1847,10 @@ fn attach_filenames(module: &mut Module, runner: MeasuredRunner) -> Built<()> {
     // From the last point on, `""` when there is none. Only the Windows bytecode 15 runner looks in
     // the name alone, so on the others a point in a directory counts. Linux build 1763 stops on most
     // names.
-    if !matches!(runner, MeasuredRunner::Linux15 { build } if build != 1757) {
+    if runner != (MeasuredRunner::Linux15 { build: 1763 }) {
         body(module, "filename_ext", &[STR], STR, |b| {
             let mut s = b.param(0);
-            if runner == MeasuredRunner::Windows15 {
+            if runner.is_windows_15() {
                 s = call(b, "filename_name", &[s], STR)?;
             }
             let point = b.const_int(46);

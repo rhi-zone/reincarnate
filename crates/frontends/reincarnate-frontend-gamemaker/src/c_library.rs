@@ -1186,6 +1186,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::run_typescript::run_typescript;
     use reincarnate_backend_typescript::emit::emit_module_to_string;
     use reincarnate_core::ir::builder::ModuleBuilder;
     use reincarnate_core::ir::ty::Type;
@@ -1219,24 +1220,7 @@ mod tests {
             "{}\n{script}",
             source.replace("export function", "function")
         );
-        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("gml-c-library-{}-{run}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("c_library.ts");
-        std::fs::write(&file, &code).unwrap();
-        let output = std::process::Command::new("bun")
-            .arg("run")
-            .arg(&file)
-            .output()
-            .expect("bun is required for this test");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            output.status.success(),
-            "bun failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        run_typescript(&code).trim().to_string()
     }
 
     /// `c_library_format_g` is `printf("%.*g")`: the values the real runners
