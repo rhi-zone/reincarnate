@@ -8,17 +8,18 @@ use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::value::Constant;
 use reincarnate_core::ir::CmpKind;
 
-use crate::js_ast::JsExpr;
+use crate::js_ast::{BinOp, JsExpr, UnaryOp};
 use crate::rewrites::take_arg;
 
 /// Fails if a method this module rewrites is called with an argument count
 /// the frontend never emits. The runtime has no function to pass such a call to.
 fn check_arity(method: &str, n_args: usize) -> Result<(), CoreError> {
     let ok = match method {
-        "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" | "to_numeric" => {
-            n_args == 1
+        "typeof" | "delete" | "def" | "ndef" | "is_nullish" | "to_string" | "to_numeric"
+        | "neg" => n_args == 1,
+        "in" | "pow" | "loose_eq" | "loose_ne" | "add" | "sub" | "mul" | "div" | "rem" => {
+            n_args == 2
         }
-        "in" | "pow" | "loose_eq" | "loose_ne" => n_args == 2,
         "new" => n_args >= 1,
         _ => true,
     };
@@ -84,7 +85,32 @@ pub(super) fn try_rewrite(
             })
         }
 
-        // pow(a, b) → Math.pow(a, b)
+        // The other arithmetic methods are JavaScript's operators.
+        "add" | "sub" | "mul" | "div" | "rem" => {
+            let rhs = take_arg(args, "SugarCube.Engine arithmetic")?;
+            let lhs = take_arg(args, "SugarCube.Engine arithmetic")?;
+            Some(JsExpr::Binary {
+                op: match method {
+                    "add" => BinOp::Add,
+                    "sub" => BinOp::Sub,
+                    "mul" => BinOp::Mul,
+                    "div" => BinOp::Div,
+                    _ => BinOp::Rem,
+                },
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        "neg" => {
+            let v = take_arg(args, "SugarCube.Engine.neg")?;
+            Some(JsExpr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(v),
+            })
+        }
+
+        // pow(a, b) → Math.pow(a, b), which is `a ** b` for Numbers (ECMA-262 defines both
+        // by Number::exponentiate). The IR has no type for a BigInt, so none is emitted.
         "pow" => {
             let b = take_arg(args, "SugarCube.Engine.pow")?;
             let a = take_arg(args, "SugarCube.Engine.pow")?;
@@ -214,6 +240,42 @@ mod tests {
         };
         let func = super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
         assert!(matches!(extract_expr(&func), JsExpr::New { .. }));
+    }
+
+    #[test]
+    fn arithmetic_is_rewritten_to_operators() {
+        let call = |method: &str, args: &[&str]| JsExpr::SystemCall {
+            system: "SugarCube.Engine".into(),
+            method: method.into(),
+            args: args.iter().map(|a| JsExpr::Var((*a).into())).collect(),
+        };
+        let rewrite = |expr| super::super::rewrite_twine_function(func_with_expr(expr)).unwrap();
+        for (method, expected) in [
+            ("add", BinOp::Add),
+            ("sub", BinOp::Sub),
+            ("mul", BinOp::Mul),
+            ("div", BinOp::Div),
+            ("rem", BinOp::Rem),
+        ] {
+            let func = rewrite(call(method, &["a", "b"]));
+            let JsExpr::Binary { op, lhs, rhs } = extract_expr(&func) else {
+                panic!("{method}: {:?}", extract_expr(&func));
+            };
+            assert_eq!(*op, expected);
+            assert!(matches!(&**lhs, JsExpr::Var(v) if v == "a"));
+            assert!(matches!(&**rhs, JsExpr::Var(v) if v == "b"));
+        }
+        assert!(matches!(
+            extract_expr(&rewrite(call("neg", &["a"]))),
+            JsExpr::Unary {
+                op: UnaryOp::Neg,
+                ..
+            }
+        ));
+        assert!(matches!(
+            extract_expr(&rewrite(call("to_numeric", &["a"]))),
+            JsExpr::Call { callee, .. } if matches!(&**callee, JsExpr::Var(v) if v == "Number")
+        ));
     }
 
     #[test]

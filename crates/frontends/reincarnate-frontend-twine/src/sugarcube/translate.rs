@@ -403,10 +403,21 @@ impl TranslateCtx {
         }
     }
 
+    /// The operand of an operator that applies `ToNumeric`, converted here if its type
+    /// says that it is some other primitive than a Number.
+    fn known_number(&mut self, value: ValueId) -> ValueId {
+        match types::to_numeric(&self.operand(value)) {
+            types::Numeric::Converted => self.fb.coerce(value, Type::Float(64)),
+            types::Numeric::Number | types::Numeric::Unknown => value,
+        }
+    }
+
     /// A JavaScript arithmetic operator other than `+`, as the engine method `name`.
     fn arithmetic(&mut self, name: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
         let ty = types::arithmetic(&self.operand(lhs), &self.operand(rhs));
         let ty = self.type_or_var(ty);
+        let lhs = self.known_number(lhs);
+        let rhs = self.known_number(rhs);
         self.fb
             .system_call("SugarCube.Engine", name, &[lhs, rhs], ty)
     }
@@ -414,6 +425,12 @@ impl TranslateCtx {
     /// The JavaScript `+` operator.
     fn addition(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
         let ty = types::addition(&self.operand(lhs), &self.operand(rhs));
+        // Of the primitives, only a String makes `+` a concatenation.
+        let (lhs, rhs) = if ty == Some(Type::Float(64)) {
+            (self.known_number(lhs), self.known_number(rhs))
+        } else {
+            (lhs, rhs)
+        };
         let ty = self.type_or_var(ty);
         self.fb
             .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
@@ -864,6 +881,7 @@ impl TranslateCtx {
             js::UnaryOperator::UnaryNegation => {
                 let ty = types::negation(&self.operand(val));
                 let ty = self.type_or_var(ty);
+                let val = self.known_number(val);
                 self.fb.system_call("SugarCube.Engine", "neg", &[val], ty)
             }
             js::UnaryOperator::UnaryPlus => self.fb.coerce(val, Type::Float(64)),
@@ -2560,6 +2578,28 @@ mod tests {
         ));
         for expr in ["$x++", "--$x"] {
             assert!(matches!(printed_type(expr), Type::InferVar(_)), "{expr}");
+        }
+    }
+
+    #[test]
+    fn known_primitives_are_converted_for_arithmetic() {
+        use reincarnate_core::ir::{CastKind, Op};
+        for (expr, conversions) in [
+            ("$x - \"5\"", 1),
+            ("true * null", 2),
+            ("-\"3\"", 1),
+            ("1 + true", 1),
+            ("\"a\" + true", 0),
+            ("$x + 1", 0),
+            ("$x * 2", 0),
+        ] {
+            let func = translate(&format!("<<print {expr}>>"));
+            let found = func
+                .insts
+                .values()
+                .filter(|i| matches!(i.op, Op::Cast(_, Type::Float(64), CastKind::Coerce)))
+                .count();
+            assert_eq!(found, conversions, "{expr}");
         }
     }
 
