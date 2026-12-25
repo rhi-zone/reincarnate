@@ -36,6 +36,8 @@ pub struct CallNames {
     /// Dotted callee names (`A.b`) that are not stateful: runtime intrinsics
     /// the engine rewrites must consume.
     pub dotted: std::collections::BTreeSet<String>,
+    /// Emitted functions whose first parameter is the `_rt` the emitter adds.
+    pub given_runtime: std::collections::BTreeSet<String>,
 }
 
 /// Collect the [`CallNames`] of `module`.
@@ -52,7 +54,11 @@ pub fn collect_call_names(module: &Module) -> CallNames {
             }
         }
     }
-    CallNames { stateful, dotted }
+    CallNames {
+        stateful,
+        dotted,
+        given_runtime: Default::default(),
+    }
 }
 
 use crate::js_ast::{BinOp, UnaryOp};
@@ -75,6 +81,9 @@ pub struct LowerCtx {
     /// bare `_rt` identifier.  Set by class-method emit paths where the runtime
     /// handle lives as an instance field instead of an explicit parameter.
     pub rt_via_this: bool,
+    /// Functions the emitter gives a first parameter `_rt` that their IR signature
+    /// does not have (see [`CallNames::given_runtime`]). Calls pass the caller's.
+    pub given_runtime: std::collections::BTreeSet<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -406,9 +415,13 @@ fn lower_call(fname: &str, args: &[Expr], ctx: &LowerCtx) -> Result<JsExpr, Core
     }
 
     // Free function call.
+    let mut args = lower_exprs(args, ctx)?;
+    if ctx.given_runtime.contains(fname) {
+        args.insert(0, JsExpr::Var("_rt".to_string()));
+    }
     Ok(JsExpr::Call {
         callee: Box::new(JsExpr::Var(fname.to_string())),
-        args: lower_exprs(args, ctx)?,
+        args,
     })
 }
 
@@ -548,6 +561,7 @@ pub fn is_native_builtin(name: &str) -> bool {
         self_param_name: None,
         stateful_names: Default::default(),
         rt_via_this: false,
+        given_runtime: Default::default(),
     };
     let probe: Vec<Expr> = (0..8).map(|i| Expr::Var(format!("a{i}"))).collect();
     matches!(lower_builtin_opt(name, &probe, &ctx), Ok(Some(_)))
