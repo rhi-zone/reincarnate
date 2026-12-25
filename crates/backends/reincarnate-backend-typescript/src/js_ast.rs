@@ -7,6 +7,7 @@
 //! concrete JS constructs. The printer handles the final tree with zero engine
 //! knowledge.
 
+use reincarnate_core::ir::ast::Label;
 use reincarnate_core::ir::{CastKind, CmpKind, Constant, MethodKind, Type, Visibility};
 
 /// Binary operators: arithmetic, bitwise, and `instanceof`.
@@ -233,14 +234,19 @@ pub enum JsStmt {
     Break,
     /// Continue.
     Continue,
+    /// `label: { body }`, or a loop with a label if `body` is one loop.
+    Labeled { label: Label, body: Vec<JsStmt> },
     /// Labeled break.
-    LabeledBreak { depth: usize },
-    /// Switch statement: `switch (value) { case X: ...; default: ...; }`.
+    LabeledBreak { label: Label },
+    /// Labeled continue, of a loop.
+    LabeledContinue { label: Label },
+    /// Switch statement: `switch (value) { case X: case Y: ...; default: ...; }`.
+    /// No body runs into the next, also not an empty one.
     /// Case labels are `JsExpr` (not just `Constant`) so that switch recovery
     /// can produce non-literal labels like `Keyboard.UP` or `CockTypesEnum.ANEMONE`.
     Switch {
         value: JsExpr,
-        cases: Vec<(JsExpr, Vec<JsStmt>)>,
+        cases: Vec<(Vec<JsExpr>, Vec<JsStmt>)>,
         default_body: Vec<JsStmt>,
     },
 

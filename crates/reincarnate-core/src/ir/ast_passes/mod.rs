@@ -6,10 +6,12 @@
 //! Passes are grouped by theme:
 //! - `cleanup` -- dead code removal, self-assign elimination, stub removal
 //! - `control_flow` -- ternary, min/max, for-each, loop-to-while, logical simplification
+//! - `labels` -- `else` branches in place of breaks out of labeled blocks
 //! - `variables` -- scope narrowing, decl/init merging, const folding, substitution
 
 mod cleanup;
 mod control_flow;
+mod labels;
 mod variables;
 
 use std::collections::{HashMap, HashSet};
@@ -23,11 +25,12 @@ use super::inst::CmpKind;
 pub use cleanup::{
     absorb_phi_condition, eliminate_duplicate_assigns, eliminate_forwarding_stubs,
     eliminate_self_assigns, eliminate_unreachable_after_exit, fold_identical_branch_assigns,
-    invert_empty_then, remove_empty_ifs,
+    invert_empty_then, merge_nested_exits, remove_empty_ifs,
 };
 pub use control_flow::{
     rewrite_loop_to_while, rewrite_minmax, rewrite_ternary, simplify_ternary_to_logical,
 };
+pub use labels::{remove_labels, renumber_labels};
 pub use variables::{
     fold_single_use_consts, forward_substitute, merge_decl_init, narrow_var_scope,
 };
@@ -35,6 +38,49 @@ pub use variables::{
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Whether the body of a `Stmt::Labeled` makes the label that of a loop.
+pub(crate) fn labels_loop(body: &[Stmt]) -> bool {
+    matches!(
+        body,
+        [Stmt::While { .. } | Stmt::Loop { .. } | Stmt::For { .. } | Stmt::ForOf { .. }]
+    )
+}
+
+/// The statement lists directly inside of a statement.
+pub(crate) fn child_bodies(stmt: &mut Stmt) -> Vec<&mut Vec<Stmt>> {
+    match stmt {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => vec![then_body, else_body],
+        Stmt::While { body, .. }
+        | Stmt::Loop { body }
+        | Stmt::Labeled { body, .. }
+        | Stmt::ForOf { body, .. } => vec![body],
+        Stmt::For {
+            init, update, body, ..
+        } => vec![init, update, body],
+        Stmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => cases
+            .iter_mut()
+            .map(|(_, body)| body)
+            .chain([default_body])
+            .collect(),
+        Stmt::VarDecl { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Expr(_)
+        | Stmt::Return(_)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::LabeledBreak { .. }
+        | Stmt::LabeledContinue { .. } => vec![],
+    }
+}
 
 /// Count total statements recursively (used as fixpoint termination check).
 pub fn count_stmts(body: &[Stmt]) -> usize {
@@ -45,9 +91,10 @@ pub fn count_stmts(body: &[Stmt]) -> usize {
                 else_body,
                 ..
             } => 1 + count_stmts(then_body) + count_stmts(else_body),
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-                1 + count_stmts(body)
-            }
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => 1 + count_stmts(body),
             Stmt::For {
                 init, update, body, ..
             } => 1 + count_stmts(init) + count_stmts(update) + count_stmts(body),
@@ -85,7 +132,7 @@ pub(crate) fn recurse_into_stmt(stmt: &mut Stmt, pass: impl Fn(&mut [Stmt])) {
             pass(update);
             pass(body);
         }
-        Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::ForOf { body, .. } => {
             pass(body);
         }
         Stmt::Switch {
@@ -129,7 +176,13 @@ pub(crate) fn negate_expr(expr: Expr) -> Expr {
 /// (return, break, continue, or labeled break).
 pub(crate) fn body_always_exits(body: &[Stmt]) -> bool {
     match body.last() {
-        Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. }) => true,
+        Some(
+            Stmt::Return(_)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::LabeledBreak { .. }
+            | Stmt::LabeledContinue { .. },
+        ) => true,
         Some(Stmt::If {
             then_body,
             else_body,
@@ -280,7 +333,9 @@ pub(crate) fn count_var_reads_in_stmt(stmt: &Stmt, name: &str) -> usize {
                     .map(|s| count_var_reads_in_stmt(s, name))
                     .sum::<usize>()
         }
-        Stmt::Loop { body } => body.iter().map(|s| count_var_reads_in_stmt(s, name)).sum(),
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => {
+            body.iter().map(|s| count_var_reads_in_stmt(s, name)).sum()
+        }
         Stmt::ForOf {
             binding,
             iterable,
@@ -311,7 +366,9 @@ pub(crate) fn count_var_reads_in_stmt(stmt: &Stmt, name: &str) -> usize {
                     .map(|s| count_var_reads_in_stmt(s, name))
                     .sum::<usize>()
         }
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => 0,
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+            0
+        }
     }
 }
 
@@ -339,9 +396,10 @@ fn stmt_reassigns_var(stmt: &Stmt, name: &str) -> bool {
             else_body,
             ..
         } => var_is_reassigned(then_body, name) || var_is_reassigned(else_body, name),
-        Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-            var_is_reassigned(body, name)
-        }
+        Stmt::While { body, .. }
+        | Stmt::Loop { body }
+        | Stmt::Labeled { body, .. }
+        | Stmt::ForOf { body, .. } => var_is_reassigned(body, name),
         Stmt::For {
             init, update, body, ..
         } => {
@@ -497,7 +555,7 @@ pub(crate) fn substitute_var_in_stmt(
                     .iter_mut()
                     .any(|s| substitute_var_in_stmt(s, name, replacement))
         }
-        Stmt::Loop { body } => body
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => body
             .iter_mut()
             .any(|s| substitute_var_in_stmt(s, name, replacement)),
         Stmt::ForOf { iterable, body, .. } => {
@@ -524,7 +582,9 @@ pub(crate) fn substitute_var_in_stmt(
                     .iter_mut()
                     .any(|s| substitute_var_in_stmt(s, name, replacement))
         }
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+            false
+        }
     }
 }
 
@@ -567,7 +627,9 @@ pub(crate) fn stmt_references_var(stmt: &Stmt, name: &str) -> bool {
                 || body.iter().any(|s| stmt_references_var(s, name))
         }
 
-        Stmt::Loop { body } => body.iter().any(|s| stmt_references_var(s, name)),
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => {
+            body.iter().any(|s| stmt_references_var(s, name))
+        }
 
         Stmt::ForOf {
             binding,
@@ -594,7 +656,9 @@ pub(crate) fn stmt_references_var(stmt: &Stmt, name: &str) -> bool {
                 || default_body.iter().any(|s| stmt_references_var(s, name))
         }
 
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => false,
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+            false
+        }
     }
 }
 
@@ -699,7 +763,7 @@ fn accumulate_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
             accumulate_reads_stmts(update, counts);
             accumulate_reads_stmts(body, counts);
         }
-        Stmt::Loop { body } => accumulate_reads_stmts(body, counts),
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => accumulate_reads_stmts(body, counts),
         Stmt::ForOf {
             binding,
             iterable,
@@ -726,7 +790,8 @@ fn accumulate_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
             }
             accumulate_reads_stmts(default_body, counts);
         }
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {}
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+        }
     }
 }
 
@@ -839,6 +904,7 @@ fn remove_dead_assigns(body: &mut Vec<Stmt>, name: &str) {
             }
             Stmt::While { body: inner, .. }
             | Stmt::Loop { body: inner }
+            | Stmt::Labeled { body: inner, .. }
             | Stmt::ForOf { body: inner, .. } => {
                 remove_dead_assigns(inner, name);
             }
@@ -914,7 +980,11 @@ pub(crate) fn count_unconditional_reads(stmt: &Stmt, name: &str) -> usize {
         Stmt::ForOf { iterable, .. } => expr(iterable),
         Stmt::Switch { value, .. } => expr(value),
         Stmt::Loop { .. } => 0,
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => 0,
+        // What follows a statement that may leave the block is conditional.
+        Stmt::Labeled { .. } => 0,
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+            0
+        }
     }
 }
 
@@ -1039,7 +1109,7 @@ fn collect_names_in_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
                 collect_names_in_stmt(s, names);
             }
         }
-        Stmt::Loop { body } => {
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => {
             for s in body {
                 collect_names_in_stmt(s, names);
             }
@@ -1076,7 +1146,8 @@ fn collect_names_in_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
                 collect_names_in_stmt(s, names);
             }
         }
-        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {}
+        Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } | Stmt::LabeledContinue { .. } => {
+        }
     }
 }
 
@@ -1182,7 +1253,9 @@ pub(crate) fn find_unique_child_body<'a>(
                 None
             }
         }
-        Stmt::Loop { body } => {
+        // A declaration beside the loop would take the label from it.
+        Stmt::Labeled { body, .. } if labels_loop(body) => None,
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => {
             if body.iter().any(|s| stmt_references_var(s, name)) {
                 Some(body)
             } else {

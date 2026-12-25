@@ -96,7 +96,10 @@ fn fold_in(body: &mut Vec<Stmt>, escaped: &Escaped) {
                 fold_in(then_body, escaped);
                 fold_in(else_body, escaped);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 fold_in(body, escaped);
             }
             Stmt::For {
@@ -221,7 +224,10 @@ fn forward_in(body: &mut Vec<Stmt>, escaped: &Escaped) {
                 forward_in(then_body, escaped);
                 forward_in(else_body, escaped);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 forward_in(body, escaped);
             }
             Stmt::For {
@@ -323,7 +329,10 @@ pub fn merge_decl_init(body: &mut Vec<Stmt>) {
                 merge_decl_init(then_body);
                 merge_decl_init(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 merge_decl_init(body);
             }
             Stmt::For {
@@ -419,7 +428,10 @@ pub fn narrow_var_scope(body: &mut Vec<Stmt>) {
                 narrow_var_scope(then_body);
                 narrow_var_scope(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 narrow_var_scope(body);
             }
             Stmt::For {

@@ -235,7 +235,7 @@ fn simplify_ternary_in_stmt(stmt: &mut Stmt) {
             simplify_ternary_to_logical(update);
             simplify_ternary_to_logical(body);
         }
-        Stmt::Loop { body } => {
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } => {
             simplify_ternary_to_logical(body);
         }
         Stmt::ForOf { iterable, body, .. } => {
@@ -256,7 +256,11 @@ fn simplify_ternary_in_stmt(stmt: &mut Stmt) {
             }
             simplify_ternary_to_logical(default_body);
         }
-        Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {}
+        Stmt::Return(None)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::LabeledBreak { .. }
+        | Stmt::LabeledContinue { .. } => {}
     }
 }
 

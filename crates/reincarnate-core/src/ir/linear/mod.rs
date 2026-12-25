@@ -25,7 +25,7 @@ mod tests;
 
 use std::collections::HashSet;
 
-use super::ast::{AstFunction, Stmt};
+use super::ast::{AstFunction, Label, Stmt};
 use super::ast_passes;
 use super::func::{FuncId, Function};
 use super::inst::{InstId, Op};
@@ -66,30 +66,25 @@ pub(crate) enum LinearStmt {
     },
     /// While loop. Header instructions compute the condition each iteration.
     While {
+        label: Option<Label>,
         header: Vec<LinearStmt>,
         cond: ValueId,
         cond_negated: bool,
-        body: Vec<LinearStmt>,
-    },
-    /// For loop: init; header+cond; body; update.
-    For {
-        init: Vec<LinearStmt>,
-        header: Vec<LinearStmt>,
-        cond: ValueId,
-        cond_negated: bool,
-        update: Vec<LinearStmt>,
         body: Vec<LinearStmt>,
     },
     /// Infinite loop (`while (true) { ... }`).
-    Loop { body: Vec<LinearStmt> },
+    Loop {
+        label: Option<Label>,
+        body: Vec<LinearStmt>,
+    },
+    /// A block that a `Break` with its label leaves.
+    Labeled { label: Label, body: Vec<LinearStmt> },
     /// Return from function.
     Return { value: Option<ValueId> },
-    /// Break out of innermost loop.
-    Break,
-    /// Continue to next iteration.
-    Continue,
-    /// Break to an outer loop (`depth` levels up).
-    LabeledBreak { depth: usize },
+    /// Leave what has the label; without one the innermost loop or `switch`.
+    Break(Option<Label>),
+    /// Next iteration of the loop with the label; without one of the innermost.
+    Continue(Option<Label>),
     /// Short-circuit OR: `phi = cond || rhs`.
     LogicalOr {
         cond: ValueId,
@@ -107,7 +102,7 @@ pub(crate) enum LinearStmt {
     /// Switch statement: `switch (value) { case X: ...; default: ...; }`.
     Switch {
         value: ValueId,
-        cases: Vec<(Constant, Vec<LinearStmt>)>,
+        cases: Vec<(Vec<Constant>, Vec<LinearStmt>)>,
         default_body: Vec<LinearStmt>,
     },
 }
@@ -154,6 +149,8 @@ pub fn lower_function_linear(
     ast_passes::eliminate_forwarding_stubs(&mut full_body);
     ast_passes::invert_empty_then(&mut full_body);
     ast_passes::eliminate_unreachable_after_exit(&mut full_body);
+    ast_passes::remove_labels(&mut full_body);
+    ast_passes::remove_empty_ifs(&mut full_body);
     if config.ternary {
         ast_passes::rewrite_ternary(&mut full_body);
     }
@@ -166,6 +163,8 @@ pub fn lower_function_linear(
     // merges split-path conditions into their assigning branch.
     loop {
         let before = ast_passes::count_stmts(&full_body);
+        ast_passes::remove_labels(&mut full_body);
+        ast_passes::merge_nested_exits(&mut full_body);
         ast_passes::forward_substitute(&mut full_body);
         if config.ternary {
             ast_passes::rewrite_ternary(&mut full_body);
@@ -183,6 +182,7 @@ pub fn lower_function_linear(
     }
 
     ast_passes::rewrite_loop_to_while(&mut full_body);
+    ast_passes::renumber_labels(&mut full_body);
 
     // Build param defaults: thread from FunctionSig, then pad with None for capture params.
     let mut param_defaults = func.sig.defaults.clone();
@@ -257,12 +257,6 @@ fn types_coalesce_compatible(decl_ty: &Type, init_ty: &Type) -> bool {
         // `T` and `Option<T>` are compatible in either direction.
         (Type::Option(inner), ty) | (ty, Type::Option(inner)) => inner.as_ref() == ty,
         _ => false,
-    }
-}
-
-fn strip_trailing_continue(stmts: &mut Vec<Stmt>) {
-    if matches!(stmts.last(), Some(Stmt::Continue)) {
-        stmts.pop();
     }
 }
 

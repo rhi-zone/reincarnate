@@ -65,8 +65,8 @@ fn linearize_if_else() {
     fb.switch_to_block(else_block);
     fb.ret(Some(else_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let linear = linearize(&func, &shape);
 
     // Should contain an If with Return in each branch.
@@ -326,8 +326,8 @@ fn full_pipeline_if_else() {
     fb.switch_to_block(else_block);
     fb.ret(Some(else_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -374,8 +374,8 @@ fn empty_if_keeps_side_effecting_condition() {
     fb.switch_to_block(merge);
     fb.ret(None);
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let mut config = LoweringConfig::with_core_module();
     config.func_names.insert(probe, "probe".to_string());
     let ast =
@@ -534,8 +534,8 @@ fn loop_init_assigns_emitted() {
     fb.switch_to_block(exit);
     fb.ret(None);
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -589,8 +589,8 @@ fn pipeline_deterministic() {
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
 
     let ast1 = lower_function_linear(
         &func,
@@ -891,8 +891,8 @@ fn short_circuit_lowering_keeps_call_unconditional() {
     let r = fb.bool_and(c, v);
     fb.ret(Some(r));
     let module = mb.build();
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::default().with_module(&module);
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
@@ -942,8 +942,8 @@ fn logical_or_no_double_build() {
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::with_core_module();
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
@@ -1024,8 +1024,8 @@ fn flush_scoped_to_prevent_use_before_def() {
     fb.switch_to_block(merge);
     fb.ret(Some(v_field));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1138,8 +1138,8 @@ fn inverted_cmp_not_wrapped_in_not() {
     fb.switch_to_block(merge);
     fb.ret(None);
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1200,8 +1200,8 @@ fn logical_and_no_duplicate_decl() {
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1273,8 +1273,8 @@ fn minmax_of_calls() {
     fb.switch_to_block(merge);
     fb.ret(Some(merge_vals[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1329,8 +1329,8 @@ fn while_loop_condition_hoisted() {
     fb.switch_to_block(exit);
     fb.ret(None);
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::with_core_module();
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
@@ -1421,8 +1421,8 @@ fn switch_call_declared_in_outer_scope() {
     fb.name_value(v_result, "bar_result".to_string());
     fb.ret(Some(v_result));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::default().with_module(&mb.build());
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
@@ -1631,8 +1631,8 @@ fn logical_or_in_branch_no_duplicate_decl() {
     fb.switch_to_block(else_block);
     fb.ret(None);
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::with_core_module();
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
@@ -1715,8 +1715,8 @@ fn parallel_copy_reads_the_values_before_the_edge() {
     fb.switch_to_block(exit);
     fb.ret(Some(state[1]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1771,8 +1771,8 @@ fn parallel_copy_swap_uses_a_temporary() {
     fb.switch_to_block(exit);
     fb.ret(Some(state[0]));
 
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let ast = lower_function_linear(
         &func,
         &func.name,
@@ -1802,8 +1802,8 @@ fn lowered(params: Vec<Type>, build: impl FnOnce(&mut FunctionBuilder, FuncId)) 
     let c = mb.runtime_registry()["c"];
     build(&mut fb, c);
     fb.ret(None);
-    let mut func = fb.build();
-    let shape = structurize(&mut func).unwrap();
+    let func = fb.build();
+    let shape = structurize(&func).unwrap();
     let config = LoweringConfig::default().with_module(&mb.build());
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();

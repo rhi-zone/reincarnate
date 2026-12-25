@@ -25,7 +25,10 @@ pub fn simplify_boolean_returns(body: &mut [JsStmt]) {
                 simplify_boolean_returns(then_body);
                 simplify_boolean_returns(else_body);
             }
-            JsStmt::While { body, .. } | JsStmt::Loop { body } | JsStmt::ForOf { body, .. } => {
+            JsStmt::While { body, .. }
+            | JsStmt::Loop { body }
+            | JsStmt::Labeled { body, .. }
+            | JsStmt::ForOf { body, .. } => {
                 simplify_boolean_returns(body);
             }
             JsStmt::For {
@@ -98,7 +101,10 @@ pub fn hoist_else_after_terminal(body: &mut Vec<JsStmt>) {
                 hoist_else_after_terminal(then_body);
                 hoist_else_after_terminal(else_body);
             }
-            JsStmt::While { body, .. } | JsStmt::Loop { body } | JsStmt::ForOf { body, .. } => {
+            JsStmt::While { body, .. }
+            | JsStmt::Loop { body }
+            | JsStmt::Labeled { body, .. }
+            | JsStmt::ForOf { body, .. } => {
                 hoist_else_after_terminal(body);
             }
             JsStmt::For {

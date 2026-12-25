@@ -3,9 +3,10 @@
 
 use super::super::ast::{Expr, Stmt};
 use super::super::value::Constant;
+use super::labels::merge_nested_condition;
 use super::{
-    body_always_exits, count_var_reads_in_stmt, expr_has_side_effects, expr_references_var,
-    negate_expr, stmt_references_var,
+    body_always_exits, child_bodies, count_var_reads_in_stmt, expr_has_side_effects,
+    expr_references_var, negate_expr, stmt_references_var,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,6 +48,7 @@ pub fn fold_identical_branch_assigns(body: &mut Vec<Stmt>) {
             }
             Stmt::While { body: inner, .. }
             | Stmt::Loop { body: inner }
+            | Stmt::Labeled { body: inner, .. }
             | Stmt::ForOf { body: inner, .. } => {
                 fold_identical_branch_assigns(inner);
             }
@@ -154,7 +156,10 @@ pub fn eliminate_forwarding_stubs(body: &mut Vec<Stmt>) {
                 eliminate_forwarding_stubs(then_body);
                 eliminate_forwarding_stubs(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 eliminate_forwarding_stubs(body);
             }
             Stmt::For {
@@ -243,7 +248,10 @@ fn remove_self_assigns(body: &mut Vec<Stmt>) {
                 remove_self_assigns(then_body);
                 remove_self_assigns(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 remove_self_assigns(body);
             }
             Stmt::For {
@@ -269,6 +277,18 @@ fn remove_self_assigns(body: &mut Vec<Stmt>) {
     body.retain(|stmt| !is_self_assign(stmt));
 }
 
+/// `if (a) { if (b) { ..; return; } }` is `if (a && b) { ..; return; }`, as for
+/// any other body that leaves. Two tests that lead to one block come out as the
+/// first form.
+pub fn merge_nested_exits(body: &mut [Stmt]) {
+    for stmt in body {
+        for nested in child_bodies(stmt) {
+            merge_nested_exits(nested);
+        }
+        merge_nested_condition(stmt, body_always_exits);
+    }
+}
+
 /// Turn `if (c) {} else { body }` into `if (!c) { body }`, and remove an `if`
 /// whose branches are both empty, as other passes leave them. A condition that
 /// does something is still evaluated.
@@ -283,7 +303,10 @@ pub fn remove_empty_ifs(body: &mut Vec<Stmt>) {
                 remove_empty_ifs(then_body);
                 remove_empty_ifs(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 remove_empty_ifs(body);
             }
             Stmt::For {
@@ -366,7 +389,10 @@ pub fn eliminate_duplicate_assigns(body: &mut Vec<Stmt>) {
                 eliminate_duplicate_assigns(then_body);
                 eliminate_duplicate_assigns(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 eliminate_duplicate_assigns(body);
             }
             Stmt::For {
@@ -439,7 +465,10 @@ pub fn invert_empty_then(body: &mut [Stmt]) {
                 invert_empty_then(then_body);
                 invert_empty_then(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 invert_empty_then(body);
             }
             Stmt::For {
@@ -500,7 +529,10 @@ pub fn eliminate_unreachable_after_exit(body: &mut Vec<Stmt>) {
                 eliminate_unreachable_after_exit(then_body);
                 eliminate_unreachable_after_exit(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 eliminate_unreachable_after_exit(body);
             }
             Stmt::For {
@@ -527,7 +559,11 @@ pub fn eliminate_unreachable_after_exit(body: &mut Vec<Stmt>) {
     // Scan for unconditional exits and truncate.
     for i in 0..body.len() {
         let exits = match &body[i] {
-            Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => true,
+            Stmt::Return(_)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::LabeledBreak { .. }
+            | Stmt::LabeledContinue { .. } => true,
             Stmt::If {
                 then_body,
                 else_body,
@@ -586,7 +622,10 @@ pub fn absorb_phi_condition(body: &mut Vec<Stmt>) {
                 absorb_phi_condition(then_body);
                 absorb_phi_condition(else_body);
             }
-            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. } => {
                 absorb_phi_condition(body);
             }
             Stmt::For {

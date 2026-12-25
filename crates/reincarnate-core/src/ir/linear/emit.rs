@@ -17,12 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::names::{name_of, Names};
 use super::resolve::ResolveCtx;
-use super::{
-    is_js_ident, is_removable_if_unused, strip_trailing_continue, types_coalesce_compatible,
-    LinearStmt,
-};
+use super::{is_js_ident, is_removable_if_unused, types_coalesce_compatible, LinearStmt};
 use crate::error::CoreError;
-use crate::ir::ast::{Expr, Stmt};
+use crate::ir::ast::{Expr, Label, Stmt};
 use crate::ir::effects::{Effects, Escaped};
 use crate::ir::func::{FuncId, Function};
 use crate::ir::inst::{CmpKind, InstId, Op};
@@ -30,7 +27,7 @@ use crate::ir::primitive::Primitive;
 use crate::ir::ty::Type;
 use crate::ir::value::{Constant, ValueId};
 use crate::pipeline::LoweringConfig;
-use crate::transforms::util::{terminator_operands, value_operands};
+use crate::transforms::util::{branch_targets, terminator_operands, value_operands};
 
 /// A value whose expression is built and not yet in a statement.
 struct Pending {
@@ -80,6 +77,16 @@ struct Summary {
     uses: HashSet<ValueId>,
     defs: HashSet<ValueId>,
     effects: Effects,
+}
+
+fn labeled_loop(label: Option<Label>, stmt: Stmt) -> Stmt {
+    match label {
+        Some(label) => Stmt::Labeled {
+            label,
+            body: vec![stmt],
+        },
+        None => stmt,
+    }
 }
 
 pub(super) struct EmitCtx<'a> {
@@ -159,6 +166,16 @@ impl<'a> EmitCtx<'a> {
         let mut mutable_vars = names.shared_names.clone();
         for &v in block_params.iter().chain(&allocs) {
             mutable_vars.insert(name_of(&names.value_names, v));
+        }
+        // An edge to the entry block assigns its parameters.
+        let entry_is_target = func
+            .blocks
+            .values()
+            .any(|block| branch_targets(&block.terminator).contains(&func.entry));
+        if entry_is_target {
+            for &v in &entry_params {
+                mutable_vars.insert(name_of(&names.value_names, v));
+            }
         }
 
         Ok(Self {
@@ -356,32 +373,18 @@ impl<'a> EmitCtx<'a> {
                     self.summarize_into(body, summary);
                     summary.effects.add(&Effects::exits());
                 }
-                LinearStmt::For {
-                    init,
-                    header,
-                    cond,
-                    update,
-                    body,
-                    ..
-                } => {
-                    self.summarize_into(init, summary);
-                    self.summarize_into(header, summary);
-                    used(*cond, summary);
-                    self.summarize_into(body, summary);
-                    self.summarize_into(update, summary);
-                    summary.effects.add(&Effects::exits());
-                }
-                LinearStmt::Loop { body } => {
+                LinearStmt::Loop { body, .. } => {
                     self.summarize_into(body, summary);
                     summary.effects.add(&Effects::exits());
                 }
+                LinearStmt::Labeled { body, .. } => self.summarize_into(body, summary),
                 LinearStmt::Return { value } => {
                     if let Some(v) = value {
                         used(*v, summary);
                     }
                     summary.effects.add(&Effects::exits());
                 }
-                LinearStmt::Break | LinearStmt::Continue | LinearStmt::LabeledBreak { .. } => {
+                LinearStmt::Break(_) | LinearStmt::Continue(_) => {
                     summary.effects.add(&Effects::exits());
                 }
                 LinearStmt::LogicalOr {
@@ -679,10 +682,11 @@ impl<'a> EmitCtx<'a> {
                     .enumerate()
                     .find_map(|(other_at, other)| {
                         // `cond` is evaluated before the body, and after what
-                        // precedes it.
+                        // precedes it. In the body the item may still need its
+                        // variable.
                         let in_order = body_of(other.value).is_some()
                             || (Some(other.value) == cond && other_at < at);
-                        if in_order || !other.flushed.conflicts_with(&item.effects) {
+                        if in_order || !other.flushed.conflicts_with(&item.flushed) {
                             return None;
                         }
                         Some(self.pending[at.min(other_at)].value)
@@ -986,40 +990,42 @@ impl<'a> EmitCtx<'a> {
                 let value = self.run(&steps, out).next();
                 out.push(Stmt::Return(value));
             }
-            LinearStmt::Break => self.emit_exit(Stmt::Break, out),
-            LinearStmt::Continue => self.emit_exit(Stmt::Continue, out),
-            LinearStmt::LabeledBreak { depth } => {
-                self.emit_exit(Stmt::LabeledBreak { depth: *depth }, out);
-            }
+            LinearStmt::Break(label) => self.emit_exit(
+                label.map_or(Stmt::Break, |label| Stmt::LabeledBreak { label }),
+                out,
+            ),
+            LinearStmt::Continue(label) => self.emit_exit(
+                label.map_or(Stmt::Continue, |label| Stmt::LabeledContinue { label }),
+                out,
+            ),
             LinearStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => self.emit_if(*cond, then_body, else_body, out),
             LinearStmt::While {
+                label,
                 header,
                 cond,
                 cond_negated,
-                body,
-            } => self.emit_while(header, *cond, *cond_negated, body, &[], out),
-            LinearStmt::For {
-                init,
-                header,
-                cond,
-                cond_negated,
-                update,
                 body,
             } => {
-                self.emit_stmts_into(init, out);
-                self.emit_while(header, *cond, *cond_negated, body, update, out);
+                let stmt = self.emit_while(header, *cond, *cond_negated, body, out);
+                out.push(labeled_loop(*label, stmt));
             }
-            LinearStmt::Loop { body } => {
+            LinearStmt::Loop { label, body } => {
                 let mut summary = self.summarize(body);
                 summary.effects.add(&Effects::exits());
-                let sunk = self.sink(None, &[&summary], true, out).remove(0);
-                self.run(&[Step::Does(summary.effects)], out);
-                let (body, ()) = self.nested(sunk, |ctx, out| ctx.emit_stmts_into(body, out));
-                out.push(Stmt::Loop { body });
+                let body = self.emit_block(body, summary, true, out);
+                out.push(labeled_loop(*label, Stmt::Loop { body }));
+            }
+            LinearStmt::Labeled { label, body } => {
+                let summary = self.summarize(body);
+                let body = self.emit_block(body, summary, false, out);
+                out.push(Stmt::Labeled {
+                    label: *label,
+                    body,
+                });
             }
             LinearStmt::LogicalOr {
                 cond,
@@ -1052,6 +1058,20 @@ impl<'a> EmitCtx<'a> {
                 });
             }
         }
+    }
+
+    /// Emit a statement list that runs next, `repeated`ly or once.
+    fn emit_block(
+        &mut self,
+        body: &[LinearStmt],
+        summary: Summary,
+        repeated: bool,
+        out: &mut Vec<Stmt>,
+    ) -> Vec<Stmt> {
+        let sunk = self.sink(None, &[&summary], repeated, out).remove(0);
+        self.run(&[Step::Does(summary.effects)], out);
+        self.nested(sunk, |ctx, out| ctx.emit_stmts_into(body, out))
+            .0
     }
 
     fn emit_exit(&mut self, exit: Stmt, out: &mut Vec<Stmt>) {
@@ -1292,18 +1312,16 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Emit a loop that runs `header`, leaves unless `cond`, and then runs
-    /// `body` and `update`.
+    /// `body`. `out` gets what has to come before the loop.
     fn emit_while(
         &mut self,
         header: &[LinearStmt],
         cond: ValueId,
         cond_negated: bool,
         body: &[LinearStmt],
-        update: &[LinearStmt],
         out: &mut Vec<Stmt>,
-    ) {
+    ) -> Stmt {
         let mut inner = self.summarize(body);
-        self.summarize_into(update, &mut inner);
         inner.effects.add(&Effects::exits());
         let mut whole = self.summarize(header);
         whole.uses.insert(cond);
@@ -1318,11 +1336,7 @@ impl<'a> EmitCtx<'a> {
             ctx.emit_stmts_into(header, out);
             let sunk = ctx.sink(Some(cond), &[&inner], false, out).remove(0);
             let (cond, inst) = ctx.take_condition(cond, inner.effects, out);
-            let (body, ()) = ctx.nested(sunk, |ctx, out| {
-                ctx.emit_stmts_into(body, out);
-                strip_trailing_continue(out);
-                ctx.emit_stmts_into(update, out);
-            });
+            let (body, ()) = ctx.nested(sunk, |ctx, out| ctx.emit_stmts_into(body, out));
             (cond, inst, body)
         });
 
@@ -1332,7 +1346,7 @@ impl<'a> EmitCtx<'a> {
             } else {
                 cond
             };
-            out.push(Stmt::While { cond, body });
+            Stmt::While { cond, body }
         } else {
             let leave = if cond_negated {
                 cond
@@ -1345,7 +1359,7 @@ impl<'a> EmitCtx<'a> {
                 else_body: Vec::new(),
             });
             stmts.append(&mut body);
-            out.push(Stmt::Loop { body: stmts });
+            Stmt::Loop { body: stmts }
         }
     }
 

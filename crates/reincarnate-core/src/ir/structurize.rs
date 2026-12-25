@@ -1,9 +1,26 @@
 //! Structured control flow reconstruction.
 //!
-//! Analyzes a function's block-based CFG and produces a `Shape` tree that
-//! represents `if`/`else`, `while`, `for`, and general loops. Control flow it
-//! cannot represent (irreducible subgraphs, nesting beyond `MAX_DEPTH`) is
-//! refused with `CoreError::UnsupportedLowering`.
+//! Turns the control flow graph of a function into a `Shape` tree of `if`,
+//! `while`, `switch` and labeled blocks. Every reducible graph has one, in
+//! which each block appears once; an irreducible graph is refused with
+//! `CoreError::UnsupportedLowering`, as is nesting beyond `MAX_DEPTH`.
+//!
+//! Where a block goes follows from the edges that lead to it, back edges of
+//! loops aside:
+//! - A block with one such edge is written where that edge leaves, as the
+//!   continuation of the block it comes from. (One exit of a loop is instead
+//!   written after the loop, see [`Placement::loop_follow`].)
+//! - A block with several is written after the code of its immediate dominator,
+//!   which contains all of those edges. If the dominator is in a loop that the
+//!   block is not in, it goes after that loop.
+//!
+//! An edge to a block that is written elsewhere is an exit: nothing at all if
+//! that block is what follows anyway, else a `break` or `continue`, with a
+//! label where the nearest loop or `switch` is not the one that is left.
+//!
+//! The construction is that of N. Ramsey, "Beyond Relooper: Recursive
+//! Translation of Unstructured Control Flow to Structured Control Flow"
+//! (ICFP 2022), but for loop exits, which it writes inside of the loop.
 //!
 //! The structurizer does not modify the IR.
 
@@ -11,6 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::entity::EntityRef;
 use crate::error::CoreError;
+use crate::ir::ast::Label;
 use crate::ir::inst::Terminator;
 use crate::ir::value::Constant;
 use crate::ir::{BlockId, Function, Op, ValueId};
@@ -20,68 +38,67 @@ use crate::transforms::util::branch_targets;
 // Shape types
 // -------------------------------------------------------------------------
 
-/// Assignment of a block argument: `dst = src` at a branch site.
+/// Assignment of a block argument: `dst = src` on a branch edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockArgAssign {
     pub dst: ValueId,
     pub src: ValueId,
 }
 
-/// A single case arm in a switch statement.
+/// The code for some of the values of a `switch`. What follows it is what
+/// follows the `switch`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
-    pub value: Constant,
-    pub entry_assigns: Vec<BlockArgAssign>,
-    pub body: Box<Shape>,
-    pub trailing_assigns: Vec<BlockArgAssign>,
+    pub values: Vec<Constant>,
+    pub body: Shape,
 }
 
 /// A structured control-flow shape recovered from the block-based CFG.
+///
+/// A shape gives all that happens at its place: the arguments of an edge are
+/// an [`Shape::Assign`] of their own, and a condition is only tested, by the
+/// shape after the block that computes it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
-    /// Emit one block's non-terminator instructions.
+    /// The instructions of a block, and its `Return` if it ends in one.
     Block(BlockId),
+    /// The block arguments of one edge, assigned all at once.
+    Assign(Vec<BlockArgAssign>),
     /// Execute shapes in order.
     Seq(Vec<Shape>),
     /// `if (cond) { then } else { else_ }`
     IfElse {
-        block: BlockId,
         cond: ValueId,
-        then_assigns: Vec<BlockArgAssign>,
         then_body: Box<Shape>,
-        then_trailing_assigns: Vec<BlockArgAssign>,
-        else_assigns: Vec<BlockArgAssign>,
         else_body: Box<Shape>,
-        else_trailing_assigns: Vec<BlockArgAssign>,
     },
-    /// `while (cond) { body }`
+    /// `while (cond) { body }`, where the instructions of `header` compute the
+    /// condition each time.
     WhileLoop {
+        label: Option<Label>,
         header: BlockId,
         cond: ValueId,
         cond_negated: bool,
         body: Box<Shape>,
     },
-    /// `for (init; cond; update) { body }`
-    ForLoop {
-        header: BlockId,
-        init_assigns: Vec<BlockArgAssign>,
-        cond: ValueId,
-        cond_negated: bool,
-        update_assigns: Vec<BlockArgAssign>,
+    /// `while (true) { body }`
+    Loop {
+        label: Option<Label>,
         body: Box<Shape>,
     },
-    /// `while (true) { body }` — general loop with Break/Continue.
-    Loop { header: BlockId, body: Box<Shape> },
-    /// `break;`
-    Break,
-    /// `continue;`
-    Continue,
-    /// `break` to an outer loop, `depth` levels up (0 = innermost).
-    LabeledBreak { depth: usize },
+    /// A block that a [`Shape::Break`] with its label leaves.
+    Labeled { label: Label, body: Box<Shape> },
+    /// Leave the loop, `switch` or block with the label; without one the
+    /// innermost loop or `switch`.
+    Break(Option<Label>),
+    /// Start the next iteration of the loop with the label; without one of the
+    /// innermost loop.
+    Continue(Option<Label>),
+    /// Return from the function.
+    Return(Option<ValueId>),
     /// Short-circuit OR: `phi = cond || rhs`
     /// `rhs_body` executes only when `cond` is falsy.
     LogicalOr {
-        block: BlockId,
         cond: ValueId,
         phi: ValueId,
         rhs_body: Box<Shape>,
@@ -90,7 +107,6 @@ pub enum Shape {
     /// Short-circuit AND: `phi = cond && rhs`
     /// `rhs_body` executes only when `cond` is truthy.
     LogicalAnd {
-        block: BlockId,
         cond: ValueId,
         phi: ValueId,
         rhs_body: Box<Shape>,
@@ -98,13 +114,26 @@ pub enum Shape {
     },
     /// `switch (value) { case X: ...; ... default: ...; }`
     Switch {
-        block: BlockId,
         value: ValueId,
         cases: Vec<SwitchCase>,
-        default_assigns: Vec<BlockArgAssign>,
         default_body: Box<Shape>,
-        default_trailing_assigns: Vec<BlockArgAssign>,
     },
+}
+
+/// The shapes as one, without nested or needless `Seq`s.
+fn seq(shapes: Vec<Shape>) -> Shape {
+    let mut parts = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        match shape {
+            Shape::Seq(inner) => parts.extend(inner),
+            other => parts.push(other),
+        }
+    }
+    if parts.len() == 1 {
+        parts.remove(0)
+    } else {
+        Shape::Seq(parts)
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -262,12 +291,6 @@ pub fn compute_dominators_lt(
     }
     result
 }
-
-/// Compute dominators using Lengauer-Tarjan on the forward CFG.
-fn compute_dominators(func: &Function, cfg: &Cfg) -> HashMap<BlockId, BlockId> {
-    compute_dominators_lt(func.entry, &cfg.preds, &cfg.succs)
-}
-
 /// Check if `a` dominates `b`.
 pub fn dominates(a: BlockId, b: BlockId, idom: &HashMap<BlockId, BlockId>) -> bool {
     let mut cur = b;
@@ -283,175 +306,430 @@ pub fn dominates(a: BlockId, b: BlockId, idom: &HashMap<BlockId, BlockId>) -> bo
 }
 
 // -------------------------------------------------------------------------
-// Post-dominator computation (virtual exit + Lengauer-Tarjan)
+// Branches
 // -------------------------------------------------------------------------
 
-/// Compute post-dominators using a virtual exit node and Lengauer-Tarjan.
-///
-/// Adds a virtual exit that all return blocks flow to, ensuring correct
-/// post-dominator computation even with multiple exits.
-fn compute_post_dominators(func: &Function, cfg: &Cfg) -> HashMap<BlockId, BlockId> {
-    let exits: Vec<BlockId> = func
-        .blocks
-        .iter()
-        .filter_map(|(id, block)| {
-            // Every block without successors ends in `Return`: the default
-            // terminator is `Return(None)` and every other terminator has a
-            // successor.
-            if matches!(block.terminator, Terminator::Return(_)) {
-                return Some(id);
-            }
-            None
-        })
-        .collect();
+/// An edge of the control flow graph.
+#[derive(Debug, Clone, PartialEq)]
+struct Edge {
+    target: BlockId,
+    args: Vec<ValueId>,
+}
 
-    if exits.is_empty() {
-        return HashMap::new();
-    }
+/// How a block ends, with edges that cannot be told apart taken together.
+enum Branch {
+    Return,
+    Always(Edge),
+    If {
+        cond: ValueId,
+        then: Edge,
+        otherwise: Edge,
+    },
+    Switch {
+        value: ValueId,
+        cases: Vec<(Vec<Constant>, Edge)>,
+        default: Edge,
+    },
+}
 
-    // Build reverse CFG: for forward edge A→B, reverse has B→A.
-    let mut rev_succs: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-    let mut rev_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-    for (block_id, _) in func.blocks.iter() {
-        rev_succs.entry(block_id).or_default();
-        rev_preds.entry(block_id).or_default();
-    }
-    for (block_id, targets) in &cfg.succs {
-        for target in targets {
-            rev_succs.entry(*target).or_default().push(*block_id);
-            rev_preds.entry(*block_id).or_default().push(*target);
+impl Branch {
+    fn edges(&self) -> Vec<&Edge> {
+        match self {
+            Branch::Return => vec![],
+            Branch::Always(edge) => vec![edge],
+            Branch::If {
+                then, otherwise, ..
+            } => vec![then, otherwise],
+            Branch::Switch { cases, default, .. } => cases
+                .iter()
+                .map(|(_, edge)| edge)
+                .chain([default])
+                .collect(),
         }
     }
+}
 
-    // Virtual exit node — all return blocks flow to it in the forward CFG,
-    // so in the reverse CFG it has edges TO all exit blocks.
-    let virtual_exit = BlockId::new(u32::MAX);
-    rev_succs.insert(virtual_exit, exits.clone());
-    rev_preds.entry(virtual_exit).or_default();
-    for &exit in &exits {
-        rev_preds.entry(exit).or_default().push(virtual_exit);
+/// FuncIds of the builtins that the structurizer knows. Both are empty when
+/// module context is not available, which disables what uses them.
+#[derive(Default)]
+struct KnownFids {
+    /// Boolean-not builtins, used to simplify the condition of a `BrIf`.
+    not: HashSet<crate::ir::func::FuncId>,
+    /// Comparison builtin → its inverse (e.g. cmp_lt → cmp_ge), used by
+    /// `is_boolean_inverse` to detect complementary pairs.
+    cmp_inverse: HashMap<crate::ir::func::FuncId, crate::ir::func::FuncId>,
+}
+
+/// If `cond` is produced by a boolean `not` builtin call in `block`, the value
+/// that is negated.
+fn strip_not(func: &Function, known: &KnownFids, block: BlockId, cond: ValueId) -> Option<ValueId> {
+    let inst = func.blocks[block]
+        .insts
+        .iter()
+        .map(|&id| &func.insts[id])
+        .find(|inst| inst.result == Some(cond))?;
+    match &inst.op {
+        Op::Call { func: callee, args } if known.not.contains(callee) && args.len() == 1 => {
+            Some(args[0])
+        }
+        _ => None,
     }
+}
 
-    let ipdom = compute_dominators_lt(virtual_exit, &rev_preds, &rev_succs);
-
-    // Keep only real blocks; drop entries pointing to the virtual exit
-    // (those blocks post-dominate all paths to exits — no real merge point).
-    ipdom
-        .into_iter()
-        .filter(|(k, v)| *k != virtual_exit && *v != virtual_exit)
-        .collect()
+fn branch(func: &Function, known: &KnownFids, block: BlockId) -> Branch {
+    let edge = |target: &BlockId, args: &[ValueId]| Edge {
+        target: *target,
+        args: args.to_vec(),
+    };
+    match &func.blocks[block].terminator {
+        Terminator::Return(_) => Branch::Return,
+        Terminator::Br { target, args } => Branch::Always(edge(target, args)),
+        Terminator::BrIf {
+            cond,
+            then_target,
+            then_args,
+            else_target,
+            else_args,
+        } => {
+            let then = edge(then_target, then_args);
+            let otherwise = edge(else_target, else_args);
+            if then == otherwise {
+                return Branch::Always(then);
+            }
+            match strip_not(func, known, block, *cond) {
+                Some(inner) => Branch::If {
+                    cond: inner,
+                    then: otherwise,
+                    otherwise: then,
+                },
+                None => Branch::If {
+                    cond: *cond,
+                    then,
+                    otherwise,
+                },
+            }
+        }
+        Terminator::Switch {
+            value,
+            cases,
+            default,
+        } => {
+            let default = edge(&default.0, &default.1);
+            let mut seen: Vec<&Constant> = Vec::new();
+            let mut groups: Vec<(Vec<Constant>, Edge)> = Vec::new();
+            for (constant, target, args) in cases {
+                // The first case for a value is the one that is taken.
+                if seen.contains(&constant) {
+                    continue;
+                }
+                seen.push(constant);
+                let edge = edge(target, args);
+                if edge == default {
+                    continue;
+                }
+                match groups.iter_mut().find(|(_, e)| *e == edge) {
+                    Some((values, _)) => values.push(constant.clone()),
+                    None => groups.push((vec![constant.clone()], edge)),
+                }
+            }
+            if groups.is_empty() {
+                return Branch::Always(default);
+            }
+            // Blocks are created in the order of the source.
+            groups.sort_by_key(|(_, edge)| edge.target.index());
+            Branch::Switch {
+                value: *value,
+                cases: groups,
+                default,
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------------
 // Loop detection
 // -------------------------------------------------------------------------
 
-/// A natural loop: header block + set of body blocks.
+/// A natural loop: header block + set of body blocks, header included.
 struct NaturalLoop {
     header: BlockId,
     body: HashSet<BlockId>,
 }
 
-/// Detect natural loops via back edges (u→v where v dominates u).
-fn detect_loops(cfg: &Cfg, idom: &HashMap<BlockId, BlockId>) -> Vec<NaturalLoop> {
-    let mut loops: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+/// Detect natural loops via back edges (u→v where v dominates u). `order` has
+/// the reachable blocks, and `cfg` only edges between those. The outer of two
+/// nested loops is before the inner.
+fn detect_loops(
+    order: &[BlockId],
+    cfg: &Cfg,
+    idom: &HashMap<BlockId, BlockId>,
+) -> Vec<NaturalLoop> {
+    let mut loops = Vec::new();
+    for &header in order {
+        let mut body = HashSet::from([header]);
+        let mut queue: VecDeque<BlockId> = cfg.preds[&header]
+            .iter()
+            .copied()
+            .filter(|&latch| dominates(header, latch, idom))
+            .collect();
+        if queue.is_empty() {
+            continue;
+        }
+        while let Some(block) = queue.pop_front() {
+            if body.insert(block) {
+                queue.extend(&cfg.preds[&block]);
+            }
+        }
+        loops.push(NaturalLoop { header, body });
+    }
+    loops
+}
 
-    // Sort succs keys for deterministic iteration order.
-    let mut sorted_blocks: Vec<_> = cfg.succs.keys().copied().collect();
-    sorted_blocks.sort_by_key(|b| b.index());
+// -------------------------------------------------------------------------
+// Placement
+// -------------------------------------------------------------------------
 
-    for block in sorted_blocks {
-        if let Some(targets) = cfg.succs.get(&block) {
-            for &target in targets {
-                if dominates(target, block, idom) {
-                    // Back edge: block → target (target is loop header).
-                    let body = loops.entry(target).or_default();
-                    // BFS backward from block to header to find loop body.
-                    let mut queue = VecDeque::new();
-                    if block != target {
-                        body.insert(block);
-                        queue.push_back(block);
-                    }
-                    body.insert(target);
-                    while let Some(cur) = queue.pop_front() {
-                        if let Some(preds) = cfg.preds.get(&cur) {
-                            for &pred in preds {
-                                if body.insert(pred) && pred != target {
-                                    queue.push_back(pred);
-                                }
-                            }
-                        }
-                    }
+/// Where each block is written.
+struct Placement {
+    /// How each reachable block ends.
+    branches: HashMap<BlockId, Branch>,
+    headers: HashSet<BlockId>,
+    /// The blocks that are written after the code of a block, in their order.
+    after_block: HashMap<BlockId, Vec<BlockId>>,
+    /// The blocks that are written after the loop with a header.
+    after_loop: HashMap<BlockId, Vec<BlockId>>,
+    /// Blocks in `after_loop` that a single edge leads to, back edges aside,
+    /// and the arguments of that edge. They are assigned after the loop.
+    loop_follow_args: HashMap<BlockId, Vec<ValueId>>,
+    /// All blocks in `after_block` or `after_loop`.
+    follows: HashSet<BlockId>,
+}
+
+impl Placement {
+    fn new(func: &Function, known: &KnownFids) -> Result<Self, CoreError> {
+        let mut branches: HashMap<BlockId, Branch> = HashMap::new();
+        let mut cfg = Cfg {
+            succs: HashMap::new(),
+            preds: HashMap::from([(func.entry, vec![])]),
+        };
+        let mut queue = vec![func.entry];
+        while let Some(block) = queue.pop() {
+            if branches.contains_key(&block) {
+                continue;
+            }
+            let branch = branch(func, known, block);
+            let targets: Vec<BlockId> = branch.edges().iter().map(|e| e.target).collect();
+            for &target in &targets {
+                cfg.preds.entry(target).or_default().push(block);
+                queue.push(target);
+            }
+            cfg.succs.insert(block, targets);
+            branches.insert(block, branch);
+        }
+
+        let order = reverse_postorder(func.entry, &cfg.succs);
+        let position: HashMap<BlockId, usize> =
+            order.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+        let idom = compute_dominators_lt(func.entry, &cfg.preds, &cfg.succs);
+        for &block in &order {
+            for target in &cfg.succs[&block] {
+                if position[target] <= position[&block] && !dominates(*target, block, &idom) {
+                    return Err(CoreError::UnsupportedLowering {
+                        function: func.name.clone(),
+                        message: format!(
+                            "irreducible control flow: the loop through {block:?} and {target:?} \
+                             has more than one entry"
+                        ),
+                    });
                 }
             }
         }
+        let loops = detect_loops(&order, &cfg, &idom);
+
+        let mut placement = Placement {
+            branches,
+            headers: loops.iter().map(|l| l.header).collect(),
+            after_block: HashMap::new(),
+            after_loop: HashMap::new(),
+            loop_follow_args: HashMap::new(),
+            follows: HashSet::new(),
+        };
+        let mut single: Vec<(BlockId, BlockId)> = Vec::new();
+        for &block in &order {
+            let from: Vec<BlockId> = cfg.preds[&block]
+                .iter()
+                .copied()
+                .filter(|p| position[p] < position[&block])
+                .collect();
+            if let [pred] = from[..] {
+                single.push((block, pred));
+            } else if from.len() > 1 {
+                let dominator = idom[&block];
+                let left = loops
+                    .iter()
+                    .find(|l| l.body.contains(&dominator) && !l.body.contains(&block));
+                match left {
+                    Some(l) => placement.after_loop.entry(l.header).or_default(),
+                    None => placement.after_block.entry(dominator).or_default(),
+                }
+                .push(block);
+                placement.follows.insert(block);
+            }
+        }
+
+        // How much code is written where a block is.
+        let mut size: HashMap<BlockId, usize> = HashMap::new();
+        for &block in order.iter().rev() {
+            let own = size.entry(block).or_default();
+            *own += 1 + func.blocks[block].insts.len();
+            let own = *own;
+            if block != func.entry {
+                *size.entry(idom[&block]).or_default() += own;
+            }
+        }
+        for l in &loops {
+            if let Some((block, pred)) = placement.loop_follow(func, l, &single, &size) {
+                let args = placement.branches[&pred]
+                    .edges()
+                    .into_iter()
+                    .find(|e| e.target == block)
+                    .map(|e| e.args.clone())
+                    .unwrap_or_default();
+                placement.loop_follow_args.insert(block, args);
+                placement.follows.insert(block);
+                let follows = placement.after_loop.entry(l.header).or_default();
+                follows.push(block);
+                follows.sort_by_key(|b| position[b]);
+            }
+        }
+        Ok(placement)
     }
 
-    // Sort by header for deterministic loop ordering.
-    let mut result: Vec<_> = loops
-        .into_iter()
-        .map(|(header, body)| NaturalLoop { header, body })
-        .collect();
-    result.sort_by_key(|l| l.header.index());
-    result
+    /// The exit of a loop that is written after it although it could be written
+    /// in the loop, where the only edge to it leaves (the second of the pair).
+    ///
+    /// None if several edges leave the loop to one block. That block is what
+    /// follows the loop, and other exits are code to run before the `break`.
+    /// Only if it is a mere `return` to which the header does not go can
+    /// another one follow the loop, and each of those edges is a `return`.
+    ///
+    /// The exit that the header takes makes the loop a `while` with a
+    /// condition. Otherwise the largest exit stays out of the loop. A mere
+    /// `return` is best written where it is.
+    fn loop_follow(
+        &self,
+        func: &Function,
+        l: &NaturalLoop,
+        single: &[(BlockId, BlockId)],
+        size: &HashMap<BlockId, usize>,
+    ) -> Option<(BlockId, BlockId)> {
+        let from_header = self.branches[&l.header].edges();
+        let shared = self.after_loop.get(&l.header).into_iter().flatten();
+        if shared.into_iter().any(|&block| {
+            returned(func, block).is_none() || from_header.iter().any(|e| e.target == block)
+        }) {
+            return None;
+        }
+        let exits: Vec<(BlockId, BlockId)> = single
+            .iter()
+            .copied()
+            .filter(|(block, pred)| {
+                l.body.contains(pred) && !l.body.contains(block) && !self.follows.contains(block)
+            })
+            .collect();
+        let from_header = exits.iter().copied().find(|&(_, pred)| pred == l.header);
+        from_header
+            .filter(|&(block, _)| returned(func, block).is_none())
+            .or_else(|| {
+                exits
+                    .iter()
+                    .copied()
+                    .filter(|&(block, _)| returned(func, block).is_none())
+                    .max_by_key(|(block, _)| size[block])
+            })
+            .or(from_header)
+    }
+}
+
+/// The blocks that are reachable from `entry`, each before those its edges
+/// lead to, back edges aside.
+fn reverse_postorder(entry: BlockId, succs: &HashMap<BlockId, Vec<BlockId>>) -> Vec<BlockId> {
+    let mut order = Vec::new();
+    let mut visited = HashSet::from([entry]);
+    let mut stack = vec![(entry, 0)];
+    while let Some((block, next)) = stack.last_mut() {
+        // The last successor first, which puts the first one first in the end.
+        let succs = &succs[block];
+        if *next < succs.len() {
+            let succ = succs[succs.len() - 1 - *next];
+            *next += 1;
+            if visited.insert(succ) {
+                stack.push((succ, 0));
+            }
+        } else {
+            order.push(*block);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    order
+}
+
+/// What `block` returns, if that is all it does.
+fn returned(func: &Function, block: BlockId) -> Option<Option<ValueId>> {
+    match &func.blocks[block].terminator {
+        Terminator::Return(value) if func.blocks[block].insts.is_empty() => Some(*value),
+        _ => None,
+    }
 }
 
 // -------------------------------------------------------------------------
 // Structurizer
 // -------------------------------------------------------------------------
 
-/// Maximum recursion depth. Real-world Flash functions can have 1000+ blocks
-/// forming deeply nested if/else chains; without a depth limit, the
-/// structurizer will overflow the stack. Exceeding it is a hard error.
+/// How deep shapes may nest. Decompiled functions can have thousands of
+/// blocks in nested branches, which would overflow the stack here and in the
+/// passes after this. Exceeding it is a hard error.
 const MAX_DEPTH: usize = 200;
 
-/// Context for the recursive structurizer.
+#[derive(Clone, Copy, PartialEq)]
+enum FrameKind {
+    Loop { header: BlockId },
+    Switch,
+    Block,
+}
+
+/// Something that encloses the code being written and can be left.
+struct Frame {
+    kind: FrameKind,
+    /// The block that runs when it is left. None if that is the end of the
+    /// function.
+    follow: Option<BlockId>,
+    /// Set once something needs it.
+    label: Option<Label>,
+}
+
+/// Writes blocks where [`Placement`] puts them.
+///
+/// `next` is always the block that runs when the code being written comes to
+/// its end.
 struct Structurizer<'a> {
-    func: &'a mut Function,
-    cfg: Cfg,
-    ipdom: HashMap<BlockId, BlockId>,
-    loops: Vec<NaturalLoop>,
-    /// Stack of loop headers we're currently inside (innermost last).
-    loop_stack: Vec<BlockId>,
-    /// Current recursion depth.
+    func: &'a Function,
+    known: &'a KnownFids,
+    placement: &'a Placement,
+    /// What encloses the current position, innermost last.
+    frames: Vec<Frame>,
+    labels: u32,
     depth: usize,
-    /// Blocks already emitted (not inside a loop). Prevents exponential
-    /// blowup when BrIf branches share downstream blocks and the BFS
-    /// merge heuristic picks a non-optimal merge point.
-    emitted: HashSet<BlockId>,
-    /// FuncIds of boolean-not builtins (used for BrIf condition simplification).
-    /// Empty when module context is not available (disables the optimization).
-    not_fids: std::collections::HashSet<crate::ir::func::FuncId>,
-    /// Map from cmp builtin FuncId → its inverse's FuncId (e.g. cmp_lt → cmp_ge).
-    /// Used by `is_boolean_inverse` to detect complementary cmp pairs.
-    /// Empty when module context is not available.
-    cmp_inv_fids: HashMap<crate::ir::func::FuncId, crate::ir::func::FuncId>,
-    /// First unsupported shape encountered. Once set, `structurize` fails.
+    /// Blocks that were written.
+    written: HashSet<BlockId>,
+    /// Blocks that an exit leads to which is no `return`.
+    reached: HashSet<BlockId>,
+    /// The first error. Once set, `structurize` fails.
     error: Option<CoreError>,
 }
 
-impl<'a> Structurizer<'a> {
-    fn new(func: &'a mut Function) -> Self {
-        let cfg = build_cfg(func);
-        let idom = compute_dominators(func, &cfg);
-        let ipdom = compute_post_dominators(func, &cfg);
-        let loops = detect_loops(&cfg, &idom);
-
-        Structurizer {
-            func,
-            cfg,
-            ipdom,
-            loops,
-            loop_stack: Vec::new(),
-            depth: 0,
-            emitted: HashSet::new(),
-            not_fids: std::collections::HashSet::new(),
-            cmp_inv_fids: HashMap::new(),
-            error: None,
-        }
-    }
-
-    /// Record the first unsupported-shape error.
+impl Structurizer<'_> {
     fn refuse(&mut self, message: String) {
         if self.error.is_none() {
             self.error = Some(CoreError::UnsupportedLowering {
@@ -461,1130 +739,433 @@ impl<'a> Structurizer<'a> {
         }
     }
 
-    /// Is this block a loop header?
-    fn is_loop_header(&self, block: BlockId) -> bool {
-        self.loops.iter().any(|l| l.header == block)
-    }
-
-    /// Get the terminator of a block.
-    fn terminator(&self, block: BlockId) -> &Terminator {
-        &self.func.blocks[block].terminator
-    }
-
-    /// If `cond` is produced by a boolean `not` builtin call in `block`, return the inner value.
-    fn strip_not(&self, block: BlockId, cond: ValueId) -> Option<ValueId> {
-        for &inst_id in &self.func.blocks[block].insts {
-            let inst = &self.func.insts[inst_id];
-            if inst.result == Some(cond) {
-                if let Op::Call {
-                    func: callee_fid,
-                    args,
-                } = &inst.op
-                {
-                    if self.not_fids.contains(callee_fid) && args.len() == 1 {
-                        return Some(args[0]);
-                    }
-                }
-                break;
-            }
-        }
-        None
-    }
-
-    /// Build branch arg assignments for a branch to `target` with `args`.
-    fn branch_assigns(&self, target: BlockId, args: &[ValueId]) -> Vec<BlockArgAssign> {
-        let target_block = &self.func.blocks[target];
-        target_block
+    fn assigns(&self, target: BlockId, args: &[ValueId], out: &mut Vec<Shape>) {
+        let assigns: Vec<BlockArgAssign> = self.func.blocks[target]
             .params
             .iter()
-            .zip(args.iter())
-            .filter(|(param, &src)| {
-                // Skip identity: same ValueId.
-                param.value != src
-            })
+            .zip(args)
+            .filter(|(param, &src)| param.value != src)
             .map(|(param, &src)| BlockArgAssign {
                 dst: param.value,
                 src,
             })
-            .collect()
-    }
-
-    /// Walk a shape tree to find trailing assigns from a `Br` to `merge`.
-    ///
-    /// When the structurizer stops at a merge boundary, the `Br { target: merge, args }`
-    /// terminator's args are dropped. This recovers them by finding the last block
-    /// in the shape and checking if it branches to the merge with args.
-    fn trailing_merge_assigns(&self, shape: &Shape, merge: BlockId) -> Vec<BlockArgAssign> {
-        match shape {
-            Shape::Block(b) => {
-                if let Terminator::Br { target, args } = self.terminator(*b).clone() {
-                    if target == merge {
-                        return self.branch_assigns(merge, &args);
-                    }
-                }
-                vec![]
-            }
-            Shape::Seq(parts) => parts
-                .last()
-                .map(|last| self.trailing_merge_assigns(last, merge))
-                .unwrap_or_default(),
-            Shape::LogicalOr { phi, .. } | Shape::LogicalAnd { phi, .. } => {
-                if self.func.blocks[merge]
-                    .params
-                    .iter()
-                    .any(|p| p.value == *phi)
-                {
-                    vec![BlockArgAssign {
-                        dst: *phi,
-                        src: *phi,
-                    }]
-                } else {
-                    vec![]
-                }
-            }
-            _ => vec![],
+            .collect();
+        if !assigns.is_empty() {
+            out.push(Shape::Assign(assigns));
         }
     }
 
-    /// Main entry: structurize starting from `block`, continuing until we
-    /// reach `until` (exclusive) or run out of blocks.
-    fn structurize_region(
-        &mut self,
-        block: BlockId,
-        until: Option<BlockId>,
-        loop_body: Option<&HashSet<BlockId>>,
-    ) -> Shape {
-        if Some(block) == until {
-            return Shape::Seq(vec![]);
-        }
-
-        // Prevent exponential blowup: if this block was already emitted,
-        // skip it. Each block should appear at most once in structured output.
-        // Loop headers are exempted (they're revisited via Continue).
-        if !self.emitted.insert(block) {
-            return Shape::Seq(vec![]);
-        }
-
-        // Guard against deep recursion on functions with hundreds of blocks
-        // (common in ActionScript-generated code with long if/else chains).
+    /// Write `start` and all it dominates that is not written after something
+    /// around it.
+    fn region(&mut self, start: BlockId, next: Option<BlockId>, out: &mut Vec<Shape>) {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            self.depth -= 1;
             self.refuse(format!(
-                "control flow nests deeper than {MAX_DEPTH} levels at block {block:?}"
+                "control flow nests deeper than {MAX_DEPTH} levels at block {start:?}"
             ));
-            return Shape::Seq(vec![]);
+        } else {
+            let mut block = Some(start);
+            while let Some(b) = block {
+                let is_loop = self.placement.headers.contains(&b);
+                block = self.block_and_follows(b, is_loop, next, out);
+            }
         }
-
-        let result = self.structurize_region_inner(block, until, loop_body);
         self.depth -= 1;
-        result
     }
 
-    /// Inner implementation of `structurize_region` (depth tracking is in the wrapper).
-    fn structurize_region_inner(
+    /// Write one block, or the loop it starts, with what is written after it.
+    /// Returns the block whose code comes next, if it is not written yet.
+    fn block_and_follows(
         &mut self,
         block: BlockId,
-        until: Option<BlockId>,
-        loop_body: Option<&HashSet<BlockId>>,
-    ) -> Shape {
-        // Check if this block is a loop header we're supposed to process.
-        if self.is_loop_header(block) && !self.loop_stack.contains(&block) {
-            return self.structurize_loop(block, until);
+        is_loop: bool,
+        next: Option<BlockId>,
+        out: &mut Vec<Shape>,
+    ) -> Option<BlockId> {
+        let placement = self.placement;
+        let follows = if is_loop {
+            placement.after_loop.get(&block)
+        } else {
+            placement.after_block.get(&block)
+        };
+        let follows: &[BlockId] = follows.map_or(&[], Vec::as_slice);
+        for &follow in follows.iter().rev() {
+            self.frames.push(Frame {
+                kind: FrameKind::Block,
+                follow: Some(follow),
+                label: None,
+            });
         }
 
-        let term = self.terminator(block).clone();
-
-        match &term {
-            Terminator::Return(_) => Shape::Block(block),
-
-            Terminator::Br { target, args } => {
-                let assigns = self.branch_assigns(*target, args);
-
-                // Branch to a loop header in our stack → Continue.
-                if let Some(lb) = loop_body {
-                    if !lb.contains(target) {
-                        // Exiting the loop.
-                        if !assigns.is_empty() {
-                            // Need to emit assigns before break.
-                            let mut parts = vec![Shape::Block(block)];
-                            parts.push(Shape::Break);
-                            return Shape::Seq(parts);
-                        }
-                        // Block + Break (block needed for non-terminator insts).
-                        return Shape::Seq(vec![Shape::Block(block), Shape::Break]);
-                    }
-                }
-
-                if self.loop_stack.contains(target) {
-                    // Continue to a loop header.
-                    if !assigns.is_empty() {
-                        return Shape::Seq(vec![Shape::Block(block), Shape::Continue]);
-                    }
-                    return Shape::Seq(vec![Shape::Block(block), Shape::Continue]);
-                }
-
-                if Some(*target) == until {
-                    // Reached the merge point.
-                    return Shape::Block(block);
-                }
-
-                // Linear chain.
-                let rest = self.structurize_region(*target, until, loop_body);
-                let mut parts = vec![Shape::Block(block)];
-                match rest {
-                    Shape::Seq(inner) => parts.extend(inner),
-                    other => parts.push(other),
-                }
-                Shape::Seq(parts)
+        let mut code = Vec::new();
+        let after = follows.first().copied().or(next);
+        let mut rest = if is_loop {
+            self.write_loop(block, after, &mut code);
+            None
+        } else {
+            self.block(block, after, &mut code)
+        };
+        for (i, &follow) in follows.iter().enumerate() {
+            if let Some(rest) = rest.take() {
+                self.region(rest, Some(follow), &mut code);
             }
+            if let Some(label) = self.frames.pop().and_then(|frame| frame.label) {
+                code = vec![Shape::Labeled {
+                    label,
+                    body: Box::new(seq(code)),
+                }];
+            }
+            // Every edge to a mere `return` may have become one itself.
+            if !self.reached.contains(&follow) && returned(self.func, follow).is_some() {
+                self.written.insert(follow);
+                continue;
+            }
+            if let Some(args) = placement.loop_follow_args.get(&follow) {
+                self.assigns(follow, args, &mut code);
+            }
+            match follows.get(i + 1) {
+                Some(&after) => self.region(follow, Some(after), &mut code),
+                None => rest = Some(follow),
+            }
+        }
+        out.append(&mut code);
+        rest
+    }
 
-            Terminator::BrIf {
+    fn write_loop(&mut self, header: BlockId, next: Option<BlockId>, out: &mut Vec<Shape>) {
+        self.frames.push(Frame {
+            kind: FrameKind::Loop { header },
+            follow: next,
+            label: None,
+        });
+        let mut body = Vec::new();
+        if let Some(rest) = self.block_and_follows(header, false, Some(header), &mut body) {
+            self.region(rest, Some(header), &mut body);
+        }
+        let label = self.frames.pop().and_then(|frame| frame.label);
+
+        // `if (cond) break;` at the start is the condition of the loop.
+        let condition = match &body[..] {
+            [Shape::Block(b), Shape::IfElse {
                 cond,
-                then_target,
-                then_args,
-                else_target,
-                else_args,
-            } => {
-                let mut cond = *cond;
-                let mut then_target = *then_target;
-                let mut else_target = *else_target;
-                let mut then_args = then_args.clone();
-                let mut else_args = else_args.clone();
-
-                // Normalize: strip Not from condition, swap branches.
-                if let Some(inner) = self.strip_not(block, cond) {
-                    cond = inner;
-                    std::mem::swap(&mut then_target, &mut else_target);
-                    std::mem::swap(&mut then_args, &mut else_args);
-                }
-
-                let then_assigns = self.branch_assigns(then_target, &then_args);
-                let else_assigns = self.branch_assigns(else_target, &else_args);
-
-                // Check if inside a loop and branches target header/exit.
-                if let Some(lb) = loop_body {
-                    let then_in_loop = lb.contains(&then_target);
-                    let else_in_loop = lb.contains(&else_target);
-                    let current_header = self.loop_stack.last().copied();
-                    let then_is_header = Some(then_target) == current_header;
-                    let else_is_header = Some(else_target) == current_header;
-
-                    if !then_in_loop && !else_in_loop {
-                        // Both exit — break.
-                        return Shape::Seq(vec![Shape::Block(block), Shape::Break]);
-                    }
-
-                    // then→exit, else→continue (back to header)
-                    if !then_in_loop && else_is_header {
-                        let exit_shape = self.loop_exit_shape(then_target, lb);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(exit_shape),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(Shape::Continue),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-
-                    // then→continue (back to header), else→exit
-                    if then_is_header && !else_in_loop {
-                        let exit_shape = self.loop_exit_shape(else_target, lb);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(Shape::Continue),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(exit_shape),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-
-                    // then→exit, else→body (continues in loop)
-                    if !then_in_loop && else_in_loop {
-                        let exit_shape = self.loop_exit_shape(then_target, lb);
-                        let else_body_shape = self.structurize_region(else_target, None, loop_body);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(exit_shape),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(else_body_shape),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-
-                    // then→body (continues in loop), else→exit
-                    if then_in_loop && !else_in_loop {
-                        let exit_shape = self.loop_exit_shape(else_target, lb);
-                        let then_body_shape = self.structurize_region(then_target, None, loop_body);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(then_body_shape),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(exit_shape),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-
-                    // Both in loop — one might be the header (continue).
-                    if then_is_header {
-                        let else_body_shape = self.structurize_region(else_target, None, loop_body);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(Shape::Continue),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(else_body_shape),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-                    if else_is_header {
-                        let then_body_shape = self.structurize_region(then_target, None, loop_body);
-                        return Shape::IfElse {
-                            block,
-                            cond,
-                            then_assigns,
-                            then_body: Box::new(then_body_shape),
-                            then_trailing_assigns: vec![],
-                            else_assigns,
-                            else_body: Box::new(Shape::Continue),
-                            else_trailing_assigns: vec![],
-                        };
-                    }
-                }
-
-                // Find merge point via post-dominator.
-                let mut merge = self.find_merge(block, then_target, else_target, until);
-                // If post-dominator didn't give us a merge, try BFS intersection
-                // of blocks reachable from both targets. Without a merge point,
-                // both branches would independently traverse shared downstream
-                // blocks, causing exponential blowup. BFS finds the first shared
-                // block to use as the merge boundary.
-                if merge.is_none() && then_target != else_target {
-                    merge = self.find_merge_bfs(then_target, else_target, until, loop_body);
-                }
-
-                // Inside a loop body, don't use a merge point that's outside the
-                // loop body. Such a merge is the loop exit — structurize_loop will
-                // handle it after the loop shape is built. Consuming it here would
-                // add it to `emitted` prematurely, causing the post-loop code to
-                // be dropped.
-                if let (Some(m), Some(lb)) = (merge, loop_body) {
-                    if !lb.contains(&m) {
-                        merge = None;
-                    }
-                }
-
-                // Guard clause: when no merge point exists and one branch
-                // terminates (returns), emit it as a flat guard and continue
-                // with the non-terminating branch as a sibling sequence.
-                if merge.is_none() && then_target != else_target {
-                    let then_terminates = self.region_terminates(then_target, 0);
-                    let else_terminates = self.region_terminates(else_target, 0);
-
-                    if then_terminates && !else_terminates {
-                        // Guard: if (cond) { ...return... }
-                        // Continuation: else branch flattened after.
-                        let guard_body = self.structurize_region(then_target, until, loop_body);
-                        let continuation = self.structurize_region(else_target, until, loop_body);
-                        if else_assigns.is_empty() {
-                            // No block-param assignments on the continuation
-                            // branch — safe to flatten.
-                            let guard = Shape::IfElse {
-                                block,
-                                cond,
-                                then_assigns: then_assigns.clone(),
-                                then_body: Box::new(guard_body),
-                                then_trailing_assigns: vec![],
-                                else_assigns: vec![],
-                                else_body: Box::new(Shape::Seq(vec![])),
-                                else_trailing_assigns: vec![],
-                            };
-                            let guard = self.try_logical_op(guard);
-                            let mut parts = vec![guard];
-                            match continuation {
-                                Shape::Seq(inner) => parts.extend(inner),
-                                other => parts.push(other),
-                            }
-                            return Shape::Seq(parts);
-                        } else {
-                            // Continuation has block-param assignments —
-                            // nest it inside the else branch to preserve them.
-                            let guard = Shape::IfElse {
-                                block,
-                                cond,
-                                then_assigns,
-                                then_body: Box::new(guard_body),
-                                then_trailing_assigns: vec![],
-                                else_assigns,
-                                else_body: Box::new(continuation),
-                                else_trailing_assigns: vec![],
-                            };
-                            return self.try_logical_op(guard);
-                        }
-                    }
-                }
-
-                let then_body = if then_target == merge.unwrap_or(then_target) && merge.is_some() {
-                    Shape::Seq(vec![])
-                } else {
-                    self.structurize_region(then_target, merge.or(until), loop_body)
-                };
-
-                let else_body = if else_target == merge.unwrap_or(else_target) && merge.is_some() {
-                    Shape::Seq(vec![])
-                } else {
-                    self.structurize_region(else_target, merge.or(until), loop_body)
-                };
-
-                // Recover trailing assigns from Br-to-merge that the
-                // structurizer drops when it stops at the merge boundary.
-                let (then_trailing_assigns, else_trailing_assigns) =
-                    if let Some(merge_block) = merge {
-                        (
-                            self.trailing_merge_assigns(&then_body, merge_block),
-                            self.trailing_merge_assigns(&else_body, merge_block),
-                        )
-                    } else {
-                        (vec![], vec![])
-                    };
-
-                let if_shape = Shape::IfElse {
-                    block,
-                    cond,
-                    then_assigns,
-                    then_body: Box::new(then_body),
-                    then_trailing_assigns,
-                    else_assigns,
-                    else_body: Box::new(else_body),
-                    else_trailing_assigns,
-                };
-                let if_shape = self.try_logical_op(if_shape);
-
-                if let Some(merge_block) = merge {
-                    if Some(merge_block) != until {
-                        let rest = self.structurize_region(merge_block, until, loop_body);
-                        let mut parts = vec![if_shape];
-                        match rest {
-                            Shape::Seq(inner) => parts.extend(inner),
-                            other => parts.push(other),
-                        }
-                        Shape::Seq(parts)
-                    } else {
-                        if_shape
-                    }
-                } else {
-                    if_shape
+                then_body,
+                else_body,
+            }, ..]
+                if *b == header =>
+            {
+                let empty = Shape::Seq(vec![]);
+                match (&**then_body, &**else_body) {
+                    (Shape::Break(None), other) if *other == empty => Some((*cond, true)),
+                    (other, Shape::Break(None)) if *other == empty => Some((*cond, false)),
+                    _ => None,
                 }
             }
+            _ => None,
+        };
+        out.push(match condition {
+            Some((cond, cond_negated)) => {
+                body.drain(..2);
+                Shape::WhileLoop {
+                    label,
+                    header,
+                    cond,
+                    cond_negated,
+                    body: Box::new(seq(body)),
+                }
+            }
+            None => Shape::Loop {
+                label,
+                body: Box::new(seq(body)),
+            },
+        });
+    }
 
-            Terminator::Switch {
+    /// Write a block and what is only reached from it. Returns the block whose
+    /// code comes next, if it is not written yet.
+    fn block(
+        &mut self,
+        block: BlockId,
+        next: Option<BlockId>,
+        out: &mut Vec<Shape>,
+    ) -> Option<BlockId> {
+        if !self.written.insert(block) {
+            self.refuse(format!("internal: {block:?} is written twice"));
+            return None;
+        }
+        out.push(Shape::Block(block));
+        let placement = self.placement;
+        match &placement.branches[&block] {
+            Branch::Return => None,
+            Branch::Always(edge) => self.edge(edge, next, out),
+            Branch::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                // An arm that leaves needs no `else` after it: the other one
+                // is then the code after the `if`.
+                let leaves_else = |else_body| Shape::IfElse {
+                    cond: *cond,
+                    then_body: Box::new(Shape::Seq(vec![])),
+                    else_body: Box::new(else_body),
+                };
+                let mut else_body = None;
+                if self.is_short(otherwise) && !self.is_short(then) {
+                    let body = self.arm(otherwise, next);
+                    if !self.completes(&body) {
+                        out.push(leaves_else(body));
+                        return self.edge(then, next, out);
+                    }
+                    else_body = Some(body);
+                }
+                let then_body = self.arm(then, next);
+                if !self.completes(&then_body) {
+                    out.push(Shape::IfElse {
+                        cond: *cond,
+                        then_body: Box::new(then_body),
+                        else_body: Box::new(Shape::Seq(vec![])),
+                    });
+                    match else_body {
+                        Some(body) => out.push(body),
+                        None => return self.edge(otherwise, next, out),
+                    }
+                    return None;
+                }
+                let else_body = match else_body {
+                    Some(body) => body,
+                    None => self.arm(otherwise, next),
+                };
+                if self.is_short(otherwise) && !self.completes(&else_body) {
+                    out.push(leaves_else(else_body));
+                    out.push(then_body);
+                } else {
+                    out.push(self.if_or_logical(*cond, then_body, else_body));
+                }
+                None
+            }
+            Branch::Switch {
                 value,
                 cases,
                 default,
             } => {
-                // Find the merge point (immediate post-dominator of the switch block).
-                let merge = self.ipdom.get(&block).copied().filter(|&m| m != block);
-
-                // When multiple switch cases share the same target block,
-                // one is "primary" (first in the cases list for that target)
-                // and the rest are "secondary" (fall-through labels).
-                // The `emitted` set means only the first `structurize_region`
-                // call for a given block produces a body — subsequent calls
-                // return empty.
-                //
-                // We need two orderings:
-                //   Processing order: primaries before secondaries within each
-                //     target group, so the primary gets the body and secondaries
-                //     get the empty fallthrough shape.
-                //   Display order: secondaries (empty) before primaries (body),
-                //     so the printer emits `case X:` fall-through labels before
-                //     the `case Y: body; break;` case.
-                //
-                // Strategy: build case_shapes in processing order, then sort
-                // the completed vec into display order.
-
-                // For each target, record the first index that maps to it
-                // (the "primary" — the one that will get the body).
-                let mut first_for_target: HashMap<BlockId, usize> = HashMap::new();
-                for (i, (_constant, target, _args)) in cases.iter().enumerate() {
-                    first_for_target.entry(*target).or_insert(i);
-                }
-
-                // Processing order: primaries first within each target group.
-                let mut processing_indices: Vec<usize> = (0..cases.len()).collect();
-                processing_indices.sort_by_key(|&i| {
-                    let target = cases[i].1;
-                    let is_secondary = first_for_target[&target] != i;
-                    (target.index(), is_secondary as u32, i)
+                self.frames.push(Frame {
+                    kind: FrameKind::Switch,
+                    follow: next,
+                    label: None,
                 });
-
-                // Build case_shapes with (original_index, shape) so we can
-                // sort into display order afterwards.
-                let mut indexed_shapes: Vec<(usize, SwitchCase)> = Vec::with_capacity(cases.len());
-                for &idx in &processing_indices {
-                    let (constant, target, args) = &cases[idx];
-                    let entry_assigns = self.branch_assigns(*target, args);
-                    let body = self.structurize_region(*target, merge, loop_body);
-                    let trailing_assigns =
-                        merge.map_or(vec![], |m| self.trailing_merge_assigns(&body, m));
-                    indexed_shapes.push((
-                        idx,
-                        SwitchCase {
-                            value: constant.clone(),
-                            entry_assigns,
-                            body: Box::new(body),
-                            trailing_assigns,
-                        },
-                    ));
-                }
-
-                // Display order: secondaries (fallthrough labels) before the
-                // primary (body) within each target group.
-                indexed_shapes.sort_by_key(|(i, _)| {
-                    let target = cases[*i].1;
-                    let is_primary = first_for_target[&target] == *i;
-                    (target.index(), is_primary as u32, *i)
-                });
-
-                let case_shapes: Vec<SwitchCase> =
-                    indexed_shapes.into_iter().map(|(_, s)| s).collect();
-
-                let default_assigns = self.branch_assigns(default.0, &default.1);
-                let default_body = self.structurize_region(default.0, merge, loop_body);
-                let default_trailing_assigns =
-                    merge.map_or(vec![], |m| self.trailing_merge_assigns(&default_body, m));
-
-                let switch_shape = Shape::Switch {
-                    block,
+                let cases = cases
+                    .iter()
+                    .map(|(values, edge)| SwitchCase {
+                        values: values.clone(),
+                        body: self.arm(edge, next),
+                    })
+                    .collect();
+                let default_body = Box::new(self.arm(default, next));
+                self.frames.pop();
+                out.push(Shape::Switch {
                     value: *value,
-                    cases: case_shapes,
-                    default_assigns,
-                    default_body: Box::new(default_body),
-                    default_trailing_assigns,
-                };
-
-                if let Some(m) = merge {
-                    if m != block {
-                        let rest = self.structurize_region(m, until, loop_body);
-                        Shape::Seq(vec![switch_shape, rest])
-                    } else {
-                        switch_shape
-                    }
-                } else {
-                    switch_shape
-                }
+                    cases,
+                    default_body,
+                });
+                None
             }
         }
     }
 
-    /// Find merge point for an if/else using post-dominators.
-    fn find_merge(
-        &self,
-        block: BlockId,
-        _then_target: BlockId,
-        _else_target: BlockId,
-        _until: Option<BlockId>,
-    ) -> Option<BlockId> {
-        // The immediate post-dominator of the branch block is the merge point.
-        // It is returned whether or not it lies inside the `until` region.
-        if let Some(&ipdom) = self.ipdom.get(&block) {
-            if ipdom != block {
-                return Some(ipdom);
-            }
-        }
-        None
+    /// Whether an edge leads to no more than one block that is written there.
+    fn is_short(&self, edge: &Edge) -> bool {
+        self.is_exit(edge.target) || matches!(self.placement.branches[&edge.target], Branch::Return)
     }
 
-    /// Try to find a merge point by BFS from both targets.
-    ///
-    /// Returns the first block reachable from both `a` and `b` (in BFS order
-    /// from `a`), stopping at `until` and loop boundaries.
-    fn find_merge_bfs(
-        &self,
-        a: BlockId,
-        b: BlockId,
-        until: Option<BlockId>,
-        loop_body: Option<&HashSet<BlockId>>,
-    ) -> Option<BlockId> {
-        // Collect blocks reachable from `b`.
-        let mut reachable_from_b = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(b);
-        while let Some(cur) = queue.pop_front() {
-            if !reachable_from_b.insert(cur) {
-                continue;
-            }
-            if Some(cur) == until {
-                continue;
-            }
-            if let Some(lb) = loop_body {
-                if !lb.contains(&cur) {
-                    continue;
-                }
-            }
-            if let Some(succs) = self.cfg.succs.get(&cur) {
-                for &s in succs {
-                    queue.push_back(s);
-                }
-            }
-        }
-
-        // BFS from `a`, return first block also reachable from `b`
-        // (skip `a` itself since it's not a merge point).
-        let mut visited_a = HashSet::new();
-        let mut q = VecDeque::new();
-        if let Some(succs) = self.cfg.succs.get(&a) {
-            for &s in succs {
-                q.push_back(s);
-            }
-        }
-        while let Some(cur) = q.pop_front() {
-            if !visited_a.insert(cur) {
-                continue;
-            }
-            if Some(cur) == until {
-                continue;
-            }
-            if let Some(lb) = loop_body {
-                if !lb.contains(&cur) {
-                    continue;
-                }
-            }
-            if reachable_from_b.contains(&cur) {
-                return Some(cur);
-            }
-            if let Some(succs) = self.cfg.succs.get(&cur) {
-                for &s in succs {
-                    q.push_back(s);
-                }
-            }
-        }
-
-        None
+    /// Whether an edge to `target` is an exit rather than the place where
+    /// `target` is written.
+    fn is_exit(&self, target: BlockId) -> bool {
+        self.placement.follows.contains(&target) || self.is_enclosing_loop(target)
     }
 
-    /// Check if a region starting at `block` always terminates (returns)
-    /// without reaching any merge point. Used to detect guard clause patterns
-    /// where one branch of an if/else returns early.
-    fn region_terminates(&self, block: BlockId, depth: usize) -> bool {
-        if depth > 20 {
-            return false;
-        }
-        match self.terminator(block) {
-            Terminator::Return(_) => true,
-            Terminator::Br { target, .. } => {
-                // If target is a loop header we're inside, it doesn't terminate.
-                if self.loop_stack.contains(target) {
-                    return false;
-                }
-                self.region_terminates(*target, depth + 1)
-            }
-            Terminator::BrIf {
-                then_target,
-                else_target,
-                ..
-            } => {
-                self.region_terminates(*then_target, depth + 1)
-                    && self.region_terminates(*else_target, depth + 1)
-            }
-            Terminator::Switch { .. } => false,
-        }
+    fn is_enclosing_loop(&self, header: BlockId) -> bool {
+        let kind = FrameKind::Loop { header };
+        self.frames.iter().any(|f| f.kind == kind)
     }
 
-    /// Structurize a loop starting at `header`.
-    fn structurize_loop(&mut self, header: BlockId, until: Option<BlockId>) -> Shape {
-        // Find the loop body.
-        let Some(loop_body) = self
-            .loops
-            .iter()
-            .find(|l| l.header == header)
-            .map(|l| l.body.clone())
-        else {
-            self.refuse(format!("block {header:?} is not a loop header"));
-            return Shape::Seq(vec![]);
-        };
-
-        let term = self.terminator(header).clone();
-
-        // Find the exit block (successor of header not in loop body, or
-        // the "next" block after the loop).
-        let exit_block = self.find_loop_exit(header, &loop_body);
-
-        self.loop_stack.push(header);
-
-        let shape = match &term {
-            Terminator::BrIf {
-                cond,
-                then_target,
-                else_target,
-                ..
-            } => {
-                let mut cond = *cond;
-                let mut then_target = *then_target;
-                let mut else_target = *else_target;
-
-                // Normalize: strip Not from condition, swap branches.
-                if let Some(inner) = self.strip_not(header, cond) {
-                    cond = inner;
-                    std::mem::swap(&mut then_target, &mut else_target);
-                }
-
-                let then_in_loop = loop_body.contains(&then_target);
-                let else_in_loop = loop_body.contains(&else_target);
-
-                if then_in_loop && !else_in_loop {
-                    // while (cond) { then_body }
-                    let body = self.structurize_loop_body(then_target, header, &loop_body);
-                    self.try_for_loop(header, cond, false, body, &loop_body)
-                } else if !then_in_loop && else_in_loop {
-                    // while (!cond) { else_body }
-                    let body = self.structurize_loop_body(else_target, header, &loop_body);
-                    self.try_for_loop(header, cond, true, body, &loop_body)
-                } else {
-                    // Both branches in loop or both exit — general loop.
-                    self.structurize_general_loop(header, &loop_body)
-                }
-            }
-            _ => {
-                // Header doesn't end with BrIf — general loop.
-                self.structurize_general_loop(header, &loop_body)
-            }
-        };
-
-        self.loop_stack.pop();
-
-        // Continue with code after the loop.
-        if let Some(exit) = exit_block {
-            if Some(exit) != until {
-                let rest = self.structurize_region(exit, until, None);
-                let mut parts = vec![shape];
-                match rest {
-                    Shape::Seq(inner) => parts.extend(inner),
-                    other => parts.push(other),
-                }
-                Shape::Seq(parts)
-            } else {
-                shape
-            }
-        } else {
-            shape
+    /// The code for an edge and all that is written where it leads.
+    fn arm(&mut self, edge: &Edge, next: Option<BlockId>) -> Shape {
+        let mut code = Vec::new();
+        if let Some(rest) = self.edge(edge, next, &mut code) {
+            self.region(rest, next, &mut code);
         }
+        seq(code)
     }
 
-    /// Find the block that follows the loop (the exit target).
-    fn find_loop_exit(&self, header: BlockId, loop_body: &HashSet<BlockId>) -> Option<BlockId> {
-        // Look for successors of loop blocks that are outside the loop.
-        match self.terminator(header) {
-            Terminator::BrIf {
-                then_target,
-                else_target,
-                ..
-            } => {
-                if !loop_body.contains(then_target) {
-                    Some(*then_target)
-                } else if !loop_body.contains(else_target) {
-                    Some(*else_target)
-                } else {
-                    // Both in loop — look at other blocks for exits.
-                    self.find_exit_in_body(loop_body)
-                }
-            }
-            _ => self.find_exit_in_body(loop_body),
-        }
-    }
-
-    /// Find an exit from any block in the loop body.
-    fn find_exit_in_body(&self, loop_body: &HashSet<BlockId>) -> Option<BlockId> {
-        // Sort for deterministic iteration order.
-        let mut sorted: Vec<_> = loop_body.iter().copied().collect();
-        sorted.sort_by_key(|b| b.index());
-        for block in sorted {
-            if let Some(succs) = self.cfg.succs.get(&block) {
-                for &s in succs {
-                    if !loop_body.contains(&s) {
-                        return Some(s);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Structurize the body of a while/for loop (from body_entry up to
-    /// the back edge to header).
-    fn structurize_loop_body(
+    /// Take an edge. Returns the block it leads to if that is to be written
+    /// here.
+    fn edge(
         &mut self,
-        body_entry: BlockId,
-        _header: BlockId,
-        loop_body: &HashSet<BlockId>,
-    ) -> Shape {
-        // Structurize the body with the header as the "until" boundary
-        // (when we hit a branch back to header, emit Continue).
-        self.structurize_region(body_entry, None, Some(loop_body))
+        edge: &Edge,
+        next: Option<BlockId>,
+        out: &mut Vec<Shape>,
+    ) -> Option<BlockId> {
+        if self.is_exit(edge.target) {
+            self.exit(edge, next, out);
+            return None;
+        }
+        self.assigns(edge.target, &edge.args, out);
+        Some(edge.target)
     }
 
-    /// Try to upgrade a WhileLoop to a ForLoop based on block arguments.
-    fn try_for_loop(
-        &self,
-        header: BlockId,
-        cond: ValueId,
-        cond_negated: bool,
-        body: Shape,
-        loop_body: &HashSet<BlockId>,
-    ) -> Shape {
-        let header_block = &self.func.blocks[header];
-
-        // Need block parameters on the header for a for-loop pattern.
-        if header_block.params.is_empty() {
-            return Shape::WhileLoop {
-                header,
-                cond,
-                cond_negated,
-                body: Box::new(body),
-            };
-        }
-
-        // Find pre-loop Br (predecessor outside the loop).
-        let pre_loop_assigns = self.find_pre_loop_assigns(header, loop_body);
-        // Find back-edge Br (predecessor inside the loop branching to header).
-        let update_assigns = self.find_back_edge_assigns(header, loop_body);
-
-        if let (Some(init_assigns), Some(update_assigns)) = (pre_loop_assigns, update_assigns) {
-            Shape::ForLoop {
-                header,
-                init_assigns,
-                cond,
-                cond_negated,
-                update_assigns,
-                body: Box::new(body),
-            }
+    /// Go to a block that is written elsewhere.
+    fn exit(&mut self, edge: &Edge, next: Option<BlockId>, out: &mut Vec<Shape>) {
+        let target = edge.target;
+        let to = Some(target);
+        let nearest = self
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.kind != FrameKind::Block);
+        let nearest_loop = self
+            .frames
+            .iter()
+            .rev()
+            .find(|f| matches!(f.kind, FrameKind::Loop { .. }));
+        let exit = if to == next {
+            None
+        } else if nearest.is_some_and(|f| f.follow == to) {
+            Some(Shape::Break(None))
+        } else if nearest_loop.is_some_and(|f| f.kind == FrameKind::Loop { header: target }) {
+            Some(Shape::Continue(None))
+        } else if let Some(value) = returned(self.func, target) {
+            // A `return` is as short as the exit would be, and needs no label.
+            let params = &self.func.blocks[target].params;
+            let value = value.map(|v| {
+                let param = params.iter().position(|p| p.value == v);
+                param.map_or(v, |i| edge.args[i])
+            });
+            out.push(Shape::Return(value));
+            return;
         } else {
-            Shape::WhileLoop {
-                header,
-                cond,
-                cond_negated,
-                body: Box::new(body),
-            }
-        }
-    }
-
-    /// Find assignments from the pre-loop branch to the header.
-    fn find_pre_loop_assigns(
-        &self,
-        header: BlockId,
-        loop_body: &HashSet<BlockId>,
-    ) -> Option<Vec<BlockArgAssign>> {
-        let preds = self.cfg.preds.get(&header)?;
-        for &pred in preds {
-            if loop_body.contains(&pred) {
-                continue; // Skip back edges.
-            }
-            if let Terminator::Br { target, args } = self.terminator(pred) {
-                if *target == header {
-                    return Some(self.branch_assigns(header, args));
-                }
-            }
-        }
-        None
-    }
-
-    /// Find assignments from the back-edge branch to the header.
-    fn find_back_edge_assigns(
-        &self,
-        header: BlockId,
-        loop_body: &HashSet<BlockId>,
-    ) -> Option<Vec<BlockArgAssign>> {
-        let preds = self.cfg.preds.get(&header)?;
-        for &pred in preds {
-            if !loop_body.contains(&pred) {
-                continue; // Skip non-loop predecessors.
-            }
-            match self.terminator(pred) {
-                Terminator::Br { target, args } if *target == header && pred != header => {
-                    return Some(self.branch_assigns(header, args));
-                }
-                // BrIf self-loop: header branches back to itself via one arm.
-                Terminator::BrIf {
-                    then_target,
-                    then_args,
-                    else_target,
-                    else_args,
-                    ..
-                } if pred == header => {
-                    if *then_target == header {
-                        return Some(self.branch_assigns(header, then_args));
-                    }
-                    if *else_target == header {
-                        return Some(self.branch_assigns(header, else_args));
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Try to upgrade an IfElse into a LogicalOr or LogicalAnd.
-    ///
-    /// **OR:** `then_assigns == [{phi, cond}]`, `then_body` empty,
-    /// `then_trailing` empty, `else_assigns` empty,
-    /// `else_trailing == [{phi, rhs}]`
-    /// → `LogicalOr { block, cond, phi, rhs_body: else_body, rhs }`
-    ///
-    /// **AND:** `else_assigns == [{phi, cond}]`, `else_body` empty,
-    /// `else_trailing` empty, `then_assigns` empty,
-    /// `then_trailing == [{phi, rhs}]`
-    /// → `LogicalAnd { block, cond, phi, rhs_body: then_body, rhs }`
-    ///
-    /// Also handles **inverted** variants where the short-circuit branch
-    /// assigns `!cond` instead of `cond`:
-    ///
-    /// **Inverted AND:** `then_assigns == [{phi, !cond}]`, `then_body` empty,
-    /// `then_trailing` empty, `else_assigns` empty,
-    /// `else_trailing == [{phi, rhs}]`
-    /// → `LogicalAnd { block, cond: !cond, phi, rhs_body: else_body, rhs }`
-    ///
-    /// **Inverted OR:** `else_assigns == [{phi, !cond}]`, `else_body` empty,
-    /// `else_trailing` empty, `then_assigns` empty,
-    /// `then_trailing == [{phi, rhs}]`
-    /// → `LogicalOr { block, cond: !cond, phi, rhs_body: then_body, rhs }`
-    fn try_logical_op(&self, shape: Shape) -> Shape {
-        let Shape::IfElse {
-            block,
-            cond,
-            ref then_assigns,
-            ref then_body,
-            ref then_trailing_assigns,
-            ref else_assigns,
-            ref else_body,
-            ref else_trailing_assigns,
-        } = shape
-        else {
-            return shape;
+            let frame = self.frames.iter_mut().rev().find(|f| match f.kind {
+                FrameKind::Loop { header } => header == target || f.follow == to,
+                FrameKind::Block => f.follow == to,
+                FrameKind::Switch => false,
+            });
+            let Some(frame) = frame else {
+                self.refuse(format!("internal: nothing leads to {target:?}"));
+                return;
+            };
+            let label = *frame.label.get_or_insert_with(|| {
+                self.labels += 1;
+                Label(self.labels)
+            });
+            Some(if frame.kind == (FrameKind::Loop { header: target }) {
+                Shape::Continue(Some(label))
+            } else {
+                Shape::Break(Some(label))
+            })
         };
-
-        // OR: then directly assigns phi=cond, else computes rhs
-        if then_assigns.len() == 1
-            && then_assigns[0].src == cond
-            && **then_body == Shape::Seq(vec![])
-            && then_trailing_assigns.is_empty()
-            && else_assigns.is_empty()
-            && else_trailing_assigns.len() == 1
-            && else_trailing_assigns[0].dst == then_assigns[0].dst
+        self.reached.insert(target);
+        if self.is_enclosing_loop(target) || !self.placement.loop_follow_args.contains_key(&target)
         {
-            let phi = then_assigns[0].dst;
-            let rhs = else_trailing_assigns[0].src;
-            return Shape::LogicalOr {
-                block,
-                cond,
-                phi,
-                rhs_body: else_body.clone(),
-                rhs,
-            };
+            self.assigns(target, &edge.args, out);
         }
-
-        // AND: else directly assigns phi=cond, then computes rhs
-        if else_assigns.len() == 1
-            && else_assigns[0].src == cond
-            && **else_body == Shape::Seq(vec![])
-            && else_trailing_assigns.is_empty()
-            && then_assigns.is_empty()
-            && then_trailing_assigns.len() == 1
-            && then_trailing_assigns[0].dst == else_assigns[0].dst
-        {
-            let phi = else_assigns[0].dst;
-            let rhs = then_trailing_assigns[0].src;
-            return Shape::LogicalAnd {
-                block,
-                cond,
-                phi,
-                rhs_body: then_body.clone(),
-                rhs,
-            };
-        }
-
-        // Inverted AND: then assigns phi=!cond (always false when cond is
-        // truthy), else computes rhs → phi = !cond && rhs
-        //
-        // This occurs when the ABC compiler emits a separate inverse
-        // comparison (e.g. CmpLt for BrIf + CmpGe for the short-circuit
-        // value) instead of reusing the same value.
-        if then_assigns.len() == 1
-            && is_boolean_inverse(
-                self.func,
-                then_assigns[0].src,
-                cond,
-                &self.not_fids,
-                &self.cmp_inv_fids,
-            )
-            && **then_body == Shape::Seq(vec![])
-            && then_trailing_assigns.is_empty()
-            && else_assigns.is_empty()
-            && else_trailing_assigns.len() == 1
-            && else_trailing_assigns[0].dst == then_assigns[0].dst
-        {
-            let phi = then_assigns[0].dst;
-            let real_cond = then_assigns[0].src;
-            let rhs = else_trailing_assigns[0].src;
-            return Shape::LogicalAnd {
-                block,
-                cond: real_cond,
-                phi,
-                rhs_body: else_body.clone(),
-                rhs,
-            };
-        }
-
-        // Inverted OR: else assigns phi=!cond (always true when cond is
-        // falsy), then computes rhs → phi = !cond || rhs
-        if else_assigns.len() == 1
-            && is_boolean_inverse(
-                self.func,
-                else_assigns[0].src,
-                cond,
-                &self.not_fids,
-                &self.cmp_inv_fids,
-            )
-            && **else_body == Shape::Seq(vec![])
-            && else_trailing_assigns.is_empty()
-            && then_assigns.is_empty()
-            && then_trailing_assigns.len() == 1
-            && then_trailing_assigns[0].dst == else_assigns[0].dst
-        {
-            let phi = else_assigns[0].dst;
-            let real_cond = else_assigns[0].src;
-            let rhs = then_trailing_assigns[0].src;
-            return Shape::LogicalOr {
-                block,
-                cond: real_cond,
-                phi,
-                rhs_body: then_body.clone(),
-                rhs,
-            };
-        }
-
-        shape
+        out.extend(exit);
     }
 
-    /// Check if a block has non-terminator instructions (i.e. actual work
-    /// that must execute, not just a branch).
-    fn block_has_body(&self, block: BlockId) -> bool {
-        !self.func.blocks[block].insts.is_empty()
+    /// Whether the code may come to its end. If in doubt, it may.
+    fn completes(&self, shape: &Shape) -> bool {
+        match shape {
+            Shape::Break(_) | Shape::Continue(_) | Shape::Return(_) => false,
+            Shape::Block(b) => !matches!(self.func.blocks[*b].terminator, Terminator::Return(_)),
+            Shape::Seq(parts) => parts.last().is_none_or(|last| self.completes(last)),
+            Shape::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => self.completes(then_body) || self.completes(else_body),
+            _ => true,
+        }
     }
 
-    /// Build a shape for a loop-exit path: emit the exit target block's
-    /// non-terminator instructions before `break`.
+    /// `if (cond) { then } else { otherwise }`, or the value it computes if that
+    /// is all it does:
     ///
-    /// When a block inside a loop branches to a block outside the loop body,
-    /// the structurizer normally emits just `Shape::Break`. But the exit-target
-    /// block may have non-terminator instructions (function calls, stores, etc.)
-    /// that must execute before the loop exits. This method follows a linear
-    /// chain of blocks from `target`, emitting their instructions before Break.
+    /// - `phi = cond || rhs` for `if (cond) { phi = cond } else { ..; phi = rhs }`
+    /// - `phi = cond && rhs` for `if (cond) { ..; phi = rhs } else { phi = cond }`
     ///
-    /// Safety: The first block's predecessors must all be in the loop body
-    /// (it's exclusively reachable from the break path). Subsequent blocks'
-    /// predecessors must all be in the chain itself — if any predecessor is
-    /// in the loop body but not the chain, it means the block is also the
-    /// post-loop continuation (reachable from the normal loop exit) and must
-    /// not be consumed here.
-    fn loop_exit_shape(&mut self, target: BlockId, loop_body: &HashSet<BlockId>) -> Shape {
-        // Collect a linear chain of blocks starting from target that:
-        // 1. Have non-terminator instructions (worth emitting)
-        // 2. Are exclusively reachable from the break path (see safety above)
-        // 3. End with an unconditional Br (linear chain, not a branch)
-        let mut chain: Vec<BlockId> = Vec::new();
-        let mut chain_set: HashSet<BlockId> = HashSet::new();
-        let mut current = target;
-
-        loop {
-            // Safety: check that this block is exclusively reachable from
-            // our break path and not also from the normal loop exit.
-            if let Some(preds) = self.cfg.preds.get(&current) {
-                let safe = if chain.is_empty() {
-                    // First block: all predecessors must be in the loop body
-                    // AND there must be exactly one such predecessor. If multiple
-                    // loop-body blocks branch here, this block is the canonical
-                    // loop exit (a convergence point for multiple break paths)
-                    // and must not be consumed — structurize_loop will process
-                    // it as the post-loop continuation.
-                    preds.len() == 1 && loop_body.contains(&preds[0])
-                } else {
-                    // Subsequent blocks: all predecessors must be in our chain.
-                    // If any predecessor is in the loop body (but not the chain),
-                    // this block is the post-loop merge point and must not be
-                    // consumed here (structurize_loop will handle it).
-                    preds.iter().all(|p| chain_set.contains(p))
-                };
-                if !safe {
-                    break;
+    /// The arm that is not evaluated may assign the opposite of `cond` instead,
+    /// if that arm runs in the other case. Compilers emit a separate inverse
+    /// comparison for it (`CmpLt` for the branch, `CmpGe` for the value):
+    ///
+    /// - `phi = !cond && rhs` for `if (cond) { phi = !cond } else { ..; phi = rhs }`
+    /// - `phi = !cond || rhs` for `if (cond) { ..; phi = rhs } else { phi = !cond }`
+    fn if_or_logical(&self, cond: ValueId, then_body: Shape, else_body: Shape) -> Shape {
+        for (short, long, short_is_then) in [
+            (&then_body, &else_body, true),
+            (&else_body, &then_body, false),
+        ] {
+            let Shape::Assign(assigns) = short else {
+                continue;
+            };
+            let [BlockArgAssign { dst: phi, src: lhs }] = assigns[..] else {
+                continue;
+            };
+            let or = if lhs == cond {
+                short_is_then
+            } else if is_boolean_inverse(
+                self.func,
+                lhs,
+                cond,
+                &self.known.not,
+                &self.known.cmp_inverse,
+            ) {
+                !short_is_then
+            } else {
+                continue;
+            };
+            let Some((rhs_body, rhs)) = split_result(long, phi) else {
+                continue;
+            };
+            let rhs_body = Box::new(rhs_body);
+            return if or {
+                Shape::LogicalOr {
+                    cond: lhs,
+                    phi,
+                    rhs_body,
+                    rhs,
                 }
-            }
-
-            // Only include blocks that have actual work.
-            if !self.block_has_body(current) {
-                break;
-            }
-
-            // Only follow unconditional branches (linear chain). A block that
-            // ends in a conditional branch starts the code after the loop (the
-            // chain is not that code's only path), so it stays for
-            // `structurize_loop` to continue with.
-            let term = self.terminator(current).clone();
-            if matches!(term, Terminator::BrIf { .. } | Terminator::Switch { .. }) {
-                break;
-            }
-            chain.push(current);
-            chain_set.insert(current);
-            self.emitted.insert(current);
-
-            match term {
-                Terminator::Br { target: next, .. } => {
-                    // If the next block is also outside the loop, continue
-                    // the chain. Otherwise stop here.
-                    if loop_body.contains(&next) {
-                        break;
-                    }
-                    current = next;
+            } else {
+                Shape::LogicalAnd {
+                    cond: lhs,
+                    phi,
+                    rhs_body,
+                    rhs,
                 }
-                _ => break, // BrIf, Return, etc. — stop the chain.
-            }
+            };
         }
-
-        if chain.is_empty() {
-            Shape::Break
-        } else {
-            let mut parts: Vec<Shape> = chain.into_iter().map(Shape::Block).collect();
-            parts.push(Shape::Break);
-            Shape::Seq(parts)
+        Shape::IfElse {
+            cond,
+            then_body: Box::new(then_body),
+            else_body: Box::new(else_body),
         }
     }
+}
 
-    /// Structurize a general loop (while(true) with break/continue).
-    fn structurize_general_loop(&mut self, header: BlockId, loop_body: &HashSet<BlockId>) -> Shape {
-        // The header was already inserted into `emitted` by the initial
-        // `structurize_region` call that detected it as a loop header.
-        // Remove it so `structurize_region` can process the header's
-        // instructions as the first part of the loop body.
-        self.emitted.remove(&header);
-        let body = self.structurize_region(header, None, Some(loop_body));
-        Shape::Loop {
-            header,
-            body: Box::new(body),
+/// If all that `shape` leaves behind is a value for `phi`, the code before and
+/// that value. The value is `phi` itself if a logical operation at the end of
+/// the code gives it.
+fn split_result(shape: &Shape, phi: ValueId) -> Option<(Shape, ValueId)> {
+    let parts = match shape {
+        Shape::Seq(parts) => &parts[..],
+        single => std::slice::from_ref(single),
+    };
+    match parts.split_last()? {
+        (Shape::Assign(assigns), before) => match assigns[..] {
+            [BlockArgAssign { dst, src }] if dst == phi => Some((seq(before.to_vec()), src)),
+            _ => None,
+        },
+        (Shape::LogicalOr { phi: p, .. } | Shape::LogicalAnd { phi: p, .. }, _) if *p == phi => {
+            Some((shape.clone(), phi))
         }
+        _ => None,
     }
 }
 
@@ -1682,43 +1263,53 @@ fn vals_equiv(func: &Function, a: ValueId, b: ValueId) -> bool {
 
 /// Structurize a function's CFG into a `Shape` tree.
 ///
-/// Single-block functions return `Shape::Block(entry)`.
-/// Multi-block functions are analyzed for if/else, loops, etc.
-/// Recursion depth is bounded by `MAX_DEPTH`; the dominator and
-/// post-dominator computations are nearly linear (Lengauer-Tarjan).
-/// Structurize `func` into a `Shape`.
-///
 /// `not_fids`: FuncIds of boolean-not builtins.  When provided, BrIf condition
 /// simplification can detect `not(x)` patterns.  Pass an empty set (or use
 /// [`structurize`]) when module context is not available.
 pub fn structurize_with_not_fids(
-    func: &mut Function,
+    func: &Function,
     not_fids: std::collections::HashSet<crate::ir::func::FuncId>,
 ) -> Result<Shape, CoreError> {
     structurize_with_cmp_inv_fids(func, not_fids, HashMap::new())
 }
 
 pub fn structurize_with_cmp_inv_fids(
-    func: &mut Function,
+    func: &Function,
     not_fids: std::collections::HashSet<crate::ir::func::FuncId>,
     cmp_inv_fids: HashMap<crate::ir::func::FuncId, crate::ir::func::FuncId>,
 ) -> Result<Shape, CoreError> {
-    if func.blocks.len() == 1 {
-        return Ok(Shape::Block(func.entry));
+    let known = KnownFids {
+        not: not_fids,
+        cmp_inverse: cmp_inv_fids,
+    };
+    let placement = Placement::new(func, &known)?;
+    let mut s = Structurizer {
+        func,
+        known: &known,
+        placement: &placement,
+        frames: Vec::new(),
+        labels: 0,
+        depth: 0,
+        written: HashSet::new(),
+        reached: HashSet::new(),
+        error: None,
+    };
+    let mut code = Vec::new();
+    s.region(func.entry, None, &mut code);
+    if s.error.is_none() && s.written.len() != placement.branches.len() {
+        s.refuse(format!(
+            "internal: {} of {} reachable blocks are written",
+            s.written.len(),
+            placement.branches.len()
+        ));
     }
-
-    let entry = func.entry;
-    let mut s = Structurizer::new(func);
-    s.not_fids = not_fids;
-    s.cmp_inv_fids = cmp_inv_fids;
-    let shape = s.structurize_region(entry, None, None);
     match s.error {
         Some(e) => Err(e),
-        None => Ok(shape),
+        None => Ok(seq(code)),
     }
 }
 
-pub fn structurize(func: &mut Function) -> Result<Shape, CoreError> {
+pub fn structurize(func: &Function) -> Result<Shape, CoreError> {
     structurize_with_not_fids(func, std::collections::HashSet::new())
 }
 
@@ -1733,6 +1324,41 @@ mod tests {
     use crate::ir::TypeVarAllocator;
     use crate::ir::{CmpKind, FunctionSig, Type, Visibility};
 
+    /// `shape` and all in it, outer before inner.
+    fn all(shape: &Shape) -> Vec<&Shape> {
+        let inner: Vec<&Shape> = match shape {
+            Shape::Seq(parts) => parts.iter().collect(),
+            Shape::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => vec![then_body, else_body],
+            Shape::WhileLoop { body, .. }
+            | Shape::Loop { body, .. }
+            | Shape::Labeled { body, .. } => vec![body],
+            Shape::LogicalOr { rhs_body, .. } | Shape::LogicalAnd { rhs_body, .. } => {
+                vec![rhs_body]
+            }
+            Shape::Switch {
+                cases,
+                default_body,
+                ..
+            } => cases
+                .iter()
+                .map(|case| &case.body)
+                .chain([&**default_body])
+                .collect(),
+            _ => vec![],
+        };
+        std::iter::once(shape)
+            .chain(inner.into_iter().flat_map(all))
+            .collect()
+    }
+
+    fn assign(dst: ValueId, src: ValueId) -> Shape {
+        Shape::Assign(vec![BlockArgAssign { dst, src }])
+    }
+
     #[test]
     fn test_single_block() {
         let sig = FunctionSig {
@@ -1744,8 +1370,8 @@ mod tests {
         let a = fb.param(0);
         fb.ret(Some(a));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
         assert_eq!(shape, Shape::Block(func.entry));
     }
 
@@ -1769,8 +1395,8 @@ mod tests {
         fb.switch_to_block(b2);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         // Should be Seq([Block(entry), Block(b1), Block(b2)])
         match &shape {
@@ -1812,8 +1438,8 @@ mod tests {
         fb.switch_to_block(merge_block);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         // Should contain an IfElse.
         fn has_if_else(shape: &Shape) -> bool {
@@ -1851,8 +1477,8 @@ mod tests {
         fb.switch_to_block(merge_block);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn has_if_else(shape: &Shape) -> bool {
             match shape {
@@ -1911,8 +1537,8 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn has_while(shape: &Shape) -> bool {
             match shape {
@@ -1963,17 +1589,24 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        fn has_for(shape: &Shape) -> bool {
-            match shape {
-                Shape::ForLoop { .. } => true,
-                Shape::Seq(parts) => parts.iter().any(has_for),
-                _ => false,
-            }
-        }
-        assert!(has_for(&shape), "Expected ForLoop in {shape:?}");
+        // The counter is set before the loop and at the end of its body.
+        let Shape::Seq(parts) = &shape else {
+            panic!("expected Seq, got {shape:?}")
+        };
+        assert!(parts.contains(&assign(v_i, v_init)), "{shape:?}");
+        let Some(Shape::WhileLoop { body: inner, .. }) = parts
+            .iter()
+            .find(|part| matches!(part, Shape::WhileLoop { .. }))
+        else {
+            panic!("expected WhileLoop in {shape:?}")
+        };
+        assert_eq!(
+            **inner,
+            Shape::Seq(vec![Shape::Block(body), assign(v_i, v_next)])
+        );
     }
 
     #[test]
@@ -2010,8 +1643,8 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn has_loop(shape: &Shape) -> bool {
             match shape {
@@ -2066,8 +1699,8 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn has_loop(shape: &Shape) -> bool {
             match shape {
@@ -2115,7 +1748,7 @@ mod tests {
 
         let func = fb.build();
         let cfg = build_cfg(&func);
-        let idom = compute_dominators(&func, &cfg);
+        let idom = compute_dominators_lt(func.entry, &cfg.preds, &cfg.succs);
 
         // Entry dominates everything.
         assert!(dominates(func.entry, a, &idom));
@@ -2169,8 +1802,8 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         // Should produce LogicalOr.
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
@@ -2237,39 +1870,15 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        fn find_if_else(shape: &Shape) -> Option<&Shape> {
-            match shape {
-                s @ Shape::IfElse { .. } => Some(s),
-                Shape::Seq(parts) => parts.iter().find_map(find_if_else),
-                _ => None,
-            }
-        }
-
-        let ie = find_if_else(&shape).expect("Expected IfElse in shape");
-        if let Shape::IfElse {
-            then_trailing_assigns,
-            else_trailing_assigns,
-            ..
-        } = ie
-        {
-            assert!(
-                then_trailing_assigns
-                    .iter()
-                    .any(|a| a.dst == v_phi && a.src == v1),
-                "then_trailing_assigns should contain v_phi=v1, got: {then_trailing_assigns:?}"
-            );
-            assert!(
-                else_trailing_assigns
-                    .iter()
-                    .any(|a| a.dst == v_phi && a.src == v2),
-                "else_trailing_assigns should contain v_phi=v2, got: {else_trailing_assigns:?}"
-            );
-        } else {
-            unreachable!();
-        }
+        let expected = Shape::IfElse {
+            cond,
+            then_body: Box::new(Shape::Seq(vec![Shape::Block(then_mid), assign(v_phi, v1)])),
+            else_body: Box::new(Shape::Seq(vec![Shape::Block(else_mid), assign(v_phi, v2)])),
+        };
+        assert!(all(&shape).contains(&&expected), "{shape:?}");
     }
 
     #[test]
@@ -2310,8 +1919,8 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2370,8 +1979,8 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2436,7 +2045,7 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
+        let func = fb.build();
         // Build cmp_inv_fids from core module so is_boolean_inverse can detect
         // cmp_ge vs cmp_lt as complementary pairs.
         let core_mod = crate::ir::Module::new("__core__".to_string());
@@ -2453,12 +2062,9 @@ mod tests {
             .iter()
             .filter_map(|(a, b)| Some((*reg.get(*a)?, *reg.get(*b)?)))
             .collect();
-        let shape = structurize_with_cmp_inv_fids(
-            &mut func,
-            std::collections::HashSet::new(),
-            cmp_inv_fids,
-        )
-        .unwrap();
+        let shape =
+            structurize_with_cmp_inv_fids(&func, std::collections::HashSet::new(), cmp_inv_fids)
+                .unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2529,7 +2135,7 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
+        let func = fb.build();
         // Build cmp_inv_fids so is_boolean_inverse detects cmp_ge vs cmp_lt.
         let core_mod = crate::ir::Module::new("__core__".to_string());
         let reg = &core_mod.runtime_registry;
@@ -2545,12 +2151,9 @@ mod tests {
             .iter()
             .filter_map(|(a, b)| Some((*reg.get(*a)?, *reg.get(*b)?)))
             .collect();
-        let shape = structurize_with_cmp_inv_fids(
-            &mut func,
-            std::collections::HashSet::new(),
-            cmp_inv_fids,
-        )
-        .unwrap();
+        let shape =
+            structurize_with_cmp_inv_fids(&func, std::collections::HashSet::new(), cmp_inv_fids)
+                .unwrap();
 
         fn find_logical_or(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2621,7 +2224,7 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
+        let func = fb.build();
         // Provide not_fids so structurize can detect `not(v)` patterns in BrIf.
         let core_mod = crate::ir::Module::new("__core__".to_string());
         let not_fids: std::collections::HashSet<crate::ir::func::FuncId> = core_mod
@@ -2630,7 +2233,7 @@ mod tests {
             .filter(|(name, _)| name.starts_with("not_"))
             .map(|(_, &fid)| fid)
             .collect();
-        let shape = structurize_with_not_fids(&mut func, not_fids).unwrap();
+        let shape = structurize_with_not_fids(&func, not_fids).unwrap();
 
         fn find_logical_and(shape: &Shape) -> Option<&Shape> {
             match shape {
@@ -2661,7 +2264,6 @@ mod tests {
         //   exit:      return
         //
         // exit_path has a store that must execute before the loop exits.
-        // Without loop_exit_shape, this would be just `break;`.
         let sig = FunctionSig {
             params: vec![Type::Bool, Type::Bool],
             return_ty: Type::Void,
@@ -2703,41 +2305,12 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        // The exit_path block should appear as Shape::Block(exit_path)
-        // before a Break, not be dropped entirely.
-        fn find_exit_path_block(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Seq(parts) => {
-                    // Look for [Block(exit_path), Break] pattern
-                    for window in parts.windows(2) {
-                        if window[0] == Shape::Block(target) && window[1] == Shape::Break {
-                            return true;
-                        }
-                    }
-                    parts.iter().any(|p| find_exit_path_block(p, target))
-                }
-                Shape::IfElse {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    find_exit_path_block(then_body, target)
-                        || find_exit_path_block(else_body, target)
-                }
-                Shape::WhileLoop { body, .. }
-                | Shape::ForLoop { body, .. }
-                | Shape::Loop { body, .. } => find_exit_path_block(body, target),
-                _ => false,
-            }
-        }
-
-        assert!(
-            find_exit_path_block(&shape, exit_path),
-            "Expected Block(exit_path) before Break in shape, got: {shape:?}"
-        );
+        // The exit_path block comes right before a break.
+        let expected = Shape::Seq(vec![Shape::Block(exit_path), Shape::Break(None)]);
+        assert!(all(&shape).contains(&&expected), "{shape:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -2799,41 +2372,22 @@ mod tests {
         let v_phi = merge_vals[0];
         fb.ret(Some(v_phi));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        // Find the Switch shape and verify trailing assigns are captured.
-        fn find_switch(shape: &Shape) -> Option<&Shape> {
-            match shape {
-                s @ Shape::Switch { .. } => Some(s),
-                Shape::Seq(parts) => parts.iter().find_map(find_switch),
-                _ => None,
-            }
-        }
-
-        let sw = find_switch(&shape).expect("Expected Switch in shape");
-        if let Shape::Switch {
+        let all = all(&shape);
+        let Some(Shape::Switch {
             cases,
-            default_trailing_assigns,
+            default_body,
             ..
-        } = sw
-        {
-            // Each case should have trailing assigns that set v_phi.
-            for (i, case) in cases.iter().enumerate() {
-                assert!(
-                    case.trailing_assigns.iter().any(|a| a.dst == v_phi),
-                    "Case {i} should have trailing assign to v_phi, got: {:?}",
-                    case.trailing_assigns
-                );
-            }
-            // Default should also have trailing assigns.
-            assert!(
-                default_trailing_assigns.iter().any(|a| a.dst == v_phi),
-                "Default should have trailing assign to v_phi, got: {default_trailing_assigns:?}"
-            );
-        } else {
-            unreachable!();
-        }
+        }) = all.iter().find(|s| matches!(s, Shape::Switch { .. }))
+        else {
+            panic!("expected Switch in {shape:?}")
+        };
+        let gives = |block, value| Shape::Seq(vec![Shape::Block(block), assign(v_phi, value)]);
+        assert_eq!(cases[0].body, gives(case0, v1));
+        assert_eq!(cases[1].body, gives(case1, v2));
+        assert_eq!(**default_body, gives(default_blk, v3));
     }
 
     // Regression: 4345260 — loop_exit_shape must not greedily consume blocks
@@ -2849,9 +2403,7 @@ mod tests {
         //   post_loop: <some work>; return
         //
         // Both the normal exit (header→post_loop) and the break exit
-        // (exit_prep→post_loop) converge on post_loop. The loop_exit_shape
-        // must NOT consume post_loop as part of the break chain, since
-        // post_loop is also the normal loop continuation.
+        // (exit_prep→post_loop) converge on post_loop.
         let sig = FunctionSig {
             params: vec![Type::Bool, Type::Bool],
             return_ty: Type::Int(64),
@@ -2889,68 +2441,19 @@ mod tests {
         let result = fb.const_int64(42);
         fb.ret(Some(result));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        // post_loop should appear AFTER the loop as a continuation block,
-        // not consumed inside the loop's break path. Verify post_loop is
-        // in the top-level sequence, not nested inside a Loop body.
-        fn is_block_at_top_level(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Block(b) => *b == target,
-                Shape::Seq(parts) => parts.iter().any(|p| is_block_at_top_level(p, target)),
-                _ => false,
-            }
-        }
-
-        fn is_block_inside_loop(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Loop { body, .. } => contains_block(body, target),
-                Shape::Seq(parts) => parts.iter().any(|p| is_block_inside_loop(p, target)),
-                Shape::WhileLoop { body, .. } | Shape::ForLoop { body, .. } => {
-                    contains_block(body, target)
-                }
-                _ => false,
-            }
-        }
-
-        fn contains_block(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Block(b) => *b == target,
-                Shape::Seq(parts) => parts.iter().any(|p| contains_block(p, target)),
-                Shape::IfElse {
-                    then_body,
-                    else_body,
-                    ..
-                } => contains_block(then_body, target) || contains_block(else_body, target),
-                Shape::WhileLoop { body, .. }
-                | Shape::ForLoop { body, .. }
-                | Shape::Loop { body, .. } => contains_block(body, target),
-                Shape::LogicalOr { rhs_body, .. } | Shape::LogicalAnd { rhs_body, .. } => {
-                    contains_block(rhs_body, target)
-                }
-                Shape::Switch {
-                    cases,
-                    default_body,
-                    ..
-                } => {
-                    cases.iter().any(|c| contains_block(&c.body, target))
-                        || contains_block(default_body, target)
-                }
-                _ => false,
-            }
-        }
-
-        // post_loop should be at the top level (after the loop), not consumed
-        // inside the loop body.
-        assert!(
-            is_block_at_top_level(&shape, post_loop),
-            "post_loop should be at top level, got: {shape:?}"
-        );
-        assert!(
-            !is_block_inside_loop(&shape, post_loop),
-            "post_loop should NOT be consumed inside loop body, got: {shape:?}"
-        );
+        // post_loop is written after the loop, not in its break path.
+        let Shape::Seq(parts) = &shape else {
+            panic!("expected Seq, got {shape:?}")
+        };
+        assert_eq!(parts.last(), Some(&Shape::Block(post_loop)), "{shape:?}");
+        let written = all(&shape)
+            .into_iter()
+            .filter(|s| **s == Shape::Block(post_loop))
+            .count();
+        assert_eq!(written, 1, "{shape:?}");
     }
 
     #[test]
@@ -2965,8 +2468,6 @@ mod tests {
         //                  br_if cond, header(count'), exit    ← self-loop
         //   exit:     ret
         //
-        // Before fix: back_edge_assigns only handled Br, so update_assigns was
-        // empty → counter never decremented → infinite loop in emitted code.
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -2996,27 +2497,17 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        // Must produce a ForLoop (counter-driven) with non-empty update_assigns,
-        // proving the BrIf back-edge args were captured.
-        fn find_for_loop_update(shape: &Shape) -> Option<Vec<BlockArgAssign>> {
-            match shape {
-                Shape::ForLoop { update_assigns, .. } => Some(update_assigns.clone()),
-                Shape::Seq(parts) => parts.iter().find_map(find_for_loop_update),
-                _ => None,
-            }
-        }
-        let update = find_for_loop_update(&shape);
-        assert!(
-            update.is_some(),
-            "expected ForLoop in shape, got: {shape:?}"
-        );
-        assert!(
-            !update.unwrap().is_empty(),
-            "ForLoop update_assigns must be non-empty (counter decrement captured)"
-        );
+        // The body of the loop is the counter decrement.
+        let all = all(&shape);
+        let Some(Shape::WhileLoop { body, .. }) =
+            all.iter().find(|s| matches!(s, Shape::WhileLoop { .. }))
+        else {
+            panic!("expected WhileLoop in {shape:?}")
+        };
+        assert_eq!(**body, assign(count, count_next));
     }
 
     #[test]
@@ -3028,7 +2519,6 @@ mod tests {
         //   then_block: ret None   (explicit return)
         //   else_block: (empty — default Return(None) terminator)
         //
-        // Both blocks must be in the post-dominator exit set.
         let sig = FunctionSig {
             params: vec![Type::Bool],
             return_ty: Type::Void,
@@ -3053,8 +2543,8 @@ mod tests {
         fb.switch_to_block(else_block);
         // Intentionally empty — no ret, no successors.
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
         // Must produce an IfElse — both branches are recognized as exits.
         fn has_if_else(shape: &Shape) -> bool {
@@ -3071,27 +2561,15 @@ mod tests {
     }
 
     #[test]
-    fn test_switch_shared_target_fallthrough_order() {
-        // Regression: when two switch cases share the same target block, the
-        // secondary case (fallthrough label) must come BEFORE the primary case
-        // (which has the body) in the emitted output.
+    fn test_switch_shared_target() {
+        // Two cases with the same target are one case with two values.
         //
         //   entry: switch(val) {
-        //     case "A" → shared_block,  ← primary (first mapping to shared_block)
-        //     case "B" → shared_block,  ← secondary (fallthrough label)
-        //     case "C" → other_block,
-        //     default → default_blk
+        //     case "A" → shared_block, case "B" → shared_block,
+        //     case "C" → other_block, default → default_blk
         //   }
-        //   shared_block: br merge
-        //   other_block:  br merge
-        //   default_blk:  br merge
+        //   shared_block, other_block, default_blk: br merge
         //   merge: return
-        //
-        // Expected switch case order: B (empty, fallthrough), A (body), C (body).
-        // Bug: secondary case was processed first by structurize_region so it
-        // stole the body, and primary became an empty label that fell through
-        // into the next case group (C), producing wrong arrow directions in
-        // ButtonBase::draw.
         use crate::ir::value::Constant;
 
         let sig = FunctionSig {
@@ -3112,7 +2590,6 @@ mod tests {
         let default_blk = fb.create_block();
         let merge = fb.create_block();
 
-        // "A" is primary (first for shared_block), "B" is secondary (same target).
         fb.switch(
             val,
             vec![
@@ -3136,72 +2613,43 @@ mod tests {
         fb.switch_to_block(merge);
         fb.ret(None);
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        fn find_switch(shape: &Shape) -> Option<&Shape> {
-            match shape {
-                s @ Shape::Switch { .. } => Some(s),
-                Shape::Seq(parts) => parts.iter().find_map(find_switch),
-                _ => None,
-            }
-        }
-
-        let sw = find_switch(&shape).expect("Expected Switch in shape");
-        if let Shape::Switch { cases, .. } = sw {
-            // There should be 3 cases: B (fallthrough/empty), A (body), C (body).
-            assert_eq!(cases.len(), 3, "Expected 3 cases, got: {cases:?}");
-
-            // The first case should be "B" (secondary, empty body for fallthrough).
-            assert_eq!(
-                cases[0].value,
-                Constant::String("B".into()),
-                "Case 0 should be secondary 'B' (fallthrough label), got: {:?}",
-                cases[0].value
-            );
-            assert!(
-                matches!(*cases[0].body, Shape::Seq(ref v) if v.is_empty()),
-                "Case 'B' body should be empty (fallthrough), got: {:?}",
-                cases[0].body
-            );
-
-            // The second case should be "A" (primary, has a body).
-            assert_eq!(
-                cases[1].value,
-                Constant::String("A".into()),
-                "Case 1 should be primary 'A' (with body), got: {:?}",
-                cases[1].value
-            );
-            assert!(
-                !matches!(*cases[1].body, Shape::Seq(ref v) if v.is_empty()),
-                "Case 'A' body should be non-empty, got: {:?}",
-                cases[1].body
-            );
-
-            // The third case should be "C" (independent target).
-            assert_eq!(
-                cases[2].value,
-                Constant::String("C".into()),
-                "Case 2 should be 'C', got: {:?}",
-                cases[2].value
-            );
-        } else {
-            unreachable!();
-        }
+        let all = all(&shape);
+        let Some(Shape::Switch { cases, .. }) =
+            all.iter().find(|s| matches!(s, Shape::Switch { .. }))
+        else {
+            panic!("expected Switch in {shape:?}")
+        };
+        let constants = |values: &[&str]| -> Vec<Constant> {
+            values
+                .iter()
+                .map(|v| Constant::String(v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            *cases,
+            vec![
+                SwitchCase {
+                    values: constants(&["A", "B"]),
+                    body: Shape::Block(shared_block),
+                },
+                SwitchCase {
+                    values: constants(&["C"]),
+                    body: Shape::Block(other_block),
+                },
+            ]
+        );
     }
 
-    /// Regression test: general loop where merge-point computation could
-    /// consume the loop exit block, dropping all post-loop code.
+    /// The block that two breaks of a general loop lead to follows the loop.
     ///
     /// CFG:
     ///   entry → header(BrIf → A, B)  [both in loop body]
     ///   A(BrIf → B, exit)            [B in loop, exit outside]
     ///   B(BrIf → header, exit)       [back-edge + exit]
     ///   exit → return
-    ///
-    /// Before fix: structurizer used `exit` as merge of A/B inside the loop,
-    /// consumed it into `emitted`, then structurize_loop couldn't emit
-    /// post-loop code → exit block was lost.
     #[test]
     fn general_loop_exit_not_consumed_by_merge() {
         let sig = FunctionSig {
@@ -3244,53 +2692,21 @@ mod tests {
         fb.switch_to_block(exit);
         fb.ret(Some(param));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        fn contains_loop(shape: &Shape) -> bool {
-            match shape {
-                Shape::Loop { .. } => true,
-                Shape::Seq(parts) => parts.iter().any(contains_loop),
-                _ => false,
-            }
-        }
-
-        // The exit block (which has the return) must appear OUTSIDE the loop,
-        // as a sibling in a Seq. If the structurizer consumed it inside the
-        // loop body, it would only appear as dead code inside the loop.
-        fn has_block_outside_loop(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Block(b) => *b == target,
-                Shape::Seq(parts) => parts.iter().any(|p| has_block_outside_loop(p, target)),
-                Shape::Loop { .. } => false, // don't recurse into loop
-                Shape::IfElse {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    has_block_outside_loop(then_body, target)
-                        || has_block_outside_loop(else_body, target)
-                }
-                _ => false,
-            }
-        }
-
+        let Shape::Seq(parts) = &shape else {
+            panic!("expected Seq, got {shape:?}")
+        };
         assert!(
-            contains_loop(&shape),
-            "Shape should contain a loop: {shape:?}"
+            parts.iter().any(|p| matches!(p, Shape::Loop { .. })),
+            "{shape:?}"
         );
-        assert!(
-            has_block_outside_loop(&shape, exit),
-            "Exit block should appear outside the loop (post-loop code not dropped): {shape:?}"
-        );
+        assert_eq!(parts.last(), Some(&Shape::Block(exit)), "{shape:?}");
     }
 
     /// A loop exit that has instructions and ends in a conditional branch starts
     /// the code after the loop: both of its arms must be emitted after the loop.
-    ///
-    /// Before the fix `loop_exit_shape` consumed such a block as the break path
-    /// (it only meant to follow unconditional branches), marked it emitted, and
-    /// the code after the loop was dropped.
     #[test]
     fn loop_exit_that_branches_keeps_the_code_after_the_loop() {
         let sig = FunctionSig {
@@ -3343,26 +2759,12 @@ mod tests {
         fb.switch_to_block(after_false);
         fb.ret(Some(param));
 
-        let mut func = fb.build();
-        let shape = structurize(&mut func).unwrap();
+        let func = fb.build();
+        let shape = structurize(&func).unwrap();
 
-        fn contains(shape: &Shape, target: BlockId) -> bool {
-            match shape {
-                Shape::Block(b) => *b == target,
-                Shape::Seq(parts) => parts.iter().any(|p| contains(p, target)),
-                Shape::Loop { body, .. } => contains(body, target),
-                Shape::IfElse {
-                    block,
-                    then_body,
-                    else_body,
-                    ..
-                } => *block == target || contains(then_body, target) || contains(else_body, target),
-                _ => false,
-            }
-        }
         for block in [exit, after_true, after_false] {
             assert!(
-                contains(&shape, block),
+                all(&shape).contains(&&Shape::Block(block)),
                 "{block:?} is missing from {shape:?}"
             );
         }

@@ -158,7 +158,12 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> Result<JsStmt, CoreError> {
         }
         Stmt::Break => JsStmt::Break,
         Stmt::Continue => JsStmt::Continue,
-        Stmt::LabeledBreak { depth } => JsStmt::LabeledBreak { depth: *depth },
+        Stmt::Labeled { label, body } => JsStmt::Labeled {
+            label: *label,
+            body: lower_stmts(body, ctx)?,
+        },
+        Stmt::LabeledBreak { label } => JsStmt::LabeledBreak { label: *label },
+        Stmt::LabeledContinue { label } => JsStmt::LabeledContinue { label: *label },
 
         Stmt::Switch {
             value,
@@ -168,7 +173,10 @@ fn lower_stmt(stmt: &Stmt, ctx: &LowerCtx) -> Result<JsStmt, CoreError> {
             value: lower_expr(value, ctx)?,
             cases: cases
                 .iter()
-                .map(|(c, stmts)| Ok((JsExpr::Literal(c.clone()), lower_stmts(stmts, ctx)?)))
+                .map(|(values, stmts)| {
+                    let values = values.iter().cloned().map(JsExpr::Literal).collect();
+                    Ok((values, lower_stmts(stmts, ctx)?))
+                })
                 .collect::<Result<_, CoreError>>()?,
             default_body: lower_stmts(default_body, ctx)?,
         },

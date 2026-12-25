@@ -215,8 +215,7 @@ impl Walk<'_> {
                 self.body(then_body, scope);
                 self.body(else_body, scope);
             }
-            // The header is emitted inside the loop, as are the condition and
-            // the update.
+            // The header is emitted inside the loop, as is the condition.
             LinearStmt::While {
                 header, cond, body, ..
             } => {
@@ -225,22 +224,9 @@ impl Walk<'_> {
                 self.use_at(*cond, inner);
                 self.stmts(body, inner);
             }
-            LinearStmt::For {
-                init,
-                header,
-                cond,
-                update,
-                body,
-                ..
-            } => {
-                self.stmts(init, scope);
-                let inner = self.nested(scope);
-                self.stmts(header, inner);
-                self.use_at(*cond, inner);
-                self.stmts(body, inner);
-                self.stmts(update, inner);
+            LinearStmt::Loop { body, .. } | LinearStmt::Labeled { body, .. } => {
+                self.body(body, scope);
             }
-            LinearStmt::Loop { body } => self.body(body, scope),
             LinearStmt::Return { value } => {
                 if let Some(v) = value {
                     self.use_at(*v, scope);
@@ -286,7 +272,7 @@ impl Walk<'_> {
                 }
                 self.body(default_body, scope);
             }
-            LinearStmt::Break | LinearStmt::Continue | LinearStmt::LabeledBreak { .. } => {}
+            LinearStmt::Break(_) | LinearStmt::Continue(_) => {}
         }
     }
 }
@@ -347,19 +333,7 @@ fn scan_alloc_stores(
                 scan_alloc_stores(func, header, alloc_inits, skip_stores);
                 scan_alloc_stores(func, body, alloc_inits, skip_stores);
             }
-            LinearStmt::For {
-                init,
-                header,
-                update,
-                body,
-                ..
-            } => {
-                scan_alloc_stores(func, init, alloc_inits, skip_stores);
-                scan_alloc_stores(func, header, alloc_inits, skip_stores);
-                scan_alloc_stores(func, update, alloc_inits, skip_stores);
-                scan_alloc_stores(func, body, alloc_inits, skip_stores);
-            }
-            LinearStmt::Loop { body } => {
+            LinearStmt::Loop { body, .. } | LinearStmt::Labeled { body, .. } => {
                 scan_alloc_stores(func, body, alloc_inits, skip_stores);
             }
             LinearStmt::LogicalOr { rhs_body, .. } | LinearStmt::LogicalAnd { rhs_body, .. } => {

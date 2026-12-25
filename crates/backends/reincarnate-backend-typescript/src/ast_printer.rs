@@ -10,6 +10,7 @@ use std::fmt::Write;
 
 use reincarnate_core::entity::PrimaryMap;
 use reincarnate_core::error::CoreError;
+use reincarnate_core::ir::ast::Label;
 use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{CastKind, CmpKind, Constant, MethodKind, Type, TypeId, Visibility};
 
@@ -205,72 +206,93 @@ fn print_int_coerce(cx: &Printer<'_>, inner: &JsExpr, from: &Type, ty: &Type) ->
 // Function / method printing
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if the last statement in a block is a terminal statement
-/// (return, throw, break, continue, or an if/else where both branches terminate).
-/// Used to decide whether a `switch` case needs a trailing `break;`.
+/// Whether nothing after `stmts` is reached from their end: the last one is an
+/// exit, or one that no path comes out of. Used to decide whether a `switch`
+/// case needs a trailing `break;`.
 pub(crate) fn ends_with_terminal(stmts: &[JsStmt]) -> bool {
-    match stmts.last() {
-        Some(JsStmt::Return(_)) | Some(JsStmt::Throw(_)) => true,
-        Some(JsStmt::Break) | Some(JsStmt::Continue) | Some(JsStmt::LabeledBreak { .. }) => true,
-        Some(JsStmt::If {
+    stmts.last().is_some_and(is_terminal)
+}
+
+fn is_terminal(stmt: &JsStmt) -> bool {
+    match stmt {
+        JsStmt::Return(_)
+        | JsStmt::Throw(_)
+        | JsStmt::Break
+        | JsStmt::Continue
+        | JsStmt::LabeledBreak { .. }
+        | JsStmt::LabeledContinue { .. } => true,
+        JsStmt::If {
             then_body,
             else_body,
             ..
-        }) => {
-            !else_body.is_empty() && ends_with_terminal(then_body) && ends_with_terminal(else_body)
-        }
-        // A switch is terminal if it has a default case and every case body (including
-        // default) ends with a terminal.  Without a default, some input value could fall
-        // through without hitting any case, so it is not terminal.
-        //
-        // Empty case bodies (fall-through cases like `case A: case B: return X;`) are
-        // terminal by convention — they produce no code and their fall-through target
-        // will be checked separately.  Only non-empty bodies need to end with a terminal.
-        Some(JsStmt::Switch {
+        } => ends_with_terminal(then_body) && ends_with_terminal(else_body),
+        // Without a default some values skip all cases.
+        JsStmt::Switch {
             cases,
             default_body,
             ..
-        }) => {
-            !default_body.is_empty()
-                && ends_with_terminal(default_body)
-                && cases
-                    .iter()
-                    .all(|(_, body)| body.is_empty() || ends_with_terminal(body))
+        } => cases
+            .iter()
+            .map(|(_, body)| body)
+            .chain([default_body])
+            .all(|body| ends_with_terminal(body) && !has_break(body)),
+        JsStmt::Loop { body }
+        | JsStmt::While {
+            cond: JsExpr::Literal(Constant::Bool(true)),
+            body,
+        } => !has_break(body),
+        JsStmt::Labeled { label, body } => {
+            ends_with_terminal(body) && !has_labeled_break(body, *label)
         }
-        // An infinite loop (`while (true)`) is terminal if its body contains no top-level
-        // `break` — i.e. there is no way to fall through to the code below it.
-        Some(JsStmt::Loop { body }) => !loop_body_has_break(body),
-        _ => false,
+        JsStmt::VarDecl { .. }
+        | JsStmt::Assign { .. }
+        | JsStmt::CompoundAssign { .. }
+        | JsStmt::Expr(_)
+        | JsStmt::While { .. }
+        | JsStmt::For { .. }
+        | JsStmt::ForOf { .. } => false,
     }
 }
 
-/// Returns `true` if `stmts` contain a `break` (or `continue` — but only `break` matters
-/// for fall-through) at the top level of the current loop body.
-/// Does NOT recurse into nested `Loop`/`While`/`For`/`ForOf` — their `break`s only exit
-/// those inner loops.
-fn loop_body_has_break(stmts: &[JsStmt]) -> bool {
-    for stmt in stmts {
-        match stmt {
-            JsStmt::Break | JsStmt::LabeledBreak { .. } => return true,
-            // Recurse into conditionals — a break inside an if exits the *loop*, not the if.
-            JsStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if loop_body_has_break(then_body) || loop_body_has_break(else_body) {
-                    return true;
-                }
-            }
-            // Do NOT recurse into nested loops — their breaks are scoped to those loops.
-            JsStmt::Loop { .. }
-            | JsStmt::While { .. }
-            | JsStmt::For { .. }
-            | JsStmt::ForOf { .. } => {}
-            _ => {}
+/// Whether the loop or `switch` that `stmts` are the body of is left by a
+/// `break` without a label.
+fn has_break(stmts: &[JsStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        JsStmt::Break => true,
+        JsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_break(then_body) || has_break(else_body),
+        JsStmt::Labeled { body, .. } => has_break(body),
+        // A `break` in a nested loop or `switch` leaves only that.
+        _ => false,
+    })
+}
+
+fn has_labeled_break(stmts: &[JsStmt], label: Label) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        JsStmt::LabeledBreak { label: l } => *l == label,
+        JsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_labeled_break(then_body, label) || has_labeled_break(else_body, label),
+        JsStmt::While { body, .. }
+        | JsStmt::Loop { body }
+        | JsStmt::Labeled { body, .. }
+        | JsStmt::For { body, .. }
+        | JsStmt::ForOf { body, .. } => has_labeled_break(body, label),
+        JsStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases.iter().any(|(_, body)| has_labeled_break(body, label))
+                || has_labeled_break(default_body, label)
         }
-    }
-    false
+        _ => false,
+    })
 }
 
 /// Returns `true` if the statement list contains a bare `return;` (no value).
@@ -290,6 +312,7 @@ fn has_bare_return(stmts: &[JsStmt]) -> bool {
             }
             JsStmt::While { body, .. }
             | JsStmt::Loop { body }
+            | JsStmt::Labeled { body, .. }
             | JsStmt::For { body, .. }
             | JsStmt::ForOf { body, .. } => {
                 if has_bare_return(body) {
@@ -486,52 +509,18 @@ fn print_params(
 // Statement printing
 // ---------------------------------------------------------------------------
 
-/// Return true if `stmts` contains a `break` (or labeled break) that exits the
-/// current loop — i.e. a break at the top level of the body or directly inside
-/// an `if`/`else`/`dispatch` block, but NOT inside a nested `while`/`for`/`switch`
-/// (which would break the inner loop, not the outer one).
-fn body_has_reachable_break(stmts: &[JsStmt]) -> bool {
-    for stmt in stmts {
-        match stmt {
-            JsStmt::Break | JsStmt::LabeledBreak { .. } => return true,
-            JsStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if body_has_reachable_break(then_body) || body_has_reachable_break(else_body) {
-                    return true;
-                }
-            }
-            // Nested While/For/Switch introduce a new break scope — breaks inside
-            // them exit the inner loop, not the current one. Don't recurse.
-            _ => {}
-        }
-    }
-    false
-}
-
 fn print_stmts(cx: &Printer<'_>, stmts: &[JsStmt], out: &mut String, indent: &str) {
     for stmt in stmts {
         print_stmt(cx, stmt, out, indent);
-        // Stop after a terminal statement — anything that follows is unreachable
-        // and would trigger TS7027. Throw and Return are always unconditional exits.
-        // A `while(true)` with no reachable break is also an unconditional infinite
-        // loop — TypeScript flags code after it as TS7027.
-        let is_terminal = match stmt {
-            JsStmt::Throw(_) | JsStmt::Return(_) => true,
-            JsStmt::While {
-                cond: JsExpr::Literal(Constant::Bool(true)),
-                body,
-            } => !body_has_reachable_break(body),
-            // `Loop` nodes emit as `while (true) { ... }` — same rule applies.
-            JsStmt::Loop { body } => !body_has_reachable_break(body),
-            _ => false,
-        };
-        if is_terminal {
+        // What follows is unreachable and would trigger TS7027.
+        if is_terminal(stmt) {
             break;
         }
     }
+}
+
+fn print_label(label: Label) -> String {
+    format!("L{}", label.0)
 }
 
 fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
@@ -758,8 +747,29 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
             let _ = writeln!(out, "{indent}continue;");
         }
 
-        JsStmt::LabeledBreak { depth } => {
-            let _ = writeln!(out, "{indent}break L{depth};");
+        JsStmt::Labeled { label, body } => {
+            let label = print_label(*label);
+            if let [stmt @ (JsStmt::While { .. }
+            | JsStmt::Loop { .. }
+            | JsStmt::ForOf { .. }
+            | JsStmt::Switch { .. })] = &body[..]
+            {
+                let mut printed = String::new();
+                print_stmt(cx, stmt, &mut printed, indent);
+                let _ = write!(out, "{indent}{label}: {}", &printed[indent.len()..]);
+            } else {
+                let _ = writeln!(out, "{indent}{label}: {{");
+                print_stmts(cx, body, out, &format!("{indent}  "));
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+
+        JsStmt::LabeledBreak { label } => {
+            let _ = writeln!(out, "{indent}break {};", print_label(*label));
+        }
+
+        JsStmt::LabeledContinue { label } => {
+            let _ = writeln!(out, "{indent}continue {};", print_label(*label));
         }
 
         JsStmt::Switch {
@@ -768,21 +778,19 @@ fn print_stmt(cx: &Printer<'_>, stmt: &JsStmt, out: &mut String, indent: &str) {
             default_body,
         } => {
             let _ = writeln!(out, "{indent}switch ({}) {{", print_expr(cx, value));
-            let case_indent = format!("{indent}  ");
-            for (case_expr, case_stmts) in cases {
-                let _ = writeln!(out, "{indent}  case {}:", print_expr(cx, case_expr));
-                if case_stmts.is_empty() {
-                    // Fall-through: no body, no break.
-                } else {
-                    print_stmts(cx, case_stmts, out, &case_indent);
-                    if !ends_with_terminal(case_stmts) {
-                        let _ = writeln!(out, "{indent}    break;");
-                    }
+            let body_indent = format!("{indent}    ");
+            for (values, body) in cases {
+                for value in values {
+                    let _ = writeln!(out, "{indent}  case {}:", print_expr(cx, value));
+                }
+                print_stmts(cx, body, out, &body_indent);
+                if !ends_with_terminal(body) {
+                    let _ = writeln!(out, "{body_indent}break;");
                 }
             }
             if !default_body.is_empty() {
                 let _ = writeln!(out, "{indent}  default:");
-                print_stmts(cx, default_body, out, &case_indent);
+                print_stmts(cx, default_body, out, &body_indent);
             }
             let _ = writeln!(out, "{indent}}}");
         }

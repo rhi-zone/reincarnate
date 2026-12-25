@@ -88,6 +88,10 @@ pub enum Expr {
     MakeClosure { func: String, captures: Vec<Expr> },
 }
 
+/// The label of a statement, unique in its function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Label(pub u32);
+
 /// A high-level statement.
 #[derive(Debug, Clone)]
 pub enum Stmt {
@@ -135,12 +139,19 @@ pub enum Stmt {
     Break,
     /// Continue.
     Continue,
-    /// Labeled break to an outer loop.
-    LabeledBreak { depth: usize },
-    /// Switch statement: `switch (value) { case X: ...; default: ...; }`
+    /// A block that a `LabeledBreak` with its label leaves. If `body` is one
+    /// loop, the label is that loop's, and a `LabeledContinue` in it starts the
+    /// next iteration. No pass adds statements beside a loop that has a label.
+    Labeled { label: Label, body: Vec<Stmt> },
+    /// Leave the `Labeled` with this label.
+    LabeledBreak { label: Label },
+    /// Start the next iteration of the loop with this label.
+    LabeledContinue { label: Label },
+    /// `switch (value) { case X: case Y: ...; default: ...; }`. After one of
+    /// the bodies the code after the `switch` runs, also if the body is empty.
     Switch {
         value: Expr,
-        cases: Vec<(Constant, Vec<Stmt>)>,
+        cases: Vec<(Vec<Constant>, Vec<Stmt>)>,
         default_body: Vec<Stmt>,
     },
 }

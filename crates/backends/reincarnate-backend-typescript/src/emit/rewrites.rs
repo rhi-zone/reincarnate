@@ -88,7 +88,10 @@ fn rewrite_global_assignments_inner(
                 rewrite_global_assignments_inner(then_body, mutable_globals, &local_decls);
                 rewrite_global_assignments_inner(else_body, mutable_globals, &local_decls);
             }
-            JsStmt::While { body, .. } | JsStmt::Loop { body } | JsStmt::ForOf { body, .. } => {
+            JsStmt::While { body, .. }
+            | JsStmt::Loop { body }
+            | JsStmt::Labeled { body, .. }
+            | JsStmt::ForOf { body, .. } => {
                 rewrite_global_assignments_inner(body, mutable_globals, &local_decls);
             }
             JsStmt::For {
@@ -117,6 +120,7 @@ fn rewrite_global_assignments_inner(
             | JsStmt::Break
             | JsStmt::Continue
             | JsStmt::LabeledBreak { .. }
+            | JsStmt::LabeledContinue { .. }
             | JsStmt::Throw(_) => {}
         }
     }

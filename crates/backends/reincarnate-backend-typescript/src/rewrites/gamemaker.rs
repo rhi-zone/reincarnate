@@ -223,7 +223,7 @@ fn rewrite_stmt(stmt: &mut JsStmt, event_name: Option<&str>) -> Result<(), CoreE
             rewrite_stmts(update, event_name)?;
             rewrite_stmts(body, event_name)?;
         }
-        JsStmt::Loop { body } => {
+        JsStmt::Loop { body } | JsStmt::Labeled { body, .. } => {
             rewrite_stmts(body, event_name)?;
         }
         JsStmt::ForOf { iterable, body, .. } => {
@@ -242,7 +242,10 @@ fn rewrite_stmt(stmt: &mut JsStmt, event_name: Option<&str>) -> Result<(), CoreE
             }
             rewrite_stmts(default_body, event_name)?;
         }
-        JsStmt::Break | JsStmt::Continue | JsStmt::LabeledBreak { .. } => {}
+        JsStmt::Break
+        | JsStmt::Continue
+        | JsStmt::LabeledBreak { .. }
+        | JsStmt::LabeledContinue { .. } => {}
     }
     Ok(())
 }

@@ -555,6 +555,7 @@ impl<'a> Walk<'a> {
                 self.stmts(body);
                 self.does(Effects::exits());
             }
+            Stmt::Labeled { body, .. } => self.stmts(body),
             Stmt::ForOf {
                 binding,
                 iterable,
@@ -573,7 +574,10 @@ impl<'a> Walk<'a> {
                 }
                 self.does(Effects::exits());
             }
-            Stmt::Break | Stmt::Continue | Stmt::LabeledBreak { .. } => {
+            Stmt::Break
+            | Stmt::Continue
+            | Stmt::LabeledBreak { .. }
+            | Stmt::LabeledContinue { .. } => {
                 self.does(Effects::exits());
             }
             Stmt::Switch {

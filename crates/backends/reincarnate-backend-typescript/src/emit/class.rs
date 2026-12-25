@@ -612,7 +612,7 @@ fn ensure_trailing_unreachable(func: &Function, js_func: &mut JsFunction) {
     {
         let all_cases_terminal = cases
             .iter()
-            .all(|(_, body)| body.is_empty() || crate::ast_printer::ends_with_terminal(body));
+            .all(|(_, body)| crate::ast_printer::ends_with_terminal(body));
         if default_body.is_empty() && all_cases_terminal {
             default_body.push(unreachable_throw);
             return;
