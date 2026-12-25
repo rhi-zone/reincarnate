@@ -174,7 +174,59 @@ pub fn cases() -> Vec<Case> {
     ] {
         out.push(text("string_hash_to_newline", &[s(t)]));
     }
+    limits(&mut out);
     out
+}
+
+/// Where the mathematics of C and of JavaScript differ, where that of the x87 unit starts to, and where
+/// a position is outside a string.
+fn limits(out: &mut Vec<Case>) {
+    for x in [-1.0, -0.5, -2.0] {
+        for y in [f64::INFINITY, f64::NEG_INFINITY] {
+            out.push(num("power", &[V::D(x), V::D(y)]));
+        }
+    }
+    for name in ["arctan2", "darctan2"] {
+        for (y, x) in [(1e300, -1e300), (-1e300, 1e300), (-1e300, -1e300)] {
+            out.push(num(name, &[V::D(y), V::D(x)]));
+        }
+    }
+    for exponent in 11..=15 {
+        for name in ["sin", "cos", "tan", "dsin", "dcos", "dtan"] {
+            out.push(num(name, &[V::D(1.5 * 10f64.powi(exponent))]));
+        }
+    }
+    // Where a small result becomes 0.
+    for size in [
+        1.5e-6, 5e-6, 9e-6, 9.99e-6, 1.001e-5, 1.1e-5, 2e-5, 5e-5, 9.9e-5, 1.01e-4, 2e-4, -5e-6,
+        -1.1e-5,
+    ] {
+        for name in ["sin", "tan", "arcsin", "arctan"] {
+            out.push(num(name, &[V::D(size)]));
+        }
+        for name in ["dsin", "dtan"] {
+            out.push(num(name, &[V::D(size * 180.0 / std::f64::consts::PI)]));
+        }
+        for name in ["darcsin", "darctan"] {
+            out.push(num(name, &[V::D(size * std::f64::consts::PI / 180.0)]));
+        }
+        out.push(num("cos", &[V::D(std::f64::consts::FRAC_PI_2 - size)]));
+        out.push(num("arccos", &[V::D(1.0 - size * size / 2.0)]));
+        out.push(num("arctan2", &[V::D(size), V::D(1.0)]));
+        out.push(num(
+            "darctan2",
+            &[V::D(size), V::D(180.0 / std::f64::consts::PI)],
+        ));
+    }
+    // Where a position counted from the end leaves the string.
+    for t in ["hello", "h\u{e9}\u{1f600}lo"] {
+        for i in [-3.0, -4.0, -5.0, -6.0, -7.0, -100.0] {
+            for n in [1.0, 2.0, -1.0, -2.0] {
+                out.push(text("string_delete", &[s(t), V::D(i), V::D(n)]));
+            }
+            out.push(text("string_copy", &[s(t), V::D(i), V::D(2.0)]));
+        }
+    }
 }
 
 fn rounding(out: &mut Vec<Case>) {
