@@ -199,7 +199,8 @@ fn translate_arithmetic_op(
                 // runner.
                 DataType::Int32 => {
                     let zero = fb.const_int(0);
-                    fb.try_call_named("sub_i32", &[zero, a.value], Type::Int(32))
+                    let value = fb.coerce(a.value, Type::Int(32));
+                    fb.try_call_named("sub_i32", &[zero, value], Type::Int(32))
                 }
                 DataType::Variable => return Err(variable_operand_error(inst)),
                 other => {
