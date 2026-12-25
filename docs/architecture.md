@@ -51,6 +51,10 @@ There is no type inference pass in the pipeline. `docs/design/type-inference.md`
 
 `run_once` passes are skipped on fixpoint iterations after the first. Fixpoint iteration is off by default (`PassConfig::fixpoint`, `pipeline/config.rs`).
 
+## Type checker
+
+`check_module` (`crates/reincarnate-core/src/typecheck/`) runs once per module after the last pass, frontend passes included, and `cmd_emit` calls it with or without `--no-emit`. It checks each operation, call, branch edge and return against the types it accepts and determines, and returns `CoreError::IllTyped` with every refusal in the module. It changes nothing. The `CheckedModule` it returns has no other constructor, and `BackendInput::modules` holds only those. An operation whose typing rule is not settled is refused as `Rule::Unestablished`; TODO.md lists them.
+
 ## IR
 
 Source: `crates/reincarnate-core/src/ir/`.

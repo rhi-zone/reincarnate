@@ -178,7 +178,7 @@ pub(super) fn emit_function(
                     "`{func_name}` uses stateful system modules but the runtime config declares no `runtime_type`"
                 ))
             })?;
-        // Runtime types are pre-interned by intern_runtime_types() in emit_module_to_string/dir.
+        // Runtime types are pre-interned by intern_runtime_types() in write_flat/write_dir.
         let rt_ty = find_type_id(module_types, rt_type_name)
             .map(|id| Type::Instance(id, vec![]))
             .ok_or_else(|| {

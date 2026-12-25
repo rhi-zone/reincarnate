@@ -2,12 +2,13 @@
 
 Behavior of the real GameMaker VM runner, measured by running data files built from scratch
 (`crates/formats/datawin/tests/common/gm_probe.rs`, `tests/gm_runner_probes.rs`). A probe is a
-`Form` of typed chunks (a game with one room, no objects, no assets) whose room creation code
+`Form` of typed chunks (a game with one room, no assets, and no objects except in the `instance` cases) whose room creation code
 runs the instructions under test and prints what they leave on the stack with
 `show_debug_message`. No game file is modified; runner executables are copied out of the game
 directories into a work directory.
 
-Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24, the functions on 2026-12-25). Statements marked *inferred* are readings of the
+Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24, the `mixed`, `div`,
+`handle` and `instance` cases and the functions on 2026-12-25). Statements marked *inferred* are readings of the
 observations, not observations. Full per-case output: `docs/gamemaker-runner-probes/results/`
 (tab separated: runner, case id, description, output; `| ` separates the printed value from the
 printed kind).
@@ -171,6 +172,44 @@ cited below.
 | `NaN == NaN` | `cmp.d.d` | all `0` | same |
 | `NaN != NaN` | `cmp.d.d` | `0` | `1` |
 | `inf == inf` | `cmp.d.d` | `0` | `1` |
+
+### A value of a known kind in a Variable (`mixed`, `div` and `handle` rows)
+
+The compiler converts an operand to Variable only when the other operand or the operation needs
+it, so `add.i.v` (an Int32 added to a Variable) is the usual form in a game. "All" means all eight
+runners.
+
+| operand held in a Variable | result |
+|---|---|
+| Int32 or Double | all: the operation on two Reals. `2147483647 + 2` is `2147483649` (`mixed.add.i.v`), without the wraparound of `add.i.i` |
+| Bool | all: the Real 1 or 0. `true + 2` is `3`, `-true` is `-1` |
+| String, with a String | all: `add` concatenates, `cmp` is the comparison of `cmp.s.s` |
+| Int64 | 64-bit integer arithmetic (`arith.add.v.v` of Int64 max and 1 wraps) |
+| the result of `ds_list_create`, `ds_map_create`, `ds_grid_create`, `ds_stack_create`, `ds_queue_create`, `ds_priority_create`, `buffer_create` | bytecode 15, 16: a number (`+ 0.5` works). Bytecode 17: `+ 0.5` stops the runner; `> -1` is true |
+
+- The six comparisons of a Variable with a typed operand agree with the comparison of two typed
+  operands, epsilon included, on every runner.
+- `Div` (GML `/`) is IEEE division for a Double or a Variable operand on every runner, with a zero
+  divisor too: `5.0 / 0.0` is `inf`, `5.0 / -0.0` is `-inf`, `0.0 / 0.0` is `NaN` (the bytecode 15
+  Windows runner prints `1.#J`). `div.i.i` is integer division: `5 / 2` is `2` and `5 / 0` stops
+  the runner.
+- `Rem` with a divisor that truncates to 0 (`0.1`, `false`) and `Mod` by `false` stop every runner.
+- `Shl` and `Shr` of a Variable are 64-bit whatever it holds (`shift.shl.v.v 1i 31i` is
+  `2147483648`, where `shl.i.i` gives `-2147483648`).
+
+### Instances (`instance` rows)
+
+An object without events, in a room. On the bytecode 17 runners the room needs the flags
+`IsGMS2 | IsGMS2_3` (and `IsGM2024_13` for that version): without them the 2023.8 runner takes a
+null pointer fault when it creates an instance.
+
+| case | result, all eight runners |
+|---|---|
+| `instance_create(x, y, obj)` (bytecode 15, 16), `instance_create_depth` (17) | `100001`, a number (`is_real` is 1, `typeof` is `number`) |
+| `instance_create_layer` (17) | `100003`, a number |
+| `with (inst) show_debug_message(x)` with a second instance in the room, compiled as `inst; conv.v.i; pushenv` (15, 16) or `inst; pushi.e -9; pushenv` (17) | the `x` of `inst` only: `-9` before `pushenv` means that the target is the Variable below it |
+| `inst.x += 5` for `x` 37, compiled with the new value on top of the instance and written by `pop.i.v` | `42` |
+| `visible`, `solid`, `persistent`, `depth`, `sprite_index`, `mask_index`, `image_blend`, `object_index`, `id`, `path_index`, `path_endaction`, `timeline_index`, `timeline_running`, `timeline_loop`, `bbox_left`, `image_alpha` of a new instance | a number each. What `visible` or `sprite_index` holds after a Boolean or an asset reference is stored was not probed |
 
 ### `Conv` from String (the `v` rows are `conv.s.v` then `conv.v.<to>`; they agree with the typed rows in every case)
 
@@ -610,5 +649,5 @@ GM_PROBE_DISPLAY=:77 GM_PROBE_WORK=/tmp/gm-probes GM_PROBE_LINUX_RUNNER_DIR=/tmp
 ```
 
 Without `GM_PROBE_DISPLAY` the ignored tests print `SKIPPED` and pass. The disputed cases take
-about 20 minutes per Windows runner and about an hour for the Linux runner (each runtime error
-costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds. `runner_function_cases` takes 1 to 3 minutes per runner and writes `<work>/results/<runner>.functions.tsv`.
+about 20 minutes per Windows runner (`runner_value_cases` about 2, `runner_instance_cases` a few seconds) and about an hour for the Linux runner (each runtime error
+costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.

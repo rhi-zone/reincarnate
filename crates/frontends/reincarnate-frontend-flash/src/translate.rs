@@ -16,7 +16,7 @@ use swf::avm2::types::{AbcFile, MethodBody, MethodFlags, Op};
 use crate::abc::{
     offset_to_index_map, parse_bytecode, resolve_branch_target, resolve_switch_target, LocatedOp,
 };
-use crate::multiname::{pool_string, resolve_class_ref, resolve_type};
+use crate::multiname::{pool_string, resolve_class_ref, resolve_named_type, ProgramClasses};
 use crate::primitives;
 use crate::scope::ScopeStack;
 
@@ -96,7 +96,7 @@ pub fn translate_method_body(
     param_names: &[Option<String>],
     has_self: bool,
     context: MethodContext,
-    program_classes: &HashSet<String>,
+    program_classes: &ProgramClasses,
     type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<Function, String> {
@@ -172,15 +172,15 @@ pub fn translate_method_body(
     // register as `undefined` and does not check reads before writes, so a
     // method that accesses one is refused (see `check_local`).
     // local 0 = this, 1..N = params.
-    let mut locals: Vec<ValueId> = Vec::with_capacity(num_params);
+    let mut locals = Registers::new(&sig.params, &ops);
     fb.switch_to_block(fb.entry_block());
 
     for i in 0..num_params {
-        let slot_ty = fb.fresh_var();
+        let slot_ty = locals.slot_type(&mut fb, i);
         let slot = fb.alloc(slot_ty);
         let param_val = fb.param(i);
         fb.store(slot, param_val);
-        locals.push(slot);
+        locals.slots.push(slot);
     }
 
     // Name parameters from debug info (MethodParam.name).
@@ -243,6 +243,7 @@ pub fn translate_method_body(
 
             current_block_start = op_idx;
             fb.switch_to_block(block);
+            locals.enter_block();
             // Restore stack from block params. A block that no earlier branch
             // reached is entered with an empty stack, and any later branch to
             // it must agree.
@@ -275,7 +276,6 @@ pub fn translate_method_body(
             context,
             &mut this_values,
             program_classes,
-            type_vars,
         )
         .map_err(|e| format!("{func_name}: {e}"))?;
     }
@@ -293,7 +293,7 @@ pub fn translate_method_body(
         let display_idx = if has_self { i } else { i + 1 };
         let name = format!("param{display_idx}");
         fb.name_value(param_val, name.clone());
-        fb.name_value(locals[i], name);
+        fb.name_value(locals.slots[i], name);
     }
 
     Ok(fb.build())
@@ -447,7 +447,7 @@ fn translate_op(
     block_map: &HashMap<usize, BlockId>,
     stack: &mut Vec<ValueId>,
     scope_stack: &mut ScopeStack,
-    locals: &mut [ValueId],
+    locals: &mut Registers,
     block_param_values: &mut HashMap<usize, Vec<ValueId>>,
     named_registers: &mut HashSet<u8>,
     debug_reg_offset: usize,
@@ -455,8 +455,7 @@ fn translate_op(
     num_locals: usize,
     context: MethodContext,
     this_values: &mut ThisValues,
-    program_classes: &HashSet<String>,
-    type_vars: &TypeVarAllocator,
+    program_classes: &ProgramClasses,
 ) -> Result<(), String> {
     let pool = &abc.constant_pool;
     let loc = &ops[op_idx];
@@ -525,8 +524,7 @@ fn translate_op(
             let idx = *index as usize;
             check_local(locals, idx, loc)?;
 
-            let ty = fb.fresh_var();
-            let v = fb.load(locals[idx], ty);
+            let v = locals.load(fb, idx);
             if idx == 0 {
                 this_values.record(v);
             }
@@ -536,7 +534,7 @@ fn translate_op(
             let idx = *index as usize;
             let val = pop1(stack, loc)?;
             check_local(locals, idx, loc)?;
-            fb.store(locals[idx], val);
+            locals.store(fb, idx, val);
         }
         Op::Kill { .. } => {
             return Err(unrepresentable(
@@ -650,43 +648,39 @@ fn translate_op(
             let idx = *index as usize;
             check_local(locals, idx, loc)?;
 
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
+            let val = locals.load(fb, idx);
             let val = fb.coerce(val, Type::Float(64));
             let one = fb.const_float(1.0);
             let inc = fb.add(val, one).map_err(|e| e.to_string())?;
-            fb.store(locals[idx], inc);
+            locals.store(fb, idx, inc);
         }
         Op::IncLocalI { index } => {
             let idx = *index as usize;
             check_local(locals, idx, loc)?;
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
+            let val = locals.load(fb, idx);
             let val = to_int32(fb, val);
             let one = fb.const_int(1);
             let inc = call_named(fb, "add_i32", &[val, one], Type::Int(32))?;
-            fb.store(locals[idx], inc);
+            locals.store(fb, idx, inc);
         }
         Op::DecLocal { index } => {
             let idx = *index as usize;
             check_local(locals, idx, loc)?;
 
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
+            let val = locals.load(fb, idx);
             let val = fb.coerce(val, Type::Float(64));
             let one = fb.const_float(1.0);
             let dec = fb.sub(val, one).map_err(|e| e.to_string())?;
-            fb.store(locals[idx], dec);
+            locals.store(fb, idx, dec);
         }
         Op::DecLocalI { index } => {
             let idx = *index as usize;
             check_local(locals, idx, loc)?;
-            let ty = fb.fresh_var();
-            let val = fb.load(locals[idx], ty);
+            let val = locals.load(fb, idx);
             let val = to_int32(fb, val);
             let one = fb.const_int(1);
             let dec = call_named(fb, "sub_i32", &[val, one], Type::Int(32))?;
-            fb.store(locals[idx], dec);
+            locals.store(fb, idx, dec);
         }
 
         // ====================================================================
@@ -806,7 +800,7 @@ fn translate_op(
         }
         Op::Coerce { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, program_classes, type_vars, loc)?;
+            let ty = typed_operand(pool, index, program_classes, loc)?;
             if !matches!(
                 ty,
                 Type::Int(32) | Type::UInt(32) | Type::Float(64) | Type::Bool
@@ -819,7 +813,7 @@ fn translate_op(
 
         Op::IsType { index } => {
             let a = pop1(stack, loc)?;
-            let ty = typed_operand(pool, index, program_classes, type_vars, loc)?;
+            let ty = typed_operand(pool, index, program_classes, loc)?;
             // The target's check is `typeof x === "number"` for every numeric
             // type, which is `is Number` but not `is int` or `is uint`.
             if !matches!(ty, Type::Float(64) | Type::Bool | Type::String) {
@@ -1422,7 +1416,7 @@ fn translate_op(
                         // AND name the alloc slot so Mem2Reg can transfer
                         // the name to phi values when the param is reassigned.
                         fb.name_value(fb.param(idx), name.clone());
-                        fb.name_value(locals[idx], name);
+                        fb.name_value(locals.slots[idx], name);
                     }
                 }
             }
@@ -1677,6 +1671,81 @@ fn in_entry_block(block_map: &HashMap<usize, BlockId>, op_idx: usize) -> bool {
     block_map.keys().all(|&start| start == 0 || start > op_idx)
 }
 
+/// The parameter registers (register 0 is `this`) and what each holds.
+///
+/// An AVM2 register has no type of its own. On entry a parameter register holds
+/// its argument, whose type is the declared one (avmplus
+/// `Verifier::checkParams` seeds the frame from the signature), and a write
+/// replaces that with whatever is written.
+struct Registers {
+    slots: Vec<ValueId>,
+    param_types: Vec<Type>,
+    written: Vec<bool>,
+    /// The type each written register holds at the current instruction, or
+    /// `None` where more than one block may have written it last.
+    current: Vec<Option<Type>>,
+}
+
+impl Registers {
+    fn new(params: &[Type], ops: &[LocatedOp]) -> Self {
+        Self {
+            slots: Vec::with_capacity(params.len()),
+            param_types: params.to_vec(),
+            written: (0..params.len())
+                .map(|register| writes_register(ops, register))
+                .collect(),
+            current: params.iter().cloned().map(Some).collect(),
+        }
+    }
+
+    /// The type of everything ever stored in the register's slot, which is
+    /// only known for one that keeps its argument.
+    fn slot_type(&self, fb: &mut FunctionBuilder, idx: usize) -> Type {
+        if self.written[idx] {
+            fb.fresh_var()
+        } else {
+            self.param_types[idx].clone()
+        }
+    }
+
+    /// Start a block other than the entry block. (No branch reaches the entry
+    /// block of a method with registers: it would have to pass the arguments.)
+    fn enter_block(&mut self) {
+        for (current, written) in self.current.iter_mut().zip(&self.written) {
+            if *written {
+                *current = None;
+            }
+        }
+    }
+
+    fn load(&self, fb: &mut FunctionBuilder, idx: usize) -> ValueId {
+        let ty = self.current[idx].clone().unwrap_or_else(|| fb.fresh_var());
+        fb.load(self.slots[idx], ty)
+    }
+
+    fn store(&mut self, fb: &mut FunctionBuilder, idx: usize, value: ValueId) {
+        self.current[idx] = Some(fb.value_type(value));
+        fb.store(self.slots[idx], value);
+    }
+}
+
+/// Whether any instruction writes the register.
+fn writes_register(ops: &[LocatedOp], register: usize) -> bool {
+    ops.iter().any(|loc| match &loc.op {
+        Op::SetLocal { index }
+        | Op::IncLocal { index }
+        | Op::IncLocalI { index }
+        | Op::DecLocal { index }
+        | Op::DecLocalI { index }
+        | Op::Kill { index } => *index as usize == register,
+        Op::HasNext2 {
+            object_register,
+            index_register,
+        } => *object_register as usize == register || *index_register as usize == register,
+        _ => false,
+    })
+}
+
 /// The values read from register 0 (`this`), when the method never writes it.
 struct ThisValues {
     stable: bool,
@@ -1685,21 +1754,8 @@ struct ThisValues {
 
 impl ThisValues {
     fn new(has_self: bool, ops: &[LocatedOp]) -> Self {
-        let writes_this = ops.iter().any(|loc| match &loc.op {
-            Op::SetLocal { index }
-            | Op::IncLocal { index }
-            | Op::IncLocalI { index }
-            | Op::DecLocal { index }
-            | Op::DecLocalI { index }
-            | Op::Kill { index } => *index == 0,
-            Op::HasNext2 {
-                object_register,
-                index_register,
-            } => *object_register == 0 || *index_register == 0,
-            _ => false,
-        });
         Self {
-            stable: has_self && !writes_this,
+            stable: has_self && !writes_register(ops, 0),
             values: HashSet::new(),
         }
     }
@@ -1746,23 +1802,18 @@ fn pool_const<T: Copy>(
 /// check that a register is written before it is read, and proving a
 /// write-before-read on every path needs per-path tracking the translation
 /// does not do.
-fn check_local(locals: &[ValueId], idx: usize, loc: &LocatedOp) -> Result<(), String> {
-    if idx < locals.len() {
+fn check_local(locals: &Registers, idx: usize, loc: &LocatedOp) -> Result<(), String> {
+    if idx < locals.slots.len() {
         Ok(())
     } else {
         Err(unrepresentable(
             loc,
             &format!(
                 "register {idx} is not a parameter register ({} including `this`); AVM2 starts it as undefined and reads before writes are not tracked",
-                locals.len()
+                locals.slots.len()
             ),
         ))
     }
-}
-
-/// Whether a type is an untyped placeholder.
-fn is_untyped(ty: &Type) -> bool {
-    matches!(ty, Type::InferVar(_))
 }
 
 /// The target type of a coerce / type-check / cast opcode. The target is
@@ -1771,18 +1822,11 @@ fn is_untyped(ty: &Type) -> bool {
 fn typed_operand(
     pool: &swf::avm2::types::ConstantPool,
     index: &swf::avm2::types::Index<swf::avm2::types::Multiname>,
-    program_classes: &HashSet<String>,
-    type_vars: &TypeVarAllocator,
+    program_classes: &ProgramClasses,
     loc: &LocatedOp,
 ) -> Result<Type, String> {
-    let ty = resolve_type(pool, index, program_classes, type_vars)?;
-    if is_untyped(&ty) {
-        return Err(unrepresentable(
-            loc,
-            "the target type has no IR type (class types are not resolved to TypeIds)",
-        ));
-    }
-    Ok(ty)
+    resolve_named_type(pool, index, program_classes)?
+        .ok_or_else(|| unrepresentable(loc, "the target type `*` or `Object` has no IR type"))
 }
 
 /// Resolve a branch offset to its target op index and IR block.
@@ -1895,7 +1939,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -1942,7 +1986,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -1973,7 +2017,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2007,7 +2051,7 @@ mod tests {
             &[None],
             true,
             context,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2026,6 +2070,54 @@ mod tests {
         let output = format!("{func}");
         assert!(output.contains("store"), "expected store in:\n{output}");
         assert!(output.contains("load"), "expected load in:\n{output}");
+    }
+
+    /// The types the slots are allocated for and the types of the loads, in order.
+    fn slot_and_load_types(func: &Function) -> (Vec<Type>, Vec<Type>) {
+        use reincarnate_core::ir::Op;
+        let (mut slots, mut loads) = (Vec::new(), Vec::new());
+        for &id in func.blocks.values().flat_map(|block| &block.insts) {
+            let inst = &func.insts[id];
+            match &inst.op {
+                Op::Alloc(ty) => slots.push(ty.clone()),
+                Op::Load(_) => loads.push(func.value_types[inst.result.unwrap()].clone()),
+                _ => {}
+            }
+        }
+        (slots, loads)
+    }
+
+    #[test]
+    fn a_register_that_keeps_its_argument_has_the_declared_type() {
+        let nullable = Type::Option(Box::new(Type::String));
+        // getlocal 1, pop, getlocal 0, returnvalue
+        let func = translate_with(
+            vec![0x62, 1, 0x29, 0x62, 0, 0x48],
+            vec![Type::Float(64), nullable.clone()],
+        )
+        .unwrap();
+        let (slots, loads) = slot_and_load_types(&func);
+        assert_eq!(slots, vec![Type::Float(64), nullable.clone()]);
+        assert_eq!(loads, vec![nullable, Type::Float(64)]);
+    }
+
+    #[test]
+    fn a_reassigned_register_holds_the_last_value_written() {
+        // getlocal 0, pop, pushtrue, setlocal 0, getlocal 0, iffalse +0,
+        // getlocal 0, returnvalue
+        let func = translate_with(
+            vec![
+                0x62, 0, 0x29, 0x26, 0x63, 0, 0x62, 0, 0x12, 0, 0, 0, 0x62, 0, 0x48,
+            ],
+            vec![Type::Float(64)],
+        )
+        .unwrap();
+        let (slots, loads) = slot_and_load_types(&func);
+        assert!(matches!(slots[..], [Type::InferVar(_)]), "{slots:?}");
+        // The argument, then the boolean, then (in a block entered by a
+        // branch) whatever the predecessors left.
+        assert_eq!(loads[..2], [Type::Float(64), Type::Bool]);
+        assert!(matches!(loads[2..], [Type::InferVar(_)]), "{loads:?}");
     }
 
     #[test]
@@ -2160,7 +2252,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2207,7 +2299,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2227,7 +2319,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2263,7 +2355,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2300,7 +2392,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2336,7 +2428,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2363,7 +2455,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2411,7 +2503,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2463,7 +2555,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2494,7 +2586,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2614,7 +2706,7 @@ mod tests {
             &[None, None],
             true,
             MethodContext::Instance,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2651,7 +2743,7 @@ mod tests {
             &[None, None],
             true,
             MethodContext::Instance,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2668,7 +2760,7 @@ mod tests {
             &[None, None],
             true,
             MethodContext::Instance,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2698,7 +2790,7 @@ mod tests {
             &[],
             true,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2731,7 +2823,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )
@@ -2897,7 +2989,7 @@ mod tests {
             &[],
             false,
             MethodContext::Static,
-            &HashSet::new(),
+            &ProgramClasses::new(),
             &tv,
             &registry(),
         )

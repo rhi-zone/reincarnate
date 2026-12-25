@@ -6,9 +6,58 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 ## Architecture and cross-cutting design
 
-### Native, strictly validated backend
+### Backends beyond TypeScript
 
-Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill-typed or incomplete code. User's rationale: "the typescript backend is an excuse for claude to be sloppy". Variant, representation of `Type::Value`, memory management and which runtime bodies must exist in IR first are undecided.
+User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started; the build order is undecided.
+- Strictly validated: C# (NativeAOT), Kotlin/Native, Rust with a garbage-collected heap (the user pointed to Ruffle as evidence that Rust can hold these object graphs).
+- LuaJIT on LÖVE: an idea from the user, not evaluated. LÖVE brings its own graphics, audio, input and file layer; Lua checks no types, so the IR type checker would be the only check.
+- Host layer: emitted code and runtimes depend on interfaces for graphics, audio, input and files, never on a library directly (the user suggested dependency inversion). SDL is one candidate implementation for the native backends; which parts it should cover is open.
+
+### The IR type checker refuses what has no established typing rule
+
+`check_module` (`crates/reincarnate-core/src/typecheck/`) runs after the last pass, and a backend accepts only the `CheckedModule` it returns. An operation whose typing rule nothing in the code base settles is refused as `Rule::Unestablished`. Each of these needs a decision about what the IR means before code that uses it can be emitted:
+
+- `Op::GetIndex` / `Op::SetIndex`: what an index outside an array, or a key that is not in a map, gives or does. No indexing passes the checker until this is settled.
+- `Op::MethodCall` and `Op::SystemCall`: both name their target by string and carry no signature.
+- `CastKind::NullableCoerce` that can fail: its comment (`ir/inst.rs`) gives null, `FunctionBuilder::cast` records the target type without null, and the TypeScript backend prints `asType(..)!`.
+- `Constant::Null`: its type is `Option(Value)`, and there is no type for null alone, so every null constant is refused.
+- `Op::Alloc` / `Op::Load` / `Op::Store` left after `mem2reg`, and `CaptureMode::ByRef`: no type for a reference to a cell.
+- `Op::ArrayInit` of no elements or of elements of different types (see "`Op::ArrayInit` element type has no inference rule").
+- `Op::Spread`, `Op::Yield`, `Op::CoroutineCreate`, `Op::CoroutineResume`, and functions with `coroutine` set.
+- `cmp_*` of operands that are not scalars or may be null, `array_contains_arr` of elements that are not scalars, and `Terminator::Switch` on a value that is not of one scalar type.
+- `Op::TypeCheck` that must tell one numeric type from another, or arrays by element type, or that checks for null, an enum, a map, a tuple, a function, a class reference or a coroutine.
+- A rest parameter whose type is not `Array(T)`. The checker reads `Array(T)` as the list the function receives, so each argument is a `T`. The generated signature of the GameMaker `array_concat` (`builtins_generated.rs:412`) instead gives its rest parameter the type of one argument, which is an array; nothing states which reading is the rule.
+- `Type::Instance` with type arguments (see the next section on declared arity).
+- `CastKind::Coerce` between the types that `scalar_coercion_defined` (`typecheck/types.rs`) leaves out, listed next.
+
+### Constant folding and the TypeScript backend convert differently
+
+`fold_cast` (`crates/reincarnate-core/src/transforms/const_fold.rs`) and `ast_printer.rs` do not give the same result for these `Coerce` casts, so the same source expression has two values depending on whether its operand is constant. The type checker refuses such a cast, but does not see one that was folded:
+
+- To `UInt(32)` from a float: `-1` folds to 0; emission (`>>> 0`) gives 2^32 - 1. From a signed integer, `fold_cast` gives 2^64 - 1, which `fold_function` rejects because it is no `UInt(32)`, so that cast stays and is refused.
+- From `UInt(64)` to another integer type: folding takes the low bits, emission holds the operand as a double.
+- To an 8 or 16 bit integer: folding wraps, emission does nothing.
+- To or from `Float(32)`: folding does not round to 32 bits, nor does emission.
+
+Two more differences in folding, not casts:
+- String ordering: folding compares UTF-8 bytes, emission UTF-16 code units. They differ for a character above U+FFFF against one in U+E000 to U+FFFF.
+- `not_bool` and the condition of a `BrIf` fold for constants that are not `Bool`, by JavaScript truthiness (`is_constant_truthy`). This is a language's rule in core, and it hides an ill-typed operand from the type checker by folding it away.
+
+### `emit` does not run the target's type checker
+
+`cmd_emit` (`crates/reincarnate-cli/src/main.rs`) reports success once the files are written; only `check` runs `tsgo` on them.
+
+### The IR type checker does not check dominance
+
+`check_module` checks that an operand is defined somewhere in the function, not that its definition dominates the use. IR that breaks this is emitted.
+
+### Field accesses use qualified names that no type declares
+
+A Flash field access names the field with its namespace (`classes:BaseContent::flags`), and the TypeScript backend drops everything up to the last `::` (`lower.rs:357`, `emit/imports.rs:524`). The type checker looks the name up as written, so an access whose class declares the short name is refused as an unknown field. Which form the IR holds must be settled in the frontend; two fields that differ only in namespace print alike today.
+
+### Flat output emits a runtime function without a body as an empty function
+
+In flat mode `emit_functions` (`crates/backends/reincarnate-backend-typescript/src/emit/class.rs`) prints every function of the module, including the bodiless declarations of the runtime registry, as functions that do nothing.
 
 ### Engine names in `reincarnate-core` (CLAUDE.md Law 2)
 
@@ -53,7 +102,7 @@ The design is not implemented. The old inference engine is being deleted from `c
 
 ### `Type::Instance` type arguments have no declared arity
 
-`Type::Instance(TypeId, Vec<Type>)` carries the type arguments of a generic class (`docs/design/type-inference.md` §3, written `Instance(TypeId, [args])`). No `TypeDecl`, `StructDef` or `ClassDef` declares type parameters, so nothing checks an argument list against an arity, and the TypeScript class emitter prints `class Box` without `<T>` while a use site prints `Box<number>` (a TypeScript error). No frontend produces arguments, so no emitted output is affected today. Where a class declares its parameters, how a method refers to them, and how a generic `parent` is written are undecided (see the type-parameter entry below).
+`Type::Instance(TypeId, Vec<Type>)` carries the type arguments of a generic class (`docs/design/type-inference.md` §3, written `Instance(TypeId, [args])`). No `TypeDecl`, `StructDef` or `ClassDef` declares type parameters, so the type checker refuses every argument list, and the TypeScript class emitter prints `class Box` without `<T>` while a use site prints `Box<number>` (a TypeScript error). No frontend produces arguments, so no emitted output is affected today. Where a class declares its parameters, how a method refers to them, and how a generic `parent` is written are undecided (see the type-parameter entry below).
 
 ### Runtime checks against a generic `Instance`
 
@@ -88,10 +137,6 @@ An agent is deleting them and replacing unhandled cases with hard errors. `cargo
 
 `FunctionBuilder::ushr` coerces each non-`Int(32)` operand with `Cast(Coerce)` to `Int(32)` (ToInt32; same bits as ToUint32). Whether the TypeScript emission of that cast from a `Value`/`InferVar` operand performs ToInt32 has not been checked end to end.
 
-### Block-param `ty` is not walked by `ValidateNoEscapedTypeVars`
-
-`validate_no_escaped_type_vars.rs:7-9` does not walk block-param `ty` fields. The code comment at `validate_no_escaped_type_vars.rs:12` adds that non-entry block-param `ty` is never synced from `value_types`; that was not re-checked.
-
 ### The `literal` preset's pipeline is refused
 
 `pipeline/config.rs:288-295` and `transforms/mod.rs:189-199`: the `literal` preset disables dead-code elimination, which `validate-no-escaped-type-vars` requires, so the preset's pipeline is refused (`TransformPipeline::validate_ordering` returns the `requires` error). The code comment at `pipeline/config.rs:290` calls this a "Known defect".
@@ -110,7 +155,7 @@ Each is the claim of a comment that cites TODO.md; none was re-checked against t
 Deleted by `6ace1554` and neighbors; nothing replaces the responsibility and nothing refuses its absence:
 - Narrowing `Value` to concrete types: no pass does it (`reincarnate-core/src/ir/ty.rs:59-62`).
 - Declaring struct fields seen only through constructor and method `SetField` (`ConstructorStructInfer`, `TypeDecl::inferred`). What declares GameMaker instance fields now is UNVERIFIED.
-- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`). No core check of call-argument types against signatures was found (UNVERIFIED; found by grep only).
+- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`).
 - `Module::external_function_sigs` and `external_type_defs` are still populated by the CLI (`reincarnate-cli/src/main.rs:723-724`, `:2202-2203`) and read by nothing.
 - `transforms/mem2reg.rs:405-411` leaves an alloc unpromoted without an error; the null-sentinel initial value for a load with no reaching store is gone.
 - The emit-time TypeScript-compile casts (`wrap_class_refs_as_any`, `cast_narrowed_syscall_results_for` and others) are gone; whether the output still typechecks is UNVERIFIED.
@@ -186,10 +231,67 @@ Unverified rules that are translated, taken from HTML5 only:
 
 Possibly wrong claim in the refused list above: it lists "`Conv` ... from String/Int64/Variable to the other targets" as refused. `translate/ops.rs:1334-1337` sends a `Conv` to Double or Float from any source to a plain `coerce` with no refusal, and a Float target is refused only for the single-precision operand rule (`translate/mod.rs:517`). So String, Variable and Bool to Double are not refused. Whether translating them is established by a source is not stated anywhere.
 
+### Frontends drop types the source or runtime declares (measured 2026-12-25)
+
+Counted by an agent on the corpora, over functions that translate; leaving out constants and entry params, before the fixes, 2% of GameMaker values had a concrete type, 5% of Harlowe, 15% of SugarCube, none of Flash.
+- Flash, Harlowe and SugarCube: done for what the source or runtime settles. The same count, before and after (the count of translated and of refused functions is unchanged; a refused function is counted up to its first refusal):
+  - Flash: 0% to 57% in functions that translate, 0% to 55% in refused ones. All that is left there is the cell of `alloc` and four `newobject`.
+  - Harlowe: 5% to 93%, and 4% to 88%. What is left is mostly story variables. Most of the gain is DOM nodes that content methods return.
+  - SugarCube: 15% to 30%, and 25% to 36%. What is left is mostly story variables, `setup`, and what is read from or computed with them.
+
+Values still untyped because the IR has no type for them. Each needs a decision in core, not in a frontend:
+- An object with properties not known in advance: a SugarCube object literal and an AS3 `newobject`. `FunctionBuilder::struct_init` always gives its result a type variable, and `TypeDecl::Object` cannot say that it is open.
+- A set (Harlowe datasets), a BigInt (JavaScript arithmetic with no operand known), an AS3 `Object` (every value but `undefined`), an XMLList (AS3 `add`), and the `false` part of a boolean (`a && b` with a boolean `a` and a `b` of another type).
+- The cell `FunctionBuilder::alloc` returns: the slot's type is in the op, and the value's own type is always a type variable.
+- JavaScript's globals and methods as values (`Math`, `x.includes`): only the results of calling them are typed.
+
+Found while typing them:
+- AS3 `add` with a string operand gives a String (avmplus `Verifier.cpp`, `OP_add`), but `add_val` is declared to return `Value`, so its result says nothing.
+- `Type::ClassRef` has no TypeScript type (`types.rs`, `ts_type_with_module`), so a value printed with one is refused at emit. A Flash static method's `this` has that type; whether its translation reaches such a print is UNVERIFIED.
+- SugarCube `$x++` is `Engine.add($x, 1)`, which concatenates when `$x` is a string; JavaScript converts to a number first. `$x++` and `$x--` used as a value also give the old value unconverted (`lower_oxc_update`). A faithful lowering needs `ToNumeric`.
+- SugarCube `a ** b` is `Engine.pow`, which the backend prints as `Math.pow`, and the bitwise operators convert to Int32: both differ from JavaScript for BigInt operands.
+- SugarCube calls lower the arguments before the callee, and compound assignment lowers the right side before it reads the target (`lower_oxc_expr`, `lower_oxc_assign`). JavaScript evaluates in the opposite order, which shows when one side changes what the other reads.
+- SugarCube `a?.b` gives `null` where JavaScript gives `undefined` (`lower_oxc_chain`).
+- Harlowe `and` and `or` raise an error unless both operands are booleans (`twinescript/operations`); the translation passes any value through, and does not evaluate the right operand when the left decides, where Harlowe evaluates both. Harlowe also reads `$a > 1 and 5` as `$a > 1 and $a > 5` when only one side is a comparison (`twinescript/runner`, `elidedComparisonOperator`); the translation does not (`lower_logical`).
+- Harlowe: the space between two macros in `(print: 1) (print: visits)` is not emitted (seen in the output of a small story).
+- Harlowe `(passage:)` is a datamap (`macrolib/datastructures`); the runtime's `current_passage` returns a plain object, so `contains` and datamap `+` fail on it, and its `source` throws. A datamap needs the passage sources and `(metadata:)`, which nothing records.
+
+### `datawin` corpus tests fail on `chronicon` (seen 2026-12-25)
+
+Seven tests in `chronicon_corpus`, `code_corpus`, `linkage_corpus`, `meta_corpus` and `world_corpus` fail on the installed `chronicon` file: it has no `CODE` chunk, has a `UILR` chunk, and is detected as runtime 2024.14.1, none of which the tests expect. SPECULATION: the game was updated to a build compiled with YYC.
+
+### GameMaker values without a known type (2026-12-25)
+
+The frontend gives a value the type its declaration or its operands establish; these stay a type variable:
+- **Instances returned by `instance_create`, `instance_create_layer`, `instance_create_depth`.** Declared `Value` like every instance reference (`rust_type` in `tools/gen-gml-builtins`), so a call gives a type variable. Every probed runner returns a plain number (`instance.create`, `instance.create_layer` in `docs/gamemaker-runner-probes.md`), but `950f5e4a` decided that an instance reference is not typed as a number. Whether these are a number or an instance in the IR belongs to the design of instances: a user decision.
+- **Builtin instance variables whose manual type is a Boolean, an asset, a color, an instance or a constant** (`Declared::Untyped` in `translate/object_fields.rs`: `visible`, `solid`, `persistent`, `sprite_index`, `mask_index`, `image_blend`, `object_index`, `id`, `path_index`, `path_endaction`, `timeline_index`, `timeline_running`, `timeline_loop`). A new instance holds a number in each on every runner (`instance.field.*`). What one holds after a Boolean or, on bytecode 17, an asset reference is stored was not probed.
+- **Handles** (`ds_list_create` and the like) are declared `Int(32)`, but arithmetic on one held in a Variable stays refused: it works on bytecode 15 and 16 and stops the bytecode 17 runners (`handle.*` rows).
+- Closures (`MakeClosure`): the IR states no convention for the type of one.
+- Builtins declared `Value` (`choose`, `array_get`, ...), and builtins declared `Void` whose result the program uses. What the runner returns in the second case was not probed.
+- Extension functions: `extension_stubfunc_real` and `extension_stubfunc_string` are not in the builtin registry, so the stubs that call them are refused.
+
+### GameMaker translation: open points found while typing operands (2026-12-25)
+
+- And, Or and Xor with a Variable operand are translated as 32-bit operations. No runner was probed. The shifts were wrong in the same way (64-bit on the runners) and are refused now.
+- `Neg` of a typed Bool is refused: `mixed.neg.b` reads its result back as a Bool, so the result type of `neg.b` is not established.
+- `max`, `min` and `mean` are folded with `*_f64` calls whatever the type of their arguments, so an argument of unknown type makes ill-typed IR.
+- `static` variables (instance type -16) are refused: the IR has no storage that outlives a call. `InstanceType` had -15 (argument) and -16 (static) swapped (Underanalyzer `IGMInstruction.InstanceType`); fixed.
+- `pushref` of an asset type the frontend has no table for (type tags of 4 and above, whose meaning differs between versions) is refused.
+- `pop.e.v` (the swap form of `pop`) is decoded by datawin with a variable operand (`bytecode/decode.rs`); the frontend refuses it.
+- `exit` or `return` that leaves a `with` body is refused. Seven functions (six in mindwave, `createTextEffect` in deadestate) were accepted before only because their `with` was wrongly inlined on self.
+- Four functions of Dead Estate's `GifReader` (`read@anon@8972`, `readPixels@anon@11749`, `readExtension@anon@15049`, `readApplicationExtension@anon@18691`) are refused because the operand stack has a different depth on two paths into a block. The cause was not looked into. The other stack-depth refusals (1,943 before, over the twelve games) came from the misread `-9` marker, compound writes and `Dup` sizes.
+- `withInstances` (`runtime/gamemaker/ts/gamemaker/runtime.ts`) reads -1 as every instance and -2 as nothing, and does nothing for an instance id, which is what `instance_create` returns on the runners. In GML -1 is self, -2 other and -3 all.
+- A write to an element of an array variable that holds no array yet creates the array in GML; the translation writes to whatever the variable holds. Neither this nor copying a shared array on write in versions before 2.3 is modeled or refused. UNVERIFIED on a runner.
+- Functions defined inside an object event (bytecode 17) get the class of the object as the type of self, though they can be bound to a struct.
+- The object index in an own-variable reference (`self_object_index`, `ancestor_indices`) is taken as self. No source or probe was found for this.
+- An extension function with the same name as a script of the game is shadowed by the script; which one the runner calls is not known.
+- Seven corpus tests of `datawin` fail on the installed Chronicon only: `chronicon_values`, `push_high_nibble_counts`, `reference_chains_resolve_on_corpora`, `code_ids_name_code_entries_on_corpora`, `version_probes_of_this_group`, `agrp_tags_feat_values`, `uilr_values_on_corpora`. The local `data.win` is dated 2026-11-23, after the tests were written (2026-10-18), and is now version 2024.14.1 without a CODE chunk (compiled to native code, probably; not checked). The "no 2024.14 data" corpus gap below may be coverable with it.
+- `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs` is not formatted as `cargo fmt` formats it.
+
 ### GameMaker closures, function references and method values
 
 Found 2026-10-18 during the closure survey (`docs/design/closures.md`); read from the code, not run.
-- Generic `with` closures capture outer locals `CaptureMode::ByValue` (`translate/with_body.rs:325-331`); the comment at `:292-295` says ByRef would be faithful because with-bodies are inline code. Writes to an outer `var` inside the body are therefore lost to the enclosing function.
+- Generic `with` closures capture outer locals `CaptureMode::ByValue` (`translate/with_body.rs:325-331`); the comment at `:292-295` says ByRef would be faithful because with-bodies are inline code. Writes to an outer `var` inside the body are therefore lost to the enclosing function. Since 2026-12-25 this applies to more blocks: a `with` on a value in bytecode 17 is a closure on that value and no longer wrongly inlined on self.
 - RESOLVED (`9e4dd165`): self reads inside a `with` closure resolved to the `_rt` capture. Confirmed by `test_with_body_self_field_read_uses_iteration_target`; the parameter layout is now defined once in `TranslateCtx::{self_param, other_param, argument_param}` (`translate/mod.rs`), and `translate/ops.rs` was touched at three `fb.param(1)` sites.
 - A GMS 2.3 function reference pushed by a plain `Push` (address is a FUNC occurrence in `func_ref_map`) was a float constant of the overwritten operand bits. It is now refused unless it feeds `@@NewGMLObject@@` (`translate/variable_access.rs`, `test_function_reference_push_is_refused_not_a_float`). Source: UndertaleModTool `UndertaleModLib/Models/UndertaleCode.cs` reads a Push Int32 operand as a function reference (FUNC occurrence chain in the low bits) and disassembles it `[function]name`. The correct translation is a function value for that function (zero-capture `make_closure` already exists for constructor references), bound with `self` by `method(...)`; lowering it needs the closure design, so it stays refused. The `@@NewGMLObject@@` path still pushes the garbage float and discards it (`translate/ops.rs`). Underanalyzer was searched via the web and gave no result; nothing about its handling is verified.
 - `CallV` pops the receiver and discards it (`translate/ops.rs:1244-1257`).
@@ -261,7 +363,7 @@ The Steam runtime copied with some Linux games lacks OpenSSL 1.0.0, which their 
 - `BytecodeVersion::is_gms23_plus` was deleted (`4a274c11`). The equivalence "bytecode version 17 or later means GMS 2.3+" is still stated at `lib.rs:66-69`, `translate/mod.rs:82-83`, `translate/ops.rs:829-831` and gates the break signals at `translate/ops.rs:1535-1540`, `:1552-1557`.
 - `GMLObject` initial values (x, y, depth, speed, direction and others) now throw when read before being set (`runtime/gamemaker/ts/object.ts:36`, `:109-155`); only `gravity`, `image_speed`, `image_blend` and `alarm` have defaults. This is a run-time throw, not a translate-time refusal.
 - `datawin`: v13/v14 use a different opcode layout than `bytecode::decode` assumes (`version.rs` `has_new_instruction_format` is used nowhere) and decode wrongly (SPECULATION). (The earlier entries about `Error::UnsupportedVersion` never being constructed and skipped EXTN/SHDR/FONT fields were fixed by the typed-chunk rewrite.)
-- Not refused by any site although the operation is unestablished: Int64 bitwise operations go through the 32-bit `*_i32` builtins (`translate/ops.rs:468-556`, also recorded above for the constant push); bitwise operations on String or Variable operands pass `datatype_to_ir_type` (`translate/mod.rs:509`); `Conv` to Double or Float from String, Variable or Bool is not refused (`translate/ops.rs:1334-1337`); `max`, `min`, `mean` with zero arguments fall through to a registry call (`translate/ops.rs:979-1019`, not verified).
+- Not refused by any site although the operation is unestablished: Int64 bitwise operations go through the 32-bit `*_i32` builtins (`translate/ops.rs:468-556`, also recorded above for the constant push); And, Or and Xor on String or Variable operands pass `datatype_to_ir_type` (`translate/mod.rs:509`); `Conv` to Double or Float from String, Variable or Bool is not refused (`translate/ops.rs:1334-1337`); `max`, `min`, `mean` with zero arguments fall through to a registry call (`translate/ops.rs:979-1019`, not verified).
 
 ## Flash / AVM2
 
@@ -327,7 +429,6 @@ Twine corpus `dol` refuses translation with the error `user script 0: story Java
 - An unknown key in the options map is not rejected; only `hal_audio` is read (`twine/src/lib.rs:322`).
 - The Harlowe temp-variable store (`runtime/twine/ts/harlowe/state.ts:8-9`, `:58-80`) is bypassed: emitted code keeps temps as IR locals (`harlowe/translate.rs:1345-1360`) and temp binds are refused (`:1465`). SPECULATION: the remaining `bind_ref` calls (`:1476`) feed only refused interactive macros.
 - `SugarCube.Engine.add/sub/mul/div/rem/neg` are emitted (`sugarcube/translate.rs:609`, `:692-728`) but are not in the rewrite pass (`crates/backends/reincarnate-backend-typescript/src/rewrites/twine/sugarcube.rs:17-20`) or in `runtime/twine/ts/sugarcube/engine.ts:270-301`. The pre-arc runtime also lacked them; whether a deleted core pass lowered them is UNVERIFIED.
-- The Harlowe `h` parameter is an untyped `InferVar` from `type_vars.fresh_var()` (`harlowe/translate.rs:56-62`); `context_type` was removed from `runtime.harlowe.json` (`1c92a2c9`) and which pass resolves it is UNVERIFIED.
 - Harlowe `($var: args)` dynamic calls assume a `(macro:)` callee (`harlowe/translate.rs:656-672`, `:1449-1455`); `(macro:)` is refused, so such a value cannot be produced. SPECULATION: these calls can then fail only at run time.
 - Runtime: `SugarCubeRuntime.start` reaches `renderPassage`, which always throws (`runtime/twine/ts/sugarcube/navigation.ts:201-212`, `runtime.ts:82`), and `HarloweRuntime.start()` always throws (`harlowe/runtime.ts:37-39`). A run-time throw, not a translate-time refusal.
 - `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus.
@@ -348,7 +449,7 @@ Remaining, none of them lets arbitrary text through as code, each is a design vi
 - UNVERIFIED: how `type_definitions` keys and `function_signatures` names are printed was not checked; they are runtime.json text that may reach type annotations.
 - `ExternalImport` (`add_external_import`) has no caller outside tests, yet the backend emits imports for it.
 - `rewrites/gamemaker.rs` (`GameMaker.Instance.getField` etc., around `:111-117`) recovers a system and a method by splitting a builtin's name at its last `.`; the GameMaker frontend registers runtime functions under dotted names (`lib.rs`, `register_gml_syscall_intrinsics`). CLAUDE.md: "No string manipulation of builtin names. No fake namespacing via `.`".
-- `rewrite_minmax` (`ast_passes/control_flow.rs`) puts the JavaScript names `Math.max`/`Math.min` into the core AST (above). UNVERIFIED: it rewrites `a > b ? a : b` to `Math.max(a, b)`, which differs when an operand is NaN or the operands are `-0` and `+0`.
+- `rewrite_minmax` (`ast_passes/control_flow.rs`) puts the JavaScript names `Math.max`/`Math.min` into the core AST (above). It rewrites `a > b ? a : b` to `Math.max(a, b)` with no operand type check (`match_minmax`, read 2026-12-25), which differs when `a` is NaN (the ternary gives `b`, `Math.max` gives NaN) or the operands are `-0` and `+0`: emitted code is not equivalent to the source.
 - `is_js_ident` in `reincarnate-core/src/ir/linear/mod.rs` decides in core whether a constant-string index becomes a field access: a JavaScript rule in core.
 - `LoweringConfig::intrinsic_calls` is documented as read by the linear emitter and is not (`linear/emit.rs`); the arm that uses it in `emit/imports.rs` has no caller that passes `Some`.
 - The backend names the GameMaker runtime type `GameRuntime` (`emit/mod.rs`, the import of the `_rt` type).

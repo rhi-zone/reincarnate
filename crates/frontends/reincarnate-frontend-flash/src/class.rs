@@ -1,16 +1,16 @@
 //! AVM2 class/instance → IR StructDef + method functions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use reincarnate_core::ir::{
     AbstractMember, ClassDef, Constant, EntryPoint, FieldDef, FuncId, Function, FunctionSig,
-    MethodKind, Module, ModuleBuilder, StaticField, StructDef, Type, TypeId, TypeVarAllocator,
-    Visibility,
+    MethodKind, Module, ModuleBuilder, StaticField, StructDef, Type, TypeVarAllocator, Visibility,
 };
 use swf::avm2::types::{AbcFile, ConstantPool, DefaultValue, Index, MethodFlags, Trait, TraitKind};
 
 use crate::multiname::{
-    pool_string, resolve_class_ref, resolve_multiname_structured, resolve_type, NsKind,
+    pool_string, resolve_class_ref, resolve_multiname_structured, resolve_type, ClassTypes, NsKind,
+    ProgramClasses,
 };
 use crate::primitives;
 use crate::translate::{check_method_flags, translate_method_body, MethodContext};
@@ -34,8 +34,7 @@ pub struct ClassInfo {
 pub fn translate_class(
     abc: &AbcFile,
     class_idx: usize,
-    class_type_ids: &HashMap<String, TypeId>,
-    program_classes: &HashSet<String>,
+    program_classes: &ProgramClasses,
     type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<ClassInfo, String> {
@@ -46,6 +45,9 @@ pub fn translate_class(
     let class_qname = class_name(pool, &instance.name)?;
     let class_short_name = class_qname.name;
     let class_ns = class_qname.namespace;
+    let class_types = program_classes
+        .get(&resolve_class_ref(pool, &instance.name)?)
+        .ok_or_else(|| format!("class `{class_short_name}` has no interned type"))?;
 
     // Resolve superclass name.
     let super_class = if instance.super_name.0 != 0 {
@@ -97,8 +99,7 @@ pub fn translate_class(
         &instance.init_method,
         &format!("{class_short_name}::new"),
         MethodContext::ObjectConstructor,
-        Some(&class_short_name),
-        class_type_ids,
+        &class_types.instance,
         program_classes,
         type_vars,
         registry,
@@ -126,8 +127,7 @@ pub fn translate_class(
                 &method_idx,
                 &func_name,
                 MethodContext::Instance,
-                Some(&class_short_name),
-                class_type_ids,
+                &class_types.instance,
                 program_classes,
                 type_vars,
                 registry,
@@ -176,8 +176,7 @@ pub fn translate_class(
         &class.init_method,
         &format!("{class_short_name}::cinit"),
         MethodContext::Static,
-        None,
-        class_type_ids,
+        &class_types.class,
         program_classes,
         type_vars,
         registry,
@@ -210,8 +209,7 @@ pub fn translate_class(
                 &method_idx,
                 &func_name,
                 MethodContext::Static,
-                None,
-                class_type_ids,
+                &class_types.class,
                 program_classes,
                 type_vars,
                 registry,
@@ -303,7 +301,7 @@ fn check_trait_names(pool: &ConstantPool, traits: &[Trait], side: &str) -> Resul
 fn extract_instance_fields(
     pool: &ConstantPool,
     traits: &[Trait],
-    program_classes: &HashSet<String>,
+    program_classes: &ProgramClasses,
     type_vars: &TypeVarAllocator,
 ) -> Result<StructFieldVec, String> {
     let mut slots = Vec::new();
@@ -337,7 +335,7 @@ fn extract_instance_fields(
 fn extract_fields(
     pool: &ConstantPool,
     traits: &[Trait],
-    program_classes: &HashSet<String>,
+    program_classes: &ProgramClasses,
     type_vars: &TypeVarAllocator,
 ) -> Result<Vec<StaticField>, String> {
     let mut fields = Vec::new();
@@ -392,10 +390,10 @@ fn explicit_default(
 fn class_reference(
     pool: &ConstantPool,
     index: &Index<swf::avm2::types::Multiname>,
-    program_classes: &HashSet<String>,
+    program_classes: &ProgramClasses,
 ) -> Result<String, String> {
     let name = resolve_class_ref(pool, index)?;
-    if name == "Object" || program_classes.contains(&name) {
+    if name == "Object" || program_classes.contains_key(&name) {
         Ok(name)
     } else {
         Err(format!(
@@ -452,17 +450,19 @@ fn trait_visibility(pool: &ConstantPool, trait_: &Trait) -> Result<Visibility, S
 
 /// Translate a method (by its index) into an IR function.
 ///
-/// Register 0 is always the implicit `this` (the class object in a static
-/// context). `class_name` provides the owning class name so `this` can be typed as `Instance(id)`.
+/// Register 0 is always the implicit `this`, of type `this_type`: an instance of
+/// the owning class, or in a static method and the static initializer the class
+/// object. It is never null (avmplus `MethodInfo::_buildMethodSignature` takes the
+/// receiver's type from the traits that declare the method, and
+/// `Verifier::checkParams` marks it not null).
 #[allow(clippy::too_many_arguments)]
 fn translate_class_method(
     abc: &AbcFile,
     method_idx: &Index<swf::avm2::types::Method>,
     func_name: &str,
     context: MethodContext,
-    class_name: Option<&str>,
-    class_type_ids: &HashMap<String, TypeId>,
-    program_classes: &HashSet<String>,
+    this_type: &Type,
+    program_classes: &ProgramClasses,
     type_vars: &TypeVarAllocator,
     registry: &HashMap<String, FuncId>,
 ) -> Result<Option<Function>, String> {
@@ -489,20 +489,7 @@ fn translate_class_method(
     // Build parameter types and extract parameter names.
     let mut param_types = Vec::new();
     let mut param_names: Vec<Option<String>> = Vec::new();
-    let self_ty = match class_name {
-        Some(name) => {
-            let id = class_type_ids.get(name).copied().ok_or_else(|| {
-                format!(
-                    "{func_name}: class `{name}` has no interned TypeId for its `this` parameter"
-                )
-            })?;
-            Type::Instance(id, vec![])
-        }
-        // Static methods and the static initializer: register 0 is the class/global
-        // scope object, which has no declared type.
-        None => type_vars.fresh_var(),
-    };
-    param_types.push(self_ty);
+    param_types.push(this_type.clone());
     param_names.push(None); // `this` — backend handles via self_value
                             // We intentionally ignore HAS_PARAM_NAMES from the ABC method_info.
                             // In this SWF the param_name string indices resolve to unrelated strings
@@ -654,32 +641,30 @@ pub fn defined_classes(abc: &AbcFile) -> Result<Vec<DefinedClass>, String> {
 
 /// Translate all classes and scripts in an ABC file into an IR module.
 ///
-/// `program_classes` holds the classes defined by every ABC file of the SWF;
-/// a reference to any other class is an error.
+/// `defined` maps the qualified name of each class that any ABC file of the SWF
+/// defines to its bare name; a reference to any other class is an error.
 pub fn translate_abc_to_module(
     abc: &AbcFile,
     module_name: &str,
     document_class: Option<&str>,
-    program_classes: &HashSet<String>,
+    defined: &BTreeMap<String, String>,
 ) -> Result<Module, String> {
     let mut mb = ModuleBuilder::new(module_name);
     primitives::register_primitives(&mut mb).map_err(|e| e.to_string())?;
     let registry = mb.runtime_registry().clone();
-    let pool = &abc.constant_pool;
 
-    // Pre-intern TypeIds for all class names so translate_class_method can type `self` params.
-    // Types are interned by short name, so two classes sharing one would be merged.
-    let mut class_type_ids: HashMap<String, TypeId> = HashMap::new();
-    for instance in &abc.instances {
-        let short = class_name(pool, &instance.name)?.name;
-        if class_type_ids.contains_key(&short) {
-            return Err(format!(
-                "more than one class is named `{short}` (types are interned by short name)"
-            ));
-        }
-        let id = mb.intern_type(&short);
-        class_type_ids.insert(short, id);
-    }
+    // Types are interned by bare name, which the caller keeps unique across the
+    // SWF. A class of another ABC file is declared by name only.
+    let program_classes: ProgramClasses = defined
+        .iter()
+        .map(|(qualified, short)| {
+            let types = ClassTypes {
+                instance: Type::Instance(mb.intern_type(short), vec![]),
+                class: mb.intern_type_classref(short),
+            };
+            (qualified.clone(), types)
+        })
+        .collect();
     // `Object` is the root every AS3 class names as its superclass
     // (`class_reference` admits only `Object` or a program class). It is not
     // a class of the program, so it is declared here; `add_class` refuses a
@@ -691,15 +676,8 @@ pub fn translate_abc_to_module(
     // Translate classes
     let mut entry_class_found = false;
     for i in 0..abc.instances.len() {
-        let info = translate_class(
-            abc,
-            i,
-            &class_type_ids,
-            program_classes,
-            mb.type_vars(),
-            &registry,
-        )
-        .map_err(|e| format!("class #{i}: {e}"))?;
+        let info = translate_class(abc, i, &program_classes, mb.type_vars(), &registry)
+            .map_err(|e| format!("class #{i}: {e}"))?;
         if document_class == Some(dotted_name(&info.namespace, &info.name).as_str()) {
             entry_class_found = true;
         }
@@ -752,4 +730,108 @@ pub fn translate_abc_to_module(
     }
 
     Ok(mb.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swf::avm2::types::{Class, Instance, Method, MethodBody, Multiname, Namespace};
+
+    /// An ABC defining class `C` whose constructor, static initializer, static
+    /// method and instance method each consist of `returnvoid`.
+    fn abc_with_class() -> AbcFile {
+        let mut multinames = Vec::new();
+        for name in 2..=5 {
+            multinames.push(Multiname::QName {
+                namespace: Index::new(1),
+                name: Index::new(name),
+            });
+        }
+        let method_trait = |name, method| Trait {
+            name: Index::new(name),
+            kind: TraitKind::Method {
+                disp_id: 0,
+                method: Index::new(method),
+            },
+            metadata: vec![],
+            is_final: false,
+            is_override: false,
+        };
+        AbcFile {
+            major_version: 46,
+            minor_version: 16,
+            constant_pool: ConstantPool {
+                ints: vec![],
+                uints: vec![],
+                doubles: vec![],
+                strings: ["", "C", "Object", "stat", "inst"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .to_vec(),
+                namespaces: vec![Namespace::Package(Index::new(1))],
+                namespace_sets: vec![],
+                multinames,
+            },
+            methods: (0..4)
+                .map(|_| Method {
+                    name: Index::new(0),
+                    params: vec![],
+                    return_type: Index::new(0),
+                    flags: MethodFlags::empty(),
+                    body: None,
+                })
+                .collect(),
+            metadata: vec![],
+            instances: vec![Instance {
+                name: Index::new(1),
+                super_name: Index::new(2),
+                is_sealed: true,
+                is_final: false,
+                is_interface: false,
+                protected_namespace: None,
+                interfaces: vec![],
+                init_method: Index::new(0),
+                traits: vec![method_trait(4, 3)],
+            }],
+            classes: vec![Class {
+                init_method: Index::new(1),
+                traits: vec![method_trait(3, 2)],
+            }],
+            scripts: vec![],
+            method_bodies: (0..4)
+                .map(|method| MethodBody {
+                    method: Index::new(method),
+                    max_stack: 1,
+                    num_locals: 1,
+                    init_scope_depth: 0,
+                    max_scope_depth: 1,
+                    code: vec![0x47],
+                    exceptions: vec![],
+                    traits: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn this_is_an_instance_or_in_a_static_context_the_class() {
+        let abc = abc_with_class();
+        let defined = [("C".to_string(), "C".to_string())].into();
+        let module = translate_abc_to_module(&abc, "test", None, &defined).unwrap();
+        let instance = Type::Instance(module.find_type("C").unwrap(), vec![]);
+        let mut seen = Vec::new();
+        for (id, func) in module.functions.iter().filter(|(_, f)| f.class.is_some()) {
+            let this = &func.sig.params[0];
+            match func.method_kind {
+                MethodKind::Static | MethodKind::StaticInit => {
+                    let Type::ClassRef(class) = this else {
+                        panic!("{this:?}");
+                    };
+                    assert_eq!(module.type_name_opt(*class), Some("C"));
+                }
+                _ => assert_eq!(*this, instance),
+            }
+            seen.push(module.func_name(id).to_string());
+        }
+        assert_eq!(seen, ["C::new", "C::inst", "C::cinit", "C::stat"]);
+    }
 }

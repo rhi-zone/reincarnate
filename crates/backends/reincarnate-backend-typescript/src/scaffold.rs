@@ -13,7 +13,7 @@ use crate::ast_printer::escape_js_string;
 use crate::emit::{build_class_names, class_ts_name, sanitize_ident};
 
 /// Write all scaffold files into `output_dir`.
-pub fn emit_scaffold(
+pub(crate) fn emit_scaffold(
     modules: &[Module],
     output_dir: &Path,
     runtime_config: Option<&RuntimeConfig>,

@@ -1,10 +1,12 @@
 use super::*;
 use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::{
-    ClassDef, CmpKind, EnumDef, EnumVariant, FieldDef, FunctionSig, Global, Import, MethodKind,
-    StructDef, Type, Visibility,
+    CaptureMode, ClassDef, CmpKind, EnumDef, EnumVariant, FieldDef, FunctionSig, Global, Import,
+    MethodKind, StructDef, Type, Visibility,
 };
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
+use reincarnate_core::typecheck::{check_module, Rule};
+use std::collections::HashSet;
 use std::fs;
 
 use super::imports::relative_import_path;
@@ -16,7 +18,7 @@ fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
     serde_json::from_str(
         r#"{
             "system_modules": {},
-            "function_modules": [{"path": "test", "names": ["use_val"]}],
+            "function_modules": [{"path": "test", "names": ["use_val", "use_bool", "use_int64", "use_float", "use_string", "use_array", "use_point"]}],
             "scaffold": {}
         }"#,
     )
@@ -26,13 +28,60 @@ fn flash_runtime_config() -> reincarnate_core::project::RuntimeConfig {
 fn build_and_emit(build: impl FnOnce(&mut ModuleBuilder)) -> String {
     let mut mb = ModuleBuilder::new("test");
     build(&mut mb);
+    emit(mb.build()).unwrap()
+}
+
+/// Check `module` and emit it as one file.
+fn emit(module: Module) -> Result<String, CoreError> {
     emit_module_to_string(
-        &mut mb.build(),
+        check_module(module)?,
         &LoweringConfig::default(),
         Some(&flash_runtime_config()),
         &DebugConfig::none(),
     )
-    .unwrap()
+}
+
+/// Emit a module that the type checker refuses, for exactly `rules`.
+///
+/// For the lowering of operations that no checked module contains, because
+/// their typing rule is not established or their operands are dynamic. A test
+/// that uses this fails when the checker starts to accept its module, and then
+/// has to go through [`emit`].
+#[track_caller]
+fn emit_refused(mut module: Module, rules: &[Rule]) -> Result<String, CoreError> {
+    let refused: HashSet<Rule> = match check_module(module.clone()) {
+        Err(CoreError::IllTyped { refusals, .. }) => refusals.iter().map(|r| r.rule).collect(),
+        Err(e) => panic!("wrong refusal: {e}"),
+        Ok(_) => HashSet::new(),
+    };
+    assert_eq!(refused, rules.iter().copied().collect::<HashSet<_>>());
+    write_flat(
+        &mut module,
+        &LoweringConfig::default(),
+        Some(&flash_runtime_config()),
+        &DebugConfig::none(),
+    )
+}
+
+#[track_caller]
+fn build_and_emit_refused(rules: &[Rule], build: impl FnOnce(&mut ModuleBuilder)) -> String {
+    let mut mb = ModuleBuilder::new("test");
+    build(&mut mb);
+    emit_refused(mb.build(), rules).unwrap()
+}
+
+/// Register the runtime function `name`, which takes `params` and returns
+/// nothing. `flash_runtime_config` says where the `use_*` ones come from.
+fn register_sink(mb: &mut ModuleBuilder, name: &'static str, params: Vec<Type>) {
+    mb.register_runtime(
+        name,
+        FunctionSig {
+            params,
+            return_ty: Type::Void,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -228,15 +277,10 @@ fn no_runtime_import_without_system_calls() {
 #[test]
 fn constants_all_types() {
     let out = build_and_emit(|mb| {
-        mb.register_runtime(
-            "use_val",
-            FunctionSig {
-                params: vec![reincarnate_core::ir::Type::Value],
-                return_ty: Type::Void,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        register_sink(mb, "use_bool", vec![Type::Bool]);
+        register_sink(mb, "use_int64", vec![Type::Int(64)]);
+        register_sink(mb, "use_float", vec![Type::Float(64)]);
+        register_sink(mb, "use_string", vec![Type::String]);
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -250,23 +294,20 @@ fn constants_all_types() {
         );
         fb.set_registry(mb.runtime_registry().clone());
         // Each constant is passed to a call so it actually appears in output.
-        let a = fb.const_null();
-        fb.try_call_named("use_val", &[a], Type::Void).unwrap();
         let b = fb.const_bool(true);
-        fb.try_call_named("use_val", &[b], Type::Void).unwrap();
+        fb.try_call_named("use_bool", &[b], Type::Void).unwrap();
         let c = fb.const_bool(false);
-        fb.try_call_named("use_val", &[c], Type::Void).unwrap();
+        fb.try_call_named("use_bool", &[c], Type::Void).unwrap();
         let d = fb.const_int64(42);
-        fb.try_call_named("use_val", &[d], Type::Void).unwrap();
+        fb.try_call_named("use_int64", &[d], Type::Void).unwrap();
         let e = fb.const_float(3.125);
-        fb.try_call_named("use_val", &[e], Type::Void).unwrap();
+        fb.try_call_named("use_float", &[e], Type::Void).unwrap();
         let f = fb.const_string("hello \"world\"\nnewline");
-        fb.try_call_named("use_val", &[f], Type::Void).unwrap();
+        fb.try_call_named("use_string", &[f], Type::Void).unwrap();
         fb.ret(None);
         mb.add_function(fb.build()).unwrap();
     });
 
-    assert!(out.contains("null"), "Should contain null:\n{out}");
     assert!(out.contains("true"), "Should contain true:\n{out}");
     assert!(out.contains("false"), "Should contain false:\n{out}");
     assert!(out.contains("42"), "Should contain 42:\n{out}");
@@ -278,18 +319,50 @@ fn constants_all_types() {
     );
 }
 
+/// The type of a null constant is `Option(Value)`, so no checked module
+/// contains one.
+#[test]
+fn null_constant() {
+    let out = build_and_emit_refused(&[Rule::DynamicValue], |mb| {
+        register_sink(
+            mb,
+            "use_float",
+            vec![Type::Option(Box::new(Type::Float(64)))],
+        );
+        let mut fb = FunctionBuilder::new(
+            "f",
+            FunctionSig::default(),
+            Visibility::Public,
+            &TypeVarAllocator::new(),
+        );
+        fb.set_registry(mb.runtime_registry().clone());
+        let a = fb.const_null();
+        fb.try_call_named("use_float", &[a], Type::Void).unwrap();
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+    });
+    assert!(out.contains("use_float(null)"), "{out}");
+}
+
 #[test]
 fn array_and_struct_init() {
     let out = build_and_emit(|mb| {
-        mb.register_runtime(
-            "use_val",
-            FunctionSig {
-                params: vec![reincarnate_core::ir::Type::Value],
-                return_ty: Type::Void,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let field = |name: &str| FieldDef {
+            name: name.into(),
+            ty: Type::Float(64),
+            default: None,
+        };
+        let point = mb
+            .add_struct(StructDef {
+                name: "Point".into(),
+                namespace: Vec::new(),
+                fields: vec![field("x"), field("y")],
+                visibility: Visibility::Public,
+            })
+            .unwrap();
+        let point = Type::Instance(point, vec![]);
+        register_sink(mb, "use_array", vec![Type::Array(Box::new(Type::Int(64)))]);
+        register_sink(mb, "use_point", vec![point.clone()]);
         let sig = FunctionSig {
             params: vec![],
             return_ty: Type::Void,
@@ -302,15 +375,18 @@ fn array_and_struct_init() {
         let a = fb.const_int64(1);
         let b = fb.const_int64(2);
         let arr = fb.array_init(&[a, b], Type::Int(64));
-        fb.try_call_named("use_val", &[arr], Type::Void).unwrap();
+        fb.try_call_named("use_array", &[arr], Type::Void).unwrap();
 
         let x = fb.const_float(10.0);
         let y = fb.const_float(20.0);
         let obj = fb.struct_init("Point", vec![("x".into(), x), ("y".into(), y)]);
-        fb.try_call_named("use_val", &[obj], Type::Void).unwrap();
+        fb.try_call_named("use_point", &[obj], Type::Void).unwrap();
 
         fb.ret(None);
-        mb.add_function(fb.build()).unwrap();
+        let mut func = fb.build();
+        // The builder leaves the type to inference.
+        func.value_types[obj] = point;
+        mb.add_function(func).unwrap();
     });
 
     // Constants are inlined into the aggregate expressions.
@@ -352,14 +428,8 @@ fn mem2reg_plus_emit_eliminates_alloc_store_load() {
     let module = mb.build();
 
     // Run mem2reg IR pass, then emit.
-    let mut result = Mem2Reg.apply(module, None).unwrap();
-    let out = emit_module_to_string(
-        &mut result.module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let result = Mem2Reg.apply(module, None).unwrap();
+    let out = emit(result.module).unwrap();
 
     // The alloc/store/load should be eliminated; return refers to the
     // original parameter directly.
@@ -395,12 +465,30 @@ fn sanitize_ident_escapes_reserved_words() {
     assert_eq!(sanitize_ident("foo").unwrap(), "foo");
 }
 
+/// Declare the class `Content` with the field `name` of type `Int(32)`.
+fn class_with_field(mb: &mut ModuleBuilder, name: &str) -> Type {
+    let type_id = mb
+        .add_struct(StructDef {
+            name: "Content".into(),
+            namespace: Vec::new(),
+            fields: vec![FieldDef {
+                name: name.into(),
+                ty: Type::Int(32),
+                default: None,
+            }],
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+    Type::Instance(type_id, vec![])
+}
+
 #[test]
 fn bracket_notation_for_non_ident_fields() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::UnknownReference], |mb| {
+        let content = class_with_field(mb, "Loader");
         let sig = FunctionSig {
-            params: vec![Type::Value],
-            return_ty: Type::Value,
+            params: vec![content],
+            return_ty: Type::Int(32),
             ..Default::default()
         };
         let mut fb = FunctionBuilder::new(
@@ -411,7 +499,7 @@ fn bracket_notation_for_non_ident_fields() {
         );
         let obj = fb.param(0);
         // Qualified field → short name extraction.
-        let result = fb.get_field(obj, "flash.display::Loader", Type::Value);
+        let result = fb.get_field(obj, "flash.display::Loader", Type::Int(32));
         fb.ret(Some(result));
         mb.add_function(fb.build()).unwrap();
     });
@@ -594,9 +682,9 @@ fn emit_class_with_methods() {
         })
         .unwrap();
 
-    // Constructor: (this: unknown) -> void
+    // Constructor: (this: Fighter) -> void
     let ctor_sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id_fighter, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -614,9 +702,9 @@ fn emit_class_with_methods() {
     fb.ret(None);
     let ctor_id = mb.add_function(fb.build()).unwrap();
 
-    // Instance method: (this: unknown, amount: i32) -> void
+    // Instance method: (this: Fighter, amount: i32) -> void
     let method_sig = FunctionSig {
-        params: vec![Type::Value, Type::Int(32)],
+        params: vec![Type::Instance(type_id_fighter, vec![]), Type::Int(32)],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -636,11 +724,11 @@ fn emit_class_with_methods() {
     fb.ret(None);
     let method_id = mb.add_function(fb.build()).unwrap();
 
-    // Static method: (self: unknown, amount: i32) -> i32
+    // Static method: (self: Fighter, amount: i32) -> i32
     // AVM2 register 0 is always reserved, so static methods include
     // a self/scope param that the emitter skips.
     let static_sig = FunctionSig {
-        params: vec![Type::Value, Type::Int(32)],
+        params: vec![Type::Instance(type_id_fighter, vec![]), Type::Int(32)],
         return_ty: Type::Int(32),
         ..Default::default()
     };
@@ -660,9 +748,9 @@ fn emit_class_with_methods() {
     fb.ret(Some(p));
     let static_id = mb.add_function(fb.build()).unwrap();
 
-    // Getter: (this: unknown) -> i32
+    // Getter: (this: Fighter) -> i32
     let getter_sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id_fighter, vec![])],
         return_ty: Type::Int(32),
         ..Default::default()
     };
@@ -698,14 +786,7 @@ fn emit_class_with_methods() {
     })
     .unwrap();
 
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let out = emit(mb.build()).unwrap();
 
     // Class declaration — `extends Object` is suppressed (redundant in JS).
     assert!(
@@ -754,7 +835,7 @@ fn emit_class_and_free_functions() {
         .unwrap();
 
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id_foo, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -793,14 +874,7 @@ fn emit_class_and_free_functions() {
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
 
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let out = emit(mb.build()).unwrap();
 
     assert!(
         out.contains("export class Foo {"),
@@ -868,7 +942,7 @@ fn emit_nested_class_directory() {
         .unwrap();
 
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id_swamp, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -901,9 +975,8 @@ fn emit_nested_class_directory() {
     })
     .unwrap();
 
-    let mut module = mb.build();
-    emit_module_to_dir(
-        &mut module,
+    emit_module(
+        check_module(mb.build()).unwrap(),
         dir.path(),
         &LoweringConfig::default(),
         Some(&flash_runtime_config()),
@@ -939,7 +1012,7 @@ fn emit_class_extending(
         })
         .unwrap();
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -967,9 +1040,8 @@ fn emit_class_extending(
         zero_initialized: false,
     })
     .unwrap();
-    let mut module = mb.build();
-    emit_module_to_dir(
-        &mut module,
+    emit_module(
+        check_module(mb.build()).unwrap(),
         dir.path(),
         &LoweringConfig::default(),
         Some(runtime_config),
@@ -1026,14 +1098,14 @@ fn emit_intra_module_imports() {
         })
         .unwrap();
 
-    let sig = FunctionSig {
-        params: vec![Type::Value],
+    let sig = |this| FunctionSig {
+        params: vec![Type::Instance(this, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
     let mut fb = FunctionBuilder::new(
         "Monster::new",
-        sig.clone(),
+        sig(type_id_monster),
         Visibility::Public,
         &TypeVarAllocator::new(),
     );
@@ -1047,7 +1119,7 @@ fn emit_intra_module_imports() {
 
     let mut fb = FunctionBuilder::new(
         "Swamp::new",
-        sig,
+        sig(type_id_swamp),
         Visibility::Public,
         &TypeVarAllocator::new(),
     );
@@ -1089,9 +1161,8 @@ fn emit_intra_module_imports() {
     })
     .unwrap();
 
-    let mut module = mb.build();
-    emit_module_to_dir(
-        &mut module,
+    emit_module(
+        check_module(mb.build()).unwrap(),
         dir.path(),
         &LoweringConfig::default(),
         Some(&flash_runtime_config()),
@@ -1111,10 +1182,10 @@ fn emit_intra_module_imports() {
 
 #[test]
 fn qualified_call_emits_method_dispatch() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
-            return_ty: Type::Value,
+            params: vec![Type::String],
+            return_ty: Type::String,
             ..Default::default()
         };
         let mut fb =
@@ -1123,7 +1194,7 @@ fn qualified_call_emits_method_dispatch() {
         let arg1 = fb.const_string("text");
         let arg2 = fb.const_bool(true);
         // Method call: receiver.outputText("text", true)
-        let result = fb.call_method(receiver, "outputText", &[arg1, arg2], Type::Value);
+        let result = fb.call_method(receiver, "outputText", &[arg1, arg2], Type::String);
         fb.ret(Some(result));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1140,16 +1211,17 @@ fn qualified_call_emits_method_dispatch() {
 
 #[test]
 fn qualified_get_field_emits_short_name() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::UnknownReference], |mb| {
+        let content = class_with_field(mb, "flags");
         let sig = FunctionSig {
-            params: vec![Type::Value],
-            return_ty: Type::Value,
+            params: vec![content],
+            return_ty: Type::Int(32),
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
         let obj = fb.param(0);
-        let result = fb.get_field(obj, "classes:BaseContent::flags", Type::Value);
+        let result = fb.get_field(obj, "classes:BaseContent::flags", Type::Int(32));
         fb.ret(Some(result));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1166,9 +1238,10 @@ fn qualified_get_field_emits_short_name() {
 
 #[test]
 fn qualified_set_field_emits_short_name() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::UnknownReference], |mb| {
+        let content = class_with_field(mb, "flags");
         let sig = FunctionSig {
-            params: vec![Type::Value, Type::Int(32)],
+            params: vec![content, Type::Int(32)],
             return_ty: Type::Void,
             ..Default::default()
         };
@@ -1194,7 +1267,7 @@ fn qualified_set_field_emits_short_name() {
 #[test]
 fn call_method_emits_receiver_dot_method() {
     // MethodCall with explicit receiver → receiver.method(args).
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let sig = FunctionSig {
             params: vec![Type::Int(64), Type::Int(64)],
             return_ty: Type::Int(64),
@@ -1218,9 +1291,9 @@ fn call_method_emits_receiver_dot_method() {
 #[test]
 fn unqualified_callproperty_emits_receiver_dot_method() {
     // MethodCall pattern: call_method(player, "isNaga", []) → player.isNaga()
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::String],
             return_ty: Type::Bool,
             ..Default::default()
         };
@@ -1264,9 +1337,9 @@ fn cast_elided_when_source_type_matches() {
 #[test]
 fn cast_inlined_uses_as_t() {
     // Single-use cast (inlined into return) → needs "as T" wrapper.
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Union(vec![Type::Bool, Type::String])],
             return_ty: Type::Bool,
             ..Default::default()
         };
@@ -1288,18 +1361,21 @@ fn cast_inlined_uses_as_t() {
 fn cast_binding_uses_type_annotation() {
     // Multi-use cast (assigned to variable) → type annotation instead of "as T".
     // Both uses must survive DCE to prevent single-use const folding.
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
+        register_sink(mb, "use_bool", vec![Type::Bool]);
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Union(vec![Type::Bool, Type::String])],
             return_ty: Type::Bool,
             ..Default::default()
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.set_registry(mb.runtime_registry().clone());
         let x = fb.param(0);
         let casted = fb.cast(x, Type::Bool);
         // Use the cast result in a non-dead side-effecting call to keep both uses alive.
-        fb.call_method(x, "log", &[casted], Type::Void);
+        fb.try_call_named("use_bool", &[casted], Type::Void)
+            .unwrap();
         fb.ret(Some(casted));
         mb.add_function(fb.build()).unwrap();
     });
@@ -1318,6 +1394,7 @@ fn cast_binding_uses_type_annotation() {
 fn if_else_empty_else_suppressed() {
     // if (cond) { body } else {} → if (cond) { body }
     let out = build_and_emit(|mb| {
+        register_sink(mb, "use_val", vec![]);
         let sig = FunctionSig {
             params: vec![Type::Bool],
             return_ty: Type::Void,
@@ -1325,6 +1402,7 @@ fn if_else_empty_else_suppressed() {
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.set_registry(mb.runtime_registry().clone());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1335,7 +1413,7 @@ fn if_else_empty_else_suppressed() {
 
         // then: has a call
         fb.switch_to_block(then_block);
-        fb.call_method(cond, "clear", &[], Type::Void);
+        fb.try_call_named("use_val", &[], Type::Void).unwrap();
         fb.br(merge, &[]).unwrap();
 
         // else: empty — just branches to merge
@@ -1359,6 +1437,7 @@ fn if_else_empty_else_suppressed() {
 fn if_else_empty_then_flips_condition() {
     // if (cond) {} else { body } → if (!cond) { body }
     let out = build_and_emit(|mb| {
+        register_sink(mb, "use_val", vec![]);
         let sig = FunctionSig {
             params: vec![Type::Bool],
             return_ty: Type::Void,
@@ -1366,6 +1445,7 @@ fn if_else_empty_then_flips_condition() {
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.set_registry(mb.runtime_registry().clone());
         let cond = fb.param(0);
 
         let then_block = fb.create_block();
@@ -1380,7 +1460,7 @@ fn if_else_empty_then_flips_condition() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.call_method(cond, "clear", &[], Type::Void);
+        fb.try_call_named("use_val", &[], Type::Void).unwrap();
         fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
@@ -1441,6 +1521,7 @@ fn if_else_both_empty_omits_entire_if() {
 fn if_else_flip_unwraps_not_instead_of_double_negating() {
     // BrIf on Not(cond) with empty then → should emit if (cond), not if (!(!cond))
     let out = build_and_emit(|mb| {
+        register_sink(mb, "use_val", vec![]);
         let sig = FunctionSig {
             params: vec![Type::Bool],
             return_ty: Type::Void,
@@ -1465,7 +1546,7 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.call_method(cond, "clear", &[], Type::Void);
+        fb.try_call_named("use_val", &[], Type::Void).unwrap();
         fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
@@ -1485,6 +1566,7 @@ fn if_else_flip_unwraps_not_instead_of_double_negating() {
 fn if_else_empty_then_flips_cmp_operator() {
     // BrIf(Cmp(Ge, a, b), then=empty, else=body) → if (a < b) { body }
     let out = build_and_emit(|mb| {
+        register_sink(mb, "use_val", vec![]);
         let sig = FunctionSig {
             params: vec![Type::Int(64), Type::Int(64)],
             return_ty: Type::Void,
@@ -1492,6 +1574,7 @@ fn if_else_empty_then_flips_cmp_operator() {
         };
         let mut fb =
             FunctionBuilder::new("test_fn", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.set_registry(mb.runtime_registry().clone());
         let a = fb.param(0);
         let b = fb.param(1);
         let cmp = fb.cmp(CmpKind::Ge, a, b);
@@ -1508,7 +1591,7 @@ fn if_else_empty_then_flips_cmp_operator() {
 
         // else: has a call
         fb.switch_to_block(else_block);
-        fb.call_method(a, "clear", &[], Type::Void);
+        fb.try_call_named("use_val", &[], Type::Void).unwrap();
         fb.br(merge, &[]).unwrap();
 
         fb.switch_to_block(merge);
@@ -1539,7 +1622,7 @@ fn emit_interface_class() {
 
     // Interface constructor (will be skipped).
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id_ieventlistener, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -1568,14 +1651,7 @@ fn emit_interface_class() {
     })
     .unwrap();
 
-    let mut module = mb.build();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let out = emit(mb.build()).unwrap();
 
     assert!(
         out.contains("export abstract class IEventListener {"),
@@ -1592,7 +1668,10 @@ fn type_check_struct_uses_is_type() {
     let out = build_and_emit(|mb| {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Union(vec![
+                Type::Instance(monster_id, vec![]),
+                Type::String,
+            ])],
             return_ty: Type::Bool,
             ..Default::default()
         };
@@ -1616,10 +1695,13 @@ fn type_check_struct_uses_is_type() {
 
 #[test]
 fn cast_struct_uses_as_type() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Union(vec![
+                Type::Instance(monster_id, vec![]),
+                Type::String,
+            ])],
             return_ty: Type::Instance(monster_id, vec![]),
             ..Default::default()
         };
@@ -1645,7 +1727,7 @@ fn cast_struct_uses_as_type() {
 fn coerce_int_emits_inline_bitor() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Float(64)],
             return_ty: Type::Int(32),
             ..Default::default()
         };
@@ -1667,7 +1749,7 @@ fn coerce_int_emits_inline_bitor() {
 fn coerce_float_emits_number_call() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Bool],
             return_ty: Type::Float(64),
             ..Default::default()
         };
@@ -1687,9 +1769,9 @@ fn coerce_float_emits_number_call() {
 
 #[test]
 fn coerce_uint_emits_inline_ushr() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Float(64)],
             return_ty: Type::UInt(32),
             ..Default::default()
         };
@@ -1711,7 +1793,7 @@ fn coerce_uint_emits_inline_ushr() {
 fn coerce_string_emits_string_call() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Int(32)],
             return_ty: Type::String,
             ..Default::default()
         };
@@ -1733,7 +1815,7 @@ fn coerce_string_emits_string_call() {
 fn coerce_bool_emits_boolean_call() {
     let out = build_and_emit(|mb| {
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Float(64)],
             return_ty: Type::Bool,
             ..Default::default()
         };
@@ -1753,10 +1835,13 @@ fn coerce_bool_emits_boolean_call() {
 
 #[test]
 fn coerce_struct_emits_ts_assertion() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let monster_id = mb.intern_type("Monster");
         let sig = FunctionSig {
-            params: vec![Type::Value],
+            params: vec![Type::Union(vec![
+                Type::Instance(monster_id, vec![]),
+                Type::String,
+            ])],
             return_ty: Type::Instance(monster_id, vec![]),
             ..Default::default()
         };
@@ -1843,7 +1928,7 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
         .unwrap();
     }
     let sig = FunctionSig {
-        params: vec![Type::Value],
+        params: vec![Type::Instance(type_id, vec![])],
         return_ty: Type::Void,
         ..Default::default()
     };
@@ -1878,14 +1963,8 @@ fn construct_super_module(super_class: Option<&str>) -> Module {
 #[test]
 fn construct_super_of_object_is_dropped() {
     for super_class in [None, Some("Object")] {
-        let mut module = construct_super_module(super_class);
-        let out = emit_module_to_string(
-            &mut module,
-            &LoweringConfig::default(),
-            Some(&flash_runtime_config()),
-            &DebugConfig::none(),
-        )
-        .unwrap();
+        let module = construct_super_module(super_class);
+        let out = emit_refused(module, &[Rule::Unestablished]).unwrap();
         assert!(
             !out.contains("constructSuper") && !out.contains("super("),
             "constructSuper of Object should leave no call:\n{out}"
@@ -1895,23 +1974,16 @@ fn construct_super_of_object_is_dropped() {
 
 #[test]
 fn construct_super_with_a_superclass_is_an_error() {
-    let mut module = construct_super_module(Some("Parent"));
-    let err = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap_err();
+    let module = construct_super_module(Some("Parent"));
+    let err = emit_refused(module, &[Rule::Unestablished]).unwrap_err();
     assert!(
         err.to_string().contains("constructSuper"),
         "unexpected error: {err}"
     );
 }
 
-/// Emit a one-function module whose only parameter has type `ty`.
-fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error::CoreError> {
-    let mut mb = ModuleBuilder::new("test");
+/// A one-function module whose only parameter has type `ty`.
+fn module_with_param(mut mb: ModuleBuilder, ty: Type) -> Module {
     let sig = FunctionSig {
         params: vec![ty],
         return_ty: Type::Void,
@@ -1920,36 +1992,24 @@ fn emit_function_with_param(ty: Type) -> Result<String, reincarnate_core::error:
     let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
-    emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
+    mb.build()
 }
 
 #[test]
 fn unprintable_types_are_errors() {
-    let err = emit_function_with_param(TypeVarAllocator::new().fresh_var()).unwrap_err();
+    let module = module_with_param(
+        ModuleBuilder::new("test"),
+        TypeVarAllocator::new().fresh_var(),
+    );
+    let err = emit_refused(module, &[Rule::UnresolvedType]).unwrap_err();
     assert!(
         err.to_string().contains("InferVar"),
         "unexpected error: {err}"
     );
 
-    let mut mb = ModuleBuilder::new("scratch");
-    let class_ref = mb
-        .module_mut()
-        .types
-        .push(reincarnate_core::ir::module::TypeDecl::Object {
-            name: Some("C".into()),
-            namespace: Vec::new(),
-            visibility: Visibility::Public,
-            parent: None,
-            fields: Vec::new(),
-            methods: Vec::new(),
-            class_ref: None,
-        });
-    let err = emit_function_with_param(Type::ClassRef(class_ref)).unwrap_err();
+    let mut mb = ModuleBuilder::new("test");
+    let class = mb.intern_type("C");
+    let err = emit(module_with_param(mb, Type::ClassRef(class))).unwrap_err();
     assert!(
         err.to_string().contains("ClassRef"),
         "unexpected error: {err}"
@@ -1968,13 +2028,7 @@ fn unresolved_flash_system_calls_are_errors() {
     fb.system_call("renderer", "clear", &[], Type::Void);
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
-    let err = emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap_err();
+    let err = emit_refused(mb.build(), &[Rule::Unestablished]).unwrap_err();
     assert!(
         err.to_string().contains("unresolved Flash system call"),
         "unexpected error: {err}"
@@ -2004,12 +2058,7 @@ fn emit_calling(callee: &str) -> Result<String, CoreError> {
     fb.try_call_named(callee, &[], Type::Void).unwrap();
     fb.ret(None);
     mb.add_function(fb.build()).unwrap();
-    emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
+    emit(mb.build())
 }
 
 #[test]
@@ -2037,27 +2086,49 @@ fn natively_lowered_builtins_are_exactly_the_lowering_arms() {
     assert!(!crate::lower::is_native_builtin("string_digits_rt"));
 }
 
-#[test]
-fn closure_reference_is_refused() {
+/// `outer` returns the closure `inner`, which the module declares only if
+/// `declared`.
+fn closure_module(declared: bool) -> Module {
     let mut mb = ModuleBuilder::new("test");
-    let mut fb = FunctionBuilder::new(
-        "outer",
-        FunctionSig::default(),
-        Visibility::Public,
-        &TypeVarAllocator::new(),
-    );
+    if declared {
+        let mut fb = FunctionBuilder::new(
+            "inner",
+            FunctionSig::default(),
+            Visibility::Private,
+            &TypeVarAllocator::new(),
+        );
+        fb.set_method_kind(MethodKind::Closure);
+        fb.add_capture_params(vec![("n".into(), Type::Int(64), CaptureMode::ByValue)]);
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+    }
+    let inner = Type::Function(Box::default());
+    let sig = FunctionSig {
+        return_ty: inner.clone(),
+        ..Default::default()
+    };
+    let mut fb = FunctionBuilder::new("outer", sig, Visibility::Public, &TypeVarAllocator::new());
     let c = fb.const_int64(1);
-    let f = fb.make_closure("inner", &[c], Type::Value);
+    let f = fb.make_closure("inner", &[c], inner);
     fb.ret(Some(f));
     mb.add_function(fb.build()).unwrap();
-    let err = emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap_err()
-    .to_string();
+    mb.build()
+}
+
+#[test]
+fn closure_function_is_refused() {
+    let err = emit(closure_module(true)).unwrap_err().to_string();
+    assert!(
+        err.contains("1 closure function(s) (inner)"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn closure_reference_is_refused() {
+    let err = emit_refused(closure_module(false), &[Rule::UnknownReference])
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("closure `inner`"), "unexpected error: {err}");
 }
 
@@ -2081,12 +2152,7 @@ fn emit_with_globals(names: &[&str]) -> Result<String, CoreError> {
     for n in names {
         mb.add_global(global(n));
     }
-    emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
+    emit(mb.build())
 }
 
 #[test]
@@ -2138,14 +2204,7 @@ fn distinct_struct_fields_with_one_identifier_are_refused() {
         visibility: Visibility::Public,
     })
     .unwrap();
-    let err = emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap_err()
-    .to_string();
+    let err = emit(mb.build()).unwrap_err().to_string();
     assert!(
         err.contains("`x-y`") && err.contains("`x_y`") && err.contains("Point"),
         "unexpected error: {err}"
@@ -2181,13 +2240,7 @@ fn flat_output_refuses_a_generated_runtime_function_naming_the_cause() {
             Ok(())
         })
         .unwrap();
-    let out = emit_module_to_string(
-        &mut module,
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
-    .unwrap();
+    let out = emit(module).unwrap();
     assert!(
         out.contains("function gen_fn(") && out.contains("gen_fn();"),
         "flat output defines the generated runtime function it calls: {out}"
@@ -2299,7 +2352,7 @@ fn ushr_emits_native_unsigned_shift() {
 /// A call to the registered `instanceof_val` primitive emits the native `instanceof`.
 #[test]
 fn instanceof_val_emits_native_instanceof() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::DynamicValue], |mb| {
         mb.register_runtime(
             "instanceof_val",
             FunctionSig {
@@ -2384,7 +2437,7 @@ fn dynamic_value_primitives_emit_native_operators() {
         ("ge_val", Type::Bool, "return v0 >= v1;"),
     ];
     for (name, ret, expected) in cases {
-        let out = build_and_emit(|mb| {
+        let out = build_and_emit_refused(&[Rule::DynamicValue], |mb| {
             mb.register_runtime(
                 name,
                 FunctionSig {
@@ -2419,7 +2472,7 @@ fn dynamic_value_primitives_emit_native_operators() {
 /// unlike the `== null` the core `cmp_eq` prints for a null operand.
 #[test]
 fn strict_equality_with_null_stays_strict() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::DynamicValue], |mb| {
         mb.register_runtime(
             "strict_eq_val",
             FunctionSig {
@@ -2453,7 +2506,7 @@ fn strict_equality_with_null_stays_strict() {
 
 #[test]
 fn generic_instances_print_their_arguments() {
-    let out = build_and_emit(|mb| {
+    let out = build_and_emit_refused(&[Rule::Unestablished], |mb| {
         let boxed = mb.intern_type("Box");
         let pair = mb.intern_type("Pair");
         let sig = FunctionSig {
@@ -2499,12 +2552,12 @@ fn global_type_imports_include_type_arguments() {
     assert!(matches!(module.types[item], TypeDecl::Object { .. }));
 }
 
-/// Emit a function over `params` whose body is built by `body`.
-fn emit_int64_function(
+/// A module of one function over `params` whose body is built by `body`.
+fn function_module(
     params: Vec<Type>,
     return_ty: Type,
     body: impl FnOnce(&mut FunctionBuilder),
-) -> Result<String, reincarnate_core::error::CoreError> {
+) -> Module {
     let mut mb = ModuleBuilder::new("test");
     let sig = FunctionSig {
         params,
@@ -2515,19 +2568,22 @@ fn emit_int64_function(
     fb.set_registry(mb.runtime_registry().clone());
     body(&mut fb);
     mb.add_function(fb.build()).unwrap();
-    emit_module_to_string(
-        &mut mb.build(),
-        &LoweringConfig::default(),
-        Some(&flash_runtime_config()),
-        &DebugConfig::none(),
-    )
+    mb.build()
+}
+
+fn emit_function(
+    params: Vec<Type>,
+    return_ty: Type,
+    body: impl FnOnce(&mut FunctionBuilder),
+) -> Result<String, CoreError> {
+    emit(function_module(params, return_ty, body))
 }
 
 /// A 64-bit integer is a `bigint`: its type, its literals and its bitwise
 /// operators (which keep every bit, unlike the 32-bit `number` operators).
 #[test]
 fn int64_is_a_bigint_with_64_bit_bitwise_operators() {
-    let out = emit_int64_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
+    let out = emit_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
         let a = fb.param(0);
         let b = fb.param(1);
         let and = fb
@@ -2559,7 +2615,7 @@ fn int64_is_a_bigint_with_64_bit_bitwise_operators() {
 /// `shl_i64` masks the count to 6 bits and wraps the result to 64 bits.
 #[test]
 fn int64_shl_wraps_to_64_bits() {
-    let out = emit_int64_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
+    let out = emit_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
         let a = fb.param(0);
         let b = fb.param(1);
         let shl = fb
@@ -2586,7 +2642,7 @@ fn int64_wrapping_arithmetic_shift_and_truncation() {
         ("div_i64", "return BigInt.asIntN(64, v0 / v1);"),
         ("shr_i64", "return v0 >> (v1 & 63n);"),
     ] {
-        let out = emit_int64_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
+        let out = emit_function(vec![Type::Int(64), Type::Int(64)], Type::Int(64), |fb| {
             let a = fb.param(0);
             let b = fb.param(1);
             let r = fb.try_call_named(builtin, &[a, b], Type::Int(64)).unwrap();
@@ -2595,7 +2651,7 @@ fn int64_wrapping_arithmetic_shift_and_truncation() {
         .unwrap();
         assert!(out.contains(expected), "{builtin}: {out}");
     }
-    let out = emit_int64_function(vec![Type::Float(64)], Type::Int(64), |fb| {
+    let out = emit_function(vec![Type::Float(64)], Type::Int(64), |fb| {
         let x = fb.param(0);
         let r = fb
             .try_call_named("trunc_f64_i64", &[x], Type::Int(64))
@@ -2610,7 +2666,7 @@ fn int64_wrapping_arithmetic_shift_and_truncation() {
 /// conversions `toExponential` and `Number`.
 #[test]
 fn string_primitives_and_digit_conversions_lower_to_native_constructs() {
-    let out = emit_int64_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
+    let out = emit_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
         let s = fb.param(0);
         let i = fb.param(1);
         let length = fb
@@ -2629,7 +2685,9 @@ fn string_primitives_and_digit_conversions_lower_to_native_constructs() {
         let parsed = fb
             .try_call_named("parse_f64_str", &[digits], Type::Float(64))
             .unwrap();
-        let text = fb.coerce(parsed, Type::String);
+        let text = fb
+            .try_call_named("format_e_f64", &[parsed, i], Type::String)
+            .unwrap();
         let joined = fb
             .try_call_named("concat_str", &[slice, text], Type::String)
             .unwrap();
@@ -2646,7 +2704,7 @@ fn string_primitives_and_digit_conversions_lower_to_native_constructs() {
 /// code point.
 #[test]
 fn character_primitives_lower_to_native_constructs() {
-    let out = emit_int64_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
+    let out = emit_function(vec![Type::String, Type::Int(32)], Type::String, |fb| {
         let s = fb.param(0);
         let i = fb.param(1);
         let count = fb
@@ -2684,7 +2742,7 @@ fn character_primitives_lower_to_native_constructs() {
 #[test]
 fn fixed_digits_lower_to_to_fixed() {
     let params = vec![Type::Float(64), Type::Int(32)];
-    let out = emit_int64_function(params, Type::String, |fb| {
+    let out = emit_function(params, Type::String, |fb| {
         let (x, digits) = (fb.param(0), fb.param(1));
         let text = fb
             .try_call_named("format_f_f64", &[x, digits], Type::String)
@@ -2699,7 +2757,7 @@ fn fixed_digits_lower_to_to_fixed() {
 #[test]
 fn rounding_to_a_single_lowers_to_fround() {
     let float = Type::Float(64);
-    let out = emit_int64_function(vec![float.clone()], float.clone(), |fb| {
+    let out = emit_function(vec![float.clone()], float.clone(), |fb| {
         let x = fb.param(0);
         let rounded = fb.try_call_named("round_f64_f32", &[x], float).unwrap();
         fb.ret(Some(rounded));
@@ -2714,7 +2772,7 @@ fn rounding_to_a_single_lowers_to_fround() {
 #[test]
 fn int64_conversions_are_explicit() {
     // Int(32) -> Int(64) -> Int(32) and Int(64) -> Float(64).
-    let out = emit_int64_function(vec![Type::Int(32)], Type::Float(64), |fb| {
+    let out = emit_function(vec![Type::Int(32)], Type::Float(64), |fb| {
         let x = fb.param(0);
         let wide = fb.coerce(x, Type::Int(64));
         let narrow = fb.coerce(wide, Type::Int(32));
@@ -2730,7 +2788,7 @@ fn int64_conversions_are_explicit() {
     assert!(!out.contains(") | 0"), "no ToInt32 of a bigint:\n{out}");
 
     // Int(64) -> UInt(32).
-    let out = emit_int64_function(vec![Type::Int(64)], Type::UInt(32), |fb| {
+    let out = emit_function(vec![Type::Int(64)], Type::UInt(32), |fb| {
         let x = fb.param(0);
         let r = fb.coerce(x, Type::UInt(32));
         fb.ret(Some(r));
@@ -2742,23 +2800,31 @@ fn int64_conversions_are_explicit() {
     );
 }
 
-/// A conversion to `Int(64)` the IR does not define is an error, not a
-/// guess: `BigInt` throws on a fractional number.
+/// A conversion between a 64-bit integer and another type that the IR does not
+/// define is an error in the printer too, not a guess: `BigInt` throws on a
+/// fractional number, and `x | 0` on a bigint.
 #[test]
-fn float_to_int64_is_an_error() {
-    let err = emit_int64_function(vec![Type::Float(64)], Type::Int(64), |fb| {
-        let x = fb.param(0);
-        let r = fb.coerce(x, Type::Int(64));
-        fb.ret(Some(r));
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("has no defined emission"), "{err}");
+fn undefined_int64_conversions_are_errors() {
+    for (from, to) in [
+        (Type::Float(64), Type::Int(64)),
+        (Type::Int(64), Type::Int(16)),
+    ] {
+        let module = function_module(vec![from], to.clone(), |fb| {
+            let x = fb.param(0);
+            let r = fb.coerce(x, to);
+            fb.ret(Some(r));
+        });
+        let err = emit_refused(module, &[Rule::Unestablished])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no defined emission"), "{err}");
+    }
 
-    // Narrowing a bigint to a 16-bit integer is not defined either.
-    let err = emit_int64_function(vec![Type::Int(64)], Type::Int(16), |fb| {
+    // Each member converts, but not by one JavaScript operator.
+    let either = Type::Union(vec![Type::Int(64), Type::Bool]);
+    let err = emit_function(vec![either], Type::Int(32), |fb| {
         let x = fb.param(0);
-        let r = fb.coerce(x, Type::Int(16));
+        let r = fb.coerce(x, Type::Int(32));
         fb.ret(Some(r));
     })
     .unwrap_err()
@@ -2769,11 +2835,52 @@ fn float_to_int64_is_an_error() {
 /// A run-time type test for a 64-bit integer tests for `bigint`.
 #[test]
 fn int64_type_check_is_bigint() {
-    let out = emit_int64_function(vec![Type::Value], Type::Bool, |fb| {
+    let either = Type::Union(vec![Type::Int(64), Type::String]);
+    let out = emit_function(vec![either], Type::Bool, |fb| {
         let x = fb.param(0);
         let r = fb.type_check(x, Type::Int(64));
         fb.ret(Some(r));
     })
     .unwrap();
     assert!(out.contains("typeof v0 === \"bigint\""), "{out}");
+}
+
+/// Flat output imports a type of the runtime that a signature names.
+#[test]
+fn flat_output_imports_external_types() {
+    use reincarnate_core::ir::ExternalImport;
+    let emit = |exports: &str| {
+        let mut mb = ModuleBuilder::new("test");
+        mb.add_external_import(
+            "Pen".into(),
+            ExternalImport {
+                short_name: "Pen".into(),
+                module_path: "lib/pen".into(),
+            },
+        );
+        let sig = FunctionSig {
+            params: vec![Type::Instance(mb.intern_type("Pen"), vec![])],
+            return_ty: Type::Void,
+            ..Default::default()
+        };
+        let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
+        fb.ret(None);
+        mb.add_function(fb.build()).unwrap();
+        let mut config = flash_runtime_config();
+        config
+            .module_exports
+            .insert("lib/pen".into(), vec![exports.into()]);
+        emit_module_to_string(
+            check_module(mb.build())?,
+            &LoweringConfig::default(),
+            Some(&config),
+            &DebugConfig::none(),
+        )
+    };
+    let out = emit("Pen").unwrap();
+    assert!(
+        out.contains("import type { Pen } from \"./runtime/lib/pen\";"),
+        "{out}"
+    );
+    assert!(emit("Ink").is_err());
 }

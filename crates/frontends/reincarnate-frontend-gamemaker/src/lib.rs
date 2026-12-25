@@ -133,6 +133,7 @@ impl Frontend for GameMakerFrontend {
         let rt_ty = Type::Instance(rt_type_id, vec![]);
 
         register_gml_builtins(&mut mb, rt_type_id)?;
+        register_studio_1_builtins(&mut mb, dw.version().map_err(parse_err)?)?;
 
         // Register GML syscall intrinsics as plain runtime functions.
         // Functions this frontend declares as lowered by the backend; see `refuse`.
@@ -146,15 +147,16 @@ impl Frontend for GameMakerFrontend {
         // These resolve TS2304 "Cannot find name 'FS_*'" errors.
         // Must run after builtins are registered so the stub bodies can call
         // `extension_stubfunc_real` / `extension_stubfunc_string` by name.
-        if let Some(extn) = dw.extn().map_err(parse_err)? {
-            add_extension_stubs(
+        let extension_returns = match dw.extn().map_err(parse_err)? {
+            Some(extn) => add_extension_stubs(
                 &dw,
                 extn,
                 &mb.existing_function_names(),
                 &mut mb,
                 &input.source,
-            )?;
-        }
+            )?,
+            None => HashMap::new(),
+        };
 
         // Register the GML compiler-synthesized `@@NewGMLObject@@` before the
         // stub-registration loop.  It appears as a Call reference in the FUNC
@@ -200,6 +202,18 @@ impl Frontend for GameMakerFrontend {
             .map(|(k, v)| (k.clone(), *v))
             .chain(user_func_registry.iter().map(|(k, v)| (k.clone(), *v)))
             .collect();
+        // The declared return types; see `TranslateCtx::declared_returns`.
+        let runtime_functions: Vec<FuncId> = mb.runtime_registry().values().copied().collect();
+        let module = mb.module_mut();
+        let declared_returns: HashMap<FuncId, Type> = runtime_functions
+            .into_iter()
+            .map(|id| (id, module.functions[id].sig.return_ty.clone()))
+            .chain(
+                extension_returns
+                    .into_iter()
+                    .filter_map(|(name, ty)| Some((*user_func_registry.get(&name)?, ty))),
+            )
+            .collect();
         // The module's `InferVar` source, cloned out of `mb` so translation
         // contexts can hold it while `mb` is mutated.
         let type_vars = mb.type_vars().clone();
@@ -228,6 +242,7 @@ impl Frontend for GameMakerFrontend {
             &gms23_constructor_names,
             bc_version,
             &combined_registry,
+            &declared_returns,
             &user_func_registry,
             &user_func_names,
             &rt_ty,
@@ -251,6 +266,7 @@ impl Frontend for GameMakerFrontend {
             &gms23_constructor_names,
             bc_version,
             &combined_registry,
+            &declared_returns,
             &user_func_names,
             &rt_ty,
         )
@@ -280,6 +296,7 @@ impl Frontend for GameMakerFrontend {
             &gms23_constructor_names,
             bc_version,
             &combined_registry,
+            &declared_returns,
             &user_func_registry,
             &user_func_names,
             &rt_ty,
@@ -365,6 +382,8 @@ impl Frontend for GameMakerFrontend {
                     string_table: &string_table,
                     has_self: true,
                     has_other: false,
+                    self_is_object: !translate::has_structs(bc_version.bytecode),
+                    other_is_object: false,
                     arg_count: arg_count(code_entry),
                     obj_names: &obj_names,
                     class_name,
@@ -379,6 +398,7 @@ impl Frontend for GameMakerFrontend {
                     instance_types: &instance_types,
                     gml_object_type_id: gml_object_id,
                     registry: &combined_registry,
+                    declared_returns: &declared_returns,
                     type_vars: &type_vars,
                     user_func_names: &user_func_names,
                     rt_ty: rt_ty.clone(),
@@ -454,233 +474,14 @@ fn ensure_gml_object_struct(mb: &mut ModuleBuilder) -> Result<(), CoreError> {
     mb.add_struct(StructDef {
         name: "GMLObject".to_string(),
         namespace: Vec::new(),
-        fields: vec![
-            FieldDef {
-                name: "x".to_string(),
-                ty: Type::Float(64),
+        fields: translate::object_fields::object_field_names()
+            .map(|name| FieldDef {
+                name: name.to_string(),
+                ty: translate::object_fields::declared_field_type(name)
+                    .unwrap_or_else(|| mb.fresh_var()),
                 default: None,
-            },
-            FieldDef {
-                name: "y".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "xprevious".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "yprevious".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "xstart".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "ystart".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "direction".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "speed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "hspeed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "vspeed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "gravity".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "gravity_direction".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "friction".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "visible".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "solid".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "persistent".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "depth".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "sprite_index".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "image_index".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_number".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_speed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_xscale".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_yscale".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_angle".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_alpha".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "image_blend".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "mask_index".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "object_index".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "id".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "alarm".to_string(),
-                ty: Type::Array(Box::new(Type::Float(64))),
-                default: None,
-            },
-            FieldDef {
-                name: "path_index".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "path_position".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "path_speed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "path_scale".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "path_orientation".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "path_endaction".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "timeline_index".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "timeline_position".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "timeline_speed".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "timeline_running".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "timeline_loop".to_string(),
-                ty: mb.fresh_var(),
-                default: None,
-            },
-            FieldDef {
-                name: "bbox_left".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "bbox_right".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "bbox_top".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-            FieldDef {
-                name: "bbox_bottom".to_string(),
-                ty: Type::Float(64),
-                default: None,
-            },
-        ],
+            })
+            .collect(),
         visibility: reincarnate_core::ir::func::Visibility::Public,
     })?;
     Ok(())
@@ -707,6 +508,7 @@ fn translate_scripts(
     gms23_constructor_names: &HashSet<String>,
     bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
+    declared_returns: &HashMap<FuncId, Type>,
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
@@ -825,6 +627,8 @@ fn translate_scripts(
             string_table,
             has_self: true,
             has_other: false,
+            self_is_object: !translate::has_structs(bc_version.bytecode),
+            other_is_object: false,
             arg_count: arg_count(code_entry),
             obj_names,
             class_name,
@@ -840,6 +644,7 @@ fn translate_scripts(
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
             registry,
+            declared_returns,
             type_vars: &type_vars,
             user_func_names,
             rt_ty: rt_ty.clone(),
@@ -892,6 +697,7 @@ fn translate_global_inits(
     gms23_constructor_names: &HashSet<String>,
     bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
+    declared_returns: &HashMap<FuncId, Type>,
     user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
@@ -956,6 +762,8 @@ fn translate_global_inits(
             string_table,
             has_self: false,
             has_other: false,
+            self_is_object: !translate::has_structs(bc_version.bytecode),
+            other_is_object: false,
             arg_count: arg_count(code_entry),
             obj_names,
             class_name: None,
@@ -971,6 +779,7 @@ fn translate_global_inits(
             instance_types: &instance_types,
             gml_object_type_id: gml_object_id,
             registry,
+            declared_returns,
             type_vars: &type_vars,
             user_func_names,
             rt_ty: rt_ty.clone(),
@@ -1444,6 +1253,31 @@ fn register_gml_builtins(mb: &mut ModuleBuilder, rt_type_id: TypeId) -> Result<(
     Ok(())
 }
 
+/// Register the builtins that GameMaker Studio 2 removed, for a data file from before it.
+/// `builtins_generated.rs` has none of them: it comes from the manual of the current
+/// GameMaker. In a Studio 2 file these names are the game's own compatibility scripts.
+fn register_studio_1_builtins(
+    mb: &mut ModuleBuilder,
+    version: datawin::FormatVersion,
+) -> Result<(), CoreError> {
+    if version.is_gms2() {
+        return Ok(());
+    }
+    // `instance_create(x, y, obj)`: three arguments in UndertaleModTool's `BuiltinList.cs`,
+    // and `instance.create` in docs/gamemaker-runner-probes/results calls it with numbers
+    // for the first two. The object and the result have the types the generated table
+    // gives `instance_create_depth`, whose object and result they are.
+    mb.register_runtime(
+        "instance_create".to_string(),
+        FunctionSig {
+            params: vec![Type::Float(64), Type::Float(64), Type::Value],
+            return_ty: Type::Value,
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
 /// Whether `name` is a FUNC-chunk function with no definition anywhere in the
 /// game (no SCPT entry, no CODE entry) that the translator nonetheless handles
 /// itself, so no stub body is ever needed for it:
@@ -1485,9 +1319,10 @@ fn add_extension_stubs(
     existing_names: &HashSet<String>,
     mb: &mut ModuleBuilder,
     source: &Path,
-) -> Result<(), CoreError> {
+) -> Result<HashMap<String, Type>, CoreError> {
     use datawin::chunks::extn::ExtArgType;
 
+    let mut returns = HashMap::new();
     for ext_fn in extn.all_functions() {
         let name = resolve_name(dw, ext_fn.name, source, "extension function name")?;
         if name.is_empty() {
@@ -1528,12 +1363,13 @@ fn add_extension_stubs(
         fb.set_registry(mb.runtime_registry().clone());
         // Call the runtime throw-stub — causes `_rt` to be injected as first param at emit.
         // A stub function missing from the registry is an error, not a panic.
-        let result = fb.try_call_named(stub_call, &[], ret_ty)?;
+        let result = fb.try_call_named(stub_call, &[], ret_ty.clone())?;
         fb.ret(Some(result));
 
+        returns.insert(name, ret_ty);
         mb.add_function(fb.build())?;
     }
-    Ok(())
+    Ok(returns)
 }
 
 /// Register backend-primitive stubs.

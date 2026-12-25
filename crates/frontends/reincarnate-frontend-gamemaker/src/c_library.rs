@@ -1190,6 +1190,7 @@ mod tests {
     use reincarnate_core::ir::builder::ModuleBuilder;
     use reincarnate_core::ir::ty::Type;
     use reincarnate_core::pipeline::{DebugConfig, LoweringConfig, PassConfig};
+    use reincarnate_core::typecheck::check_module;
 
     /// The module of the GML frontend emitted as TypeScript, with `script`
     /// appended, run under `bun`; what the script prints.
@@ -1205,9 +1206,10 @@ mod tests {
         crate::runtime_bodies::register_operator_bodies(&mut module).unwrap();
         let pipeline = reincarnate_core::transforms::build_pipeline(&PassConfig::default())
             .expect("the default pipeline builds");
-        let mut module = pipeline.run(module).expect("the passes run");
+        let module = pipeline.run(module).expect("the passes run");
+        let module = check_module(module).unwrap_or_else(|e| panic!("{e}"));
         let source = emit_module_to_string(
-            &mut module,
+            module,
             &LoweringConfig::default(),
             None,
             &DebugConfig::none(),

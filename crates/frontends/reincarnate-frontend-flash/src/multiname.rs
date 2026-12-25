@@ -1,7 +1,8 @@
 //! Multiname and namespace resolution from AVM2 constant pools.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
+use reincarnate_core::ir::{Type, TypeVarAllocator};
 use swf::avm2::types::{ConstantPool, Index, Multiname, Namespace};
 
 /// A resolved name from an AVM2 multiname.
@@ -245,28 +246,38 @@ pub fn resolve_multiname_structured(
     }
 }
 
-/// Resolve a multiname index to an IR `Type`. Index 0 is the `*` type.
+/// The IR types of a class the SWF defines.
+#[derive(Debug, Clone)]
+pub struct ClassTypes {
+    /// The type of the class's instances.
+    pub instance: Type,
+    /// The type of the class object itself.
+    pub class: Type,
+}
+
+/// The classes the SWF defines, by the name `resolve_class_ref` gives them. A
+/// reference to any other class names one outside the program.
+pub type ProgramClasses = HashMap<String, ClassTypes>;
+
+/// Resolve a multiname index to the type it names, without the `null` that a
+/// variable declared with it may also hold (see [`resolve_type`]).
 ///
-/// Only the AS3 primitive types have an IR type of their own. `Object` and the
-/// program's own classes are left untyped (`InferVar`): the declaration is not
-/// evidence of the value's type, and a `TypeId` is unavailable without module
-/// access. `Array` is an error, because the IR array has a uniform element
-/// type and an AS3 Array does not. Any other class is defined outside the
-/// program, and a reference to it has no IR representation, so it is an error.
-pub fn resolve_type(
+/// `None` for the names whose values have no IR type: `*` (index 0), which is
+/// every value, and `Object`, which is every value but `undefined`. `Array` is
+/// an error, because the IR array has a uniform element type and an AS3 Array
+/// does not. Any class defined outside the program is an error, because a
+/// reference to it has no IR representation.
+pub fn resolve_named_type(
     pool: &ConstantPool,
     index: &Index<Multiname>,
-    program_classes: &HashSet<String>,
-    type_vars: &reincarnate_core::ir::TypeVarAllocator,
-) -> Result<reincarnate_core::ir::Type, String> {
-    use reincarnate_core::ir::Type;
-
+    program_classes: &ProgramClasses,
+) -> Result<Option<Type>, String> {
     if index.0 == 0 {
-        return Ok(type_vars.fresh_var());
+        return Ok(None);
     }
 
     let name = resolve_class_ref(pool, index)?;
-    Ok(match name.as_str() {
+    Ok(Some(match name.as_str() {
         "int" => Type::Int(32),
         "uint" => Type::UInt(32),
         "Number" => Type::Float(64),
@@ -279,13 +290,35 @@ pub fn resolve_type(
                     .to_string(),
             );
         }
-        "Object" => type_vars.fresh_var(),
-        _ if program_classes.contains(&name) => type_vars.fresh_var(),
-        _ => {
-            return Err(format!(
-                "type `{name}` is a class defined outside the program; an external class reference has no IR representation"
-            ));
-        }
+        "Object" => return Ok(None),
+        _ => match program_classes.get(&name) {
+            Some(types) => types.instance.clone(),
+            None => {
+                return Err(format!(
+                    "type `{name}` is a class defined outside the program; an external class reference has no IR representation"
+                ));
+            }
+        },
+    }))
+}
+
+/// Resolve the declared type of a slot, parameter or return value.
+///
+/// AVM2 coerces every value stored in one to the declared type. For `String`
+/// and class types that coercion maps `null` and `undefined` to `null` (AVM2
+/// Overview, `coerce_s`; avmplus `coerceImpl`), so they are nullable; `int`,
+/// `uint`, `Number` and `Boolean` never hold `null`. A declaration that says
+/// nothing the IR can express (`*`, `Object`) is a fresh type variable.
+pub fn resolve_type(
+    pool: &ConstantPool,
+    index: &Index<Multiname>,
+    program_classes: &ProgramClasses,
+    type_vars: &TypeVarAllocator,
+) -> Result<Type, String> {
+    Ok(match resolve_named_type(pool, index, program_classes)? {
+        None => type_vars.fresh_var(),
+        Some(ty @ (Type::String | Type::Instance(..))) => Type::Option(Box::new(ty)),
+        Some(ty) => ty,
     })
 }
 
@@ -359,8 +392,6 @@ mod tests {
 
     #[test]
     fn resolve_type_mapping() {
-        use reincarnate_core::ir::Type;
-
         let mut pool = empty_pool();
         pool.strings.push(b"int".to_vec()); // 1
         pool.strings.push(b"Number".to_vec()); // 2
@@ -397,8 +428,22 @@ mod tests {
             namespace: Index::new(1),
             name: Index::new(6),
         }); // mn 6 = MyClass
+        pool.strings.push(b"Object".to_vec()); // 8
+        pool.multinames.push(Multiname::QName {
+            namespace: Index::new(1),
+            name: Index::new(8),
+        }); // mn 7 = Object
 
-        let classes: HashSet<String> = ["MyClass".to_string()].into();
+        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
+        let my_class = Type::Instance(mb.intern_type("MyClass"), vec![]);
+        let classes: ProgramClasses = [(
+            "MyClass".to_string(),
+            ClassTypes {
+                instance: my_class.clone(),
+                class: mb.intern_type_classref("MyClass"),
+            },
+        )]
+        .into();
         let type_vars = reincarnate_core::ir::TypeVarAllocator::new();
         let ty = |i| resolve_type(&pool, &Index::new(i), &classes, &type_vars).unwrap();
         // `*` is untyped: an InferVar, and a distinct one on every resolution.
@@ -407,13 +452,21 @@ mod tests {
         assert_eq!(ty(1), Type::Int(32));
         assert_eq!(ty(2), Type::Float(64));
         assert_eq!(ty(3), Type::Bool);
-        assert_eq!(ty(4), Type::String);
         assert_eq!(ty(5), Type::Void);
-        // The program's own class types are left untyped.
-        assert!(matches!(ty(6), Type::InferVar(_)));
+        // A String or class-typed slot also holds null; the type itself, as a
+        // type test names it, does not.
+        assert_eq!(ty(4), Type::Option(Box::new(Type::String)));
+        assert_eq!(ty(6), Type::Option(Box::new(my_class.clone())));
+        let named = |i| resolve_named_type(&pool, &Index::new(i), &classes).unwrap();
+        assert_eq!(named(0), None);
+        assert_eq!(named(4), Some(Type::String));
+        assert_eq!(named(6), Some(my_class));
+        // `Object` is every value but undefined, which no IR type expresses.
+        assert_eq!(named(7), None);
+        assert!(matches!(ty(7), Type::InferVar(_)));
         // A class outside the program is an error, as is a bad index.
-        assert!(resolve_type(&pool, &Index::new(6), &HashSet::new(), &type_vars).is_err());
-        assert!(resolve_type(&pool, &Index::new(7), &classes, &type_vars).is_err());
+        assert!(resolve_type(&pool, &Index::new(6), &ProgramClasses::new(), &type_vars).is_err());
+        assert!(resolve_type(&pool, &Index::new(8), &classes, &type_vars).is_err());
     }
 
     #[test]

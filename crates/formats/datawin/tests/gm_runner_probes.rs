@@ -43,6 +43,8 @@ mod common;
 mod gm_function_probe;
 #[path = "common/gm_probe.rs"]
 mod gm_probe;
+#[path = "common/gm_value_probe.rs"]
+mod gm_value_probe;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -795,6 +797,8 @@ fn probes_build() {
         build(v, &non_ascii_cases(Profile::Prefixes));
         build(v, &non_ascii_cases(Profile::Bools));
         build(v, &gm_function_probe::cases());
+        build(v, &gm_value_probe::cases());
+        build(v, &gm_value_probe::instance_cases(v));
         assert!(bytes.len() > 1000);
         push_probe(v, DataType::Float, &[DataType::Int32]);
         push_probe(v, DataType::Bool, &[DataType::Int32]);
@@ -1048,5 +1052,41 @@ fn runner_function_cases() {
         let rows = run_cases(&s, &cases);
         assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
         record("functions", &s, &rows);
+    }
+}
+
+/// Values of a known kind in a Variable (`gm_value_probe::cases`).
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_value_cases() {
+    let mut cases = hello();
+    cases.extend(
+        gm_value_probe::cases().into_iter().filter(|c| {
+            std::env::var("GM_PROBE_CASES").map_or(true, |f| c.id.contains(f.as_str()))
+        }),
+    );
+    for s in stage_runners("runner_value_cases") {
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("values", &s, &rows);
+    }
+}
+
+/// Instances, `with` and compound assignment (`gm_value_probe::instance_cases`).
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_instance_cases() {
+    for s in stage_runners("runner_instance_cases") {
+        let mut cases = hello();
+        cases.extend(
+            gm_value_probe::instance_cases((s.runner.version)())
+                .into_iter()
+                .filter(|c| {
+                    std::env::var("GM_PROBE_CASES").map_or(true, |f| c.id.contains(f.as_str()))
+                }),
+        );
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("instances", &s, &rows);
     }
 }

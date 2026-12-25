@@ -5479,7 +5479,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -5494,7 +5494,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -5509,7 +5509,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -5524,7 +5524,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -5539,7 +5539,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -5554,7 +5554,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -7699,12 +7699,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -7724,7 +7724,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -7737,7 +7737,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -7768,7 +7768,7 @@
       "params": [
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": true
         },
         {
@@ -7862,12 +7862,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -7964,7 +7964,7 @@
     {
       "name": "draw_get_colour",
       "params": [],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": [
         "draw_get_color"
@@ -8040,7 +8040,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -8092,17 +8092,17 @@
         },
         {
           "name": "backcol",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "mincol",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "maxcol",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -8158,7 +8158,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8191,7 +8191,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8229,7 +8229,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8271,7 +8271,7 @@
     {
       "name": "draw_light_get_ambient",
       "params": [],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -8328,12 +8328,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8406,12 +8406,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8482,7 +8482,7 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8588,22 +8588,22 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -8676,12 +8676,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -8731,12 +8731,12 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -8830,7 +8830,7 @@
       "params": [
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -8968,7 +8968,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9026,7 +9026,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -9084,7 +9084,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9147,7 +9147,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -9223,7 +9223,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9296,22 +9296,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9427,7 +9427,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9576,7 +9576,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9652,7 +9652,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9723,7 +9723,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9791,22 +9791,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9912,7 +9912,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -9988,7 +9988,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10054,7 +10054,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10110,22 +10110,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10203,22 +10203,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10326,22 +10326,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10429,22 +10429,22 @@
         },
         {
           "name": "c1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "c4",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10600,17 +10600,17 @@
         },
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10658,7 +10658,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -10698,7 +10698,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -13411,7 +13411,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -13444,7 +13444,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -13482,7 +13482,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -13520,7 +13520,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -16607,7 +16607,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -17165,7 +17165,7 @@
         },
         {
           "name": "clear_colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": true
         }
       ],
@@ -17809,7 +17809,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -19882,7 +19882,7 @@
         },
         {
           "name": "blend",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -19961,7 +19961,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -20769,7 +20769,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -20812,7 +20812,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -21538,7 +21538,7 @@
         },
         {
           "name": "blend",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -21658,7 +21658,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -21925,7 +21925,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -22947,7 +22947,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": [
         "make_color_hsv"
@@ -22972,7 +22972,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": [
         "make_color_rgb"
@@ -23479,12 +23479,12 @@
       "params": [
         {
           "name": "col1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "col2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -23493,7 +23493,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": [
         "merge_color"
@@ -25732,7 +25732,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -25824,7 +25824,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -26158,7 +26158,7 @@
         },
         {
           "name": "colour1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -26178,12 +26178,12 @@
         },
         {
           "name": "colour1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "colour2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -26203,17 +26203,17 @@
         },
         {
           "name": "colour1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "colour2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "colour3",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -26278,12 +26278,12 @@
         },
         {
           "name": "colour1",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
           "name": "colour2",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -28725,7 +28725,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -28798,7 +28798,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -28961,7 +28961,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -29126,7 +29126,7 @@
         },
         {
           "name": "col",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -32252,7 +32252,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -32399,7 +32399,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -32677,7 +32677,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -35061,7 +35061,7 @@
           "optional": false
         }
       ],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": []
     },
@@ -36987,7 +36987,7 @@
         },
         {
           "name": "argb",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],
@@ -37036,7 +37036,7 @@
         },
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         },
         {
@@ -38184,7 +38184,7 @@
     {
       "name": "window_get_colour",
       "params": [],
-      "return_type": "Constant",
+      "return_type": "Real",
       "variadic": false,
       "aliases": [
         "window_get_color"
@@ -38392,7 +38392,7 @@
       "params": [
         {
           "name": "colour",
-          "type_key": "Constant",
+          "type_key": "Real",
           "optional": false
         }
       ],

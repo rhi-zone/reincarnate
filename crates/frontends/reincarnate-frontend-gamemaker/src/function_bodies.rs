@@ -1128,7 +1128,8 @@ fn attach_format_of_all_digits(module: &mut Module) -> Built<()> {
                 let low = b.rem(sum[1], ten)?;
                 let tenth = b.div(sum[1], ten)?;
                 let carry = float_op(b, "floor_f64", &[tenth])?;
-                let digit = b.coerce(low, STR);
+                let zero = b.const_int(0);
+                let digit = call(b, "format_f_f64", &[low, zero], STR)?;
                 Ok(vec![sum[0], carry, concat(b, digit, state[2])?])
             },
         )?;

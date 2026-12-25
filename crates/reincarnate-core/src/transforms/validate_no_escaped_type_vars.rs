@@ -9,8 +9,8 @@
 //! There is no non-fatal mode and the pass cannot be skipped through
 //! `PassConfig`.
 //!
-//! Block-param `ty` fields are not walked (see TODO.md: non-entry
-//! block-param `ty` is never synced from `value_types`).
+//! Block-param `ty` fields are not walked: the type checker
+//! ([`crate::typecheck`]) refuses one that differs from `value_types`.
 //!
 //! Only values that are defined (block param or instruction result) are
 //! walked: arena slots of removed instructions are not locations. The pass

@@ -17,6 +17,7 @@ use reincarnate_core::ir::builder::ModuleBuilder;
 use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::ty::Type;
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig, PassConfig};
+use reincarnate_core::typecheck::check_module;
 
 use super::runner::{Platform, Target};
 use super::runner_results::{literal, rows, tokens, Literal};
@@ -147,9 +148,9 @@ fn module_for(target: Target) -> Module {
 /// `module` as TypeScript.
 fn emit(module: Module) -> String {
     let pipeline = reincarnate_core::transforms::build_pipeline(&PassConfig::default()).unwrap();
-    let mut module = pipeline.run(module).unwrap();
+    let module = pipeline.run(module).unwrap();
     emit_module_to_string(
-        &mut module,
+        check_module(module).unwrap_or_else(|e| panic!("{e}")),
         &LoweringConfig::default(),
         None,
         &DebugConfig::none(),

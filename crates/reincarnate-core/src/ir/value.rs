@@ -56,4 +56,28 @@ impl Constant {
             Constant::String(_) => Type::String,
         }
     }
+
+    /// Whether this constant is a value of the scalar type `ty`.
+    ///
+    /// Wider than [`Constant::ty`], which gives one type: `Int` holds the
+    /// integers of 8, 16 and 32 bits and `UInt` the unsigned ones of every
+    /// width, so the value must also be in the range of `ty`. `Null` is a value
+    /// of no scalar type.
+    pub fn has_type(&self, ty: &Type) -> bool {
+        match (self, ty) {
+            (Constant::Bool(_), Type::Bool)
+            | (Constant::String(_), Type::String)
+            | (Constant::Int64(_), Type::Int(64))
+            | (Constant::Float(_), Type::Float(64)) => true,
+            (Constant::Int(v), Type::Int(8)) => i8::try_from(*v).is_ok(),
+            (Constant::Int(v), Type::Int(16)) => i16::try_from(*v).is_ok(),
+            (Constant::Int(_), Type::Int(32)) => true,
+            (Constant::UInt(v), Type::UInt(8)) => u8::try_from(*v).is_ok(),
+            (Constant::UInt(v), Type::UInt(16)) => u16::try_from(*v).is_ok(),
+            (Constant::UInt(v), Type::UInt(32)) => u32::try_from(*v).is_ok(),
+            (Constant::UInt(_), Type::UInt(64)) => true,
+            (Constant::Float(v), Type::Float(32)) => v.is_nan() || f64::from(*v as f32) == *v,
+            _ => false,
+        }
+    }
 }

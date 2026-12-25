@@ -114,6 +114,12 @@ fn normalize_type(keyref: &str) -> &'static str {
     if keyref.starts_with("Type_Asset_") {
         return "Asset";
     }
+    // A color is any number, not only a constant. The runners return a real from every probed
+    // function that makes one, and convert a color argument to an integer themselves, each in its
+    // own way (`docs/gamemaker-runner-probes.md`, "Functions of numbers and strings").
+    if keyref == "Type_Constant_Colour" {
+        return "Real";
+    }
     if keyref.starts_with("Type_Constant_") {
         return "Constant";
     }

@@ -22,12 +22,13 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, FuncId, Function, FunctionBuilder, FunctionSig, Type, TypeVarAllocator, ValueId,
-    Visibility,
+    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type,
+    TypeVarAllocator, ValueId, Visibility,
 };
 
 use super::ast::*;
 use super::preprocess::{self, Preprocessed};
+use super::types;
 
 /// Globals the runtime's `Engine.resolve` declares typed overloads for
 /// (`runtime/twine/ts/sugarcube/engine.ts`).
@@ -268,6 +269,103 @@ impl TranslateCtx {
         self.fb.system_call("SugarCube.Engine", "resolve", &[n], ty)
     }
 
+    // ── Result types ────────────────────────────────────────────────────
+
+    /// A type the inputs determine, or a type variable where they do not.
+    fn type_or_var(&mut self, ty: Option<Type>) -> Type {
+        ty.unwrap_or_else(|| self.fb.fresh_var())
+    }
+
+    fn operand(&self, value: ValueId) -> types::Operand {
+        types::Operand {
+            ty: self.fb.value_type(value),
+            is_null: matches!(self.fb.try_get_const(value), Some(Constant::Null)),
+        }
+    }
+
+    /// A JavaScript arithmetic operator other than `+`, as the engine method `name`.
+    fn arithmetic(&mut self, name: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
+        let ty = types::arithmetic(&self.operand(lhs), &self.operand(rhs));
+        let ty = self.type_or_var(ty);
+        self.fb
+            .system_call("SugarCube.Engine", name, &[lhs, rhs], ty)
+    }
+
+    /// The JavaScript `+` operator.
+    fn addition(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
+        let ty = types::addition(&self.operand(lhs), &self.operand(rhs));
+        let ty = self.type_or_var(ty);
+        self.fb
+            .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
+    }
+
+    /// A JavaScript bitwise operator whose result is an Int32.
+    ///
+    /// The builder gives the result the type of its left operand; the JavaScript
+    /// result is an integer whatever that was, so both operands are converted with
+    /// `ToInt32` first.
+    fn bitwise(
+        &mut self,
+        op: fn(&mut FunctionBuilder, ValueId, ValueId) -> ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> ValueId {
+        let lhs = self.int32_operand(lhs);
+        let rhs = self.int32_operand(rhs);
+        op(&mut self.fb, lhs, rhs)
+    }
+
+    fn int32_operand(&mut self, value: ValueId) -> ValueId {
+        if self.fb.value_type(value) == Type::Int(32) {
+            value
+        } else {
+            self.fb.coerce(value, Type::Int(32))
+        }
+    }
+
+    fn read_property(&mut self, obj: ValueId, name: &str) -> ValueId {
+        let ty = types::property(&self.fb.value_type(obj), name);
+        let ty = self.type_or_var(ty);
+        self.fb.get_field(obj, name, ty)
+    }
+
+    /// Lower the callee of a call, and find the type of the call's result.
+    fn lower_oxc_callee(
+        &mut self,
+        callee: &js::Expression<'_>,
+        pp: &Preprocessed,
+    ) -> (ValueId, Type) {
+        // The name of a global, if that is what the expression reads.
+        let global = |ctx: &Self, expr: &js::Expression<'_>| match expr {
+            js::Expression::Identifier(ident)
+                if RUNTIME_GLOBALS.contains(&ident.name.as_str())
+                    && !ctx.local_params.contains_key(ident.name.as_str()) =>
+            {
+                Some(ident.name.to_string())
+            }
+            _ => None,
+        };
+        let (value, ty) = match callee {
+            js::Expression::StaticMemberExpression(mem)
+                if !mem.optional && !is_setup_ident(&mem.object) =>
+            {
+                let name = mem.property.name.as_str();
+                let obj = self.lower_oxc_expr(&mem.object, pp);
+                let ty = match global(self, &mem.object) {
+                    Some(global) => types::global_method_call(&global, name),
+                    None => types::method_call(&self.fb.value_type(obj), name),
+                };
+                (self.read_property(obj, name), ty)
+            }
+            _ => {
+                let ty = global(self, callee).and_then(|name| types::global_call(&name));
+                (self.lower_oxc_expr(callee, pp), ty)
+            }
+        };
+        let ty = self.type_or_var(ty);
+        (value, ty)
+    }
+
     // ── Temp variables ─────────────────────────────────────────────────
 
     /// SugarCube temp variables (`_x`) live in `State.tempVars`, shared by the passage,
@@ -442,8 +540,7 @@ impl TranslateCtx {
                     );
                 }
                 let obj = self.lower_oxc_expr(&mem.object, pp);
-                let ty = self.fb.fresh_var();
-                self.fb.get_field(obj, mem.property.name.as_str(), ty)
+                self.read_property(obj, mem.property.name.as_str())
             }
             js::Expression::ComputedMemberExpression(mem) => {
                 if mem.optional {
@@ -469,8 +566,7 @@ impl TranslateCtx {
                     .iter()
                     .map(|a| self.lower_oxc_argument(a, pp))
                     .collect();
-                let callee = self.lower_oxc_expr(&call.callee, pp);
-                let ty = self.fb.fresh_var();
+                let (callee, ty) = self.lower_oxc_callee(&call.callee, pp);
                 self.fb.call_indirect(callee, &args, ty)
             }
             js::Expression::NewExpression(new) => {
@@ -609,14 +705,18 @@ impl TranslateCtx {
         }
 
         let val = self.lower_oxc_expr(&unary.argument, pp);
-        let ty = self.fb.fresh_var();
         match unary.operator {
             js::UnaryOperator::UnaryNegation => {
+                let ty = types::negation(&self.operand(val));
+                let ty = self.type_or_var(ty);
                 self.fb.system_call("SugarCube.Engine", "neg", &[val], ty)
             }
             js::UnaryOperator::UnaryPlus => self.fb.coerce(val, Type::Float(64)),
             js::UnaryOperator::LogicalNot => self.fb.not(val),
-            js::UnaryOperator::BitwiseNot => self.fb.bit_not(val),
+            js::UnaryOperator::BitwiseNot => {
+                let val = self.int32_operand(val);
+                self.fb.bit_not(val)
+            }
             js::UnaryOperator::Typeof => {
                 self.fb
                     .system_call("SugarCube.Engine", "typeof", &[val], Type::String)
@@ -625,7 +725,7 @@ impl TranslateCtx {
                 .unhandled("`void` (the IR has no undefined constant; null is a different value)"),
             js::UnaryOperator::Delete => {
                 self.fb
-                    .system_call("SugarCube.Engine", "delete", &[val], ty)
+                    .system_call("SugarCube.Engine", "delete", &[val], Type::Bool)
             }
         }
     }
@@ -688,16 +788,9 @@ impl TranslateCtx {
     ) -> ValueId {
         let val = self.lower_simple_assignment_target_read(&update.argument, pp);
         let one = self.fb.const_float(1.0);
-        let ty = self.fb.fresh_var();
         let new_val = match update.operator {
-            js::UpdateOperator::Increment => {
-                self.fb
-                    .system_call("SugarCube.Engine", "add", &[val, one], ty)
-            }
-            js::UpdateOperator::Decrement => {
-                self.fb
-                    .system_call("SugarCube.Engine", "sub", &[val, one], ty)
-            }
+            js::UpdateOperator::Increment => self.addition(val, one),
+            js::UpdateOperator::Decrement => self.arithmetic("sub", val, one),
         };
         self.store_to_oxc_target(&update.argument, new_val, pp);
         if update.prefix {
@@ -710,34 +803,15 @@ impl TranslateCtx {
     fn lower_oxc_binary(&mut self, bin: &js::BinaryExpression<'_>, pp: &Preprocessed) -> ValueId {
         let lhs = self.lower_oxc_expr(&bin.left, pp);
         let rhs = self.lower_oxc_expr(&bin.right, pp);
-        let ty = self.fb.fresh_var();
 
         match bin.operator {
             // JavaScript arithmetic is dynamically typed — use engine system calls.
-            js::BinaryOperator::Addition => {
-                self.fb
-                    .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
-            }
-            js::BinaryOperator::Subtraction => {
-                self.fb
-                    .system_call("SugarCube.Engine", "sub", &[lhs, rhs], ty)
-            }
-            js::BinaryOperator::Multiplication => {
-                self.fb
-                    .system_call("SugarCube.Engine", "mul", &[lhs, rhs], ty)
-            }
-            js::BinaryOperator::Division => {
-                self.fb
-                    .system_call("SugarCube.Engine", "div", &[lhs, rhs], ty)
-            }
-            js::BinaryOperator::Remainder => {
-                self.fb
-                    .system_call("SugarCube.Engine", "rem", &[lhs, rhs], ty)
-            }
-            js::BinaryOperator::Exponential => {
-                self.fb
-                    .system_call("SugarCube.Engine", "pow", &[lhs, rhs], ty)
-            }
+            js::BinaryOperator::Addition => self.addition(lhs, rhs),
+            js::BinaryOperator::Subtraction => self.arithmetic("sub", lhs, rhs),
+            js::BinaryOperator::Multiplication => self.arithmetic("mul", lhs, rhs),
+            js::BinaryOperator::Division => self.arithmetic("div", lhs, rhs),
+            js::BinaryOperator::Remainder => self.arithmetic("rem", lhs, rhs),
+            js::BinaryOperator::Exponential => self.arithmetic("pow", lhs, rhs),
             js::BinaryOperator::Equality => {
                 self.fb
                     .system_call("SugarCube.Engine", "loose_eq", &[lhs, rhs], Type::Bool)
@@ -752,11 +826,11 @@ impl TranslateCtx {
             js::BinaryOperator::LessEqualThan => self.fb.cmp(CmpKind::Le, lhs, rhs),
             js::BinaryOperator::GreaterThan => self.fb.cmp(CmpKind::Gt, lhs, rhs),
             js::BinaryOperator::GreaterEqualThan => self.fb.cmp(CmpKind::Ge, lhs, rhs),
-            js::BinaryOperator::BitwiseAnd => self.fb.bit_and(lhs, rhs),
-            js::BinaryOperator::BitwiseOR => self.fb.bit_or(lhs, rhs),
-            js::BinaryOperator::BitwiseXOR => self.fb.bit_xor(lhs, rhs),
-            js::BinaryOperator::ShiftLeft => self.fb.shl(lhs, rhs),
-            js::BinaryOperator::ShiftRight => self.fb.shr(lhs, rhs),
+            js::BinaryOperator::BitwiseAnd => self.bitwise(FunctionBuilder::bit_and, lhs, rhs),
+            js::BinaryOperator::BitwiseOR => self.bitwise(FunctionBuilder::bit_or, lhs, rhs),
+            js::BinaryOperator::BitwiseXOR => self.bitwise(FunctionBuilder::bit_xor, lhs, rhs),
+            js::BinaryOperator::ShiftLeft => self.bitwise(FunctionBuilder::shl, lhs, rhs),
+            js::BinaryOperator::ShiftRight => self.bitwise(FunctionBuilder::shr, lhs, rhs),
             js::BinaryOperator::ShiftRightZeroFill => self.fb.ushr(lhs, rhs),
             js::BinaryOperator::In => {
                 self.fb
@@ -769,65 +843,47 @@ impl TranslateCtx {
     }
 
     fn lower_oxc_logical(&mut self, log: &js::LogicalExpression<'_>, pp: &Preprocessed) -> ValueId {
-        match log.operator {
-            js::LogicalOperator::And => {
-                let lhs = self.lower_oxc_expr(&log.left, pp);
-                let rhs_block = self.fb.create_block();
-                let merge_block = self.fb.create_block();
-                let ty = self.fb.fresh_var();
-                let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                let merge_param = merge_params[0];
-                if let Err(e) = self.fb.br_if(lhs, rhs_block, &[], merge_block, &[lhs]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(rhs_block);
-                let rhs = self.lower_oxc_expr(&log.right, pp);
-                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(merge_block);
-                merge_param
-            }
-            js::LogicalOperator::Or => {
-                let lhs = self.lower_oxc_expr(&log.left, pp);
-                let rhs_block = self.fb.create_block();
-                let merge_block = self.fb.create_block();
-                let ty = self.fb.fresh_var();
-                let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                let merge_param = merge_params[0];
-                if let Err(e) = self.fb.br_if(lhs, merge_block, &[lhs], rhs_block, &[]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(rhs_block);
-                let rhs = self.lower_oxc_expr(&log.right, pp);
-                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(merge_block);
-                merge_param
-            }
+        let lhs = self.lower_oxc_expr(&log.left, pp);
+        // `??` tests the left operand for null; `&&` and `||` test its truth.
+        let cond = match log.operator {
+            js::LogicalOperator::And | js::LogicalOperator::Or => lhs,
             js::LogicalOperator::Coalesce => {
-                let lhs = self.lower_oxc_expr(&log.left, pp);
-                let is_null =
-                    self.fb
-                        .system_call("SugarCube.Engine", "is_nullish", &[lhs], Type::Bool);
-                let rhs_block = self.fb.create_block();
-                let merge_block = self.fb.create_block();
-                let ty = self.fb.fresh_var();
-                let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-                let merge_param = merge_params[0];
-                if let Err(e) = self.fb.br_if(is_null, rhs_block, &[], merge_block, &[lhs]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(rhs_block);
-                let rhs = self.lower_oxc_expr(&log.right, pp);
-                if let Err(e) = self.fb.br(merge_block, &[rhs]) {
-                    self.record_core_error(e);
-                }
-                self.fb.switch_to_block(merge_block);
-                merge_param
+                self.fb
+                    .system_call("SugarCube.Engine", "is_nullish", &[lhs], Type::Bool)
             }
+        };
+        let lhs_block = self.fb.current_block();
+        let rhs_block = self.fb.create_block();
+        let merge_block = self.fb.create_block();
+
+        self.fb.switch_to_block(rhs_block);
+        let rhs = self.lower_oxc_expr(&log.right, pp);
+        let rhs_end = self.fb.current_block();
+
+        // The left operand is the result only when it is falsy (`&&`), truthy
+        // (`||`) or not null (`??`). No IR type is the falsy or truthy part of
+        // another, so two different types leave the result undetermined.
+        let (lhs_ty, rhs_ty) = (self.fb.value_type(lhs), self.fb.value_type(rhs));
+        let ty = (lhs_ty == rhs_ty).then_some(lhs_ty);
+        let ty = self.type_or_var(ty);
+        let merge_param = self.fb.add_block_params(merge_block, &[ty])[0];
+
+        self.fb.switch_to_block(lhs_block);
+        let branch = match log.operator {
+            js::LogicalOperator::And | js::LogicalOperator::Coalesce => {
+                self.fb.br_if(cond, rhs_block, &[], merge_block, &[lhs])
+            }
+            js::LogicalOperator::Or => self.fb.br_if(cond, merge_block, &[lhs], rhs_block, &[]),
+        };
+        if let Err(e) = branch {
+            self.record_core_error(e);
         }
+        self.fb.switch_to_block(rhs_end);
+        if let Err(e) = self.fb.br(merge_block, &[rhs]) {
+            self.record_core_error(e);
+        }
+        self.fb.switch_to_block(merge_block);
+        merge_param
     }
 
     fn lower_oxc_ternary(
@@ -839,21 +895,24 @@ impl TranslateCtx {
         let then_block = self.fb.create_block();
         let else_block = self.fb.create_block();
         let merge_block = self.fb.create_block();
-        let ty = self.fb.fresh_var();
-        let merge_params = self.fb.add_block_params(merge_block, &[ty]);
-        let merge_param = merge_params[0];
         if let Err(e) = self.fb.br_if(cond_val, then_block, &[], else_block, &[]) {
             self.record_core_error(e);
         }
         self.fb.switch_to_block(then_block);
         let then_val = self.lower_oxc_expr(&cond.consequent, pp);
-        if let Err(e) = self.fb.br(merge_block, &[then_val]) {
-            self.record_core_error(e);
-        }
+        let then_end = self.fb.current_block();
         self.fb.switch_to_block(else_block);
         let else_val = self.lower_oxc_expr(&cond.alternate, pp);
-        if let Err(e) = self.fb.br(merge_block, &[else_val]) {
-            self.record_core_error(e);
+        let else_end = self.fb.current_block();
+
+        let ty = types::either(&self.operand(then_val), &self.operand(else_val));
+        let ty = self.type_or_var(ty);
+        let merge_param = self.fb.add_block_params(merge_block, &[ty])[0];
+        for (block, value) in [(then_end, then_val), (else_end, else_val)] {
+            self.fb.switch_to_block(block);
+            if let Err(e) = self.fb.br(merge_block, &[value]) {
+                self.record_core_error(e);
+            }
         }
         self.fb.switch_to_block(merge_block);
         merge_param
@@ -884,38 +943,19 @@ impl TranslateCtx {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
-        let ty = self.fb.fresh_var();
         match op {
             // JavaScript compound assignment is dynamically typed — use engine system calls.
-            js::AssignmentOperator::Addition => {
-                self.fb
-                    .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::Subtraction => {
-                self.fb
-                    .system_call("SugarCube.Engine", "sub", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::Multiplication => {
-                self.fb
-                    .system_call("SugarCube.Engine", "mul", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::Division => {
-                self.fb
-                    .system_call("SugarCube.Engine", "div", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::Remainder => {
-                self.fb
-                    .system_call("SugarCube.Engine", "rem", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::Exponential => {
-                self.fb
-                    .system_call("SugarCube.Engine", "pow", &[lhs, rhs], ty)
-            }
-            js::AssignmentOperator::BitwiseAnd => self.fb.bit_and(lhs, rhs),
-            js::AssignmentOperator::BitwiseOR => self.fb.bit_or(lhs, rhs),
-            js::AssignmentOperator::BitwiseXOR => self.fb.bit_xor(lhs, rhs),
-            js::AssignmentOperator::ShiftLeft => self.fb.shl(lhs, rhs),
-            js::AssignmentOperator::ShiftRight => self.fb.shr(lhs, rhs),
+            js::AssignmentOperator::Addition => self.addition(lhs, rhs),
+            js::AssignmentOperator::Subtraction => self.arithmetic("sub", lhs, rhs),
+            js::AssignmentOperator::Multiplication => self.arithmetic("mul", lhs, rhs),
+            js::AssignmentOperator::Division => self.arithmetic("div", lhs, rhs),
+            js::AssignmentOperator::Remainder => self.arithmetic("rem", lhs, rhs),
+            js::AssignmentOperator::Exponential => self.arithmetic("pow", lhs, rhs),
+            js::AssignmentOperator::BitwiseAnd => self.bitwise(FunctionBuilder::bit_and, lhs, rhs),
+            js::AssignmentOperator::BitwiseOR => self.bitwise(FunctionBuilder::bit_or, lhs, rhs),
+            js::AssignmentOperator::BitwiseXOR => self.bitwise(FunctionBuilder::bit_xor, lhs, rhs),
+            js::AssignmentOperator::ShiftLeft => self.bitwise(FunctionBuilder::shl, lhs, rhs),
+            js::AssignmentOperator::ShiftRight => self.bitwise(FunctionBuilder::shr, lhs, rhs),
             js::AssignmentOperator::ShiftRightZeroFill => self.fb.ushr(lhs, rhs),
             js::AssignmentOperator::LogicalAnd
             | js::AssignmentOperator::LogicalOr
@@ -2319,6 +2359,127 @@ mod tests {
     }
 
     /// `>>>` and `>>>=` call `lshr_i32` and produce a `UInt(32)`.
+    /// The result types of the calls to `system.method`, in order.
+    fn syscall_types(func: &Function, method: &str) -> Vec<Type> {
+        use reincarnate_core::ir::Op;
+        func.insts
+            .values()
+            .filter(|i| matches!(&i.op, Op::SystemCall { method: m, .. } if m == method))
+            .map(|i| func.value_types[i.result.unwrap()].clone())
+            .collect()
+    }
+
+    /// The type of the value a passage that prints one expression prints.
+    fn printed_type(expr: &str) -> Type {
+        use reincarnate_core::ir::Op;
+        let func = translate(&format!("<<print {expr}>>"));
+        let printed = func
+            .insts
+            .values()
+            .find_map(|i| match &i.op {
+                Op::SystemCall { system, args, .. } if system == "SugarCube.Output" => {
+                    args.last().copied()
+                }
+                _ => None,
+            })
+            .expect("a print");
+        func.value_types[printed].clone()
+    }
+
+    /// `-`, `*`, `/`, `%`, `**` and unary `-` (ECMA-262
+    /// `ApplyStringOrNumericBinaryOperator`): a BigInt result needs every operand
+    /// to be a BigInt.
+    #[test]
+    fn arithmetic_is_a_number_unless_every_operand_may_be_a_bigint() {
+        for expr in [
+            "$x - 1",
+            "2 * $x",
+            "$x / \"2\"",
+            "$x % 2",
+            "$x ** 2",
+            "null - $x",
+            "-(\"3\")",
+            "-(+$x)",
+        ] {
+            assert_eq!(printed_type(expr), Type::Float(64), "{expr}");
+        }
+        for expr in ["$x - $y", "$x * $y", "-$x"] {
+            assert!(matches!(printed_type(expr), Type::InferVar(_)), "{expr}");
+        }
+    }
+
+    /// `+` (ECMA-262 `ApplyStringOrNumericBinaryOperator`, steps 1-2).
+    #[test]
+    fn addition_concatenates_a_string_and_adds_known_numbers() {
+        assert_eq!(printed_type("$x + \" gold\""), Type::String);
+        assert_eq!(printed_type("1 + true"), Type::Float(64));
+        assert_eq!(printed_type("null + 1"), Type::Float(64));
+        // `$x` may be a string.
+        assert!(matches!(printed_type("$x + 1"), Type::InferVar(_)));
+        // The result of `+=` and `-=`.
+        let func = translate("<<set $x += \"a\">><<set $x -= 1>>");
+        assert_eq!(syscall_types(&func, "add"), [Type::String]);
+        assert_eq!(syscall_types(&func, "sub"), [Type::Float(64)]);
+    }
+
+    /// The result of a bitwise operator does not depend on its operands' types.
+    #[test]
+    fn bitwise_results_are_integers() {
+        for expr in ["$x | 0", "\"5\" | 0", "1.5 & $x", "~$x", "true ^ 1"] {
+            assert_eq!(printed_type(expr), Type::Int(32), "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_conditional_has_the_type_of_its_branches() {
+        assert_eq!(printed_type("($x ? \"a\" : \"b\")"), Type::String);
+        assert_eq!(
+            printed_type("($x ? \"a\" : 1)"),
+            Type::Union(vec![Type::String, Type::Float(64)])
+        );
+        assert_eq!(
+            printed_type("($x ? \"a\" : null)"),
+            Type::Option(Box::new(Type::String))
+        );
+        assert!(matches!(
+            printed_type("($x ? \"a\" : $y)"),
+            Type::InferVar(_)
+        ));
+    }
+
+    #[test]
+    fn a_logical_operator_has_the_type_its_operands_share() {
+        assert_eq!(printed_type("($x gt 1 and $y gt 1)"), Type::Bool);
+        // `$z` is unknown.
+        assert!(matches!(printed_type("($x gt 1 or $z)"), Type::InferVar(_)));
+        // `false` or a string: no IR type is only `false`.
+        assert!(matches!(
+            printed_type("($x gt 1 and \"a\")"),
+            Type::InferVar(_)
+        ));
+    }
+
+    #[test]
+    fn calls_of_built_ins_have_their_result_types() {
+        for (expr, ty) in [
+            ("Math.floor($x)", Type::Float(64)),
+            ("parseInt($x)", Type::Float(64)),
+            ("visited()", Type::Float(64)),
+            ("isNaN($x)", Type::Bool),
+            ("String($x)", Type::String),
+            ("[1, 2].includes($x)", Type::Bool),
+            ("[1, 2].length", Type::Float(64)),
+            ("\"a\".concat($x)", Type::String),
+            ("Number($x).toFixed(2)", Type::String),
+        ] {
+            assert_eq!(printed_type(expr), ty, "{expr}");
+        }
+        // The receiver, or the element, is unknown.
+        for expr in ["$x.includes(1)", "$x.length", "[1, 2].pop()"] {
+            assert!(matches!(printed_type(expr), Type::InferVar(_)), "{expr}");
+        }
+    }
+
     #[test]
     fn ushr_and_ushr_assign_call_lshr_i32_returning_uint32() {
         for src in ["<<set $y to ($x >>> 1)>>", "<<set ($y >>>= 1)>>"] {
