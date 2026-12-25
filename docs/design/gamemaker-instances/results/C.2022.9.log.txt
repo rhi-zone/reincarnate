@@ -1,0 +1,70 @@
+-- ctl.step 1
+a.create self=5 other=5
+a.destroy self=5 other=5 exists=1 n=1
+a.cleanup x=5 foo=7
+after destroy 0
+ERR: Unable to find instance for object index 100003
+n=0
+child.create
+a.create self=6 other=6
+child.create after foo=7
+child.destroy
+a.cleanup x=6 foo=7
+-- ctl.step 101
+end step exists=0
+ERR: Unable to find instance for object index 100003
+-- ctl.step 2
+next step
+ERR: Unable to find instance for object index 100003
+ERR: Unable to find any instance for object index '100003'
+ERR: Unable to find instance for object index 100003
+bool 0
+1
+a.create self=21 other=21
+a.create self=22 other=22
+a.create self=23 other=23
+-- ctl.step 102
+late.step
+a.step x=21
+a.destroy self=22 other=22 exists=1 n=3
+a.cleanup x=22 foo=7
+a.step x=23
+-- ctl.step 3
+-- ctl.step 103
+late.step
+a.step x=21
+a.step x=23
+-- ctl.step 4
+a.destroy self=21 other=21 exists=1 n=2
+a.cleanup x=21 foo=7
+a.destroy self=23 other=23 exists=1 n=1
+a.cleanup x=23 foo=7
+a.create self=30 other=30
+deact exists 0
+7
+0
+-- ctl.step 104
+late.step
+-- ctl.step 5
+deact next
+7
+act exists 1
+7
+-- ctl.step 105
+late.step
+a.step x=30
+-- ctl.step 6
+obj_child
+7
+obj_child
+7
+-- ctl.step 106
+late.step
+a.step x=30
+-- ctl.step 7
+after room_restart call 7
+a.cleanup x=30 foo=7
+restarted: exists=0 n=0
+ERR: Unable to find instance for object index 100009
+[[END]]
+

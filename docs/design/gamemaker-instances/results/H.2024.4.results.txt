@@ -1,0 +1,10 @@
+ahead	ALL	3 ex=1 | 2 ex=0 | 1 ex=1
+ahead.all	ALL	3 ex=1 | 2 ex=0 | 1 ex=1
+double	ALL	v1 | v2 | 2
+twice	ALL	1
+indestroy	ALL	in destroy 1 1 | 6 | done
+inst.eq	ALL	0 | 1 | 1 | 1
+all.empty	ALL	0 | 5
+exit	ALL	a | back
+var.self	ALL	1 | 1 | 1
+self.id	ALL	1 | 3 | 1 | 1 | 1
