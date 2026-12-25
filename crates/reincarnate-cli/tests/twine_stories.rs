@@ -9,6 +9,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
+
+/// `check` runs the TypeScript compiler with `bunx`, and two that install it at the same
+/// time break each other's copy.
+static CHECK: Mutex<()> = Mutex::new(());
 
 /// Translate `tests/twine/<format>.html`, and run it with `<format>.ts`.
 fn run_story(format: &str) -> String {
@@ -29,10 +34,13 @@ fn run_story(format: &str) -> String {
     });
     std::fs::write(&manifest, project.to_string()).unwrap();
 
-    run(Command::new(env!("CARGO_BIN_EXE_reincarnate"))
-        .arg("check")
-        .arg("--manifest")
-        .arg(&manifest));
+    {
+        let _one_at_a_time = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
+        run(Command::new(env!("CARGO_BIN_EXE_reincarnate"))
+            .arg("check")
+            .arg("--manifest")
+            .arg(&manifest));
+    }
     run(Command::new("bun")
         .arg("run")
         .arg(dir.join(format!("{format}.ts"))))

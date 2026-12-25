@@ -46,6 +46,10 @@ Two more differences in folding, not casts:
 
 `cmd_emit` (`crates/reincarnate-cli/src/main.rs`) reports success once the files are written; only `check` runs `tsgo` on them.
 
+### `check` installs an unpinned TypeScript compiler, and two at once can break it (2026-12-25)
+
+The checker (`reincarnate-checker-typescript/src/lib.rs`) runs `bunx @typescript/native-preview` without a version, so the result depends on the day. Two `check` processes that start while `bunx` installs the package fail now and then with "failed copying files from cache" or "Cannot find package '#getExePath'". `tests/twine_stories.rs` runs one at a time for this reason.
+
 ### The IR type checker does not check dominance
 
 `check_module` checks that an operand is defined somewhere in the function, not that its definition dominates the use. IR that breaks this is emitted.
