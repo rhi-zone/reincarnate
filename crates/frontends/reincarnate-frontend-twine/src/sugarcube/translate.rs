@@ -447,6 +447,13 @@ impl TranslateCtx {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
+        // A BigInt with a Number throws, so one operand that is none settles it.
+        if types::arithmetic(&self.operand(lhs), &self.operand(rhs)).is_none() {
+            return self.unhandled(
+                "bitwise operator with operands of unknown types: two BigInts give a BigInt, not \
+                 an Int32",
+            );
+        }
         let lhs = self.int32_operand(lhs);
         let rhs = self.int32_operand(rhs);
         op(&mut self.fb, lhs, rhs)
@@ -886,6 +893,11 @@ impl TranslateCtx {
             js::UnaryOperator::UnaryPlus => self.fb.coerce(val, Type::Float(64)),
             js::UnaryOperator::LogicalNot => self.fb.not(val),
             js::UnaryOperator::BitwiseNot => {
+                if types::negation(&self.operand(val)).is_none() {
+                    return self.unhandled(
+                        "`~` with an operand of unknown type: a BigInt gives a BigInt, not an Int32",
+                    );
+                }
                 let val = self.int32_operand(val);
                 self.fb.bit_not(val)
             }
@@ -2549,11 +2561,15 @@ mod tests {
         assert_eq!(syscall_types(&func, "sub"), [Type::Float(64)]);
     }
 
-    /// The result of a bitwise operator does not depend on its operands' types.
+    /// ECMA-262 `NumberBitwiseOp`; two BigInts give a BigInt.
     #[test]
     fn bitwise_results_are_integers() {
-        for expr in ["$x | 0", "\"5\" | 0", "1.5 & $x", "~$x", "true ^ 1"] {
+        for expr in ["$x | 0", "\"5\" | 0", "1.5 & $x", "~1.5", "true ^ 1"] {
             assert_eq!(printed_type(expr), Type::Int(32), "{expr}");
+        }
+        for expr in ["$x | $y", "~$x", "$x << $y"] {
+            let error = refusal(&format!("<<print {expr}>>"));
+            assert!(error.contains("BigInt"), "{expr}: {error}");
         }
     }
 
