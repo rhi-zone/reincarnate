@@ -7,6 +7,9 @@ use reincarnate_core::ir::inst::CmpKind;
 use reincarnate_core::ir::module::Module;
 use reincarnate_core::ir::ty::{FunctionSig, Type};
 
+use crate::function_bodies;
+use crate::translate::runner::Target;
+
 /// Attach IR bodies to GML runtime stubs that have closed-form math definitions.
 ///
 /// Called after `register_runtime` has already created empty stubs for these
@@ -31,7 +34,9 @@ fn register_alias(module: &mut Module, alias: &str, target: &str) -> Result<(), 
     module.register_alias(alias, fid)
 }
 
-pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
+///
+/// `target` chooses the bodies that depend on the runner (`function_bodies`).
+pub fn register_runtime_bodies(module: &mut Module, target: Target) -> Result<(), CoreError> {
     attach_body_point_in_rectangle(module)?;
     attach_body_point_in_circle(module)?;
     attach_body_lengthdir_x(module)?;
@@ -90,6 +95,8 @@ pub fn register_runtime_bodies(module: &mut Module) -> Result<(), CoreError> {
     attach_body_arccos(module)?;
     attach_body_ln(module)?;
     register_operator_bodies(module)?;
+    // These call the shared functions of the operator bodies.
+    function_bodies::attach(module, target)?;
     attach_body_is_nan(module)?;
     attach_body_is_infinity(module)?;
     attach_body_is_bool(module)?;

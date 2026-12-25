@@ -2,6 +2,7 @@ mod assets;
 mod builtins_generated;
 mod c_library;
 pub mod code_refs;
+mod function_bodies;
 mod object;
 mod refuse;
 mod runtime_bodies;
@@ -74,6 +75,7 @@ impl Frontend for GameMakerFrontend {
         let bc_version = translate::runner::Target {
             bytecode: dw.bytecode_version().map_err(parse_err)?,
             platform: translate::runner::Platform::of_source(&input.source),
+            runtime: dw.version().map_err(parse_err)?.runtime,
         };
         let func_ref_map = code_refs::build_func_ref_map(func)
             .map_err(|e| parse_failure(&input.source, format!("FUNC reference chains: {e}")))?;
@@ -423,7 +425,7 @@ impl Frontend for GameMakerFrontend {
         // Attach IR bodies to closed-form math runtime stubs.  The stubs were
         // registered above by the builtins_generated loop; these bodies replace
         // their empty entry blocks so the IR inliner can expand them later.
-        runtime_bodies::register_runtime_bodies(&mut module)?;
+        runtime_bodies::register_runtime_bodies(&mut module, bc_version)?;
 
         // Refuse programs that call a registered runtime function nothing implements.
         refuse::refuse_unimplemented_runtime_calls(&module, &backend_lowered, &input.source)?;

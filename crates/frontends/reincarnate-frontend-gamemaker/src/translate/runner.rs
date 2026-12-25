@@ -23,8 +23,9 @@
 //!
 //! The runtime version is known to the frontend only through `datawin`'s
 //! detection, which is a lower bound read from the chunk layouts, not the
-//! version of the runner the game shipped with; no translated case depends on
-//! it. The one measured difference between runtime versions (a string that is
+//! version of the runner the game shipped with; no translated instruction depends
+//! on it (the bodies of some functions do, `function_bodies.rs`). The one measured
+//! difference between runtime versions in the instructions (a string that is
 //! not entirely a number, converted to a number, is accepted up to 2024.4 and an
 //! error from 2024.11) is on a conversion that raises an error for other
 //! strings on every bytecode 17 runner, so that conversion is refused there
@@ -37,7 +38,7 @@
 
 use std::path::Path;
 
-use datawin::BytecodeVersion;
+use datawin::{BytecodeVersion, RuntimeVersion};
 
 /// The runner family whose behaviour a translation follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,12 +124,15 @@ impl Platform {
     }
 }
 
-/// What a translation targets: the bytecode version of the input file and the
-/// platform of its runner, when known.
+/// What a translation targets: the bytecode version of the input file, the
+/// platform of its runner, when known, and the runtime version of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub bytecode: BytecodeVersion,
     pub platform: Option<Platform>,
+    /// On bytecode 15 and 16 the version GEN8 stores, which is the runner's; on
+    /// bytecode 17 the lower bound the chunk layouts give.
+    pub runtime: RuntimeVersion,
 }
 
 /// The C library of the runner a conversion between numbers and strings

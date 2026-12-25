@@ -13,6 +13,8 @@ use reincarnate_core::ir::value::{Constant, ValueId};
 
 mod cfg;
 mod constants;
+#[cfg(test)]
+mod function_results;
 mod ops;
 pub(crate) mod runner;
 #[cfg(test)]

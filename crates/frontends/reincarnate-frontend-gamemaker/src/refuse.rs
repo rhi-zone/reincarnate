@@ -104,6 +104,8 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::translate::runner::{Platform, Target};
+    use datawin::{BytecodeVersion, RuntimeVersion};
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
     use reincarnate_core::ir::func::Visibility;
     use reincarnate_core::ir::ty::FunctionSig;
@@ -221,8 +223,19 @@ pub(crate) mod tests {
         assert!(err.contains("gone (called from with_body)"), "{err}");
     }
 
+    /// Bytecode 14 was not run, so no body that depends on the runner is attached.
+    const UNKNOWN_RUNNER: Target = Target {
+        bytecode: BytecodeVersion(14),
+        platform: None,
+        runtime: RuntimeVersion::new(1, 0, 0, 0),
+    };
+
     /// Build the module the way `extract` does, minus the data.win-derived parts.
     pub(crate) fn gml_module() -> (Module, HashSet<FuncId>) {
+        gml_module_for(UNKNOWN_RUNNER)
+    }
+
+    pub(crate) fn gml_module_for(target: Target) -> (Module, HashSet<FuncId>) {
         let mut mb = ModuleBuilder::new("t");
         let rt_type_id = mb.intern_type("GameRuntime");
         let rt_ty = Type::Instance(rt_type_id, vec![]);
@@ -236,7 +249,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut module = mb.build();
         declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
-        crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();
+        crate::runtime_bodies::register_runtime_bodies(&mut module, target).unwrap();
         (module, declared)
     }
 
@@ -257,32 +270,61 @@ pub(crate) mod tests {
         module
     }
 
+    fn assert_refused(target: Target, name: &str) {
+        let (module, declared) = gml_module_for(target);
+        let module = call_in_user_function(module, name);
+        let err = refuse_unimplemented_runtime_calls(&module, &declared, src())
+            .expect_err(name)
+            .to_string();
+        assert!(
+            err.contains(name) && err.contains("(called from user)"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn deleted_gml_function_bodies_are_refused() {
-        for name in [
-            "round",
-            "string_pos",
-            "is_struct",
-            "merge_color",
-            "color_get_value",
-            "color_get_saturation",
-            "color_get_hue",
-            "is_numeric",
-            "string_byte_at",
-            "string_length",
-            "chr",
-            "ord",
-        ] {
-            let (module, declared) = gml_module();
-            let module = call_in_user_function(module, name);
-            let err = refuse_unimplemented_runtime_calls(&module, &declared, src())
-                .expect_err(name)
-                .to_string();
-            assert!(
-                err.contains(name) && err.contains("(called from user)"),
-                "{err}"
-            );
+        for name in ["is_struct", "is_numeric", "string_byte_at"] {
+            assert_refused(UNKNOWN_RUNNER, name);
         }
+    }
+
+    /// A function whose behavior depends on the runner has a body for the runners
+    /// that were run and is refused for any other.
+    #[test]
+    fn a_function_of_the_runner_is_refused_when_the_runner_is_not_known() {
+        let linux_15 = |build| Target {
+            bytecode: BytecodeVersion(15),
+            platform: Some(Platform::Linux),
+            runtime: RuntimeVersion::new(1, 0, 0, build),
+        };
+        for name in ["round", "string_pos", "merge_color", "chr"] {
+            assert_refused(UNKNOWN_RUNNER, name);
+            assert_refused(
+                Target {
+                    platform: None,
+                    ..linux_15(1763)
+                },
+                name,
+            );
+            let (module, declared) = gml_module_for(linux_15(1763));
+            let module = call_in_user_function(module, name);
+            refuse_unimplemented_runtime_calls(&module, &declared, src()).expect(name);
+        }
+        // The Linux builds that were run differ in it.
+        assert_refused(linux_15(1700), "round");
+        // The runner appends a NUL.
+        assert_refused(linux_15(1757), "string_copy");
+        // The bytecode 17 runtimes differ in it, and the version is a lower bound.
+        let windows_17 = |major, minor| Target {
+            bytecode: BytecodeVersion(17),
+            platform: Some(Platform::Windows),
+            runtime: RuntimeVersion::new(major, minor, 0, 0),
+        };
+        assert_refused(windows_17(2023, 8), "string_delete");
+        let (module, declared) = gml_module_for(windows_17(2024, 11));
+        let module = call_in_user_function(module, "string_delete");
+        refuse_unimplemented_runtime_calls(&module, &declared, src()).unwrap();
     }
 
     #[test]

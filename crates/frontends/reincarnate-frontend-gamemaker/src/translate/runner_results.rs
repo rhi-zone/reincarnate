@@ -30,7 +30,7 @@ use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 
 /// A literal operand of a probe case.
 #[derive(Debug, Clone, PartialEq)]
-enum Literal {
+pub(crate) enum Literal {
     Int32(i32),
     Int64(i64),
     Double(f64),
@@ -39,10 +39,10 @@ enum Literal {
 }
 
 #[derive(Debug, Clone)]
-struct Row {
-    runner: String,
-    case: String,
-    output: String,
+pub(crate) struct Row {
+    pub(crate) runner: String,
+    pub(crate) case: String,
+    pub(crate) output: String,
 }
 
 /// The instruction a case runs, with its operand types as `type1`, `type2`.
@@ -68,7 +68,7 @@ fn data_type(letter: &str) -> Option<DataType> {
 
 /// Split the operands of a case id: tokens are separated by spaces, a token
 /// starting with a quote runs to the next quote.
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -146,7 +146,7 @@ fn unescape(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn literal(token: &str) -> Option<Literal> {
+pub(crate) fn literal(token: &str) -> Option<Literal> {
     // `@d` and the like name the type the probe read the result back as.
     let token = match token.rfind('@') {
         Some(i) if !token.starts_with('"') || token[..i].ends_with('"') => &token[..i],
@@ -257,14 +257,15 @@ fn parse_case(id: &str) -> Option<Case> {
     })
 }
 
-fn rows(file: &str) -> Vec<Row> {
+pub(crate) fn rows(file: &str) -> Vec<Row> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../docs/gamemaker-runner-probes/results")
         .join(file);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     text.lines()
         .filter_map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
+            // The output, the last column, may have a tab in it.
+            let f: Vec<&str> = line.splitn(4, '\t').collect();
             (f.len() >= 4).then(|| Row {
                 runner: f[0].to_string(),
                 case: f[1].to_string(),
