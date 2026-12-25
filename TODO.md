@@ -350,6 +350,14 @@ About 874 `runtime.json` stateful names and about 927 `runtime.ts` members were 
 - `datawin`: v13/v14 use a different opcode layout than `bytecode::decode` assumes (`version.rs` `has_new_instruction_format` is used nowhere) and decode wrongly (SPECULATION). (The earlier entries about `Error::UnsupportedVersion` never being constructed and skipped EXTN/SHDR/FONT fields were fixed by the typed-chunk rewrite.)
 - Not refused by any site although the operation is unestablished: Int64 bitwise operations go through the 32-bit `*_i32` builtins (`translate/ops.rs:468-556`, also recorded above for the constant push); And, Or and Xor on String or Variable operands pass `datatype_to_ir_type` (`translate/mod.rs:509`); `Conv` to Double or Float from String, Variable or Bool is not refused (`translate/ops.rs:1334-1337`); `max`, `min`, `mean` with zero arguments fall through to a registry call (`translate/ops.rs:979-1019`, not verified).
 
+### Array accesses outside the array are not measured on a runner
+
+`runner_array_cases` (`crates/formats/datawin/tests/gm_runner_probes.rs`) is written and builds for every runner version, but has not been run. `docs/design/shared-backend.md` §2.1 waits for it.
+
+### `prepare-gm-linux-runner.sh` fails without the old Steam runtime
+
+On 2026-12-25 `scripts/prepare-gm-linux-runner.sh` stopped because `~/.local/share/Steam/ubuntu12_32/steam-runtime/lib/i386-linux-gnu/libcrypto.so.1.0.0` and `libssl.so.1.0.0` do not exist there. A copy of a directory prepared earlier has them.
+
 ## Flash / AVM2
 
 ### Flash/AVM2 operators: refused case and unverified rules
