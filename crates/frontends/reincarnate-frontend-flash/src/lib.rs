@@ -111,9 +111,10 @@ impl Frontend for FlashFrontend {
     }
 }
 
-/// Every class the SWF defines, by qualified name, with its bare name; a reference to any other class names one
-/// outside the program. Types are interned by bare name, so a second class
-/// with the same bare name, in any ABC tag, is an error.
+/// Every class the SWF defines, by qualified name, with its bare name; a
+/// reference to any other class names one outside the program. Types are
+/// interned by bare name, so a second class with the same bare name, in any ABC
+/// tag, is an error.
 fn program_classes(
     abcs: &[(String, swf::avm2::types::AbcFile)],
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
