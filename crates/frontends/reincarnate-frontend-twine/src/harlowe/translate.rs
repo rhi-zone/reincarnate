@@ -1790,12 +1790,18 @@ impl TranslateCtx<'_> {
         }
     }
 
+    /// Whether the value stands for an expression already refused (`unhandled`), whose
+    /// type says nothing. Harlowe has no null of its own.
+    fn is_refused(&self, value: ValueId) -> bool {
+        matches!(self.fb.try_get_const(value), Some(Constant::Null))
+    }
+
     /// Refuse a value that is known not to be the boolean Harlowe requires. A value of
     /// a type that is not known yet is left to whatever determines the type: `fb.not`
     /// and its like take booleans only.
     fn check_boolean(&mut self, value: ValueId, what: &str) {
         let ty = self.fb.value_type(value);
-        if !matches!(ty, Type::Bool | Type::InferVar(_)) {
+        if !self.is_refused(value) && !matches!(ty, Type::Bool | Type::InferVar(_)) {
             self.unhandled(format!(
                 "{what} is not a boolean, which Harlowe reports as an error"
             ));
@@ -1872,7 +1878,7 @@ impl TranslateCtx<'_> {
         };
         for operand in [lhs, rhs] {
             let ty = self.fb.value_type(operand);
-            if !matches!(ty, Type::Float(64) | Type::InferVar(_)) {
+            if !self.is_refused(operand) && !matches!(ty, Type::Float(64) | Type::InferVar(_)) {
                 return self.unhandled(format!(
                     "`{inequality:?}` with an operand that is not a number, which Harlowe reports \
                      as an error"
@@ -2550,6 +2556,22 @@ You are at the plaza
                 translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
             );
+        }
+    }
+
+    /// The placeholder of a refused operand is not taken for a wrong type.
+    #[test]
+    fn a_refused_operand_is_reported_once() {
+        for src in [
+            "(if: $a is $b)[x]",
+            "(if: not ($a is $b))[x]",
+            "(if: ($a is $b) and true)[x]",
+            "(if: red > 1)[x]",
+        ] {
+            match translate("t", &parser::parse(src), src) {
+                Ok(_) => panic!("expected a hard error for {src}"),
+                Err(e) => assert!(!e.to_string().contains("reports"), "{src}: {e}"),
+            }
         }
     }
 
