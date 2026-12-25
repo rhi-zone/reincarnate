@@ -194,9 +194,27 @@ Possibly wrong claim in the refused list above: it lists "`Conv` ... from String
 
 Counted by an agent on the corpora, over functions that translate; leaving out constants and entry params, 2% of GameMaker values have a concrete type, 5% of Harlowe, 15% of SugarCube, none of Flash.
 - GameMaker: calls ignore the callee's declared return type and make a fresh type variable (`translate/ops.rs`, `Opcode::Call`, read). Reported: `GMLObject` fields such as `x` and `alarm` (`variable_access.rs:522`) and asset references (`ops.rs:2355`) lose their known type.
-- Flash: `resolve_type` returns a type variable for every program class and for `Object` (`multiname.rs:256`, read). Reported: parameter slots and loads lose the parameter type (`translate.rs:180`, `:528`).
-- Harlowe (reported): `Harlowe.H.*` calls, `h` and `random`/`array`/`str` lose the type the runtime declares.
-- SugarCube (reported): object literals and `-`, `*`, `/`, negation get no result type.
+- Flash, Harlowe and SugarCube: done for what the source or runtime settles. The same count, before and after (the count of translated and of refused functions is unchanged; a refused function is counted up to its first refusal):
+  - Flash: 0% to 57% in functions that translate, 0% to 55% in refused ones. All that is left there is the cell of `alloc` and four `newobject`.
+  - Harlowe: 5% to 93%, and 4% to 88%. What is left is mostly story variables. Most of the gain is DOM nodes that content methods return.
+  - SugarCube: 15% to 30%, and 25% to 36%. What is left is mostly story variables, `setup`, and what is read from or computed with them.
+
+Values still untyped because the IR has no type for them. Each needs a decision in core, not in a frontend:
+- An object with properties not known in advance: a SugarCube object literal and an AS3 `newobject`. `FunctionBuilder::struct_init` always gives its result a type variable, and `TypeDecl::Object` cannot say that it is open.
+- A set (Harlowe datasets), a BigInt (JavaScript arithmetic with no operand known), an AS3 `Object` (every value but `undefined`), an XMLList (AS3 `add`), and the `false` part of a boolean (`a && b` with a boolean `a` and a `b` of another type).
+- The cell `FunctionBuilder::alloc` returns: the slot's type is in the op, and the value's own type is always a type variable.
+- JavaScript's globals and methods as values (`Math`, `x.includes`): only the results of calling them are typed.
+
+Found while typing them:
+- AS3 `add` with a string operand gives a String (avmplus `Verifier.cpp`, `OP_add`), but `add_val` is declared to return `Value`, so its result says nothing.
+- `Type::ClassRef` has no TypeScript type (`types.rs`, `ts_type_with_module`), so a value printed with one is refused at emit. A Flash static method's `this` has that type; whether its translation reaches such a print is UNVERIFIED.
+- SugarCube `$x++` is `Engine.add($x, 1)`, which concatenates when `$x` is a string; JavaScript converts to a number first. `$x++` and `$x--` used as a value also give the old value unconverted (`lower_oxc_update`). A faithful lowering needs `ToNumeric`.
+- SugarCube `a ** b` is `Engine.pow`, which the backend prints as `Math.pow`, and the bitwise operators convert to Int32: both differ from JavaScript for BigInt operands.
+- SugarCube calls lower the arguments before the callee, and compound assignment lowers the right side before it reads the target (`lower_oxc_expr`, `lower_oxc_assign`). JavaScript evaluates in the opposite order, which shows when one side changes what the other reads.
+- SugarCube `a?.b` gives `null` where JavaScript gives `undefined` (`lower_oxc_chain`).
+- Harlowe `and` and `or` raise an error unless both operands are booleans (`twinescript/operations`); the translation passes any value through, and does not evaluate the right operand when the left decides, where Harlowe evaluates both. Harlowe also reads `$a > 1 and 5` as `$a > 1 and $a > 5` when only one side is a comparison (`twinescript/runner`, `elidedComparisonOperator`); the translation does not (`lower_logical`).
+- Harlowe: the space between two macros in `(print: 1) (print: visits)` is not emitted (seen in the output of a small story).
+- Harlowe `(passage:)` is a datamap (`macrolib/datastructures`); the runtime's `current_passage` returns a plain object, so `contains` and datamap `+` fail on it, and its `source` throws. A datamap needs the passage sources and `(metadata:)`, which nothing records.
 
 ### GameMaker translation errors found by the type count (2026-12-25)
 
@@ -322,7 +340,6 @@ Twine corpus `dol` refuses translation with the error `user script 0: story Java
 - An unknown key in the options map is not rejected; only `hal_audio` is read (`twine/src/lib.rs:322`).
 - The Harlowe temp-variable store (`runtime/twine/ts/harlowe/state.ts:8-9`, `:58-80`) is bypassed: emitted code keeps temps as IR locals (`harlowe/translate.rs:1345-1360`) and temp binds are refused (`:1465`). SPECULATION: the remaining `bind_ref` calls (`:1476`) feed only refused interactive macros.
 - `SugarCube.Engine.add/sub/mul/div/rem/neg` are emitted (`sugarcube/translate.rs:609`, `:692-728`) but are not in the rewrite pass (`crates/backends/reincarnate-backend-typescript/src/rewrites/twine/sugarcube.rs:17-20`) or in `runtime/twine/ts/sugarcube/engine.ts:270-301`. The pre-arc runtime also lacked them; whether a deleted core pass lowered them is UNVERIFIED.
-- The Harlowe `h` parameter is an untyped `InferVar` from `type_vars.fresh_var()` (`harlowe/translate.rs:56-62`); `context_type` was removed from `runtime.harlowe.json` (`1c92a2c9`) and which pass resolves it is UNVERIFIED.
 - Harlowe `($var: args)` dynamic calls assume a `(macro:)` callee (`harlowe/translate.rs:656-672`, `:1449-1455`); `(macro:)` is refused, so such a value cannot be produced. SPECULATION: these calls can then fail only at run time.
 - Runtime: `SugarCubeRuntime.start` reaches `renderPassage`, which always throws (`runtime/twine/ts/sugarcube/navigation.ts:201-212`, `runtime.ts:82`), and `HarloweRuntime.start()` always throws (`harlowe/runtime.ts:37-39`). A run-time throw, not a translate-time refusal.
 - `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus.
