@@ -657,8 +657,8 @@ fn fold_function(
         let consts = build_const_map(func);
         let mut changed = false;
 
-        // Collect updates: (InstId, result ValueId, folded Constant)
-        let mut updates: Vec<(InstId, ValueId, Constant)> = Vec::new();
+        // Collect updates: (InstId, result ValueId, folded Constant, its type)
+        let mut updates: Vec<(InstId, ValueId, Constant, Type)> = Vec::new();
         for inst_id in func.insts.keys() {
             let inst = &func.insts[inst_id];
             let Some(result) = inst.result else { continue };
@@ -666,13 +666,25 @@ fn fold_function(
             if matches!(&inst.op, Op::Const(_)) {
                 continue;
             }
-            if let Some(folded) = try_fold(&inst.op, &consts, func_names, core_builtins)? {
-                updates.push((inst_id, result, folded));
-            }
+            let Some(folded) = try_fold(&inst.op, &consts, func_names, core_builtins)? else {
+                continue;
+            };
+            // Folding must not change the type its uses were built for: a
+            // `UInt(32)` result stays one although `Constant::ty` says 64
+            // bits. A constant that is not of the recorded type is not the
+            // operation's result, so the operation is left as it is.
+            let recorded = &func.value_types[result];
+            let ty = if folded.has_type(recorded) {
+                recorded.clone()
+            } else if matches!(recorded, Type::InferVar(_) | Type::Value) {
+                folded.ty()
+            } else {
+                continue;
+            };
+            updates.push((inst_id, result, folded, ty));
         }
 
-        for (inst_id, result, constant) in updates {
-            let ty = constant.ty();
+        for (inst_id, result, constant, ty) in updates {
             func.insts[inst_id].op = Op::Const(constant);
             func.value_types[result] = ty;
             changed = true;
@@ -1119,6 +1131,39 @@ mod tests {
             find_inst_for(&func, c).op,
             Op::Const(Constant::UInt(15))
         ));
+    }
+
+    #[test]
+    fn folding_keeps_the_recorded_type() {
+        let sig = FunctionSig {
+            return_ty: Type::UInt(32),
+            ..Default::default()
+        };
+        let mut fb = fb_with_registry("test", sig);
+        let one = fb.const_int(1);
+        let shifted = fb.ushr(one, one);
+        fb.ret(Some(shifted));
+        let (func, _) = apply_fold(fb.build());
+        assert!(matches!(
+            find_inst_for(&func, shifted).op,
+            Op::Const(Constant::UInt(0))
+        ));
+        assert_eq!(func.value_types[shifted], Type::UInt(32));
+    }
+
+    /// Folding would replace the ill-typed call by a well-typed constant, and
+    /// the type checker would not see it.
+    #[test]
+    fn a_result_of_another_type_is_not_folded() {
+        let mut fb = fb_with_registry("test", FunctionSig::default());
+        let one = fb.const_float(1.0);
+        let sum = fb
+            .try_call_named("add_f64", &[one, one], Type::String)
+            .unwrap();
+        fb.ret(None);
+        let (func, _) = apply_fold(fb.build());
+        assert!(matches!(find_inst_for(&func, sum).op, Op::Call { .. }));
+        assert_eq!(func.value_types[sum], Type::String);
     }
 
     /// A block param receiving `0.0` on one edge and `-0.0` on the other is
