@@ -4,16 +4,10 @@
 //! becomes a free function (`passage_<name>()`), and widget definitions become
 //! separate callable functions.
 //!
-//! The translation uses SystemCalls for all runtime interactions:
-//! - `SugarCube.State` — story variable get/set (`$var`)
-//! - `SugarCube.Output` — text/print/html/link/break rendering
-//! - `SugarCube.Navigation` — goto/back/return
-//! - `SugarCube.Audio` — audio macros
-//! - `SugarCube.DOM` — DOM manipulation macros
-//! - `SugarCube.Widget` — unknown macro invocation (widget call)
-//! - `SugarCube.Engine` — engine operations (eval, clone, etc.)
+//! Each function receives the runtime (`_rt`); what it calls is listed in
+//! `runtime_fns`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -22,16 +16,17 @@ use oxc_span::{GetSpan, SourceType};
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::{
-    BlockId, CmpKind, Constant, FuncId, Function, FunctionBuilder, FunctionSig, Type,
-    TypeVarAllocator, ValueId, Visibility,
+    BlockId, CmpKind, Constant, Function, FunctionBuilder, FunctionSig, ModuleBuilder, Type,
+    ValueId, Visibility,
 };
 
 use super::ast::*;
 use super::preprocess::{self, Preprocessed};
+use super::runtime_fns::{self as functions, FUNCTIONS, RUNTIME};
 use super::types;
+use crate::runtime_fns::{self, ir_type};
 
-/// Globals the runtime's `Engine.resolve` declares typed overloads for
-/// (`runtime/twine/ts/sugarcube/engine.ts`).
+/// The globals a passage may name.
 const RUNTIME_GLOBALS: &[&str] = &[
     "Math",
     "Number",
@@ -48,20 +43,30 @@ const RUNTIME_GLOBALS: &[&str] = &[
     "visited",
 ];
 
+/// What the translation of a passage takes from the story it is in.
+pub struct StoryContext {
+    /// Names of the `<<widget>>`s defined anywhere in the story.
+    pub widgets: HashSet<String>,
+    /// Names of the passages.
+    pub passages: HashSet<String>,
+}
+
 /// Translation context for a single passage/widget function.
-pub struct TranslateCtx {
+struct TranslateCtx<'a> {
+    mb: &'a mut ModuleBuilder,
+    story: &'a StoryContext,
+    /// The runtime, which the function receives.
+    rt: ValueId,
     /// The IR function builder.
-    pub fb: FunctionBuilder,
-    /// Names of `<<widget>>`s defined anywhere in the story.
-    known_widgets: HashSet<String>,
-    /// Map from parameter name → ValueId (for arrow function parameters).
-    local_params: HashMap<String, ValueId>,
-    /// Whether we're inside a `<<nobr>>` / `<<silently>>` block.
+    fb: FunctionBuilder,
+    /// Whether we're inside a `<<silently>>` block.
     suppress_output: bool,
-    /// Whether line breaks are suppressed (inside `<<nobr>>`).
-    suppress_line_breaks: bool,
+    /// Whether we're inside a `<<nobr>>` block, which makes line breaks spaces.
+    in_nobr: bool,
+    /// The HTML elements the current node is in.
+    open_tags: Vec<String>,
     /// Extracted widget definitions (name, body nodes, source) accumulated during translation.
-    pub widgets: Vec<(String, Vec<Node>, String)>,
+    widgets: Vec<(String, Vec<Node>, String)>,
     /// The passage/widget function name (for diagnostic messages).
     func_name: String,
     /// The full passage source text (for slicing Expr byte ranges).
@@ -69,8 +74,7 @@ pub struct TranslateCtx {
     /// Constructs this translator does not implement, one message each. Any entry
     /// makes translation of the enclosing function fail.
     errors: Vec<String>,
-    /// The first builder error (a builtin missing from the registry). `check` returns it
-    /// as is, ahead of `errors`.
+    /// The first error of the IR builder. `check` returns it as is, ahead of `errors`.
     core_error: Option<CoreError>,
 }
 
@@ -84,124 +88,51 @@ enum Place {
     Index(ValueId, ValueId),
 }
 
-/// What evaluating an expression does besides giving its value.
-#[derive(Default)]
-struct Effects {
-    /// It may have side effects: it calls, constructs, assigns or deletes.
-    any: bool,
-    /// It may print as statements: it assigns, or evaluates a part conditionally.
-    statements: bool,
+/// The elements in which SugarCube ignores line breaks (`htmlTag` parser, `nobrTags`).
+const NOBR_TAGS: &[&str] = &[
+    "audio", "colgroup", "datalist", "dl", "figure", "meter", "ol", "optgroup", "picture",
+    "progress", "ruby", "select", "table", "tbody", "tfoot", "thead", "tr", "ul", "video",
+];
+
+/// Whether the text of a link or the name of a passage that does not exist is what
+/// SugarCube shows for it. It evaluates the text as TwineScript, and shows the text itself
+/// if that throws or gives something else than a string or a number
+/// (`Wikifier.helpers.evalText`).
+///
+/// It is if the text does not parse, and if it is one name that starts with a capital
+/// letter: no property of the global object with such a name is a string, or a number that
+/// is written otherwise. (`name` and `length`, for example, are properties of the window.)
+fn evaluates_to_itself(text: &str) -> bool {
+    let is_name = text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text.chars().all(|c| c.is_ascii_alphanumeric());
+    let js = preprocess::preprocess(text).js;
+    let allocator = Allocator::default();
+    is_name
+        || !OxcParser::new(&allocator, &js, SourceType::cjs())
+            .parse()
+            .errors
+            .is_empty()
 }
 
-impl Effects {
-    fn of_arguments(arguments: &[js::Argument<'_>]) -> Self {
-        let mut effects = Self::default();
-        for argument in arguments {
-            match argument {
-                js::Argument::SpreadElement(spread) => {
-                    // Iterating calls the iterator.
-                    effects.any = true;
-                    effects.add(&spread.argument);
-                }
-                _ => effects.add(argument.to_expression()),
-            }
-        }
-        effects
-    }
-
-    fn add(&mut self, expr: &js::Expression<'_>) {
-        match expr {
-            js::Expression::BooleanLiteral(_)
-            | js::Expression::NullLiteral(_)
-            | js::Expression::NumericLiteral(_)
-            | js::Expression::StringLiteral(_)
-            | js::Expression::RegExpLiteral(_)
-            | js::Expression::Identifier(_) => {}
-            js::Expression::ParenthesizedExpression(e) => self.add(&e.expression),
-            js::Expression::StaticMemberExpression(e) => self.add(&e.object),
-            js::Expression::ComputedMemberExpression(e) => {
-                self.add(&e.object);
-                self.add(&e.expression);
-            }
-            js::Expression::UnaryExpression(e) => {
-                self.any |= e.operator == js::UnaryOperator::Delete;
-                self.add(&e.argument);
-            }
-            js::Expression::BinaryExpression(e) => {
-                self.add(&e.left);
-                self.add(&e.right);
-            }
-            js::Expression::LogicalExpression(e) => {
-                self.statements = true;
-                self.add(&e.left);
-                self.add(&e.right);
-            }
-            js::Expression::ConditionalExpression(e) => {
-                self.statements = true;
-                self.add(&e.test);
-                self.add(&e.consequent);
-                self.add(&e.alternate);
-            }
-            js::Expression::TemplateLiteral(e) => {
-                e.expressions.iter().for_each(|e| self.add(e));
-            }
-            js::Expression::CallExpression(e) => {
-                self.any = true;
-                self.add(&e.callee);
-                self.add_arguments(&e.arguments);
-            }
-            js::Expression::NewExpression(e) => {
-                self.any = true;
-                self.add(&e.callee);
-                self.add_arguments(&e.arguments);
-            }
-            js::Expression::ArrayExpression(e) => {
-                for element in &e.elements {
-                    match element {
-                        js::ArrayExpressionElement::SpreadElement(spread) => {
-                            self.any = true;
-                            self.add(&spread.argument);
-                        }
-                        js::ArrayExpressionElement::Elision(_) => {}
-                        _ => self.add(element.to_expression()),
-                    }
-                }
-            }
-            _ => {
-                self.any = true;
-                self.statements = true;
-            }
-        }
-    }
-
-    fn add_arguments(&mut self, arguments: &[js::Argument<'_>]) {
-        let of = Self::of_arguments(arguments);
-        self.any |= of.any;
-        self.statements |= of.statements;
-    }
-}
-
-impl TranslateCtx {
-    pub fn new(
-        name: &str,
-        source: &str,
-        registry: &HashMap<String, FuncId>,
-        type_vars: &TypeVarAllocator,
-    ) -> Self {
+impl<'a> TranslateCtx<'a> {
+    fn new(name: &str, source: &str, story: &'a StoryContext, mb: &'a mut ModuleBuilder) -> Self {
         let sig = FunctionSig {
-            params: vec![],
+            params: vec![ir_type(mb, RUNTIME)],
             return_ty: Type::Void,
             defaults: vec![],
             has_rest_param: false,
         };
-        let mut fb = FunctionBuilder::new(name, sig, Visibility::Public, type_vars);
-        fb.set_registry(registry.clone());
+        let mut fb = FunctionBuilder::new(name, sig, Visibility::Public, mb.type_vars());
+        let rt = fb.param(0);
+        fb.name_value(rt, "_rt".to_string());
         Self {
+            mb,
+            story,
+            rt,
             fb,
-            known_widgets: HashSet::new(),
-            local_params: HashMap::new(),
             suppress_output: false,
-            suppress_line_breaks: false,
+            in_nobr: false,
+            open_tags: Vec::new(),
             widgets: Vec::new(),
             func_name: name.to_string(),
             source: source.to_string(),
@@ -236,17 +167,24 @@ impl TranslateCtx {
         self.core_error.get_or_insert(e);
     }
 
-    /// Call a registered builtin by name. A name missing from the registry is recorded as
-    /// the translation's error; the returned value is a placeholder that is never emitted
-    /// because `check` fails.
-    fn call_builtin(&mut self, name: &str, args: &[ValueId], ret_ty: Type) -> ValueId {
-        match self.fb.try_call_named(name, args, ret_ty) {
+    /// Call the function `name` of [`FUNCTIONS`]; see [`runtime_fns::call`]. An error is
+    /// recorded, and the returned value is a placeholder that is never emitted.
+    fn call(&mut self, name: &str, args: &[ValueId], known: Option<Type>) -> ValueId {
+        match runtime_fns::call(self.mb, &mut self.fb, FUNCTIONS, name, args, known) {
             Ok(v) => v,
             Err(e) => {
-                self.core_error.get_or_insert(e);
+                self.record_core_error(e);
                 self.fb.const_null()
             }
         }
+    }
+
+    /// Call a function of the runtime object.
+    fn runtime(&mut self, name: &str, args: &[ValueId]) -> ValueId {
+        let args: Vec<ValueId> = std::iter::once(self.rt)
+            .chain(args.iter().copied())
+            .collect();
+        self.call(name, &args, None)
     }
 
     // ── Output helpers ─────────────────────────────────────────────────
@@ -256,16 +194,18 @@ impl TranslateCtx {
             return;
         }
         let s = self.fb.const_string(text);
-        self.fb
-            .system_call("SugarCube.Output", "text", &[s], Type::Void);
+        self.runtime("output_text", &[s]);
     }
 
     fn emit_print(&mut self, value: ValueId) {
         if self.suppress_output {
             return;
         }
-        self.fb
-            .system_call("SugarCube.Output", "print", &[value], Type::Void);
+        let name = match self.fb.value_type(value) {
+            Type::Float(64) | Type::Bool => "output_print",
+            _ => "output_print_markup",
+        };
+        self.runtime(name, &[value]);
     }
 
     fn emit_structured_open(
@@ -283,8 +223,7 @@ impl TranslateCtx {
             args.push(self.fb.const_string(k));
             args.push(self.fb.const_string(v));
         }
-        self.fb
-            .system_call("SugarCube.Output", "open_element", &args, Type::Void);
+        self.runtime("output_open_element", &args);
 
         // Apply dynamic @attr="expr" attributes
         self.emit_dynamic_attrs(dynamic_attrs);
@@ -294,8 +233,7 @@ impl TranslateCtx {
         if self.suppress_output {
             return;
         }
-        self.fb
-            .system_call("SugarCube.Output", "close_element", &[], Type::Void);
+        self.runtime("output_close_element", &[]);
     }
 
     fn emit_structured_void(
@@ -313,8 +251,7 @@ impl TranslateCtx {
             args.push(self.fb.const_string(k));
             args.push(self.fb.const_string(v));
         }
-        self.fb
-            .system_call("SugarCube.Output", "void_element", &args, Type::Void);
+        self.runtime("output_void_element", &args);
 
         // Apply dynamic @attr="expr" attributes
         self.emit_dynamic_attrs(dynamic_attrs);
@@ -327,53 +264,61 @@ impl TranslateCtx {
         for (attr_name, expr_str) in dynamic_attrs {
             let val = self.lower_raw_expr_str(expr_str);
             let name_val = self.fb.const_string(attr_name);
-            self.fb.system_call(
-                "SugarCube.Output",
-                "set_attribute",
-                &[name_val, val],
-                Type::Void,
-            );
+            self.runtime("output_set_attribute", &[name_val, val]);
         }
     }
 
+    fn in_nobr_tag(&self) -> bool {
+        self.open_tags
+            .last()
+            .is_some_and(|tag| NOBR_TAGS.contains(&tag.as_str()))
+    }
+
     fn emit_line_break(&mut self) {
-        if self.suppress_output || self.suppress_line_breaks {
+        if self.suppress_output || self.in_nobr_tag() {
             return;
         }
-        self.fb
-            .system_call("SugarCube.Output", "break", &[], Type::Void);
+        self.runtime("output_break", &[]);
+    }
+
+    /// Refuse a tag that SugarCube's `htmlTag` parser gives more than its attributes.
+    fn check_html_tag(&mut self, tag: &str, attrs: &[(String, String)]) {
+        if matches!(tag, "script" | "style" | "svg" | "nowiki" | "html") {
+            self.unhandled(format!("`<{tag}>` (SugarCube does not wikify its content)"));
+        }
+        for (name, _) in attrs {
+            if name == "data-passage" || name.starts_with("sc-eval:") {
+                self.unhandled(format!(
+                    "`{name}` attribute of `<{tag}>` (SugarCube makes the element a link, or \
+                     evaluates the value)"
+                ));
+            }
+        }
     }
 
     // ── setup object helpers ────────────────────────────────────────────
 
-    /// Read `setup.field` as `SugarCube.Setup.get("field")`.
+    /// Read `setup.field`.
     fn setup_get(&mut self, field: &str) -> ValueId {
         let n = self.fb.const_string(field);
-        let ty = self.fb.fresh_var();
-        self.fb.system_call("SugarCube.Setup", "get", &[n], ty)
+        self.runtime("setup_get", &[n])
     }
 
-    /// Write `setup.field = value` as `SugarCube.Setup.set("field", value)`.
+    /// Write `setup.field = value`.
     fn setup_set(&mut self, field: &str, value: ValueId) {
         let n = self.fb.const_string(field);
-        self.fb
-            .system_call("SugarCube.Setup", "set", &[n, value], Type::Void);
+        self.runtime("setup_set", &[n, value]);
     }
 
-    /// A bare identifier is a global lookup in the runtime (`globalThis[name]`, then the
-    /// passage registry). The runtime's typed `resolve` overloads are its contract for
-    /// which globals translated code may name; any other name (`window`, `globalThis`,
-    /// `Function`, `Macro`, ...) could reach arbitrary runtime state the translation does
-    /// not model, so it is refused rather than looked up by name.
-    fn resolve_global(&mut self, name: &str) -> ValueId {
+    /// The value of a global. A name that is not in [`RUNTIME_GLOBALS`] (`window`,
+    /// `globalThis`, `Function`, `Macro`, ...) could reach arbitrary state the translation
+    /// does not model.
+    fn global_value(&mut self, name: &str) -> ValueId {
         if !RUNTIME_GLOBALS.contains(&name) {
-            return self.unhandled(format!(
-                "global identifier `{name}` (only the globals the runtime's `resolve` declares are supported)"
-            ));
+            return self.unhandled(format!("global identifier `{name}`"));
         }
         let n = self.fb.const_string(name);
-        let ty = self.fb.fresh_var();
-        self.fb.system_call("SugarCube.Engine", "resolve", &[n], ty)
+        self.call("js_global", &[n], None)
     }
 
     // ── Result types ────────────────────────────────────────────────────
@@ -394,46 +339,83 @@ impl TranslateCtx {
     fn numeric(&mut self, value: ValueId) -> ValueId {
         match types::to_numeric(&self.operand(value)) {
             types::Numeric::Number => value,
-            types::Numeric::Converted => self.fb.coerce(value, Type::Float(64)),
-            types::Numeric::Unknown => {
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("SugarCube.Engine", "to_numeric", &[value], ty)
-            }
+            types::Numeric::Converted => self.converted_to_number(value),
+            types::Numeric::Unknown => self.call("js_to_numeric", &[value], None),
         }
     }
 
-    /// The operand of an operator that applies `ToNumeric`, converted here if its type
-    /// says that it is some other primitive than a Number.
+    /// ECMA-262 `ToNumber` of a primitive.
+    fn converted_to_number(&mut self, value: ValueId) -> ValueId {
+        if self.fb.value_type(value) == Type::String {
+            self.call("js_string_to_number", &[value], None)
+        } else {
+            self.fb.coerce(value, Type::Float(64))
+        }
+    }
+
+    /// The operand of an operator that applies `ToNumeric`, as a `Float(64)` if its type
+    /// says that it is a primitive.
     fn known_number(&mut self, value: ValueId) -> ValueId {
         match types::to_numeric(&self.operand(value)) {
-            types::Numeric::Converted => self.fb.coerce(value, Type::Float(64)),
-            types::Numeric::Number | types::Numeric::Unknown => value,
+            types::Numeric::Number if self.fb.value_type(value) == Type::Float(64) => value,
+            types::Numeric::Number | types::Numeric::Converted => self.converted_to_number(value),
+            types::Numeric::Unknown => value,
         }
     }
 
-    /// A JavaScript arithmetic operator other than `+`, as the engine method `name`.
-    fn arithmetic(&mut self, name: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
+    /// Whether the value is a primitive the IR can convert to a String.
+    fn is_primitive(&self, value: ValueId) -> bool {
+        matches!(
+            self.fb.value_type(value),
+            Type::Float(64) | Type::Bool | Type::String
+        )
+    }
+
+    /// ECMA-262 `ToString` of a primitive.
+    fn primitive_to_string(&mut self, value: ValueId) -> ValueId {
+        if self.fb.value_type(value) == Type::String {
+            value
+        } else {
+            self.call("js_primitive_to_string", &[value], None)
+        }
+    }
+
+    /// A JavaScript arithmetic operator other than `+`: the function `numbers` of two
+    /// numbers, or `any` of operands of unknown types.
+    fn arithmetic(&mut self, numbers: &str, any: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
         let ty = types::arithmetic(&self.operand(lhs), &self.operand(rhs));
-        let ty = self.type_or_var(ty);
         let lhs = self.known_number(lhs);
         let rhs = self.known_number(rhs);
-        self.fb
-            .system_call("SugarCube.Engine", name, &[lhs, rhs], ty)
+        let number = Type::Float(64);
+        if self.fb.value_type(lhs) == number && self.fb.value_type(rhs) == number {
+            self.call(numbers, &[lhs, rhs], Some(number))
+        } else {
+            self.call(any, &[lhs, rhs], ty)
+        }
     }
 
     /// The JavaScript `+` operator.
     fn addition(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
         let ty = types::addition(&self.operand(lhs), &self.operand(rhs));
         // Of the primitives, only a String makes `+` a concatenation.
-        let (lhs, rhs) = if ty == Some(Type::Float(64)) {
-            (self.known_number(lhs), self.known_number(rhs))
+        if ty == Some(Type::Float(64)) {
+            return self.arithmetic("add_f64", "js_add", lhs, rhs);
+        }
+        if ty == Some(Type::String) && self.is_primitive(lhs) && self.is_primitive(rhs) {
+            let lhs = self.primitive_to_string(lhs);
+            let rhs = self.primitive_to_string(rhs);
+            return self.call("concat_str", &[lhs, rhs], ty);
+        }
+        self.call("js_add", &[lhs, rhs], ty)
+    }
+
+    /// The JavaScript `==` operator, which is `===` for operands of one primitive type.
+    fn loosely_equal(&mut self, kind: CmpKind, any: &str, lhs: ValueId, rhs: ValueId) -> ValueId {
+        if self.is_primitive(lhs) && self.fb.value_type(lhs) == self.fb.value_type(rhs) {
+            self.fb.cmp(kind, lhs, rhs)
         } else {
-            (lhs, rhs)
-        };
-        let ty = self.type_or_var(ty);
-        self.fb
-            .system_call("SugarCube.Engine", "add", &[lhs, rhs], ty)
+            self.call(any, &[lhs, rhs], None)
+        }
     }
 
     /// A JavaScript bitwise operator whose result is an Int32.
@@ -468,75 +450,93 @@ impl TranslateCtx {
     }
 
     fn read_property(&mut self, obj: ValueId, name: &str) -> ValueId {
+        if name == "length" && self.fb.value_type(obj) == Type::String {
+            let length = self.call("string_length_str", &[obj], Some(Type::Int(32)));
+            return self.fb.coerce(length, Type::Float(64));
+        }
         let ty = types::property(&self.fb.value_type(obj), name);
         let ty = self.type_or_var(ty);
         self.fb.get_field(obj, name, ty)
     }
 
     /// Lower a call as JavaScript evaluates it: the object of the callee, then the
-    /// arguments, then the call with the object as `this`.
+    /// arguments, then the call.
+    ///
+    /// A function that reads `this` needs the object of its callee. The IR has no call that
+    /// passes one, so a method is called only if the type of the object, or the global it
+    /// is, says which function it is.
     fn lower_oxc_call(&mut self, call: &js::CallExpression<'_>, pp: &Preprocessed) -> ValueId {
+        const NO_THIS: &str = "the function is not known, and the IR has no call of a function \
+                               value with a `this`";
         let mut callee = &call.callee;
         while let js::Expression::ParenthesizedExpression(paren) = callee {
             callee = &paren.expression;
         }
-        // The name of a global, if that is what the expression reads.
-        let global = |ctx: &Self, expr: &js::Expression<'_>| match expr {
-            js::Expression::Identifier(ident)
-                if RUNTIME_GLOBALS.contains(&ident.name.as_str())
-                    && !ctx.local_params.contains_key(ident.name.as_str()) =>
-            {
+        let global = |expr: &js::Expression<'_>| match expr {
+            js::Expression::Identifier(ident) if RUNTIME_GLOBALS.contains(&ident.name.as_str()) => {
                 Some(ident.name.to_string())
             }
             _ => None,
         };
-        match callee {
-            js::Expression::StaticMemberExpression(mem)
-                if !mem.optional && !is_setup_ident(&mem.object) =>
-            {
+        let (function, mut args) = match callee {
+            js::Expression::StaticMemberExpression(mem) if !mem.optional => {
                 let name = mem.property.name.as_str();
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let ty = match global(self, &mem.object) {
-                    Some(global) => types::global_method_call(&global, name),
-                    None => types::method_call(&self.fb.value_type(obj), name),
-                };
-                let ty = self.type_or_var(ty);
-                // The emitted call reads the method where it is printed, which is after
-                // any argument that takes statements of its own.
-                let arguments = Effects::of_arguments(&call.arguments);
-                if arguments.any && arguments.statements {
-                    return self.unhandled(format!(
-                        "call of the method `{name}` with arguments that have side effects and \
-                         do not print as expressions: the method is read before the arguments, \
-                         and the IR has no call of a function value with a `this`"
-                    ));
+                if let Some(global) = global(&mem.object) {
+                    let Some(function) = functions::global_method(&global, name) else {
+                        return self.unhandled(format!("call of `{global}.{name}`"));
+                    };
+                    (function, vec![])
+                } else {
+                    if is_setup_ident(&mem.object) {
+                        return self.unhandled(format!("call of `setup.{name}`: {NO_THIS}"));
+                    }
+                    let object = self.lower_oxc_expr(&mem.object, pp);
+                    let ty = self.fb.value_type(object);
+                    let Some(function) = functions::method(&ty, name) else {
+                        return self.unhandled(format!("call of the method `{name}`: {NO_THIS}"));
+                    };
+                    (function, vec![object])
                 }
-                let args = self.lower_oxc_arguments(&call.arguments, pp);
-                self.fb.call_method(obj, name, &args, ty)
             }
-            js::Expression::ComputedMemberExpression(mem) if !mem.optional => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let idx = self.lower_oxc_expr(&mem.expression, pp);
-                if Effects::of_arguments(&call.arguments).any {
-                    return self.unhandled(
-                        "call of a computed method with arguments that have side effects: the \
-                         method is read before the arguments, and the IR has no call of a \
-                         function value with a `this`",
-                    );
-                }
-                let args = self.lower_oxc_arguments(&call.arguments, pp);
-                let ty = self.fb.fresh_var();
-                let method = self.fb.get_index(obj, idx, ty);
-                let ty = self.fb.fresh_var();
-                self.fb.call_indirect(method, &args, ty)
+            js::Expression::ComputedMemberExpression(_) => {
+                return self.unhandled(format!("call of a computed method: {NO_THIS}"));
             }
             _ => {
-                let ty = global(self, callee).and_then(|name| types::global_call(&name));
-                let ty = self.type_or_var(ty);
-                let function = self.lower_oxc_expr(callee, pp);
-                let args = self.lower_oxc_arguments(&call.arguments, pp);
-                self.fb.call_indirect(function, &args, ty)
+                let args = |ctx: &mut Self| ctx.lower_oxc_arguments(&call.arguments, pp);
+                let Some(name) = global(callee) else {
+                    let function = self.lower_oxc_expr(callee, pp);
+                    let args = args(self);
+                    let ty = self.fb.fresh_var();
+                    return self.fb.call_indirect(function, &args, ty);
+                };
+                match (name.as_str(), functions::global_function(&name)) {
+                    (_, Some(function)) => (function, vec![]),
+                    ("visited", _) => ("visited", vec![self.rt]),
+                    ("Number" | "String", _) => {
+                        let args = args(self);
+                        return self.convert(&name, &args);
+                    }
+                    _ => return self.unhandled(format!("call of the global `{name}`")),
+                }
             }
+        };
+        if call.arguments.iter().any(|a| a.is_spread()) {
+            return self.unhandled("spread argument of a built-in function");
+        }
+        args.extend(self.lower_oxc_arguments(&call.arguments, pp));
+        self.call(function, &args, None)
+    }
+
+    /// `Number(value)` or `String(value)`.
+    fn convert(&mut self, global: &str, args: &[ValueId]) -> ValueId {
+        let &[value] = args else {
+            return self.unhandled(format!("`{global}` with {} arguments", args.len()));
+        };
+        match global {
+            "Number" if self.is_primitive(value) => self.known_number(value),
+            "Number" => self.call("global_number", &[value], None),
+            _ if self.is_primitive(value) => self.primitive_to_string(value),
+            _ => self.call("global_string", &[value], None),
         }
     }
 
@@ -566,7 +566,7 @@ impl TranslateCtx {
     // ── Expression lowering (oxc-based) ───────────────────────────────
 
     /// Lower an `Expr` (byte range) by extracting the source text and parsing with oxc.
-    pub fn lower_expr(&mut self, expr: &Expr) -> ValueId {
+    fn lower_expr(&mut self, expr: &Expr) -> ValueId {
         let src = self.source.clone();
         let text = &src[expr.start..expr.end];
         self.lower_raw_expr_str(text)
@@ -657,8 +657,6 @@ impl TranslateCtx {
 
     /// Walk an oxc AST expression and produce IR.
     fn lower_oxc_expr(&mut self, expr: &js::Expression<'_>, pp: &Preprocessed) -> ValueId {
-        // Rewrite `setup.X` → `SugarCube.Setup.get("X")` at the call site rather
-        // than going through `Engine.resolve("setup")` first.
         if let js::Expression::StaticMemberExpression(mem) = expr {
             if is_setup_ident(&mem.object) {
                 return self.setup_get(mem.property.name.as_str());
@@ -673,22 +671,9 @@ impl TranslateCtx {
             }
             js::Expression::StringLiteral(lit) => self.fb.const_string(lit.value.as_str()),
             js::Expression::RegExpLiteral(lit) => {
-                // new RegExp(pattern, flags)
                 let pattern = self.fb.const_string(lit.regex.pattern.text.as_str());
-                let flags_str = lit.regex.flags.to_string();
-                let flags = self.fb.const_string(&flags_str);
-                let regexp_name = self.fb.const_string("RegExp");
-                let resolve_ty = self.fb.fresh_var();
-                let regexp =
-                    self.fb
-                        .system_call("SugarCube.Engine", "resolve", &[regexp_name], resolve_ty);
-                let mut new_args = vec![regexp, pattern];
-                if !flags_str.is_empty() {
-                    new_args.push(flags);
-                }
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("SugarCube.Engine", "new", &new_args, ty)
+                let flags = self.fb.const_string(lit.regex.flags.to_string());
+                self.call("js_regexp", &[pattern, flags], None)
             }
             js::Expression::TemplateLiteral(tl) => self.lower_template_literal(tl, pp),
             js::Expression::Identifier(ident) => {
@@ -696,8 +681,7 @@ impl TranslateCtx {
                 // Check SugarCube variable sigils
                 if let Some(var_name) = name.strip_prefix('$') {
                     let n = self.fb.const_string(var_name);
-                    let ty = self.fb.fresh_var();
-                    return self.fb.system_call("SugarCube.State", "get", &[n], ty);
+                    return self.runtime("state_get", &[n]);
                 }
                 if let Some(stripped) = name.strip_prefix('_') {
                     // Temp variable (only if followed by alphanumeric, which the
@@ -706,16 +690,12 @@ impl TranslateCtx {
                         return self.refuse_temp(stripped);
                     }
                 }
-                // Check if identifier is a known local parameter
-                if let Some(&param_val) = self.local_params.get(name) {
-                    return param_val;
-                }
                 if name == "undefined" {
                     return self.unhandled(
                         "`undefined` (the IR has no undefined constant; null is a different value)",
                     );
                 }
-                self.resolve_global(name)
+                self.global_value(name)
             }
             js::Expression::StaticMemberExpression(mem) => {
                 if mem.optional {
@@ -754,9 +734,7 @@ impl TranslateCtx {
                 for a in &new.arguments {
                     all_args.push(self.lower_oxc_argument(a, pp));
                 }
-                let ty = self.fb.fresh_var();
-                self.fb
-                    .system_call("SugarCube.Engine", "new", &all_args, ty)
+                self.call("js_new", &all_args, None)
             }
             js::Expression::UnaryExpression(unary) => self.lower_oxc_unary(unary, pp),
             js::Expression::UpdateExpression(update) => self.lower_oxc_update(update, pp),
@@ -866,15 +844,11 @@ impl TranslateCtx {
             let expr_start = unary.span.start as usize;
             if pp.def_positions.contains(&expr_start) {
                 let val = self.lower_oxc_expr(&unary.argument, pp);
-                return self
-                    .fb
-                    .system_call("SugarCube.Engine", "def", &[val], Type::Bool);
+                return self.call("js_is_defined", &[val], None);
             }
             if pp.ndef_positions.contains(&expr_start) {
                 let val = self.lower_oxc_expr(&unary.argument, pp);
-                return self
-                    .fb
-                    .system_call("SugarCube.Engine", "ndef", &[val], Type::Bool);
+                return self.call("js_is_undefined", &[val], None);
             }
             if pp.clone_positions.contains(&expr_start) {
                 self.lower_oxc_expr(&unary.argument, pp);
@@ -886,11 +860,13 @@ impl TranslateCtx {
         match unary.operator {
             js::UnaryOperator::UnaryNegation => {
                 let ty = types::negation(&self.operand(val));
-                let ty = self.type_or_var(ty);
                 let val = self.known_number(val);
-                self.fb.system_call("SugarCube.Engine", "neg", &[val], ty)
+                match ty {
+                    Some(_) => self.call("neg_f64", &[val], ty),
+                    None => self.call("js_neg", &[val], None),
+                }
             }
-            js::UnaryOperator::UnaryPlus => self.fb.coerce(val, Type::Float(64)),
+            js::UnaryOperator::UnaryPlus => self.converted_to_number(val),
             js::UnaryOperator::LogicalNot => self.fb.not(val),
             js::UnaryOperator::BitwiseNot => {
                 if types::negation(&self.operand(val)).is_none() {
@@ -901,16 +877,12 @@ impl TranslateCtx {
                 let val = self.int32_operand(val);
                 self.fb.bit_not(val)
             }
-            js::UnaryOperator::Typeof => {
-                self.fb
-                    .system_call("SugarCube.Engine", "typeof", &[val], Type::String)
-            }
+            js::UnaryOperator::Typeof => self.call("js_typeof", &[val], None),
             js::UnaryOperator::Void => self
                 .unhandled("`void` (the IR has no undefined constant; null is a different value)"),
-            js::UnaryOperator::Delete => {
-                self.fb
-                    .system_call("SugarCube.Engine", "delete", &[val], Type::Bool)
-            }
+            js::UnaryOperator::Delete => self.unhandled(
+                "`delete` (it removes a property, and the IR has only the value it read)",
+            ),
         }
     }
 
@@ -959,8 +931,7 @@ impl TranslateCtx {
         match place {
             Place::StoryVar(name) => {
                 let n = self.fb.const_string(name.as_str());
-                let ty = self.fb.fresh_var();
-                self.fb.system_call("SugarCube.State", "get", &[n], ty)
+                self.runtime("state_get", &[n])
             }
             Place::Setup(name) => self.setup_get(name),
             Place::Field(object, name) => self.read_property(*object, name),
@@ -975,8 +946,7 @@ impl TranslateCtx {
         match place {
             Place::StoryVar(name) => {
                 let n = self.fb.const_string(name.as_str());
-                self.fb
-                    .system_call("SugarCube.State", "set", &[n, value], Type::Void);
+                self.runtime("state_set", &[n, value]);
             }
             Place::Setup(name) => self.setup_set(name, value),
             Place::Field(object, name) => self.fb.set_field(*object, name.as_str(), value),
@@ -995,18 +965,15 @@ impl TranslateCtx {
         let val = self.read_place(&place);
         let val = self.numeric(val);
         let one = self.fb.const_float(1.0);
+        let (numbers, any) = match update.operator {
+            js::UpdateOperator::Increment => ("add_f64", "js_add"),
+            js::UpdateOperator::Decrement => ("sub_f64", "js_sub"),
+        };
         // A BigInt is added a BigInt, so the result is what an unknown operand is.
-        let ty = match self.fb.value_type(val) {
-            unknown @ Type::InferVar(_) => unknown,
-            _ => Type::Float(64),
+        let new_val = match self.fb.value_type(val) {
+            unknown @ Type::InferVar(_) => self.call(any, &[val, one], Some(unknown)),
+            _ => self.arithmetic(numbers, any, val, one),
         };
-        let method = match update.operator {
-            js::UpdateOperator::Increment => "add",
-            js::UpdateOperator::Decrement => "sub",
-        };
-        let new_val = self
-            .fb
-            .system_call("SugarCube.Engine", method, &[val, one], ty);
         self.write_place(&place, new_val);
         if update.prefix {
             new_val
@@ -1020,20 +987,17 @@ impl TranslateCtx {
         let rhs = self.lower_oxc_expr(&bin.right, pp);
 
         match bin.operator {
-            // JavaScript arithmetic is dynamically typed — use engine system calls.
             js::BinaryOperator::Addition => self.addition(lhs, rhs),
-            js::BinaryOperator::Subtraction => self.arithmetic("sub", lhs, rhs),
-            js::BinaryOperator::Multiplication => self.arithmetic("mul", lhs, rhs),
-            js::BinaryOperator::Division => self.arithmetic("div", lhs, rhs),
-            js::BinaryOperator::Remainder => self.arithmetic("rem", lhs, rhs),
-            js::BinaryOperator::Exponential => self.arithmetic("pow", lhs, rhs),
+            js::BinaryOperator::Subtraction => self.arithmetic("sub_f64", "js_sub", lhs, rhs),
+            js::BinaryOperator::Multiplication => self.arithmetic("mul_f64", "js_mul", lhs, rhs),
+            js::BinaryOperator::Division => self.arithmetic("div_f64", "js_div", lhs, rhs),
+            js::BinaryOperator::Remainder => self.arithmetic("rem_f64", "js_rem", lhs, rhs),
+            js::BinaryOperator::Exponential => self.arithmetic("pow_f64", "js_pow", lhs, rhs),
             js::BinaryOperator::Equality => {
-                self.fb
-                    .system_call("SugarCube.Engine", "loose_eq", &[lhs, rhs], Type::Bool)
+                self.loosely_equal(CmpKind::Eq, "js_loose_eq", lhs, rhs)
             }
             js::BinaryOperator::Inequality => {
-                self.fb
-                    .system_call("SugarCube.Engine", "loose_ne", &[lhs, rhs], Type::Bool)
+                self.loosely_equal(CmpKind::Ne, "js_loose_ne", lhs, rhs)
             }
             js::BinaryOperator::StrictEquality => self.fb.cmp(CmpKind::Eq, lhs, rhs),
             js::BinaryOperator::StrictInequality => self.fb.cmp(CmpKind::Ne, lhs, rhs),
@@ -1047,13 +1011,8 @@ impl TranslateCtx {
             js::BinaryOperator::ShiftLeft => self.bitwise(FunctionBuilder::shl, lhs, rhs),
             js::BinaryOperator::ShiftRight => self.bitwise(FunctionBuilder::shr, lhs, rhs),
             js::BinaryOperator::ShiftRightZeroFill => self.fb.ushr(lhs, rhs),
-            js::BinaryOperator::In => {
-                self.fb
-                    .system_call("SugarCube.Engine", "in", &[lhs, rhs], Type::Bool)
-            }
-            js::BinaryOperator::Instanceof => {
-                self.call_builtin(super::INSTANCEOF, &[lhs, rhs], Type::Bool)
-            }
+            js::BinaryOperator::In => self.call("js_in", &[lhs, rhs], None),
+            js::BinaryOperator::Instanceof => self.call("instanceof_val", &[lhs, rhs], None),
         }
     }
 
@@ -1062,10 +1021,7 @@ impl TranslateCtx {
         // `??` tests the left operand for null; `&&` and `||` test its truth.
         let cond = match log.operator {
             js::LogicalOperator::And | js::LogicalOperator::Or => lhs,
-            js::LogicalOperator::Coalesce => {
-                self.fb
-                    .system_call("SugarCube.Engine", "is_nullish", &[lhs], Type::Bool)
-            }
+            js::LogicalOperator::Coalesce => self.call("js_is_nullish", &[lhs], None),
         };
         let lhs_block = self.fb.current_block();
         let rhs_block = self.fb.create_block();
@@ -1165,13 +1121,14 @@ impl TranslateCtx {
         rhs: ValueId,
     ) -> ValueId {
         match op {
-            // JavaScript compound assignment is dynamically typed — use engine system calls.
             js::AssignmentOperator::Addition => self.addition(lhs, rhs),
-            js::AssignmentOperator::Subtraction => self.arithmetic("sub", lhs, rhs),
-            js::AssignmentOperator::Multiplication => self.arithmetic("mul", lhs, rhs),
-            js::AssignmentOperator::Division => self.arithmetic("div", lhs, rhs),
-            js::AssignmentOperator::Remainder => self.arithmetic("rem", lhs, rhs),
-            js::AssignmentOperator::Exponential => self.arithmetic("pow", lhs, rhs),
+            js::AssignmentOperator::Subtraction => self.arithmetic("sub_f64", "js_sub", lhs, rhs),
+            js::AssignmentOperator::Multiplication => {
+                self.arithmetic("mul_f64", "js_mul", lhs, rhs)
+            }
+            js::AssignmentOperator::Division => self.arithmetic("div_f64", "js_div", lhs, rhs),
+            js::AssignmentOperator::Remainder => self.arithmetic("rem_f64", "js_rem", lhs, rhs),
+            js::AssignmentOperator::Exponential => self.arithmetic("pow_f64", "js_pow", lhs, rhs),
             js::AssignmentOperator::BitwiseAnd => self.bitwise(FunctionBuilder::bit_and, lhs, rhs),
             js::AssignmentOperator::BitwiseOR => self.bitwise(FunctionBuilder::bit_or, lhs, rhs),
             js::AssignmentOperator::BitwiseXOR => self.bitwise(FunctionBuilder::bit_xor, lhs, rhs),
@@ -1206,18 +1163,20 @@ impl TranslateCtx {
             if !text.is_empty() {
                 let s = self.fb.const_string(text);
                 result = Some(match result {
-                    Some(acc) => self.call_builtin("concat_str", &[acc, s], Type::String),
+                    Some(acc) => self.call("concat_str", &[acc, s], Some(Type::String)),
                     None => s,
                 });
             }
             // Expression part (if not the last quasi)
             if i < tl.expressions.len() {
                 let val = self.lower_oxc_expr(&tl.expressions[i], pp);
-                let str_val =
-                    self.fb
-                        .system_call("SugarCube.Engine", "to_string", &[val], Type::String);
+                let str_val = if self.is_primitive(val) {
+                    self.primitive_to_string(val)
+                } else {
+                    self.call("js_to_string", &[val], None)
+                };
                 result = Some(match result {
-                    Some(acc) => self.call_builtin("concat_str", &[acc, str_val], Type::String),
+                    Some(acc) => self.call("concat_str", &[acc, str_val], Some(Type::String)),
                     None => str_val,
                 });
             }
@@ -1377,7 +1336,7 @@ impl TranslateCtx {
 
     // ── Node lowering ──────────────────────────────────────────────────
 
-    pub fn lower_node(&mut self, node: &Node) {
+    fn lower_node(&mut self, node: &Node) {
         match &node.kind {
             NodeKind::Text(text) => {
                 if !text.is_empty() {
@@ -1404,20 +1363,37 @@ impl TranslateCtx {
                          passage links from external links)"
                     ));
                 }
-                self.fb
-                    .system_call("SugarCube.Output", "image", &args, Type::Void);
+                self.check_evaluated(src);
+                self.runtime("output_image", &args);
             }
             NodeKind::HtmlOpen {
                 tag,
                 attrs,
                 dynamic_attrs,
-            } => self.emit_structured_open(tag, attrs, dynamic_attrs),
-            NodeKind::HtmlClose(_) => self.emit_structured_close(),
+            } => {
+                self.check_html_tag(tag, attrs);
+                self.emit_structured_open(tag, attrs, dynamic_attrs);
+                self.open_tags.push(tag.clone());
+            }
+            NodeKind::HtmlClose(tag) => {
+                if self.open_tags.last() != Some(tag) {
+                    self.unhandled(format!("`</{tag}>` that does not close the innermost tag"));
+                }
+                self.open_tags.pop();
+                self.emit_structured_close();
+            }
             NodeKind::HtmlVoid {
                 tag,
                 attrs,
                 dynamic_attrs,
-            } => self.emit_structured_void(tag, attrs, dynamic_attrs),
+            } => {
+                if tag == "br" && attrs.is_empty() && dynamic_attrs.is_empty() {
+                    self.emit_line_break();
+                } else {
+                    self.check_html_tag(tag, attrs);
+                    self.emit_structured_void(tag, attrs, dynamic_attrs);
+                }
+            }
             NodeKind::Comment(_) => {
                 // Comments produce no output
             }
@@ -1427,12 +1403,32 @@ impl TranslateCtx {
         }
     }
 
-    pub fn lower_nodes(&mut self, nodes: &[Node]) {
+    /// Lower the content of a passage, a widget or a macro. SugarCube wikifies each on its
+    /// own, so the HTML elements opened in it are closed in it.
+    fn lower_nodes(&mut self, nodes: &[Node]) {
+        let outside = self.open_tags.len();
+        let mut after_break = false;
         for node in nodes {
-            if let NodeKind::Text(text) = &node.kind {
-                self.reject_wiki_markup(text);
+            let is_break = matches!(node.kind, NodeKind::LineBreak);
+            if is_break && self.in_nobr {
+                // `<<nobr>>` replaces each run of line breaks with a space.
+                if !after_break {
+                    self.emit_text(" ");
+                }
+            } else {
+                if let NodeKind::Text(text) = &node.kind {
+                    self.reject_wiki_markup(text);
+                }
+                if matches!(node.kind, NodeKind::HtmlClose(_)) && self.open_tags.len() == outside {
+                    self.unhandled("closing HTML tag without an opening one");
+                }
+                self.lower_node(node);
             }
-            self.lower_node(node);
+            after_break = is_break;
+        }
+        if self.open_tags.len() > outside {
+            self.unhandled("HTML tag that is not closed where it is opened");
+            self.open_tags.truncate(outside);
         }
     }
 
@@ -1492,7 +1488,32 @@ impl TranslateCtx {
         }
     }
 
+    /// Refuse a link text, or the name of a passage or an image, that SugarCube may replace
+    /// with its value as TwineScript.
+    fn check_evaluated(&mut self, text: &str) {
+        if !self.story.passages.contains(text) && !evaluates_to_itself(text) {
+            self.unhandled(format!(
+                "`{text}` in link or image markup, which SugarCube evaluates as TwineScript"
+            ));
+        }
+    }
+
     fn lower_link(&mut self, link: &LinkNode) {
+        // SugarCube evaluates the text of a link as TwineScript unless it is left out and
+        // the passage exists.
+        if let LinkText::Plain(text) = &link.text {
+            let is_name = matches!(&link.target, LinkTarget::Name(name)
+                if name == text && self.story.passages.contains(name));
+            if !is_name && !evaluates_to_itself(text) {
+                self.unhandled(format!(
+                    "link text `{text}`, which SugarCube evaluates as TwineScript"
+                ));
+            }
+        }
+        if let LinkTarget::Name(name) = &link.target {
+            self.check_evaluated(name);
+        }
+
         // Build link text value
         let text_val = match &link.text {
             LinkText::Plain(s) => self.fb.const_string(s.as_str()),
@@ -1515,15 +1536,14 @@ impl TranslateCtx {
 
         let args = vec![text_val, target_val];
 
-        self.fb
-            .system_call("SugarCube.Output", "link", &args, Type::Void);
+        self.runtime("output_link", &args);
     }
 
     // ── Macro lowering ─────────────────────────────────────────────────
 
     /// Get the primary args from a macro. For block macros, args live in the
     /// first clause; for self-closing macros, they're in `mac.args` directly.
-    fn primary_args<'a>(&self, mac: &'a MacroNode) -> &'a MacroArgs {
+    fn primary_args<'m>(&self, mac: &'m MacroNode) -> &'m MacroArgs {
         if mac.clauses.is_empty() {
             &mac.args
         } else {
@@ -1531,7 +1551,7 @@ impl TranslateCtx {
         }
     }
 
-    pub fn lower_macro(&mut self, mac: &MacroNode) {
+    fn lower_macro(&mut self, mac: &MacroNode) {
         match mac.name.as_str() {
             // Assignment macros
             "set" => self.lower_set(mac),
@@ -1652,7 +1672,12 @@ impl TranslateCtx {
             }
 
             // A `<<widget>>` defined in this story.
-            name if self.known_widgets.contains(name) => self.lower_unknown_macro(mac),
+            name if self.story.widgets.contains(name) => {
+                self.unhandled(format!(
+                    "`<<{name}>>` widget call (a widget reads its arguments from `_args`, which \
+                     the translation has no place for)"
+                ));
+            }
 
             other => {
                 self.unhandled(format!(
@@ -1704,8 +1729,7 @@ impl TranslateCtx {
                     && var_name.chars().all(|c| c.is_alphanumeric() || c == '_') =>
             {
                 let n = self.fb.const_string(var_name);
-                self.fb
-                    .system_call("SugarCube.State", "unset", &[n], Type::Void);
+                self.runtime("state_unset", &[n]);
             }
             _ => {
                 self.unhandled(format!(
@@ -1853,13 +1877,11 @@ impl TranslateCtx {
         match &mac.args {
             MacroArgs::Expr(expr) => {
                 let target = self.lower_expr(expr);
-                self.fb
-                    .system_call("SugarCube.Navigation", "goto", &[target], Type::Void);
+                self.runtime("navigation_goto", &[target]);
             }
             MacroArgs::Raw(s) => {
                 let target = self.fb.const_string(s.trim());
-                self.fb
-                    .system_call("SugarCube.Navigation", "goto", &[target], Type::Void);
+                self.runtime("navigation_goto", &[target]);
             }
             other => {
                 self.unhandled(format!("`<<goto>>` with arguments {other:?}"));
@@ -1868,21 +1890,21 @@ impl TranslateCtx {
     }
 
     fn lower_nav(&mut self, mac: &MacroNode) {
-        let method = mac.name.as_str();
+        let function = match mac.name.as_str() {
+            "back" => "navigation_back",
+            _ => "navigation_return",
+        };
         match &mac.args {
             MacroArgs::Expr(expr) => {
                 let val = self.lower_expr(expr);
-                self.fb
-                    .system_call("SugarCube.Navigation", method, &[val], Type::Void);
+                self.runtime(function, &[val]);
             }
             MacroArgs::Raw(s) if !s.trim().is_empty() => {
                 let val = self.fb.const_string(s.trim());
-                self.fb
-                    .system_call("SugarCube.Navigation", method, &[val], Type::Void);
+                self.runtime(function, &[val]);
             }
             _ => {
-                self.fb
-                    .system_call("SugarCube.Navigation", method, &[], Type::Void);
+                self.runtime(function, &[]);
             }
         }
     }
@@ -1920,34 +1942,27 @@ impl TranslateCtx {
         }
         self.require_inert_body(mac);
 
-        let variant_val = self.fb.const_string(variant);
-        let mut args = vec![variant_val, text_val];
-        if let Some(p) = passage_val {
-            args.push(p);
-        }
-
-        self.fb
-            .system_call("SugarCube.Output", "link_block_start", &args, Type::Void);
+        match passage_val {
+            Some(passage) => self.runtime("output_passage_link_block_start", &[text_val, passage]),
+            None => self.runtime("output_link_block_start", &[text_val]),
+        };
 
         for clause in &mac.clauses {
             self.lower_nodes(&clause.body);
         }
 
-        self.fb
-            .system_call("SugarCube.Output", "link_block_end", &[], Type::Void);
+        self.runtime("output_link_block_end", &[]);
     }
 
     fn lower_include(&mut self, mac: &MacroNode) {
         match &mac.args {
             MacroArgs::Expr(expr) => {
                 let target = self.lower_expr(expr);
-                self.fb
-                    .system_call("SugarCube.Navigation", "include", &[target], Type::Void);
+                self.runtime("navigation_include", &[target]);
             }
             MacroArgs::Raw(s) if !s.trim().is_empty() => {
                 let target = self.fb.const_string(s.trim());
-                self.fb
-                    .system_call("SugarCube.Navigation", "include", &[target], Type::Void);
+                self.runtime("navigation_include", &[target]);
             }
             other => {
                 self.unhandled(format!("`<<include>>` with arguments {other:?}"));
@@ -1955,13 +1970,28 @@ impl TranslateCtx {
         }
     }
 
+    /// `<<nobr>>` removes the line breaks at the ends of its content, and replaces each run
+    /// of the others with a space. In another `<<nobr>>` there are none left.
     fn lower_nobr(&mut self, mac: &MacroNode) {
-        let was = self.suppress_line_breaks;
-        self.suppress_line_breaks = true;
+        let outer = std::mem::replace(&mut self.in_nobr, true);
         for clause in &mac.clauses {
-            self.lower_nodes(&clause.body);
+            let mut body = &clause.body[..];
+            let is_break = |node: &Node| matches!(node.kind, NodeKind::LineBreak);
+            while let ([first, rest @ ..], false) = (body, outer) {
+                if !is_break(first) {
+                    break;
+                }
+                body = rest;
+            }
+            while let ([rest @ .., last], false) = (body, outer) {
+                if !is_break(last) {
+                    break;
+                }
+                body = rest;
+            }
+            self.lower_nodes(body);
         }
-        self.suppress_line_breaks = was;
+        self.in_nobr = outer;
     }
 
     fn lower_silently(&mut self, mac: &MacroNode) {
@@ -1996,73 +2026,51 @@ impl TranslateCtx {
     }
 
     fn lower_audio_macro(&mut self, mac: &MacroNode) {
-        let method = mac.name.as_str();
+        let function = match mac.name.as_str() {
+            "audio" => "audio_audio",
+            "masteraudio" => "audio_masteraudio",
+            _ => "audio_cacheaudio",
+        };
         let args = self.collect_macro_args(mac);
-        self.fb
-            .system_call("SugarCube.Audio", method, &args, Type::Void);
+        self.runtime(function, &args);
     }
 
     fn lower_dom_macro(&mut self, mac: &MacroNode) {
-        let method = mac.name.as_str();
-        let args = self.collect_macro_args(mac);
-
-        self.fb.system_call(
-            "SugarCube.DOM",
-            format!("{method}_start"),
-            &args,
-            Type::Void,
-        );
-
-        for clause in &mac.clauses {
-            self.lower_nodes(&clause.body);
-        }
-
-        self.fb
-            .system_call("SugarCube.DOM", format!("{method}_end"), &[], Type::Void);
+        let (start, end) = match mac.name.as_str() {
+            "replace" => ("dom_replace_start", "dom_replace_end"),
+            "append" => ("dom_append_start", "dom_append_end"),
+            "prepend" => ("dom_prepend_start", "dom_prepend_end"),
+            "remove" => ("dom_remove_start", "dom_remove_end"),
+            "addclass" => ("dom_addclass_start", "dom_addclass_end"),
+            "removeclass" => ("dom_removeclass_start", "dom_removeclass_end"),
+            _ => ("dom_toggleclass_start", "dom_toggleclass_end"),
+        };
+        self.lower_block(mac, start, end);
     }
 
     fn lower_timed_macro(&mut self, mac: &MacroNode) {
         self.require_inert_body(mac);
-        let method = mac.name.as_str();
+        let (start, end) = match mac.name.as_str() {
+            "timed" => ("output_timed_start", "output_timed_end"),
+            _ => ("output_repeat_start", "output_repeat_end"),
+        };
+        self.lower_block(mac, start, end);
+    }
+
+    /// Call `start` with the arguments of a macro and `end` after its content.
+    fn lower_block(&mut self, mac: &MacroNode, start: &str, end: &str) {
         let args = self.collect_macro_args(mac);
-
-        self.fb.system_call(
-            "SugarCube.Output",
-            format!("{method}_start"),
-            &args,
-            Type::Void,
-        );
-
+        self.runtime(start, &args);
         for clause in &mac.clauses {
             self.lower_nodes(&clause.body);
         }
-
-        self.fb
-            .system_call("SugarCube.Output", format!("{method}_end"), &[], Type::Void);
+        self.runtime(end, &[]);
     }
 
     fn lower_done(&mut self, _mac: &MacroNode) {
         self.unhandled(
             "`<<done>>` (the runtime does not defer the body until after the passage is rendered)",
         );
-    }
-
-    fn lower_unknown_macro(&mut self, mac: &MacroNode) {
-        if !mac.clauses.is_empty() {
-            self.unhandled(format!(
-                "`<<{}>>` called with a content block (the runtime's `Widget.call` runs the \
-                 widget before `content_start`/`content_end` capture the block, so `_contents` \
-                 would not be set when the widget runs)",
-                mac.name
-            ));
-        }
-        let name_val = self.fb.const_string(mac.name.as_str());
-        let args = self.collect_macro_args(mac);
-        let mut all_args = vec![name_val];
-        all_args.extend(args);
-
-        self.fb
-            .system_call("SugarCube.Widget", "call", &all_args, Type::Void);
     }
 
     fn collect_macro_args(&mut self, mac: &MacroNode) -> Vec<ValueId> {
@@ -2166,17 +2174,25 @@ pub fn collect_widget_names(nodes: &[Node], out: &mut Vec<String>) {
     }
 }
 
+/// The text of a passage that SugarCube wikifies (`Passage#processText`), but for a
+/// `Twine.image` passage.
+pub fn processed_text(source: &str, tags: &[String]) -> String {
+    if !tags.iter().any(|tag| tag == "nobr") {
+        return source.to_string();
+    }
+    let lines: Vec<&str> = source.split('\n').filter(|line| !line.is_empty()).collect();
+    lines.join(" ")
+}
+
 /// Translate a parsed passage AST into an IR Function.
 pub fn translate_passage(
     name: &str,
     ast: &PassageAst,
-    widgets: &HashSet<String>,
-    registry: &HashMap<String, FuncId>,
-    type_vars: &TypeVarAllocator,
+    story: &StoryContext,
+    mb: &mut ModuleBuilder,
 ) -> Result<TranslateResult, CoreError> {
     let func_name = passage_func_name(name);
-    let mut ctx = TranslateCtx::new(&func_name, &ast.source, registry, type_vars);
-    ctx.known_widgets = widgets.clone();
+    let mut ctx = TranslateCtx::new(&func_name, &ast.source, story, mb);
 
     ctx.lower_nodes(&ast.body);
 
@@ -2196,13 +2212,11 @@ pub fn translate_widget(
     name: &str,
     body: &[Node],
     source: &str,
-    widgets: &HashSet<String>,
-    registry: &HashMap<String, FuncId>,
-    type_vars: &TypeVarAllocator,
+    story: &StoryContext,
+    mb: &mut ModuleBuilder,
 ) -> Result<Function, CoreError> {
     let func_name = format!("widget_{name}");
-    let mut ctx = TranslateCtx::new(&func_name, source, registry, type_vars);
-    ctx.known_widgets = widgets.clone();
+    let mut ctx = TranslateCtx::new(&func_name, source, story, mb);
     ctx.lower_nodes(body);
     ctx.fb.ret(None);
     ctx.check()?;
@@ -2227,37 +2241,78 @@ pub fn passage_func_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use reincarnate_core::ir::{FuncId, Op};
+
     use super::*;
     use crate::sugarcube::parser;
 
-    /// The runtime registry of a module with the SugarCube primitives registered.
-    fn test_registry() -> HashMap<String, FuncId> {
-        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
-        crate::sugarcube::register_primitives(&mut mb).unwrap();
-        mb.runtime_registry().clone()
+    /// A translated function with the names of the functions it may call.
+    struct Translated {
+        func: Function,
+        names: HashMap<FuncId, String>,
     }
 
-    /// The signature a SugarCube primitive is registered with.
-    fn test_module_sig(name: &str) -> FunctionSig {
-        let mut mb = reincarnate_core::ir::ModuleBuilder::new("test");
-        crate::sugarcube::register_primitives(&mut mb).unwrap();
-        let id = mb.runtime_registry()[name];
-        mb.module_mut().functions[id].sig.clone()
+    impl std::ops::Deref for Translated {
+        type Target = Function;
+
+        fn deref(&self) -> &Function {
+            &self.func
+        }
     }
 
-    /// Helper: parse a passage and translate it, returning the Function.
-    fn translate(source: &str) -> Function {
+    impl Translated {
+        /// The calls of declared functions, in order: name, arguments, result type.
+        fn calls(&self) -> Vec<(&str, &[ValueId], &Type)> {
+            self.func
+                .insts
+                .values()
+                .filter_map(|inst| match &inst.op {
+                    Op::Call { func, args } => Some((
+                        self.names[func].as_str(),
+                        &args[..],
+                        &self.func.value_types[inst.result.unwrap()],
+                    )),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The result types of the calls to `name`, in order.
+        fn result_types(&self, name: &str) -> Vec<Type> {
+            let calls = self.calls().into_iter();
+            calls
+                .filter(|(called, ..)| *called == name)
+                .map(|(.., ty)| ty.clone())
+                .collect()
+        }
+    }
+
+    /// Translate a passage of a story that has the widget `mystery` and a passage `next`.
+    fn try_translate(source: &str) -> Result<Translated, CoreError> {
         let ast = parser::parse(source);
         assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
-        let result = translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new(),
-        )
-        .unwrap();
-        result.func
+        let story = StoryContext {
+            widgets: ["mystery".to_string()].into(),
+            passages: ["next".to_string()].into(),
+        };
+        let mut mb = ModuleBuilder::new("test");
+        let func = translate_passage("test", &ast, &story, &mut mb)?.func;
+        let registry = mb.runtime_registry().iter();
+        let names = registry.map(|(name, &id)| (id, name.clone())).collect();
+        Ok(Translated { func, names })
+    }
+
+    fn translate(source: &str) -> Translated {
+        try_translate(source).unwrap_or_else(|e| panic!("{source}: {e}"))
+    }
+
+    fn refusal(source: &str) -> String {
+        match try_translate(source) {
+            Ok(_) => panic!("expected a refusal of {source}"),
+            Err(e) => e.to_string(),
+        }
     }
 
     #[test]
@@ -2285,16 +2340,8 @@ mod tests {
             "<<for _i to 0; _i lt 10; _i to _i + 1>>item<</for>>",
             "<<run [1].forEach(function () { return _x; })>>",
         ] {
-            let ast = parser::parse(src);
             assert!(
-                translate_passage(
-                    "test",
-                    &ast,
-                    &HashSet::new(),
-                    &test_registry(),
-                    &TypeVarAllocator::new()
-                )
-                .is_err(),
+                try_translate(src).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2305,118 +2352,45 @@ mod tests {
     #[test]
     fn clone_is_refused() {
         for src in ["<<set $y to clone $x>>", "<<set $y to clone($x)>>"] {
-            let ast = parser::parse(src);
-            match translate_passage(
-                "test",
-                &ast,
-                &HashSet::new(),
-                &test_registry(),
-                &TypeVarAllocator::new(),
-            ) {
-                Ok(_) => panic!("expected a hard error for {src}"),
-                Err(e) => assert!(
-                    e.to_string().contains("`clone`"),
-                    "expected the `clone` refusal for {src}, got: {e}"
-                ),
-            }
+            let error = refusal(src);
+            assert!(error.contains("`clone`"), "{src}: {error}");
         }
     }
 
     /// `throw` is refused: the IR has no raise, so statements after it would still run.
     #[test]
     fn throw_is_refused() {
-        let ast = parser::parse("<<run throw new Error('x')>>");
-        match translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new(),
-        ) {
-            Ok(_) => panic!("expected a hard error for `throw`"),
-            Err(e) => assert!(
-                e.to_string().contains("`throw`"),
-                "expected the `throw` refusal, got: {e}"
-            ),
-        }
-    }
-
-    /// The core builtins called by the translated function, in order, with the
-    /// result type of each call.
-    fn calls(func: &Function, module_names: &HashMap<FuncId, String>) -> Vec<(String, Type)> {
-        func.insts
-            .values()
-            .filter_map(|inst| match &inst.op {
-                reincarnate_core::ir::Op::Call { func: f, .. } => Some((
-                    module_names[f].clone(),
-                    func.value_types[inst.result.unwrap()].clone(),
-                )),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn registry_names() -> HashMap<FuncId, String> {
-        test_registry()
-            .into_iter()
-            .map(|(name, id)| (id, name))
-            .collect()
-    }
-
-    /// The result types of the calls to `system.method`, in order.
-    fn syscall_types(func: &Function, method: &str) -> Vec<Type> {
-        use reincarnate_core::ir::Op;
-        func.insts
-            .values()
-            .filter(|i| matches!(&i.op, Op::SystemCall { method: m, .. } if m == method))
-            .map(|i| func.value_types[i.result.unwrap()].clone())
-            .collect()
+        let error = refusal("<<run throw new Error('x')>>");
+        assert!(error.contains("`throw`"), "{error}");
     }
 
     /// What the entry block reads, writes and calls, in order.
-    fn evaluation(func: &Function) -> Vec<String> {
-        use reincarnate_core::ir::Op;
-        let name = |v: &ValueId| {
-            func.insts
-                .values()
-                .find(|i| i.result == Some(*v))
-                .and_then(|i| match &i.op {
-                    Op::Const(Constant::String(s)) => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default()
+    fn evaluation(translated: &Translated) -> Vec<String> {
+        let func = &translated.func;
+        let name = |v: &ValueId| match func.insts.values().find(|i| i.result == Some(*v)) {
+            Some(inst) => match &inst.op {
+                Op::Const(Constant::String(s)) => s.clone(),
+                _ => String::new(),
+            },
+            None => String::new(),
         };
         func.blocks[func.entry]
             .insts
             .iter()
             .filter_map(|&i| match &func.insts[i].op {
-                Op::SystemCall {
-                    system,
-                    method,
-                    args,
-                } if system == "SugarCube.State" => Some(format!("{method} ${}", name(&args[0]))),
+                Op::Call { func, args } => match translated.names[func].as_str() {
+                    "state_get" => Some(format!("get ${}", name(&args[1]))),
+                    "state_set" => Some(format!("set ${}", name(&args[1]))),
+                    _ => None,
+                },
                 Op::GetField { field, .. } => Some(format!("get .{field}")),
                 Op::SetField { field, .. } => Some(format!("set .{field}")),
                 Op::GetIndex { .. } => Some("get []".into()),
                 Op::SetIndex { .. } => Some("set []".into()),
-                Op::MethodCall { method, .. } => Some(format!("call .{method}")),
                 Op::CallIndirect { .. } => Some("call".into()),
                 _ => None,
             })
             .collect()
-    }
-
-    fn refusal(source: &str) -> String {
-        match translate_passage(
-            "test",
-            &parser::parse(source),
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new(),
-        ) {
-            Ok(_) => panic!("expected a refusal of {source}"),
-            Err(e) => e.to_string(),
-        }
     }
 
     /// ECMA-262 `EvaluateCall` and `AssignmentExpression`; the values agree with
@@ -2425,8 +2399,6 @@ mod tests {
     fn operands_are_evaluated_from_left_to_right() {
         for (source, order) in [
             ("<<run $f($x)>>", &["get $f", "get $x", "call"] as &[&str]),
-            ("<<run $o.m($x)>>", &["get $o", "get $x", "call .m"]),
-            ("<<run ($o.m)($x)>>", &["get $o", "get $x", "call .m"]),
             (
                 "<<run $n += $f()>>",
                 &["get $n", "get $f", "call", "set $n"],
@@ -2444,12 +2416,19 @@ mod tests {
         }
     }
 
-    /// The emitted call would read `m` after the statements of its arguments.
+    /// The IR has no call of a function value that passes a `this`.
     #[test]
-    fn a_method_read_before_statements_is_refused() {
-        let error = refusal("<<run $o.m($n gt 3 ? $f() : 2)>>");
-        assert!(error.contains("side effects"), "{error}");
-        translate("<<run $o.m($n gt 3 ? 1 : 2)>>");
+    fn methods_that_are_not_known_are_refused() {
+        for source in [
+            "<<run $o.m($x)>>",
+            "<<run ($o.m)($x)>>",
+            "<<run $o[$k]($x)>>",
+            "<<run setup.f($x)>>",
+            "<<run [1, 2].push(3)>>",
+        ] {
+            let error = refusal(source);
+            assert!(error.contains("`this`"), "{source}: {error}");
+        }
     }
 
     /// The object and the index of the target are evaluated once.
@@ -2470,7 +2449,7 @@ mod tests {
     fn an_update_converts_its_operand() {
         let func = translate("<<run $x++>>");
         assert!(matches!(
-            syscall_types(&func, "to_numeric")[..],
+            func.result_types("js_to_numeric")[..],
             [Type::InferVar(_)]
         ));
         for expr in ["$x++", "--$x"] {
@@ -2480,7 +2459,7 @@ mod tests {
 
     #[test]
     fn known_primitives_are_converted_for_arithmetic() {
-        use reincarnate_core::ir::{CastKind, Op};
+        use reincarnate_core::ir::CastKind;
         for (expr, conversions) in [
             ("$x - \"5\"", 1),
             ("true * null", 2),
@@ -2491,12 +2470,13 @@ mod tests {
             ("$x * 2", 0),
         ] {
             let func = translate(&format!("<<print {expr}>>"));
-            let found = func
+            let casts = func
                 .insts
                 .values()
                 .filter(|i| matches!(i.op, Op::Cast(_, Type::Float(64), CastKind::Coerce)))
                 .count();
-            assert_eq!(found, conversions, "{expr}");
+            let from_strings = func.result_types("js_string_to_number").len();
+            assert_eq!(casts + from_strings, conversions, "{expr}");
         }
     }
 
@@ -2510,19 +2490,14 @@ mod tests {
 
     /// The type of the value a passage that prints one expression prints.
     fn printed_type(expr: &str) -> Type {
-        use reincarnate_core::ir::Op;
-        let func = translate(&format!("<<print {expr}>>"));
-        let printed = func
-            .insts
-            .values()
-            .find_map(|i| match &i.op {
-                Op::SystemCall { system, args, .. } if system == "SugarCube.Output" => {
-                    args.last().copied()
-                }
-                _ => None,
-            })
+        let translated = translate(&format!("<<print {expr}>>"));
+        let calls = translated.calls();
+        let printed = calls
+            .iter()
+            .find(|(name, ..)| name.starts_with("output_print"))
+            .and_then(|(_, args, _)| args.last())
             .expect("a print");
-        func.value_types[printed].clone()
+        translated.func.value_types[*printed].clone()
     }
 
     /// `-`, `*`, `/`, `%`, `**` and unary `-` (ECMA-262
@@ -2557,8 +2532,8 @@ mod tests {
         assert!(matches!(printed_type("$x + 1"), Type::InferVar(_)));
         // The result of `+=` and `-=`.
         let func = translate("<<set $x += \"a\">><<set $x -= 1>>");
-        assert_eq!(syscall_types(&func, "add"), [Type::String]);
-        assert_eq!(syscall_types(&func, "sub"), [Type::Float(64)]);
+        assert_eq!(func.result_types("js_add"), [Type::String]);
+        assert_eq!(func.result_types("js_sub"), [Type::Float(64)]);
     }
 
     /// ECMA-262 `NumberBitwiseOp`; two BigInts give a BigInt.
@@ -2610,47 +2585,21 @@ mod tests {
             ("visited()", Type::Float(64)),
             ("isNaN($x)", Type::Bool),
             ("String($x)", Type::String),
-            ("[1, 2].includes($x)", Type::Bool),
             ("[1, 2].length", Type::Float(64)),
             ("\"a\".concat($x)", Type::String),
             ("Number($x).toFixed(2)", Type::String),
         ] {
             assert_eq!(printed_type(expr), ty, "{expr}");
         }
-        // The receiver, or the element, is unknown.
-        for expr in ["$x.includes(1)", "$x.length", "[1, 2].pop()"] {
-            assert!(matches!(printed_type(expr), Type::InferVar(_)), "{expr}");
-        }
+        assert!(matches!(printed_type("$x.length"), Type::InferVar(_)));
     }
 
     #[test]
     fn ushr_and_ushr_assign_call_lshr_i32_returning_uint32() {
         for src in ["<<set $y to ($x >>> 1)>>", "<<set ($y >>>= 1)>>"] {
             let func = translate(src);
-            let lshr: Vec<_> = calls(&func, &registry_names())
-                .into_iter()
-                .filter(|(n, _)| n == "lshr_i32")
-                .collect();
-            assert_eq!(
-                lshr,
-                vec![("lshr_i32".to_string(), Type::UInt(32))],
-                "{src}"
-            );
+            assert_eq!(func.result_types("lshr_i32"), [Type::UInt(32)], "{src}");
         }
-    }
-
-    /// `instanceof` calls the registered `instanceof_val` primitive and yields a `Bool`.
-    #[test]
-    fn instanceof_calls_the_registered_primitive() {
-        let func = translate("<<set $y to $x instanceof $z>>");
-        let found: Vec<_> = calls(&func, &registry_names())
-            .into_iter()
-            .filter(|(n, _)| n == "instanceof_val")
-            .collect();
-        assert_eq!(found, vec![("instanceof_val".to_string(), Type::Bool)]);
-        let sig = &test_module_sig("instanceof_val");
-        assert_eq!(sig.params, vec![Type::Value, Type::Value]);
-        assert_eq!(sig.return_ty, Type::Bool);
     }
 
     #[test]
@@ -2664,10 +2613,82 @@ mod tests {
     }
 
     #[test]
-    fn link_produces_syscall() {
-        let func = translate("[[Go somewhere|destination]]");
-        let inst_count: usize = func.blocks.values().map(|b| b.insts.len()).sum();
-        assert!(inst_count >= 1, "expected at least 1 instruction for link");
+    fn a_link_is_drawn_by_the_runtime() {
+        let translated = translate("[[Go somewhere|next]]");
+        assert_eq!(translated.result_types("output_link"), [Type::Void]);
+    }
+
+    /// SugarCube 2.36.1 `Wikifier.helpers.evalText` and `evalPassageId`.
+    #[test]
+    fn markup_that_is_evaluated_as_twinescript_is_refused() {
+        for source in [
+            "[[Go on|next]]",
+            "[[next]]",
+            "[[Go|Hall]]",
+            "[img[a b.png]]",
+        ] {
+            translate(source);
+        }
+        for source in [
+            "[[1+1|next]]",
+            "[[name|next]]",
+            "[[Go on|name]]",
+            "[[Go to 5|next]]",
+        ] {
+            let error = refusal(source);
+            assert!(error.contains("TwineScript"), "{source}: {error}");
+        }
+    }
+
+    /// The text and line breaks a passage shows.
+    fn shown(source: &str) -> String {
+        let translated = translate(source);
+        let constant = |v: &ValueId| {
+            let mut insts = translated.func.insts.values();
+            match insts.find(|i| i.result == Some(*v)).map(|i| &i.op) {
+                Some(Op::Const(Constant::String(s))) => s.clone(),
+                _ => String::new(),
+            }
+        };
+        let calls = translated.calls().into_iter();
+        calls
+            .map(|(name, args, _)| match name {
+                "output_text" => constant(&args[1]),
+                "output_break" => "/".to_string(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// SugarCube 2.36.1: the `nobr` macro, the `nobr` tag and `nobrTags`.
+    #[test]
+    fn line_breaks_are_sugarcubes() {
+        for (source, text) in [
+            ("a\n\nb<br>", "a//b/"),
+            ("<<nobr>>\na\n\nb<br>c\n<</nobr>>\n", "a b/c/"),
+            ("<<nobr>>a<<nobr>>\nb\n<</nobr>>c<</nobr>>", "a b c"),
+            ("<table>\n<tr>\n<td>a\nb</td></tr></table>", "a/b"),
+        ] {
+            assert_eq!(shown(source), text, "{source:?}");
+        }
+        let nobr = ["nobr".to_string()];
+        assert_eq!(processed_text("\n\na\n\n b\n", &nobr), "a  b");
+        assert_eq!(processed_text("\na", &[]), "\na");
+    }
+
+    /// SugarCube reports a tag without an end, and shows an end without a tag as text.
+    #[test]
+    fn unbalanced_html_is_refused() {
+        translate("<b>a <i>b</i></b>");
+        for source in [
+            "<b>a",
+            "a</b>",
+            "<b><i>a</b></i>",
+            "<<if $x>><b><</if>>a</b>",
+            "<a data-passage=\"next\">x</a>",
+        ] {
+            refusal(source);
+        }
     }
 
     #[test]
@@ -2697,14 +2718,12 @@ mod tests {
         } else {
             panic!("expected Macro node, got: {:?}", ast.body[0].kind);
         }
-        let result = translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new(),
-        )
-        .unwrap();
+        let story = StoryContext {
+            widgets: HashSet::new(),
+            passages: HashSet::new(),
+        };
+        let mut mb = ModuleBuilder::new("test");
+        let result = translate_passage("test", &ast, &story, &mut mb).unwrap();
         assert_eq!(result.widgets.len(), 1);
         assert_eq!(result.widgets[0].0, "myWidget");
     }
@@ -2715,17 +2734,8 @@ mod tests {
             "<<run [1,2].forEach((x) => x + 1)>>",
             "<<run [1,2].forEach(x => x + 1)>>",
         ] {
-            let ast = parser::parse(source);
-            assert!(ast.errors.is_empty(), "parse errors: {:?}", ast.errors);
             assert!(
-                translate_passage(
-                    "test",
-                    &ast,
-                    &HashSet::new(),
-                    &test_registry(),
-                    &TypeVarAllocator::new()
-                )
-                .is_err(),
+                try_translate(source).is_err(),
                 "expected a hard error for {source}"
             );
         }
@@ -2740,15 +2750,7 @@ mod tests {
 
     #[test]
     fn undefined_is_an_error() {
-        let ast = parser::parse("<<set $x to undefined>>");
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_err());
+        assert!(try_translate("<<set $x to undefined>>").is_err());
     }
 
     #[test]
@@ -2760,55 +2762,17 @@ mod tests {
             "<<script>>var x = 1;<</script>>",
             "<<for _i to 0; _i lt 3; _i to _i + 1>><<break>><</for>>",
         ] {
-            let ast = parser::parse(src);
             assert!(
-                translate_passage(
-                    "test",
-                    &ast,
-                    &HashSet::new(),
-                    &test_registry(),
-                    &TypeVarAllocator::new()
-                )
-                .is_err(),
+                try_translate(src).is_err(),
                 "expected a hard error for {src}"
             );
         }
     }
 
     #[test]
-    fn unknown_macro_is_an_error_unless_widget_is_defined() {
-        let ast = parser::parse("<<mystery>>");
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_err());
-        let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &widgets,
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn widget_call_with_content_block_is_an_error() {
-        let ast = parser::parse("<<mystery>>body<</mystery>>");
-        let widgets: HashSet<String> = ["mystery".to_string()].into();
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &widgets,
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_err());
+    fn unknown_macros_and_widget_calls_are_errors() {
+        assert!(refusal("<<mysterious>>").contains("not a built-in macro"));
+        assert!(refusal("<<mystery>>").contains("widget call"));
     }
 
     #[test]
@@ -2818,16 +2782,8 @@ mod tests {
             "<<run Macro.get(\"a\")>>",
             "<<print globalThis>>",
         ] {
-            let ast = parser::parse(src);
             assert!(
-                translate_passage(
-                    "test",
-                    &ast,
-                    &HashSet::new(),
-                    &test_registry(),
-                    &TypeVarAllocator::new()
-                )
-                .is_err(),
+                try_translate(src).is_err(),
                 "expected a hard error for {src}"
             );
         }
@@ -2835,39 +2791,15 @@ mod tests {
 
     #[test]
     fn deferred_body_with_macro_is_an_error() {
-        let ast = parser::parse("<<link \"go\">><<set $x to 1>><</link>>");
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_err());
-        let ast = parser::parse("<<link \"go\">>plain text<</link>>");
-        assert!(translate_passage(
-            "test",
-            &ast,
-            &HashSet::new(),
-            &test_registry(),
-            &TypeVarAllocator::new()
-        )
-        .is_ok());
+        assert!(try_translate("<<link \"go\">><<set $x to 1>><</link>>").is_err());
+        translate("<<link \"go\">>plain text<</link>>");
     }
 
     #[test]
     fn unprovable_text_is_an_error() {
         for src in ["don't", "a //b// c", "<<for _i range [1, 2]>>x<</for>>"] {
-            let ast = parser::parse(src);
             assert!(
-                translate_passage(
-                    "test",
-                    &ast,
-                    &HashSet::new(),
-                    &test_registry(),
-                    &TypeVarAllocator::new()
-                )
-                .is_err(),
+                try_translate(src).is_err(),
                 "expected a hard error for {src}"
             );
         }

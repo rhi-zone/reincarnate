@@ -9,12 +9,12 @@ use reincarnate_core::entity::PrimaryMap;
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::func::FuncId;
 use reincarnate_core::ir::module::TypeDecl;
-use reincarnate_core::ir::{CastKind, ExternalImport, Function, Module, Op, Type, TypeId};
+use reincarnate_core::ir::{
+    CastKind, ExternalImport, Function, Implementation, Module, Op, Type, TypeId,
+};
 use reincarnate_core::project::RuntimeConfig;
 
-use crate::runtime::SYSTEM_NAMES;
-
-use super::{sanitize_ident, ClassGroup, ClassRegistry, EngineKind, RefSets};
+use super::{sanitize_ident, ClassGroup, ClassRegistry, RefSets};
 
 /// Compute a relative import path between two sets of path segments.
 ///
@@ -48,191 +48,24 @@ pub(super) fn relative_import_path(from: &[String], to: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Runtime imports (auto-detected from SystemCall ops)
+// Runtime imports
 // ---------------------------------------------------------------------------
 
-pub(super) fn collect_system_names_from_funcs<'a>(
-    funcs: impl Iterator<Item = &'a Function>,
-    // Optional map from `Op::Call` FuncIds to their system name, for frontends
-    // that use plain `Op::Call` to invoke engine syscalls. Currently unused
-    // (always `None`) — GML syscalls are plain dotted names rewritten before
-    // system imports are emitted. Reserved for Flash/Twine if needed.
-    intrinsic_to_system: Option<&HashMap<FuncId, String>>,
-) -> BTreeSet<String> {
-    let mut used = BTreeSet::new();
-    for func in funcs {
-        for (_inst_id, inst) in func.insts.iter() {
-            match &inst.op {
-                Op::SystemCall { system, .. } => {
-                    used.insert(system.clone());
-                }
-                Op::Call {
-                    func: callee_fid, ..
-                } => {
-                    if let Some(map) = intrinsic_to_system {
-                        if let Some(system) = map.get(callee_fid) {
-                            used.insert(system.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    used
-}
-
-/// The systems whose runtime modules the funcs need imported: every system
-/// they call, except those the engine's rewrite resolves completely.
-pub(super) fn collect_runtime_system_names<'a>(
-    funcs: impl Iterator<Item = &'a Function>,
-    engine: EngineKind,
-) -> BTreeSet<String> {
-    let mut systems = collect_system_names_from_funcs(funcs, None);
-    if engine == EngineKind::Flash {
-        systems.retain(|s| !crate::rewrites::flash::RESOLVED_SYSTEMS.contains(&s.as_str()));
-    }
-    systems
-}
-
-/// Emit runtime imports for flat modules (files directly in `output_dir`).
+/// Import the runtime functions the module calls, for flat modules (files
+/// directly in `output_dir`).
 pub(super) fn emit_runtime_imports(
     module: &Module,
     out: &mut String,
     runtime_config: Option<&RuntimeConfig>,
-    engine: EngineKind,
-    stateful_system_aliases: &mut BTreeMap<String, String>,
 ) -> Result<(), CoreError> {
-    let all_funcs = || module.functions.iter().map(|(_id, f)| f);
     let func_names: HashMap<FuncId, String> = module
         .functions
         .keys()
         .map(|fid| (fid, module.func_name(fid).to_string()))
         .collect();
-    let systems = collect_runtime_system_names(all_funcs(), engine);
-    emit_runtime_imports_with_prefix(systems, out, ".", runtime_config, stateful_system_aliases)?;
-    let calls = collect_call_names_from_funcs(all_funcs(), &func_names)?;
+    let calls = collect_call_names_from_funcs(module.functions.values(), &func_names)?;
     emit_function_imports_with_prefix(&calls, out, ".", runtime_config, module);
     Ok(())
-}
-
-/// Emit runtime imports for files inside a module directory.
-///
-/// `depth` is the number of namespace directories below the module dir. The
-/// module dir itself is one level inside `output_dir`, so the prefix traverses
-/// `depth + 1` parent directories.
-pub(super) fn emit_runtime_imports_for(
-    systems: BTreeSet<String>,
-    out: &mut String,
-    depth: usize,
-    runtime_config: Option<&RuntimeConfig>,
-    stateful_system_aliases: &mut BTreeMap<String, String>,
-) -> Result<(), CoreError> {
-    let prefix = "../".repeat(depth + 1);
-    let prefix = prefix.trim_end_matches('/');
-    emit_runtime_imports_with_prefix(
-        systems,
-        out,
-        prefix,
-        runtime_config,
-        stateful_system_aliases,
-    )
-}
-
-pub(super) fn emit_runtime_imports_with_prefix(
-    systems: BTreeSet<String>,
-    out: &mut String,
-    prefix: &str,
-    runtime_config: Option<&RuntimeConfig>,
-    stateful_system_aliases: &mut BTreeMap<String, String>,
-) -> Result<(), CoreError> {
-    if systems.is_empty() {
-        return Ok(());
-    }
-    let known: BTreeSet<&str> = SYSTEM_NAMES.iter().copied().collect();
-    let mut generic: Vec<&str> = Vec::new();
-    // Group engine-specific systems by their runtime sub-module path.
-    let mut by_mod: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for sys in &systems {
-        if known.contains(sys.as_str()) {
-            generic.push(sys.as_str());
-        } else if let Some(sm) = runtime_config.and_then(|c| c.system_modules.get(sys.as_str())) {
-            if sm.stateful.unwrap_or(false) {
-                // Stateful system module — skip namespace import; will be
-                // aliased from `_rt` inside each function.
-                let ident = sanitize_ident(sys)?;
-                // Property name: strip engine prefix (e.g. "SugarCube.Output" → "Output").
-                let prop = sys.split('.').next_back().unwrap_or(sys).to_string();
-                stateful_system_aliases.insert(ident, prop);
-            } else {
-                by_mod
-                    .entry(sm.path.clone())
-                    .or_default()
-                    .push(sanitize_ident(sys)?);
-            }
-        } else {
-            return Err(CoreError::Project(format!(
-                "system `{sys}` is not a generic runtime system and has no entry in the runtime config's `system_modules`"
-            )));
-        }
-    }
-    if !generic.is_empty() {
-        let _ = writeln!(
-            out,
-            "import {{ {} }} from \"{prefix}/runtime\";",
-            generic.join(", ")
-        );
-    }
-    for (module, names) in &by_mod {
-        // Namespace imports enable tree-shaking of individual methods.
-        for name in names {
-            let _ = writeln!(
-                out,
-                "import * as {name} from \"{prefix}/runtime/{module}\";",
-            );
-        }
-    }
-    if !generic.is_empty() || !by_mod.is_empty() {
-        out.push('\n');
-    }
-    Ok(())
-}
-
-/// Remove `import * as NAME from "...";` lines where `NAME.` never appears
-/// in the rest of the output.  Engine-specific rewrite passes (e.g. GameMaker)
-/// can eliminate all usages of a namespace import after the import collector
-/// has already added it; this post-pass cleans them up.
-pub(super) fn strip_unused_namespace_imports(out: &mut String) {
-    // Collect (line_start, line_end, alias) for every namespace import.
-    let mut removals: Vec<(usize, usize)> = Vec::new();
-    for (start, line) in out.match_indices("import * as ").collect::<Vec<_>>() {
-        // `line` is always the literal "import * as " prefix.
-        let _ = line;
-        let after_prefix = start + "import * as ".len();
-        let rest = &out[after_prefix..];
-        // Extract the alias (up to the next space or ' from').
-        let alias_end = rest.find([' ', '\n']).unwrap_or(rest.len());
-        let alias = &rest[..alias_end];
-        if alias.is_empty() {
-            continue;
-        }
-        // Find the end of this line (including the newline).
-        let line_end = out[start..]
-            .find('\n')
-            .map(|i| start + i + 1)
-            .unwrap_or(out.len());
-
-        // Check whether `ALIAS.` appears anywhere AFTER this import line.
-        let needle = format!("{alias}.");
-        if !out[line_end..].contains(&needle) {
-            removals.push((start, line_end));
-        }
-    }
-
-    // Remove in reverse order to preserve byte offsets.
-    for &(start, end) in removals.iter().rev() {
-        out.drain(start..end);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,8 +120,6 @@ pub(super) fn collect_call_names_from_funcs<'a>(
                 | Op::GetIndex { .. }
                 | Op::SetIndex { .. }
                 | Op::CallIndirect { .. }
-                | Op::SystemCall { .. }
-                | Op::MethodCall { .. }
                 | Op::TypeCheck(..)
                 | Op::StructInit { .. }
                 | Op::ArrayInit(_)
@@ -350,47 +181,50 @@ pub(super) struct CallTargets<'a> {
     pub(super) generated_runtime: &'a BTreeSet<String>,
 }
 
-/// Refuse a call whose callee nothing can resolve.
+/// Refuse a call of a function that this backend has no implementation of.
 ///
-/// A call is resolvable when its callee is a free function of the module, a
-/// generated runtime function, a `function_modules` entry of the runtime
-/// config, a stateful runtime method (invoked on the runtime handle), a core
-/// builtin (lowered to a native construct by the linear emitter or by
-/// [`crate::lower::lower_builtin_opt`]: `and_bool`, `or_bool` and `select` become
-/// `&&`, `||` and `?:` before the JS lowering sees them), or lowered to a native
-/// construct by [`crate::lower::is_native_builtin`]. Any other call
-/// would be emitted with no import and no definition.
+/// A primitive is implemented by the lowering, a function with a body by the
+/// code emitted for it. An external function needs an entry in the runtime
+/// config (`function_bindings`, or `function_modules`, which for a function of
+/// the runtime object means it is a method of that object) or a native construct
+/// ([`crate::lower::is_native_external`]).
 ///
-/// Dotted callees (`A.b`) are not checked: they are never imported and are
-/// consumed by the engine rewrites, which refuse the ones they cannot resolve.
+/// The dotted GameMaker names are not checked here: `rewrites::gamemaker`
+/// consumes every call of one, and refuses those it has nothing for.
 pub(super) fn check_calls_resolvable(
     module: &Module,
     runtime_config: Option<&RuntimeConfig>,
     targets: &CallTargets<'_>,
+    gamemaker: bool,
 ) -> Result<(), CoreError> {
     let function_modules = runtime_config.map(|cfg| function_module_map(cfg, module));
-    let stateful = crate::lower::collect_stateful_runtime_names(module);
     for (caller, func) in module.functions.iter() {
         for (_inst_id, inst) in func.insts.iter() {
             let Op::Call { func: callee, .. } = &inst.op else {
                 continue;
             };
             let callee_name = module.func_name(*callee);
-            if callee_name.contains('.') || stateful.contains(callee_name) {
-                continue;
-            }
-            let sanitized = sanitize_ident(callee_name)?;
-            let generated = targets.generated_runtime.contains(&sanitized);
-            let resolvable = targets.free_funcs.contains(&sanitized)
-                || generated
-                || function_modules
-                    .as_ref()
-                    .is_some_and(|m| m.contains_key(sanitized.as_str()))
-                || module.core_builtin_fids.contains(callee)
-                || crate::lower::is_native_builtin(callee_name);
-            if !resolvable {
+            let implemented = match module.functions[*callee].implementation {
+                Implementation::Primitive(_) => true,
+                Implementation::Body => {
+                    let sanitized = sanitize_ident(callee_name)?;
+                    targets.free_funcs.contains(&sanitized)
+                        || targets.generated_runtime.contains(&sanitized)
+                }
+                Implementation::External => {
+                    let sanitized = sanitize_ident(callee_name)?;
+                    (gamemaker && callee_name.contains('.'))
+                        || runtime_config
+                            .is_some_and(|c| c.function_bindings.contains_key(callee_name))
+                        || function_modules
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(sanitized.as_str()))
+                        || crate::lower::is_native_external(callee_name)
+                }
+            };
+            if !implemented {
                 return Err(CoreError::Project(format!(
-                    "`{}` calls `{callee_name}`, which is not a free function of the module, a generated runtime function, a `function_modules` entry or a natively lowered builtin",
+                    "`{}` calls `{callee_name}`, which the TypeScript backend has no implementation of",
                     module.func_name(caller)
                 )));
             }
@@ -542,7 +376,7 @@ pub(super) fn collect_class_references(
     registry: &ClassRegistry,
     external_imports: &BTreeMap<String, ExternalImport>,
     global_names: &HashSet<String>,
-    engine: EngineKind,
+    gamemaker: bool,
     self_ts_name: &str,
 ) -> Result<RefSets, CoreError> {
     let module_types = &module.types;
@@ -637,8 +471,7 @@ pub(super) fn collect_class_references(
             registry,
             external_imports,
             global_names,
-            engine,
-            None,
+            gamemaker,
             Some(&func_names),
             &mut refs,
         )?;
@@ -648,11 +481,6 @@ pub(super) fn collect_class_references(
 }
 
 /// Scan a function's instructions and signature for type references.
-///
-/// `intrinsic_calls`: optional map from intrinsic `Op::Call` function names to
-/// `(system, method)` pairs.  Used to handle GML intrinsic calls (which appear
-/// as `Op::Call` in the IR after Phase 3a) with the same import logic as the
-/// equivalent `Op::SystemCall` variants they replaced.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_type_refs_from_function(
     func: &Function,
@@ -662,8 +490,7 @@ pub(super) fn collect_type_refs_from_function(
     registry: &ClassRegistry,
     external_imports: &BTreeMap<String, ExternalImport>,
     global_names: &HashSet<String>,
-    engine: EngineKind,
-    intrinsic_calls: Option<&HashMap<FuncId, (String, String)>>,
+    gamemaker: bool,
     func_names: Option<&HashMap<FuncId, String>>,
     refs: &mut RefSets,
 ) -> Result<(), CoreError> {
@@ -693,7 +520,7 @@ pub(super) fn collect_type_refs_from_function(
         )?;
     }
 
-    // Build ValueId → &str map for const strings (to resolve SystemCall args).
+    // Build ValueId → &str map for const strings (to resolve call arguments).
     let const_strings: HashMap<_, _> = func
         .insts
         .iter()
@@ -720,7 +547,7 @@ pub(super) fn collect_type_refs_from_function(
 
     // Also track integers reachable through Coerce-to-Unknown (`coerce v_int, dyn`).
     // GML bytecode sometimes widens a const integer to `dyn` before passing it
-    // to a SystemCall; the coerced ValueId is the actual syscall argument, but
+    // to a call; the coerced ValueId is the actual argument, but
     // the integer value lives on the source ValueId one step earlier.
     let mut const_ints = direct_const_ints.clone();
     for (_id, inst) in func.insts.iter() {
@@ -826,110 +653,6 @@ pub(super) fn collect_type_refs_from_function(
                     }
                 }
             }
-            // Engine-specific SystemCall import extraction — delegated to rewrite modules.
-            Op::SystemCall {
-                system,
-                method,
-                args,
-            } => {
-                match engine {
-                    // getField / setField / getOn / setOn with a const-int first arg:
-                    // the rewrite resolves the integer index to a class constructor
-                    // reference `ObjName` (via resolve_instance_target + strip_int_coerce).
-                    // Register the class as a value import so it is available.
-                    // Also handles dyn-coerced integers (tracked in the extended const_ints).
-                    //
-                    // For getOn/setOn also handle the string-name case (→ instances[0]!).
-                    EngineKind::GameMaker
-                        if system == "GameMaker.Instance"
-                            && (method == "getField"
-                                || method == "setField"
-                                || method == "getOn"
-                                || method == "setOn")
-                            && !args.is_empty() =>
-                    {
-                        // Integer class-index case: first arg is a const int
-                        // (possibly dyn-coerced — covered by the extended const_ints).
-                        // String object-name case (getOn/setOn only): first arg
-                        // is a const string naming the class → instances[0]!.
-                        if method == "getOn" || method == "setOn" {
-                            crate::rewrites::gamemaker::collect_gamemaker_instance_refs(
-                                args,
-                                &const_strings,
-                                self_name,
-                                self_ts_name,
-                                registry,
-                                external_imports,
-                                refs,
-                            )?;
-                        }
-                    }
-                    // GameMaker.Global.get/set → globals_used (the GML rewriter turns
-                    // these into `global_name` / `$set_global_name(val)` references).
-                    // Only add names that are known module-level globals (in _globals.ts);
-                    // other global fields (like GMS2.3+ __class__, __enumIndex__) are
-                    // accessed via the runtime `global` object, not module imports.
-                    EngineKind::GameMaker
-                        if system == "GameMaker.Global"
-                            && (method == "get" || method == "set")
-                            && !args.is_empty() =>
-                    {
-                        if let Some(field_name) = args.first().and_then(|v| const_strings.get(v)) {
-                            if global_names.contains(*field_name) {
-                                refs.globals_used.insert(field_name.to_string());
-                            }
-                        }
-                    }
-                    // Flash/Twine SystemCalls don't introduce class-constructor imports.
-                    EngineKind::Flash | EngineKind::Twine => {}
-                    // GameMaker SystemCalls not matching the Instance guard above
-                    // don't introduce class-constructor imports.
-                    EngineKind::GameMaker => {}
-                }
-            }
-            // Intrinsic Op::Call (Flash/Twine) — same import logic as Op::SystemCall.
-            // For GML (Phase 2+): intrinsic_calls is empty, so the guarded arm below
-            // handles GML plain-call syscalls instead.
-            Op::Call {
-                func: call_name,
-                args,
-            } if intrinsic_calls.and_then(|m| m.get(call_name)).is_some() => {
-                let (system, method) = intrinsic_calls.and_then(|m| m.get(call_name)).unwrap();
-                match engine {
-                    EngineKind::GameMaker
-                        if system == "GameMaker.Instance"
-                            && (method == "getField"
-                                || method == "setField"
-                                || method == "getOn"
-                                || method == "setOn")
-                            && !args.is_empty() =>
-                    {
-                        if method == "getOn" || method == "setOn" {
-                            crate::rewrites::gamemaker::collect_gamemaker_instance_refs(
-                                args,
-                                &const_strings,
-                                self_name,
-                                self_ts_name,
-                                registry,
-                                external_imports,
-                                refs,
-                            )?;
-                        }
-                    }
-                    EngineKind::GameMaker
-                        if system == "GameMaker.Global"
-                            && (method == "get" || method == "set")
-                            && !args.is_empty() =>
-                    {
-                        if let Some(field_name) = args.first().and_then(|v| const_strings.get(v)) {
-                            if global_names.contains(*field_name) {
-                                refs.globals_used.insert(field_name.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
             // GlobalRef to a known class (OBJT in GameMaker) → class constructor
             // import. ClassRef type means the value IS the class, not an instance.
             Op::GlobalRef(name) if registry.lookup(name).is_some() => {
@@ -947,12 +670,11 @@ pub(super) fn collect_type_refs_from_function(
             Op::GlobalRef(_) => {}
             // GML plain-call syscalls (Phase 2+): dotted names like
             // "GameMaker.Instance.getField" with _rt as args[0].
-            // Apply the same instance/global import logic as the Op::SystemCall arms.
             // args[0] is _rt — the actual first argument is args[1].
             Op::Call {
                 func: callee_fid,
                 args,
-            } if engine == EngineKind::GameMaker => {
+            } if gamemaker => {
                 let fname = func_names
                     .and_then(|m| m.get(callee_fid))
                     .map(|s| s.as_str())
@@ -1009,7 +731,6 @@ pub(super) fn collect_type_refs_from_function(
             | Op::Call { .. }
             | Op::MakeClosure { .. }
             | Op::CallIndirect { .. }
-            | Op::MethodCall { .. }
             | Op::StructInit { .. }
             | Op::ArrayInit(_)
             | Op::TupleInit(_)
@@ -1536,7 +1257,7 @@ pub(super) fn emit_intra_imports(
     module_exports: &BTreeMap<String, Vec<String>>,
     transitive_value_imports: &HashMap<String, HashSet<String>>,
     depth: usize,
-    engine: EngineKind,
+    gamemaker: bool,
     self_ts_name: &str,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -1546,7 +1267,7 @@ pub(super) fn emit_intra_imports(
         registry,
         &module.external_imports,
         global_names,
-        engine,
+        gamemaker,
         self_ts_name,
     )?;
 

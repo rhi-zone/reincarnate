@@ -93,7 +93,7 @@ Every non-call op is defined only on a stated domain and never raises:
 core arithmetic builtins. A program must not reach a non-call op with an
 operand outside its domain. These ops may raise:
 
-- calls (`Call`, `CallIndirect`, `MethodCall`, `SystemCall`) to a function
+- calls (`Call`, `CallIndirect`) to a function
   whose signature has a `raises`;
 - `CoroutineResume`;
 - the `Raise` terminator.

@@ -1784,7 +1784,7 @@ fn cmd_inspect_runtime(
     println!("function_signatures: {}", config.function_signatures.len());
     println!("type_definitions:    {}", config.type_definitions.len());
     println!("function_modules:    {}", config.function_modules.len());
-    println!("system_modules:      {}", config.system_modules.len());
+    println!("function_bindings:   {}", config.function_bindings.len());
     let errors = config.validate();
     if errors.is_empty() {
         println!("validation:          OK");

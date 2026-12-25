@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::pipeline::checker::{Diagnostic, DiagnosticCode, RcDiagnostic, Severity};
 
+use super::EngineOrigin;
+
 /// Describes an engine-specific runtime package.
 ///
 /// Loaded from `runtime.json` inside the runtime source directory.
@@ -11,9 +13,14 @@ use crate::pipeline::checker::{Diagnostic, DiagnosticCode, RcDiagnostic, Severit
 /// without hardcoding engine-specific paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
-    /// System call name → module path mapping for import generation.
-    /// e.g. `"Flash.Object"` → `{ path: "flash/object" }`
-    pub system_modules: BTreeMap<String, SystemModule>,
+    /// The engine whose games this runtime runs.
+    pub engine: EngineOrigin,
+    /// How the external functions of the IR are called in this runtime, by
+    /// the name of the declared function. A function that is neither here nor
+    /// in `function_modules` has no implementation, and a program that calls it
+    /// is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub function_bindings: BTreeMap<String, FunctionBinding>,
     /// Scaffold configuration for the main entry point file.
     pub scaffold: ScaffoldConfig,
     /// Per-class-file imports (e.g. class registration helpers).
@@ -40,10 +47,8 @@ pub struct RuntimeConfig {
     /// that reference runtime stdlib functions (e.g. `floor` → `gamemaker/math`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_modules: Vec<ImportGroup>,
-    /// The root runtime type for stateful system module access.
-    /// When set, stateful system modules are accessed via `_rt.Property`
-    /// instead of namespace imports. The emitter adds `_rt: Name` as the
-    /// first parameter of free functions.
+    /// The type of the runtime object, for a runtime whose type the frontend
+    /// does not declare as an external import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_type: Option<RuntimeType>,
 }
@@ -78,28 +83,27 @@ impl RuntimeConfig {
     }
 }
 
-/// A single system module mapping.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemModule {
-    /// Submodule path relative to runtime root (e.g. `"flash/object"`).
-    pub path: String,
-    /// When `true`, this module's functions close over mutable runtime state
-    /// and should be accessed via the runtime instance (`_rt.Output`) instead
-    /// of a namespace import (`import * as SugarCube_Output`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stateful: Option<bool>,
+/// Where a runtime implements an external function. The backend writes the call
+/// around these names and refuses one that is not an identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionBinding {
+    /// A method of the first argument, called with the rest: the names lead
+    /// from that argument to it (`["Output", "text"]` is
+    /// `arg0.Output.text(...)`).
+    Method(Vec<String>),
+    /// A function of the target's global scope: the names lead from that scope
+    /// to it (`["Math", "round"]`).
+    Global(Vec<String>),
 }
 
-/// The root runtime type used for stateful system module access.
-///
-/// e.g. `{ "name": "SugarCubeRuntime", "path": "sugarcube/runtime" }`
-/// causes the emitter to add `_rt: SugarCubeRuntime` as the first parameter
-/// of free functions and generate `import type { Name } from "path"`.
+/// The type of the runtime object that emitted code is handed, e.g.
+/// `{ "name": "GameRuntime", "path": "gamemaker/runtime" }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeType {
-    /// Type name (e.g. `"SugarCubeRuntime"`).
+    /// Type name (e.g. `"GameRuntime"`).
     pub name: String,
-    /// Module path relative to runtime root (e.g. `"sugarcube/runtime"`).
+    /// Module path relative to runtime root (e.g. `"gamemaker/runtime"`).
     pub path: String,
 }
 

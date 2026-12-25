@@ -1,0 +1,57 @@
+num	ALL	1 | 1 | 1 | 0.50 | 0 | 1 | 1 | 1 | 1 | 1
+num.id	ALL	100002 | 100002 | 100002
+lit	ALL	1 | 1 | 1 | 2
+lit.oi	ALL	1 | 1 | 1 | 0 | obj_b
+kw	ALL	-4 -3 | 1 | 1 | 0 | 1 | 0 | 0
+self.print	ALL	1 | 0 | 1 | 0 | 1 | 100005
+self.str	ALL	-1
+other.print	ALL	1 | 0 | 1 | 1
+self.late	ALL	11
+other.late	ALL	12
+self.arith	ALL	0
+self.cmpnum	ALL	0 | 1 | 1
+obj.read	ALL	1 | 2 | 4 | 1 | 2 | 3 | 4
+obj.write	ALL	9 | 9 | 9 | 9 | 7 | 9 | 7 | 9
+obj.compound	ALL	11 | 11 | 11
+with.order	ALL	4 | 2 | 1 | -- | 4 | 3 | 2 | 1
+with.create	ALL	1 | 2
+with.destroylater	ALL	3 | 2 | 1
+with.destroyself	ALL	3 | 0 | 2 | 0 | 1 | 0
+with.id.dead	ALL	after
+dead.read	ALL	0 | 0 | STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '100001' n
+dead.obj	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '0' name '
+dead.obj2	ALL	2 | STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '100001' n
+none.obj	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '3' name '
+none.objw	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '3' name '
+none.id	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '100999' n
+none.idw	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '100999'\r
+noone.read	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Variable <unknown_object>.x(0, -2147483648) not set bef
+noone.write	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Pop :: Execution Error - Variable references invalid ob
+noone.lit	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Variable <unknown_object>.x(0, -2147483648) not set bef
+all.read	ALL	1
+all.write	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Pop :: Execution Error - Variable references invalid ob
+minus1.read	ALL	1
+minus2.read	ALL	2
+with.minus1	ALL	1 | e
+with.minus2	ALL	2 | e
+with.noone	ALL	e
+with.bad	ALL	e
+with.badobj	ALL	e
+frac	ALL	7 | 7
+str	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '0' name '
+strnum	ALL	7
+num0	ALL	3
+unset.self	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Variable obj_a.nofield(100000, -2147483648) not set bef
+unset.inst	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Variable obj_a.nofield(100000, -2147483648) not set bef
+unset.obj	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Variable obj_a.<unknown variable>(100000, -2147483648) 
+unset.global	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / global variable <unknown built-in variable>(-1610512736
+unset.local	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / local variable q(100001, -2147483648) not set before re
+unset.arr	ALL	0 | 5 | STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Push :: Execution Error - Variable Index [0,2] out of r
+exists	ALL	-
+undef.x	ALL	 STOP killed  / ___________________________________________ / ############################################################################################ / FATAL ERROR in / action number 1 / of <Unknown Event> / for object obj_zero: /  / Unable to find any instance for object index '0' name '
+exists.kinds	ALL	1 | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0
+near	ALL	1 | -4 | 1 | 1 | 100002 | -4 | 0
+reuse	ALL	1 | 1
+bool	ALL	T | 0 | F
+arrkey	ALL	v | v | 1 | 1 | 0 | 1
+switch	ALL	a | d

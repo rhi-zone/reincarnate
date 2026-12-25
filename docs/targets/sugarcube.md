@@ -19,7 +19,7 @@ Frontend: `crates/frontends/reincarnate-frontend-twine/src/sugarcube/`. Runtime:
 
 ## Translation (`translate.rs`, `TranslateCtx::lower_macro`)
 
-Each passage becomes a function named `passage_<sanitized name>`. Dispatch on the macro name:
+Each passage becomes a function named `passage_<sanitized name>` that receives the runtime (`_rt`). The runtime functions it calls, and JavaScript's operators and built-ins, are listed with their signatures in `runtime_fns.rs`; `runtime/twine/ts/runtime.json` binds them. A parameter or result whose type is not known is declared as an unresolved type variable, so the type checker refuses the call and names the function. A function that the runtime does not implement (`<<goto>>`, `<<timed>>` and others) has no binding, and the backend refuses the call by name. Dispatch on the macro name:
 
 | Macros | Lowered by |
 |--------|------------|
@@ -30,10 +30,10 @@ Each passage becomes a function named `passage_<sanitized name>`. Dispatch on th
 | `link` | `lower_link_macro` |
 | `include`, `nobr`, `silently` | `lower_include`, `lower_nobr`, `lower_silently` |
 | `widget` | `lower_widget`: the body is translated as a separate function named `widget_<name>` |
-| `audio`, `masteraudio`, `cacheaudio` | `lower_audio_macro`: system call `SugarCube.Audio.<macro name>` with the arguments from `collect_macro_args` |
-| `replace`, `append`, `prepend`, `remove`, `addclass`, `removeclass`, `toggleclass` | `lower_dom_macro`: system calls `SugarCube.DOM.<name>_start` / `<name>_end` around the lowered body |
-| `timed`, `repeat` | `lower_timed_macro`: system calls `SugarCube.Output.<name>_start` / `<name>_end` around the lowered body |
-| a `<<widget>>` defined in the story | `lower_unknown_macro`: system call `SugarCube.Widget.call` with the macro name and arguments; a call with a content block records an error |
+| `audio`, `masteraudio`, `cacheaudio` | `lower_audio_macro`: runtime function `audio_<macro name>` with the arguments from `collect_macro_args` |
+| `replace`, `append`, `prepend`, `remove`, `addclass`, `removeclass`, `toggleclass` | `lower_dom_macro`: runtime functions `dom_<name>_start` / `dom_<name>_end` around the lowered body |
+| `timed`, `repeat` | `lower_timed_macro`: runtime functions `output_<name>_start` / `output_<name>_end` around the lowered body, which `require_inert_body` lets through only if it runs nothing |
+| a `<<widget>>` defined in the story | nothing: records an error, since a widget reads its arguments from `_args` |
 
 These macros do not lower: each records an error via `unhandled`, and the passage's translation fails with the collected errors (`TranslateCtx::check`): `switch`, `break`, `continue`, `linkappend`, `linkprepend`, `linkreplace`, `button`, `capture`, `option`, `optionsfrom`, `next`, `script`, `waitforaudio`, `removeaudiogroup`, `removeplaylist`, `playlist`, `createplaylist`, `createaudiogroup`, `copy`, `textbox`, `textarea`, `numberbox`, `radiobutton`, `checkbox`, `listbox`, `cycle`, `type`, `done`, `stop`.
 
@@ -41,7 +41,7 @@ Any other macro name (including `silent`, `do`, `redo`, `actions` and `choice`) 
 
 ## Tests
 
-`crates/frontends/reincarnate-frontend-twine/tests/sugarcube_e2e.rs` parses and translates games from local paths; its tests are `#[ignore]`d. Unit tests are in `macros.rs`, `parser.rs`, `preprocess.rs` and `translate.rs`.
+`crates/frontends/reincarnate-frontend-twine/tests/sugarcube_e2e.rs` parses games from local paths; its tests are `#[ignore]`d. Unit tests are in `macros.rs`, `parser.rs`, `preprocess.rs` and `translate.rs`. `crates/reincarnate-cli/tests/twine_stories.rs` takes a small SugarCube and a small Harlowe story through the whole pipeline, checks and runs the output, and compares it with what the real formats draw.
 
 ## References
 

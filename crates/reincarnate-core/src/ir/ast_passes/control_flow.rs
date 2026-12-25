@@ -1,164 +1,11 @@
 //! Control-flow rewrite passes: ternary, min/max, for-each, loop-to-while,
-//! logical operator simplification, and output node lowering.
+//! and logical operator simplification.
 
 use super::super::ast::{Expr, Stmt};
 use super::super::effects::{escaped_vars, expr_effects, target_effects, Escaped};
 use super::super::inst::CmpKind;
 use super::super::value::Constant;
 use super::recurse_into_stmt;
-
-// ---------------------------------------------------------------------------
-// Lower synthetic output SystemCalls to native AST nodes
-// ---------------------------------------------------------------------------
-
-/// Rewrite `SystemCall(system, method, args)` to `MethodCall(receiver_var, method, args)`.
-///
-/// `system` and `receiver_var` come from `LoweringConfig::output_node_system`.
-/// Doing this early lets optimization passes see them as regular method calls.
-pub fn lower_output_nodes(body: &mut [Stmt], system: &str, receiver_var: &str) {
-    for stmt in body.iter_mut() {
-        lower_output_nodes_in_stmt(stmt, system, receiver_var);
-    }
-}
-
-fn lower_output_nodes_in_stmt(stmt: &mut Stmt, system: &str, receiver_var: &str) {
-    match stmt {
-        Stmt::VarDecl { init: Some(e), .. } => {
-            lower_output_nodes_in_expr(e, system, receiver_var);
-        }
-        Stmt::Assign { target, value } => {
-            lower_output_nodes_in_expr(target, system, receiver_var);
-            lower_output_nodes_in_expr(value, system, receiver_var);
-        }
-        Stmt::Expr(e) => lower_output_nodes_in_expr(e, system, receiver_var),
-        Stmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            lower_output_nodes_in_expr(cond, system, receiver_var);
-            lower_output_nodes(then_body, system, receiver_var);
-            lower_output_nodes(else_body, system, receiver_var);
-        }
-        Stmt::While { cond, body } => {
-            lower_output_nodes_in_expr(cond, system, receiver_var);
-            lower_output_nodes(body, system, receiver_var);
-        }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            lower_output_nodes(init, system, receiver_var);
-            lower_output_nodes_in_expr(cond, system, receiver_var);
-            lower_output_nodes(update, system, receiver_var);
-            lower_output_nodes(body, system, receiver_var);
-        }
-        Stmt::Loop { body } | Stmt::ForOf { body, .. } => {
-            lower_output_nodes(body, system, receiver_var);
-        }
-        Stmt::Return(Some(e)) => lower_output_nodes_in_expr(e, system, receiver_var),
-        Stmt::Switch {
-            value,
-            cases,
-            default_body,
-        } => {
-            lower_output_nodes_in_expr(value, system, receiver_var);
-            for (_, case_body) in cases {
-                lower_output_nodes(case_body, system, receiver_var);
-            }
-            lower_output_nodes(default_body, system, receiver_var);
-        }
-        _ => {}
-    }
-}
-
-fn lower_output_nodes_in_expr(expr: &mut Expr, system: &str, receiver_var: &str) {
-    // Post-order: recurse first, then try to rewrite this node.
-    match expr {
-        Expr::Cmp { lhs, rhs, .. } => {
-            lower_output_nodes_in_expr(lhs, system, receiver_var);
-            lower_output_nodes_in_expr(rhs, system, receiver_var);
-        }
-        Expr::LogicalOr { lhs, rhs } | Expr::LogicalAnd { lhs, rhs } => {
-            lower_output_nodes_in_expr(lhs, system, receiver_var);
-            lower_output_nodes_in_expr(rhs, system, receiver_var);
-        }
-        Expr::Cast { expr: inner, .. }
-        | Expr::TypeCheck { expr: inner, .. }
-        | Expr::Not(inner)
-        | Expr::Spread(inner) => {
-            lower_output_nodes_in_expr(inner, system, receiver_var);
-        }
-        Expr::Field { object, .. } => lower_output_nodes_in_expr(object, system, receiver_var),
-        Expr::Index { collection, index } => {
-            lower_output_nodes_in_expr(collection, system, receiver_var);
-            lower_output_nodes_in_expr(index, system, receiver_var);
-        }
-        Expr::Call { args, .. }
-        | Expr::CoroutineCreate { args, .. }
-        | Expr::SystemCall { args, .. } => {
-            for a in args {
-                lower_output_nodes_in_expr(a, system, receiver_var);
-            }
-        }
-        Expr::CallIndirect { callee, args } => {
-            lower_output_nodes_in_expr(callee, system, receiver_var);
-            for a in args {
-                lower_output_nodes_in_expr(a, system, receiver_var);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            lower_output_nodes_in_expr(receiver, system, receiver_var);
-            for a in args {
-                lower_output_nodes_in_expr(a, system, receiver_var);
-            }
-        }
-        Expr::Ternary {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            lower_output_nodes_in_expr(cond, system, receiver_var);
-            lower_output_nodes_in_expr(then_val, system, receiver_var);
-            lower_output_nodes_in_expr(else_val, system, receiver_var);
-        }
-        Expr::ArrayInit(elems) | Expr::TupleInit(elems) => {
-            for e in elems {
-                lower_output_nodes_in_expr(e, system, receiver_var);
-            }
-        }
-        Expr::StructInit { fields, .. } => {
-            for (_, v) in fields {
-                lower_output_nodes_in_expr(v, system, receiver_var);
-            }
-        }
-        Expr::PostIncrement(inner) | Expr::CoroutineResume(inner) => {
-            lower_output_nodes_in_expr(inner, system, receiver_var);
-        }
-        Expr::Yield(Some(e)) => {
-            lower_output_nodes_in_expr(e, system, receiver_var);
-        }
-        _ => {} // Literal, Var, GlobalRef -- no children
-    }
-
-    // Rewrite SystemCall(system, method, args) -> MethodCall(receiver_var, method, args).
-    if let Expr::SystemCall {
-        system: s,
-        method,
-        args,
-    } = expr
-    {
-        if s == system {
-            *expr = Expr::MethodCall {
-                receiver: Box::new(Expr::Var(receiver_var.into())),
-                method: std::mem::take(method),
-                args: std::mem::take(args),
-            };
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Ternary rewrite
@@ -451,17 +298,6 @@ fn simplify_ternary_in_expr(expr: &mut Expr) {
                 simplify_ternary_in_expr(a);
             }
         }
-        Expr::SystemCall { args, .. } => {
-            for a in args {
-                simplify_ternary_in_expr(a);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            simplify_ternary_in_expr(receiver);
-            for a in args {
-                simplify_ternary_in_expr(a);
-            }
-        }
         Expr::Ternary {
             cond,
             then_val,
@@ -611,10 +447,6 @@ mod tests {
 
     fn assign(target: Expr, value: Expr) -> Stmt {
         Stmt::Assign { target, value }
-    }
-
-    fn str_lit(s: &str) -> Expr {
-        Expr::Literal(Constant::String(s.to_string()))
     }
 
     fn call(name: &str) -> Expr {
@@ -1049,68 +881,6 @@ mod tests {
                 assert!(else_body.is_empty());
             }
             other => panic!("Expected If, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_output_nodes_rewrites_harlowe_h() {
-        let mut body = vec![Stmt::Expr(Expr::SystemCall {
-            system: "Harlowe.H".into(),
-            method: "text".into(),
-            args: vec![str_lit("hello")],
-        })];
-        lower_output_nodes(&mut body, "Harlowe.H", "h");
-        match &body[0] {
-            Stmt::Expr(Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            }) => {
-                assert_eq!(**receiver, var("h"));
-                assert_eq!(method, "text");
-                assert_eq!(args.len(), 1);
-                assert_eq!(args[0], str_lit("hello"));
-            }
-            other => panic!("Expected MethodCall h.text, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_output_nodes_harlowe_h_no_args() {
-        let mut body = vec![Stmt::Expr(Expr::SystemCall {
-            system: "Harlowe.H".into(),
-            method: "br".into(),
-            args: vec![],
-        })];
-        lower_output_nodes(&mut body, "Harlowe.H", "h");
-        match &body[0] {
-            Stmt::Expr(Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            }) => {
-                assert_eq!(**receiver, var("h"));
-                assert_eq!(method, "br");
-                assert!(args.is_empty());
-            }
-            other => panic!("Expected MethodCall h.br, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_output_nodes_ignores_other_systems() {
-        let mut body = vec![Stmt::Expr(Expr::SystemCall {
-            system: "Harlowe.State".into(),
-            method: "get".into(),
-            args: vec![str_lit("x")],
-        })];
-        lower_output_nodes(&mut body, "Harlowe.H", "h");
-        match &body[0] {
-            Stmt::Expr(Expr::SystemCall { system, method, .. }) => {
-                assert_eq!(system, "Harlowe.State");
-                assert_eq!(method, "get");
-            }
-            other => panic!("Expected SystemCall passthrough, got: {other:?}"),
         }
     }
 

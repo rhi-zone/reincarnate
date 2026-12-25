@@ -365,6 +365,7 @@ pub(super) fn translate_with_body(
         ancestor_indices: ctx.ancestor_indices.clone(),
         script_names: ctx.script_names,
         gms23_constructor_names: ctx.gms23_constructor_names,
+        first_closure: ctx.first_closure,
         // With-body closures are not event handlers — they have their own return
         // type inferred from the body.
         is_event_handler: false,

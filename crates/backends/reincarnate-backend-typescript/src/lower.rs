@@ -1,14 +1,16 @@
 //! Core AST → JS AST mechanical lowering pass.
 //!
 //! Converts the engine-agnostic `Stmt`/`Expr` tree into `JsStmt`/`JsExpr`
-//! with a 1:1 structural mapping. Engine-specific rewrites (scope-lookup
-//! resolution, SystemCall → native JS constructs, etc.) are handled by a
-//! separate post-lowering rewrite pass (e.g. `rewrites::flash`).
+//! with a 1:1 structural mapping. The GameMaker runtime calls that have no
+//! implementation of their own are resolved by a separate post-lowering pass
+//! (`rewrites::gamemaker`).
 
 use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::ast::{AstFunction, Expr, Stmt};
 use reincarnate_core::ir::module::Module;
-use reincarnate_core::ir::{CmpKind, Type};
+use reincarnate_core::ir::{CmpKind, Primitive, Type};
+use reincarnate_core::project::FunctionBinding;
+use std::collections::BTreeMap;
 
 /// Collect the names of all runtime functions whose IR signature begins with
 /// `_rt: Type::Instance(module.runtime_type_id)`.
@@ -27,38 +29,6 @@ pub fn collect_stateful_runtime_names(module: &Module) -> std::collections::BTre
         .filter(|(_, &fid)| module.functions[fid].sig.params.first() == Some(&rt_ty))
         .map(|(name, _)| name.clone())
         .collect()
-}
-
-/// The call names the emitter treats specially, collected from a module.
-pub struct CallNames {
-    /// Stateful runtime functions (see [`collect_stateful_runtime_names`]).
-    pub stateful: std::collections::BTreeSet<String>,
-    /// Dotted callee names (`A.b`) that are not stateful: runtime intrinsics
-    /// the engine rewrites must consume.
-    pub dotted: std::collections::BTreeSet<String>,
-    /// Emitted functions whose first parameter is the `_rt` the emitter adds.
-    pub given_runtime: std::collections::BTreeSet<String>,
-}
-
-/// Collect the [`CallNames`] of `module`.
-pub fn collect_call_names(module: &Module) -> CallNames {
-    let stateful = collect_stateful_runtime_names(module);
-    let mut dotted = std::collections::BTreeSet::new();
-    for func in module.functions.values() {
-        for (_id, inst) in func.insts.iter() {
-            if let reincarnate_core::ir::Op::Call { func: callee, .. } = &inst.op {
-                let name = module.func_name(*callee);
-                if name.contains('.') && !stateful.contains(name) {
-                    dotted.insert(name.to_string());
-                }
-            }
-        }
-    }
-    CallNames {
-        stateful,
-        dotted,
-        given_runtime: Default::default(),
-    }
 }
 
 use crate::js_ast::{BinOp, UnaryOp};
@@ -81,9 +51,8 @@ pub struct LowerCtx {
     /// bare `_rt` identifier.  Set by class-method emit paths where the runtime
     /// handle lives as an instance field instead of an explicit parameter.
     pub rt_via_this: bool,
-    /// Functions the emitter gives a first parameter `_rt` that their IR signature
-    /// does not have (see [`CallNames::given_runtime`]). Calls pass the caller's.
-    pub given_runtime: std::collections::BTreeSet<String>,
+    /// Where the runtime implements the external functions, by function name.
+    pub bindings: BTreeMap<String, FunctionBinding>,
 }
 
 // ---------------------------------------------------------------------------
@@ -253,25 +222,6 @@ fn lower_expr(expr: &Expr, ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
             args: lower_exprs(args, ctx)?,
         },
 
-        Expr::SystemCall {
-            system,
-            method,
-            args,
-        } => JsExpr::SystemCall {
-            system: system.clone(),
-            method: method.clone(),
-            args: lower_exprs(args, ctx)?,
-        },
-
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-        } => JsExpr::Call {
-            callee: Box::new(lower_field(receiver, method, ctx)?),
-            args: lower_exprs(args, ctx)?,
-        },
-
         Expr::Ternary {
             cond,
             then_val,
@@ -379,65 +329,70 @@ fn lower_field(object: &Expr, field: &str, ctx: &LowerCtx) -> Result<JsExpr, Cor
 // Call lowering
 // ---------------------------------------------------------------------------
 
-/// Lower a Call expression, handling dotted paths and free function calls.
+/// Lower a call of a declared function by how that function is implemented.
 fn lower_call(fname: &str, args: &[Expr], ctx: &LowerCtx) -> Result<JsExpr, CoreError> {
-    // Core builtin operator expansion — try direct name dispatch first.
-    if let Some(expr) = lower_builtin_opt(fname, args, ctx)? {
-        return Ok(expr);
+    if let Some(primitive) = Primitive::from_name(fname) {
+        return lower_primitive(primitive, args, ctx);
     }
-
-    // Stateful runtime call — emit as `arg0.fname(rest_args)`.
-    // The frontend prepends the runtime handle (`_rt` or `this._rt`) as the
-    // first IR argument for these calls; we surface that as the JS receiver.
-    if ctx.stateful_names.contains(fname) {
-        let mut lowered_args = lower_exprs(args, ctx)?;
-        if lowered_args.is_empty() {
-            return Err(CoreError::Project(format!(
-                "call to stateful runtime function `{fname}` has no runtime-handle argument"
-            )));
+    match ctx.bindings.get(fname) {
+        Some(FunctionBinding::Method(path)) => {
+            return lower_method_call(fname, path.iter().map(String::as_str), args, ctx);
         }
-        let receiver = lowered_args.remove(0);
-        return Ok(JsExpr::Call {
-            callee: Box::new(JsExpr::Field {
-                object: Box::new(receiver),
-                field: fname.to_string(),
-            }),
-            args: lowered_args,
-        });
+        Some(FunctionBinding::Global(path)) => {
+            return Ok(JsExpr::Call {
+                callee: Box::new(global_path(path.iter().map(String::as_str))),
+                args: lower_exprs(args, ctx)?,
+            });
+        }
+        None => {}
     }
-
-    // Dotted name (e.g. Math.max) → global function call.
-    if fname.contains('.') {
-        return Ok(JsExpr::Call {
-            callee: Box::new(build_dotted_path(fname)),
-            args: lower_exprs(args, ctx)?,
-        });
+    // A function of the runtime object, which is its first argument.
+    if ctx.stateful_names.contains(fname) {
+        return lower_method_call(fname, [fname], args, ctx);
     }
-
-    // Free function call.
-    let mut args = lower_exprs(args, ctx)?;
-    if ctx.given_runtime.contains(fname) {
-        args.insert(0, JsExpr::Var("_rt".to_string()));
+    if let Some(expr) = lower_native_external(fname, args, ctx)? {
+        return Ok(expr);
     }
     Ok(JsExpr::Call {
         callee: Box::new(JsExpr::Var(fname.to_string())),
-        args,
+        args: lower_exprs(args, ctx)?,
     })
 }
 
-/// Build a JsExpr for a dotted path like `"Math.max"` → `Field(Var("Math"), "max")`.
-fn build_dotted_path(name: &str) -> JsExpr {
-    let mut parts = name.split('.');
-    // `split` always yields at least one item.
-    let first = parts.next().unwrap_or(name);
-    let mut expr = JsExpr::Var(first.to_string());
-    for part in parts {
-        expr = JsExpr::Field {
-            object: Box::new(expr),
-            field: part.to_string(),
-        };
-    }
-    expr
+/// `receiver.a.b(rest)`, where the receiver is the first argument and `path`
+/// is `a`, `b`.
+fn lower_method_call<'a>(
+    fname: &str,
+    path: impl IntoIterator<Item = &'a str>,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<JsExpr, CoreError> {
+    let Some((receiver, rest)) = args.split_first() else {
+        return Err(CoreError::Project(format!(
+            "call to `{fname}`, a method of its first argument, has no argument"
+        )));
+    };
+    Ok(JsExpr::Call {
+        callee: Box::new(member_path(lower_expr(receiver, ctx)?, path)),
+        args: lower_exprs(rest, ctx)?,
+    })
+}
+
+/// `object.a.b` for the path `a`, `b`.
+fn member_path<'a>(object: JsExpr, path: impl IntoIterator<Item = &'a str>) -> JsExpr {
+    path.into_iter()
+        .fold(object, |object, field| JsExpr::Field {
+            object: Box::new(object),
+            field: field.to_string(),
+        })
+}
+
+/// `a.b` in the global scope for the path `a`, `b`.
+fn global_path<'a>(path: impl IntoIterator<Item = &'a str>) -> JsExpr {
+    let mut path = path.into_iter();
+    // `validate_runtime_config` refuses an empty path.
+    let first = path.next().unwrap_or_default();
+    member_path(JsExpr::Var(first.to_string()), path)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +439,7 @@ fn math_call_1(
     ctx: &LowerCtx,
 ) -> Result<JsExpr, CoreError> {
     Ok(JsExpr::Call {
-        callee: Box::new(build_dotted_path(&format!("Math.{method}"))),
+        callee: Box::new(global_path(["Math", method])),
         args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
     })
 }
@@ -497,7 +452,7 @@ fn math_call_2(
     ctx: &LowerCtx,
 ) -> Result<JsExpr, CoreError> {
     Ok(JsExpr::Call {
-        callee: Box::new(build_dotted_path(&format!("Math.{method}"))),
+        callee: Box::new(global_path(["Math", method])),
         args: vec![
             lower_expr(arg(op_name, args, 0)?, ctx)?,
             lower_expr(arg(op_name, args, 1)?, ctx)?,
@@ -550,65 +505,336 @@ fn method_call(
     })
 }
 
-/// Whether `name` is lowered to a native construct by [`lower_builtin_opt`]
-/// rather than emitted as a call to a function that must exist.
+/// Whether [`lower_native_external`] implements the external function `name`
+/// with a native construct, so that no function of the runtime has to exist.
 ///
-/// Derived from `lower_builtin_opt` itself (the lowering arms are the only
-/// definition of the natively lowered set): the name is lowered against more
-/// arguments than any arm reads, and `Some` means an arm matched.
-pub fn is_native_builtin(name: &str) -> bool {
+/// Derived from `lower_native_external` itself (its arms are the only
+/// definition of the set): the name is lowered against more arguments than any
+/// arm reads, and `Some` means an arm matched.
+pub fn is_native_external(name: &str) -> bool {
     let ctx = LowerCtx {
         self_param_name: None,
         stateful_names: Default::default(),
         rt_via_this: false,
-        given_runtime: Default::default(),
+        bindings: Default::default(),
     };
     let probe: Vec<Expr> = (0..8).map(|i| Expr::Var(format!("a{i}"))).collect();
-    matches!(lower_builtin_opt(name, &probe, &ctx), Ok(Some(_)))
+    matches!(lower_native_external(name, &probe, &ctx), Ok(Some(_)))
 }
 
-/// Try to expand a core builtin name into the appropriate `JsExpr`.
-/// Returns `None` if the name is not a known core builtin.
-fn lower_builtin_opt(
-    op_name: &str,
+/// `Array.from(s)`: the characters (code points) of the string `s`.
+fn characters(s: JsExpr) -> JsExpr {
+    JsExpr::Call {
+        callee: Box::new(global_path(["Array", "from"])),
+        args: vec![s],
+    }
+}
+
+/// The TypeScript for a call of a core primitive.
+fn lower_primitive(
+    primitive: Primitive,
     args: &[Expr],
     ctx: &LowerCtx,
-) -> Result<Option<JsExpr>, CoreError> {
-    Ok(match op_name {
+) -> Result<JsExpr, CoreError> {
+    let op_name = primitive.name();
+    Ok(match primitive {
         // --- Arithmetic binary ---
-        "add_f64" | "concat_str" => Some(bin_op(op_name, BinOp::Add, args, ctx)?),
+        Primitive::AddF64 | Primitive::ConcatStr => bin_op(op_name, BinOp::Add, args, ctx)?,
         // Wrapping 32-bit addition: the exact double sum of two int32 values
         // wrapped back to int32 by ToInt32.
-        "add_i32" => Some(JsExpr::Binary {
+        Primitive::AddI32 => JsExpr::Binary {
             op: BinOp::BitOr,
             lhs: Box::new(bin_op(op_name, BinOp::Add, args, ctx)?),
             rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(
                 0,
             ))),
-        }),
+        },
         // Wrapping 32-bit subtraction: the exact double difference of two
         // int32 values wrapped back to int32 by ToInt32.
-        "sub_i32" => Some(JsExpr::Binary {
+        Primitive::SubI32 => JsExpr::Binary {
             op: BinOp::BitOr,
             lhs: Box::new(bin_op(op_name, BinOp::Sub, args, ctx)?),
             rhs: Box::new(JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(
                 0,
             ))),
-        }),
+        },
         // Wrapping 32-bit multiplication: the product of two int32 values can
         // exceed 2^53, so `a * b` rounded and then wrapped is not the wrapped
         // product; `Math.imul` is exactly the low 32 bits.
-        "mul_i32" => Some(math_call_2(op_name, "imul", args, ctx)?),
-        "sub_f64" => Some(bin_op(op_name, BinOp::Sub, args, ctx)?),
-        "mul_f64" => Some(bin_op(op_name, BinOp::Mul, args, ctx)?),
-        "div_f64" => Some(bin_op(op_name, BinOp::Div, args, ctx)?),
-        "rem_f64" => Some(bin_op(op_name, BinOp::Rem, args, ctx)?),
+        Primitive::MulI32 => math_call_2(op_name, "imul", args, ctx)?,
+        Primitive::SubF64 => bin_op(op_name, BinOp::Sub, args, ctx)?,
+        Primitive::MulF64 => bin_op(op_name, BinOp::Mul, args, ctx)?,
+        Primitive::DivF64 => bin_op(op_name, BinOp::Div, args, ctx)?,
+        Primitive::RemF64 => bin_op(op_name, BinOp::Rem, args, ctx)?,
 
         // --- Bitwise binary ---
-        "shl_i32" => Some(bin_op(op_name, BinOp::Shl, args, ctx)?),
-        "shr_i32" => Some(bin_op(op_name, BinOp::Shr, args, ctx)?),
-        "lshr_i32" => Some(bin_op(op_name, BinOp::Ushr, args, ctx)?),
+        Primitive::ShlI32 => bin_op(op_name, BinOp::Shl, args, ctx)?,
+        Primitive::ShrI32 => bin_op(op_name, BinOp::Shr, args, ctx)?,
+        Primitive::LshrI32 => bin_op(op_name, BinOp::Ushr, args, ctx)?,
+        Primitive::BitandI32 => bin_op(op_name, BinOp::BitAnd, args, ctx)?,
+        Primitive::BitorI32 => bin_op(op_name, BinOp::BitOr, args, ctx)?,
+        Primitive::BitxorI32 => bin_op(op_name, BinOp::BitXor, args, ctx)?,
 
+        // --- 64-bit bitwise (bigint operands) ---
+        // `&`, `|`, `^` and `~` on two in-range signed bigints stay in the
+        // signed 64-bit range, so they need no wrapping.
+        Primitive::BitandI64 => bin_op(op_name, BinOp::BitAnd, args, ctx)?,
+        Primitive::BitorI64 => bin_op(op_name, BinOp::BitOr, args, ctx)?,
+        Primitive::BitxorI64 => bin_op(op_name, BinOp::BitXor, args, ctx)?,
+        Primitive::BitnotI64 => unary_op(op_name, UnaryOp::BitNot, args, ctx)?,
+        // `BigInt.asIntN(64, a << (count & 63n))`: a bigint shift does not
+        // wrap, so the result is wrapped to 64 bits, and the count is the low
+        // 6 bits of the right operand (a bigint is two's complement for `&`,
+        // so a negative count is masked too).
+        Primitive::ShlI64 => {
+            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
+            let masked = JsExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(count),
+                rhs: Box::new(JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::Int64(63),
+                )),
+            };
+            let shifted = JsExpr::Binary {
+                op: BinOp::Shl,
+                lhs: Box::new(value),
+                rhs: Box::new(masked),
+            };
+            JsExpr::Call {
+                callee: Box::new(global_path(["BigInt", "asIntN"])),
+                args: vec![
+                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
+                    shifted,
+                ],
+            }
+        }
+
+        // `BigInt.asIntN(64, a + b)` (and `-`, `*`, `/`): a bigint operation does
+        // not wrap, so the exact result is wrapped to 64 bits.
+        // A bigint `/` truncates toward zero.
+        Primitive::AddI64 | Primitive::SubI64 | Primitive::MulI64 | Primitive::DivI64 => {
+            let op = match primitive {
+                Primitive::AddI64 => BinOp::Add,
+                Primitive::SubI64 => BinOp::Sub,
+                Primitive::MulI64 => BinOp::Mul,
+                _ => BinOp::Div,
+            };
+            JsExpr::Call {
+                callee: Box::new(global_path(["BigInt", "asIntN"])),
+                args: vec![
+                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
+                    bin_op(op_name, op, args, ctx)?,
+                ],
+            }
+        }
+        // Arithmetic right shift: `a >> (count & 63n)`. A bigint `>>` copies
+        // the sign bit, and the result is within the 64-bit range, so it
+        // needs no wrapping.
+        Primitive::ShrI64 => {
+            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
+            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
+            let masked = JsExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(count),
+                rhs: Box::new(JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::Int64(63),
+                )),
+            };
+            JsExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(value),
+                rhs: Box::new(masked),
+            }
+        }
+        // `BigInt(Math.trunc(x))`: the truncation makes the number whole, and
+        // the caller guarantees it is finite and in the 64-bit range.
+        Primitive::TruncF64I64 => JsExpr::Call {
+            callee: Box::new(JsExpr::Var("BigInt".to_string())),
+            args: vec![JsExpr::Call {
+                callee: Box::new(global_path(["Math", "trunc"])),
+                args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+            }],
+        },
+
+        // --- String primitives ---
+        // `s.length`, `s.charCodeAt(i)`, `s.slice(start, end)`: a JavaScript
+        // string is a sequence of UTF-16 code units, the unit of these
+        // primitives.
+        Primitive::StringLengthStr => JsExpr::Field {
+            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            field: "length".to_string(),
+        },
+        Primitive::StringCodeUnitAtStr => method_call(op_name, 0, "charCodeAt", &[1], args, ctx)?,
+        Primitive::StringSliceStr => method_call(op_name, 0, "slice", &[1, 2], args, ctx)?,
+        // The string iterator yields one string per code point.
+        Primitive::StringCharacterCountStr => JsExpr::Field {
+            object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+            field: "length".to_string(),
+        },
+        Primitive::StringCharacterSliceStr => {
+            let slice = JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(characters(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+                    field: "slice".to_string(),
+                }),
+                args: vec![
+                    lower_expr(arg(op_name, args, 1)?, ctx)?,
+                    lower_expr(arg(op_name, args, 2)?, ctx)?,
+                ],
+            };
+            JsExpr::Call {
+                callee: Box::new(JsExpr::Field {
+                    object: Box::new(slice),
+                    field: "join".to_string(),
+                }),
+                args: vec![JsExpr::Literal(
+                    reincarnate_core::ir::value::Constant::String(String::new()),
+                )],
+            }
+        }
+        // `s.codePointAt(i)!`: undefined only beyond the end, which the
+        // primitive excludes.
+        Primitive::StringCodePointAtStr => JsExpr::NonNull(Box::new(method_call(
+            op_name,
+            0,
+            "codePointAt",
+            &[1],
+            args,
+            ctx,
+        )?)),
+        Primitive::StringFromCodePointI32 => JsExpr::Call {
+            callee: Box::new(global_path(["String", "fromCodePoint"])),
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+        },
+        Primitive::StringIndexOfStr => method_call(op_name, 0, "indexOf", &[1, 2], args, ctx)?,
+        Primitive::RoundF64F32 => math_call_1(op_name, "fround", args, ctx)?,
+        // `x.toFixed(f)`: the rounding of `toExponential` below ("let n be an
+        // integer for which n / 10^f - x is as close to zero as possible. If
+        // there are two such n, pick the larger n"), with no exponent below 10^21.
+        Primitive::FormatFF64 => method_call(op_name, 0, "toFixed", &[1], args, ctx)?,
+
+        // --- Numbers and their decimal digits ---
+        // `x.toExponential(f)`: the digits of the exact value rounded to f + 1
+        // significant digits, an exact tie rounded up ("let n be an integer for
+        // which n / 10^(e - f) - x is as close to zero as possible. If there
+        // are two such n, pick the larger n", ECMAScript Number.prototype.
+        // toExponential), in the `d.ddde+X` form `format_e_f64` defines.
+        Primitive::FormatEF64 => method_call(op_name, 0, "toExponential", &[1], args, ctx)?,
+        // `Number(s)`: the number nearest to the decimal string `s`, whose
+        // grammar `parse_f64_str` restricts to what `Number` reads the same way.
+        Primitive::ParseF64Str => JsExpr::Call {
+            callee: Box::new(JsExpr::Var("Number".to_string())),
+            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
+        },
+        // --- Unary ops ---
+        Primitive::NegF64 => unary_op(op_name, UnaryOp::Neg, args, ctx)?,
+        Primitive::BitnotI32 => unary_op(op_name, UnaryOp::BitNot, args, ctx)?,
+
+        // --- Boolean NOT ---
+        Primitive::NotBool => JsExpr::Not(Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?)),
+
+        // --- Math 1-arg ---
+        Primitive::SinF64 => math_call_1(op_name, "sin", args, ctx)?,
+        Primitive::CosF64 => math_call_1(op_name, "cos", args, ctx)?,
+        Primitive::TanF64 => math_call_1(op_name, "tan", args, ctx)?,
+        Primitive::AsinF64 => math_call_1(op_name, "asin", args, ctx)?,
+        Primitive::AcosF64 => math_call_1(op_name, "acos", args, ctx)?,
+        Primitive::AtanF64 => math_call_1(op_name, "atan", args, ctx)?,
+        Primitive::SqrtF64 => math_call_1(op_name, "sqrt", args, ctx)?,
+        Primitive::ExpF64 => math_call_1(op_name, "exp", args, ctx)?,
+        Primitive::LnF64 => math_call_1(op_name, "log", args, ctx)?,
+        Primitive::Log2F64 => math_call_1(op_name, "log2", args, ctx)?,
+        Primitive::Log10F64 => math_call_1(op_name, "log10", args, ctx)?,
+        Primitive::AbsF64 => math_call_1(op_name, "abs", args, ctx)?,
+        Primitive::FloorF64 => math_call_1(op_name, "floor", args, ctx)?,
+        Primitive::CeilF64 => math_call_1(op_name, "ceil", args, ctx)?,
+        Primitive::TruncF64 => math_call_1(op_name, "trunc", args, ctx)?,
+        Primitive::SignF64 => math_call_1(op_name, "sign", args, ctx)?,
+
+        // --- Math 2-arg ---
+        Primitive::Atan2F64 => math_call_2(op_name, "atan2", args, ctx)?,
+        Primitive::PowF64 => math_call_2(op_name, "pow", args, ctx)?,
+        Primitive::HypotF64 => math_call_2(op_name, "hypot", args, ctx)?,
+        Primitive::MinF64 => JsExpr::Call {
+            callee: Box::new(global_path(["Math", "min"])),
+            args: collect_chained_args("min_f64", args, ctx)?,
+        },
+        Primitive::MaxF64 => JsExpr::Call {
+            callee: Box::new(global_path(["Math", "max"])),
+            args: collect_chained_args("max_f64", args, ctx)?,
+        },
+
+        // --- String operations ---
+        Primitive::StringSplitStr => method_call(op_name, 0, "split", &[1], args, ctx)?,
+        Primitive::StringJoinArr => method_call(op_name, 0, "join", &[1], args, ctx)?,
+
+        // --- Array operations ---
+        Primitive::ArrayLengthArr => JsExpr::Field {
+            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            field: "length".to_string(),
+        },
+        Primitive::ArrayContainsArr => method_call(op_name, 0, "includes", &[1], args, ctx)?,
+        // --- Other ---
+
+        // --- Comparison builtins ---
+        Primitive::CmpEq => JsExpr::Cmp {
+            kind: CmpKind::Eq,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::CmpNe => JsExpr::Cmp {
+            kind: CmpKind::Ne,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::CmpLt => JsExpr::Cmp {
+            kind: CmpKind::Lt,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::CmpLe => JsExpr::Cmp {
+            kind: CmpKind::Le,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::CmpGe => JsExpr::Cmp {
+            kind: CmpKind::Ge,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::CmpGt => JsExpr::Cmp {
+            kind: CmpKind::Gt,
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        // The linear emitter turns these into control flow before a backend
+        // sees them; a call that reaches here means the same.
+        Primitive::AndBool => JsExpr::LogicalAnd {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::OrBool => JsExpr::LogicalOr {
+            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+        },
+        Primitive::Select => JsExpr::Ternary {
+            cond: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
+            then_val: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
+            else_val: Box::new(lower_expr(arg(op_name, args, 2)?, ctx)?),
+        },
+    })
+}
+
+/// The TypeScript for a call of an external function that this backend
+/// implements with a native construct instead of a function of the runtime.
+/// `None` if `op_name` is not one.
+fn lower_native_external(
+    op_name: &str,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<Option<JsExpr>, CoreError> {
+    Ok(match op_name {
         // --- instanceof (registered by the SugarCube frontend) ---
         // `instanceof_val(value, constructor)` -> `value instanceof constructor`
         "instanceof_val" => Some(bin_op(op_name, BinOp::Instanceof, args, ctx)?),
@@ -645,167 +871,6 @@ fn lower_builtin_opt(
             lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
             rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
         }),
-        "bitand_i32" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
-        "bitor_i32" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
-        "bitxor_i32" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
-
-        // --- 64-bit bitwise (bigint operands) ---
-        // `&`, `|`, `^` and `~` on two in-range signed bigints stay in the
-        // signed 64-bit range, so they need no wrapping.
-        "bitand_i64" => Some(bin_op(op_name, BinOp::BitAnd, args, ctx)?),
-        "bitor_i64" => Some(bin_op(op_name, BinOp::BitOr, args, ctx)?),
-        "bitxor_i64" => Some(bin_op(op_name, BinOp::BitXor, args, ctx)?),
-        "bitnot_i64" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),
-        // `BigInt.asIntN(64, a << (count & 63n))`: a bigint shift does not
-        // wrap, so the result is wrapped to 64 bits, and the count is the low
-        // 6 bits of the right operand (a bigint is two's complement for `&`,
-        // so a negative count is masked too).
-        "shl_i64" => {
-            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
-            let masked = JsExpr::Binary {
-                op: BinOp::BitAnd,
-                lhs: Box::new(count),
-                rhs: Box::new(JsExpr::Literal(
-                    reincarnate_core::ir::value::Constant::Int64(63),
-                )),
-            };
-            let shifted = JsExpr::Binary {
-                op: BinOp::Shl,
-                lhs: Box::new(value),
-                rhs: Box::new(masked),
-            };
-            Some(JsExpr::Call {
-                callee: Box::new(build_dotted_path("BigInt.asIntN")),
-                args: vec![
-                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
-                    shifted,
-                ],
-            })
-        }
-
-        // `BigInt.asIntN(64, a + b)` (and `-`, `*`, `/`): a bigint operation does
-        // not wrap, so the exact result is wrapped to 64 bits.
-        // A bigint `/` truncates toward zero.
-        "add_i64" | "sub_i64" | "mul_i64" | "div_i64" => {
-            let op = match op_name {
-                "add_i64" => BinOp::Add,
-                "sub_i64" => BinOp::Sub,
-                "mul_i64" => BinOp::Mul,
-                _ => BinOp::Div,
-            };
-            Some(JsExpr::Call {
-                callee: Box::new(build_dotted_path("BigInt.asIntN")),
-                args: vec![
-                    JsExpr::Literal(reincarnate_core::ir::value::Constant::Int(64)),
-                    bin_op(op_name, op, args, ctx)?,
-                ],
-            })
-        }
-        // Arithmetic right shift: `a >> (count & 63n)`. A bigint `>>` copies
-        // the sign bit, and the result is within the 64-bit range, so it
-        // needs no wrapping.
-        "shr_i64" => {
-            let value = lower_expr(arg(op_name, args, 0)?, ctx)?;
-            let count = lower_expr(arg(op_name, args, 1)?, ctx)?;
-            let masked = JsExpr::Binary {
-                op: BinOp::BitAnd,
-                lhs: Box::new(count),
-                rhs: Box::new(JsExpr::Literal(
-                    reincarnate_core::ir::value::Constant::Int64(63),
-                )),
-            };
-            Some(JsExpr::Binary {
-                op: BinOp::Shr,
-                lhs: Box::new(value),
-                rhs: Box::new(masked),
-            })
-        }
-        // `BigInt(Math.trunc(x))`: the truncation makes the number whole, and
-        // the caller guarantees it is finite and in the 64-bit range.
-        "trunc_f64_i64" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Var("BigInt".to_string())),
-            args: vec![JsExpr::Call {
-                callee: Box::new(build_dotted_path("Math.trunc")),
-                args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
-            }],
-        }),
-
-        // --- String primitives ---
-        // `s.length`, `s.charCodeAt(i)`, `s.slice(start, end)`: a JavaScript
-        // string is a sequence of UTF-16 code units, the unit of these
-        // primitives.
-        "string_length_str" => Some(JsExpr::Field {
-            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            field: "length".to_string(),
-        }),
-        "string_code_unit_at_str" => Some(method_call(op_name, 0, "charCodeAt", &[1], args, ctx)?),
-        "string_slice_str" => Some(method_call(op_name, 0, "slice", &[1, 2], args, ctx)?),
-
-        // --- Numbers and their decimal digits ---
-        // `x.toExponential(f)`: the digits of the exact value rounded to f + 1
-        // significant digits, an exact tie rounded up ("let n be an integer for
-        // which n / 10^(e - f) - x is as close to zero as possible. If there
-        // are two such n, pick the larger n", ECMAScript Number.prototype.
-        // toExponential), in the `d.ddde+X` form `format_e_f64` defines.
-        "format_e_f64" => Some(method_call(op_name, 0, "toExponential", &[1], args, ctx)?),
-        // `Number(s)`: the number nearest to the decimal string `s`, whose
-        // grammar `parse_f64_str` restricts to what `Number` reads the same way.
-        "parse_f64_str" => Some(JsExpr::Call {
-            callee: Box::new(JsExpr::Var("Number".to_string())),
-            args: vec![lower_expr(arg(op_name, args, 0)?, ctx)?],
-        }),
-        // --- Unary ops ---
-        "neg_f64" => Some(unary_op(op_name, UnaryOp::Neg, args, ctx)?),
-        "bitnot_i32" => Some(unary_op(op_name, UnaryOp::BitNot, args, ctx)?),
-
-        // --- Boolean NOT ---
-        "not_bool" => Some(JsExpr::Not(Box::new(lower_expr(
-            arg(op_name, args, 0)?,
-            ctx,
-        )?))),
-
-        // --- Math 1-arg ---
-        "sin_f64" => Some(math_call_1(op_name, "sin", args, ctx)?),
-        "cos_f64" => Some(math_call_1(op_name, "cos", args, ctx)?),
-        "tan_f64" => Some(math_call_1(op_name, "tan", args, ctx)?),
-        "asin_f64" => Some(math_call_1(op_name, "asin", args, ctx)?),
-        "acos_f64" => Some(math_call_1(op_name, "acos", args, ctx)?),
-        "atan_f64" => Some(math_call_1(op_name, "atan", args, ctx)?),
-        "sqrt_f64" => Some(math_call_1(op_name, "sqrt", args, ctx)?),
-        "exp_f64" => Some(math_call_1(op_name, "exp", args, ctx)?),
-        "ln_f64" => Some(math_call_1(op_name, "log", args, ctx)?),
-        "log2_f64" => Some(math_call_1(op_name, "log2", args, ctx)?),
-        "log10_f64" => Some(math_call_1(op_name, "log10", args, ctx)?),
-        "abs_f64" => Some(math_call_1(op_name, "abs", args, ctx)?),
-        "floor_f64" => Some(math_call_1(op_name, "floor", args, ctx)?),
-        "ceil_f64" => Some(math_call_1(op_name, "ceil", args, ctx)?),
-        "trunc_f64" => Some(math_call_1(op_name, "trunc", args, ctx)?),
-        "sign_f64" => Some(math_call_1(op_name, "sign", args, ctx)?),
-
-        // --- Math 2-arg ---
-        "atan2_f64" => Some(math_call_2(op_name, "atan2", args, ctx)?),
-        "pow_f64" => Some(math_call_2(op_name, "pow", args, ctx)?),
-        "hypot_f64" => Some(math_call_2(op_name, "hypot", args, ctx)?),
-        "min_f64" => Some(JsExpr::Call {
-            callee: Box::new(build_dotted_path("Math.min")),
-            args: collect_chained_args("min_f64", args, ctx)?,
-        }),
-        "max_f64" => Some(JsExpr::Call {
-            callee: Box::new(build_dotted_path("Math.max")),
-            args: collect_chained_args("max_f64", args, ctx)?,
-        }),
-
-        // --- String operations ---
-        "string_split_str" => Some(method_call(op_name, 0, "split", &[1], args, ctx)?),
-        "string_join_arr" => Some(method_call(op_name, 0, "join", &[1], args, ctx)?),
-
-        // --- Array operations ---
-        "array_length_arr" => Some(JsExpr::Field {
-            object: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            field: "length".to_string(),
-        }),
-        "array_contains_arr" => Some(method_call(op_name, 0, "includes", &[1], args, ctx)?),
         // array_pop_arr(arr) -> arr.pop()
         "array_pop_arr" => Some(method_call(op_name, 0, "pop", &[], args, ctx)?),
         // array_delete_arr(arr, index, count) -> arr.splice(index, count)
@@ -834,41 +899,6 @@ fn lower_builtin_opt(
         }),
         // array_get_index_arr(arr, value) -> arr.indexOf(value)
         "array_get_index_arr" => Some(method_call(op_name, 0, "indexOf", &[1], args, ctx)?),
-        // --- Other ---
-
-        // --- Comparison builtins ---
-        "cmp_eq" => Some(JsExpr::Cmp {
-            kind: CmpKind::Eq,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-        "cmp_ne" => Some(JsExpr::Cmp {
-            kind: CmpKind::Ne,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-        "cmp_lt" => Some(JsExpr::Cmp {
-            kind: CmpKind::Lt,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-        "cmp_le" => Some(JsExpr::Cmp {
-            kind: CmpKind::Le,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-        "cmp_ge" => Some(JsExpr::Cmp {
-            kind: CmpKind::Ge,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-        "cmp_gt" => Some(JsExpr::Cmp {
-            kind: CmpKind::Gt,
-            lhs: Box::new(lower_expr(arg(op_name, args, 0)?, ctx)?),
-            rhs: Box::new(lower_expr(arg(op_name, args, 1)?, ctx)?),
-        }),
-
-        // --- Not a core builtin ---
         _ => None,
     })
 }

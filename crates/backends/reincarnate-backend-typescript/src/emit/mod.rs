@@ -18,7 +18,7 @@ use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, TypeId, Visibility};
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
-use reincarnate_core::project::RuntimeConfig;
+use reincarnate_core::project::{EngineOrigin, RuntimeConfig};
 use reincarnate_core::typecheck::CheckedModule;
 
 use crate::ast_printer::escape_js_string;
@@ -29,100 +29,39 @@ pub(crate) use class::ClassGroup;
 pub(crate) use sanitize::sanitize_ident;
 
 // Use items from sub-modules within this module.
-use class::{emit_class, emit_function, emit_functions, group_by_class};
+use class::{emit_class, emit_function, emit_functions, group_by_class, CallNames};
 use imports::{
     check_calls_resolvable, collect_all_struct_names, collect_call_names_from_funcs,
-    collect_class_references, collect_global_type_imports, collect_runtime_system_names,
-    collect_type_refs_from_function, compute_transitive_value_imports, emit_external_imports,
-    emit_free_function_imports, emit_function_imports_with_prefix, emit_imports,
-    emit_intra_imports, emit_runtime_imports, emit_runtime_imports_for, registry_entry,
-    relative_import_path, strip_unused_namespace_imports, CallTargets,
+    collect_class_references, collect_global_type_imports, collect_type_refs_from_function,
+    compute_transitive_value_imports, emit_external_imports, emit_free_function_imports,
+    emit_function_imports_with_prefix, emit_imports, emit_intra_imports, emit_runtime_imports,
+    registry_entry, relative_import_path, CallTargets,
 };
 use rewrites::visibility_prefix;
 use sanitize::{check_declared_names, rename_colliding_free_funcs, rename_shadowing_locals};
 use scaffold::ClassMeta;
 
-/// Which engine's rewrite pass to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EngineKind {
-    Flash,
-    GameMaker,
-    Twine,
+/// Whether the runtime is GameMaker's: its runtime calls that no function
+/// implements are resolved by `rewrites::gamemaker`.
+fn is_gamemaker(runtime_config: Option<&RuntimeConfig>) -> bool {
+    runtime_config.is_some_and(|c| c.engine == EngineOrigin::GameMaker)
 }
 
-/// Detect engine from runtime config system_modules keys.
-fn detect_engine(runtime_config: Option<&RuntimeConfig>) -> EngineKind {
-    if let Some(cfg) = runtime_config {
-        if cfg
-            .system_modules
-            .keys()
-            .any(|k| k.starts_with("SugarCube.") || k.starts_with("Harlowe."))
-        {
-            return EngineKind::Twine;
-        }
-        if cfg
-            .system_modules
-            .keys()
-            .any(|k| k.starts_with("GameMaker."))
-        {
-            return EngineKind::GameMaker;
-        }
-    }
-    EngineKind::Flash
-}
-
-/// Build a `LoweringConfig` augmented with engine-specific settings.
-///
-/// - Twine: sets `output_node_system = ("Harlowe.H", "h")` so that Harlowe output-node
-///   SystemCalls are lowered to `h.method()` MethodCalls before optimization.
-pub(crate) fn lowering_config_for_engine<'a>(
-    config: &'a LoweringConfig,
-    engine: EngineKind,
-    module: Option<&Module>,
-) -> std::borrow::Cow<'a, LoweringConfig> {
-    // Build func_names map from the module's name table so the linear emitter
-    // can resolve FuncId → function name for builtin prefix checks and
-    // intrinsic_calls lookups.  Only when we have the module AND the map
-    // isn't already populated.
-    let module_func_names: Option<std::collections::HashMap<FuncId, String>> =
-        if config.func_names.is_empty() {
-            module.map(|m| {
-                m.functions
-                    .iter()
-                    .map(|(fid, _func)| (fid, m.name_table.func_name(fid).to_string()))
-                    .collect()
-            })
-        } else {
-            None
-        };
-
-    // Build pure_fids set from core_builtin_fids — these map to native operators
-    // and have no side effects.
-    // Only when we have the module AND the set isn't already populated.
-    let module_pure_fids: Option<std::collections::HashSet<FuncId>> = if config.pure_fids.is_empty()
-    {
-        module.map(|m| m.core_builtin_fids.clone())
-    } else {
-        None
-    };
-
-    let needs_twine = engine == EngineKind::Twine && config.output_node_system.is_none();
-    let needs_func_names = module_func_names.is_some() || module_pure_fids.is_some();
-    if needs_twine || needs_func_names {
-        let mut c = config.clone();
-        if let Some(fnames) = module_func_names {
-            c.func_names = fnames;
-        }
-        if let Some(pfids) = module_pure_fids {
-            c.pure_fids = pfids;
-        }
-        if needs_twine {
-            c.output_node_system = Some(("Harlowe.H".to_string(), "h".to_string()));
-        }
-        std::borrow::Cow::Owned(c)
-    } else {
-        std::borrow::Cow::Borrowed(config)
-    }
+/// `config` with the function names and the primitives of `module`, which the
+/// linear emitter needs to name the target of a call and to know which calls
+/// have no side effects.
+pub(crate) fn lowering_config_for_module(
+    config: &LoweringConfig,
+    module: &Module,
+) -> LoweringConfig {
+    let mut config = config.clone();
+    config.func_names = module
+        .functions
+        .keys()
+        .map(|fid| (fid, module.name_table.func_name(fid).to_string()))
+        .collect();
+    config.pure_fids = module.primitive_fids();
+    config
 }
 
 /// Import the external types and classes the module's functions refer to, for flat
@@ -131,7 +70,7 @@ fn emit_flat_external_imports(
     module: &Module,
     class_names: &HashMap<String, String>,
     runtime_config: Option<&RuntimeConfig>,
-    engine: EngineKind,
+    gamemaker: bool,
     out: &mut String,
 ) -> Result<(), CoreError> {
     if module.external_imports.is_empty() {
@@ -154,8 +93,7 @@ fn emit_flat_external_imports(
             &registry,
             &module.external_imports,
             &global_names,
-            engine,
-            None,
+            gamemaker,
             Some(&func_names),
             &mut refs,
         )?;
@@ -172,21 +110,6 @@ fn emit_flat_external_imports(
         ".",
         out,
     )
-}
-
-/// Pre-intern runtime type names into the module's type arena.
-///
-/// `emit_function` only receives `module_types: &PrimaryMap<TypeId, TypeDecl>` (not
-/// the full `Module`), so it cannot call `module.intern_type()`. Interning the
-/// runtime type name here — before any emit calls — ensures that
-/// `find_type_id(module_types, name)` finds them during emission and they can be
-/// stored as `Type::Instance(id)` rather than `Type::Struct(name)`.
-fn intern_runtime_types(module: &mut Module, runtime_config: Option<&RuntimeConfig>) {
-    if let Some(rc) = runtime_config {
-        if let Some(rt_type) = &rc.runtime_type {
-            module.intern_type(&rt_type.name);
-        }
-    }
 }
 
 /// A `Closure`-kind function is a lifted function body that a `MakeClosure` reference
@@ -265,7 +188,6 @@ fn write_flat(
     if let Some(config) = runtime_config {
         crate::runtime::validate_runtime_config(config)?;
     }
-    intern_runtime_types(module, runtime_config);
     let mut out = String::new();
     let class_names = build_class_names(module)?;
     let empty_type_defs = BTreeMap::new();
@@ -276,7 +198,7 @@ fn write_flat(
 
     refuse_closure_functions(module)?;
     check_declared_names(module)?;
-    let engine = detect_engine(runtime_config);
+    let gamemaker = is_gamemaker(runtime_config);
     {
         // Flat output defines every free function in the one file and has no
         // generated `_runtime` module.
@@ -293,27 +215,10 @@ fn write_flat(
                 free_funcs: &free_func_names,
                 generated_runtime: &generated,
             },
+            gamemaker,
         )?;
     }
-    let mut stateful_system_aliases = BTreeMap::new();
-    emit_runtime_imports(
-        module,
-        &mut out,
-        runtime_config,
-        engine,
-        &mut stateful_system_aliases,
-    )?;
-    // If any system modules are stateful, import the runtime type for `_rt` parameter.
-    if !stateful_system_aliases.is_empty() {
-        if let Some(rt_type) = runtime_config.and_then(|c| c.runtime_type.as_ref()) {
-            let _ = writeln!(
-                out,
-                "import type {{ {} }} from \"./runtime/{}\";",
-                rt_type.name, rt_type.path,
-            );
-            out.push('\n');
-        }
-    }
+    emit_runtime_imports(module, &mut out, runtime_config)?;
     if let Some(preamble) = runtime_config.and_then(|c| c.class_preamble.as_ref()) {
         let _ = writeln!(
             out,
@@ -323,7 +228,7 @@ fn write_flat(
         );
         out.push('\n');
     }
-    emit_flat_external_imports(module, &class_names, runtime_config, engine, &mut out)?;
+    emit_flat_external_imports(module, &class_names, runtime_config, gamemaker, &mut out)?;
     emit_imports(module, &mut out)?;
     emit_structs(module, &mut out)?;
     emit_enums(module, &mut out)?;
@@ -336,8 +241,7 @@ fn write_flat(
             module,
             &no_mutable_globals,
             lowering_config,
-            engine,
-            &stateful_system_aliases,
+            gamemaker,
             runtime_config,
             debug,
             &mut out,
@@ -345,7 +249,7 @@ fn write_flat(
     } else {
         // Single-file mode: no circular imports (all classes in one scope).
         let (class_groups, free_funcs) = group_by_class(module)?;
-        let no_sys_aliases = BTreeMap::new();
+        let call_names = CallNames::new(module, runtime_config);
         for group in &class_groups {
             emit_class(
                 group,
@@ -354,13 +258,13 @@ fn write_flat(
                 &class_meta,
                 &no_mutable_globals,
                 lowering_config,
-                engine,
+                &call_names,
+                gamemaker,
                 debug,
                 &mut out,
                 None,
             )?;
         }
-        let call_names = crate::lower::collect_call_names(module);
         // The generated runtime functions are defined in the one file.
         let runtime_fids = collect_runtime_body_fids(module);
         for &fid in free_funcs.iter().chain(&runtime_fids) {
@@ -371,17 +275,14 @@ fn write_flat(
                 &module.types,
                 &no_mutable_globals,
                 lowering_config,
-                engine,
-                &no_sys_aliases,
+                gamemaker,
                 &call_names,
-                runtime_config,
                 debug,
                 &mut out,
             )?;
         }
     }
 
-    strip_unused_namespace_imports(&mut out);
     Ok(out)
 }
 
@@ -797,7 +698,7 @@ fn collect_transitive_imports(
     registry: &ClassRegistry,
     class_names: &HashMap<String, String>,
     global_names: &HashSet<String>,
-    engine: EngineKind,
+    gamemaker: bool,
 ) -> Result<HashMap<String, HashSet<String>>, CoreError> {
     let mut direct_value_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
     for group in class_groups {
@@ -808,7 +709,7 @@ fn collect_transitive_imports(
             registry,
             &module.external_imports,
             global_names,
-            engine,
+            gamemaker,
             &ts_name,
         )?;
         direct_value_imports.insert(ts_name, refs.value_refs);
@@ -834,7 +735,7 @@ fn emit_class_file(
     generated_runtime_names: &BTreeSet<String>,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
-    engine: EngineKind,
+    gamemaker: bool,
     debug: &DebugConfig,
     barrel_exports: &mut Vec<String>,
     seen_paths: &mut HashMap<String, usize>,
@@ -885,15 +786,6 @@ fn emit_class_file(
 
     let mut out = String::new();
     let class_funcs = || group.methods.iter().map(|&fid| &module.functions[fid]);
-    let systems = collect_runtime_system_names(class_funcs(), engine);
-    let mut _class_sys_aliases = BTreeMap::new();
-    emit_runtime_imports_for(
-        systems,
-        &mut out,
-        depth,
-        runtime_config,
-        &mut _class_sys_aliases,
-    )?;
     let func_names_class: HashMap<FuncId, String> = module
         .functions
         .keys()
@@ -982,11 +874,12 @@ fn emit_class_file(
         module_exports,
         transitive_value_imports,
         depth,
-        engine,
+        gamemaker,
         self_ts_name,
         &mut out,
     )?;
 
+    let call_names = CallNames::new(module, runtime_config);
     emit_class(
         group,
         module,
@@ -994,13 +887,13 @@ fn emit_class_file(
         class_meta,
         mutable_global_names,
         lowering_config,
-        engine,
+        &call_names,
+        gamemaker,
         debug,
         &mut out,
         ts_name_override.as_deref(),
     )?;
 
-    strip_unused_namespace_imports(&mut out);
     // File name: use the last segment of `segments` (may have a collision suffix).
     // `segments` always ends with the class's own file-name segment.
     let file_name = segments
@@ -1021,25 +914,20 @@ fn generated_runtime_names(module: &Module) -> Result<BTreeSet<String>, CoreErro
     module
         .runtime_registry
         .iter()
-        .filter(|(_name, &fid)| module.functions[fid].inline_hint.has_body())
+        .filter(|(_name, &fid)| module.functions[fid].has_body())
         .map(|(name, _fid)| sanitize_ident(name))
         .collect()
 }
 
 /// Collect the FuncIds of runtime functions that have non-stub IR bodies.
 ///
-/// A stub is registered with a single entry block containing no instructions
-/// and a `Return(None)` terminator. After `register_runtime_bodies` runs,
-/// functions like `floor`, `dsin`, `point_distance`, etc. have `InlineHint::Always`
-/// set and non-empty instruction maps. We use `InlineHint::Always` as the
-/// canonical indicator that a body was attached.
 fn collect_runtime_body_fids(module: &Module) -> Vec<FuncId> {
     // Deduplicate: aliased functions share a FuncId, so values() may yield
     // the same FuncId more than once.
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for &fid in module.runtime_registry.values() {
-        if module.functions[fid].inline_hint.has_body() && seen.insert(fid) {
+        if module.functions[fid].has_body() && seen.insert(fid) {
             out.push(fid);
         }
     }
@@ -1061,7 +949,7 @@ fn emit_runtime_functions_file(
     generated_runtime_names: &BTreeSet<String>,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
-    engine: EngineKind,
+    gamemaker: bool,
     debug: &DebugConfig,
 ) -> Result<bool, CoreError> {
     if runtime_fids.is_empty() {
@@ -1090,11 +978,9 @@ fn emit_runtime_functions_file(
     // Import any handwritten runtime functions called from within this file.
     emit_function_imports_with_prefix(&external_calls, &mut out, "..", runtime_config, module);
 
-    let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
-    let effective_lowering_ref: &LoweringConfig = &effective_lowering;
+    let effective_lowering_ref = &lowering_config_for_module(lowering_config, module);
 
-    let no_sys_aliases = BTreeMap::new();
-    let call_names = crate::lower::collect_call_names(module);
+    let call_names = CallNames::new(module, runtime_config);
     for &fid in runtime_fids {
         let func_name = module.name_table.func_name(fid).to_string();
         emit_function(
@@ -1103,16 +989,13 @@ fn emit_runtime_functions_file(
             &module.types,
             &HashSet::new(),
             effective_lowering_ref,
-            engine,
-            &no_sys_aliases,
+            gamemaker,
             &call_names,
-            runtime_config,
             debug,
             &mut out,
         )?;
     }
 
-    strip_unused_namespace_imports(&mut out);
     let path = module_dir.join("_runtime.ts");
     fs::write(&path, &out).map_err(CoreError::Io)?;
     Ok(true)
@@ -1133,7 +1016,7 @@ fn emit_free_functions_file(
     generated_runtime_names: &BTreeSet<String>,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
-    engine: EngineKind,
+    gamemaker: bool,
     debug: &DebugConfig,
 ) -> Result<bool, CoreError> {
     if free_funcs.is_empty() {
@@ -1141,9 +1024,6 @@ fn emit_free_functions_file(
     }
     let mut out = String::new();
     let free_fn_iter = || free_funcs.iter().map(|&fid| &module.functions[fid]);
-    let systems = collect_runtime_system_names(free_fn_iter(), engine);
-    let mut _free_sys_aliases = BTreeMap::new();
-    emit_runtime_imports_for(systems, &mut out, 0, runtime_config, &mut _free_sys_aliases)?;
     let func_names_free: HashMap<FuncId, String> = module
         .functions
         .keys()
@@ -1225,8 +1105,7 @@ fn emit_free_functions_file(
             registry,
             &module.external_imports,
             global_names,
-            engine,
-            None,
+            gamemaker,
             Some(&free_fid_names),
             &mut refs,
         )?;
@@ -1274,13 +1153,8 @@ fn emit_free_functions_file(
 
     emit_imports(module, &mut out)?;
 
-    // Pre-build effective lowering config with intrinsic_calls populated from
-    // the module so that Op::Call with intrinsic functions is lowered to
-    // Expr::SystemCall by the linear emitter (same as emit_class_functions does).
-    let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
-    let effective_lowering_ref: &LoweringConfig = &effective_lowering;
-    let call_names = crate::lower::collect_call_names(module);
-    let no_sys_aliases = BTreeMap::new();
+    let effective_lowering_ref = &lowering_config_for_module(lowering_config, module);
+    let call_names = CallNames::new(module, runtime_config);
     for &fid in free_funcs {
         let func_name = module.name_table.func_name(fid).to_string();
         emit_function(
@@ -1289,15 +1163,12 @@ fn emit_free_functions_file(
             &module.types,
             mutable_global_names,
             effective_lowering_ref,
-            engine,
-            &no_sys_aliases,
+            gamemaker,
             &call_names,
-            runtime_config,
             debug,
             &mut out,
         )?;
     }
-    strip_unused_namespace_imports(&mut out);
     let path = module_dir.join("_init.ts");
     fs::write(&path, &out).map_err(CoreError::Io)?;
     Ok(true)
@@ -1324,7 +1195,6 @@ fn write_dir(
     if let Some(config) = runtime_config {
         crate::runtime::validate_runtime_config(config)?;
     }
-    intern_runtime_types(module, runtime_config);
     let module_dir = output_dir.join(&module.name);
     fs::create_dir_all(&module_dir).map_err(CoreError::Io)?;
 
@@ -1351,7 +1221,7 @@ fn write_dir(
     if let Some(rc) = runtime_config {
         known_classes.extend(rc.type_definitions.keys().cloned());
     }
-    let engine = detect_engine(runtime_config);
+    let gamemaker = is_gamemaker(runtime_config);
 
     // Rename colliding free functions before emission.
     rename_colliding_free_funcs(module, &free_funcs, &known_classes)?;
@@ -1387,6 +1257,7 @@ fn write_dir(
             free_funcs: &free_func_names,
             generated_runtime: &generated_runtime_names,
         },
+        gamemaker,
     )?;
 
     let mut barrel_exports: Vec<String> = Vec::new();
@@ -1403,7 +1274,7 @@ fn write_dir(
         &registry,
         &class_names,
         &global_names,
-        engine,
+        gamemaker,
     )?;
 
     // Emit one .ts file per class.
@@ -1424,7 +1295,7 @@ fn write_dir(
             &generated_runtime_names,
             lowering_config,
             runtime_config,
-            engine,
+            gamemaker,
             debug,
             &mut barrel_exports,
             &mut seen_paths,
@@ -1444,7 +1315,7 @@ fn write_dir(
         &generated_runtime_names,
         lowering_config,
         runtime_config,
-        engine,
+        gamemaker,
         debug,
     )? {
         barrel_exports.push("_init".to_string());
@@ -1461,7 +1332,7 @@ fn write_dir(
         &generated_runtime_names,
         lowering_config,
         runtime_config,
-        engine,
+        gamemaker,
         debug,
     )?;
 

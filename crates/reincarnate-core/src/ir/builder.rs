@@ -12,11 +12,13 @@ fn core_funcs() -> &'static CoreFuncs {
     CORE_FUNCS.get_or_init(|| Module::with_core_funcs("__core__".to_string()).1)
 }
 
-use crate::entity::PrimaryMap;
+use crate::entity::{EntityRef, PrimaryMap};
 
 use super::block::{Block, BlockId, BlockParam};
 use super::func::MethodKind;
-use super::func::{CaptureMode, CaptureParam, FuncId, Function, InlineHint, Visibility};
+use super::func::{
+    CaptureMode, CaptureParam, FuncId, Function, Implementation, InlineHint, Visibility,
+};
 use super::inst::{CastKind, CmpKind, Inst, Op, Terminator};
 use super::module::{
     ClassDef, CoreFuncs, EntryPoint, EnumDef, ExternalImport, Global, Import, Module, StructDef,
@@ -93,6 +95,7 @@ impl FunctionBuilder {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
+            implementation: Implementation::Body,
             inline_hint: InlineHint::Default,
         };
 
@@ -821,15 +824,10 @@ impl FunctionBuilder {
         )
     }
 
-    pub fn make_closure(
-        &mut self,
-        func: impl Into<String>,
-        captures: &[ValueId],
-        ret_ty: Type,
-    ) -> ValueId {
+    pub fn make_closure(&mut self, func: FuncId, captures: &[ValueId], ret_ty: Type) -> ValueId {
         self.emit(
             Op::MakeClosure {
-                func: func.into(),
+                func,
                 captures: captures.to_vec(),
             },
             ret_ty,
@@ -840,40 +838,6 @@ impl FunctionBuilder {
         self.emit(
             Op::CallIndirect {
                 callee,
-                args: args.to_vec(),
-            },
-            ret_ty,
-        )
-    }
-
-    pub fn call_method(
-        &mut self,
-        receiver: ValueId,
-        method: impl Into<String>,
-        args: &[ValueId],
-        ret_ty: Type,
-    ) -> ValueId {
-        self.emit(
-            Op::MethodCall {
-                receiver,
-                method: method.into(),
-                args: args.to_vec(),
-            },
-            ret_ty,
-        )
-    }
-
-    pub fn system_call(
-        &mut self,
-        system: impl Into<String>,
-        method: impl Into<String>,
-        args: &[ValueId],
-        ret_ty: Type,
-    ) -> ValueId {
-        self.emit(
-            Op::SystemCall {
-                system: system.into(),
-                method: method.into(),
                 args: args.to_vec(),
             },
             ret_ty,
@@ -933,7 +897,7 @@ impl FunctionBuilder {
 
     pub fn coroutine_create(
         &mut self,
-        func: impl Into<String>,
+        func: FuncId,
         args: &[ValueId],
         yield_ty: Type,
         return_ty: Type,
@@ -944,7 +908,7 @@ impl FunctionBuilder {
         };
         self.emit(
             Op::CoroutineCreate {
-                func: func.into(),
+                func,
                 args: args.to_vec(),
             },
             ty,
@@ -1000,6 +964,11 @@ impl ModuleBuilder {
     /// function with the same name already exists.
     pub fn add_function(&mut self, func: Function) -> Result<FuncId, crate::error::CoreError> {
         self.module.push_function(func)
+    }
+
+    /// The id [`add_function`](Self::add_function) gives the next function.
+    pub fn next_function_id(&self) -> FuncId {
+        FuncId::new(self.module.functions.len() as u32)
     }
 
     /// Delegate to [`Module::register_runtime`] for pre-translation builtin registration.
@@ -1061,6 +1030,7 @@ impl ModuleBuilder {
             coroutine: None,
             value_names: HashMap::new(),
             capture_params: Vec::new(),
+            implementation: Implementation::Body,
             inline_hint: InlineHint::Default,
         };
         self.module.push_function(stub)
@@ -1329,10 +1299,7 @@ mod tests {
         let m = Module::new("m".to_string());
         assert_eq!(m.functions.len(), Module::NUM_CORE_BUILTINS as usize);
         assert_eq!(m.runtime_registry.len(), Module::NUM_CORE_BUILTINS as usize);
-        assert_eq!(
-            m.core_builtin_fids.len(),
-            Module::NUM_CORE_BUILTINS as usize
-        );
+        assert_eq!(m.primitive_fids().len(), Module::NUM_CORE_BUILTINS as usize);
     }
 
     fn class(mb: &mut ModuleBuilder, name: &str, super_class: Option<&str>) -> ClassDef {

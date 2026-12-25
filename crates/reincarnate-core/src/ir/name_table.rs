@@ -13,8 +13,7 @@ use super::ty::TypeId;
 ///
 /// The migration is incomplete: some IR structs still carry names directly —
 /// `TypeDecl::name`, `Function::name`, `ClassDef::name`, and the ops
-/// `MakeClosure::func`, `CoroutineCreate::func`, `StructInit::name` and
-/// `GlobalRef`.
+/// `StructInit::name` and `GlobalRef`.
 ///
 /// Currently stores function names and type names (`TypeDecl::Object` and
 /// `TypeDecl::Enum`). Globals, fields, and enum variants lack typed IDs and

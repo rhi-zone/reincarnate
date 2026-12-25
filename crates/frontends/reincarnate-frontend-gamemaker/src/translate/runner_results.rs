@@ -23,6 +23,7 @@ use std::path::Path;
 
 use super::tests::{conv_inst, make_ctx, pushi, ret_inst};
 use super::*;
+use crate::run_typescript::run_typescript;
 use datawin::bytecode::encode::encode;
 use reincarnate_backend_typescript::emit::emit_module_to_string;
 use reincarnate_core::ir::builder::ModuleBuilder;
@@ -31,7 +32,7 @@ use reincarnate_core::typecheck::check_module;
 
 /// A literal operand of a probe case.
 #[derive(Debug, Clone, PartialEq)]
-enum Literal {
+pub(crate) enum Literal {
     Int32(i32),
     Int64(i64),
     Double(f64),
@@ -40,10 +41,10 @@ enum Literal {
 }
 
 #[derive(Debug, Clone)]
-struct Row {
-    runner: String,
-    case: String,
-    output: String,
+pub(crate) struct Row {
+    pub(crate) runner: String,
+    pub(crate) case: String,
+    pub(crate) output: String,
 }
 
 /// The instruction a case runs, with its operand types as `type1`, `type2`.
@@ -70,7 +71,7 @@ fn data_type(letter: &str) -> Option<DataType> {
 
 /// Split the operands of a case id: tokens are separated by spaces, a token
 /// starting with a quote runs to the next quote.
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -148,7 +149,7 @@ fn unescape(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn literal(token: &str) -> Option<Literal> {
+pub(crate) fn literal(token: &str) -> Option<Literal> {
     // `@d` and the like name the type the probe read the result back as.
     let token = match token.rfind('@') {
         Some(i) if !token.starts_with('"') || token[..i].ends_with('"') => &token[..i],
@@ -271,14 +272,15 @@ fn parse_case(id: &str) -> Option<Case> {
     })
 }
 
-fn rows(file: &str) -> Vec<Row> {
+pub(crate) fn rows(file: &str) -> Vec<Row> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../docs/gamemaker-runner-probes/results")
         .join(file);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     text.lines()
         .filter_map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
+            // The output, the last column, may have a tab in it.
+            let f: Vec<&str> = line.splitn(4, '\t').collect();
             (f.len() >= 4).then(|| Row {
                 runner: f[0].to_string(),
                 case: f[1].to_string(),
@@ -402,8 +404,20 @@ fn placeholder(text: &str) -> String {
     }
 }
 
+/// The runtime the scripts of these tests run on: the `rt` of [`run_all`].
+pub(crate) fn runtime_config() -> reincarnate_core::project::RuntimeConfig {
+    serde_json::from_value(serde_json::json!({
+        "engine": "GameMaker",
+        "scaffold": {},
+        "function_bindings": {
+            "math_get_epsilon": { "method": ["math_get_epsilon"] },
+        },
+    }))
+    .expect("the runtime config is valid")
+}
+
 /// What running a translated case printed.
-fn run_all(name: &str, module_source: &str, count: usize) -> Vec<String> {
+fn run_all(module_source: &str, count: usize) -> Vec<String> {
     let mut script = module_source.replace("export function", "function");
     script
         .push_str("\nconst rt = { math_get_epsilon: () => 0.00001 };\nconst out: string[] = [];\n");
@@ -413,23 +427,7 @@ fn run_all(name: &str, module_source: &str, count: usize) -> Vec<String> {
         ));
     }
     script.push_str("console.log(out.join('\\n'));\n");
-    let dir =
-        std::env::temp_dir().join(format!("gml-runner-results-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("cases.ts");
-    std::fs::write(&file, &script).unwrap();
-    let output = std::process::Command::new("bun")
-        .arg("run")
-        .arg(&file)
-        .output()
-        .expect("bun is required for this test");
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        output.status.success(),
-        "bun failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
+    run_typescript(&script)
         .lines()
         .map(str::to_string)
         .collect()
@@ -590,11 +588,11 @@ fn check_file(file: &str) -> Outcome {
     let source = emit_module_to_string(
         module,
         &LoweringConfig::default(),
-        None,
+        Some(&runtime_config()),
         &DebugConfig::none(),
     )
     .unwrap_or_else(|e| panic!("{file}: emit: {e}"));
-    let got = run_all(file, &source, translated.len());
+    let got = run_all(&source, translated.len());
     assert_eq!(got.len(), translated.len(), "{file}: one line per case");
     for ((id, printed), got) in translated.iter().zip(got) {
         if same_value(&got, printed) {

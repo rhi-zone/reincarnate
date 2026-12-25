@@ -1312,9 +1312,10 @@ fn calling_instance(
 fn fold_f64(
     fb: &mut FunctionBuilder,
     builtin: &str,
+    first: ValueId,
     operands: &[ValueId],
 ) -> Result<ValueId, String> {
-    operands[1..].iter().try_fold(operands[0], |acc, &next| {
+    operands.iter().try_fold(first, |acc, &next| {
         fb.try_call_named(builtin, &[acc, next], Type::Float(64))
             .map_err(|e| e.to_string())
     })
@@ -1385,15 +1386,18 @@ fn translate_named_call(
         }
         "max" | "min" if argc >= 1 => {
             let operands = pop_arguments(inst, argc, stack)?;
-            return fold_f64(fb, &format!("{func_name}_f64"), &operands);
+            let step = if func_name == "max" {
+                "runner_max_f64"
+            } else {
+                "runner_min_f64"
+            };
+            return fold_f64(fb, step, operands[0], &operands[1..]);
         }
-        // mean(a, b, ...) — sum via add_f64 fold, divide by count.
+        // The sum starts at 0 (`function_bodies/numbers.rs`).
         "mean" if argc >= 1 => {
             let operands = pop_arguments(inst, argc, stack)?;
-            if operands.len() == 1 {
-                return Ok(operands[0]);
-            }
-            let sum = fold_f64(fb, "add_f64", &operands)?;
+            let zero = fb.const_float(0.0);
+            let sum = fold_f64(fb, "runner_sum_f64", zero, &operands)?;
             let count = fb.const_float(argc as f64);
             return fb
                 .try_call_named("div_f64", &[sum, count], Type::Float(64))
@@ -1541,7 +1545,13 @@ fn translate_new(
         // float constant and carries no usable information.
         let ctor_args = &popped[1..];
         let closure_ty = fb.fresh_var();
-        let ctor_ref = fb.make_closure(ctor_name, &[], closure_ty);
+        let ctor = *ctx.registry.get(ctor_name).ok_or_else(|| {
+            format!(
+                "{:#x}: the constructor `{ctor_name}` is not a declared function",
+                inst.offset
+            )
+        })?;
+        let ctor_ref = fb.make_closure(ctor, &[], closure_ty);
         let mut args = Vec::with_capacity(ctor_args.len() + 1);
         args.push(ctor_ref);
         args.extend_from_slice(ctor_args);

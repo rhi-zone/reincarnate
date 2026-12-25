@@ -13,9 +13,10 @@ names?", 2026-02-16).
 
 ## Properties of the current implementation
 
-- The frontend emits `Harlowe.H.*` system calls. The TypeScript backend's
-  `output_node_system = ("Harlowe.H", "h")` rewrites them to method calls on the
-  `h` variable.
+- `h` is a declared parameter of the passage function, after the runtime. The
+  frontend calls declared functions that take it as their first argument
+  (`h_text`, `h_link`, ...), and `runtime.harlowe.json` binds each to a method
+  of `HarloweContext`.
 - `HarloweContext` holds a container stack. `h.text(...)` and `h.br()` create
   DOM nodes and append them to the current container immediately.
 - Nesting is by argument or callback: `el(tag, ...children)` accepts child DOM

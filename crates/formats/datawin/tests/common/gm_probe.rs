@@ -12,6 +12,8 @@
 //!
 //! A test file declares this module with `#[path = "common/gm_probe.rs"] mod gm_probe;`.
 
+use std::collections::HashMap;
+
 use datawin::bytecode::decode::{Instruction, Operand};
 use datawin::bytecode::encode;
 use datawin::bytecode::opcode::Opcode;
@@ -116,9 +118,24 @@ pub struct Case {
     pub code: Vec<I>,
     /// The stack type the value is left in.
     pub result: T,
-    /// Also print a Double result as a string (`conv.d.s`), because the runner's own printing of
-    /// a non-whole real keeps two decimals only.
-    pub readback_g: bool,
+    /// What is printed of the value besides itself and its kind.
+    pub readback: Readback,
+}
+
+/// A second reading of a case's value, because the runner's own printing of a non-whole real
+/// keeps two decimals only and of a string does not show where it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readback {
+    None,
+    /// A Double result as a string (`conv.d.s`, six significant digits).
+    G,
+    /// The 64 bits of a number a call returned: `conv.v.d` leaves the double's 8 bytes on the
+    /// stack and `conv.l.v` reads them as an Int64 (an instruction reads the stack by its own type
+    /// nibble: `push.f.pop` rows).
+    Bits,
+    /// A string a call returned, printed between `<` and `>` in place of the plain value, then
+    /// its `string_byte_length`.
+    Bytes,
 }
 
 /// A literal operand of a case.
@@ -169,6 +186,14 @@ impl V {
             out.push(I::Conv(self.ty(), T::Variable));
         }
         out
+    }
+
+    /// [`V::show`] without the shortening of a long string.
+    fn show_whole(&self) -> String {
+        match self {
+            V::Str(s) => format!("\"{}\"", s.escape_default()),
+            _ => self.show(),
+        }
     }
 
     pub fn show(&self) -> String {
@@ -269,7 +294,7 @@ pub fn bin(tag: &str, op: Opcode, a: V, b: V, variable: bool, result: Option<T>)
         ),
         code,
         result,
-        readback_g: false,
+        readback: Readback::None,
     }
 }
 
@@ -340,7 +365,7 @@ pub fn cmp(tag: &str, kind: ComparisonKind, a: V, b: V, variable: bool) -> Case 
         ),
         code,
         result: T::Bool,
-        readback_g: false,
+        readback: Readback::None,
     }
 }
 
@@ -355,7 +380,7 @@ pub fn conv(tag: &str, a: V, to: T, variable: bool) -> Case {
         what: format!("{} as conv.{}.{}", a.show(), tname(from), tname(to)),
         code,
         result: to,
-        readback_g: false,
+        readback: Readback::None,
     }
 }
 
@@ -382,7 +407,7 @@ pub fn version(bytecode: u8, major: u32, minor: u32, release: u32, build: u32) -
 
 struct Strings {
     strg: Strg,
-    seen: Vec<(String, StringRef)>,
+    seen: HashMap<String, StringRef>,
     /// Strings whose bytes replace a placeholder after the file is built.
     raw: Vec<(StringRef, Vec<u8>)>,
 }
@@ -391,7 +416,7 @@ impl Strings {
     fn new() -> Self {
         Self {
             strg: Strg::new(),
-            seen: Vec::new(),
+            seen: HashMap::new(),
             raw: Vec::new(),
         }
     }
@@ -406,11 +431,11 @@ impl Strings {
         r
     }
     fn get(&mut self, text: &str) -> StringRef {
-        if let Some((_, r)) = self.seen.iter().find(|(t, _)| t == text) {
+        if let Some(r) = self.seen.get(text) {
             return *r;
         }
         let r = self.strg.push(text);
-        self.seen.push((text.to_owned(), r));
+        self.seen.insert(text.to_owned(), r);
         r
     }
 }
@@ -619,15 +644,42 @@ pub fn program_of(version: FormatVersion, cases: &[Case]) -> Vec<I> {
         out.extend(print(marker(format!("[[{}]]", c.id))));
         let mut value = c.code.clone();
         value.push(I::Conv(c.result, T::Variable));
-        out.extend(print(value.clone()));
+        if c.readback == Readback::Bytes {
+            let mut quoted = vec![I::PushS("<".to_owned())];
+            quoted.extend(c.code.iter().cloned());
+            quoted.extend([
+                I::Conv(c.result, T::String),
+                I::Bin(Opcode::Add, T::String, T::String),
+                I::PushS(">".to_owned()),
+                I::Bin(Opcode::Add, T::String, T::String),
+                I::Conv(T::String, T::Variable),
+            ]);
+            out.extend(print(quoted));
+        } else {
+            out.extend(print(value.clone()));
+        }
         let mut kind = value;
         kind.extend(kind_report(version));
         out.extend(print(kind));
-        if c.readback_g && c.result == T::Double {
-            let mut g = c.code.clone();
-            g.push(I::Conv(T::Double, T::String));
-            g.push(I::Conv(T::String, T::Variable));
-            out.extend(print(g));
+        match c.readback {
+            Readback::G if c.result == T::Double => {
+                let mut g = c.code.clone();
+                g.push(I::Conv(T::Double, T::String));
+                g.push(I::Conv(T::String, T::Variable));
+                out.extend(print(g));
+            }
+            Readback::Bits => {
+                let mut bits = c.code.clone();
+                bits.push(I::Conv(c.result, T::Double));
+                bits.push(I::Conv(T::Int64, T::Variable));
+                out.extend(print(bits));
+            }
+            Readback::Bytes => {
+                let mut length = c.code.clone();
+                length.push(I::Call("string_byte_length", 1));
+                out.extend(print(length));
+            }
+            Readback::G | Readback::None => {}
         }
         out.extend(print(marker(format!("[[/{}]]", c.id))));
     }
@@ -691,11 +743,11 @@ pub fn build_program(version: FormatVersion, instructions: &[I]) -> Vec<u8> {
     build_omitting(version, instructions, version_omits(version))
 }
 
-/// Chunks a runner of this version cannot take. The 1.0.0.1757 Linux runner (VA-11 Hall-A,
-/// whose own data file has no LANG) prints `unknown Chunk LANG` and then `Failed to load the
-/// game`.
+/// Chunks a runner of this version cannot take. The 1.0.0.466 Windows runner (Bounty) and the
+/// 1.0.0.1757 Linux runner (VA-11 Hall-A), whose own data files have no LANG, print `unknown Chunk
+/// LANG` and then `Failed to load the game`.
 fn version_omits(version: FormatVersion) -> &'static [[u8; 4]] {
-    if version.bytecode.0 == 15 && version.runtime.build == 1757 {
+    if version.bytecode.0 == 15 && matches!(version.runtime.build, 466 | 1757) {
         const LANG: [[u8; 4]; 1] = [*b"LANG"];
         &LANG
     } else {
@@ -1101,6 +1153,25 @@ pub fn push_probe(version: FormatVersion, data_type: T, pops: &[T]) -> Vec<u8> {
 // The disputed cases
 // ---------------------------------------------------------------------------
 
+/// A call of the built-in function `name`. The arguments are pushed last to first, each converted
+/// to Variable, as GameMaker's compiler does.
+pub fn call(name: &'static str, args: &[V], readback: Readback) -> Case {
+    let mut code = Vec::new();
+    for a in args.iter().rev() {
+        code.extend(a.push(true));
+    }
+    code.push(I::Call(name, args.len() as u16));
+    let shown: Vec<String> = args.iter().map(V::show_whole).collect();
+    Case {
+        id: format!("fn.{name} {}", shown.join(" ")),
+        // The id is the call; it is not written twice.
+        what: "call".to_owned(),
+        code,
+        result: T::Variable,
+        readback,
+    }
+}
+
 /// `case` once for each stack type in `results`, for an operation whose result type the
 /// compiler model does not settle.
 fn each_result(case: Case, results: &[T]) -> Vec<Case> {
@@ -1117,7 +1188,7 @@ fn each_result(case: Case, results: &[T]) -> Vec<Case> {
             what: format!("{}; value read as {}", case.what, tname(*r)),
             code: case.code.clone(),
             result: *r,
-            readback_g: false,
+            readback: Readback::None,
         })
         .collect()
 }
@@ -1903,7 +1974,7 @@ pub fn speculation_cases() -> Vec<Case> {
     }
     for c in &mut out {
         if c.id.starts_with("convsx") && c.result == T::Double {
-            c.readback_g = true;
+            c.readback = Readback::G;
         }
     }
     out
@@ -2241,7 +2312,9 @@ pub fn non_ascii_cases(profile: Profile) -> Vec<Case> {
                     continue;
                 }
                 c.what = format!("[{}] {}", group.name, c.what);
-                c.readback_g = c.result == T::Double;
+                if c.result == T::Double {
+                    c.readback = Readback::G;
+                }
                 out.push(c);
             }
         }
@@ -2274,7 +2347,7 @@ fn non_ascii_controls() -> Vec<Case> {
             what: format!("string_length of {}", v.show()),
             code: length,
             result: T::Variable,
-            readback_g: false,
+            readback: Readback::None,
         });
         let mut ord = v.push(true);
         ord.push(I::Call("ord", 1));
@@ -2283,7 +2356,7 @@ fn non_ascii_controls() -> Vec<Case> {
             what: format!("ord of {}", v.show()),
             code: ord,
             result: T::Variable,
-            readback_g: false,
+            readback: Readback::None,
         });
     }
     out
@@ -2334,7 +2407,9 @@ fn non_ascii_prefixes() -> Vec<Case> {
         for to in [T::Double, T::Int32] {
             let mut c = conv("nonascii", text_of(n.clone()), to, false);
             c.what = format!("[prefix] {}", c.what);
-            c.readback_g = to == T::Double;
+            if to == T::Double {
+                c.readback = Readback::G;
+            }
             out.push(c);
         }
     }

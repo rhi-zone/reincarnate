@@ -1,27 +1,120 @@
 {
-  "system_modules": {
-    "SugarCube.Setup": { "path": "sugarcube/setup", "stateful": true },
-    "SugarCube.State": { "path": "sugarcube/state", "stateful": true },
-    "SugarCube.Output": { "path": "sugarcube/output", "stateful": true },
-    "SugarCube.Navigation": { "path": "sugarcube/navigation", "stateful": true },
-    "SugarCube.Engine": { "path": "sugarcube/engine", "stateful": true },
-    "SugarCube.Audio": { "path": "sugarcube/audio", "stateful": true },
-    "SugarCube.DOM": { "path": "sugarcube/dom", "stateful": true },
-    "SugarCube.Widget": { "path": "sugarcube/widget", "stateful": true }
-  },
-  "runtime_type": {
-    "name": "SugarCubeRuntime",
-    "path": "sugarcube/runtime"
+  "engine": "Twine",
+  "function_bindings": {
+    "state_get": { "method": ["State", "get"] },
+    "state_set": { "method": ["State", "set"] },
+    "state_unset": { "method": ["State", "unset"] },
+    "setup_get": { "method": ["Setup", "get"] },
+    "setup_set": { "method": ["Setup", "set"] },
+    "output_text": { "method": ["Output", "text"] },
+    "output_print": { "method": ["Output", "print"] },
+    "output_break": { "method": ["Output", "break"] },
+    "output_open_element": { "method": ["Output", "open_element"] },
+    "output_close_element": { "method": ["Output", "close_element"] },
+    "output_void_element": { "method": ["Output", "void_element"] },
+    "output_image": { "method": ["Output", "image"] },
+    "output_link": { "method": ["Output", "link"] },
+    "navigation_include": { "method": ["Navigation", "include"] },
+    "dom_replace_start": { "method": ["DOM", "replace_start"] },
+    "dom_replace_end": { "method": ["DOM", "replace_end"] },
+    "dom_append_start": { "method": ["DOM", "append_start"] },
+    "dom_append_end": { "method": ["DOM", "append_end"] },
+    "dom_prepend_start": { "method": ["DOM", "prepend_start"] },
+    "dom_prepend_end": { "method": ["DOM", "prepend_end"] },
+    "dom_remove_start": { "method": ["DOM", "remove_start"] },
+    "dom_remove_end": { "method": ["DOM", "remove_end"] },
+    "dom_addclass_start": { "method": ["DOM", "addclass_start"] },
+    "dom_addclass_end": { "method": ["DOM", "addclass_end"] },
+    "dom_removeclass_start": { "method": ["DOM", "removeclass_start"] },
+    "dom_removeclass_end": { "method": ["DOM", "removeclass_end"] },
+    "dom_toggleclass_start": { "method": ["DOM", "toggleclass_start"] },
+    "dom_toggleclass_end": { "method": ["DOM", "toggleclass_end"] },
+    "audio_cacheaudio": { "method": ["Audio", "cacheaudio"] },
+    "audio_audio": { "method": ["Audio", "audio"] },
+    "audio_masteraudio": { "method": ["Audio", "masteraudio"] },
+    "js_string_to_number": { "global": ["Number"] },
+    "js_primitive_to_string": { "global": ["String"] },
+    "global_is_nan": { "global": ["isNaN"] },
+    "global_is_finite": { "global": ["isFinite"] },
+    "global_parse_int": { "global": ["parseInt"] },
+    "global_parse_float": { "global": ["parseFloat"] },
+    "array_is_array": { "global": ["Array", "isArray"] },
+    "number_is_integer": { "global": ["Number", "isInteger"] },
+    "number_is_safe_integer": { "global": ["Number", "isSafeInteger"] },
+    "date_now": { "global": ["Date", "now"] },
+    "date_parse": { "global": ["Date", "parse"] },
+    "string_from_char_code": { "global": ["String", "fromCharCode"] },
+    "string_from_code_point": { "global": ["String", "fromCodePoint"] },
+    "math_acosh": { "global": ["Math", "acosh"] },
+    "math_asinh": { "global": ["Math", "asinh"] },
+    "math_atanh": { "global": ["Math", "atanh"] },
+    "math_cbrt": { "global": ["Math", "cbrt"] },
+    "math_clz32": { "global": ["Math", "clz32"] },
+    "math_cosh": { "global": ["Math", "cosh"] },
+    "math_expm1": { "global": ["Math", "expm1"] },
+    "math_fround": { "global": ["Math", "fround"] },
+    "math_hypot": { "global": ["Math", "hypot"] },
+    "math_imul": { "global": ["Math", "imul"] },
+    "math_log1p": { "global": ["Math", "log1p"] },
+    "math_max": { "global": ["Math", "max"] },
+    "math_min": { "global": ["Math", "min"] },
+    "math_random": { "global": ["Math", "random"] },
+    "math_round": { "global": ["Math", "round"] },
+    "math_sinh": { "global": ["Math", "sinh"] },
+    "math_tanh": { "global": ["Math", "tanh"] },
+    "string_char_at": { "method": ["charAt"] },
+    "string_char_code_at": { "method": ["charCodeAt"] },
+    "string_concat": { "method": ["concat"] },
+    "string_ends_with": { "method": ["endsWith"] },
+    "string_includes": { "method": ["includes"] },
+    "string_index_of": { "method": ["indexOf"] },
+    "string_last_index_of": { "method": ["lastIndexOf"] },
+    "string_locale_compare": { "method": ["localeCompare"] },
+    "string_normalize": { "method": ["normalize"] },
+    "string_pad_end": { "method": ["padEnd"] },
+    "string_pad_start": { "method": ["padStart"] },
+    "string_repeat": { "method": ["repeat"] },
+    "string_replace": { "method": ["replace"] },
+    "string_slice": { "method": ["slice"] },
+    "string_starts_with": { "method": ["startsWith"] },
+    "string_substr": { "method": ["substr"] },
+    "string_substring": { "method": ["substring"] },
+    "string_to_lower_case": { "method": ["toLowerCase"] },
+    "string_to_string": { "method": ["toString"] },
+    "string_to_upper_case": { "method": ["toUpperCase"] },
+    "string_trim": { "method": ["trim"] },
+    "string_trim_end": { "method": ["trimEnd"] },
+    "string_trim_start": { "method": ["trimStart"] },
+    "number_to_exponential": { "method": ["toExponential"] },
+    "number_to_fixed": { "method": ["toFixed"] },
+    "number_to_precision": { "method": ["toPrecision"] },
+    "number_to_string": { "method": ["toString"] }
   },
   "scaffold": {
-    "imports": [{ "names": ["createSugarCubeRuntime"], "path": "sugarcube/runtime" }],
+    "imports": [
+      {
+        "names": [
+          "createSugarCubeRuntime"
+        ],
+        "path": "sugarcube/runtime"
+      }
+    ],
     "entry": {
       "factory": "createSugarCubeRuntime",
       "method": "start",
-      "args": ["passages", "start_passage", "passage_tags"]
+      "args": [
+        "passages",
+        "start_passage",
+        "passage_tags"
+      ]
     }
   },
   "class_preamble": null,
   "type_definitions": {},
-  "function_signatures": {}
+  "function_signatures": {},
+  "module_exports": {
+    "sugarcube/runtime": [
+      "SugarCubeRuntime"
+    ]
+  }
 }

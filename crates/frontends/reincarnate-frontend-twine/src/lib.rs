@@ -1,6 +1,7 @@
 pub mod extract;
 pub(crate) mod harlowe;
 pub(crate) mod html_util;
+mod runtime_fns;
 pub mod sugarcube;
 
 use std::fs;
@@ -156,8 +157,6 @@ impl TwineFrontend {
         input: &FrontendInput,
     ) -> Result<FrontendOutput, CoreError> {
         let mut mb = ModuleBuilder::new(&story.name);
-        sugarcube::register_primitives(&mut mb)?;
-        let registry = mb.runtime_registry().clone();
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
 
@@ -178,9 +177,10 @@ impl TwineFrontend {
             {
                 continue;
             }
-            let ast = sugarcube::parse_passage(&passage.source);
+            let source = translate::processed_text(&passage.source, &passage.tags);
+            let ast = sugarcube::parse_passage(&source);
             for err in &ast.errors {
-                let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
+                let snippet = source_context_snippet(&source, err.span.start, err.span.end);
                 parse_errors.push(format!(
                     "passage '{}': {}\n  {}",
                     passage.name, err, snippet
@@ -214,6 +214,11 @@ impl TwineFrontend {
                 });
             }
         }
+
+        let context = translate::StoryContext {
+            widgets: widget_names,
+            passages: story.passages.iter().map(|p| p.name.clone()).collect(),
+        };
 
         // Translate each passage → Function
         for passage in &story.passages {
@@ -250,13 +255,7 @@ impl TwineFrontend {
             };
 
             let func_name = translate::passage_func_name(&passage.name);
-            let result = translate::translate_passage(
-                &passage.name,
-                ast,
-                &widget_names,
-                &registry,
-                mb.type_vars(),
-            )?;
+            let result = translate::translate_passage(&passage.name, ast, &context, &mut mb)?;
             let func_id = mb.add_function(result.func)?;
 
             // Register passage name → function name mapping for the passage registry
@@ -274,9 +273,8 @@ impl TwineFrontend {
                     widget_name,
                     widget_body,
                     widget_source,
-                    &widget_names,
-                    &registry,
-                    mb.type_vars(),
+                    &context,
+                    &mut mb,
                 )?;
                 let widget_func_name = format!("widget_{widget_name}");
                 mb.add_passage_name(widget_name.clone(), widget_func_name);
@@ -334,7 +332,6 @@ impl TwineFrontend {
         };
 
         let mut mb = ModuleBuilder::new(&story.name);
-        let types = harlowe::translate::RuntimeTypes::declare(&mut mb);
         let version = harlowe::FormatVersion::parse(&story.format_version).ok_or_else(|| {
             CoreError::Parse {
                 file: input.source.clone(),
@@ -354,11 +351,10 @@ impl TwineFrontend {
         refuse_user_scripts(story, input)?;
 
         let current_passage =
-            harlowe::translate::current_passage_datamap(&story.passages, version, mb.type_vars())?
+            harlowe::translate::current_passage_datamap(&mut mb, &story.passages, version)?
                 .map(|func| mb.add_function(func))
                 .transpose()?;
         let context = harlowe::translate::StoryContext {
-            types: &types,
             version,
             passages: &story.passages,
             current_passage,
@@ -409,7 +405,7 @@ impl TwineFrontend {
                 &ast,
                 &passage.source,
                 &context,
-                mb.type_vars(),
+                &mut mb,
             )?;
             let func_id = mb.add_function(result.func)?;
 

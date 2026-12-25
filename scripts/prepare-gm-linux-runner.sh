@@ -11,6 +11,10 @@
 # from the Steam runtime under ~/.local/share/Steam/ubuntu12_32/steam-runtime. Needs
 # `patchelf` and `steam-run` on PATH.
 #
+# The directory Steam unpacks may lack libcrypto and libssl 1.0.0 (observed 2026-12-25) while
+# `steam-runtime.tar.xz` beside it has them: extract the archive elsewhere and set
+# STEAM_RUNTIME_DIR to the `steam-runtime` directory in it.
+#
 # With the third argument `vidmode-stub`, a stand-in for libXxf86vm (`gm-vidmode-stub.c`, built
 # with `gcc -m32`) is searched first. The 1.0.0.1757 and 1.0.0.1763 runners (VA-11 Hall-A, 12 is
 # Better Than 6) take a null pointer fault when the X server (Xvfb) has no
@@ -23,7 +27,7 @@ out=${2:?output directory}
 steam_run_root=$(sed -n 's#.*\(/nix/store/[a-z0-9]*-steam-run-[^ ]*-fhsenv-rootfs\)/\*.*#\1#p' "$(command -v steam-run)" | head -n1)
 lib32=$steam_run_root/usr/lib32
 [ -e "$lib32/ld-linux.so.2" ] || { echo "no 32-bit libraries under $steam_run_root" >&2; exit 1; }
-rt=$HOME/.local/share/Steam/ubuntu12_32/steam-runtime
+rt=${STEAM_RUNTIME_DIR:-$HOME/.local/share/Steam/ubuntu12_32/steam-runtime}
 
 mkdir -p "$out/rt"
 cp "$game/runner" "$out/runner"

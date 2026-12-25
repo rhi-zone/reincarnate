@@ -1,0 +1,43 @@
+new	ALL	3 | 5 | 6 | struct | ERR: Variable <unknown_object>.instanceof(100003, -2147483648) not set before reading it.
+inherit	ALL	skip
+missing	ALL	ERR: Variable <unknown_object>.b(100009, -2147483648) not set before reading it.
+missing.get	ALL	ERR: unable to convert string "b" to int64
+struct.arith	ALL	ERR: DoAdd :2: Malformed variable
+struct.lt	ALL	0
+struct.eq	ALL	0 | 0 | 0 | 0 | 0
+struct.truth	ALL	T
+with.struct	ALL	ERR: Variable <unknown_object>.a(100001, -2147483648) not set before reading it.
+with.struct.break	ALL	ERR: local variable a(100001) not set before reading it.
+other.method	ALL	50/50
+method.bind	ALL	1 | 1 | 1 | ERR: Variable <unknown_object>.method_get_self(100012, -2147483648) not set before reading it.
+method.inst	ALL	1/1 | method
+method.dead	ALL	ERR: Variable obj_a.f(100011, -2147483648) not set before reading it.
+self.in.struct	ALL	1 | struct
+self.store.inst	ALL	0 | 0 | struct | ERR: Variable <unknown_object>.is_struct(100004, -2147483648) not set before reading it.
+undefined.with	ALL	after
+weak	ALL	ERR: Variable <unknown_object>.is_struct(100004, -2147483648) not set before reading it.
+ref.num	ALL	1 | 1 | number | 1 | 1 | 1
+ref.ops.sub	ALL	ERR: DoSub :2: Malformed variable
+ref.ops.mul	ALL	ERR: Variable is malformed
+ref.ops.neg	ALL	ERR: DoNeg :1: illegal reference use
+ref.ops.mod	ALL	ERR: DoMod :2: Malformed variable
+ref.ops.div	ALL	ERR: DoDiv :2: Malformed variable
+ref.ops.idiv	ALL	ERR: DoRem :2: Malformed variable
+ref.ops.and	ALL	1
+ref.ops.not	ALL	0 | T | 1 | 1
+ref.ops.radd	ALL	ERR: DoAdd :1: Malformed variable
+ref.ops.lt	ALL	1 | 1 | 1 | 1
+ref.inc	ALL	ERR: DoAdd :2: Malformed variable
+ref.addassign	ALL	ERR: DoAdd :2: Malformed variable
+ref.stradd	ALL	ERR: DoAdd :1: Malformed variable
+ref.index	ALL	ERR: Push :: Execution Error - Variable Index [100024] out of range [2] - -7.a(100001,100024)
+ref.fn	ALL	ref instance 100025 | 100025 | 100025 | 1
+ref.dslist	ALL	ERR: trying to index a variable which is not an array
+ref.dsmap	ALL	4 | 4
+ref.dsgrid	ALL	ref | 1
+ref.json	ALL	ERR: Variable <unknown_object>.json_stringify(100019, -2147483648) not set before reading it.
+ref.array	ALL	[ ref instance 100030 ] | { q : ref instance 100030 }
+asset.arith	ALL	ERR: DoAdd :2: Malformed variable
+oi.kinds	ALL	1 | ref | 1 | ref object obj_a | ref
+instvar.unset	ALL	undefined | ERR: unable to convert string "zz" to int64
+id.write	ALL	ERR: unable to set built in variable id | 

@@ -3,10 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use reincarnate_core::error::CoreError;
-use reincarnate_core::project::RuntimeConfig;
-
-/// All known generic system names that the runtime provides.
-pub const SYSTEM_NAMES: &[&str] = &["renderer", "audio", "input", "save", "ui", "timing"];
+use reincarnate_core::project::{FunctionBinding, RuntimeConfig};
 
 /// Recursively copy `src_dir` into `dst_dir`, preserving directory structure.
 fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreError> {
@@ -43,11 +40,16 @@ pub fn validate_runtime_config(config: &RuntimeConfig) -> Result<(), CoreError> 
         }
         check_module_path(&group.path, "an import path")?;
     }
-    for (system, module) in &config.system_modules {
-        check_module_path(
-            &module.path,
-            &format!("the path of system module `{system}`"),
-        )?;
+    for (function, binding) in &config.function_bindings {
+        let (FunctionBinding::Method(path) | FunctionBinding::Global(path)) = binding;
+        if path.is_empty() {
+            return Err(CoreError::Project(format!(
+                "the binding of `{function}` names nothing"
+            )));
+        }
+        for name in path {
+            check_identifier(name, &format!("a name in the binding of `{function}`"))?;
+        }
     }
     if let Some(runtime_type) = &config.runtime_type {
         check_identifier(&runtime_type.name, "the runtime type")?;
@@ -94,7 +96,7 @@ pub(crate) fn check_module_path(path: &str, what: &str) -> Result<(), CoreError>
 }
 
 /// Collect the top-level entries the config explicitly references (from
-/// system_modules, scaffold imports, function_modules and the class preamble),
+/// scaffold imports, function_modules and the class preamble),
 /// each with the first path that references it.
 fn referenced_dirs(config: &RuntimeConfig) -> BTreeMap<String, String> {
     let mut dirs = BTreeMap::new();
@@ -104,9 +106,6 @@ fn referenced_dirs(config: &RuntimeConfig) -> BTreeMap<String, String> {
                 .or_insert_with(|| path.to_string());
         }
     };
-    for module in config.system_modules.values() {
-        reference(&module.path);
-    }
     for imp in &config.scaffold.imports {
         reference(&imp.path);
     }
@@ -123,7 +122,7 @@ fn referenced_dirs(config: &RuntimeConfig) -> BTreeMap<String, String> {
 ///
 /// Cleans the destination `runtime/` directory first to remove stale files
 /// from previous generations. Only copies top-level directories that are
-/// referenced by the config (system_modules, scaffold imports, etc.), plus
+/// referenced by the config (scaffold imports, etc.), plus
 /// all top-level files. This prevents unused variant directories (e.g.
 /// sugarcube/ in a Harlowe project) from being copied.
 ///
@@ -196,13 +195,11 @@ pub fn emit_runtime(
 mod tests {
     use super::*;
 
-    fn config(system_module_path: &str) -> RuntimeConfig {
-        serde_json::from_str(&format!(
-            r#"{{
-                "system_modules": {{ "Engine.Sys": {{ "path": "{system_module_path}" }} }},
-                "scaffold": {{}}
-            }}"#
-        ))
+    fn config(import_path: &str) -> RuntimeConfig {
+        serde_json::from_value(serde_json::json!({
+            "engine": "Twine",
+            "scaffold": { "imports": [{ "names": ["start"], "path": import_path }] }
+        }))
         .unwrap()
     }
 
@@ -255,16 +252,32 @@ mod tests {
     fn a_config_path_that_leaves_the_runtime_is_refused() {
         for path in ["../x", "a//b", "a/\";evil();//", "/abs", ""] {
             let mut config = config("engine/sys");
-            config.system_modules.get_mut("Engine.Sys").unwrap().path = path.to_string();
+            config.scaffold.imports[0].path = path.to_string();
             let err = validate_runtime_config(&config).unwrap_err().to_string();
             assert!(err.contains("not a relative module path"), "{path}: {err}");
         }
     }
 
     #[test]
+    fn a_binding_that_is_not_names_is_refused() {
+        for binding in [
+            FunctionBinding::Method(vec!["Output".into(), "text(evil())".into()]),
+            FunctionBinding::Global(vec!["Math.round".into()]),
+            FunctionBinding::Global(vec![]),
+        ] {
+            let mut config = config("engine/sys");
+            config
+                .function_bindings
+                .insert("output_text".into(), binding.clone());
+            let err = validate_runtime_config(&config).unwrap_err().to_string();
+            assert!(err.contains("`output_text`"), "{binding:?}: {err}");
+        }
+    }
+
+    #[test]
     fn a_scaffold_with_code_fields_is_refused_when_read() {
         let err = serde_json::from_str::<RuntimeConfig>(
-            r#"{ "system_modules": {}, "scaffold": { "tick": "flashTick();" } }"#,
+            r#"{ "engine": "Flash", "scaffold": { "tick": "flashTick();" } }"#,
         )
         .unwrap_err()
         .to_string();

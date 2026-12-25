@@ -170,7 +170,6 @@ static STATEFUL_RUNTIME_NAMES: &[&str] = &[
     "other",
     "path_add",
     "path_get_length",
-    "point_in_triangle",
     "setAllField",
     "setInstanceField",
     "setInstanceFieldIndex",
@@ -246,7 +245,7 @@ mod tests {
         module
             .runtime_registry
             .get(name)
-            .is_some_and(|fid| module.functions[*fid].inline_hint.has_body())
+            .is_some_and(|fid| module.functions[*fid].has_body())
     }
 
     #[test]

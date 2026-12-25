@@ -1,6 +1,7 @@
 //! GameMaker-specific JsExpr → JsExpr rewrite pass.
 //!
-//! Resolves GameMaker SystemCall nodes into native JavaScript constructs.
+//! Resolves calls of the dotted-name GameMaker runtime functions into native
+//! JavaScript constructs.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -100,9 +101,8 @@ fn instances_0(obj_name: String) -> JsExpr {
 /// `Call { callee: Field { object: <rt>, field: "GameMaker.Instance.getField" }, args }`
 /// — the runtime handle becomes the JS receiver and the dotted FuncId name
 /// becomes a single field. Because the field is the full dotted name rather than
-/// a `GameMaker.Instance.getField` Var-chain, `try_rewrite_system_call` (which
-/// matches `JsExpr::SystemCall`) never reaches it, leaving the call as a
-/// string-keyed property access (`_rt["GameMaker.Instance.getField"](...)`).
+/// a `GameMaker.Instance.getField` Var-chain, a call left as it is would be
+/// a string-keyed property access (`_rt["GameMaker.Instance.getField"](...)`).
 ///
 /// Returns `Some((system, method))` when `callee` is `Field { field: "A.b.c" }`
 /// whose field is a dotted name (the receiver — `_rt` / `this._rt` — is
@@ -116,7 +116,7 @@ fn stateful_dotted_system_method(callee: &JsExpr) -> Option<(&str, &str)> {
     Some((&field[..dot], &field[dot + 1..]))
 }
 
-/// Rewrite a function's body, resolving GameMaker SystemCalls.
+/// Rewrite a function's body, resolving the dotted-name runtime calls.
 ///
 /// `event_name` is the method name of the enclosing event handler (e.g.
 /// `"create"`, `"step"`, `"draw"`), used to rewrite `event_inherited()` to
@@ -429,29 +429,26 @@ fn rewrite_expr(expr: &mut JsExpr, event_name: Option<&str>) -> Result<(), CoreE
         }
     }
 
-    // Normal path: recurse into children first, then attempt SystemCall resolution.
+    // Normal path: recurse into children first, then resolve the call itself.
     rewrite_expr_children(expr, event_name)?;
 
-    // Then, attempt to resolve SystemCall patterns (Flash/Twine) or GML plain-Call
-    // patterns (Phase 2+: GML intrinsics are plain Op::Call with dotted names).
+    // Stateful-lowered GML runtime call:
+    //   Call { callee: Field { object: _rt, field: "GameMaker.Instance.getField" }, args }
+    // Split the dotted function name and dispatch on it. The `_rt` receiver is
+    // discarded — the native forms (`global.name`, `ObjName.instances[0]!.field`,
+    // `getInstanceField(...)`, etc.) re-derive their own receiver.
     let replacement = match expr {
-        JsExpr::SystemCall {
-            system,
-            method,
-            args,
-        } => rewrite_system_call(system, method, args, event_name)?,
-        // Stateful-lowered GML runtime call:
-        //   Call { callee: Field { object: _rt, field: "GameMaker.Instance.getField" }, args }
-        // Split the dotted FuncId name and dispatch to the same native rewrite as
-        // the SystemCall path. The `_rt` receiver is discarded — the native forms
-        // (`global.name`, `ObjName.instances[0]!.field`, `getInstanceField(...)`,
-        // etc.) re-derive their own receiver. This removes the string-keyed
-        // `_rt["GameMaker.Instance.getField"](...)` dispatch (TS7053) and emits the
-        // direct method/field access a hand port would write.
         JsExpr::Call { callee, args } => match stateful_dotted_system_method(callee) {
             Some((system, method)) => {
                 let (system, method) = (system.to_string(), method.to_string());
-                rewrite_system_call(&system, &method, args, event_name)?
+                let arg_count = args.len();
+                Some(
+                    rewrite_runtime_call(&system, &method, args, event_name)?.ok_or_else(|| {
+                        CoreError::Project(format!(
+                            "`{system}.{method}` called with {arg_count} argument(s) has no implementation in the TypeScript backend"
+                        ))
+                    })?,
+                )
             }
             None => None,
         },
@@ -460,7 +457,7 @@ fn rewrite_expr(expr: &mut JsExpr, event_name: Option<&str>) -> Result<(), CoreE
 
     if let Some(new_expr) = replacement {
         *expr = new_expr;
-        // Re-recurse into the replacement's children so that SystemCalls
+        // Re-recurse into the replacement's children so that runtime calls
         // inside an inlined closure body (ArrowFunction) are also rewritten.
         rewrite_expr_children(expr, event_name)?;
     }
@@ -524,15 +521,6 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
                 rewrite_expr(arg, event_name)?;
             }
         }
-        JsExpr::TypeOf(inner) => rewrite_expr(inner, event_name)?,
-        JsExpr::In { key, object } => {
-            rewrite_expr(key, event_name)?;
-            rewrite_expr(object, event_name)?;
-        }
-        JsExpr::Delete { object, key } => {
-            rewrite_expr(object, event_name)?;
-            rewrite_expr(key, event_name)?;
-        }
         JsExpr::Cast { expr: inner, .. } => rewrite_expr(inner, event_name)?,
         JsExpr::TypeCheck {
             expr: inner,
@@ -573,19 +561,14 @@ fn rewrite_expr_children(expr: &mut JsExpr, event_name: Option<&str>) -> Result<
             rewrite_expr(lhs, event_name)?;
             rewrite_expr(rhs, event_name)?;
         }
-        JsExpr::SystemCall { args, .. } => {
-            for arg in args {
-                rewrite_expr(arg, event_name)?;
-            }
-        }
         // Leaf nodes — nothing to recurse into.
         JsExpr::Literal(_) | JsExpr::Var(_) | JsExpr::This => {}
     }
     Ok(())
 }
 
-/// Try to rewrite a GameMaker SystemCall into a native JS expression.
-fn try_rewrite_system_call(
+/// Try to rewrite a GameMaker runtime call into a native JS expression.
+fn try_rewrite_runtime_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
@@ -598,8 +581,7 @@ fn try_rewrite_system_call(
         }
         // GameMaker.Instance.withInstances(target, closure) → _rt.withInstances(target, closure)
         //
-        // At this point the closure arg has already been rewritten (children-first)
-        // from SugarCube.Engine.closure(...) → ArrowFunction.
+        // At this point the closure arg has already been rewritten (children-first).
         ("GameMaker.Instance", "withInstances") if args.len() == 2 => {
             let callback = take_arg(args, "GameMaker.Instance.withInstances")?;
             let target = take_arg(args, "GameMaker.Instance.withInstances")?;
@@ -678,9 +660,9 @@ fn try_rewrite_system_call(
     })
 }
 
-/// Dispatch a GameMaker SystemCall: instance-target accesses first (these can
+/// Dispatch a GameMaker runtime call: instance-target accesses first (these can
 /// refuse), then the infallible rewrites.
-fn rewrite_system_call(
+fn rewrite_runtime_call(
     system: &str,
     method: &str,
     args: &mut Vec<JsExpr>,
@@ -689,13 +671,13 @@ fn rewrite_system_call(
     if let Some(e) = try_rewrite_instance_target_call(system, method, args, event_name)? {
         return Ok(Some(e));
     }
-    try_rewrite_system_call(system, method, args, event_name)
+    try_rewrite_runtime_call(system, method, args, event_name)
 }
 
 /// Rewrite `GameMaker.Instance` getOn/setOn/getField/setField, whose first
 /// operand is an object reference. A constant non-negative integer reference is
 /// refused (see `resolve_instance_target`). Returns `Ok(None)` for any other
-/// system call without touching `args`.
+/// call without touching `args`.
 fn try_rewrite_instance_target_call(
     system: &str,
     method: &str,
@@ -799,7 +781,7 @@ fn try_rewrite_instance_target_call(
 }
 
 // ---------------------------------------------------------------------------
-// Import extraction for GameMaker instance SystemCalls
+// Import extraction for GameMaker instance calls
 // ---------------------------------------------------------------------------
 
 /// Collect import references from GameMaker.Instance getOn/setOn calls.

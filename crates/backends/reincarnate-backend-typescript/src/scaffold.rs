@@ -822,7 +822,7 @@ mod tests {
         let module = mb.build();
         let config: RuntimeConfig = serde_json::from_str(
             r#"{
-                "system_modules": {},
+                "engine": "Twine",
                 "scaffold": { "entry": {
                     "factory": "createRuntime",
                     "method": "start",

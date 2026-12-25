@@ -4,8 +4,10 @@ use datawin::bytecode::decode::{self, Instruction, Operand};
 use datawin::bytecode::opcode::Opcode;
 use datawin::bytecode::types::{DataType, InstanceType};
 use datawin::chunks::code::CodeRef;
+use reincarnate_core::entity::EntityRef;
+use reincarnate_core::error::CoreError;
 use reincarnate_core::ir::block::BlockId;
-use reincarnate_core::ir::builder::FunctionBuilder;
+use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
 use reincarnate_core::ir::func::{FuncId, Function, Visibility};
 use reincarnate_core::ir::inst::{CmpKind, Op};
 use reincarnate_core::ir::ty::{FunctionSig, Type, TypeId, TypeVarAllocator};
@@ -13,12 +15,14 @@ use reincarnate_core::ir::value::ValueId;
 
 mod cfg;
 mod constants;
+#[cfg(test)]
+mod function_results;
 pub(crate) mod object_fields;
 mod operand_stack;
 mod ops;
 pub(crate) mod runner;
 #[cfg(test)]
-mod runner_results;
+pub(crate) mod runner_results;
 #[cfg(test)]
 mod tests;
 mod variable_access;
@@ -157,6 +161,31 @@ pub struct TranslateCtx<'a> {
     /// function body with `self` bound to a fresh struct), which is not
     /// translated. A name not in this set is an error.
     pub gms23_constructor_names: &'a HashSet<String>,
+    /// The id the first closure of the translated function will get. The
+    /// closures are numbered from it in the order they are returned, so the
+    /// caller adds them to the module in that order before any other function
+    /// ([`add_closures`]).
+    pub first_closure: FuncId,
+}
+
+/// Add the closures of a function translated with
+/// [`TranslateCtx::first_closure`] `first`, at the ids the function refers to
+/// them by.
+pub fn add_closures(
+    mb: &mut ModuleBuilder,
+    first: FuncId,
+    closures: Vec<Function>,
+) -> Result<Vec<FuncId>, CoreError> {
+    if mb.next_function_id() != first {
+        return Err(CoreError::Project(format!(
+            "closures numbered from {first:?} are added at {:?}",
+            mb.next_function_id()
+        )));
+    }
+    closures
+        .into_iter()
+        .map(|closure| mb.add_function(closure))
+        .collect()
 }
 
 impl TranslateCtx<'_> {
@@ -1017,10 +1046,11 @@ fn translate_with_closure(
         },
         extra_funcs,
     )?;
+    let closure = FuncId::new(ctx.first_closure.index() + extra_funcs.len() as u32);
     extra_funcs.push(inner_func);
 
     let closure_ty = fb.fresh_var();
-    let closure_val = fb.make_closure(&inner_name, &capture_vals, closure_ty);
+    let closure_val = fb.make_closure(closure, &capture_vals, closure_ty);
     fb.try_call_named(
         "GameMaker.Instance.withInstances",
         &[unit.rt_val, target, closure_val],

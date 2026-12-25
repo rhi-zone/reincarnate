@@ -1,9 +1,5 @@
 {
-  "system_modules": {
-    "GameMaker.Argument": {
-      "path": "gamemaker/argument"
-    }
-  },
+  "engine": "GameMaker",
   "runtime_type": {
     "name": "GameRuntime",
     "path": "gamemaker/runtime"
@@ -1904,7 +1900,6 @@
         "struct_remove",
         "variable_instance_set",
         "is_instanceof",
-        "point_in_triangle",
         "object_get_name",
         "string_repeat",
         "window_get_fullscreen",

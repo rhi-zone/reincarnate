@@ -12,20 +12,20 @@
 //! with [`Rule::Unestablished`] rather than given a rule here.
 //!
 //! A runtime function without a body (registered in
-//! [`Module::runtime_registry`], [`InlineHint::has_body`] false) is a
+//! [`Module::runtime_registry`], [`Function::has_body`] false) is a
 //! declaration: it has no code to check, and its signature is checked where it
 //! is called.
 //!
 //! Not checked: that a definition dominates its uses (TODO.md).
 //!
-//! [`InlineHint::has_body`]: crate::ir::func::InlineHint::has_body
+//! [`Function::has_body`]: crate::ir::Function::has_body
 
 mod function;
 #[cfg(test)]
 mod tests;
 mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::error::CoreError;
@@ -141,7 +141,6 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CoreError> {
 /// far.
 struct Checker<'m> {
     module: &'m Module,
-    functions_by_name: HashMap<&'m str, FuncId>,
     refusals: Vec<Refusal>,
 }
 
@@ -149,11 +148,6 @@ impl<'m> Checker<'m> {
     fn new(module: &'m Module) -> Self {
         Self {
             module,
-            functions_by_name: module
-                .functions
-                .iter()
-                .map(|(id, f)| (f.name.as_str(), id))
-                .collect(),
             refusals: Vec::new(),
         }
     }
@@ -166,22 +160,10 @@ impl<'m> Checker<'m> {
             .iter()
             .flat_map(|c| c.methods.iter().copied())
             .collect();
-        let declarations: HashSet<FuncId> = self
-            .module
-            .runtime_registry
-            .values()
-            .copied()
-            .filter(|&id| {
-                !class_methods.contains(&id)
-                    && self
-                        .module
-                        .functions
-                        .get(id)
-                        .is_some_and(|f| !f.inline_hint.has_body())
-            })
-            .collect();
         for (id, func) in self.module.functions.iter() {
-            if !declarations.contains(&id) {
+            // A declaration has nothing but a signature, which is checked where
+            // it is called. A class's methods are emitted, so one must have a body.
+            if func.has_body() || class_methods.contains(&id) {
                 function::check_function(&mut self, func);
             }
         }

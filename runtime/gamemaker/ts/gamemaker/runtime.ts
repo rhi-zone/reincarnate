@@ -583,15 +583,6 @@ export class GameRuntime {
     return proto !== null && (proto.constructor === constructor || value instanceof constructor);
   }
 
-  // ---- Point / geometry helpers ----
-  point_in_triangle(px: number, py: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): boolean {
-    // Barycentric coordinate method
-    const d = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3);
-    const a = ((y2 - y3) * (px - x3) + (x3 - x2) * (py - y3)) / d;
-    const b = ((y3 - y1) * (px - x3) + (x1 - x3) * (py - y3)) / d;
-    const c = 1 - a - b;
-    return a >= 0 && b >= 0 && c >= 0;
-  }
   // ---- Object metadata ----
   object_get_name(cls: typeof GMLObject): string {
     return cls.name;

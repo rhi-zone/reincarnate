@@ -66,9 +66,8 @@ several game instances per page, so no global state.
 - `emit/mod.rs:139-158` (`refuse_closure_functions`, called at `:198`, `:1282`)
   refuses any module containing a `MethodKind::Closure` function [source].
 - `JsExpr::ArrowFunction` (`js_ast.rs:179-191`) is printed
-  (`ast_printer.rs:1099-1116`) and rewritten (`rewrites/flash.rs:297`,
-  `rewrites/gamemaker.rs:546`, `rewrites/twine/mod.rs:182`), but nothing
-  constructs one [source, by grep for constructors].
+  (`ast_printer.rs:1099-1116`) and rewritten (`rewrites/gamemaker.rs:546`), but
+  nothing constructs one [source, by grep for constructors].
 - History: until `8e4056ac` the backend lowered `MakeClosure` to a
   `SugarCube.Engine.closure` system call, then a rewrite inlined the lifted
   body as an arrow function. With captures it emitted
@@ -143,7 +142,7 @@ several game instances per page, so no global state.
 **Twine** (`crates/frontends/reincarnate-frontend-twine/src/`)
 
 - Harlowe temps are locals of the passage function (`harlowe/translate.rs:1344-1359`).
-  Story variables go through `Harlowe.State.get/set` system calls (`:917-919`)
+  Story variables go through the runtime functions `state_get` and `state_set`
   [source].
 - Hooks that run immediately are inlined. Deferred hooks are refused by
   `refuse_closure` (`:1033-1040`): `(for:)`/`(loop:)` `:1029-1031`, `(link:)`
@@ -160,7 +159,7 @@ several game instances per page, so no global state.
   `<<capture>>` is refused (`:1557-1559`). Link setters are refused (`:1484-1490`)
   [source].
 - `<<link>>`, `<<timed>>` and `<<repeat>>` bodies are lowered inline between
-  start/end system calls, gated by `require_inert_body` (`:1434-1467`, `:1866-1914`,
+  start/end runtime functions, gated by `require_inert_body` (`:1434-1467`, `:1866-1914`,
   `:2000-2018`) [source].
 
 ## 2. Source semantics to match

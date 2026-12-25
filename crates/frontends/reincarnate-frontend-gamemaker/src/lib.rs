@@ -2,8 +2,11 @@ mod assets;
 mod builtins_generated;
 mod c_library;
 pub mod code_refs;
+mod function_bodies;
 mod object;
 mod refuse;
+#[cfg(test)]
+mod run_typescript;
 mod runtime_bodies;
 mod stateful_funs;
 mod translate;
@@ -71,9 +74,12 @@ impl Frontend for GameMakerFrontend {
         // Build the reference-chain maps that name the variable or function each
         // instruction refers to: the operand words of those instructions hold chain
         // links, not indices (see `code_refs`).
+        let bytecode = dw.bytecode_version().map_err(parse_err)?;
+        let stored = dw.version().map_err(parse_err)?.runtime;
         let bc_version = translate::runner::Target {
-            bytecode: dw.bytecode_version().map_err(parse_err)?,
+            bytecode,
             platform: translate::runner::Platform::of_source(&input.source),
+            runtime: translate::runner::shipped_runtime(&input.source, bytecode, stored),
         };
         let func_ref_map = code_refs::build_func_ref_map(func)
             .map_err(|e| parse_failure(&input.source, format!("FUNC reference chains: {e}")))?;
@@ -295,7 +301,6 @@ impl Frontend for GameMakerFrontend {
             bc_version,
             &combined_registry,
             &declared_returns,
-            &user_func_registry,
             &user_func_names,
             &rt_ty,
             &input.source,
@@ -369,6 +374,7 @@ impl Frontend for GameMakerFrontend {
                 let local_names = resolve_local_names(locals, &dw)
                     .map_err(|e| translate_err(&input.source, format!("stub {func_name}: {e}")))?;
 
+                let first_closure = mb.next_function_id();
                 let ctx = TranslateCtx {
                     function_names: &function_names,
                     asset_ref_names: &asset_ref_names,
@@ -402,20 +408,15 @@ impl Frontend for GameMakerFrontend {
                     rt_ty: rt_ty.clone(),
                     stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
                     gms23_constructor_names: &gms23_constructor_names,
+                    first_closure,
                 };
 
-                let (func, extra_funcs) =
+                let (func, closures) =
                     translate::translate_code_entry(entry_code.bytes, func_name, &ctx).map_err(
                         |e| translate_err(&input.source, format!("stub {func_name}: {e}")),
                     )?;
+                translate::add_closures(&mut mb, first_closure, closures)?;
                 mb.replace_function(*fid, func)?;
-                for extra in extra_funcs {
-                    if let Some(&efid) = user_func_registry.get(&extra.name) {
-                        mb.replace_function(efid, extra)?;
-                    } else {
-                        mb.add_function(extra)?;
-                    }
-                }
                 stub_count += 1;
             }
             if stub_count > 0 {
@@ -443,7 +444,7 @@ impl Frontend for GameMakerFrontend {
         // Attach IR bodies to closed-form math runtime stubs.  The stubs were
         // registered above by the builtins_generated loop; these bodies replace
         // their empty entry blocks so the IR inliner can expand them later.
-        runtime_bodies::register_runtime_bodies(&mut module)?;
+        runtime_bodies::register_runtime_bodies(&mut module, bc_version)?;
 
         // Refuse programs that call a registered runtime function nothing implements.
         refuse::refuse_unimplemented_runtime_calls(&module, &backend_lowered, &input.source)?;
@@ -614,6 +615,7 @@ fn translate_scripts(
         let local_names = resolve_local_names(locals, dw)
             .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
 
+        let first_closure = mb.next_function_id();
         let ctx = TranslateCtx {
             function_names,
             asset_ref_names,
@@ -634,6 +636,7 @@ fn translate_scripts(
             ancestor_indices: HashSet::new(),
             script_names,
             gms23_constructor_names,
+            first_closure,
             is_event_handler: false,
             is_with_body: false,
             bytecode_version: bc_version.bytecode,
@@ -649,7 +652,7 @@ fn translate_scripts(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        let (mut func, extra_funcs) =
+        let (mut func, closures) =
             translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
                 .map_err(|e| translate_err(&input.source, format!("script {clean_name}: {e}")))?;
         // Tag GMS2.3+ constructors, but skip anonymous/nested ones
@@ -658,18 +661,12 @@ fn translate_scripts(
         if is_constructor && !func_name.starts_with("___struct___") {
             func.method_kind = MethodKind::Constructor;
         }
+        translate::add_closures(mb, first_closure, closures)?;
         // Use replace_function for pre-registered stubs, add_function for new ones.
         if let Some(&fid) = user_func_registry.get(&func.name) {
             mb.replace_function(fid, func)?;
         } else {
             mb.add_function(func)?;
-        }
-        for extra in extra_funcs {
-            if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra)?;
-            } else {
-                mb.add_function(extra)?;
-            }
         }
         translated += 1;
     }
@@ -696,7 +693,6 @@ fn translate_global_inits(
     bc_version: translate::runner::Target,
     registry: &HashMap<String, FuncId>,
     declared_returns: &HashMap<FuncId, Type>,
-    user_func_registry: &HashMap<String, FuncId>,
     user_func_names: &HashSet<String>,
     rt_ty: &Type,
     source: &Path,
@@ -749,6 +745,7 @@ fn translate_global_inits(
         let local_names = resolve_local_names(locals, dw)
             .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
 
+        let first_closure = mb.next_function_id();
         let ctx = TranslateCtx {
             function_names,
             asset_ref_names,
@@ -769,6 +766,7 @@ fn translate_global_inits(
             ancestor_indices: HashSet::new(),
             script_names,
             gms23_constructor_names,
+            first_closure,
             is_event_handler: false,
             is_with_body: false,
             bytecode_version: bc_version.bytecode,
@@ -784,17 +782,10 @@ fn translate_global_inits(
             stateful_runtime_names: &stateful_funs::STATEFUL_RUNTIME_FUNS,
         };
 
-        let (func, extra_funcs) =
-            translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
-                .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        let (func, closures) = translate::translate_code_entry(entry_code.bytes, &func_name, &ctx)
+            .map_err(|e| translate_err(source, format!("{func_name}: {e}")))?;
+        translate::add_closures(mb, first_closure, closures)?;
         mb.add_function(func)?;
-        for extra in extra_funcs {
-            if let Some(&fid) = user_func_registry.get(&extra.name) {
-                mb.replace_function(fid, extra)?;
-            } else {
-                mb.add_function(extra)?;
-            }
-        }
         count += 1;
     }
     Ok(count)
@@ -1281,7 +1272,7 @@ fn register_studio_1_builtins(
 /// itself, so no stub body is ever needed for it:
 ///
 /// - `@@This@@` is replaced by the `self` value; `max`, `min` and `mean` are
-///   folded into typed binary calls; `@@NewGMLArray@@` becomes `Op::ArrayInit`
+///   folded into calls of two arguments; `@@NewGMLArray@@` becomes `Op::ArrayInit`
 ///   (translate/ops.rs).
 /// - `@@Global@@` and `@@Other@@` are lowered by name by the TypeScript backend
 ///   (`rewrites/gamemaker.rs`), which never calls the stub.
@@ -1453,6 +1444,7 @@ fn register_gml_backend_primitives(module: &mut Module) -> Result<Vec<FuncId>, C
 ///   (`Cmp` on numeric operands), which use the `math_set_epsilon` epsilon.
 /// - `real_to_int32_f64`, `real_to_int64_f64`: the real conversions of the VM
 ///   runners.
+/// - `runner_{max,min,sum}_f64`: the steps of `max`, `min` and `mean`.
 /// - `real_to_string_{c99,old_windows}_f64`, `string_to_real_{c99,old_windows}_f64`,
 ///   `string_to_int_f64`: the C library conversions of the VM runners, shared
 ///   runtime functions (`c_library`).
@@ -1494,6 +1486,17 @@ pub(crate) fn register_gml_operator_builtins(
             ..Default::default()
         },
     )?;
+    // What a call of `max`, `min` or `mean` folds over its arguments (see `function_bodies`).
+    for name in ["runner_max_f64", "runner_min_f64", "runner_sum_f64"] {
+        module.register_runtime(
+            name,
+            FunctionSig {
+                params: vec![Type::Float(64), Type::Float(64)],
+                return_ty: Type::Float(64),
+                ..Default::default()
+            },
+        )?;
+    }
     // The C library conversions of the VM runners (see `c_library`).
     c_library::register(module)?;
     Ok(())

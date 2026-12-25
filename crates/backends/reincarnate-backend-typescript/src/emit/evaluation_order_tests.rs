@@ -26,7 +26,7 @@ use super::write_flat;
 
 const NUM: Type = Type::Float(64);
 
-/// The functions the programs call. All but `spread` leave a trace.
+/// The functions the programs call. All but `push` leave a trace.
 ///
 /// - `get()`: the hidden number.
 /// - `set(v)`: makes `v` the hidden number, and gives it.
@@ -34,6 +34,8 @@ const NUM: Type = Type::Float(64);
 /// - `flag(v)`: whether `v` is above 2.
 /// - `say(a, b)`: only a trace.
 /// - `sum(...values)`: gives their sum.
+/// - `push(list, v)`: adds `v` to the end of `list`, and gives the new length. It is
+///   printed as a method of its first argument.
 const PROBES: &str = r#"
 let hidden = 0; let trace = []; let obj = null; let arr = null;
 const at = (...parts) => trace.push(parts.join(" "));
@@ -87,6 +89,7 @@ impl Programs {
             ("flag", vec![NUM], Type::Bool, false),
             ("say", vec![NUM, NUM], Type::Void, false),
             ("sum", vec![Type::Array(Box::new(NUM))], NUM, true),
+            ("push", vec![Type::Array(Box::new(NUM)), NUM], NUM, false),
         ] {
             let sig = FunctionSig {
                 params,
@@ -164,7 +167,8 @@ impl Programs {
         };
         let runtime: RuntimeConfig = serde_json::from_str(
             r#"{
-                "system_modules": {},
+                "engine": "Twine",
+                "function_bindings": { "push": { "method": ["push"] } },
                 "function_modules": [{"path": "probes", "names": ["get", "set", "bump", "flag", "say", "sum"]}],
                 "scaffold": {}
             }"#,
@@ -490,6 +494,13 @@ impl Reference<'_> {
             Op::Call { func, args } => {
                 let args = self.all(args);
                 match self.probes.get(func) {
+                    Some(&"push") => {
+                        let Value::List(list) = &args[0] else {
+                            panic!("push to {:?}", args[0]);
+                        };
+                        list.borrow_mut().push(args[1].clone());
+                        Value::Num(list.borrow().len() as f64)
+                    }
                     Some(name) => self.probe(name, &args),
                     None => builtin(self.module.func_name(*func), &args),
                 }
@@ -562,6 +573,29 @@ fn check(build: impl FnOnce(&mut Program), lines: &[&str]) {
             "no line `{line}` in\n{code}"
         );
     }
+}
+
+/// A function that is a method of its first argument in the target.
+#[test]
+fn a_method_call_keeps_the_order_of_its_arguments() {
+    check(
+        |p| {
+            let v = p.call("bump", &[p.n]);
+            let r = p.call("push", &[p.list, v]);
+            p.ret(r);
+        },
+        &["return list.push(bump(n));"],
+    );
+    check(
+        |p| {
+            let first = p.element(0);
+            let length = p.call("push", &[p.list, p.n]);
+            let old = p.call("bump", &[length]);
+            let r = p.call("sum", &[old, first]);
+            p.ret(r);
+        },
+        &["const v5 = list[0];", "return sum(bump(list.push(n)), v5);"],
+    );
 }
 
 /// `$r = $n + ($n = 9)`
@@ -942,7 +976,7 @@ impl Generator<'_, '_> {
     }
 
     fn value(&mut self) {
-        match self.random.below(17) {
+        match self.random.below(18) {
             0 | 1 => {
                 let v = self.p.call("get", &[]);
                 self.new_num(v);
@@ -1020,6 +1054,11 @@ impl Generator<'_, '_> {
                     self.p.fb.bool_or(a, b)
                 };
                 self.new_truth(v);
+            }
+            16 => {
+                let a = self.num();
+                let v = self.p.call("push", &[self.p.list, a]);
+                self.new_num(v);
             }
             _ => {
                 let a = self.truth();

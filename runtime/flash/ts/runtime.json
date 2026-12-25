@@ -1,5 +1,5 @@
 {
-  "system_modules": {},
+  "engine": "Flash",
   "scaffold": {},
   "class_preamble": {
     "names": ["int", "uint"],

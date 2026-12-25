@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::ast::{Expr, Stmt};
 use super::inst::CastKind;
+use super::primitive::Primitive;
 use super::ty::Type;
 
 /// What evaluating an expression or running a statement can do.
@@ -117,15 +118,6 @@ impl Effects {
         }
     }
 
-    /// Finding `receiver.method`, which is evaluated before the arguments. The
-    /// methods of an object come from its class and do not change.
-    pub fn find_method(receiver: Option<&Type>) -> Self {
-        match receiver {
-            Some(ty) if !may_lack_members(ty) => Effects::none(),
-            _ => Effects::read_member(None),
-        }
-    }
-
     /// A conversion or cast of a `from` to a `to`.
     pub fn cast(from: &Type, to: &Type, kind: CastKind) -> Self {
         match kind {
@@ -143,86 +135,100 @@ impl Effects {
         }
     }
 
-    /// A call of the core builtin `name`, or `None` if `name` is not one.
+    /// A call of a core primitive.
     ///
     /// `Module::register_core_builtins` states what each computes. All are
     /// functions of their operands; operands for which a result is not defined
     /// are excluded by the caller, so that is not an effect. Those that take an
     /// array read its elements.
-    pub fn core_builtin(name: &str) -> Option<Self> {
-        Some(match name {
-            "add_f64"
-            | "sub_f64"
-            | "mul_f64"
-            | "div_f64"
-            | "rem_f64"
-            | "neg_f64"
-            | "add_i32"
-            | "sub_i32"
-            | "mul_i32"
-            | "bitand_i32"
-            | "bitor_i32"
-            | "bitxor_i32"
-            | "shl_i32"
-            | "shr_i32"
-            | "lshr_i32"
-            | "bitnot_i32"
-            | "add_i64"
-            | "sub_i64"
-            | "mul_i64"
-            | "div_i64"
-            | "bitand_i64"
-            | "bitor_i64"
-            | "bitxor_i64"
-            | "shl_i64"
-            | "shr_i64"
-            | "bitnot_i64"
-            | "trunc_f64_i64"
-            | "concat_str"
-            | "string_length_str"
-            | "string_code_unit_at_str"
-            | "string_slice_str"
-            | "format_e_f64"
-            | "parse_f64_str"
-            | "not_bool"
-            | "and_bool"
-            | "or_bool"
-            | "select"
-            | "cmp_eq"
-            | "cmp_ne"
-            | "cmp_lt"
-            | "cmp_le"
-            | "cmp_ge"
-            | "cmp_gt"
-            | "sin_f64"
-            | "cos_f64"
-            | "tan_f64"
-            | "asin_f64"
-            | "acos_f64"
-            | "atan_f64"
-            | "sqrt_f64"
-            | "exp_f64"
-            | "ln_f64"
-            | "log2_f64"
-            | "log10_f64"
-            | "abs_f64"
-            | "floor_f64"
-            | "ceil_f64"
-            | "trunc_f64"
-            | "sign_f64"
-            | "atan2_f64"
-            | "pow_f64"
-            | "hypot_f64"
-            | "min_f64"
-            | "max_f64" => Effects::none(),
-            // The names `rewrite_minmax` gives its calls.
-            "Math.max" | "Math.min" => Effects::none(),
-            "string_split_str" => Effects::allocates(),
-            "array_length_arr" | "array_contains_arr" | "string_join_arr" => {
+    pub fn primitive(primitive: Primitive) -> Self {
+        match primitive {
+            Primitive::AddF64
+            | Primitive::SubF64
+            | Primitive::MulF64
+            | Primitive::DivF64
+            | Primitive::RemF64
+            | Primitive::AddI32
+            | Primitive::SubI32
+            | Primitive::MulI32
+            | Primitive::ConcatStr
+            | Primitive::NegF64
+            | Primitive::NotBool
+            | Primitive::AndBool
+            | Primitive::OrBool
+            | Primitive::BitandI32
+            | Primitive::BitorI32
+            | Primitive::BitxorI32
+            | Primitive::ShlI32
+            | Primitive::ShrI32
+            | Primitive::LshrI32
+            | Primitive::BitnotI32
+            | Primitive::BitandI64
+            | Primitive::BitorI64
+            | Primitive::BitxorI64
+            | Primitive::ShlI64
+            | Primitive::BitnotI64
+            | Primitive::ShrI64
+            | Primitive::AddI64
+            | Primitive::SubI64
+            | Primitive::MulI64
+            | Primitive::DivI64
+            | Primitive::TruncF64I64
+            | Primitive::StringLengthStr
+            | Primitive::StringCodeUnitAtStr
+            | Primitive::StringSliceStr
+            | Primitive::StringCharacterCountStr
+            | Primitive::StringCharacterSliceStr
+            | Primitive::StringCodePointAtStr
+            | Primitive::StringFromCodePointI32
+            | Primitive::StringIndexOfStr
+            | Primitive::RoundF64F32
+            | Primitive::FormatFF64
+            | Primitive::FormatEF64
+            | Primitive::ParseF64Str
+            | Primitive::SinF64
+            | Primitive::CosF64
+            | Primitive::TanF64
+            | Primitive::AsinF64
+            | Primitive::AcosF64
+            | Primitive::AtanF64
+            | Primitive::SqrtF64
+            | Primitive::ExpF64
+            | Primitive::LnF64
+            | Primitive::Log2F64
+            | Primitive::Log10F64
+            | Primitive::AbsF64
+            | Primitive::FloorF64
+            | Primitive::CeilF64
+            | Primitive::TruncF64
+            | Primitive::SignF64
+            | Primitive::Atan2F64
+            | Primitive::PowF64
+            | Primitive::HypotF64
+            | Primitive::MinF64
+            | Primitive::MaxF64
+            | Primitive::Select
+            | Primitive::CmpEq
+            | Primitive::CmpNe
+            | Primitive::CmpLt
+            | Primitive::CmpLe
+            | Primitive::CmpGe
+            | Primitive::CmpGt => Effects::none(),
+            Primitive::StringSplitStr => Effects::allocates(),
+            Primitive::ArrayLengthArr | Primitive::ArrayContainsArr | Primitive::StringJoinArr => {
                 Effects::reads_memory()
             }
-            _ => return None,
-        })
+        }
+    }
+
+    /// A call in the syntax tree, which names the function. What a function that
+    /// is not a primitive does is not known: no declaration states it.
+    fn call(name: &str) -> Self {
+        match name {
+            // The names `rewrite_minmax` gives its calls.
+            "Math.max" | "Math.min" => Effects::none(),
+            _ => Primitive::from_name(name).map_or_else(Effects::unknown, Effects::primitive),
+        }
     }
 
     pub fn add(&mut self, other: &Effects) {
@@ -402,20 +408,10 @@ impl<'a> Walk<'a> {
             }
             Expr::Call { func, args } => {
                 self.exprs(args);
-                self.does(Effects::core_builtin(func).unwrap_or_else(Effects::unknown));
+                self.does(Effects::call(func));
             }
             Expr::CallIndirect { callee, args } => {
                 self.expr(callee);
-                self.exprs(args);
-                self.does(Effects::unknown());
-            }
-            Expr::SystemCall { args, .. } => {
-                self.exprs(args);
-                self.does(Effects::unknown());
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                self.expr(receiver);
-                self.does(Effects::find_method(None));
                 self.exprs(args);
                 self.does(Effects::unknown());
             }
@@ -600,21 +596,24 @@ mod tests {
     use super::*;
     use crate::ir::Module;
 
-    /// Each core builtin is classified, and one that takes something that can
-    /// change is classified as reading it.
+    /// A primitive that takes something that can change reads it.
     #[test]
-    fn every_core_builtin_is_classified() {
+    fn primitives_that_take_an_array_read_it() {
         let module = Module::new("m".to_string());
-        for &fid in &module.core_builtin_fids {
-            let name = module.func_name(fid);
-            let effects =
-                Effects::core_builtin(name).unwrap_or_else(|| panic!("`{name}` is not classified"));
-            let takes_array = module.functions[fid]
+        for (fid, function) in module.functions.iter() {
+            let Some(primitive) = module.primitive(fid) else {
+                continue;
+            };
+            let takes_array = function
                 .sig
                 .params
                 .iter()
                 .any(|ty| matches!(ty, Type::Array(_) | Type::Map(..)));
-            assert_eq!(takes_array, effects.reads, "`{name}`");
+            assert_eq!(
+                takes_array,
+                Effects::primitive(primitive).reads,
+                "{primitive:?}"
+            );
         }
     }
 

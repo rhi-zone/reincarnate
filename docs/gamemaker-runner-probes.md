@@ -8,7 +8,7 @@ runs the instructions under test and prints what they leave on the stack with
 directories into a work directory.
 
 Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24, the `mixed`, `div`,
-`handle` and `instance` cases on 2026-12-25). Statements marked *inferred* are readings of the
+`handle`, `instance` and `array` cases and the functions on 2026-12-25). Statements marked *inferred* are readings of the
 observations, not observations. Full per-case output: `docs/gamemaker-runner-probes/results/`
 (tab separated: runner, case id, description, output; `| ` separates the printed value from the
 printed kind).
@@ -26,7 +26,17 @@ printed kind).
 | `bc17-2024.11` | Max Manos | `Max Manos.exe` | 17 | 2024.11 | not printed |
 | `bc17-2024.13` | Max Manos 2 | `Max Manos 2.exe` | 17 | 2024.13 | `v2024.13(1)[r242]` |
 
-All eight run VM bytecode (none is YYC). The `data.win` of 10 Second Ninja X and Undertale has no
+Five more ran only the functions (below):
+
+| id | game | executable | bytecode |
+|---|---|---|---|
+| `bc15-1.0.0.466` | Bounty | `Bounty.exe` (Windows, x86) | 15 |
+| `bc17-2022.1` | Underworld Idle | `imp_inf.exe` | 17 |
+| `bc17-2022.11` | Will You Snail | `Will You Snail.exe` | 17 |
+| `bc17-2024.4.0` | Finn Dorsets Institute For Livestock Replication | `finndorsets.exe` | 17 |
+| `bc17-2024.14` | Pachinko Farm | `Pachinko Farm.exe` | 17 |
+
+All of them run VM bytecode (none is YYC). The `data.win` of 10 Second Ninja X and Undertale has no
 extension; those of Schism, Just Hit The Button, Max Manos and Max Manos 2 list the Steamworks
 extension (every local bytecode 17 game does). The probe has an empty EXTN, so no extension is
 loaded in any run.
@@ -38,6 +48,29 @@ the room creation code did not run on either (no output and no `game_end`), so n
 obtained from them. A survey of the Steam libraries found 32 GameMaker data files: Windows bytecode 17 games (four of them are the runners
 above), the Windows bytecode 15 game (10 Second Ninja X), the Linux games already named, and two YYC bytecode 15 games
 (Risk of Rain, Momodora).
+
+### The runtime of a bytecode 17 game
+
+GEN8 holds the build of the runtime on bytecode 15 and 16. On bytecode 17 it holds 2.0.0.0 for every
+release, and the chunk layouts give only a lower bound. The Windows executable tells the exact one: a game's executable is
+the runtime's with another icon and version resource, so the link time in its PE header is the runtime's. Two observations establish it:
+every link time found is 9 minutes to 16 hours before the publication date of one release in GameMaker's feed
+(`https://gms.yoyogames.com/Zeus-Runtime.rss`), and games with the same link time have the same bytes in their
+`.text`, `.rdata`, `.data` and `.pdata` sections. The banner of the three runners that print one names the same release.
+
+| link time (UTC) | published (UTC) | runtime | games | runner id |
+|---|---|---|---|---|
+| 2022-02-04 17:56:57 | 2022-02-04 19:20 | 2022.1.1.483 | Underworld Idle, RogueClick | `bc17-2022.1` |
+| 2022-12-13 12:01:34 | 2022-12-13 12:28 | 2022.11.1.75 | Will You Snail | `bc17-2022.11` |
+| 2023-12-13 08:38:47 | 2023-12-13 08:49 | 2023.11.1.160 | Schism, God Fishing | `bc17-2023.8` |
+| 2024-05-01 15:38:35 | 2024-05-01 15:48 | 2024.4.0.168 | Finn Dorsets Institute For Livestock Replication | `bc17-2024.4.0` |
+| 2024-05-20 17:45:51 | 2024-05-20 17:57 | 2024.4.1.201 | Just Hit The Button | `bc17-2024.4` |
+| 2024-12-12 15:34:51 | 2024-12-12 15:46 | 2024.11.0.226 | Max Manos, Dead Estate, MINDWAVE | `bc17-2024.11` |
+| 2025-04-16 16:57:18 | 2025-04-16 17:09 | 2024.13.1.242 | Max Manos 2, Nubby's Number Factory | `bc17-2024.13` |
+| 2025-12-15 17:19:02 | 2025-12-16 08:41 | 2024.14.2.256 | Pachinko Farm, Abyss Manager | `bc17-2024.14` |
+
+The runtimes in that feed can be downloaded, but the archives are encrypted with a password, so no runner was taken from them;
+the GameMaker Studio 1 files answer 403.
 
 ## Stage 1: how a probe runs
 
@@ -116,7 +149,7 @@ whose result type the compiler model (`BinaryResultWith`) does not settle, the p
 with several result types (`@d`, `@v`, `@s`, `@i`), and only the type that prints sensibly is
 cited below.
 
-"All" below means all six runners. A runtime error is written `error "<message>"`.
+"All" below means all six runners (the functions section names its own). A runtime error is written `error "<message>"`.
 
 ### `Rem` (GML `div`) and `Mod`
 
@@ -210,6 +243,31 @@ null pointer fault when it creates an instance.
 | `with (inst) show_debug_message(x)` with a second instance in the room, compiled as `inst; conv.v.i; pushenv` (15, 16) or `inst; pushi.e -9; pushenv` (17) | the `x` of `inst` only: `-9` before `pushenv` means that the target is the Variable below it |
 | `inst.x += 5` for `x` 37, compiled with the new value on top of the instance and written by `pop.i.v` | `42` |
 | `visible`, `solid`, `persistent`, `depth`, `sprite_index`, `mask_index`, `image_blend`, `object_index`, `id`, `path_index`, `path_endaction`, `timeline_index`, `timeline_running`, `timeline_loop`, `bbox_left`, `image_alpha` of a new instance | a number each. What `visible` or `sprite_index` holds after a Boolean or an asset reference is stored was not probed |
+
+### Elements outside an array (`array` rows)
+
+`runner_array_cases`, run on 2026-12-25; results in `<runner>.arrays.tsv`. `a` is a global holding `[10, 20, 30]` unless stated. The
+runners of a column agree in every case; the Windows bytecode 15 dialog cuts the message off after `out of`.
+
+| case | bytecode 15, 16 | bytecode 17 |
+|---|---|---|
+| `a[3]`, `a[100]` | error `Push :: Execution Error - Variable Index [0,3] out of range [1,3] - -5.a(100000,3)` | error `Push :: Execution Error - Variable Index [3] out of range [3] - -5.a(100000,3)` |
+| `a[-1]` | the same error, `[0,-1]` | the same error, `[-1]` |
+| `a[32000]` | the same error, `[1,0] out of range [1,-1]`: the first element of the second row | the same error, `[32000]` |
+| `a[2.9]`, `a[-0.5]` | `30`, `10`: the index truncates toward zero | the same |
+| `a = 5; a[0]` | error `trying to index a variable which is not an array` | the same |
+| `a[3] = 7`, `a[5] = 7` | the length becomes 4, 6; the skipped elements are the number 0 | the same |
+| `a[32000] = 7` | the length (`array_length_1d`) stays 3, and `a[32000]` is 7: it is `a[1, 0]` | the length becomes 32001 |
+| `a[-1] = 7` | error `Pop :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000,-1)` | the same error, `[-1] out of range [3]` |
+| `a = 5; a[2] = 7` | `a` becomes an array of length 3, `[0, 0, 7]` | the same |
+| `array_get(a, 3)`, `array_get(a, -1)` | not probed | error `array_get :: Index [3] out of range [3]` |
+| `array_set(a, 3, 7)` | not probed | the length becomes 4 |
+| `array_set(a, -1, 7)` | not probed | error `array_set :: variable Index [-1] out of range [3]` |
+| `array_resize(a, 5)`, `array_create(3)` | not probed | the new elements are the number 0 |
+| `a = [[10, 20, 30]]`: `a[0][3]`, `a[0][-1]`, `a[0][-1] = 7` | not applicable | error `Variable Index [3] out of range [3]`, with no `Push ::` or `Pop ::` and no variable |
+| `a[0][5] = 7` | not applicable | grows, the skipped elements are 0 |
+
+What the number `100000` in the message is was not determined.
 
 ### `Conv` from String (the `v` rows are `conv.s.v` then `conv.v.<to>`; they agree with the typed rows in every case)
 
@@ -528,6 +586,85 @@ runner exists locally.** Linux bytecode 17 runners exist (Chronicon, SPACE_MECH_
   platform being read from the input file (`game.unx` is Linux, a `.exe` or a `data.win` beside one is Windows, anything else
   unknown and refused).
 
+### Functions of numbers and strings (`fn.` rows, `*.functions.tsv`; `runner_function_cases`)
+
+Observed on 2026-12-25 on all thirteen runners: 101 built-in functions with number and string arguments that read no
+state of the game, as many of them as the runner has, 24,000 to 27,300 calls per runner. A row's id is the call (`fn.string_pos "a" "banana"`); the output of
+a number is `value | kind | the 64 bits of the double, as an Int64`, of a string `<text> | kind | string_byte_length`.
+The IR bodies are in the frontend's `function_bodies.rs`, and `translate/function_results.rs` compares each one with every row.
+
+"15W" is the two Windows bytecode 15 runners (466 and 1255), "15L" the two Linux ones (1757 and 1763), "16" `bc16-1.0.0.1539`, "17" the eight bytecode 17
+runners, "2022" the first two of those. 2022.11 and later runtimes were compared too: 2023.11 differs from 2022.11 in most
+of the rules below, 2024.4.0 and 2024.4.1 only in `string_delete`, `sqrt` and `point_in_triangle` from 2023.11, 2024.11 only in `string_delete` and the refused `string_upper` (of `ÿ`) from 2024.4, 2024.13 only in
+`string_format` of 1e300 from 2024.11, and 2024.14 in `string_delete`, the last bit of three
+`arccos` and `darccos` results, and the refused `filename_dir` and `filename_path` from 2024.13.
+
+**A number argument read as an integer** (positions, counts, colors) truncates. On 15 and 16 what is outside 32 bits is
+-2^31; a NaN and an infinity are 0 on 15 and -2^31 on 16. On 17 it is the low 32 bits of the number, and 0 for a NaN,
+an infinity and what is outside 64 bits.
+
+| function | rule | differs by runner |
+|---|---|---|
+| `round` | nearest, ties to even | 15, 16: outside 32 bits -2^31, a NaN too, but 0 on 466 and 1757; 2022: a NaN and an infinity are 0; 17: a NaN and an infinity unchanged, 2^63 is -2^63, beyond 0 |
+| `string_length` | code points | no |
+| `string_char_at`, `string_ord_at` | a position below 1 is the first character | past the end `""`, -1; on 17 from 2023 on `string_ord_at` just after the end is 0 |
+| `string_copy` | count below 1 is `""` | 466 and 1757 end the copy with an extra NUL when it reaches the end; 1255, 1763, 16 and 2022 return other memory from a start after the end; 15W and 16 stop for a start of 2^31 - 1 |
+| `string_insert` | | only for a position of -2^31 |
+| `string_delete` | | 15, 16: a start outside the string deletes nothing, a count below 1 returns the end of the string alone. 17 up to 2023.11: a position outside the string or a count below 1 deletes nothing. From 2024.4 on: a negative position counts from the end, one before the string is its first character and one after it its last (2024.4: its end; 2024.14: either deletes nothing), a negative count deletes backward; 2024.14 also writes a line to the debug output for a position outside the string |
+| `string_pos` | 0 when absent | an empty string is at 0 on 15, 16 and 2022, at 1 later |
+| `string_count` | occurrences overlap; an empty string counts the characters | no |
+| `string_replace`, `string_replace_all` | an empty string to replace changes nothing | no |
+| `string_digits`, `string_letters`, `string_lettersdigits` | ASCII only | no |
+| `ord` | `""` is 0 | no |
+| `chr` | 0 is `""` | 15, 16: the low 16 bits (the low 7 of a negative number), so some results are not UTF-8; 2022: the low 7 bits of a negative number; 17: code points, a negative number or one above U+10FFFF gives bytes that are not UTF-8 |
+| `string_format` | `%{total + decimals}.0{decimals}f` with `printf` on 15 and 16, so a negative total pads on the right | 15W rounds the 17-digit expansion half up and writes `1.#INF`; the others round the exact value, ties to even; a negative number of decimals gives `-2f` on 15W, `%10.0-2f` on 15L and 16, and is 0 on 17; a NaN and an infinity are 0 on 466 and 1757; 2022.1 formats 0.5 as `1`; 17 counts the point in the width |
+| `color_get_value`, `color_get_saturation`, `color_get_hue` | single precision | 15, 16 round to an integer, 17 does not; 15W has the wider intermediates of the x87 unit |
+| `make_color_hsv` | single precision | 15, 16 take the low 8 bits of each component, 17 clamps it to 0 to 255 without rounding |
+| `merge_color` | each channel rounded to even, its low 8 bits kept | 15W in double precision, the others single; a NaN or infinite amount is 0 on 15 and gives color 0 on 16 and 17 |
+| `rectangle_in_circle` | corners given the wrong way round are not swapped | a NaN and an infinity are 0 on 15 |
+| `dot_product_normalised`, `dot_product_3d_normalised` | single precision | 15W only stores singles; a NaN and an infinity are 0 on 15 |
+| `filename_name` | after the last separator | 15 looks for `/` only when there is no `\\`, 16 and 17 take the later one |
+| `filename_ext` | from the last point | 15W looks in the name only; 1763 stops on most arguments |
+| `filename_change_ext` | | 15 and 16 return `""` or stop; 17 replaces from the last point, and adds a point only when there was none |
+| `string_starts_with`, `string_ends_with`, `string_last_pos`, `string_pos_ext`, `string_last_pos_ext` | a search back from after the end returns a position as much too large | 17 only; the two searches from a position follow other rules in 2022 (not fitted) |
+| `string_hash_to_newline` | `#` is CR LF | not on 15; `\\#` stays on 16 and 2022 and is `#` later |
+| `abs`, `floor`, `ceil`, `sqr`, `exp`, `ln`, `log10`, `log2` (`ln(x) / ln(2)`), `logn` (`ln(x) / ln(n)`), `lerp`, `dot_product_3d` | in doubles | a NaN and an infinity are 0 on 466 and 1757, here and in the next five rows |
+| `sign`, `frac` | the sign of a NaN is -1 and of -0 is 0; `frac` keeps the sign of the argument, for a zero and an infinity too | |
+| `power` | as C: 1 to any power is 1 | 15W: a NaN on either side gives a NaN |
+| `sqrt` | outside its domain it stops the runner | from 2024 on -0.00001 to 0 gives 0 |
+| `clamp`, `max`, `min` | comparisons from left to right (`x < low`, then `> high`; `so far < next`), so a NaN limit does not limit | 466 and 1757 compare a NaN and an infinity as 0, `max` and `min` return them |
+| `mean`, `dot_product` | the sum starts at 0 | 466: `dot_product(a, b, c, d)` is `a * b + c * d` |
+| `sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2` | the C functions | 15, 16: the argument and the result are singles; before 2023 a result within 0.00001 of 0 is 0; `arcsin` and `arccos` stop outside -1 to 1, but 17 takes up to 0.00001 outside as the limit |
+| `dsin` and the other degree forms, `degtorad`, `radtodeg` | `x * PI / 180`, `x * 180 / PI` in this order | 15, 16: with PI as a single |
+| `lengthdir_x`, `lengthdir_y`, `angle_difference`, `point_direction` | singles; a component within 0.0001 of 0 is 0; a direction is from 0 to 360 | 15W stores fewer singles |
+| `point_distance`, `point_distance_3d`, `point_in_circle`, `point_in_rectangle` | singles | 15W stores fewer singles; 15L and 16 do not round the distance |
+| `point_in_triangle` | an edge from the second to the third corner is outside, the other two are inside | before 2024 in singles |
+| `rectangle_in_rectangle` | 1 when the first is inside the second, 2 when they overlap; the corners may come in any order | |
+| `color_get_red`, `color_get_green`, `color_get_blue` | | 15, 16: a signed division and remainder, so a negative color has negative channels; 17: the byte |
+| `make_color_rgb` | `red + green * 256 + blue * 65536` in 32 bits: a channel over 255 carries into the next | |
+| `matrix_build` | rotation about y, x, z in singles, columns scaled | 15W stores fewer singles |
+| `db_to_lin`, `time_bpm_to_seconds`, `time_seconds_to_bpm` | `pow(10, x / 20)`; `60 / x`, infinity for `x` of 0 or less or a NaN | 17 only |
+
+**Not compared.** The checker leaves out rows by their arguments, and counts them: on 15 and 16 a string with a character
+above U+FFFF (the runner reads its four UTF-8 bytes as if they were three; 732 rows, 430 on 466 and 1757), and before 2023 `string_copy` from after the end (198 or 211 rows,
+memory after the string); `string_format` of 1e300 before 2024.13 (the text overflows a buffer: garbled on Linux, a stop on
+Windows; 11 rows) and with a width or number of decimals of 10^9 or more (mostly stops; 4 to 7 rows). For the 3 (15, 16) or 4 (17) `chr` rows whose result
+is not UTF-8 the body returns U+FFFD. On 15W an angle of 10^15 or more is left out (the x87 unit reduces it with its own pi). Where `sqrt`,
+`arcsin`, `arccos`, `darcsin` or `darccos` stops the runner the body returns a NaN, and the checker counts it.
+
+**Not to the last bit.** The logarithms, `exp`, `power` and the trigonometric functions come from the C library of the runner and
+from the JavaScript engine here, and neither rounds them exactly. The checker counts the results that are off and by how much
+(`off` in `translate/function_results.rs`).
+
+466 and 1757 print the bits of a double through a double, so their rows have 53 of the 64 bits and are compared at that.
+
+**Probed, with no body:** `string_upper` and `string_lower` (outside ASCII the runner asks the host's tables, so
+the rows show wine's and glibc's), `string_byte_at` (reads memory before or after the string), `ansi_char` and `base64_decode` (results that are not
+UTF-8), `filename_path`, `filename_dir` and `filename_drive` (part of the results depends on the save directory), `rectangle_in_triangle`
+and `base64_encode` (not fitted or not written yet), `lin_to_db` (20 times the correctly rounded logarithm, which no IR primitive promises: `Math.log10` differs in the last bit for 44 of 217 values), `string_copy` on 466 and 1757, `filename_ext` on 1763,
+`string_pos_ext` and `string_last_pos_ext` on 2022, and `string_format`, `sin`, `cos`, `tan`, `dsin`, `dcos` and `dtan` on 2022.1. A runner that was not run
+has none of the bodies.
+
 ## What this settles or contradicts in TODO.md and the translation
 
 The frontend's translation of these operators follows these results since the commits after this
@@ -598,5 +735,6 @@ GM_PROBE_DISPLAY=:77 GM_PROBE_WORK=/tmp/gm-probes GM_PROBE_LINUX_RUNNER_DIR=/tmp
 ```
 
 Without `GM_PROBE_DISPLAY` the ignored tests print `SKIPPED` and pass. The disputed cases take
-about 20 minutes per Windows runner (`runner_value_cases` about 2, `runner_instance_cases` a few seconds) and about an hour for the Linux runner (each runtime error
-costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.
+about 20 minutes per Windows runner (`runner_value_cases` about 2, `runner_instance_cases` a few seconds, `runner_array_cases` 95 for all eight with `GM_PROBE_PATIENCE=3` on a loaded machine) and about an hour for the Linux runner (each runtime error
+costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run, and `GM_PROBE_PATIENCE=3` triples every time limit for a loaded machine. The runners of installed games that are not corpora are found in
+`GM_PROBE_GAMES_DIR` (Steam's `steamapps/common`). `runner_function_cases` takes 4 to 6 minutes per runner. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.

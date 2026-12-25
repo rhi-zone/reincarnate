@@ -16,7 +16,7 @@ use crate::ir::TypeVarAllocator;
 /// Build a `pure_fids` set containing all core builtin FuncIds from a core module.
 fn core_pure_fids() -> std::collections::HashSet<crate::ir::func::FuncId> {
     let m = crate::ir::Module::new("__core__".to_string());
-    m.core_builtin_fids.clone()
+    m.primitive_fids()
 }
 
 #[test]
@@ -457,12 +457,7 @@ fn expr_contains_var(expr: &Expr, name: &str) -> bool {
                 || expr_contains_var(then_val, name)
                 || expr_contains_var(else_val, name)
         }
-        Expr::Call { args, .. } | Expr::SystemCall { args, .. } => {
-            args.iter().any(|a| expr_contains_var(a, name))
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_contains_var(receiver, name) || args.iter().any(|a| expr_contains_var(a, name))
-        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_contains_var(a, name)),
         Expr::Field { object, .. } => expr_contains_var(object, name),
         Expr::Index {
             collection, index, ..
@@ -1557,11 +1552,6 @@ fn expr_contains_var_ref(expr: &Expr, name: &str) -> bool {
             expr_contains_var_ref(callee, name)
                 || args.iter().any(|a| expr_contains_var_ref(a, name))
         }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_contains_var_ref(receiver, name)
-                || args.iter().any(|a| expr_contains_var_ref(a, name))
-        }
-        Expr::SystemCall { args, .. } => args.iter().any(|a| expr_contains_var_ref(a, name)),
         Expr::Field { object, .. } => expr_contains_var_ref(object, name),
         Expr::Index { collection, index } => {
             expr_contains_var_ref(collection, name) || expr_contains_var_ref(index, name)
@@ -1796,17 +1786,25 @@ fn parallel_copy_swap_uses_a_temporary() {
 }
 
 /// Lower a function of one block and give the lines of its body.
-fn lowered(params: Vec<Type>, build: impl FnOnce(&mut FunctionBuilder)) -> Vec<String> {
+/// It can call the external functions `f`, `g`, `h` and `keep`,
+/// and `build` is given the id of `c` to make closures of.
+fn lowered(params: Vec<Type>, build: impl FnOnce(&mut FunctionBuilder, FuncId)) -> Vec<String> {
     let sig = FunctionSig {
         params,
         ..Default::default()
     };
-    let mut fb = FunctionBuilder::new("f", sig, Visibility::Public, &TypeVarAllocator::new());
-    build(&mut fb);
+    let mut mb = ModuleBuilder::new("m");
+    for name in ["c", "f", "g", "h", "keep"] {
+        mb.register_runtime(name, FunctionSig::default()).unwrap();
+    }
+    let mut fb = FunctionBuilder::new("test", sig, Visibility::Public, &TypeVarAllocator::new());
+    fb.set_registry(mb.runtime_registry().clone());
+    let c = mb.runtime_registry()["c"];
+    build(&mut fb, c);
     fb.ret(None);
     let mut func = fb.build();
     let shape = structurize(&mut func).unwrap();
-    let config = LoweringConfig::with_core_module();
+    let config = LoweringConfig::default().with_module(&mb.build());
     let ast =
         lower_function_linear(&func, &func.name, &shape, &config, &DebugConfig::none()).unwrap();
     ast.body.iter().map(statement_text).collect()
@@ -1831,12 +1829,7 @@ fn expr_text(expr: &Expr) -> String {
     match expr {
         Expr::Var(name) => name.clone(),
         Expr::Field { object, field } => format!("{}.{field}", expr_text(object)),
-        Expr::SystemCall { method, args, .. } => format!("{method}({})", list(args)),
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-        } => format!("{}.{method}({})", expr_text(receiver), list(args)),
+        Expr::Call { func, args } => format!("{func}({})", list(args)),
         Expr::CallIndirect { callee, args } => format!("{}({})", expr_text(callee), list(args)),
         Expr::MakeClosure { func, captures } => format!("closure {func}[{}]", list(captures)),
         Expr::Cast { expr, .. } => format!("cast({})", expr_text(expr)),
@@ -1845,35 +1838,17 @@ fn expr_text(expr: &Expr) -> String {
     }
 }
 
-/// `receiver.method` is looked up before the arguments are evaluated, which
-/// raises if there may be no receiver.
-#[test]
-fn a_method_is_found_before_the_arguments_are_evaluated() {
-    let object = Type::Tuple(vec![]);
-    let body = |receiver: Type| {
-        lowered(vec![receiver], |fb| {
-            let arg = fb.system_call("s", "f", &[], Type::Bool);
-            let receiver = fb.param(0);
-            fb.call_method(receiver, "m", &[arg], Type::Void);
-        })
-    };
-    assert_eq!(body(object.clone()), ["v0.m(f())"]);
-    assert_eq!(
-        body(Type::Option(Box::new(object))),
-        ["v1 = f()", "v0.m(v1)"]
-    );
-}
-
 /// The first of two errors is the one that is raised.
 #[test]
 fn operations_that_may_raise_keep_their_order() {
     let object = Type::Tuple(vec![]);
     let body = |ty: Type| {
-        lowered(vec![ty.clone(), ty], |fb| {
+        lowered(vec![ty.clone(), ty], |fb, _| {
             let (a, b) = (fb.param(0), fb.param(1));
             let first = fb.get_field(a, "x", Type::Bool);
             let second = fb.get_field(b, "y", Type::Bool);
-            fb.system_call("s", "f", &[second, first], Type::Void);
+            fb.try_call_named("f", &[second, first], Type::Void)
+                .unwrap();
         })
     };
     assert_eq!(body(object.clone()), ["f(v1.y, v0.x)"]);
@@ -1887,11 +1862,11 @@ fn operations_that_may_raise_keep_their_order() {
 #[test]
 fn a_conversion_of_an_object_is_not_moved_past_a_call() {
     let body = |ty: Type| {
-        lowered(vec![ty], |fb| {
+        lowered(vec![ty], |fb, _| {
             let n = fb.param(0);
             let n = fb.coerce(n, Type::Float(64));
-            let called = fb.system_call("s", "f", &[], Type::Bool);
-            fb.system_call("s", "g", &[called, n], Type::Void);
+            let called = fb.try_call_named("f", &[], Type::Bool).unwrap();
+            fb.try_call_named("g", &[called, n], Type::Void).unwrap();
         })
     };
     assert_eq!(body(Type::Bool), ["g(f(), cast(v0))"]);
@@ -1902,19 +1877,19 @@ fn a_conversion_of_an_object_is_not_moved_past_a_call() {
 #[test]
 fn a_captured_cell_is_read_before_a_call() {
     let body = |captured: bool| {
-        lowered(vec![Type::Bool], |fb| {
+        lowered(vec![Type::Bool], |fb, c| {
             let init = fb.param(0);
             let cell = fb.alloc(Type::Bool);
             fb.name_value(cell, "cell".into());
             fb.store(cell, init);
             if captured {
-                let closure = fb.make_closure("c", &[cell], Type::Value);
-                fb.system_call("s", "keep", &[closure], Type::Void);
+                let closure = fb.make_closure(c, &[cell], Type::Value);
+                fb.try_call_named("keep", &[closure], Type::Void).unwrap();
             }
             let read = fb.load(cell, Type::Bool);
-            let called = fb.system_call("s", "f", &[], Type::Bool);
-            fb.system_call("s", "g", &[called, read], Type::Void);
-            let value = fb.system_call("s", "h", &[], Type::Bool);
+            let called = fb.try_call_named("f", &[], Type::Bool).unwrap();
+            fb.try_call_named("g", &[called, read], Type::Void).unwrap();
+            let value = fb.try_call_named("h", &[], Type::Bool).unwrap();
             fb.store(cell, value);
         })
     };

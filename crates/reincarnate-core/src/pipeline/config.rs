@@ -185,34 +185,14 @@ pub struct LoweringConfig {
     /// Hoist loop conditions into `while (cond)` instead of
     /// `while (true) { if (!cond) break; ... }`.
     pub while_condition_hoisting: bool,
-    /// Rewrite `SystemCall(system, method, args)` to `MethodCall(receiver, method, args)`
-    /// when `system` matches.  Used to lower engine-specific output-node calls to regular
-    /// method calls before optimization passes run.
-    ///
-    /// Stored as `Some((system_name, receiver_var_name))`.
-    /// Twine sets this to `Some(("Harlowe.H", "h"))`; all other engines leave it `None`.
-    pub output_node_system: Option<(String, String)>,
-    /// Maps function call names to their `(system, method)` pair.
-    ///
-    /// When `Op::Call { func: name }` is emitted and this map contains `name`,
-    /// the linear emitter lowers it to `Expr::SystemCall { system, method, args }`
-    /// instead of a plain `Expr::Call`.  This allows all existing engine-specific
-    /// backend rewrite passes to handle these calls unchanged.
-    ///
-    /// Default: empty (no intrinsic calls). Reserved for Flash/Twine frontends
-    /// that emit `Op::Call` for engine syscalls.
-    pub intrinsic_calls: std::collections::HashMap<String, (String, String)>,
-
-    /// Set of FuncIds that are pure (no side effects) — used by the linear
-    /// resolver to mark pure calls as deferrable.  Populated by the backend
-    /// from `Module::core_builtin_fids`.
-    /// Default: empty (no calls deferred).
+    /// The functions that declare core primitives, whose calls have no side
+    /// effects.  Populated by the backend from `Module::primitive_fids`.
+    /// Default: empty (every call may do anything).
     pub pure_fids: std::collections::HashSet<crate::ir::func::FuncId>,
 
     /// Map from FuncId to its canonical registry name — used by the linear
-    /// emitter to look up call target names for builtin dispatch and
-    /// intrinsic_calls lookups.  Populated by the backend from
-    /// `runtime_registry`.  Default: empty.
+    /// emitter to look up call target names for builtin dispatch.  Populated
+    /// by the backend from `runtime_registry`.  Default: empty.
     pub func_names: std::collections::HashMap<crate::ir::func::FuncId, String>,
 }
 
@@ -230,8 +210,6 @@ impl LoweringConfig {
             minmax: false,
             logical_operators: true,
             while_condition_hoisting: true,
-            output_node_system: None,
-            intrinsic_calls: std::collections::HashMap::new(),
             pure_fids: std::collections::HashSet::new(),
             func_names: std::collections::HashMap::new(),
         }
@@ -243,8 +221,6 @@ impl LoweringConfig {
             minmax: true,
             logical_operators: true,
             while_condition_hoisting: true,
-            output_node_system: None,
-            intrinsic_calls: std::collections::HashMap::new(),
             pure_fids: std::collections::HashSet::new(),
             func_names: std::collections::HashMap::new(),
         }
@@ -261,7 +237,7 @@ impl LoweringConfig {
             .iter()
             .map(|(fid, func)| (fid, func.name.clone()))
             .collect();
-        self.pure_fids = module.core_builtin_fids.clone();
+        self.pure_fids = module.primitive_fids();
         self
     }
 

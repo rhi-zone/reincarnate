@@ -26,8 +26,7 @@ pub use cleanup::{
     invert_empty_then, remove_empty_ifs,
 };
 pub use control_flow::{
-    lower_output_nodes, rewrite_loop_to_while, rewrite_minmax, rewrite_ternary,
-    simplify_ternary_to_logical,
+    rewrite_loop_to_while, rewrite_minmax, rewrite_ternary, simplify_ternary_to_logical,
 };
 pub use variables::{
     fold_single_use_consts, forward_substitute, merge_decl_init, narrow_var_scope,
@@ -190,16 +189,6 @@ pub(crate) fn count_var_reads_in_expr(expr: &Expr, name: &str) -> usize {
         }
         Expr::CallIndirect { callee, args } => {
             count_var_reads_in_expr(callee, name)
-                + args
-                    .iter()
-                    .map(|a| count_var_reads_in_expr(a, name))
-                    .sum::<usize>()
-        }
-        Expr::SystemCall { args, .. } => {
-            args.iter().map(|a| count_var_reads_in_expr(a, name)).sum()
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            count_var_reads_in_expr(receiver, name)
                 + args
                     .iter()
                     .map(|a| count_var_reads_in_expr(a, name))
@@ -423,15 +412,6 @@ pub(crate) fn substitute_var_in_expr(
                     .iter_mut()
                     .any(|a| substitute_var_in_expr(a, name, replacement))
         }
-        Expr::SystemCall { args, .. } => args
-            .iter_mut()
-            .any(|a| substitute_var_in_expr(a, name, replacement)),
-        Expr::MethodCall { receiver, args, .. } => {
-            substitute_var_in_expr(receiver, name, replacement)
-                || args
-                    .iter_mut()
-                    .any(|a| substitute_var_in_expr(a, name, replacement))
-        }
         Expr::Ternary {
             cond,
             then_val,
@@ -645,10 +625,6 @@ pub(crate) fn expr_references_var(expr: &Expr, name: &str) -> bool {
         Expr::CallIndirect { callee, args } => {
             expr_references_var(callee, name) || args.iter().any(|a| expr_references_var(a, name))
         }
-        Expr::SystemCall { args, .. } => args.iter().any(|a| expr_references_var(a, name)),
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_references_var(receiver, name) || args.iter().any(|a| expr_references_var(a, name))
-        }
         Expr::Ternary {
             cond,
             then_val,
@@ -786,17 +762,6 @@ fn accumulate_reads_expr(expr: &Expr, counts: &mut HashMap<String, usize>) {
         }
         Expr::CallIndirect { callee, args } => {
             accumulate_reads_expr(callee, counts);
-            for a in args {
-                accumulate_reads_expr(a, counts);
-            }
-        }
-        Expr::SystemCall { args, .. } => {
-            for a in args {
-                accumulate_reads_expr(a, counts);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            accumulate_reads_expr(receiver, counts);
             for a in args {
                 accumulate_reads_expr(a, counts);
             }
@@ -979,21 +944,12 @@ pub(crate) fn count_unconditional_reads_in_expr(expr: &Expr, name: &str) -> usiz
             count_unconditional_reads_in_expr(collection, name)
                 + count_unconditional_reads_in_expr(index, name)
         }
-        Expr::Call { args, .. }
-        | Expr::CoroutineCreate { args, .. }
-        | Expr::SystemCall { args, .. } => args
+        Expr::Call { args, .. } | Expr::CoroutineCreate { args, .. } => args
             .iter()
             .map(|a| count_unconditional_reads_in_expr(a, name))
             .sum(),
         Expr::CallIndirect { callee, args } => {
             count_unconditional_reads_in_expr(callee, name)
-                + args
-                    .iter()
-                    .map(|a| count_unconditional_reads_in_expr(a, name))
-                    .sum::<usize>()
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            count_unconditional_reads_in_expr(receiver, name)
                 + args
                     .iter()
                     .map(|a| count_unconditional_reads_in_expr(a, name))
@@ -1156,17 +1112,6 @@ fn collect_names_in_expr(expr: &Expr, names: &mut HashSet<String>) {
         }
         Expr::CallIndirect { callee, args } => {
             collect_names_in_expr(callee, names);
-            for a in args {
-                collect_names_in_expr(a, names);
-            }
-        }
-        Expr::SystemCall { args, .. } => {
-            for a in args {
-                collect_names_in_expr(a, names);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            collect_names_in_expr(receiver, names);
             for a in args {
                 collect_names_in_expr(a, names);
             }

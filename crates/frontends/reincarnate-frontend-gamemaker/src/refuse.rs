@@ -7,7 +7,7 @@
 //! - an IR body attached by `register_runtime_bodies` (`InlineHint::Always`);
 //! - the runtime library, signalled in the IR by `_rt: GameRuntime` as
 //!   parameter 0 (injected for every function in `STATEFUL_RUNTIME_FUNS`);
-//! - a core arithmetic builtin (`Module::core_builtin_fids`);
+//! - a core arithmetic builtin (`Module::primitive`);
 //! - a function this frontend itself declared as lowered by the backend
 //!   (backend primitives, syscall intrinsics, `@@NewGMLObject@@`).
 //!
@@ -39,9 +39,9 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 
     let is_implemented = |fid: FuncId| -> bool {
         let f = &module.functions[fid];
-        f.inline_hint.has_body()
+        f.has_body()
             || declared.contains(&fid)
-            || module.core_builtin_fids.contains(&fid)
+            || module.primitive(fid).is_some()
             || (rt_ty.is_some() && f.sig.params.first() == rt_ty.as_ref())
     };
 
@@ -64,7 +64,7 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
             if !runtime_fids.contains(func) {
                 continue;
             }
-            if module.functions[*func].inline_hint.has_body() {
+            if module.functions[*func].has_body() {
                 work.push(*func);
             } else if !is_implemented(*func) {
                 // Name every spelling the program may have used (aliases share a FuncId).
@@ -104,8 +104,11 @@ pub(crate) fn refuse_unimplemented_runtime_calls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::translate::runner::{Platform, Target};
+    use datawin::{BytecodeVersion, RuntimeVersion};
     use reincarnate_core::ir::builder::{FunctionBuilder, ModuleBuilder};
     use reincarnate_core::ir::func::Visibility;
+    use reincarnate_core::ir::inst::Terminator;
     use reincarnate_core::ir::ty::FunctionSig;
 
     fn src() -> &'static Path {
@@ -221,8 +224,25 @@ pub(crate) mod tests {
         assert!(err.contains("gone (called from with_body)"), "{err}");
     }
 
+    /// Bytecode 14 was not run, so no body that depends on the runner is attached.
+    const UNKNOWN_RUNNER: Target = Target {
+        bytecode: BytecodeVersion(14),
+        platform: None,
+        runtime: Some(RuntimeVersion::new(1, 0, 0, 0)),
+    };
+
+    const MEASURED_RUNNER: Target = Target {
+        bytecode: BytecodeVersion(17),
+        platform: Some(Platform::Windows),
+        runtime: Some(RuntimeVersion::new(2024, 13, 1, 242)),
+    };
+
     /// Build the module the way `extract` does, minus the data.win-derived parts.
     pub(crate) fn gml_module() -> (Module, HashSet<FuncId>) {
+        gml_module_for(MEASURED_RUNNER)
+    }
+
+    pub(crate) fn gml_module_for(target: Target) -> (Module, HashSet<FuncId>) {
         let mut mb = ModuleBuilder::new("t");
         let rt_type_id = mb.intern_type("GameRuntime");
         let rt_ty = Type::Instance(rt_type_id, vec![]);
@@ -236,7 +256,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut module = mb.build();
         declared.extend(crate::register_gml_backend_primitives(&mut module).unwrap());
-        crate::runtime_bodies::register_runtime_bodies(&mut module).unwrap();
+        crate::runtime_bodies::register_runtime_bodies(&mut module, target).unwrap();
         (module, declared)
     }
 
@@ -257,32 +277,116 @@ pub(crate) mod tests {
         module
     }
 
+    fn assert_refused(target: Target, name: &str) {
+        let (module, declared) = gml_module_for(target);
+        let module = call_in_user_function(module, name);
+        let err = refuse_unimplemented_runtime_calls(&module, &declared, src())
+            .expect_err(name)
+            .to_string();
+        assert!(
+            err.contains(name) && err.contains("(called from user)"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn deleted_gml_function_bodies_are_refused() {
-        for name in [
-            "round",
-            "string_pos",
-            "is_struct",
-            "merge_color",
-            "color_get_value",
-            "color_get_saturation",
-            "color_get_hue",
-            "is_numeric",
-            "string_byte_at",
-            "string_length",
-            "chr",
-            "ord",
-        ] {
-            let (module, declared) = gml_module();
-            let module = call_in_user_function(module, name);
-            let err = refuse_unimplemented_runtime_calls(&module, &declared, src())
-                .expect_err(name)
-                .to_string();
-            assert!(
-                err.contains(name) && err.contains("(called from user)"),
-                "{err}"
-            );
+        for name in ["is_struct", "is_numeric", "string_byte_at"] {
+            assert_refused(UNKNOWN_RUNNER, name);
         }
+    }
+
+    /// A function whose behavior depends on the runner has a body for the runners
+    /// that were run and is refused for any other.
+    #[test]
+    fn a_function_of_the_runner_is_refused_when_the_runner_is_not_known() {
+        let linux_15 = |build| Target {
+            bytecode: BytecodeVersion(15),
+            platform: Some(Platform::Linux),
+            runtime: Some(RuntimeVersion::new(1, 0, 0, build)),
+        };
+        for name in ["round", "string_pos", "merge_color", "chr"] {
+            assert_refused(UNKNOWN_RUNNER, name);
+            assert_refused(
+                Target {
+                    platform: None,
+                    ..linux_15(1763)
+                },
+                name,
+            );
+            let (module, declared) = gml_module_for(linux_15(1763));
+            let module = call_in_user_function(module, name);
+            refuse_unimplemented_runtime_calls(&module, &declared, src()).expect(name);
+        }
+        // The Linux builds that were run differ in it.
+        assert_refused(linux_15(1700), "round");
+        // The runner appends a NUL.
+        assert_refused(linux_15(1757), "string_copy");
+        // Bytecode 17 data says at most the lowest version it can be.
+        let windows_17 = |runtime| Target {
+            bytecode: BytecodeVersion(17),
+            platform: Some(Platform::Windows),
+            runtime,
+        };
+        for unmeasured in [
+            None,
+            Some(RuntimeVersion::new(2024, 11, 0, 0)),
+            Some(RuntimeVersion::new(2024, 8, 1, 218)),
+        ] {
+            for name in ["round", "abs", "string_delete", "point_direction"] {
+                assert_refused(windows_17(unmeasured), name);
+            }
+        }
+        for runtime in crate::translate::runner::WINDOWS_17_RUNTIMES {
+            let (module, declared) = gml_module_for(windows_17(Some(runtime.1)));
+            let module = call_in_user_function(module, "string_delete");
+            refuse_unimplemented_runtime_calls(&module, &declared, src()).unwrap();
+        }
+    }
+
+    /// An inlined body never meets the type checker as a function, so a body of other types than the
+    /// declared ones is not seen there. The ones that disagree take a `Value`, an optional argument or
+    /// return a matrix (TODO.md).
+    #[test]
+    fn bodies_have_the_declared_types() {
+        let (module, _) = gml_module();
+        let mut disagree: Vec<&str> = Vec::new();
+        for func in module.functions.values() {
+            if !func.has_body() {
+                continue;
+            }
+            let params: Vec<_> = func.blocks[func.entry]
+                .params
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect();
+            let returned = func
+                .blocks
+                .values()
+                .filter_map(|block| match &block.terminator {
+                    Terminator::Return(value) => Some(value),
+                    _ => None,
+                })
+                .all(|value| {
+                    let ty = value.map_or(Type::Void, |v| func.value_types[v].clone());
+                    ty == func.sig.return_ty
+                });
+            if params != func.sig.params || !returned {
+                disagree.push(&func.name);
+            }
+        }
+        disagree.sort_unstable();
+        assert_eq!(
+            disagree,
+            [
+                "array_contains",
+                "array_get_index",
+                "array_insert",
+                "is_infinity",
+                "is_nan",
+                "matrix_build"
+            ]
+        );
     }
 
     #[test]

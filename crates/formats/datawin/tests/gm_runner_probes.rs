@@ -25,10 +25,14 @@
 //! - `GM_PROBE_WORK`: a work directory (default: `gm-probes` under the system temp directory).
 //! - `GM_PROBE_LINUX_RUNNERS_DIR`: a directory with one subdirectory per Linux runner id, each
 //!   made by `scripts/prepare-gm-linux-runner.sh`.
+//! - `GM_PROBE_GAMES_DIR`: a directory of installed games (Steam's `steamapps/common`), for the
+//!   runners of games that are not corpora.
 //! - `GM_PROBE_NO_TRACE`: do not repeat a case that stopped the runner under a trace to read its
 //!   dialog (the text is then not recorded).
 //! - `GM_PROBE_RUNNERS`: a comma-separated list of runner ids to use (default: all present).
 //! - `GM_PROBE_CASES`: only the disputed cases whose id contains this text.
+//! - `GM_PROBE_PATIENCE`: a whole number that multiplies every time limit, for a loaded machine
+//!   (default 1).
 //! - `GM_PROBE_PART=k/n`, `GM_PROBE_PREFIXES_ONLY`, `GM_PROBE_BOOLS_ONLY`: parts of `runner_non_ascii_cases`.
 //!
 //! `cargo test -p datawin --test gm_runner_probes -- --include-ignored --nocapture`
@@ -39,6 +43,8 @@
 mod common;
 #[path = "common/gm_array_probe.rs"]
 mod gm_array_probe;
+#[path = "common/gm_function_probe.rs"]
+mod gm_function_probe;
 #[path = "common/gm_probe.rs"]
 mod gm_probe;
 #[path = "common/gm_value_probe.rs"]
@@ -60,10 +66,20 @@ enum Host {
     Linux,
 }
 
+/// Where a Windows runner's executable is.
+enum Game {
+    /// Beside the data file of this corpus (manifest directory name).
+    Corpus(&'static str),
+    /// In this directory of `GM_PROBE_GAMES_DIR`: an installed game that is not a corpus.
+    Installed(&'static str),
+    /// Nowhere: a Linux runner is taken from `GM_PROBE_LINUX_RUNNERS_DIR`.
+    Prepared,
+}
+
 struct Runner {
     id: &'static str,
-    /// The corpus (manifest directory name) whose game directory holds the executable.
-    corpus: &'static str,
+    /// The game directory that holds the executable.
+    game: Game,
     exe: &'static str,
     /// Files beside the executable that it needs.
     extra: &'static [&'static str],
@@ -71,10 +87,14 @@ struct Runner {
     version: fn() -> FormatVersion,
 }
 
+/// The runners, one for each runtime an installed game with VM code ships. The executable of a
+/// bytecode 17 game does not print its version, but the link time in its PE header is that of one
+/// release: `docs/gamemaker-runner-probes.md` has the table. Games with the same link time have the
+/// same code sections, so one of them stands for all.
 const RUNNERS: &[Runner] = &[
     Runner {
         id: "bc15-1.0.0.1255",
-        corpus: "10secninjax",
+        game: Game::Corpus("10secninjax"),
         exe: "10SNX.exe",
         extra: &["D3DX9_43.dll"],
         host: Host::Wine,
@@ -82,7 +102,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc16-1.0.0.1539",
-        corpus: "undertale",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -90,7 +110,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc15-linux-1.0.0.1757",
-        corpus: "va11halla",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -98,7 +118,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc15-linux-1.0.0.1763",
-        corpus: "",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -106,7 +126,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2023.8",
-        corpus: "schism",
+        game: Game::Corpus("schism"),
         exe: "Schism Experimental.exe",
         extra: &[],
         host: Host::Wine,
@@ -114,7 +134,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.4",
-        corpus: "justhitthebutton",
+        game: Game::Corpus("justhitthebutton"),
         exe: "Just Hit The Button.exe",
         extra: &[],
         host: Host::Wine,
@@ -122,7 +142,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.11",
-        corpus: "maxmanos",
+        game: Game::Corpus("maxmanos"),
         exe: "Max Manos.exe",
         extra: &[],
         host: Host::Wine,
@@ -130,11 +150,51 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.13",
-        corpus: "maxmanos2",
+        game: Game::Corpus("maxmanos2"),
         exe: "Max Manos 2.exe",
         extra: &[],
         host: Host::Wine,
         version: || version(17, 2024, 13, 0, 0),
+    },
+    Runner {
+        id: "bc15-1.0.0.466",
+        game: Game::Corpus("bounty"),
+        exe: "Bounty.exe",
+        extra: &["D3DX9_43.dll"],
+        host: Host::Wine,
+        version: || version(15, 1, 0, 0, 466),
+    },
+    Runner {
+        id: "bc17-2022.1",
+        game: Game::Installed("Underworld Idle"),
+        exe: "imp_inf.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2022, 1, 0, 0),
+    },
+    Runner {
+        id: "bc17-2022.11",
+        game: Game::Installed("Will You Snail"),
+        exe: "Will You Snail.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2022, 11, 0, 0),
+    },
+    Runner {
+        id: "bc17-2024.4.0",
+        game: Game::Installed("Finn Dorsets Institute For Livestock Replication"),
+        exe: "finndorsets.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2024, 4, 0, 0),
+    },
+    Runner {
+        id: "bc17-2024.14",
+        game: Game::Installed("Pachinko Farm"),
+        exe: "Pachinko Farm.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2024, 14, 0, 0),
     },
 ];
 
@@ -174,7 +234,9 @@ fn scoped(program: &str) -> (Command, String) {
             "-p",
             "TasksMax=2000",
         ])
-        .args(["--", "timeout", "-s", "KILL", "300", program]);
+        .args(["--", "timeout", "-s", "KILL"])
+        .arg((300 * patience()).to_string())
+        .arg(program);
     (c, unit)
 }
 
@@ -192,6 +254,8 @@ fn kill_scope(unit: &str) {
 fn ensure_prefix() {
     let prefix = work_dir().join("prefix");
     if !prefix.join("system.reg").exists() {
+        // wine does not create the parent of its prefix.
+        std::fs::create_dir_all(&prefix).unwrap();
         let (mut cmd, unit) = scoped("wine");
         let mut child = cmd
             .arg("wineboot")
@@ -287,11 +351,19 @@ fn stage_runners(test: &str) -> Vec<Staged> {
                 out.push(Staged { runner: r, dir });
             }
             Host::Wine => {
-                let Some(c) = corpora.iter().find(|c| c.name == r.corpus) else {
-                    eprintln!("SKIPPED {test}: runner {} (no corpus {})", r.id, r.corpus);
+                let game_dir = match r.game {
+                    Game::Corpus(name) => corpora
+                        .iter()
+                        .find(|c| c.name == name)
+                        .and_then(|c| c.path.parent().map(Path::to_path_buf)),
+                    Game::Installed(name) => std::env::var_os("GM_PROBE_GAMES_DIR")
+                        .map(|games| PathBuf::from(games).join(name)),
+                    Game::Prepared => None,
+                };
+                let Some(game_dir) = game_dir else {
+                    eprintln!("SKIPPED {test}: runner {} (no game directory)", r.id);
                     continue;
                 };
-                let game_dir = c.path.parent().expect("a data file has a directory");
                 let exe = game_dir.join(r.exe);
                 if !exe.exists() {
                     eprintln!(
@@ -335,11 +407,19 @@ const IDLE: Duration = Duration::from_secs(4);
 const START_LIMIT: Duration = Duration::from_secs(25);
 const TOTAL_LIMIT: Duration = Duration::from_secs(240);
 
+/// The factor on every limit (`GM_PROBE_PATIENCE`, default 1).
+fn patience() -> u32 {
+    std::env::var("GM_PROBE_PATIENCE").map_or(1, |p| {
+        p.parse().expect("GM_PROBE_PATIENCE is a whole number")
+    })
+}
+
 fn wait_idle(
     child: &mut std::process::Child,
     unit: &str,
     out_path: &Path,
 ) -> (Option<i32>, Option<&'static str>) {
+    let patience = patience();
     let start = Instant::now();
     let mut last_len = 0;
     let mut last_growth = Instant::now();
@@ -355,12 +435,12 @@ fn wait_idle(
         let started = std::fs::read(out_path)
             .map(|b| b.windows(2).any(|w| w == b"[["))
             .unwrap_or(false);
-        let reason = if start.elapsed() > TOTAL_LIMIT {
+        let reason = if start.elapsed() > TOTAL_LIMIT * patience {
             Some("no exit in the total time limit")
-        } else if started && last_growth.elapsed() > IDLE {
-            Some("no output for 4 s after the first marker")
-        } else if !started && last_growth.elapsed() > START_LIMIT {
-            Some("no output at all for 25 s")
+        } else if started && last_growth.elapsed() > IDLE * patience {
+            Some("no further output after the first marker")
+        } else if !started && last_growth.elapsed() > START_LIMIT * patience {
+            Some("no output at all")
         } else {
             None
         };
@@ -646,31 +726,36 @@ fn describe_stop(s: &Staged, case: &Case, printed: &str, run: &Run) -> String {
     parts.join("; ")
 }
 
+/// The most cases put in one data file: a case that stops the runner costs building the file of
+/// the cases after it.
+const BATCH: usize = 1000;
+
 /// Run `cases` on the runner: in one process while it keeps going, and after a case that
-/// stops the runner (a runtime error ends the game), in a new process from the next case.
+/// stops the runner (a runtime error ends the game) or a full [`BATCH`], in a new process from
+/// the next case.
 fn run_cases(s: &Staged, cases: &[Case]) -> Vec<(Case, Outcome)> {
     let v = (s.runner.version)();
     let mut done = Vec::new();
     let mut rest: Vec<Case> = cases.to_vec();
     while !rest.is_empty() {
-        let bytes = build(v, &rest);
+        let batch = &rest[..rest.len().min(BATCH)];
+        let bytes = build(v, batch);
         let run = run_once(s, &bytes, false);
-        let ids: Vec<String> = rest.iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<String> = batch.iter().map(|c| c.id.clone()).collect();
         let mut outcomes = parse(&ids, &run.stdout);
         let finished = outcomes.len();
         let stopped_at = outcomes.last().is_some_and(|o| o.stopped.is_some());
         if stopped_at {
             let o = outcomes.last_mut().unwrap();
             let printed = o.stopped.take().unwrap_or_default();
+            eprintln!("{}: stopped at {}", s.runner.id, ids[finished - 1]);
             o.stopped = Some(describe_stop(s, &rest[finished - 1], &printed, &run));
         }
         for (c, o) in rest.iter().zip(outcomes) {
             done.push((c.clone(), o));
         }
-        if stopped_at {
+        if stopped_at || finished == ids.len() {
             rest.drain(..finished);
-        } else if finished == rest.len() {
-            break;
         } else {
             // Stopped before the next begin marker: nothing was printed for it.
             let c = rest[finished].clone();
@@ -710,7 +795,7 @@ fn hello() -> Vec<Case> {
         what: "push.d 42.0, printed".into(),
         code: vec![I::PushD(42.0)],
         result: DataType::Double,
-        readback_g: false,
+        readback: Readback::None,
     }]
 }
 
@@ -725,6 +810,7 @@ fn probes_build() {
         build(v, &non_ascii_cases(Profile::Reduced));
         build(v, &non_ascii_cases(Profile::Prefixes));
         build(v, &non_ascii_cases(Profile::Bools));
+        build(v, &gm_function_probe::cases());
         build(v, &gm_value_probe::cases());
         build(v, &gm_value_probe::instance_cases(v));
         build(v, &gm_array_probe::cases(v));
@@ -797,7 +883,7 @@ fn runner_push_operand_size() {
                 ),
                 code: Vec::new(),
                 result: ty,
-                readback_g: false,
+                readback: Readback::None,
             };
             let mut outcome = parse(std::slice::from_ref(&name), &run.stdout)
                 .pop()
@@ -862,7 +948,7 @@ fn runner_needed_chunks() {
                 what: format!("hello probe without the {name} chunk"),
                 code: Vec::new(),
                 result: DataType::Double,
-                readback_g: false,
+                readback: Readback::None,
             };
             let outcome = Outcome {
                 lines: vec![if ok {
@@ -929,6 +1015,58 @@ fn runner_non_ascii_cases() {
         let rows = run_cases(&s, &cases);
         assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
         record("nonascii", &s, &rows);
+    }
+}
+
+/// Which of `names` the runner has no built-in function for: its executable does not hold the
+/// name as a C string or as the end of one (a linker may store a string as the tail of a longer
+/// one, so a name that is found can still be missing: its call then stops the runner).
+fn missing_functions(s: &Staged, names: &[&'static str]) -> Vec<&'static str> {
+    let file = match s.runner.host {
+        Host::Wine => "runner.exe",
+        Host::Linux => "runner",
+    };
+    let exe = std::fs::read(s.dir.join(file)).unwrap();
+    let mut missing = names.to_vec();
+    for c_string in exe.split(|b| *b == 0) {
+        missing.retain(|name| !c_string.ends_with(name.as_bytes()));
+    }
+    missing
+}
+
+/// Calls of built-in functions whose arguments and result are numbers and strings
+/// (`gm_function_probe::cases`). `GM_PROBE_CASES` takes a list separated by commas here, each the
+/// beginning of a case id after `fn.`.
+#[test]
+#[ignore = "requires local game files, wine and an X display; see the module comment"]
+fn runner_function_cases() {
+    let only: Option<Vec<String>> = std::env::var("GM_PROBE_CASES")
+        .ok()
+        .map(|f| f.split(',').map(|n| format!("fn.{n}")).collect());
+    let wanted: Vec<Case> = gm_function_probe::cases()
+        .into_iter()
+        .filter(|c| {
+            only.as_ref()
+                .is_none_or(|o| o.iter().any(|f| c.id.starts_with(f.as_str())))
+        })
+        .collect();
+    for s in stage_runners("runner_function_cases") {
+        let absent = missing_functions(&s, &gm_function_probe::names(&wanted));
+        for name in &absent {
+            eprintln!("{}: no function {name}", s.runner.id);
+        }
+        let cases: Vec<Case> = hello()
+            .into_iter()
+            .chain(
+                wanted
+                    .iter()
+                    .filter(|c| !absent.contains(&gm_function_probe::name_of(c)))
+                    .cloned(),
+            )
+            .collect();
+        let rows = run_cases(&s, &cases);
+        assert_eq!(rows.len(), cases.len(), "{}", s.runner.id);
+        record("functions", &s, &rows);
     }
 }
 

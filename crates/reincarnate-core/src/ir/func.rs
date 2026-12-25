@@ -8,31 +8,40 @@ use crate::entity::PrimaryMap;
 use super::block::{Block, BlockId};
 use super::coroutine::CoroutineInfo;
 use super::inst::{Inst, InstId, Op};
+use super::primitive::Primitive;
 use super::ty::{FunctionSig, Type};
 use super::value::ValueId;
 
 /// Inlining hint for a function.
 ///
-/// Set to `Always` on runtime stubs that have IR bodies attached, so the
+/// Set to `Always` on runtime functions that have IR bodies attached, so the
 /// inliner can substitute the body at every call site.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum InlineHint {
     /// Always inline this function at every call site.
     Always,
-    /// An IR body is attached and the function is emitted once as a shared
-    /// runtime function that its callers call; it is never inlined.
+    /// The function is emitted once as a shared runtime function that its
+    /// callers call; it is never inlined.
     Never,
     /// Use the default inlining heuristic (do not inline).
     #[default]
     Default,
 }
 
-impl InlineHint {
-    /// Whether a runtime function with this hint has an IR body attached
-    /// (`Always` or `Never`), as opposed to being a bodiless stub.
-    pub fn has_body(&self) -> bool {
-        !matches!(self, InlineHint::Default)
-    }
+/// How a function is implemented.
+///
+/// A function that is not a `Body` is a declaration: its blocks are empty and
+/// only its signature means anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Implementation {
+    /// By its IR blocks, which every backend compiles.
+    #[default]
+    Body,
+    /// By the backend, as one of the closed list of [`Primitive`]s.
+    Primitive(Primitive),
+    /// By the runtime the backend links against. A backend that has none for
+    /// it refuses a program that calls it, naming the function.
+    External,
 }
 
 define_entity!(FuncId);
@@ -114,6 +123,9 @@ pub struct Function {
     /// `sig.params`. Use [`FunctionBuilder::capture_param`] to access them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capture_params: Vec<CaptureParam>,
+    /// How the function is implemented.
+    #[serde(default)]
+    pub implementation: Implementation,
     /// Inlining hint — whether the inliner should substitute this function's
     /// body at call sites.
     ///
@@ -126,6 +138,12 @@ pub struct Function {
 }
 
 impl Function {
+    /// Whether the function has IR blocks to compile, as opposed to being a
+    /// declaration of a primitive or an external function.
+    pub fn has_body(&self) -> bool {
+        self.implementation == Implementation::Body
+    }
+
     /// Remove dead instructions from the arena.
     ///
     /// After transforms like Mem2Reg and DCE, instructions removed from blocks

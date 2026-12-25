@@ -2,7 +2,7 @@
 // Class grouping, class emission, and function emission
 // ---------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use reincarnate_core::error::CoreError;
@@ -10,14 +10,34 @@ use reincarnate_core::ir::{
     structurize, ClassDef, Constant, FieldDef, FuncId, Function, MethodKind, Module, Type,
 };
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
-use reincarnate_core::project::RuntimeConfig;
+use reincarnate_core::project::{FunctionBinding, RuntimeConfig};
 
 use crate::js_ast::{JsExpr, JsFunction, JsStmt};
-use crate::types::{find_type_id, ts_type_with_names_and_module};
+use crate::types::ts_type_with_names_and_module;
 
 use super::rewrites;
 use super::scaffold::ClassMeta;
-use super::{lowering_config_for_engine, qualified_class_name, sanitize_ident, EngineKind};
+use super::{lowering_config_for_module, qualified_class_name, sanitize_ident};
+
+/// How the calls of a module's external functions are written.
+pub(super) struct CallNames {
+    /// Functions of the runtime object (see
+    /// [`crate::lower::collect_stateful_runtime_names`]).
+    stateful: BTreeSet<String>,
+    /// The runtime config's `function_bindings`.
+    bindings: BTreeMap<String, FunctionBinding>,
+}
+
+impl CallNames {
+    pub(super) fn new(module: &Module, runtime_config: Option<&RuntimeConfig>) -> Self {
+        Self {
+            stateful: crate::lower::collect_stateful_runtime_names(module),
+            bindings: runtime_config
+                .map(|c| c.function_bindings.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
 
 pub(crate) struct ClassGroup {
     pub(crate) class_def: ClassDef,
@@ -86,26 +106,19 @@ pub(super) fn emit_functions(
     module: &mut Module,
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
-    engine: EngineKind,
-    stateful_system_aliases: &BTreeMap<String, String>,
+    gamemaker: bool,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
     out: &mut String,
 ) -> Result<(), CoreError> {
-    let all_ids: Vec<_> = module.functions.keys().collect();
-    // Pre-build effective lowering config with GML intrinsic_calls populated from
-    // the module so that Op::Call with intrinsic functions is lowered to
-    // Expr::SystemCall by the linear emitter. This config is passed to all
-    // downstream emit functions so they don't need direct module access.
-    let effective_lowering = lowering_config_for_engine(lowering_config, engine, Some(module));
-    let effective_lowering_ref: &LoweringConfig = &effective_lowering;
-    let mut call_names = crate::lower::collect_call_names(module);
-    if !stateful_system_aliases.is_empty() {
-        call_names.given_runtime = all_ids
-            .iter()
-            .map(|&id| module.name_table.func_name(id).to_string())
-            .collect();
-    }
+    // A function without a body is implemented by the runtime or the target.
+    let functions = module.functions.iter();
+    let all_ids: Vec<_> = functions
+        .filter(|(_, func)| func.has_body())
+        .map(|(id, _)| id)
+        .collect();
+    let effective_lowering_ref = &lowering_config_for_module(lowering_config, module);
+    let call_names = CallNames::new(module, runtime_config);
     for id in all_ids {
         let func_name = module.name_table.func_name(id).to_string();
         emit_function(
@@ -114,10 +127,8 @@ pub(super) fn emit_functions(
             &module.types,
             mutable_global_names,
             effective_lowering_ref,
-            engine,
-            stateful_system_aliases,
+            gamemaker,
             &call_names,
-            runtime_config,
             debug,
             out,
         )?;
@@ -135,10 +146,8 @@ pub(super) fn emit_function(
     >,
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
-    engine: EngineKind,
-    stateful_system_aliases: &BTreeMap<String, String>,
-    call_names: &crate::lower::CallNames,
-    runtime_config: Option<&RuntimeConfig>,
+    gamemaker: bool,
+    call_names: &CallNames,
     debug: &DebugConfig,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -150,66 +159,20 @@ pub(super) fn emit_function(
 
     func.hoist_allocs();
     let shape = structurize::structurize(func)?;
-    let effective_config = lowering_config_for_engine(lowering_config, engine, None);
-    let ast = linear::lower_function_linear(func, func_name, &shape, &effective_config, debug)?;
+    let ast = linear::lower_function_linear(func, func_name, &shape, lowering_config, debug)?;
     let ctx = crate::lower::LowerCtx {
         self_param_name: None,
         stateful_names: call_names.stateful.clone(),
         rt_via_this: false,
-        given_runtime: call_names.given_runtime.clone(),
+        bindings: call_names.bindings.clone(),
     };
-    let js_func = crate::lower::lower_function(&ast, &ctx)?;
-    let mut js_func = match engine {
-        EngineKind::GameMaker => {
-            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, None)?
-        }
-        EngineKind::Flash => crate::rewrites::flash::rewrite_flash_function(js_func, false)
-            .map_err(|message| CoreError::UnsupportedLowering {
-                function: func_name.to_string(),
-                message,
-            })?,
-        EngineKind::Twine => crate::rewrites::twine::rewrite_twine_function(js_func)?,
-    };
-    crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
+    let mut js_func = crate::lower::lower_function(&ast, &ctx)?;
+    if gamemaker {
+        js_func = crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, None)?;
+    }
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
     crate::ast_passes::simplify_boolean_returns(&mut js_func.body);
     crate::ast_passes::hoist_else_after_terminal(&mut js_func.body);
-    // Build preamble for Twine stateful system aliases (unrelated to GML _rt.foo pattern).
-    if !stateful_system_aliases.is_empty() {
-        // Twine: alias stateful system modules from `_rt` properties.
-        let rt_type_name = runtime_config
-            .and_then(|c| c.runtime_type.as_ref())
-            .map(|t| t.name.as_str())
-            .ok_or_else(|| {
-                CoreError::Project(format!(
-                    "`{func_name}` uses stateful system modules but the runtime config declares no `runtime_type`"
-                ))
-            })?;
-        // Runtime types are pre-interned by intern_runtime_types() in write_flat/write_dir.
-        let rt_ty = find_type_id(module_types, rt_type_name)
-            .map(|id| Type::Instance(id, vec![]))
-            .ok_or_else(|| {
-                CoreError::Project(format!(
-                    "runtime type `{rt_type_name}` is not interned in the module's type arena"
-                ))
-            })?;
-        js_func.params.insert(0, ("_rt".into(), rt_ty));
-        js_func.param_defaults.insert(0, None);
-        // `const <alias> = _rt.<property>;`, one statement per alias.
-        let aliases: Vec<JsStmt> = stateful_system_aliases
-            .iter()
-            .map(|(ident, prop)| JsStmt::VarDecl {
-                name: ident.clone(),
-                ty: None,
-                init: Some(JsExpr::Field {
-                    object: Box::new(JsExpr::Var("_rt".to_string())),
-                    field: prop.clone(),
-                }),
-                mutable: false,
-            })
-            .collect();
-        js_func.body.splice(0..0, aliases);
-    }
     ensure_trailing_unreachable(func, &mut js_func);
     crate::ast_printer::print_function(&js_func, module_types, out)
 }
@@ -243,7 +206,8 @@ pub(super) fn emit_class(
     class_meta: &ClassMeta,
     mutable_global_names: &HashSet<String>,
     lowering_config: &LoweringConfig,
-    engine: EngineKind,
+    call_names: &CallNames,
+    gamemaker: bool,
     debug: &DebugConfig,
     out: &mut String,
     override_class_name: Option<&str>,
@@ -325,7 +289,7 @@ pub(super) fn emit_class(
             // but TypeScript's strictPropertyInitialization doesn't know that. Use `!`
             // (definite assignment assertion) to suppress TS2564 for AS3-compiled code.
             let _ = writeln!(out, "  {ov}{ident}!: {ts};");
-        } else if engine == EngineKind::GameMaker {
+        } else if gamemaker {
             // GML fields with no initializer are assigned in the create event, not at
             // construction time.
             // - Non-override: `declare x: T` tells TypeScript the field exists at runtime
@@ -388,13 +352,7 @@ pub(super) fn emit_class(
         .collect();
 
     let suppress_super = extends.is_empty();
-    // Pre-build effective lowering config with GML intrinsic_calls so that
-    // Op::Call with intrinsic functions is lowered to Expr::SystemCall.
-    let effective_lowering_for_class =
-        lowering_config_for_engine(lowering_config, engine, Some(module));
-    let effective_lowering_class_ref: &LoweringConfig = &effective_lowering_for_class;
-    // Collect stateful runtime function names so that lower_call emits method-call syntax.
-    let call_names = crate::lower::collect_call_names(module);
+    let effective_lowering_class_ref = &lowering_config_for_module(lowering_config, module);
 
     for (i, &fid) in sorted_methods.iter().enumerate() {
         if i > 0 {
@@ -409,9 +367,9 @@ pub(super) fn emit_class(
             suppress_super,
             &const_instance_fields,
             mutable_global_names,
-            &call_names,
+            call_names,
             effective_lowering_class_ref,
-            engine,
+            gamemaker,
             debug,
             out,
         )?;
@@ -487,9 +445,9 @@ fn emit_class_method(
     suppress_super: bool,
     const_instance_fields: &HashSet<String>,
     mutable_global_names: &HashSet<String>,
-    call_names: &crate::lower::CallNames,
+    call_names: &CallNames,
     lowering_config: &LoweringConfig,
-    engine: EngineKind,
+    gamemaker: bool,
     debug: &DebugConfig,
     out: &mut String,
 ) -> Result<(), CoreError> {
@@ -519,8 +477,7 @@ fn emit_class_method(
 
     func.hoist_allocs();
     let shape = structurize::structurize(func)?;
-    let effective_config = lowering_config_for_engine(lowering_config, engine, None);
-    let ast = linear::lower_function_linear(func, func_name, &shape, &effective_config, debug)?;
+    let ast = linear::lower_function_linear(func, func_name, &shape, lowering_config, debug)?;
 
     // Determine self_param_name for `this` substitution.
     // GameMaker IR places `_rt` as param 0; the real self parameter follows.
@@ -549,24 +506,12 @@ fn emit_class_method(
         stateful_names: call_names.stateful.clone(),
         // Class methods access the runtime via `this._rt`, not a JS parameter.
         rt_via_this: true,
-        given_runtime: call_names.given_runtime.clone(),
+        bindings: call_names.bindings.clone(),
     };
-    let js_func = crate::lower::lower_function(&ast, &ctx)?;
-    let mut js_func = match engine {
-        EngineKind::GameMaker => {
-            crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, Some(&raw_name))?
-        }
-        EngineKind::Flash => {
-            crate::rewrites::flash::rewrite_flash_function(js_func, !suppress_super).map_err(
-                |message| CoreError::UnsupportedLowering {
-                    function: func_name.to_string(),
-                    message,
-                },
-            )?
-        }
-        EngineKind::Twine => crate::rewrites::twine::rewrite_twine_function(js_func)?,
-    };
-    crate::ast_passes::check_no_unrewritten_calls(&js_func, func_name, &call_names.dotted)?;
+    let mut js_func = crate::lower::lower_function(&ast, &ctx)?;
+    if gamemaker {
+        js_func = crate::rewrites::gamemaker::rewrite_gamemaker_function(js_func, Some(&raw_name))?;
+    }
     rewrites::rewrite_global_assignments(&mut js_func.body, mutable_global_names);
     // Filter cinit: remove assignments that duplicate static readonly field defaults,
     // and skip emitting entirely if the body is empty after filtering.
@@ -584,10 +529,7 @@ fn emit_class_method(
     // `super()` call before any `this` access.  TypeScript enforces this as TS17009.
     // The body already contains `super.create()` (from event_inherited), but that is
     // a method call, not the required constructor call — so we prepend `super()` here.
-    if engine == EngineKind::GameMaker
-        && func.method_kind == MethodKind::Constructor
-        && !suppress_super
-    {
+    if gamemaker && func.method_kind == MethodKind::Constructor && !suppress_super {
         js_func
             .body
             .insert(0, JsStmt::Expr(JsExpr::SuperCall { args: Vec::new() }));

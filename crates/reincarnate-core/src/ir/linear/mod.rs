@@ -147,11 +147,6 @@ pub fn lower_function_linear(
     }
 
     // AST-to-AST rewrite passes.
-    // Lower engine-specific output-node SystemCalls to MethodCall nodes before
-    // optimization, so passes see them as regular method calls.
-    if let Some((sys, recv)) = config.output_node_system.as_ref() {
-        ast_passes::lower_output_nodes(&mut full_body, sys, recv);
-    }
     // Cleanup first: self-assigns and stubs block ternary detection by adding
     // extra statements to if/else branches.
     ast_passes::eliminate_self_assigns(&mut full_body);
@@ -217,15 +212,13 @@ pub fn lower_function_linear(
 /// for `transforms::dce`.
 fn is_removable_if_unused(op: &Op, pure_fids: &HashSet<FuncId>) -> bool {
     match op {
-        // Core builtins compute a result and nothing else. The caller provides
-        // their ids (from `Module::core_builtin_fids`).
+        // Core primitives compute a result and nothing else. The caller
+        // provides their ids (from `Module::primitive_fids`).
         Op::Call { func, .. } => pure_fids.contains(func),
         Op::Store { .. }
         | Op::SetField { .. }
         | Op::SetIndex { .. }
         | Op::CallIndirect { .. }
-        | Op::SystemCall { .. }
-        | Op::MethodCall { .. }
         | Op::Yield(_)
         | Op::CoroutineCreate { .. }
         | Op::CoroutineResume(_) => false,

@@ -24,11 +24,11 @@ All three entry points dispatch on the normalized macro name:
 
 - `emit_macro`: a macro in passage content. A name starting with `$` or `_` is a call of a stored custom macro (`call_indirect`). Names without an explicit arm are routed by `macro_kind`: Changer to `emit_changer`, Value to `emit_value_macro_standalone`, anything else records an error ("is not a macro this translator implements").
 - `lower_macro_as_value`: a macro node used as a value.
-- `lower_call`: a macro inside an expression. Value macros it handles are lowered to `Harlowe.Engine` system calls (`random`, `either`, `str`, `num`, `array`, `datamap`, `dataset`, `math`, `create_changer`, among others); `(passage:)` becomes a datamap of the passage's source, tags and name, built by a generated `current_passage_datamap` function if the call is about the current passage; a name with no arm records an error ("function call `(name:)`").
+- `lower_call`: a macro inside an expression. Value macros it handles are lowered to core primitives where every operand's type is known, and otherwise to functions of the runtime (`random`, `either`, `str`, `num`, `array`, `datamap`, `dataset`, `math_sqrt`, `create_changer`, among others); `(passage:)` becomes a datamap of the passage's source, tags and name, built by a generated `current_passage_datamap` function if the call is about the current passage; a name with no arm records an error ("function call `(name:)`").
 
 Errors are recorded through `unhandled` / `unhandled_macro`; for example `(exclusivity:)`, `(iconundo:)`, `(iconredo:)`, `(iconrestart:)` and an `(else:)` / `(else-if:)` outside an if-chain record one. `(macro:)`, `(output:)` and `(output-data:)` record an error (custom macros have no lowering).
 
-System-call namespaces used by the translator: `Harlowe.State`, `Harlowe.H`, `Harlowe.Navigation`, `Harlowe.Engine`, `Harlowe.Audio`.
+Each passage becomes a function of the runtime (`_rt`) and the renderer (`h`). The runtime functions it calls and their signatures are listed in `runtime_fns.rs`; `runtime/twine/ts/runtime.harlowe.json` binds them to the runtime. A parameter or result whose type is not known is declared as an unresolved type variable, so the type checker refuses the call and names the function.
 
 ## Runtime
 

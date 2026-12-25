@@ -1,0 +1,23 @@
+own.read	ALL	1:1 | 2:1
+own.event	ALL	2 reads 1 | 1 reads 1 | 10 10
+own.child	ALL	2 reads 1 | 20 20 20
+with.destroyahead	ALL	3 | 2 | 1
+with.deactahead	ALL	3 | 2 | 1
+with.changeahead	ALL	3 | 2 | 1
+with.changeself	ALL	1 | 2
+dead.self	ALL	6 | 4 | 6 | 0 | s | 1
+dead.self.other	ALL	5 | 9 | in9
+obj.write.new	ALL	4 | 4
+obj.write.arr	ALL	1,5 | 2,5
+obj.write.arrshare	ALL	7 | 7 | 7 | 8 | 8
+obj.compound.diff	ALL	2 | 2 | 2
+deact.first	ALL	2 | 2 | 2
+change.order	ALL	2 | 2 | 2 | 1
+change.first	ALL	1 | 1 | 2
+other.room	ALL	0 | ok
+with.break	ALL	1 | 21
+eval.once	ALL	3
+create.other	ALL	9 | 9
+destroy.other	ALL	9 other 9
+destroy.idarg	ALL	9 other 9
+oi.varinit	ALL	-1 | -4

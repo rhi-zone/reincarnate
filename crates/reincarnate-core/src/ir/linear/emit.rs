@@ -26,6 +26,7 @@ use crate::ir::ast::{Expr, Stmt};
 use crate::ir::effects::{Effects, Escaped};
 use crate::ir::func::{FuncId, Function};
 use crate::ir::inst::{CmpKind, InstId, Op};
+use crate::ir::primitive::Primitive;
 use crate::ir::ty::Type;
 use crate::ir::value::{Constant, ValueId};
 use crate::pipeline::LoweringConfig;
@@ -204,12 +205,12 @@ impl<'a> EmitCtx<'a> {
         &self.func.value_types[v]
     }
 
-    /// The name of the core builtin that `func` is, if it is one.
-    fn core_builtin(&self, func: FuncId) -> Option<&'a str> {
+    /// The core primitive that `func` declares, if it declares one.
+    fn primitive(&self, func: FuncId) -> Option<Primitive> {
         if !self.config.pure_fids.contains(&func) {
             return None;
         }
-        self.config.func_names.get(&func).map(String::as_str)
+        Primitive::from_name(self.config.func_names.get(&func)?)
     }
 
     // -------------------------------------------------------------------
@@ -234,14 +235,10 @@ impl<'a> EmitCtx<'a> {
             }
             Op::SetField { .. } | Op::SetIndex { .. } => Effects::write_member(),
             Op::Call { func, .. } => self
-                .core_builtin(*func)
-                .and_then(Effects::core_builtin)
+                .primitive(*func)
+                .map(Effects::primitive)
                 .unwrap_or_else(Effects::unknown),
-            Op::CallIndirect { .. }
-            | Op::SystemCall { .. }
-            | Op::MethodCall { .. }
-            | Op::Yield(_)
-            | Op::CoroutineResume(_) => Effects::unknown(),
+            Op::CallIndirect { .. } | Op::Yield(_) | Op::CoroutineResume(_) => Effects::unknown(),
             Op::Cast(v, ty, kind) => Effects::cast(self.type_of(*v), ty, *kind),
             Op::StructInit { .. }
             | Op::ArrayInit(_)
@@ -258,7 +255,7 @@ impl<'a> EmitCtx<'a> {
         // `&&`, `||` and `?:` do not evaluate all their operands, which the
         // calls they are printed for did.
         let conditional = matches!(op, Op::Call { func, .. }
-            if matches!(self.core_builtin(*func), Some("and_bool" | "or_bool" | "select")));
+            if matches!(self.primitive(*func), Some(Primitive::AndBool | Primitive::OrBool | Primitive::Select)));
         let mut steps: Vec<Step> = value_operands(op)
             .into_iter()
             .enumerate()
@@ -270,10 +267,6 @@ impl<'a> EmitCtx<'a> {
                 }
             })
             .collect();
-        if let Op::MethodCall { receiver, .. } = op {
-            let found = Effects::find_method(Some(self.type_of(*receiver)));
-            steps.insert(1, Step::Does(found));
-        }
         steps.push(Step::Does(self.own_effects(op)));
         steps
     }
@@ -756,29 +749,19 @@ impl<'a> EmitCtx<'a> {
                 self.element(*collection, object, index)
             }
             Op::Call { func, .. } => {
-                // A callee with no name cannot be emitted and is refused.
-                let name = match self.config.func_names.get(func) {
-                    Some(name) => name.clone(),
-                    None => {
-                        self.fail(CoreError::UnresolvedBuiltin {
-                            function: self.func.name.clone(),
-                            name: format!("{func:?}"),
-                        });
-                        String::new()
-                    }
-                };
+                let name = self.callee_name(*func);
                 // Short-circuit boolean ops and select are control flow, not
                 // arithmetic: they have their own expressions.
-                match self.core_builtin(*func) {
-                    Some("and_bool") => Expr::LogicalAnd {
+                match self.primitive(*func) {
+                    Some(Primitive::AndBool) => Expr::LogicalAnd {
                         lhs: next(),
                         rhs: next(),
                     },
-                    Some("or_bool") => Expr::LogicalOr {
+                    Some(Primitive::OrBool) => Expr::LogicalOr {
                         lhs: next(),
                         rhs: next(),
                     },
-                    Some("select") => Expr::Ternary {
+                    Some(Primitive::Select) => Expr::Ternary {
                         cond: next(),
                         then_val: next(),
                         else_val: next(),
@@ -791,16 +774,6 @@ impl<'a> EmitCtx<'a> {
             }
             Op::CallIndirect { .. } => Expr::CallIndirect {
                 callee: next(),
-                args: operands.collect(),
-            },
-            Op::SystemCall { system, method, .. } => Expr::SystemCall {
-                system: system.clone(),
-                method: method.clone(),
-                args: operands.collect(),
-            },
-            Op::MethodCall { method, .. } => Expr::MethodCall {
-                receiver: next(),
-                method: method.clone(),
                 args: operands.collect(),
             },
             Op::Cast(v, ty, kind) => {
@@ -832,18 +805,33 @@ impl<'a> EmitCtx<'a> {
             Op::TupleInit(_) => Expr::TupleInit(operands.collect()),
             Op::Yield(_) => Expr::Yield(operands.next().map(Box::new)),
             Op::CoroutineCreate { func, .. } => Expr::CoroutineCreate {
-                func: func.clone(),
+                func: self.callee_name(*func),
                 args: operands.collect(),
             },
             Op::CoroutineResume(_) => Expr::CoroutineResume(next()),
             Op::MakeClosure { func, .. } => Expr::MakeClosure {
-                func: func.clone(),
+                func: self.callee_name(*func),
                 captures: operands.collect(),
             },
             Op::GlobalRef(name) => Expr::GlobalRef(name.clone()),
             Op::Spread(_) => Expr::Spread(next()),
             Op::Alloc(_) | Op::Store { .. } | Op::SetField { .. } | Op::SetIndex { .. } => {
                 unreachable!("{op:?} is a statement")
+            }
+        }
+    }
+
+    /// The name `func` is emitted under. A function with no name cannot be
+    /// emitted and is refused.
+    fn callee_name(&mut self, func: FuncId) -> String {
+        match self.config.func_names.get(&func) {
+            Some(name) => name.clone(),
+            None => {
+                self.fail(CoreError::UnresolvedBuiltin {
+                    function: self.func.name.clone(),
+                    name: format!("{func:?}"),
+                });
+                String::new()
             }
         }
     }
@@ -875,20 +863,20 @@ impl<'a> EmitCtx<'a> {
     /// The opposite of `cond`, which `inst` computes if it was pending.
     fn negate(&self, cond: Expr, inst: Option<InstId>) -> Expr {
         let builtin = match inst.map(|id| &self.func.insts[id].op) {
-            Some(Op::Call { func, args }) => self.core_builtin(*func).map(|name| (name, args)),
+            Some(Op::Call { func, args }) => self.primitive(*func).map(|p| (p, args)),
             _ => None,
         };
         match (builtin, cond) {
             // `not_bool(x)` is boolean NOT — unwrap the inner value instead of
             // double-negating.
-            (Some(("not_bool", _)), Expr::Call { mut args, .. }) if args.len() == 1 => {
+            (Some((Primitive::NotBool, _)), Expr::Call { mut args, .. }) if args.len() == 1 => {
                 args.remove(0)
             }
             // `cmp_*(a, b)` — flip to the inverse comparison builtin. Flipping
             // an ordered comparison is only equivalent to `!` for totally
             // ordered operands (not NaN/undefined).
-            (Some((name, operands)), Expr::Call { func, args }) => {
-                let inverse = CmpKind::from_builtin_name(name)
+            (Some((primitive, operands)), Expr::Call { func, args }) => {
+                let inverse = CmpKind::from_builtin_name(primitive.name())
                     .filter(|kind| {
                         kind.inverse_is_exact(self.type_of(operands[0]), self.type_of(operands[1]))
                     })
