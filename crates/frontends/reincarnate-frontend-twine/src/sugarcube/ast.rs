@@ -49,7 +49,8 @@ impl fmt::Display for ParseError {
 pub struct PassageAst {
     pub body: Vec<Node>,
     pub errors: Vec<ParseError>,
-    /// The full passage source text. Expressions reference byte ranges into this.
+    /// The source that expressions are byte ranges of: the passage, followed by the texts
+    /// that `<<nobr>>` macros make of their contents.
     pub source: String,
 }
 
@@ -62,7 +63,7 @@ pub struct Node {
 
 #[derive(Debug, Clone)]
 pub enum NodeKind {
-    /// Plain text content (including whitespace).
+    /// The text that SugarCube shows.
     Text(String),
     /// A SugarCube macro invocation.
     Macro(MacroNode),
@@ -70,28 +71,22 @@ pub enum NodeKind {
     Link(LinkNode),
     /// Inline variable reference: `$name`, `_temp`, or `$obj.prop`.
     VarInterp(Expr),
-    /// Opening HTML tag: `<tag attrs...>` — pushes element onto stack.
-    HtmlOpen {
+    /// An HTML element, from a tag or from markup that makes one.
+    Element {
         tag: String,
         attrs: Vec<(String, String)>,
-        /// Unknown `@attr="expr"` attributes (kept as raw expression strings).
+        /// `@attr="expr"` attributes: the name without the `@`, and the expression.
         dynamic_attrs: Vec<(String, String)>,
-    },
-    /// Closing HTML tag: `</tag>` — pops element from stack.
-    HtmlClose(String),
-    /// Void/self-closing HTML element: `<br>`, `<img .../>`.
-    HtmlVoid {
-        tag: String,
-        attrs: Vec<(String, String)>,
-        /// Unknown `@attr="expr"` attributes.
-        dynamic_attrs: Vec<(String, String)>,
+        /// `None` if the element has no content because its tag is a void or self-closing one.
+        children: Option<Vec<Node>>,
     },
     /// An `[img[src]]` or `[img[src][link]]` inline image.
     Image { src: String, link: Option<String> },
-    /// A `/* ... */` or `<!-- ... -->` comment.
-    Comment(String),
-    /// A line break (`<br>` or literal newline that SugarCube preserves).
+    /// A `<br>` element, of a line break or a `<br>` tag. There is none for a line break that
+    /// SugarCube ignores.
     LineBreak,
+    /// Markup that has no translation, and why.
+    Unsupported(String),
 }
 
 /// A SugarCube macro invocation (`<<name args>>...body...<</name>>`).
@@ -183,6 +178,8 @@ pub struct MacroClause {
     pub args: MacroArgs,
     /// The body nodes of this clause.
     pub body: Vec<Node>,
+    /// For `<<for>>`: every iteration but the first shows a line break before the body.
+    pub repeats_after_break: bool,
 }
 
 /// A `[[link]]` navigation node.
@@ -192,8 +189,8 @@ pub struct LinkNode {
     pub text: LinkText,
     /// Target passage name or expression.
     pub target: LinkTarget,
-    /// Optional setter expressions inside `[$code]` after the link.
-    pub setters: Vec<Expr>,
+    /// The setter of `[[passage][setter]]`.
+    pub setter: Option<Expr>,
 }
 
 /// Display text for a link.

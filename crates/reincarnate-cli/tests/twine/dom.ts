@@ -7,6 +7,14 @@ export class Node {
   parent: Node | null = null;
   children: Node[] = [];
 
+  get childNodes(): Node[] {
+    return this.children;
+  }
+
+  get parentNode(): Node | null {
+    return this.parent;
+  }
+
   get firstChild(): Node | null {
     return this.children[0] ?? null;
   }
@@ -28,6 +36,32 @@ export class Node {
     return child;
   }
 
+  contains(node: Node): boolean {
+    return node === this || this.children.some((c) => c.contains(node));
+  }
+
+  replaceWith(...nodes: Node[]): void {
+    const { parent } = this;
+    if (!parent) return;
+    for (const node of nodes) node.parent?.removeChild(node);
+    parent.children.splice(parent.children.indexOf(this), 1, ...nodes);
+    this.parent = null;
+    for (const node of nodes) node.parent = parent;
+  }
+
+  /** Join the texts that follow each other, and remove empty ones. */
+  normalize(): void {
+    const children: Node[] = [];
+    for (const child of this.children) {
+      const last = children[children.length - 1];
+      if (!(child instanceof Text)) children.push(child);
+      else if (last instanceof Text) last.data += child.data;
+      else if (child.data) children.push(child);
+      child.normalize();
+    }
+    this.children = children;
+  }
+
   get outerHTML(): string {
     return this.children.map((c) => c.outerHTML).join("");
   }
@@ -36,12 +70,12 @@ export class Node {
 export class DocumentFragment extends Node {}
 
 class Text extends Node {
-  constructor(readonly data: string) {
+  constructor(public data: string) {
     super();
   }
 
   override get outerHTML(): string {
-    return this.data.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    return this.data.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 }
 
@@ -52,6 +86,10 @@ export class Element extends Node {
 
   constructor(readonly tag: string) {
     super();
+  }
+
+  get localName(): string {
+    return this.tag;
   }
 
   setAttribute(name: string, value: string): void {
@@ -109,4 +147,4 @@ export const document = {
   createDocumentFragment: () => new DocumentFragment(),
 };
 
-Object.assign(globalThis, { document, Element, Node, DocumentFragment });
+Object.assign(globalThis, { document, Element, Node, Text, DocumentFragment });

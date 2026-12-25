@@ -178,7 +178,7 @@ impl TwineFrontend {
                 continue;
             }
             let source = translate::processed_text(&passage.source, &passage.tags);
-            let ast = sugarcube::parse_passage(&source);
+            let ast = sugarcube::parse_passage(&source, &story.format_version);
             for err in &ast.errors {
                 let snippet = source_context_snippet(&source, err.span.start, err.span.end);
                 parse_errors.push(format!(
@@ -343,7 +343,6 @@ impl TwineFrontend {
         })?;
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
-        let mut parse_errors: Vec<String> = Vec::new();
 
         // Find start passage name
         check_unique_passage_names(story, input)?;
@@ -385,20 +384,7 @@ impl TwineFrontend {
                 continue;
             }
 
-            let ast = harlowe::parse_passage(&passage.source);
-
-            for err in &ast.errors {
-                let snippet = source_context_snippet(&passage.source, err.span.start, err.span.end);
-                parse_errors.push(format!(
-                    "passage '{}': {}\n  {}",
-                    passage.name, err, snippet
-                ));
-            }
-            if !parse_errors.is_empty() {
-                // Keep scanning remaining passages' parse errors, but do not translate.
-                continue;
-            }
-
+            let ast = harlowe::parse_passage(&passage.source, version);
             let func_name = harlowe::translate::passage_func_name(&passage.name);
             let result = harlowe::translate::translate_passage(
                 &passage.name,
@@ -417,10 +403,6 @@ impl TwineFrontend {
             if passage.name == start_passage_name {
                 start_func_id = Some(func_id);
             }
-        }
-
-        if !parse_errors.is_empty() {
-            return Err(parse_error(input, &parse_errors));
         }
 
         // Add format CSS (Harlowe built-in stylesheet) as an asset

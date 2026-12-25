@@ -18,9 +18,12 @@ use reincarnate_core::ir::{
 use super::ast::*;
 use super::expr;
 use super::macros::{self, MacroKind};
+use super::markup::Dialect;
+use super::parser;
 use super::runtime_fns::{CONTEXT, FUNCTIONS, PASSAGE_DATAMAP, RUNTIME};
 use super::FormatVersion;
 use crate::extract::Passage;
+use crate::html_util;
 use crate::runtime_fns::{self, ir_type};
 
 /// Result of translating a Harlowe passage.
@@ -101,7 +104,7 @@ fn passage_datamap(
 }
 
 /// The characters `\s` matches in a JavaScript regular expression.
-fn is_js_whitespace(c: char) -> bool {
+pub(super) fn is_js_whitespace(c: char) -> bool {
     c == '\u{feff}' || c != '\u{85}' && c.is_whitespace()
 }
 
@@ -178,6 +181,8 @@ pub fn translate_passage(
         h,
         story,
         temp_vars: HashMap::new(),
+        has_collapsed: has_collapsed(&ast.body),
+        in_collapsed: false,
         it: None,
         passage_name: name.to_string(),
         source: source.to_string(),
@@ -214,6 +219,10 @@ struct TranslateCtx<'a> {
     h: ValueId,
     story: &'a StoryContext<'a>,
     temp_vars: HashMap<String, ValueId>,
+    /// Whether there is any `{` `}` in the passage.
+    has_collapsed: bool,
+    /// Whether what is emitted is in `{` `}`.
+    in_collapsed: bool,
     /// What `it` stands for at this point of the evaluation of a macro's arguments.
     it: Option<It>,
     /// Passage name, for diagnostic messages.
@@ -320,13 +329,12 @@ impl TranslateCtx<'_> {
         }
     }
 
-    /// Call a function of the renderer. All but `h_display_passage` return the DOM node
-    /// they created.
-    fn content(&mut self, name: &str, args: &[ValueId]) -> ValueId {
+    /// Call a function of the renderer.
+    fn content(&mut self, name: &str, args: &[ValueId]) {
         let args: Vec<ValueId> = std::iter::once(self.h)
             .chain(args.iter().copied())
             .collect();
-        self.call(name, &args, None)
+        self.call(name, &args, None);
     }
 
     /// Call a function of the runtime object.
@@ -351,11 +359,23 @@ impl TranslateCtx<'_> {
     }
 
     /// Show a value as `(print:)` does.
-    fn print(&mut self, value: ValueId) -> ValueId {
+    fn print(&mut self, value: ValueId) {
         match self.fb.value_type(value) {
             Type::Float(64) | Type::Bool => self.content("h_print", &[value]),
             _ => self.content("h_print_markup", &[value]),
         }
+    }
+
+    /// Show the value of a variable or a macro call in the text (`section`, `runExpression`).
+    fn show_value(&mut self, value: ValueId) {
+        if self.fb.value_type(value) == Type::Bool {
+            self.unhandled(
+                "a boolean in the text: Harlowe does not show it, but hides the hook after it \
+                 if it is false",
+            );
+            return;
+        }
+        self.print(value);
     }
 
     /// Read the story variable `$name`.
@@ -364,64 +384,147 @@ impl TranslateCtx<'_> {
         self.runtime("state_get", &[name], None)
     }
 
-    /// Emit a passage link. Harlowe renders its text as markup, and does the same to a
-    /// passage name that no passage has.
-    fn passage_link(&mut self, text: ValueId, passage: ValueId) -> ValueId {
-        for (value, what) in [(text, "text"), (passage, "passage name")] {
-            match self.fb.try_get_const(value).cloned() {
-                Some(Constant::String(s)) => {
-                    let names_passage =
-                        what == "passage name" && self.story.passages.iter().any(|p| p.name == s);
-                    if !names_passage {
-                        self.require_plain_text(&s);
-                    }
-                }
-                Some(Constant::Null) => {}
-                _ => {
-                    self.unhandled(format!(
-                        "link whose {what} is computed: Harlowe renders it as markup"
-                    ));
-                }
-            }
+    /// What `get` gives for the version of the story, or `None` if it is not known.
+    fn dialect(&self, get: impl Fn(&Dialect) -> bool) -> Option<bool> {
+        let dialects = Dialect::of_version(self.story.version);
+        let first = get(dialects.first()?);
+        dialects.iter().all(|d| get(d) == first).then_some(first)
+    }
+
+    /// Emit a passage link.
+    fn passage_link(&mut self, link: &LinkNode) {
+        let is_passage = |name: &String| self.story.passages.iter().any(|p| p.name == *name);
+        let own_name = link.own_name.as_ref().filter(|name| is_passage(name));
+        if own_name.is_some() && link.has_elements {
+            self.unhandled(format!(
+                "link to the passage `{}`, whose name shows markup: Harlowe shows it as it is",
+                own_name.map_or("", String::as_str)
+            ));
+            return;
         }
-        self.content("h_link", &[text, passage])
+        let Some(passage) = own_name.or(link.passage.as_ref()) else {
+            self.unhandled("link to a passage whose name is computed");
+            return;
+        };
+        let passage = self.fb.const_string(passage.as_str());
+        let Some(includes_present) = self.dialect(|dialect| dialect.visits_include_present) else {
+            self.unhandled(
+                "link in a version of which it is not known whether a link to the passage that \
+                 is shown is one to a visited passage",
+            );
+            return;
+        };
+        let includes_present = self.fb.const_bool(includes_present);
+        self.content("h_open_link", &[passage, includes_present]);
+        self.emit_content(&link.content);
+        self.content("h_close", &[]);
     }
 
     /// Emit an element with the attributes `attrs` and the given content.
-    fn element(
-        &mut self,
-        tag: &str,
-        attrs: &[(String, String)],
-        children: Vec<ValueId>,
-    ) -> ValueId {
-        let shorthand = match tag {
-            "strong" => Some("h_strong"),
-            "em" => Some("h_em"),
-            "del" => Some("h_del"),
-            "sup" => Some("h_sup"),
-            "sub" => Some("h_sub"),
-            _ => None,
-        };
-        if let (Some(name), []) = (shorthand, attrs) {
-            return self.content(name, &children);
+    fn element(&mut self, tag: &str, attrs: &[(String, String)], children: &[Node]) {
+        if tag == "tw-collapsed" {
+            return self.collapsed(children);
         }
-        let mut args = vec![self.fb.const_string(tag)];
-        if attrs.is_empty() {
-            args.extend(children);
-            return self.content("h_element", &args);
+        if let Some((name, _)) = attrs
+            .iter()
+            .find(|(name, _)| !html_util::is_attribute_name(name) || name == "collapsing")
+        {
+            self.unhandled(format!("`<{tag}>` with the attribute `{name}`"));
+            return;
         }
-        let attributes = self.attributes(attrs);
-        args.push(self.fb.array_init(&attributes, Type::String));
-        args.extend(children);
-        self.content("h_element_with_attributes", &args)
-    }
-
-    fn attributes(&mut self, attrs: &[(String, String)]) -> Vec<ValueId> {
-        attrs
+        let attrs: Vec<ValueId> = attrs
             .iter()
             .flat_map(|(name, value)| [name, value])
             .map(|s| self.fb.const_string(s.as_str()))
-            .collect()
+            .collect();
+        if tag == "br" && attrs.is_empty() {
+            return self.content("h_br", &[]);
+        }
+        let mut args = vec![self.fb.const_string(tag)];
+        args.extend(attrs);
+        if html_util::is_void_element(tag) {
+            return self.content("h_void_element", &args);
+        }
+        self.content("h_open_element", &args);
+        self.emit_content(children);
+        self.content("h_close", &[]);
+    }
+
+    /// Emit what `{` `}` shows.
+    fn collapsed(&mut self, children: &[Node]) {
+        let Some(is_3_0) = self.dialect(|dialect| dialect.is_3_0) else {
+            self.unhandled(
+                "`{` `}`, whose whitespace Harlowe 3.0 collapses in another way than 3.2, and it \
+                 is not known how the version between does",
+            );
+            return;
+        };
+        let is_3_0 = self.fb.const_bool(is_3_0);
+        self.content("h_open_collapsed", &[is_3_0]);
+        let is_nested = std::mem::replace(&mut self.in_collapsed, true);
+        self.emit_content(children);
+        self.in_collapsed = is_nested;
+        self.content("h_close", &[]);
+    }
+
+    /// Emit something with the element that Harlowe draws around it, if it matters.
+    fn wrapped(&mut self, tag: &str, emit: impl FnOnce(&mut Self)) {
+        if !self.has_collapsed {
+            return emit(self);
+        }
+        let tag = self.fb.const_string(tag);
+        self.content("h_open_wrapper", &[tag]);
+        emit(self);
+        self.content("h_close", &[]);
+    }
+
+    fn hook_body(&mut self, hook: &Hook) {
+        // Harlowe removes the whitespace, but sorts it with the text of the hook when it
+        // collapses that. The place of what is not in the document is up to the browser
+        // (`compareDocumentPosition`), and in Chrome depends on where it is in memory.
+        let is_apart = |hook: &Hook| hook.is_apart;
+        if self.in_collapsed
+            && hook.body.iter().any(|node| match &node.kind {
+                NodeKind::Macro(mac) => {
+                    mac.hook.as_ref().is_some_and(is_apart)
+                        || mac.clauses.iter().any(|clause| clause.hook.is_apart)
+                }
+                NodeKind::ChangerApply { hook, .. } => hook.is_apart,
+                _ => false,
+            })
+        {
+            self.unhandled(
+                "whitespace between a macro and its hook, in a hook in `{` `}`: what Harlowe \
+                 shows is not determined",
+            );
+        }
+        self.emit_content(&hook.body);
+    }
+
+    /// Emit a hook that no changer changes. The runtime has no element for one without a name.
+    fn hook(&mut self, hook: &Hook) {
+        if hook.hidden {
+            self.unhandled("hidden hook");
+            return;
+        }
+        let Some(name) = &hook.name else {
+            return self.wrapped("tw-hook", |this| this.hook_body(hook));
+        };
+        if self.check_hook_name(name) {
+            let args = ["tw-hook", "name", name.as_str()].map(|s| self.fb.const_string(s));
+            self.content("h_open_element", &args);
+            self.hook_body(hook);
+            self.content("h_close", &[]);
+        }
+    }
+
+    /// Emit a hook in the element that the last call opened for a changer.
+    fn changed_hook(&mut self, hook: &Hook) {
+        if hook.hidden || hook.name.is_some() {
+            self.unhandled("changer of a hook with a name");
+        }
+        self.hook_body(hook);
+        self.content("h_close", &[]);
     }
 
     /// Call the value macro `name` (normalized), or return `None` if it is not one the
@@ -610,228 +713,52 @@ impl TranslateCtx<'_> {
 
     // ── Content emission (side-effect only) ─────────────────────────
 
-    /// Emit content nodes as h.* calls in sequence. Side-effect only.
     fn emit_content(&mut self, nodes: &[Node]) {
-        let mut i = 0;
-        while i < nodes.len() {
-            match &nodes[i].kind {
-                NodeKind::HtmlOpen { tag, attrs } => {
-                    let tag = tag.clone();
-                    let attrs = attrs.clone();
-                    let (children_end, _) = self.emit_html_element(nodes, i, &tag, &attrs);
-                    i = children_end;
-                }
-                NodeKind::HtmlClose(_) => {
-                    // Stray close tag — skip
-                    i += 1;
-                }
-                // A changer without a hook in statement position (see `refuse_unattached_changer`).
-                NodeKind::Macro(mac)
-                    if mac.hook.is_none()
-                        && macros::macro_kind(&mac.name) == MacroKind::Changer =>
-                {
-                    self.refuse_unattached_changer(mac);
-                    i += 1;
-                }
-                _ => {
-                    self.emit_node(&nodes[i]);
-                    i += 1;
-                }
-            }
+        for node in nodes {
+            self.emit_node(node);
         }
     }
 
-    /// Emit an HTML element: create element with children, append to current container.
-    /// Returns (next_index_after_close, ()).
-    fn emit_html_element(
-        &mut self,
-        nodes: &[Node],
-        open_idx: usize,
-        tag: &str,
-        attrs: &[(String, String)],
-    ) -> (usize, ()) {
-        // Collect children as values (for nesting via arguments)
-        let (children_end, child_vals) =
-            self.collect_html_children_as_values(nodes, open_idx + 1, tag);
-        self.element(tag, attrs, child_vals);
-
-        (children_end, ())
-    }
-
-    /// Collect children between HtmlOpen and matching HtmlClose as ValueIds
-    /// (for use as arguments to element methods).
-    fn collect_html_children_as_values(
-        &mut self,
-        nodes: &[Node],
-        start: usize,
-        close_tag: &str,
-    ) -> (usize, Vec<ValueId>) {
-        let mut vals = Vec::new();
-        let mut i = start;
-        while i < nodes.len() {
-            match &nodes[i].kind {
-                NodeKind::HtmlClose(tag) if tag == close_tag => {
-                    return (i + 1, vals);
-                }
-                NodeKind::HtmlOpen { tag, attrs } => {
-                    let tag = tag.clone();
-                    let attrs = attrs.clone();
-                    let val = self.lower_html_element_as_value(nodes, i, &tag, &attrs);
-                    vals.push(val.0);
-                    i = val.1;
-                }
-                NodeKind::HtmlClose(_) => {
-                    // Mismatched close tag — stop here
-                    return (i + 1, vals);
-                }
-                NodeKind::Macro(mac)
-                    if mac.hook.is_none()
-                        && macros::macro_kind(&mac.name) == MacroKind::Changer =>
-                {
-                    vals.push(self.refuse_unattached_changer(mac));
-                    i += 1;
-                }
-                _ => {
-                    if let Some(v) = self.lower_node_as_value(&nodes[i]) {
-                        vals.push(v);
-                    }
-                    i += 1;
-                }
-            }
-        }
-        (i, vals)
-    }
-
-    /// Lower an HTML element as a value (for nesting inside parent elements).
-    /// Returns (value, next_index).
-    fn lower_html_element_as_value(
-        &mut self,
-        nodes: &[Node],
-        open_idx: usize,
-        tag: &str,
-        attrs: &[(String, String)],
-    ) -> (ValueId, usize) {
-        let (children_end, child_vals) =
-            self.collect_html_children_as_values(nodes, open_idx + 1, tag);
-        let val = self.element(tag, attrs, child_vals);
-        (val, children_end)
-    }
-
-    /// Emit a single node as a side effect (h.* call).
     fn emit_node(&mut self, node: &Node) {
         match &node.kind {
             NodeKind::Text(text) => {
-                self.require_plain_text(text);
-                if !text.is_empty() {
-                    let s = self.fb.const_string(text);
-                    self.content("h_text", &[s]);
-                }
+                let text = self.fb.const_string(text);
+                self.content("h_text", &[text]);
             }
-            NodeKind::Macro(mac) => {
+            NodeKind::Element {
+                tag,
+                attrs,
+                children,
+            } => self.element(tag, attrs, children),
+            // A changer without a hook (see `refuse_unattached_changer`).
+            NodeKind::Macro(mac)
+                if mac.hook.is_none() && macros::macro_kind(&mac.name) == MacroKind::Changer =>
+            {
+                self.refuse_unattached_changer(mac);
+            }
+            NodeKind::Macro(mac) if mac.hook.is_some() => {
+                self.wrapped("tw-expression", |_| ());
                 self.emit_macro(mac);
             }
-            NodeKind::Hook(nodes) => {
-                // Bare hook: emit content inline
-                self.emit_content(nodes);
+            NodeKind::Macro(mac) => {
+                self.wrapped("tw-expression", |this| this.emit_macro(mac));
             }
+            NodeKind::Hook(hook) => self.hook(hook),
             NodeKind::Link(link) => {
-                let text = self.fb.const_string(&link.text);
-                let passage = self.fb.const_string(&link.passage);
-                self.passage_link(text, passage);
+                self.wrapped("tw-expression", |this| this.passage_link(link));
             }
-            NodeKind::VarInterp(name) => {
-                let val = self.load_variable(name);
-                self.print(val);
-            }
-            NodeKind::HtmlOpen { tag, attrs } => {
-                // Standalone open tag without matching close — emit as element
-                self.emit_standalone_element(tag, attrs);
-            }
-            NodeKind::HtmlClose(_) => {}
-            NodeKind::HtmlVoid { tag, attrs } => {
-                self.emit_void_element(tag, attrs);
-            }
-            NodeKind::Markup { tag, .. } => {
-                self.refuse_markup(tag);
-            }
+            NodeKind::VarInterp(name) => self.wrapped("tw-expression", |this| {
+                let value = this.load_variable(name);
+                this.show_value(value);
+            }),
             NodeKind::ChangerApply { name, hook } => {
-                self.emit_changer_apply(name, hook);
+                self.wrapped("tw-expression", |_| ());
+                let changer = self.load_variable(name);
+                self.content("h_open_styled", &[changer]);
+                self.changed_hook(hook);
             }
-            NodeKind::LineBreak => {
-                self.content("h_br", &[]);
-            }
-            NodeKind::NamedHook { name, body } => {
-                if name.is_empty() {
-                    // Anonymous right-sided hook `[content]` — render body inline
-                    for node in body {
-                        self.emit_node(node);
-                    }
-                } else if self.check_hook_name(name) {
-                    let name_val = self.fb.const_string(name);
-                    let children = self.lower_children_as_values(body);
-                    let mut args = vec![name_val];
-                    args.extend(children);
-                    self.content("h_named_hook", &args);
-                }
-            }
-        }
-    }
-
-    /// Lower a single node as a value (for use as argument to parent element).
-    fn lower_node_as_value(&mut self, node: &Node) -> Option<ValueId> {
-        match &node.kind {
-            NodeKind::Text(text) => {
-                self.require_plain_text(text);
-                if text.is_empty() {
-                    None
-                } else {
-                    let s = self.fb.const_string(text);
-                    Some(self.content("h_text", &[s]))
-                }
-            }
-            NodeKind::Macro(mac) => self.lower_macro_as_value(mac),
-            NodeKind::Hook(nodes) => {
-                // Emit children inline — each produces its own h.* call
-                for node in nodes {
-                    self.emit_node(node);
-                }
-                None
-            }
-            NodeKind::Link(link) => {
-                let text = self.fb.const_string(&link.text);
-                let passage = self.fb.const_string(&link.passage);
-                Some(self.passage_link(text, passage))
-            }
-            NodeKind::VarInterp(name) => {
-                let val = self.load_variable(name);
-                Some(self.print(val))
-            }
-            NodeKind::HtmlOpen { tag, attrs } => {
-                Some(self.lower_standalone_element_as_value(tag, attrs))
-            }
-            NodeKind::HtmlClose(_) => None,
-            NodeKind::HtmlVoid { tag, attrs } => Some(self.lower_void_element(tag, attrs)),
-            NodeKind::Markup { tag, .. } => Some(self.refuse_markup(tag)),
-            NodeKind::ChangerApply { name, hook } => {
-                Some(self.lower_changer_apply_as_value(name, hook))
-            }
-            NodeKind::LineBreak => Some(self.content("h_br", &[])),
-            NodeKind::NamedHook { name, body } => {
-                if name.is_empty() {
-                    // Anonymous right-sided hook — emit body inline, no value
-                    for node in body {
-                        self.emit_node(node);
-                    }
-                    None
-                } else if self.check_hook_name(name) {
-                    let name_val = self.fb.const_string(name);
-                    let children = self.lower_children_as_values(body);
-                    let mut args = vec![name_val];
-                    args.extend(children);
-                    Some(self.content("h_named_hook", &args))
-                } else {
-                    None
-                }
+            NodeKind::Unsupported(reason) => {
+                self.unhandled(reason);
             }
         }
     }
@@ -846,122 +773,6 @@ impl TranslateCtx<'_> {
         } else {
             self.story_variable(name)
         }
-    }
-
-    fn emit_standalone_element(&mut self, tag: &str, attrs: &[(String, String)]) {
-        self.element(tag, attrs, Vec::new());
-    }
-
-    fn lower_standalone_element_as_value(
-        &mut self,
-        tag: &str,
-        attrs: &[(String, String)],
-    ) -> ValueId {
-        self.element(tag, attrs, Vec::new())
-    }
-
-    fn emit_void_element(&mut self, tag: &str, attrs: &[(String, String)]) {
-        self.lower_void_element(tag, attrs);
-    }
-
-    fn lower_void_element(&mut self, tag: &str, attrs: &[(String, String)]) -> ValueId {
-        match tag {
-            "br" => self.content("h_br", &[]),
-            "hr" => self.content("h_hr", &[]),
-            "img" if attrs.iter().any(|(k, _)| k != "src") => {
-                self.unhandled("`<img>` with attributes other than `src`")
-            }
-            "img" => {
-                let src = attrs
-                    .iter()
-                    .find(|(k, _)| k == "src")
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or("");
-                let src_val = self.fb.const_string(src);
-                self.content("h_img", &[src_val])
-            }
-            _ => {
-                let tag_val = self.fb.const_string(tag);
-                let mut args = vec![tag_val];
-                args.extend(self.attributes(attrs));
-                self.content("h_void_element", &args)
-            }
-        }
-    }
-
-    /// Harlowe's inline markup (`**`, `//`, `~~`, `^^`, `*`, `''`) is recognised by an
-    /// approximation of Harlowe's lexer and is not lowered.
-    fn refuse_markup(&mut self, tag: &str) -> ValueId {
-        self.unhandled(format!(
-            "`<{tag}>` inline markup (the markup parser only approximates Harlowe's lexer)"
-        ))
-    }
-
-    /// Text is emitted literally, but Harlowe's lexer gives meaning to many characters
-    /// (markup, headings, rules, lists, tables, hook names, escapes, ...). Text is
-    /// lowered only when it is provably plain: every character is a letter, a digit,
-    /// whitespace, or one of `, + %`.
-    fn require_plain_text(&mut self, text: &str) {
-        let provably_plain =
-            |c: char| c.is_alphanumeric() || c.is_whitespace() || matches!(c, ',' | '+' | '%');
-        if let Some(c) = text.chars().find(|&c| !provably_plain(c)) {
-            self.unhandled(format!(
-                "text `{}` contains `{c}`, which may begin Harlowe markup that is not lowered",
-                text.trim()
-            ));
-        }
-    }
-
-    fn emit_changer_apply(&mut self, name: &str, hook: &[Node]) {
-        self.lower_changer_apply_as_value(name, hook);
-    }
-
-    fn lower_changer_apply_as_value(&mut self, name: &str, hook: &[Node]) -> ValueId {
-        let changer = if let Some(stripped) = name.strip_prefix('$') {
-            self.story_variable(stripped)
-        } else {
-            let stripped = name.strip_prefix('_').unwrap_or(name);
-            self.get_or_load_temp(stripped)
-        };
-        let children: Vec<ValueId> = self.lower_children_as_values(hook);
-        let mut args = vec![changer];
-        args.extend(children);
-        self.content("h_styled", &args)
-    }
-
-    /// Lower children as values (for element method arguments).
-    fn lower_children_as_values(&mut self, nodes: &[Node]) -> Vec<ValueId> {
-        let mut vals = Vec::new();
-        let mut i = 0;
-        while i < nodes.len() {
-            match &nodes[i].kind {
-                NodeKind::HtmlOpen { tag, attrs } => {
-                    let tag = tag.clone();
-                    let attrs = attrs.clone();
-                    let (val, end) = self.lower_html_element_as_value(nodes, i, &tag, &attrs);
-                    vals.push(val);
-                    i = end;
-                }
-                NodeKind::HtmlClose(_) => {
-                    i += 1;
-                }
-                // A changer without a hook in content position (see `refuse_unattached_changer`).
-                NodeKind::Macro(mac)
-                    if mac.hook.is_none()
-                        && macros::macro_kind(&mac.name) == MacroKind::Changer =>
-                {
-                    vals.push(self.refuse_unattached_changer(mac));
-                    i += 1;
-                }
-                _ => {
-                    if let Some(v) = self.lower_node_as_value(&nodes[i]) {
-                        vals.push(v);
-                    }
-                    i += 1;
-                }
-            }
-        }
-        vals
     }
 
     // ── Macro emission (side-effect context) ────────────────────────
@@ -1007,12 +818,8 @@ impl TranslateCtx<'_> {
             "print" => self.emit_print(mac),
 
             // Links (side effect — emits link element)
-            "link" | "linkreplace" => {
-                self.emit_link_macro(mac);
-            }
-            "linkgoto" => {
-                self.emit_link_goto(mac);
-            }
+            "link" | "linkreplace" => self.emit_link_macro(mac),
+            "linkgoto" => self.emit_link_goto(mac),
 
             // URL navigation
             "openurl" => self.lower_open_url(mac),
@@ -1093,95 +900,6 @@ impl TranslateCtx<'_> {
                 }
                 _ => {
                     self.unhandled_macro(mac, "is not a macro this translator implements");
-                }
-            },
-        }
-    }
-
-    // ── Macro lowering as value (for nesting inside elements) ───────
-
-    fn lower_macro_as_value(&mut self, mac: &MacroNode) -> Option<ValueId> {
-        self.it = None;
-        // Unknown macro call in value position: `($storyVar: args)` or `(_tempVar: args)`.
-        if let Some(var_name) = mac.name.strip_prefix('$') {
-            let callee_val = self.story_variable(var_name);
-            let arg_vals: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-            let ty = self.fb.fresh_var();
-            return Some(self.fb.call_indirect(callee_val, &arg_vals, ty));
-        }
-        if let Some(var_name) = mac.name.strip_prefix('_') {
-            let callee_val = self.get_or_load_temp(var_name);
-            let arg_vals: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-            let ty = self.fb.fresh_var();
-            return Some(self.fb.call_indirect(callee_val, &arg_vals, ty));
-        }
-        match mac.name.as_str() {
-            // State macros don't produce values
-            "set" | "put" => {
-                self.emit_macro(mac);
-                None
-            }
-
-            // Control flow — not yet supported as value child
-            "if" | "unless" => {
-                self.emit_if(mac);
-                None
-            }
-            "for" | "loop" => {
-                self.emit_for(mac);
-                None
-            }
-
-            "goto" => {
-                self.lower_goto(mac);
-                None
-            }
-
-            "display" => {
-                self.emit_display(mac);
-                None
-            }
-
-            "print" => {
-                if let Some(arg) = mac.args.first() {
-                    let val = self.lower_expr(arg);
-                    Some(self.print(val))
-                } else {
-                    None
-                }
-            }
-
-            "link" | "linkreplace" => Some(self.lower_link_macro_as_value(mac)),
-            "linkgoto" => Some(self.lower_link_goto_as_value(mac)),
-            "openurl" => {
-                self.lower_open_url(mac);
-                None
-            }
-
-            "color" | "colour" | "textcolour" | "textcolor" | "textstyle" | "font"
-            | "transition" | "t8n" | "transitionarrive" | "transitiondepart" | "hoverstyle"
-            | "css" | "background" | "opacity" => self.lower_changer_as_value(mac),
-
-            "live" => Some(self.lower_live_as_value(mac)),
-
-            "stop" => Some(self.unhandled_macro(mac, "has no lowering")),
-
-            "str" | "string" | "num" | "number" | "random" | "either" | "a" | "array" | "dm"
-            | "datamap" | "ds" | "dataset" => Some(self.lower_value_macro_as_value(mac)),
-
-            // Custom macro definitions (`(macro:)`) and their `(output:)` returns have no
-            // lowering: the parameter type annotations are checked by Harlowe at call time.
-            "macro" | "output" | "outputdata" => {
-                Some(self.unhandled_macro(mac, "custom macros have no lowering"))
-            }
-
-            // Unknown — route via macro_kind() before falling back
-            _ => match macros::macro_kind(&mac.name) {
-                MacroKind::Changer => self.lower_changer_as_value(mac),
-                MacroKind::Value => Some(self.lower_value_macro_as_value(mac)),
-                _ => {
-                    self.emit_macro(mac);
-                    None
                 }
             },
         }
@@ -1276,8 +994,11 @@ impl TranslateCtx<'_> {
 
         // Then body (hook)
         self.fb.switch_to_block(then_block);
-        if let Some(ref hook) = mac.hook {
-            self.emit_content(hook);
+        match &mac.hook {
+            Some(hook) => self.hook(hook),
+            None => {
+                self.unhandled_macro(mac, "without its own hook");
+            }
         }
         self.emit_gaps(&mac.clauses);
         if let Err(e) = self.fb.br(merge_block, &[]) {
@@ -1295,6 +1016,7 @@ impl TranslateCtx<'_> {
     fn emit_gaps(&mut self, clauses: &[IfClause]) {
         for clause in clauses {
             self.emit_content(&clause.gap);
+            self.wrapped("tw-expression", |_| ());
         }
     }
 
@@ -1309,9 +1031,10 @@ impl TranslateCtx<'_> {
 
         let clause = &clauses[index];
         self.emit_content(&clause.gap);
+        self.wrapped("tw-expression", |_| ());
 
         if clause.kind == "else" {
-            self.emit_content(&clause.body);
+            self.hook(&clause.hook);
             if let Err(e) = self.fb.br(merge_block, &[]) {
                 self.record_core_error(e);
             }
@@ -1336,7 +1059,7 @@ impl TranslateCtx<'_> {
         }
 
         self.fb.switch_to_block(then_block);
-        self.emit_content(&clause.body);
+        self.hook(&clause.hook);
         self.emit_gaps(&clauses[index + 1..]);
         if let Err(e) = self.fb.br(merge_block, &[]) {
             self.record_core_error(e);
@@ -1397,56 +1120,62 @@ impl TranslateCtx<'_> {
     // ── (link:) ────────────────────────────────────────────────────
 
     fn emit_link_macro(&mut self, mac: &MacroNode) {
-        self.lower_link_macro_as_value(mac);
-    }
-
-    fn lower_link_macro_as_value(&mut self, mac: &MacroNode) -> ValueId {
-        if let Some(arg) = mac.args.first() {
-            let text = self.lower_expr(arg);
-
-            if mac.hook.is_some() {
-                self.refuse_closure("(link:)", "its hook")
-            } else {
-                self.print(text)
-            }
+        if mac.args.is_empty() {
+            self.unhandled_macro(mac, "without an argument");
+        } else if mac.hook.is_some() {
+            self.refuse_closure("(link:)", "its hook");
         } else {
-            self.unhandled_macro(mac, "without an argument")
+            self.unhandled_macro(mac, "without its own hook");
         }
     }
 
     fn emit_link_goto(&mut self, mac: &MacroNode) {
-        self.lower_link_goto_as_value(mac);
-    }
-
-    fn lower_link_goto_as_value(&mut self, mac: &MacroNode) -> ValueId {
-        if mac.args.len() >= 2 {
-            let text = self.lower_expr(&mac.args[0]);
-            let passage = self.lower_expr(&mac.args[1]);
-            self.passage_link(text, passage)
-        } else if let Some(arg) = mac.args.first() {
-            let text = self.lower_expr(arg);
-            self.passage_link(text, text)
-        } else {
-            self.unhandled_macro(mac, "without arguments")
+        let args: Vec<ValueId> = mac.args.iter().map(|arg| self.lower_expr(arg)).collect();
+        let constants: Option<Vec<String>> = args
+            .iter()
+            .map(|&arg| match self.fb.try_get_const(arg) {
+                Some(Constant::String(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        let version = self.story.version;
+        let link = match constants.as_deref() {
+            Some([text]) if !text.is_empty() => parser::parse_link(text, None, mac.span, version),
+            Some([text, passage]) if !text.is_empty() => {
+                parser::parse_link(text, Some(passage), mac.span, version)
+            }
+            Some(_) => {
+                self.unhandled_macro(mac, "without a text, or with more than two arguments");
+                return;
+            }
+            None => {
+                self.unhandled_macro(
+                    mac,
+                    "of a computed text or passage name, which Harlowe renders as markup",
+                );
+                return;
+            }
+        };
+        match link {
+            Ok(link) => self.passage_link(&link),
+            Err(reason) => {
+                self.unhandled(reason);
+            }
         }
     }
 
     // ── Changers ───────────────────────────────────────────────────
 
-    fn emit_changer(&mut self, mac: &MacroNode) {
-        self.lower_changer_as_value(mac);
-    }
-
     /// A changer in passage content that has no hook of its own is either composed with the
     /// changers after it (`(ch1)+(ch2)[hook]`, `(ch1)(ch2)[hook]`), which the runtime cannot do
     /// (it has no composed changer value), or not attached to anything, which Harlowe reports
     /// as an error. Both are refused.
-    fn refuse_unattached_changer(&mut self, mac: &MacroNode) -> ValueId {
+    fn refuse_unattached_changer(&mut self, mac: &MacroNode) {
         self.unhandled_macro(
             mac,
             "without its own hook: composing changers is not implemented, and Harlowe reports \
              an unattached changer as an error",
-        )
+        );
     }
 
     /// Lower an argument of the changer macro `name`. A colour name given directly to
@@ -1478,106 +1207,71 @@ impl TranslateCtx<'_> {
         value
     }
 
-    fn lower_changer_as_value(&mut self, mac: &MacroNode) -> Option<ValueId> {
-        let builder_name = match mac.name.as_str() {
-            "color" | "colour" | "textcolour" | "textcolor" => "h_color",
-            "background" => "h_background",
-            "textstyle" => "h_text_style",
-            "font" => "h_font",
-            "opacity" => "h_opacity",
-            "css" => "h_css",
-            "transition" | "t8n" | "transitionarrive" => "h_transition",
-            "transitiondepart" => "h_transition_depart",
-            "hoverstyle" => "h_hover_style",
+    /// Emit a changer that has a hook.
+    fn emit_changer(&mut self, mac: &MacroNode) {
+        let function = match mac.name.as_str() {
+            "color" | "colour" | "textcolour" | "textcolor" => "h_open_color",
+            "background" => "h_open_background",
+            "textstyle" => "h_open_text_style",
+            "font" => "h_open_font",
+            "opacity" => "h_open_opacity",
+            "css" => "h_open_css",
+            "transition" | "t8n" | "transitionarrive" => "h_open_transition",
+            "transitiondepart" => "h_open_transition_depart",
+            "hoverstyle" => "h_open_hover_style",
             _ => {
-                return Some(
-                    self.unhandled_macro(mac, "changer has no runtime function to lower to"),
-                );
+                self.unhandled_macro(mac, "changer has no runtime function to lower to");
+                return;
             }
         };
-
-        // Every remaining runtime builder takes exactly one value before its children; any
-        // further argument would be read as hook content. (`(text-style:)` takes several
-        // styles in Harlowe, which the runtime does not.)
-        if mac.args.len() != 1 {
-            return Some(self.unhandled_macro(mac, "must be given exactly one argument"));
+        // (`(text-style:)` takes several styles in Harlowe, which the runtime does not.)
+        let [arg] = &mac.args[..] else {
+            self.unhandled_macro(mac, "must be given exactly one argument");
+            return;
+        };
+        let Some(hook) = &mac.hook else {
+            return self.refuse_unattached_changer(mac);
+        };
+        let arg = self.lower_changer_arg(&mac.name, arg);
+        if let Some(Constant::String(name)) = self.fb.try_get_const(arg) {
+            let is_drawn = match function {
+                "h_open_text_style" => TEXT_STYLES.contains(&name.as_ref()),
+                "h_open_transition" | "h_open_transition_depart" => {
+                    TRANSITIONS.contains(&name.to_lowercase().replace(['-', '_'], "").as_str())
+                }
+                _ => true,
+            };
+            if !is_drawn {
+                let reason = format!("the runtime does not implement `{name}`");
+                self.unhandled_macro(mac, &reason);
+            }
         }
-
-        if let Some(ref hook) = mac.hook {
-            // Changer with hook → h.color("red", child1, child2)
-            let mut call_args: Vec<ValueId> = mac
-                .args
-                .iter()
-                .map(|a| self.lower_changer_arg(&mac.name, a))
-                .collect();
-            let children: Vec<ValueId> = self.lower_children_as_values(hook);
-            call_args.extend(children);
-            Some(self.content(builder_name, &call_args))
-        } else if !matches!(
-            mac.name.as_str(),
-            "color" | "colour" | "background" | "font" | "opacity" | "css" | "transition"
-        ) {
-            // The runtime applies a changer value by its own (hyphenated) name; only the
-            // names above are spelled identically after Harlowe name normalisation.
-            Some(self.unhandled_macro(
-                mac,
-                "changer value: the runtime does not recognise this normalised name",
-            ))
-        } else {
-            // Changer in expression context (no hook) → create_changer value
-            let changer_name = self.fb.const_string(&mac.name);
-            let args: Vec<ValueId> = mac
-                .args
-                .iter()
-                .map(|a| self.lower_changer_arg(&mac.name, a))
-                .collect();
-            let mut call_args = vec![changer_name];
-            call_args.extend(args);
-            Some(self.runtime("create_changer", &call_args, None))
-        }
+        self.content(function, &[arg]);
+        self.changed_hook(hook);
     }
 
     // ── (live:) ────────────────────────────────────────────────────
 
     fn emit_live(&mut self, mac: &MacroNode) {
-        self.lower_live_as_value(mac);
-    }
-
-    fn lower_live_as_value(&mut self, mac: &MacroNode) -> ValueId {
         if mac.args.is_empty() {
             self.unhandled_macro(mac, "without an interval");
         }
-
         if mac.hook.is_some() {
-            self.refuse_closure("(live:)", "its hook")
+            self.refuse_closure("(live:)", "its hook");
         } else {
-            self.unhandled_macro(mac, "without a hook")
+            self.unhandled_macro(mac, "without a hook");
         }
     }
 
     // ── Value macros (standalone) ──────────────────────────────────
 
     fn emit_value_macro_standalone(&mut self, mac: &MacroNode) {
-        let val = self.lower_value_macro_as_value(mac);
-        // If it has a hook, the styled call already emitted; otherwise print it
-        if mac.hook.is_none() {
-            self.print(val);
-        }
-    }
-
-    fn lower_value_macro_as_value(&mut self, mac: &MacroNode) -> ValueId {
         let args: Vec<ValueId> = mac.args.iter().map(|a| self.lower_expr(a)).collect();
-        let Some(result) = self.value_macro(&mac.name, &args) else {
-            return self.unhandled_macro(mac, "has no function in the runtime");
-        };
-        if let Some(ref hook) = mac.hook {
-            // Value macro with hook — use styled()
-            let children: Vec<ValueId> = self.lower_children_as_values(hook);
-            let mut styled_args = vec![result];
-            styled_args.extend(children);
-            self.content("h_styled", &styled_args)
-        } else {
-            result
+        match self.value_macro(&mac.name, &args) {
+            Some(value) => self.show_value(value),
+            None => {
+                self.unhandled_macro(mac, "has no function in the runtime");
+            }
         }
     }
 
@@ -2111,6 +1805,57 @@ impl TranslateCtx<'_> {
     }
 }
 
+/// The styles of `(text-style:)` that the runtime implements (`applyChanger`).
+const TEXT_STYLES: &[&str] = &[
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "mark",
+    "condense",
+    "expand",
+    "mirror",
+    "upside-down",
+];
+
+/// The transitions that the runtime implements (`TRANSITION_NAMES`).
+const TRANSITIONS: &[&str] = &[
+    "dissolve",
+    "fade",
+    "rumble",
+    "shudder",
+    "pulse",
+    "flicker",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "fadeleft",
+    "faderight",
+    "fadeup",
+    "fadedown",
+    "blur",
+];
+
+/// Whether there is any `{` `}` in what the nodes show.
+fn has_collapsed(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match &node.kind {
+        NodeKind::Element { tag, children, .. } => tag == "tw-collapsed" || has_collapsed(children),
+        NodeKind::Macro(mac) => {
+            mac.hook
+                .as_ref()
+                .is_some_and(|hook| has_collapsed(&hook.body))
+                || mac
+                    .clauses
+                    .iter()
+                    .any(|clause| has_collapsed(&clause.gap) || has_collapsed(&clause.hook.body))
+        }
+        NodeKind::Hook(hook) | NodeKind::ChangerApply { hook, .. } => has_collapsed(&hook.body),
+        NodeKind::Link(link) => has_collapsed(&link.content),
+        NodeKind::Text(_) | NodeKind::VarInterp(_) | NodeKind::Unsupported(_) => false,
+    })
+}
+
 /// Whether a string is a colour to Harlowe itself: `#` and 3 or 6 hexadecimal digits
 /// (`Colour.isHexString`), or `rgb`, `rgba`, `hsl` or `hsla` of 3 or 4 numbers
 /// (`Colour.isCSS3Function`).
@@ -2147,8 +1892,11 @@ fn is_colour_code(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harlowe::parser;
     use reincarnate_core::ir::inst::Op;
+
+    fn parse(source: &str) -> PassageAst {
+        parser::parse(source, FormatVersion::new(3, 3, 5))
+    }
 
     /// A story of no other passages.
     fn story(version: FormatVersion) -> StoryContext<'static> {
@@ -2185,7 +1933,7 @@ mod tests {
             "(set: _a to 1)(set: $r to (folded: each _x making _y via _x + _y + _a, 1, 2))",
             "(set: _a to 1)(for: each _x, ...(a: 1, 2))[(print: _x)]",
         ] {
-            let ast = parser::parse(src);
+            let ast = parse(src);
             assert!(
                 translate("test", &ast, "").is_err(),
                 "expected a hard error for {src}"
@@ -2195,7 +1943,7 @@ mod tests {
 
     #[test]
     fn test_plain_text_emits_h_text() {
-        let ast = parser::parse("Hello world");
+        let ast = parse("Hello world");
         let result = translate("test", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test");
         assert_eq!(result.func.sig.params.len(), 2);
@@ -2206,7 +1954,7 @@ mod tests {
     /// their results, in order.
     fn calls(src: &str) -> Vec<(String, Type)> {
         let mut mb = ModuleBuilder::new("test");
-        let ast = parser::parse(src);
+        let ast = parse(src);
         let story = story(FormatVersion::new(3, 3, 5));
         let func = match translate_passage("test", &ast, src, &story, &mut mb) {
             Ok(result) => result.func,
@@ -2239,31 +1987,6 @@ mod tests {
         calls(src).into_iter().map(|(name, _)| name).collect()
     }
 
-    #[test]
-    fn content_is_a_dom_node() {
-        let mut mb = ModuleBuilder::new("test");
-        let ast = parser::parse("Hello\n(print: 1)");
-        let story = story(FormatVersion::new(3, 3, 5));
-        let func = translate_passage("test", &ast, "", &story, &mut mb)
-            .unwrap()
-            .func;
-        let calls = calls_in(&func, &mb);
-        let module = mb.build();
-        let name = |ty: &Type| match ty {
-            Type::Instance(id, _) => module.type_name_opt(*id).map(str::to_string),
-            _ => None,
-        };
-        let params: Vec<_> = func.sig.params.iter().map(name).collect();
-        assert_eq!(
-            params,
-            [Some("HarloweRuntime".into()), Some("HarloweContext".into())]
-        );
-        assert_eq!(calls.len(), 3);
-        for (function, ty) in &calls {
-            assert_eq!(name(ty).as_deref(), Some("Node"), "{function}");
-        }
-    }
-
     /// Harlowe 3.3.7: `"red"` is CSS's red, and a background is an image unless it is a
     /// colour code.
     #[test]
@@ -2277,36 +2000,81 @@ mod tests {
             ("(background: \"a.png\")[a]", false),
             ("(color: \"rgb(1, 2)\")[a]", false),
         ] {
-            let result = translate("test", &parser::parse(src), src);
+            let result = translate("test", &parse(src), src);
             assert_eq!(result.is_ok(), taken, "{src}");
         }
     }
 
-    /// The attributes of an element are not among its content.
+    /// What a hook or an element shows is drawn between its opening and its end, whatever it
+    /// is.
     #[test]
-    fn attributes_are_apart_from_the_content() {
-        assert_eq!(
-            names("<b class=\"x\">a</b><b>c</b><em>d</em>"),
-            [
-                "h_text",
-                "h_element_with_attributes",
-                "h_text",
-                "h_element",
-                "h_text",
-                "h_em"
-            ]
-        );
+    fn content_is_drawn_in_its_element() {
+        for (src, expected) in [
+            (
+                "<b class=\"x\">a</b>.",
+                &["h_open_element", "h_text", "h_close", "h_text"][..],
+            ),
+            (
+                "(color: green)[a *b*]",
+                &[
+                    "h_open_color",
+                    "h_text",
+                    "h_open_element",
+                    "h_text",
+                    "h_close",
+                    "h_close",
+                ],
+            ),
+            (
+                "<b>(set: $x to 1)|a>[c]</b>",
+                &[
+                    "h_open_element",
+                    "state_set",
+                    "h_open_element",
+                    "h_text",
+                    "h_close",
+                    "h_close",
+                ],
+            ),
+            (
+                "a\n<img src=\"b.png\">",
+                &["h_text", "h_br", "h_void_element"],
+            ),
+            (
+                "[[Go //on//!->Hall]]",
+                &[
+                    "h_open_link",
+                    "h_text",
+                    "h_open_element",
+                    "h_text",
+                    "h_close",
+                    "h_text",
+                    "h_close",
+                ],
+            ),
+            (
+                "(link-goto: \"Go on.\", \"Hall\")",
+                &["h_open_link", "h_text", "h_close"],
+            ),
+        ] {
+            assert_eq!(names(src), expected, "{src}");
+        }
     }
 
-    /// Harlowe renders the text of a link as markup.
     #[test]
-    fn link_text_is_plain() {
-        assert_eq!(names("[[Go on->Hall]]"), ["h_link"]);
-        for src in ["[[''Go''->Hall]]", "(link-goto: $a, \"Hall\")"] {
-            assert!(
-                translate("test", &parser::parse(src), src).is_err(),
-                "{src}"
-            );
+    fn content_whose_place_or_text_is_not_known_is_refused() {
+        for src in [
+            "(link-goto: $a, \"Hall\")",
+            "[[a->$b]]",
+            "{(if: true)[(if: true) [a]]}",
+            "(text-style: \"shudder\")[a]",
+            "(transition: \"zoom\")[a]",
+            "<b collapsing=\"true\">a</b>",
+            "|a)[b]",
+            "(color: red)[a]<b|",
+            "(if: $a)",
+        ] {
+            assert!(translate("test", &parse(src), src).is_err(), "{src}");
         }
     }
 
@@ -2364,7 +2132,7 @@ mod tests {
         use reincarnate_core::pipeline::PassConfig;
         let src = format!("(if: {condition})[Y](else:)[N]");
         let mut mb = ModuleBuilder::new("test");
-        let ast = parser::parse(&src);
+        let ast = parse(&src);
         let func = translate_passage("test", &ast, &src, &story(version), &mut mb)?.func;
         let id = mb.add_function(func).unwrap();
         let pipeline =
@@ -2433,7 +2201,7 @@ mod tests {
     /// Whether the right side is compared too depends on its value.
     #[test]
     fn an_elided_comparison_needs_the_type_of_the_operand() {
-        let ok = |src: &str| translate("test", &parser::parse(src), src).is_ok();
+        let ok = |src: &str| translate("test", &parse(src), src).is_ok();
         assert!(ok("(if: $a > 1 and $b > 1)[x]"));
         assert!(ok("(if: $a and $b)[x]"));
         assert!(!ok("(if: $a > 1 and $b)[x]"));
@@ -2466,7 +2234,7 @@ mod tests {
             passages,
             current_passage: current,
         };
-        let func = translate_passage("test", &parser::parse(src), src, &story, &mut mb)?.func;
+        let func = translate_passage("test", &parse(src), src, &story, &mut mb)?.func;
         let calls = calls_in(&func, &mb);
         Ok((func, calls))
     }
@@ -2523,8 +2291,8 @@ mod tests {
     fn content_is_drawn_by_the_renderer() {
         for (src, function) in [
             ("Hello", "h_text"),
-            ("[[Start->Begin]]", "h_link"),
-            ("(color: green)[Hello]", "h_color"),
+            ("[[Start->Begin]]", "h_open_link"),
+            ("(color: green)[Hello]", "h_open_color"),
             ("(print: 1)", "h_print"),
             ("(print: $x)", "h_print_markup"),
         ] {
@@ -2534,14 +2302,14 @@ mod tests {
 
     #[test]
     fn test_set_produces_state_set() {
-        let ast = parser::parse("(set: $x to 1)");
+        let ast = parse("(set: $x to 1)");
         let result = translate("test_set", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_set");
     }
 
     #[test]
     fn test_if_creates_blocks() {
-        let ast = parser::parse("(if: $x < 1)[yes](else:)[no]");
+        let ast = parse("(if: $x < 1)[yes](else:)[no]");
         let result = translate("test_if", &ast, "").unwrap();
         // Should have multiple blocks for the if/else
         assert!(result.func.blocks.len() >= 3);
@@ -2549,7 +2317,7 @@ mod tests {
 
     #[test]
     fn test_goto_produces_navigation() {
-        let ast = parser::parse("(goto: \"Some Passage\")");
+        let ast = parse("(goto: \"Some Passage\")");
         let result = translate("test_goto", &ast, "").unwrap();
         assert_eq!(result.func.name, "passage_test_goto");
     }
@@ -2566,7 +2334,7 @@ mod tests {
 You are at the plaza
 
 (if: $fearStat < 70)[Normal text](else:)[(color: magenta+white)[Spooked text]]"#;
-        let ast = parser::parse(src);
+        let ast = parse(src);
         let result = translate("complex", &ast, src).unwrap();
         assert!(!result.func.blocks.is_empty());
     }
@@ -2600,7 +2368,7 @@ You are at the plaza
             "(set: _t to 1)(link: \"x\")[(print: _t)]",
             "(set: $b to bind _t)",
         ] {
-            let ast = parser::parse(src);
+            let ast = parse(src);
             assert!(
                 translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
@@ -2617,7 +2385,7 @@ You are at the plaza
             "(if: ($a is $b) and true)[x]",
             "(if: red > 1)[x]",
         ] {
-            match translate("t", &parser::parse(src), src) {
+            match translate("t", &parse(src), src) {
                 Ok(_) => panic!("expected a hard error for {src}"),
                 Err(e) => assert!(!e.to_string().contains("reports"), "{src}: {e}"),
             }
@@ -2634,7 +2402,7 @@ You are at the plaza
             "(if: (5 matches number) and true)[x]",
             "(print: (a: 1 matches 2, 3))",
         ] {
-            match translate("t", &parser::parse(src), src) {
+            match translate("t", &parse(src), src) {
                 Ok(_) => panic!("expected a hard error for {src}"),
                 Err(e) => assert!(e.to_string().contains("unexpected token"), "{src}: {e}"),
             }
@@ -2698,7 +2466,7 @@ You are at the plaza
             "(print: red)",
             "(set: $c to (text-colour: red + blue))",
         ] {
-            let ast = parser::parse(src);
+            let ast = parse(src);
             assert!(
                 translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
@@ -2731,7 +2499,7 @@ You are at the plaza
             "(set: $r to (repeated: 3, \"x\"))",
             "(set: $r to (trimmed: \" x \"))",
         ] {
-            let ast = parser::parse(src);
+            let ast = parse(src);
             assert!(
                 translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"
@@ -2749,7 +2517,7 @@ You are at the plaza
             "(restart:)",
             "(reload:)",
         ] {
-            let ast = parser::parse(src);
+            let ast = parse(src);
             assert!(
                 translate("t", &ast, src).is_err(),
                 "expected a hard error for {src}"

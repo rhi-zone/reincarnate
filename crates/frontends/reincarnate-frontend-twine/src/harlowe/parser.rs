@@ -1,1588 +1,536 @@
-//! Recursive descent parser for Harlowe passage content.
+//! Parser for Harlowe passage content.
 //!
-//! Scans passage source for `(macro: args)`, `[hooks]`, `[[links]]`,
-//! variable interpolation (`$var`, `_var`), HTML tags, and plain text.
-//! Error recovery: accumulates errors without aborting.
+//! `markup` finds the tokens and `html` what they show; this attaches hooks to the macros
+//! before them, as Harlowe does when it runs a passage (`section`), and reads the arguments
+//! of macros.
+
+use std::collections::VecDeque;
 
 use super::ast::*;
 use super::expr;
+use super::html::{self, HookSource, Shown};
 use super::lexer::ExprLexer;
 use super::macros;
-use crate::html_util;
+use super::markup::{self, Dialect, Kind, Token};
+use super::translate::is_js_whitespace;
+use super::FormatVersion;
 
-/// Parse a Harlowe passage into an AST.
-pub fn parse(source: &str) -> PassageAst {
-    let mut parser = Parser::new(source);
-    let body = parser.parse_body(false);
+/// Parse a passage of a story made with `version` of Harlowe into an AST.
+pub fn parse(source: &str, version: FormatVersion) -> PassageAst {
+    let body = in_every_dialect(version, |dialect| {
+        let parser = Parser {
+            source,
+            dialect,
+            span: None,
+        };
+        parser.markup(Span::new(0, source.len()))
+    });
     PassageAst {
-        body,
-        errors: parser.errors,
+        body: body.unwrap_or_else(|reason| vec![unsupported(reason)]),
+    }
+}
+
+/// Read a link with the given text and name of a passage, which is the text if the source
+/// has none.
+pub fn parse_link(
+    text: &str,
+    passage: Option<&str>,
+    span: Span,
+    version: FormatVersion,
+) -> Result<LinkNode, String> {
+    in_every_dialect(version, |dialect| link(text, passage, span, dialect))
+}
+
+/// What `parse` gives in the dialect of `version`, or the reason why it is not known.
+fn in_every_dialect<T: std::fmt::Debug>(
+    version: FormatVersion,
+    parse: impl Fn(Dialect) -> T,
+) -> Result<T, String> {
+    let mut results = Dialect::of_version(version).into_iter().map(parse);
+    let first = results
+        .next()
+        .ok_or("markup of a Harlowe version before 3.0.2 or after 3.3.9")?;
+    if results.any(|other| format!("{other:?}") != format!("{first:?}")) {
+        return Err(
+            "markup that the known Harlowe versions before and after the one of the story read \
+             differently"
+                .to_string(),
+        );
+    }
+    Ok(first)
+}
+
+fn unsupported(reason: String) -> Node {
+    Node {
+        kind: NodeKind::Unsupported(reason),
+        span: Span::new(0, 0),
+    }
+}
+
+/// Harlowe's `unescape`.
+fn unescape(text: &str) -> String {
+    text.replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&zwnj;", "\u{200c}")
+        .replace("&amp;", "&")
+}
+
+/// The text of what is shown, or `None` if it is not known before the story runs.
+fn text_of(shown: &[Shown]) -> Option<String> {
+    let mut all = String::new();
+    for item in shown {
+        match item {
+            Shown::Text(text) => all += text,
+            // The whitespace in it is changed.
+            Shown::Element { tag, .. } if tag == "tw-collapsed" => return None,
+            Shown::Element { children, .. } => all += &text_of(children)?,
+            Shown::Expression(_) | Shown::Hook { .. } | Shown::Unsupported(_) => return None,
+        }
+    }
+    Some(all)
+}
+
+fn link(text: &str, passage: Option<&str>, span: Span, dialect: Dialect) -> LinkNode {
+    // An empty name counts as none.
+    let passage = passage.filter(|name| !name.is_empty()).unwrap_or(text);
+    let name = unescape(passage);
+    let tokens = markup::lex(&name, Span::new(0, name.len()), dialect);
+    let evaluated = html::show(&name, &tokens, dialect);
+    // Harlowe shows the text in a `tw-link` or `tw-broken-link`, and lexes it with the tag.
+    let content = |tag: &str| {
+        let source = format!("{tag}{text}</x-link>");
+        let parser = Parser {
+            source: &source,
+            dialect,
+            span: Some(span),
+        };
+        let mut nodes = parser.markup(Span::new(0, source.len()));
+        let is_one = nodes.len() == 1;
+        match nodes.pop().map(|node| node.kind) {
+            Some(NodeKind::Element { tag, children, .. }) if is_one && tag == "x-link" => {
+                Some(children)
+            }
+            _ => None,
+        }
+    };
+    // Harlowe 3.0 has a mistake in the tag of links that are not broken.
+    let is_same_if_broken = !dialect.is_3_0
+        || format!("{:?}", content("<x-link \">")) == format!("{:?}", content("<x-link>"));
+    let content = content("<x-link>")
+        .filter(|_| is_same_if_broken)
+        .unwrap_or_else(|| {
+            vec![unsupported(format!(
+                "link text `{text}`, whose markup does not end in the link"
+            ))]
+        });
+    LinkNode {
+        content,
+        passage: text_of(&evaluated),
+        own_name: (!dialect.is_3_0 && passage == text).then(|| text.to_string()),
+        has_elements: evaluated
+            .iter()
+            .any(|item| matches!(item, Shown::Element { .. })),
     }
 }
 
 struct Parser<'a> {
     source: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    errors: Vec<ParseError>,
+    dialect: Dialect,
+    /// Where in the passage `source` is from, if it is not the passage.
+    span: Option<Span>,
 }
 
-impl<'a> Parser<'a> {
-    fn new(source: &'a str) -> Self {
-        Self {
-            source,
-            bytes: source.as_bytes(),
-            pos: 0,
-            errors: Vec::new(),
-        }
+impl Parser<'_> {
+    fn text(&self, span: Span) -> &str {
+        &self.source[span.start..span.end]
     }
 
-    fn at_end(&self) -> bool {
-        self.pos >= self.bytes.len()
+    fn markup(&self, span: Span) -> Vec<Node> {
+        let tokens = markup::lex(self.source, span, self.dialect);
+        self.nodes(html::show(self.source, &tokens, self.dialect))
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
-    }
-
-    fn remaining(&self) -> &str {
-        &self.source[self.pos..]
-    }
-
-    /// Lookahead: does the `(` at current position start a macro (`(name:…)`)?
-    /// Returns false for prose like `(obviously)`.
-    fn looks_like_macro(&self) -> bool {
-        let mut i = self.pos + 1; // skip `(`
-                                  // Scan past name chars
-        while i < self.bytes.len()
-            && (self.bytes[i].is_ascii_alphanumeric()
-                || self.bytes[i] == b'-'
-                || self.bytes[i] == b'_')
-        {
-            i += 1;
-        }
-        // Empty name → `(` followed by non-name char, could be `($var)` etc.
-        if i == self.pos + 1 {
-            return true;
-        }
-        // Skip whitespace
-        while i < self.bytes.len() && self.bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        // Must have `:` after name to be a macro
-        i < self.bytes.len() && self.bytes[i] == b':'
-    }
-
-    fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.errors.push(ParseError {
-            span,
-            message: message.into(),
-        });
-    }
-
-    /// Parse body content until end of input or a closing `]`.
-    /// If `in_hook` is true, stop at `]`.
-    fn parse_body(&mut self, in_hook: bool) -> Vec<Node> {
+    fn nodes(&self, shown: Vec<Shown>) -> Vec<Node> {
         let mut nodes = Vec::new();
-
-        while !self.at_end() {
-            if in_hook && self.peek() == Some(b']') {
-                break;
-            }
-
-            if let Some(node) = self.parse_node(in_hook) {
-                nodes.push(node);
-            }
+        let mut shown = VecDeque::from(shown);
+        while let Some(item) = shown.pop_front() {
+            let (kind, span) = match item {
+                Shown::Expression(token) => {
+                    let span = self.span.unwrap_or(token.span);
+                    (self.expression(&token, span, &mut shown), span)
+                }
+                item => (self.shown(item), Span::new(0, 0)),
+            };
+            nodes.push(Node { kind, span });
         }
-
         nodes
     }
 
-    /// Parse a single node from the current position.
-    fn parse_node(&mut self, in_hook: bool) -> Option<Node> {
-        match self.peek()? {
-            b'(' => self.parse_macro(in_hook),
-            b'[' => {
-                if self.peek_at(1) == Some(b'[') {
-                    self.parse_link()
-                } else {
-                    // Bare `[content]` — a right-sided hook (possibly `[content]<name|`).
-                    // Parse as a nested hook so the `]` doesn't close an outer hook.
-                    self.parse_right_sided_hook()
-                }
+    /// The node of something that does not depend on what comes after it.
+    fn shown(&self, item: Shown) -> NodeKind {
+        match item {
+            Shown::Text(text) => NodeKind::Text(text),
+            Shown::Element {
+                tag,
+                attrs,
+                children,
+            } => NodeKind::Element {
+                tag,
+                attrs,
+                children: self.nodes(children),
+            },
+            Shown::Hook {
+                name,
+                hidden,
+                source,
+            } => NodeKind::Hook(Hook {
+                name,
+                hidden,
+                is_apart: false,
+                body: match source {
+                    HookSource::Markup(span) => self.markup(span),
+                    HookSource::Tokens(tokens) => {
+                        self.nodes(html::show(self.source, &tokens, self.dialect))
+                    }
+                },
+            }),
+            Shown::Unsupported(reason) => NodeKind::Unsupported(reason),
+            Shown::Expression(token) => {
+                NodeKind::Unsupported(format!("`{}` where it is", self.text(token.span)))
             }
-            b'$' => self.parse_var_interp(),
-            b'_' if self.peek_at(1).is_some_and(|c| c.is_ascii_alphanumeric()) => {
-                self.parse_temp_var_interp()
-            }
-            b'<' => {
-                if self.remaining().starts_with("<!--") {
-                    self.parse_comment()
-                } else if self
-                    .peek_at(1)
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == b'/')
-                {
-                    self.parse_html()
-                } else {
-                    self.parse_text(in_hook)
-                }
-            }
-            b'\n' => {
-                let start = self.pos;
-                self.pos += 1;
-                Some(Node {
-                    kind: NodeKind::LineBreak,
-                    span: Span::new(start, self.pos),
-                })
-            }
-            // Markup delimiters
-            b'*' if self.peek_at(1) == Some(b'*') => {
-                if self.peek_at(2) == Some(b'*') {
-                    self.parse_markup_compound("***", "strong", "em", in_hook)
-                } else {
-                    self.parse_markup("**", "strong", in_hook)
-                }
-            }
-            b'*' if !in_hook || self.peek_at(1).is_some_and(|c| c != b']') => {
-                self.parse_markup("*", "em", in_hook)
-            }
-            b'\'' if self.peek_at(1) == Some(b'\'') => self.parse_markup("''", "strong", in_hook),
-            b'/' if self.peek_at(1) == Some(b'/') => self.parse_markup("//", "em", in_hook),
-            b'~' if self.peek_at(1) == Some(b'~') => self.parse_markup("~~", "del", in_hook),
-            b'^' if self.peek_at(1) == Some(b'^') => self.parse_markup("^^", "sup", in_hook),
-            b'`' => self.parse_verbatim(),
-            b'|' if self.looks_like_named_hook() => self.parse_named_hook(),
-            _ => self.parse_text(in_hook),
         }
     }
 
-    /// Parse a macro: `(name: args)` with optional trailing `[hook]`.
-    fn parse_macro(&mut self, in_hook: bool) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // skip `(`
-
-        // Parse macro name
-        let name_start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphanumeric()
-                || self.bytes[self.pos] == b'-'
-                || self.bytes[self.pos] == b'_')
-        {
-            self.pos += 1;
+    /// Take the hook that is next but for whitespace and line breaks, and those with it.
+    fn take_hook(&self, shown: &mut VecDeque<Shown>) -> Option<Hook> {
+        let gap = gap_length(shown);
+        if !matches!(shown.get(gap), Some(Shown::Hook { .. })) {
+            return None;
         }
-        // Harlowe: macro names are case-, dash-, and underscore-insensitive.
-        // Normalize by stripping all non-alphanumeric chars and lowercasing.
-        let name = macros::normalize_macro_name(&self.source[name_start..self.pos]);
+        shown.drain(..gap);
+        match self.shown(shown.pop_front()?) {
+            NodeKind::Hook(hook) => Some(Hook {
+                is_apart: gap > 0,
+                ..hook
+            }),
+            _ => None,
+        }
+    }
 
-        if name.is_empty() {
-            // Check for dynamic macro call: `($storyVar: args)` or `(_tempVar: args)`.
-            // The callee is a variable holding a `(macro:)` closure.
-            let prefix = self.peek();
-            if prefix == Some(b'$') || prefix == Some(b'_') {
-                let sigil = self.bytes[self.pos] as char;
-                self.pos += 1; // skip `$` or `_`
-                let var_start = self.pos;
-                while self.pos < self.bytes.len()
-                    && (self.bytes[self.pos].is_ascii_alphanumeric()
-                        || self.bytes[self.pos] == b'_')
-                {
-                    self.pos += 1;
-                }
-                let var_name = &self.source[var_start..self.pos];
-                if !var_name.is_empty() && self.peek() == Some(b':') {
-                    // Valid dynamic macro call — parse as MacroNode with `$name`/`_name`.
-                    let dyn_name = format!("{sigil}{var_name}");
-                    self.pos += 1; // skip `:`
-                    self.skip_whitespace();
-                    let args_text = self.extract_balanced_args();
-                    let args = self.parse_macro_args(&args_text, start);
-                    if self.peek() == Some(b')') {
-                        self.pos += 1;
-                    }
-                    let macro_end = self.pos;
-                    return Some(Node {
-                        kind: NodeKind::Macro(MacroNode {
-                            name: dyn_name,
-                            args,
-                            hook: None,
-                            clauses: Vec::new(),
-                            span: Span::new(start, macro_end),
-                        }),
-                        span: Span::new(start, macro_end),
-                    });
+    fn expression(&self, token: &Token, span: Span, next: &mut VecDeque<Shown>) -> NodeKind {
+        match &token.kind {
+            Kind::Link { text, passage } => {
+                let (text, passage) = (self.text(*text), self.text(*passage));
+                NodeKind::Link(link(text, Some(passage), span, self.dialect))
+            }
+            Kind::Macro { name } => self.macro_call(token, name, span, next),
+            _ => {
+                let name = self.text(token.span).to_string();
+                match self.take_hook(next) {
+                    Some(hook) => NodeKind::ChangerApply { name, hook },
+                    None => NodeKind::VarInterp(name),
                 }
             }
-            // Not a macro — could be a parenthesized expression in text, restore
-            self.pos = start;
-            return self.parse_text(in_hook);
         }
+    }
 
-        // Skip whitespace
-        self.skip_whitespace();
-
-        // Expect `:` after name (for macros with args) or `)` (no args)
-        let args = if self.peek() == Some(b':') {
-            self.pos += 1; // skip `:`
-            self.skip_whitespace();
-
-            // Parse args up to the matching `)`
-            let args_text = self.extract_balanced_args();
-            self.parse_macro_args(&args_text, start)
-        } else if self.peek() == Some(b')') {
-            // No colon — Harlowe macros always require `:`. This is prose like `(obviously)`.
-            self.pos += 1; // consume the `)`
-            let text = self.source[start..self.pos].to_string();
-            return Some(Node {
-                kind: NodeKind::Text(text),
-                span: Span::new(start, self.pos),
+    fn macro_call(
+        &self,
+        token: &Token,
+        source_name: &str,
+        span: Span,
+        next: &mut VecDeque<Shown>,
+    ) -> NodeKind {
+        if has_code_hook(token) {
+            return NodeKind::Unsupported(format!("a hook in the arguments of `({source_name}:)`"));
+        }
+        let args = self.arguments(token, source_name);
+        if source_name.starts_with('$') || source_name.starts_with('_') && !self.dialect.is_3_0 {
+            return NodeKind::Macro(MacroNode {
+                name: source_name.to_string(),
+                args,
+                hook: None,
+                clauses: Vec::new(),
+                span,
             });
-        } else {
-            // Not a real macro
-            self.pos = start;
-            return self.parse_text(in_hook);
-        };
-
-        // Expect closing `)`
-        if self.peek() == Some(b')') {
-            self.pos += 1;
-        } else {
-            self.error(
-                Span::new(start, self.pos),
-                format!("unclosed macro '({name}:'"),
-            );
         }
-
-        let macro_end = self.pos;
-
-        // Check for attached hook `[...]`.
-        let hook = self.try_parse_hook(macros::expects_hook(&name));
-        let has_hook = hook.is_some();
-
-        // For if-chains: collect else-if / else clauses
-        let clauses = if name == "if" || name == "unless" {
-            self.parse_if_clauses()
+        let name = macros::normalize_macro_name(source_name);
+        let hook = if macros::expects_hook(&name) {
+            self.take_hook(next)
+        } else {
+            None
+        };
+        let clauses = if matches!(name.as_str(), "if" | "unless") {
+            self.if_clauses(next)
         } else {
             Vec::new()
         };
-
-        let end = if has_hook || !clauses.is_empty() {
-            self.pos
-        } else {
-            macro_end
-        };
-
-        Some(Node {
-            kind: NodeKind::Macro(MacroNode {
-                name,
-                args,
-                hook,
-                clauses,
-                span: Span::new(start, end),
-            }),
-            span: Span::new(start, end),
+        NodeKind::Macro(MacroNode {
+            name,
+            args,
+            hook,
+            clauses,
+            span,
         })
     }
 
-    /// Extract balanced text for macro args up to the matching `)`.
-    /// Handles nested `(` `)`, `[` `]` brackets, and string literals.
-    /// Inside `[...]` (hook/code content), apostrophes are NOT treated as string
-    /// delimiters — they are plain text (e.g. contractions like `doesn't`).
-    fn extract_balanced_args(&mut self) -> String {
-        let start = self.pos;
-        let mut depth = 1; // We're inside the outer `(`
-        let mut bracket_depth = 0usize; // depth of `[...]` (hook content)
-
-        while !self.at_end() && depth > 0 {
-            match self.bytes[self.pos] {
-                b'[' => {
-                    bracket_depth += 1;
-                    self.pos += 1;
-                }
-                b']' if bracket_depth > 0 => {
-                    // Closing bracket of a nested `[...]` inside args — track depth.
-                    bracket_depth -= 1;
-                    self.pos += 1;
-                }
-                b']' => {
-                    // `]` at bracket_depth == 0 means we've hit the closing bracket of an
-                    // outer hook (e.g. a macro inside `(verbatim:)[...]` that is missing its `)`)
-                    // — stop here so we don't consume past the hook boundary.
-                    break;
-                }
-                b'(' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth > 0 {
-                        self.pos += 1;
-                    }
-                    // Don't advance past the final `)` — caller handles it
-                }
-                b'"' if bracket_depth == 0 => {
-                    self.pos += 1;
-                    while !self.at_end() && self.bytes[self.pos] != b'"' {
-                        if self.bytes[self.pos] == b'\\' {
-                            self.pos += 1; // skip escape
-                        }
-                        self.pos += 1;
-                    }
-                    if !self.at_end() {
-                        self.pos += 1; // skip closing `"`
-                    }
-                }
-                b'\'' if bracket_depth == 0 => {
-                    // Harlowe `'s` possessive — NOT a string delimiter.
-                    // Only enter string-scan mode for `'non-s...'` or `'s` followed by
-                    // an identifier character (e.g. `'stop'`). A bare `'s ` / `'s(` / `'s,`
-                    // is the possessive operator, not a string.
-                    let is_possessive = self.bytes.get(self.pos + 1) == Some(&b's')
-                        && !self
-                            .bytes
-                            .get(self.pos + 2)
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
-                    if is_possessive {
-                        self.pos += 1; // skip `'` as plain text; `s` scanned next iteration
-                    } else {
-                        self.pos += 1; // skip opening `'`
-                        while !self.at_end() && self.bytes[self.pos] != b'\'' {
-                            if self.bytes[self.pos] == b'\\' {
-                                self.pos += 1;
-                            }
-                            self.pos += 1;
-                        }
-                        if !self.at_end() {
-                            self.pos += 1; // skip closing `'`
-                        }
-                    }
-                }
-                _ => self.pos += 1,
-            }
-        }
-
-        self.source[start..self.pos].to_string()
-    }
-
-    /// Parse macro arguments from extracted text.
-    fn parse_macro_args(&mut self, args_text: &str, base_offset: usize) -> Vec<Expr> {
-        if args_text.trim().is_empty() {
+    fn arguments(&self, token: &Token, name: &str) -> Vec<Expr> {
+        // The name has a `:` after it.
+        let text = &self.text(token.inner)[name.len() + 1..];
+        if text.trim().is_empty() {
             return Vec::new();
         }
-        let mut lexer = ExprLexer::new(args_text, base_offset);
-        expr::parse_args(&mut lexer)
+        expr::parse_args(&mut ExprLexer::new(text, token.span.start))
     }
 
-    /// Try to parse the hook `[...]` of a macro. A macro that takes none leaves the
-    /// hook as content of its own.
-    fn try_parse_hook(&mut self, macro_expects_hook: bool) -> Option<Vec<Node>> {
-        if !macro_expects_hook {
-            return None;
-        }
-        // Harlowe removes whitespace and line breaks between a changer and its hook
-        // (`section`, `runExpression`), and shows them after any other macro.
-        let gap_start = self.pos;
-        self.skip_gap();
-        if self.peek() != Some(b'[') {
-            self.pos = gap_start;
-            return None;
-        }
-        self.pos += 1; // skip `[`
-        let hook_start = self.pos - 1;
-        let body = self.parse_body(true);
-        if self.peek() == Some(b']') {
-            self.pos += 1; // skip `]`
-        } else {
-            self.error(Span::new(hook_start, self.pos), "unclosed hook");
-        }
-        Some(body)
-    }
-
-    /// Parse else-if / else clauses that follow an if-block.
-    fn parse_if_clauses(&mut self) -> Vec<IfClause> {
-        let mut clauses = Vec::new();
-
-        loop {
-            // Skip whitespace, newlines, and `\` erasure markers — Harlowe
-            // allows (else:) on a new line or after a `\` whitespace-erasure.
-            let gap_start = self.pos;
-            self.skip_gap();
-
-            // Check for `(else-if:` or `(else:` or `(elseif:`
-            if self.peek() != Some(b'(') {
-                self.pos = gap_start;
+    /// Take the `(else-if:)` and `(else:)` that follow an if-block.
+    fn if_clauses(&self, next: &mut VecDeque<Shown>) -> Vec<IfClause> {
+        let mut clauses: Vec<IfClause> = Vec::new();
+        while clauses.last().is_none_or(|clause| clause.kind != "else") {
+            let gap = gap_length(next);
+            let Some(Shown::Expression(token)) = next.get(gap) else {
+                break;
+            };
+            let Kind::Macro { name: source_name } = &token.kind else {
+                break;
+            };
+            let kind = macros::normalize_macro_name(source_name);
+            // Without a hook it is an error, which the translation of the macro reports.
+            let has_hook = matches!(
+                next.get(
+                    gap + 1
+                        + next
+                            .range(gap + 1..)
+                            .take_while(|item| is_gap(item))
+                            .count()
+                ),
+                Some(Shown::Hook { .. })
+            );
+            if !macros::is_if_clause(&kind) || !has_hook || has_code_hook(token) {
                 break;
             }
-
-            let saved = self.pos;
-
-            // Peek ahead to see if this is an else-if or else macro
-            self.pos += 1;
-            let name_start = self.pos;
-            while self.pos < self.bytes.len()
-                && (self.bytes[self.pos].is_ascii_alphanumeric()
-                    || self.bytes[self.pos] == b'-'
-                    || self.bytes[self.pos] == b'_')
-            {
-                self.pos += 1;
-            }
-            let name = macros::normalize_macro_name(&self.source[name_start..self.pos]);
-
-            if !macros::is_if_clause(&name) {
-                self.pos = gap_start;
+            let mut args = self.arguments(token, source_name);
+            let has_one_argument = args.len() == usize::from(kind != "else");
+            if !has_one_argument {
                 break;
             }
-            let gap = self.parse_gap(gap_start, saved);
-
-            self.skip_whitespace();
-
-            // Parse args (for else-if) or skip colon (for else)
-            let cond = if self.peek() == Some(b':') {
-                self.pos += 1;
-                self.skip_whitespace();
-                if name == "else" {
-                    None
-                } else {
-                    let args_text = self.extract_balanced_args();
-                    if args_text.trim().is_empty() {
-                        None
-                    } else {
-                        let mut lexer = ExprLexer::new(&args_text, saved);
-                        Some(expr::parse_argument(&mut lexer))
-                    }
-                }
-            } else {
-                None
+            let gap = self.nodes(next.drain(..gap).collect());
+            next.pop_front();
+            let Some(hook) = self.take_hook(next) else {
+                break;
             };
-
-            // Close paren
-            if self.peek() == Some(b')') {
-                self.pos += 1;
-            } else {
-                self.error(
-                    Span::new(saved, self.pos),
-                    format!("unclosed macro '({name}:'"),
-                );
-            }
-
-            // Parse hook — else-if/else always expect a hook
-            let body = match self.try_parse_hook(true) {
-                Some(body) => body,
-                None => {
-                    self.error(
-                        Span::new(saved, self.pos),
-                        format!("`({name}:)` without a hook"),
-                    );
-                    Vec::new()
-                }
-            };
-
             clauses.push(IfClause {
                 gap,
-                kind: name,
-                cond,
-                body,
+                kind,
+                cond: args.pop(),
+                hook,
             });
-
-            // After `(else:)[...]`, stop looking for more clauses
-            if clauses.last().is_some_and(|c| c.kind == "else") {
-                break;
-            }
         }
-
         clauses
     }
+}
 
-    /// Parse a `[[text->passage]]` or `[[passage]]` link.
-    fn parse_link(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 2; // skip `[[`
-
-        // Find the closing `]]`
-        let content_start = self.pos;
-        let mut depth = 0;
-        while !self.at_end() {
-            if self.pos + 1 < self.bytes.len()
-                && self.bytes[self.pos] == b']'
-                && self.bytes[self.pos + 1] == b']'
-                && depth == 0
-            {
-                break;
-            }
-            if self.bytes[self.pos] == b'[' {
-                depth += 1;
-            }
-            if self.bytes[self.pos] == b']' && depth > 0 {
-                depth -= 1;
-            }
-            self.pos += 1;
-        }
-
-        let content = &self.source[content_start..self.pos];
-
-        // Skip closing `]]`
-        if self.pos + 1 < self.bytes.len()
-            && self.bytes[self.pos] == b']'
-            && self.bytes[self.pos + 1] == b']'
-        {
-            self.pos += 2;
-        } else {
-            self.error(Span::new(start, self.pos), "unclosed link");
-        }
-
-        // Parse link content: `text->passage` or `passage<-text` or just `passage`
-        let (text, passage) = if let Some(arrow_pos) = content.find("->") {
-            let text = content[..arrow_pos].trim().to_string();
-            let passage = content[arrow_pos + 2..].trim().to_string();
-            (text, passage)
-        } else if let Some(arrow_pos) = content.find("<-") {
-            let passage = content[..arrow_pos].trim().to_string();
-            let text = content[arrow_pos + 2..].trim().to_string();
-            (text, passage)
-        } else {
-            // [[passage]] — text and target are the same
-            let name = content.trim().to_string();
-            (name.clone(), name)
-        };
-
-        Some(Node {
-            kind: NodeKind::Link(LinkNode { text, passage }),
-            span: Span::new(start, self.pos),
-        })
+/// Whether Harlowe looks for a hook past this: whitespace and line breaks.
+fn is_gap(item: &Shown) -> bool {
+    match item {
+        Shown::Text(text) => text.chars().all(is_js_whitespace),
+        Shown::Element { tag, .. } => matches!(tag.as_str(), "br" | "tw-consecutive-br"),
+        _ => false,
     }
+}
 
-    /// Parse a right-sided hook: `[content]` or `[content]<name|`.
-    ///
-    /// Bare `[` in Harlowe content starts a right-sided hook whose body runs to
-    /// the matching `]`.  The optional `<name|` suffix gives the hook a name so
-    /// it can be targeted by `?name` selectors and `(click:)` / `(replace:)`.
-    ///
-    /// We must recurse here so that a nested `]` does NOT close an outer hook.
-    fn parse_right_sided_hook(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // consume `[`
-        let body = self.parse_body(true);
-        if self.peek() == Some(b']') {
-            self.pos += 1; // consume `]`
-        } else {
-            self.error(Span::new(start, self.pos), "unclosed hook");
-        }
+fn gap_length(shown: &VecDeque<Shown>) -> usize {
+    shown.iter().take_while(|item| is_gap(item)).count()
+}
 
-        // Check for right-sided name: `<name|`
-        if self.peek() == Some(b'<') {
-            let saved = self.pos;
-            self.pos += 1; // consume `<`
-            let name_start = self.pos;
-            while self.pos < self.bytes.len()
-                && (self.bytes[self.pos].is_ascii_alphanumeric()
-                    || self.bytes[self.pos] == b'-'
-                    || self.bytes[self.pos] == b'_')
-            {
-                self.pos += 1;
-            }
-            let name = self.source[name_start..self.pos].to_string();
-            if self.peek() == Some(b'|') && !name.is_empty() {
-                self.pos += 1; // consume `|`
-                return Some(Node {
-                    kind: NodeKind::NamedHook { name, body },
-                    span: Span::new(start, self.pos),
-                });
-            }
-            // Not a valid `<name|` — backtrack
-            self.pos = saved;
-        }
-
-        // Unnamed hook: just render the body inline (wrap in an anonymous hook)
-        Some(Node {
-            kind: NodeKind::NamedHook {
-                name: String::new(),
-                body,
-            },
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse a story variable interpolation: `$name`.
-    fn parse_var_interp(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // skip `$`
-        let name_start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
-        {
-            self.pos += 1;
-        }
-
-        if self.pos == name_start {
-            // Just a `$` character, not a variable
-            return Some(Node {
-                kind: NodeKind::Text("$".to_string()),
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        let name = self.source[name_start..self.pos].to_string();
-
-        // Check for $var[hook] pattern (but not $var[[link]])
-        if self.peek() == Some(b'[') && self.peek_at(1) != Some(b'[') {
-            self.pos += 1; // skip [
-            let hook = self.parse_body(true);
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-            } else {
-                self.error(Span::new(start, self.pos), "unclosed hook");
-            }
-            return Some(Node {
-                kind: NodeKind::ChangerApply {
-                    name: format!("${name}"),
-                    hook,
-                },
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        Some(Node {
-            kind: NodeKind::VarInterp(format!("${name}")),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse a temp variable interpolation: `_name`.
-    fn parse_temp_var_interp(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // skip `_`
-        let name_start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
-        {
-            self.pos += 1;
-        }
-        let name = self.source[name_start..self.pos].to_string();
-
-        // Check for _var[hook] pattern (but not _var[[link]])
-        if self.peek() == Some(b'[') && self.peek_at(1) != Some(b'[') {
-            self.pos += 1; // skip [
-            let hook = self.parse_body(true);
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-            } else {
-                self.error(Span::new(start, self.pos), "unclosed hook");
-            }
-            return Some(Node {
-                kind: NodeKind::ChangerApply {
-                    name: format!("_{name}"),
-                    hook,
-                },
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        Some(Node {
-            kind: NodeKind::VarInterp(format!("_{name}")),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse an HTML comment `<!-- ... -->`.
-    fn parse_comment(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 4; // skip `<!--`
-        let content_start = self.pos;
-        while !self.at_end() && !self.remaining().starts_with("-->") {
-            self.pos += 1;
-        }
-        let _content = &self.source[content_start..self.pos];
-        if self.remaining().starts_with("-->") {
-            self.pos += 3;
-        }
-        // Comments are silently discarded
-        Some(Node {
-            kind: NodeKind::Text(String::new()),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse an HTML tag into a structured AST node.
-    fn parse_html(&mut self) -> Option<Node> {
-        let start = self.pos;
-
-        // Scan from `<` to `>`, handling quoted attributes.
-        self.pos += 1; // skip `<`
-        while !self.at_end() && self.bytes[self.pos] != b'>' {
-            if self.bytes[self.pos] == b'"' || self.bytes[self.pos] == b'\'' {
-                let q = self.bytes[self.pos];
-                self.pos += 1;
-                while !self.at_end() && self.bytes[self.pos] != q {
-                    self.pos += 1;
-                }
-                if !self.at_end() {
-                    self.pos += 1;
-                }
-            } else {
-                self.pos += 1;
-            }
-        }
-        if !self.at_end() {
-            self.pos += 1; // skip `>`
-        }
-
-        let raw = &self.source[start..self.pos];
-        let span = Span::new(start, self.pos);
-
-        // Tokenize with html5ever for spec-compliant parsing
-        let kind = if let Some(info) = html_util::tokenize_html_tag(raw) {
-            if info.is_end {
-                NodeKind::HtmlClose(info.name)
-            } else if info.is_void {
-                NodeKind::HtmlVoid {
-                    tag: info.name,
-                    attrs: info.attrs,
-                }
-            } else {
-                NodeKind::HtmlOpen {
-                    tag: info.name,
-                    attrs: info.attrs,
-                }
-            }
-        } else {
-            // Fallback: emit as text if html5ever can't parse it
-            NodeKind::Text(raw.to_string())
-        };
-
-        Some(Node { kind, span })
-    }
-
-    /// Parse inline markup like `**bold**`, `//italic//`, etc.
-    /// Returns the Markup node on success, or falls back to text on failure.
-    fn parse_markup(&mut self, delimiter: &str, tag: &str, in_hook: bool) -> Option<Node> {
-        let start = self.pos;
-        let delim_len = delimiter.len();
-        self.pos += delim_len; // skip opening delimiter
-
-        // Parse body until closing delimiter or end of line
-        while !self.at_end() {
-            // Check for closing delimiter
-            if self.remaining().starts_with(delimiter) {
-                self.pos += delim_len;
-                return Some(Node {
-                    kind: NodeKind::Markup {
-                        tag: tag.to_string(),
-                    },
-                    span: Span::new(start, self.pos),
-                });
-            }
-            // End of line = no closing delimiter found on this line
-            if self.peek() == Some(b'\n') {
-                break;
-            }
-            // Stop at hook boundary
-            if in_hook && self.peek() == Some(b']') {
-                break;
-            }
-            self.parse_node(in_hook);
-        }
-
-        // No closing delimiter found — treat opening as literal text
-        self.pos = start;
-        self.parse_text(in_hook)
-    }
-
-    /// Parse compound markup like `***bold+italic***` → nested Markup nodes.
-    fn parse_markup_compound(
-        &mut self,
-        delimiter: &str,
-        outer_tag: &str,
-        inner_tag: &str,
-        in_hook: bool,
-    ) -> Option<Node> {
-        let start = self.pos;
-        let delim_len = delimiter.len();
-        self.pos += delim_len; // skip opening delimiter
-
-        // Parse body until closing delimiter or end of line
-        while !self.at_end() {
-            if self.remaining().starts_with(delimiter) {
-                self.pos += delim_len;
-                return Some(Node {
-                    kind: NodeKind::Markup {
-                        tag: format!("{outer_tag}+{inner_tag}"),
-                    },
-                    span: Span::new(start, self.pos),
-                });
-            }
-            if self.peek() == Some(b'\n') {
-                break;
-            }
-            if in_hook && self.peek() == Some(b']') {
-                break;
-            }
-            self.parse_node(in_hook);
-        }
-
-        // No closing delimiter — treat as literal text
-        self.pos = start;
-        self.parse_text(in_hook)
-    }
-
-    /// Parse a backtick-delimited verbatim span: `` `...` ``
-    /// Everything between backticks is literal text — `]`, `[`, `(` etc. are not structural.
-    fn parse_verbatim(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // skip opening `
-        while !self.at_end() && self.bytes[self.pos] != b'`' {
-            self.pos += 1;
-        }
-        if !self.at_end() {
-            self.pos += 1; // skip closing `
-        }
-        let text = self.source[start..self.pos].to_string();
-        Some(Node {
-            kind: NodeKind::Text(text),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse a run of plain text until a special character.
-    fn parse_text(&mut self, in_hook: bool) -> Option<Node> {
-        let start = self.pos;
-
-        while !self.at_end() {
-            let ch = self.bytes[self.pos];
-            match ch {
-                b'(' if self.looks_like_macro() => break,
-                b'$' | b'<' | b'\n' => break,
-                b'[' => {
-                    break; // `[` always starts a hook (or `[[` link); stop text here
-                }
-                b']' if in_hook => break,
-                b'_' if self.peek_at(1).is_some_and(|c| c.is_ascii_alphanumeric()) => break,
-                // Markup delimiters
-                b'*' => break,
-                b'\'' if self.peek_at(1) == Some(b'\'') => break,
-                b'/' if self.peek_at(1) == Some(b'/') => break,
-                b'~' if self.peek_at(1) == Some(b'~') => break,
-                b'^' if self.peek_at(1) == Some(b'^') => break,
-                b'`' => break,
-                b'|' if self.looks_like_named_hook() => break,
-                _ => self.pos += 1,
-            }
-        }
-
-        if self.pos == start {
-            // Couldn't consume anything — advance one byte to avoid infinite loop
-            self.pos += 1;
-            let text = self.source[start..self.pos].to_string();
-            return Some(Node {
-                kind: NodeKind::Text(text),
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        let text = self.source[start..self.pos].to_string();
-        Some(Node {
-            kind: NodeKind::Text(text),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    fn skip_whitespace(&mut self) {
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos] == b' ' || self.bytes[self.pos] == b'\t')
-        {
-            self.pos += 1;
-        }
-    }
-
-    /// The length of the line break that a `\` on either side of it erases, if one
-    /// starts here (`patterns`, `escapedLine`).
-    fn erased_line_break(&self) -> Option<usize> {
-        let rest = self.remaining();
-        if rest.starts_with("\\\n\\") {
-            Some(3)
-        } else if rest.starts_with("\\\n") || rest.starts_with("\n\\") {
-            Some(2)
-        } else {
-            None
-        }
-    }
-
-    /// Skip whitespace, line breaks and erased line breaks.
-    fn skip_gap(&mut self) {
-        while let Some(c) = self.peek() {
-            if let Some(len) = self.erased_line_break() {
-                self.pos += len;
-            } else if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// The content of what `skip_gap` skipped from `start` to `end`.
-    fn parse_gap(&mut self, start: usize, end: usize) -> Vec<Node> {
-        let resume = std::mem::replace(&mut self.pos, start);
-        let mut nodes = Vec::new();
-        while self.pos < end {
-            let from = self.pos;
-            let kind = if let Some(len) = self.erased_line_break() {
-                self.pos += len;
-                continue;
-            } else if self.peek() == Some(b'\n') {
-                self.pos += 1;
-                NodeKind::LineBreak
-            } else {
-                while self.pos < end && !matches!(self.bytes[self.pos], b'\n' | b'\\') {
-                    self.pos += 1;
-                }
-                NodeKind::Text(self.source[from..self.pos].to_string())
-            };
-            nodes.push(Node {
-                kind,
-                span: Span::new(from, self.pos),
-            });
-        }
-        self.pos = resume;
-        nodes
-    }
-
-    /// Returns `true` if the current position starts a named hook `|name>[...]`.
-    fn looks_like_named_hook(&self) -> bool {
-        // Must start with `|`
-        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'|' {
-            return false;
-        }
-        // Must be followed by one or more alphanumeric/underscore/hyphen chars
-        let mut i = self.pos + 1;
-        let name_start = i;
-        while i < self.bytes.len()
-            && (self.bytes[i].is_ascii_alphanumeric()
-                || self.bytes[i] == b'_'
-                || self.bytes[i] == b'-')
-        {
-            i += 1;
-        }
-        if i == name_start {
-            return false; // no name chars
-        }
-        // Must be followed by `>` or `)` (alternative Harlowe hook-open terminators)
-        if i >= self.bytes.len() || (self.bytes[i] != b'>' && self.bytes[i] != b')') {
-            return false;
-        }
-        // The terminator must be followed (possibly with whitespace) by `[`
-        let mut j = i + 1;
-        while j < self.bytes.len() && (self.bytes[j] == b' ' || self.bytes[j] == b'\t') {
-            j += 1;
-        }
-        j < self.bytes.len() && self.bytes[j] == b'['
-    }
-
-    /// Parse a named hook `|name>[...]`.
-    /// Called when `looks_like_named_hook()` is true.
-    fn parse_named_hook(&mut self) -> Option<Node> {
-        let start = self.pos;
-        self.pos += 1; // skip `|`
-
-        // Collect the name
-        let name_start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphanumeric()
-                || self.bytes[self.pos] == b'_'
-                || self.bytes[self.pos] == b'-')
-        {
-            self.pos += 1;
-        }
-        let name = self.source[name_start..self.pos].to_string();
-        self.pos += 1; // skip `>` or `)`
-
-        // Skip optional whitespace before `[`
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos] == b' ' || self.bytes[self.pos] == b'\t')
-        {
-            self.pos += 1;
-        }
-        self.pos += 1; // skip `[`
-
-        let body = self.parse_body(true);
-        if !self.at_end() && self.bytes[self.pos] == b']' {
-            self.pos += 1; // consume `]`
-        } else {
-            self.error(Span::new(start, self.pos), "unclosed named hook");
-        }
-
-        Some(Node {
-            kind: NodeKind::NamedHook { name, body },
-            span: Span::new(start, self.pos),
-        })
-    }
+/// Whether the arguments of a macro call have a `[hook]`. If what is in it has an error,
+/// Harlowe shows that in place of the call.
+fn has_code_hook(token: &Token) -> bool {
+    token.children.iter().any(|child| match child.kind {
+        Kind::Hook { .. } => true,
+        Kind::String => false,
+        _ => has_code_hook(child),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::html_util;
 
-    #[test]
-    fn test_plain_text() {
-        let ast = parse("Hello world");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        assert!(matches!(&ast.body[0].kind, NodeKind::Text(s) if s == "Hello world"));
+    const NEW: FormatVersion = FormatVersion::new(3, 3, 9);
+    const OLD: FormatVersion = FormatVersion::new(3, 0, 2);
+
+    /// The nodes as HTML, with macro calls as `(name)`, hooks as `name|[...]`, links as
+    /// `[[text->passage]]` and what is refused as `{reason}`.
+    fn show(nodes: &[Node]) -> String {
+        nodes.iter().map(show_node).collect()
     }
 
-    #[test]
-    fn test_simple_macro() {
-        let ast = parse("(set: $x to 1)");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "set");
-            assert_eq!(m.args.len(), 1);
-            assert!(matches!(&m.args[0].kind, ExprKind::Assign { .. }));
-        } else {
-            panic!("expected macro");
-        }
+    fn show_hook(hook: &Hook) -> String {
+        let name = hook.name.as_ref().map(|name| {
+            let bar = if hook.hidden { ')' } else { '|' };
+            format!("{name}{bar}")
+        });
+        format!("{}[{}]", name.unwrap_or_default(), show(&hook.body))
     }
 
-    #[test]
-    fn test_macro_with_hook() {
-        let ast = parse("(color: green)[Hello]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "color");
-            assert!(m.hook.is_some());
-            let hook = m.hook.as_ref().unwrap();
-            assert_eq!(hook.len(), 1);
-            assert!(matches!(&hook[0].kind, NodeKind::Text(s) if s == "Hello"));
-        } else {
-            panic!("expected macro");
-        }
-    }
-
-    #[test]
-    fn test_link() {
-        let ast = parse("[[Start game->new game check]]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Link(l) = &ast.body[0].kind {
-            assert_eq!(l.text, "Start game");
-            assert_eq!(l.passage, "new game check");
-        } else {
-            panic!("expected link, got {:?}", ast.body[0].kind);
-        }
-    }
-
-    #[test]
-    fn test_link_simple() {
-        let ast = parse("[[Credits]]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Link(l) = &ast.body[0].kind {
-            assert_eq!(l.text, "Credits");
-            assert_eq!(l.passage, "Credits");
-        } else {
-            panic!("expected link");
-        }
-    }
-
-    #[test]
-    fn test_var_interp() {
-        let ast = parse("Score: $totalTF points");
-        assert!(ast.errors.is_empty());
-        // Should produce: Text("Score: "), VarInterp("$totalTF"), Text(" points")
-        assert!(ast.body.len() >= 3);
-        assert!(matches!(&ast.body[1].kind, NodeKind::VarInterp(s) if s == "$totalTF"));
-    }
-
-    #[test]
-    fn test_if_else_chain() {
-        let ast = parse("(if: $x is 1)[yes](else:)[no]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert!(m.hook.is_some());
-            assert_eq!(m.clauses.len(), 1);
-            assert_eq!(m.clauses[0].kind, "else");
-            assert!(m.clauses[0].cond.is_none());
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_if_else_newline() {
-        // (else:) on a new line must still be collected as a clause, not emitted standalone
-        let ast = parse("(if: $x is 1)[yes]\n(else:)[no]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(
-            ast.body.len(),
-            1,
-            "else should be a clause, not a sibling node"
-        );
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 1);
-            assert_eq!(m.clauses[0].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_else_if_newline() {
-        // (else-if:) on a new line must still be collected as a clause
-        let ast = parse("(if: $x is 1)[yes]\n(else-if: $x is 2)[maybe]\n(else:)[no]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 2);
-            assert_eq!(m.clauses[0].kind, "elseif");
-            assert_eq!(m.clauses[1].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_elseif_alias_clause() {
-        // (elseif:) is an alias for (else-if:) and must be collected as a clause
-        let ast = parse("(if: $x < 4)[(A)](elseif: $x < 8)[(B)](elseif: $x < 12)[(C)](else:)[(D)]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(
-            ast.body.len(),
-            1,
-            "elseif/else should be clauses, not siblings"
-        );
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 3);
-            assert_eq!(m.clauses[0].kind, "elseif");
-            assert_eq!(m.clauses[1].kind, "elseif");
-            assert_eq!(m.clauses[2].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_inline_macro_in_args_then_else() {
-        // (if: (passage:)'s tags contains "x")[(set: $t to (passage:)'s tags)](else:)[(set: $t to "")]
-        // The nested (passage:) macro in the expression must not confuse else-clause collection.
-        let ast = parse(
-            r#"(if: (passage:)'s tags contains "x")[(set: $t to (passage:)'s tags)](else:)[(set: $t to "")]"#,
-        );
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1, "(else:) must be a clause, not a sibling");
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 1);
-            assert_eq!(m.clauses[0].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_prose_parens_in_hook_followed_by_else() {
-        // Bug: parse_macro called parse_text(false) instead of parse_text(in_hook),
-        // so prose like `(Some text)` inside a hook consumed the closing `]` and
-        // left `(else:)` as a standalone sibling instead of a clause.
-        let ast = parse("(if: $x)[Some text (in parens)](else:)[fallback]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1, "(else:) must be a clause, not a sibling");
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 1);
-            assert_eq!(m.clauses[0].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_elseif_after_changer_and_interp() {
-        // Reproduces: (text-colour:)[text] $var (if: cond)[...](elseif: cond)[...]
-        // The (elseif:) must still be a clause of (if:), not a standalone node
-        let src = r#"(text-colour: "Pink")[Label:] $val (if: $val < 4)[(A)](elseif: $val < 8)[(B)](elseif: $val < 12)[(C)](else:)[(D)]"#;
-        let ast = parse(src);
-        assert_eq!(ast.errors.len(), 0);
-        // Should have 3 top-level nodes: changer-apply, var-interp, and if
-        // (The exact structure depends on changer lowering, but if-node must have 3 clauses)
-        let if_node = ast
-            .body
-            .iter()
-            .find(|n| matches!(&n.kind, NodeKind::Macro(m) if m.name == "if"));
-        let m = match if_node.map(|n| &n.kind) {
-            Some(NodeKind::Macro(m)) => m,
-            _ => panic!("expected if macro in AST"),
-        };
-        assert_eq!(
-            m.clauses.len(),
-            3,
-            "elseif/else must be clauses of if, not siblings"
-        );
-        assert_eq!(m.clauses[0].kind, "elseif");
-        assert_eq!(m.clauses[1].kind, "elseif");
-        assert_eq!(m.clauses[2].kind, "else");
-        // No standalone elseif/else nodes
-        for node in &ast.body {
-            if let NodeKind::Macro(mac) = &node.kind {
-                assert_ne!(mac.name, "elseif", "standalone (elseif:) found");
-                assert_ne!(mac.name, "else", "standalone (else:) found");
+    fn show_node(node: &Node) -> String {
+        match &node.kind {
+            NodeKind::Text(text) => text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+            NodeKind::Element {
+                tag,
+                attrs,
+                children,
+            } => {
+                let attrs: String = attrs
+                    .iter()
+                    .map(|(name, value)| format!(" {name}=\"{}\"", value.replace('&', "&amp;")))
+                    .collect();
+                if html_util::is_void_element(tag) {
+                    format!("<{tag}{attrs}>")
+                } else {
+                    format!("<{tag}{attrs}>{}</{tag}>", show(children))
+                }
             }
-        }
-    }
-
-    #[test]
-    fn test_elseif_exact_thoughts_main() {
-        // Exact excerpt from ThoughtsMain passage in the-experiment
-        let src = r#"(text-colour: "Red")[Defiance:] $Defiance (if: $Defiance < 4)[(Next Trait at 4)](elseif: $Defiance < 8)[(Next Trait at 8)](elseif: $Defiance < 12)[(Next Trait at 12)](elseif: $Defiance < 17)[(Next Trait at 17)](else:)[(All Defiance Traits Active)]"#;
-        let ast = parse(src);
-        assert_eq!(ast.errors.len(), 0);
-        // Verify no standalone elseif/else
-        for node in &ast.body {
-            if let NodeKind::Macro(mac) = &node.kind {
-                assert!(
-                    mac.name != "elseif" && mac.name != "else",
-                    "standalone clause macro '{}' found in top-level body",
-                    mac.name
-                );
+            NodeKind::Macro(mac) => {
+                let hook = mac.hook.as_ref().map(show_hook).unwrap_or_default();
+                let clauses: String = mac
+                    .clauses
+                    .iter()
+                    .map(|c| format!("{}({}){}", show(&c.gap), c.kind, show_hook(&c.hook)))
+                    .collect();
+                format!("({}){hook}{clauses}", mac.name)
             }
-        }
-        let if_node = ast
-            .body
-            .iter()
-            .find(|n| matches!(&n.kind, NodeKind::Macro(m) if m.name == "if"));
-        let m = match if_node.map(|n| &n.kind) {
-            Some(NodeKind::Macro(m)) => m,
-            _ => panic!("expected if macro"),
-        };
-        assert_eq!(m.clauses.len(), 4, "expected 3 elseif + 1 else");
-    }
-
-    #[test]
-    fn test_else_after_backslash() {
-        // `\` before a line break erases the break, so nothing separates the hooks.
-        let ast = parse("(if: $x is 1)[yes]\\\n(else:)[no]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1, "else after backslash should be a clause");
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 1);
-            assert_eq!(m.clauses[0].kind, "else");
-            assert!(m.clauses[0].gap.is_empty());
-        } else {
-            panic!("expected if macro");
+            NodeKind::Hook(hook) => show_hook(hook),
+            NodeKind::Link(link) => format!(
+                "[[{}->{}]]",
+                show(&link.content),
+                link.passage.as_deref().unwrap_or("?")
+            ),
+            NodeKind::VarInterp(name) => name.clone(),
+            NodeKind::ChangerApply { name, hook } => format!("{name}{}", show_hook(hook)),
+            NodeKind::Unsupported(reason) => format!("{{{reason}}}"),
         }
     }
 
-    /// What Harlowe 3.0.2, 3.2.1, 3.3.5 and 3.3.9 render: whitespace is content except
-    /// between a changer and its hook, and only a changer takes the hook after it.
+    fn shown(source: &str, version: FormatVersion) -> String {
+        show(&parse(source, version).body)
+    }
+
+    /// The expected HTML is what the renderers of Harlowe 3.3.9, 3.3.4 and 3.2.2 make, and
+    /// Chrome of that.
     #[test]
-    fn whitespace_is_content_except_before_the_hook_of_a_changer() {
-        let shape = |src: &str| -> Vec<String> {
-            parse(src)
-                .body
-                .iter()
-                .map(|n| match &n.kind {
-                    NodeKind::Text(t) => format!("text {t:?}"),
-                    NodeKind::LineBreak => "br".into(),
-                    NodeKind::Macro(m) if m.hook.is_some() => format!("{} [hook]", m.name),
-                    NodeKind::Macro(m) => m.name.clone(),
-                    NodeKind::NamedHook { .. } => "hook".into(),
-                    NodeKind::Link(_) => "link".into(),
-                    other => format!("{other:?}"),
-                })
-                .collect()
-        };
-        for (src, expected) in [
-            (
-                "(print: 1) (print: 2)",
-                &["print", "text \" \"", "print"][..],
-            ),
-            ("(print: 1)\n(print: 2)", &["print", "br", "print"]),
-            (
-                "(if: true)[A] (print: 2)",
-                &["if [hook]", "text \" \"", "print"],
-            ),
-            (
-                "(if: true)[A]\n\nB",
-                &["if [hook]", "br", "br", "text \"B\""],
-            ),
-            ("(if: true) \n[A]", &["if [hook]"]),
-            ("(if: true)\\\n[A]", &["if [hook]"]),
-            ("(set: $x to 1)[text]", &["set", "hook"]),
-            ("(set: $x to 1) [text]", &["set", "text \" \"", "hook"]),
-            ("(print: 1)[[Start]]", &["print", "link"]),
-            ("(link-goto: \"a\",\"b\")[x]", &["linkgoto", "hook"]),
-            ("(color: red) [x] y", &["color [hook]", "text \" y\""]),
+    fn text_is_drawn_as_harlowe_draws_it() {
+        for (source, html) in [
+            ("You board the bus and ride back to the university.", "You board the bus and ride back to the university."),
+            ("Wait... no—yes: ‘fine’ = $5 + 1 @ home ~ a^b | c", "Wait... no—yes: ‘fine’ = $5 + 1 @ home ~ a^b | c"),
+            ("AT&T &amp; &lt;b&gt; &copy; 1 < 2 > 0", "AT&amp;T &amp; &lt;b&gt; © 1 &lt; 2 &gt; 0"),
+            ("''bold'' //it// ^^up^^ ~~gone~~ *a* **b** ***c***", "<b>bold</b> <i>it</i> <sup>up</sup> <s>gone</s> <em>a</em> <strong>b</strong> <strong><em>c</em></strong>"),
+            ("''a//b''c//", "<b>a//b</b>c//"),
+            ("5 * 3 * 2 and **", "5 <em> 3 </em> 2 and **"),
+            ("http://example.com//x ''y''", "http://example.com//x <b>y</b>"),
+            ("a\nb\n\nc\n\n\nd", "a<br>b<br><tw-consecutive-br></tw-consecutive-br>c<br><tw-consecutive-br></tw-consecutive-br><tw-consecutive-br></tw-consecutive-br>d"),
+            ("a\\\nb", "ab"),
+            ("# One\n#Two\n #### Four ####\nx # no", "<h1>One</h1><h1>Two</h1><h4>Four ####</h4>x # no"),
+            ("* a\n** b\n* c\nd\n0. one\n0.0. in", "<ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>d<br><ol><li>one</li><ol><li>in</li></ol></ol>"),
+            ("---\na --- b\n  -----  \nc", "<hr>a --- b<br><hr>c"),
+            ("==>\nright\n=><=\nmid\n<==\nleft", "<tw-align style=\"text-align: right;\">right<br></tw-align>\n<tw-align style=\"text-align: center; max-width:50%; margin-left: auto; margin-right: auto;\">mid<br></tw-align>\nleft"),
+            ("=|\none\n|=\ntwo", "<tw-columns><tw-column type=\"right\" style=\"width:50%; margin-left: 1em; margin-right: 0em;\">one<br></tw-column>\n<tw-column type=\"left\" style=\"width:50%; margin-left: 0em; margin-right: 1em;\">two</tw-column>\n</tw-columns>"),
+            ("`''raw'' [[x]]` ``a`b``", "<tw-verbatim>''raw'' [[x]]</tw-verbatim> <tw-verbatim>a`b</tw-verbatim>"),
+            ("a <!-- hidden --> b", "a  b"),
+            ("<b>x</b> <i class=\"a\" id='c'>y</i>", "<b data-raw=\"\">x</b> <i class=\"a\" id=\"c\" data-raw=\"\">y</i>"),
+            ("<b>a<i>b</b>c</i>", "<b data-raw=\"\">a<i data-raw=\"\">b</i></b><i data-raw=\"\">c</i>"),
+            ("<img src=\"a.png\"> <hr> <br>", "<img src=\"a.png\" data-raw=\"\"> <hr data-raw=\"\"> <br data-raw=\"\">"),
+            ("<table><tr><td>1</td></tr></table>", "<table data-raw=\"\"><tbody><tr data-raw=\"\"><td data-raw=\"\">1</td></tr></tbody></table>"),
+            ("<table>\n<tr>\n<td>1</td>\n</tr>\n</table>", "<table data-raw=\"\"><tbody><tr data-raw=\"\"><td data-raw=\"\">1</td></tr></tbody></table>"),
+            ("<p>a<div>b</div>c</p>", "<p data-raw=\"\">a</p><div data-raw=\"\">b</div>c<p></p>"),
+            ("I <3 you", "I &lt;3 you"),
+            ("<a href=\"x?a=1&amp;b=2\">q</a>", "<a href=\"x?a=1&amp;b=2\" data-raw=\"\">q</a>"),
         ] {
-            assert_eq!(shape(src), expected, "{src:?}");
-        }
-        let ast = parse("(if: $x)[A] \n(else:)[B]");
-        let NodeKind::Macro(m) = &ast.body[0].kind else {
-            panic!("expected if macro");
-        };
-        assert!(matches!(
-            &m.clauses[0].gap[..],
-            [Node { kind: NodeKind::Text(t), .. }, Node { kind: NodeKind::LineBreak, .. }]
-                if t == " "
-        ));
-    }
-
-    #[test]
-    fn test_nested_macros() {
-        let ast = parse("(if: $x is 1)[(set: $y to 2)]");
-        assert_eq!(ast.errors.len(), 0);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            let hook = m.hook.as_ref().unwrap();
-            assert_eq!(hook.len(), 1);
-            assert!(matches!(&hook[0].kind, NodeKind::Macro(inner) if inner.name == "set"));
-        } else {
-            panic!("expected macro");
-        }
-    }
-
-    #[test]
-    fn test_multiple_nodes() {
-        let ast = parse("Hello (set: $x to 1) world");
-        assert_eq!(ast.errors.len(), 0);
-        assert!(ast.body.len() >= 3);
-    }
-
-    #[test]
-    fn test_html_void() {
-        let ast = parse("<img src=\"test.png\" width=\"400px\">");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::HtmlVoid { tag, attrs } = &ast.body[0].kind {
-            assert_eq!(tag, "img");
-            assert_eq!(attrs.len(), 2);
-        } else {
-            panic!("expected HtmlVoid, got {:?}", ast.body[0].kind);
-        }
-    }
-
-    #[test]
-    fn test_html_open_close() {
-        let ast = parse("<table><tr><td>cell</td></tr></table>");
-        assert!(ast.errors.is_empty());
-        // Should produce: HtmlOpen(table), HtmlOpen(tr), HtmlOpen(td), Text, HtmlClose(td), HtmlClose(tr), HtmlClose(table)
-        assert!(ast.body.len() >= 7);
-        assert!(matches!(&ast.body[0].kind, NodeKind::HtmlOpen { tag, .. } if tag == "table"));
-        assert!(matches!(&ast.body[3].kind, NodeKind::Text(s) if s == "cell"));
-        assert!(matches!(&ast.body[4].kind, NodeKind::HtmlClose(tag) if tag == "td"));
-    }
-
-    #[test]
-    fn test_goto() {
-        let ast = parse("(goto: \"Some Passage\")");
-        assert_eq!(ast.errors.len(), 0);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "goto");
-            assert_eq!(m.args.len(), 1);
-            assert!(matches!(&m.args[0].kind, ExprKind::Str(s) if s == "Some Passage"));
-        } else {
-            panic!("expected macro");
-        }
-    }
-
-    #[test]
-    fn test_color_plus() {
-        let ast = parse("(color: magenta+white)[text]");
-        assert_eq!(ast.errors.len(), 0);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "color");
-            assert_eq!(m.args.len(), 1);
-            assert!(matches!(&m.args[0].kind, ExprKind::ColorLiteral(s) if s == "magenta+white"));
-        } else {
-            panic!("expected macro");
-        }
-    }
-
-    #[test]
-    fn test_complex_passage() {
-        let src = r#"(set: $location to "the plaza")
-You're at the **plaza**
-
-(if: $fearStat < 70)[Normal text.](else:)[(color: magenta+white)[Spooked text.]]"#;
-        let ast = parse(src);
-        // Should parse without crashing — exact node count depends on line breaks etc.
-        assert!(ast.errors.is_empty(), "errors: {:?}", ast.errors);
-        assert!(!ast.body.is_empty());
-    }
-
-    #[test]
-    fn test_link_macro_in_hook() {
-        let ast = parse("(link: \"Continue\")[(goto: $recover)]");
-        assert_eq!(ast.errors.len(), 0);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "link");
-            assert!(m.hook.is_some());
-            let hook = m.hook.as_ref().unwrap();
-            assert_eq!(hook.len(), 1);
-            if let NodeKind::Macro(inner) = &hook[0].kind {
-                assert_eq!(inner.name, "goto");
-            } else {
-                panic!("expected inner macro");
+            for version in [NEW, FormatVersion::new(3, 3, 4), FormatVersion::new(3, 2, 2)] {
+                assert_eq!(shown(source, version), html, "{source:?} in {version:?}");
             }
-        } else {
-            panic!("expected macro");
         }
     }
 
+    /// The same of Harlowe 3.0.2, where it is not the same.
     #[test]
-    fn test_live_stop() {
-        let ast = parse("(live: 2s)[(stop:)]");
-        assert_eq!(ast.errors.len(), 0);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "live");
-            assert_eq!(m.args.len(), 1);
-            assert!(matches!(m.args[0].kind, ExprKind::TimeLiteral(t) if t == 2.0));
-            assert!(m.hook.is_some());
-        } else {
-            panic!("expected macro");
-        }
-    }
-
-    #[test]
-    fn test_hook_containing_link() {
-        // A macro that expects a hook should parse `[[[link->target]]]` as a hook
-        // containing a link, not reject the `[` because the next char is `[`.
-        let ast = parse("(transition: \"dissolve\")[[[Start game->new game check]]]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "transition");
-            let hook = m.hook.as_ref().expect("transition should have a hook");
-            assert_eq!(hook.len(), 1);
-            assert!(
-                matches!(&hook[0].kind, NodeKind::Link(l) if l.text == "Start game" && l.passage == "new game check"),
-                "expected link inside hook, got {:?}",
-                hook[0].kind
-            );
-        } else {
-            panic!("expected macro, got {:?}", ast.body[0].kind);
-        }
-    }
-
-    #[test]
-    fn test_bare_bracket_link_not_hook() {
-        // Without a preceding macro, `[[link]]` should still be parsed as a link, not a hook.
-        let ast = parse("[[Credits]]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        assert!(matches!(&ast.body[0].kind, NodeKind::Link(l) if l.passage == "Credits"));
-    }
-
-    #[test]
-    fn test_verbatim_backtick_in_hook() {
-        // Backtick verbatim spans must not break hook parsing.
-        // `]` inside backticks is literal, not a hook closer.
-        let ast = parse("(if: true)[`[X]`](else:)[`[Y]`]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(mac) = &ast.body[0].kind {
-            assert_eq!(mac.name, "if");
-            // Main hook should contain the verbatim text
-            let hook = mac.hook.as_ref().unwrap();
-            assert_eq!(hook.len(), 1);
-            assert!(matches!(&hook[0].kind, NodeKind::Text(t) if t == "`[X]`"));
-            // Should have one else clause
-            assert_eq!(mac.clauses.len(), 1);
-            assert_eq!(mac.clauses[0].kind, "else");
-            assert_eq!(mac.clauses[0].body.len(), 1);
-            assert!(matches!(&mac.clauses[0].body[0].kind, NodeKind::Text(t) if t == "`[Y]`"));
-        } else {
-            panic!("expected macro node");
-        }
-    }
-
-    #[test]
-    fn test_right_sided_hook_named() {
-        // [content]<name| should produce a NamedHook, not close an outer hook
-        let ast = parse("[Click me]<button|");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::NamedHook { name, body } = &ast.body[0].kind {
-            assert_eq!(name, "button");
-            assert_eq!(body.len(), 1);
-        } else {
-            panic!("expected NamedHook");
-        }
-    }
-
-    #[test]
-    fn test_right_sided_hook_does_not_close_outer() {
-        // [label]<name| inside an if-hook must NOT close the if-hook early
-        let ast = parse("(if: $x is 1)[\\ \n    [Sneak]<sneak|\n](else:)[no]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1, "else should be a clause, not a sibling");
-        if let NodeKind::Macro(m) = &ast.body[0].kind {
-            assert_eq!(m.name, "if");
-            assert_eq!(m.clauses.len(), 1, "should have else clause");
-            assert_eq!(m.clauses[0].kind, "else");
-        } else {
-            panic!("expected if macro");
-        }
-    }
-
-    #[test]
-    fn test_apostrophe_in_hook_literal_arg_does_not_unclos_macro() {
-        // Regression: apostrophes in hook literals used as macro args (e.g. `(prompt: [label])`)
-        // were incorrectly treated as string delimiters in `extract_balanced_args`, causing
-        // the outer `(set:` to appear unclosed.
-        // Source pattern: `(set: $x to (prompt: [It doesn't matter.], "", ""))`
-        let ast = parse(
-            r#"(link: "Go")[(set: $x to (prompt: [It doesn't matter.], "", ""))(goto: "next")]"#,
-        );
+    fn harlowe_3_0_has_no_consecutive_line_breaks() {
         assert_eq!(
-            ast.errors.len(),
-            0,
-            "apostrophe in hook arg should not break macro parsing"
+            shown("a\nb\n\nc\n\n\nd", OLD),
+            "a<br>b<br><br>c<br><br><br>d"
         );
     }
 
+    /// Whitespace and line breaks are content except between a macro that takes a hook and
+    /// the hook.
     #[test]
-    fn test_unclosed_macro_inside_verbatim_hook_does_not_consume_past_bracket() {
-        // Regression: an unclosed macro inside `(verbatim:)[...]` was consuming past the `]`
-        // that closes the verbatim hook, making the span extend to end-of-passage.
-        // Now `extract_balanced_args` stops at `]` when bracket_depth==0.
-        let ast = parse("before (verbatim:)[(set: bad macro] after");
-        // The (set: is unclosed — we expect 1 parse error, but the 'after' text
-        // must still be visible as a sibling node (not swallowed).
-        assert_eq!(ast.errors.len(), 1);
-        // 'before ' and 'after' should both be parsed
-        let text_nodes: Vec<_> = ast
-            .body
-            .iter()
-            .filter(|n| matches!(n.kind, NodeKind::Text(_)))
-            .collect();
-        assert!(
-            !text_nodes.is_empty(),
-            "text before verbatim should be present"
-        );
-    }
-
-    #[test]
-    fn test_verbatim_backtick_with_else_if() {
-        let ast = parse("(if: $x is 1)[(color: red)[`[A]`]](else-if: $x is 2)[(color: blue)[`[B]`]](else:)[`[C]`]");
-        assert_eq!(ast.errors.len(), 0);
-        assert_eq!(ast.body.len(), 1);
-        if let NodeKind::Macro(mac) = &ast.body[0].kind {
-            assert_eq!(mac.name, "if");
-            assert_eq!(mac.clauses.len(), 2, "should have else-if + else clauses");
-            assert_eq!(mac.clauses[0].kind, "elseif");
-            assert_eq!(mac.clauses[1].kind, "else");
-        } else {
-            panic!("expected macro node");
+    fn hooks_are_attached_to_the_macro_before() {
+        for (source, expected) in [
+            ("(print: 1) (print: 2)", "(print) (print)"),
+            ("(print: 1)\n(print: 2)", "(print)<br>(print)"),
+            ("(if: true)[A] (print: 2)", "(if)[A] (print)"),
+            ("(if: true) \n[A]", "(if)[A]"),
+            ("(if: true)\\\n[A]", "(if)[A]"),
+            ("(if: true)", "(if)"),
+            ("(set: $x to 1) [text]", "(set) [text]"),
+            ("(print: 1)[[Start]]", "(print)[[Start->Start]]"),
+            ("(link-goto: \"a\",\"b\")[x]", "(linkgoto)[x]"),
+            ("(color: red) [x] y", "(color)[x] y"),
+            (
+                "(transition: \"dissolve\")[[[A->b c]]]",
+                "(transition)[[[A->b c]]]",
+            ),
+            ("(if: $x)[yes](else:)[no]", "(if)[yes](else)[no]"),
+            ("(if: $x)[A] \n(else:)[B]", "(if)[A] <br>(else)[B]"),
+            (
+                "(if: $x)[a](elseif: $y)[b](else-if: $z)[c](else:)[d](else:)[e]",
+                "(if)[a](elseif)[b](elseif)[c](else)[d](else)[e]",
+            ),
+            (
+                "(if: $x)[Some text (in parens).](else:)[no]",
+                "(if)[Some text (in parens).](else)[no]",
+            ),
+            ("(if: $x)[(set: $y to 2)]", "(if)[(set)]"),
+            ("Score: $total points, _x's.", "Score: $total points, _x's."),
+            ("$c [x]", "$c[x]"),
+            ("[Click me]<But-ton|", "button|[Click me]"),
+            ("|a>[x] |b)[y]", "a|[x] b)[y]"),
+            (
+                "(if: $x)[\\ \n [Sneak]<sneak|\n](else:)[no]",
+                "(if)[\\ <br> sneak|[Sneak]<br>](else)[no]",
+            ),
+            (
+                "(if: true)[`[X]`](else:)[`[Y]`]",
+                "(if)[<tw-verbatim>[X]</tw-verbatim>](else)[<tw-verbatim>[Y]</tw-verbatim>]",
+            ),
+        ] {
+            assert_eq!(shown(source, NEW), expected, "{source:?}");
         }
+    }
+
+    #[test]
+    fn markup_without_a_translation_is_refused() {
+        for (source, reason) in [
+            ("a (set: $x to 1", "without the `)`"),
+            ("a <b $x", "in an HTML tag"),
+            ("<<if $x>>", "`<<`"),
+            ("<script>a()</script>", "`<script>`"),
+            ("(prompt: [Oh.], \"\")", "a hook in the arguments"),
+        ] {
+            let shown = shown(source, NEW);
+            assert!(
+                shown.contains('{') && shown.contains(reason),
+                "{source:?}: {shown}"
+            );
+        }
+        assert!(shown("a", FormatVersion::new(2, 1, 0)).starts_with('{'));
     }
 }

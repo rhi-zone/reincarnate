@@ -33,6 +33,26 @@ pub fn is_clause(name: &str) -> bool {
     clause_parent(name).is_some()
 }
 
+/// The child tags that split the content of a built-in macro (`tags` of its definition).
+pub fn child_tags(name: &str) -> &'static [&'static str] {
+    match name {
+        "if" => &["elseif", "else"],
+        "switch" => &["case", "default"],
+        "timed" => &["next"],
+        "listbox" | "cycle" => &["option", "optionsfrom"],
+        "createplaylist" | "createaudiogroup" => &["track"],
+        _ => &[],
+    }
+}
+
+/// Whether a macro never shows anything where it is.
+pub fn shows_nothing(name: &str) -> bool {
+    matches!(
+        name,
+        "set" | "unset" | "run" | "silently" | "widget" | "goto"
+    )
+}
+
 /// Look up the macro kind for a built-in SugarCube macro name.
 /// Returns `None` for unknown/custom macros (widgets, user-defined).
 pub fn macro_kind(name: &str) -> Option<MacroKind> {

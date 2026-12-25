@@ -100,9 +100,10 @@ export class HarloweState {
     return cur ? this.history.countVisits(cur) : 0;
   }
 
-  /** Whether the passage has been visited, the current visit included. */
-  visited(passage: string): boolean {
-    return this.history.countVisits(passage) > 0;
+  /** Whether the passage has been visited, the current visit included or not. */
+  visited(passage: string, includesPresent: boolean): boolean {
+    const present = !includesPresent && this.history.peek() === passage ? 1 : 0;
+    return this.history.countVisits(passage) > present;
   }
 
   /** `turns` keyword — number of passage transitions so far. */

@@ -4,8 +4,8 @@
 //! The expected content is what the real story formats draw for the same
 //! passages in Chrome: SugarCube 2.36.1 the same elements, and Harlowe 3.3.7
 //! the same once its `<tw-expression>` and `<tw-transition-container>`
-//! wrappers and `data-raw` attributes are removed, which the runtime does not
-//! draw.
+//! wrappers and those of hooks without a name are removed, which the runtime
+//! does not draw.
 
 use std::path::Path;
 use std::process::Command;
@@ -72,6 +72,17 @@ fn a_sugarcube_story_draws_what_sugarcube_draws() {
                 "</div>"
             ),
             "<div>The hall is dark.</div>",
+            concat!(
+                r#"<div>"Wait..." it's 5% — off; see (this) &amp; 1 &lt; 2 @ #3! [sic] *no* $5<br>"#,
+                "<strong>Bold</strong> <em>it</em> <u>under</u> <s>gone</s> x<sup>2</sup> ",
+                "y<sub>i</sub> <code>''raw'' $x</code> café <br><h1>Rooms</h1>",
+                "<ul><li> one (the first)</li><ul><li> in it</li></ul><li> two</li></ul><hr>",
+                r#"<b class="x">a<strong>b</strong>, cd</b> "#,
+                r#"<a data-passage="Hall" class="link-internal" role="link" tabindex="0">"#,
+                "The cellar's (dark)</a> ",
+                r#"<a target="_blank" class="link-external" href="http://example.com/a_b." "#,
+                r#"tabindex="0">http://example.com/a_b.</a></div>"#
+            ),
         ]
     );
 }
@@ -85,13 +96,25 @@ fn a_harlowe_story_draws_what_harlowe_draws() {
             concat!(
                 "<tw-passage>Hello, world<br>",
                 "Two and two make 4, cut to 3<br><tw-consecutive-br></tw-consecutive-br>",
-                r#"<tw-link tabindex="0">Go on</tw-link> "#,
-                r#"<tw-broken-link passage-name="Nowhere">Lost</tw-broken-link>"#,
+                r#"<tw-link tabindex="0" data-raw="">Go on</tw-link> "#,
+                r#"<tw-broken-link passage-name="Nowhere" data-raw="">Lost</tw-broken-link>"#,
                 "</tw-passage>"
             ),
             concat!(
-                r#"<tw-passage>The hall is dark<br><b class="x">Very</b> "#,
-                r#"<tw-link tabindex="0" class="visited">Back</tw-link></tw-passage>"#,
+                r#"<tw-passage>The hall is dark<br><b class="x" data-raw="">Very</b> "#,
+                r#"<tw-link tabindex="0" class="visited" data-raw="">Back</tw-link> "#,
+                r#"<tw-link tabindex="0" data-raw="">Down</tw-link></tw-passage>"#,
+            ),
+            concat!(
+                r#"<tw-passage>"Wait..." it's 5% -- off; see (this) &amp; 1 &lt; 2 @ #3!<br>"#,
+                "<b>Bold</b> <i>it</i> <em>em</em> <s>no</s> x<sup>2</sup> ",
+                "<tw-verbatim>''raw'' $x</tw-verbatim><br>",
+                r#"<b data-raw="">a<b>b</b>, cd</b> e. <em>f</em><br><h1>Rooms</h1>"#,
+                "<ul><li>one (the first)</li><li>two</li></ul>",
+                r#"<tw-collapsed>g h i</tw-collapsed> <tw-hook name="den">j!</tw-hook><br>"#,
+                r#"<tw-link tabindex="0" data-raw="">The <b>cellar</b></tw-link> "#,
+                r#"<tw-broken-link passage-name=" Nowhere " data-raw=""> Lost? </tw-broken-link>"#,
+                "</tw-passage>"
             ),
         ]
     );

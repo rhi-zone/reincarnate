@@ -21,7 +21,9 @@ fn parse_all_passages(html: &str) -> (usize, usize, usize) {
     let mut panic_count = 0;
 
     for passage in &story.passages {
-        let result = std::panic::catch_unwind(|| sugarcube::parse_passage(&passage.source));
+        let result = std::panic::catch_unwind(|| {
+            sugarcube::parse_passage(&passage.source, &story.format_version)
+        });
         match result {
             Ok(ast) => {
                 if !ast.errors.is_empty() {

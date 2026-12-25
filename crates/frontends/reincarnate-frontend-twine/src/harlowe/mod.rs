@@ -6,8 +6,10 @@
 
 pub mod ast;
 pub mod expr;
+mod html;
 pub mod lexer;
 pub mod macros;
+mod markup;
 pub mod parser;
 mod runtime_fns;
 pub mod translate;
@@ -39,7 +41,7 @@ impl FormatVersion {
     }
 }
 
-/// Parse a single Harlowe passage into an AST.
-pub fn parse_passage(source: &str) -> PassageAst {
-    parser::parse(source)
+/// Parse a single passage of a story made with `version` of Harlowe into an AST.
+pub fn parse_passage(source: &str, version: FormatVersion) -> PassageAst {
+    parser::parse(source, version)
 }

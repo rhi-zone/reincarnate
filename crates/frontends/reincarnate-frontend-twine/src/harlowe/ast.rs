@@ -1,11 +1,9 @@
 //! AST node types for Harlowe passage content.
 //!
-//! The AST represents parsed Harlowe markup: `(macro:)` calls with `[hook]`
-//! content blocks, `[[links]]`, variable interpolation (`$var`), inline HTML,
-//! and plain text. Expression nodes use a separate `Expr`/`ExprKind` hierarchy
+//! The AST represents what a passage shows: elements, text, and what is replaced when
+//! the passage is run, which is `(macro:)` calls with `[hook]` content blocks,
+//! `[[links]]` and variable interpolation (`$var`). Expression nodes use a separate `Expr`/`ExprKind` hierarchy
 //! for Harlowe's custom expression language.
-
-use std::fmt;
 
 /// Byte offset span in the passage source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,28 +18,10 @@ impl Span {
     }
 }
 
-/// A parse error accumulated during passage parsing.
-#[derive(Debug, Clone)]
-pub struct ParseError {
-    pub span: Span,
-    pub message: String,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "[{}..{}] {}",
-            self.span.start, self.span.end, self.message
-        )
-    }
-}
-
 /// Result of parsing a single passage.
 #[derive(Debug)]
 pub struct PassageAst {
     pub body: Vec<Node>,
-    pub errors: Vec<ParseError>,
 }
 
 /// A single AST node in a passage body.
@@ -56,36 +36,36 @@ pub struct Node {
 pub enum NodeKind {
     /// Plain text content (including whitespace).
     Text(String),
+    /// An HTML element, which a tag or markup made.
+    Element {
+        tag: String,
+        attrs: Vec<(String, String)>,
+        children: Vec<Node>,
+    },
     /// A Harlowe macro invocation: `(name: args)`.
     Macro(MacroNode),
-    /// An optional `[hook]` content block attached to a macro or changer.
-    #[allow(dead_code)]
-    Hook(Vec<Node>),
+    /// A hook that is not attached to a changer.
+    Hook(Hook),
     /// A `[[link]]` or `[[text->passage]]` navigation link.
     Link(LinkNode),
     /// Inline variable reference: `$name` or `_name` (implicit print).
     VarInterp(String),
-    /// Opening HTML tag: `<tag attrs...>` — pushes element onto stack.
-    HtmlOpen {
-        tag: String,
-        attrs: Vec<(String, String)>,
-    },
-    /// Closing HTML tag: `</tag>` — pops element from stack.
-    HtmlClose(String),
-    /// Void/self-closing HTML element: `<br>`, `<img .../>`.
-    HtmlVoid {
-        tag: String,
-        attrs: Vec<(String, String)>,
-    },
-    /// Inline markup: `**bold**`, `*italic*`, `''bold''`, `//italic//`, etc.
-    Markup { tag: String },
-    /// Apply a changer from a variable to a hook: `$var[hook]` or `_var[hook]`.
-    ChangerApply { name: String, hook: Vec<Node> },
-    /// A line break (literal newline).
-    LineBreak,
-    /// Named hook definition: `|name>[content]`.
-    /// Wraps `content` in `<tw-hook name="name">` for later DOM targeting via `?name`.
-    NamedHook { name: String, body: Vec<Node> },
+    /// A variable before a hook, to which it is attached if it is a changer.
+    ChangerApply { name: String, hook: Hook },
+    /// Something whose translation would not show what Harlowe shows.
+    Unsupported(String),
+}
+
+/// A `[hook]`.
+#[derive(Debug, Clone)]
+pub struct Hook {
+    /// The name of `|name>[hook]`, in lower case and without `-` and `_`.
+    pub name: Option<String>,
+    /// Whether it is not shown at first, as `|name)[hook]` is.
+    pub hidden: bool,
+    /// Whether there is whitespace between it and the macro or variable it is attached to.
+    pub is_apart: bool,
+    pub body: Vec<Node>,
 }
 
 /// A Harlowe macro invocation: `(name: args)[hook]`.
@@ -96,10 +76,10 @@ pub struct MacroNode {
     /// Parsed arguments/expressions for the macro.
     pub args: Vec<Expr>,
     /// Optional hook content attached with `[...]` immediately after.
-    pub hook: Option<Vec<Node>>,
+    pub hook: Option<Hook>,
     /// For `(if:)` chains: the else-if and else clauses that follow.
     pub clauses: Vec<IfClause>,
-    /// Byte offset span of the whole macro invocation (including hook/clauses).
+    /// Byte offset span of the macro invocation, without hook and clauses.
     pub span: Span,
 }
 
@@ -113,17 +93,23 @@ pub struct IfClause {
     pub kind: String,
     /// The condition expression (None for `(else:)`).
     pub cond: Option<Expr>,
-    /// The hook body.
-    pub body: Vec<Node>,
+    pub hook: Hook,
 }
 
-/// A `[[link]]` navigation node.
+/// A link to a passage: `[[text->passage]]` or `(link-goto: text, passage)`.
 #[derive(Debug, Clone)]
 pub struct LinkNode {
-    /// Display text (may be same as target for `[[passage]]` form).
-    pub text: String,
-    /// Target passage name.
-    pub passage: String,
+    /// What the link shows.
+    pub content: Vec<Node>,
+    /// The name of the passage: the text that its name in the source shows as markup.
+    /// `None` if that is not known before the story runs.
+    pub passage: Option<String>,
+    /// The text that is both the text of the link and, as it is, the name of a passage
+    /// that is preferred to `passage` if the story has it (after Harlowe 3.0).
+    pub own_name: Option<String>,
+    /// Whether the name in the source shows any elements. The text of a link to `own_name`
+    /// is not read as markup then.
+    pub has_elements: bool,
 }
 
 // ── Expressions (Harlowe) ──────────────────────────────────────────────

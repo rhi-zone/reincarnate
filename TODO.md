@@ -266,7 +266,7 @@ Possibly wrong claim in the refused list above: it lists "`Conv` ... from String
 Counted by an agent on the corpora, over functions that translate; leaving out constants and entry params, before the fixes, 2% of GameMaker values had a concrete type, 5% of Harlowe, 15% of SugarCube, none of Flash.
 - Flash, Harlowe and SugarCube: done for what the source or runtime settles. The same count, before and after (the count of translated and of refused functions is unchanged; a refused function is counted up to its first refusal):
   - Flash: 0% to 57% in functions that translate, 0% to 55% in refused ones. All that is left there is the cell of `alloc` and four `newobject`.
-  - Harlowe: 5% to 93%, and 4% to 88%. What is left is mostly story variables. Most of the gain is DOM nodes that content methods return.
+  - Harlowe: 5% to 93%, and 4% to 88%. What is left is mostly story variables. Most of the gain was DOM nodes that content methods returned, which they no longer do.
   - SugarCube: 15% to 30%, and 25% to 36%. What is left is mostly story variables, `setup`, and what is read from or computed with them.
 
 Values still untyped because the IR has no type for them. Each needs a decision in core, not in a frontend:
@@ -462,7 +462,7 @@ Neither is decided: whether `FunctionSig` gets type parameters, and which host p
 ### SugarCube calls of methods and widgets are refused
 
 - A method is called only if its receiver is a string or a number, or a global such as `Math`. Any other (`$items.push(1)`, `setup.f()`) is refused: the IR has no call of a function value with a `this`, and the type of the receiver is not known.
-- A call of a `<<widget>>` is refused: the widget reads its arguments from `_args` / `$args`, which the translation has no place for. On the corpora this is an error in 11519 of the 24921 refused passages and the only kind of error in 1291.
+- A call of a `<<widget>>` is refused: the widget reads its arguments from `_args` / `$args`, which the translation has no place for. On the SugarCube corpora this is an error in 17505 of the 20369 refused passages and widgets, and the only kind of error in 6579 (2026-12-26).
 
 ### SugarCube link and image text that parses as TwineScript is refused
 
@@ -474,7 +474,24 @@ The runtime follows 2.36.1. Corpus `trc` is a 2.31.1 story: there `NaN` prints a
 
 ### Harlowe: what the runtime draws differs from the real format in wrappers
 
-Harlowe 3.3.7 wraps a macro's output in `<tw-expression>` and a passage in `<tw-transition-container>`, sets `data-raw` on elements, writes a `tags` attribute even without tags, and gives a hook with a `(background:)` a `display`; `(display:)` gets a `<tw-expression>` where the runtime draws a `<tw-include>`. The runtime does none of this (compared with the real format in Chrome, 2026-12-25). Text, line breaks and links are the same. CSS that selects these elements would not apply.
+Harlowe 3.3.7 wraps a macro's output in `<tw-expression>` and a passage in `<tw-transition-container>`, writes a `tags` attribute even without tags, and gives a hook with a `(background:)` a `display`; `(display:)` gets a `<tw-expression>` where the runtime draws a `<tw-include>`. The runtime does none of this (compared with the real format in Chrome, 2026-12-25). Text, elements, line breaks and links are the same. In 3.0.2 a link to an existing passage has an attribute named `"` (a mistake in its source) and no `data-raw`, which the runtime does not reproduce. CSS that selects these elements would not apply.
+
+### Twine markup that is refused
+
+Each is refused with an error that names it. Counts are functions on the corpora (2026-12-26).
+
+- Harlowe: hidden hooks (`|x)[..]`, 97), an unclosed macro call, a macro, variable, link or hook in an HTML tag, `<<`, `<script>`, `<svg>`, `<math>`, `<template>` and `tw-*` tags of the author, a link whose text ends an element that it is in or whose passage name is computed, a changer or hook with a name on the same hook, and a hook in the arguments of a macro.
+- Harlowe `{` `}`: whitespace between a macro and its hook, directly in a hook (34). Harlowe sorts the removed whitespace with the text (`collapse`, `textNodes`) by `compareDocumentPosition`, whose result for nodes that are not in the document is up to the browser, so what it shows is not determined.
+- SugarCube: tables, CSS properties in `@@`, images with an alignment or title, linked images, `[[~x]]`, `<svg>`, `<style>`, `<script>` and `<html>` markup, tags without a closing tag or that a browser drops where they are, the attributes `data-passage` and `sc-eval:*`, and a heading, list or quote after a macro whose output decides whether it is at the start of a line.
+
+### SugarCube versions and modified engines
+
+- `<<for>>` does not stop at `Config.macros.maxLoopIterations` (1000), which is an error in SugarCube.
+- The engine in the corpus `fc` says it is 2.36.1 and is modified: its `horizontalRule` is ``^----+`\n?``. The version of a story does not tell such a build from the released one, and the released one is what is translated.
+
+### Harlowe: runtime calls that throw
+
+`(text-style: $x)` and `(transition: $x)` of a computed name that the runtime does not implement throw when they run (`applyChanger`, `normalizeT8n` in `context.ts`), as does `(display:)` of a passage that does not exist, for which Harlowe shows an error. A constant style or transition that is not implemented is refused.
 
 ### Harlowe Audio Library: signatures come from the runtime only
 
@@ -504,7 +521,6 @@ Twine corpus `dol` refuses translation with the error `user script 0: story Java
 - Runtime: `SugarCubeRuntime.start` reaches `renderPassage`, which always throws (`runtime/twine/ts/sugarcube/navigation.ts:201-212`, `runtime.ts:82`), and `HarloweRuntime.start()` always throws (`harlowe/runtime.ts:37-39`). A run-time throw, not a translate-time refusal.
 - `translate_degrees_of_lewdity` and `translate_repurposing_center` were deleted (`48a2dfe8`); `tests/sugarcube_e2e.rs` only parses, so no test translates a real Twine corpus. `crates/reincarnate-cli/tests/twine_stories.rs` translates and runs two small stories.
 - Special passages (StoryInit, PassageReady, PassageDone, header, footer, startup and similar) were not found in the Twine frontend sources by grep (UNVERIFIED). SPECULATION: they translate as ordinary named passages and get no special semantics.
-- SugarCube `reject_wiki_markup` (`sugarcube/translate.rs:1362-1371`) and Harlowe `require_plain_text` (`harlowe/translate.rs:593`) refuse any text with a character outside a small set. SPECULATION: this refuses most real prose.
 
 ## TypeScript backend, CLI, tooling
 
@@ -525,7 +541,6 @@ Remaining, none of them lets arbitrary text through as code, each is a design vi
 - The backend names the GameMaker runtime type `GameRuntime` (`emit/mod.rs`, the import of the `_rt` type).
 - Harlowe `create_changer(name, value)` makes a changer that the runtime applies by its name (`applyChanger`, `context.ts`), and the HAL functions take a command by name (`audio.ts`); CLAUDE.md says to avoid interpreters.
 - The length of a string prints as `Number(s.length)`: the printer writes a conversion from `Int(32)` to `Float(64)` as a call, although both are numbers in TypeScript (`ast_printer.rs`, `Coerce` to `Float`).
-- A Harlowe passage module imports the type `Node`, which it does not name (`emit/imports.rs` imports the type of every value).
 
 ### Removed with no replacement and no refusal
 

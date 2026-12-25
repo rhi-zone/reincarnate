@@ -10,8 +10,6 @@ pub const RUNTIME: Ty = Ty::Class("HarloweRuntime", "harlowe/runtime");
 /// The renderer a passage receives.
 pub const CONTEXT: Ty = Ty::Class("HarloweContext", "harlowe/context");
 const CHANGER: Ty = Ty::Class("Changer", "harlowe/context");
-/// The DOM's `Node`.
-const NODE: Ty = Ty::Class("Node", "harlowe/context");
 
 /// The names of a datamap (`utils/operationutils`, `isValidDatamapName`: "Only strings
 /// and numbers can be used as data names").
@@ -22,38 +20,36 @@ pub const PASSAGE_DATAMAP: Ty = Ty::MapOf(&DATA_NAME, &Ty::OneOf(&[Ty::Str, Ty::
 use Ty::{Bool, Num, Str, Strs, Unknown, Void};
 
 pub const FUNCTIONS: &[RuntimeFn] = &[
-    // Content (`context.ts`)
-    RuntimeFn::new("h_text", &[CONTEXT, Str], NODE),
-    RuntimeFn::new("h_br", &[CONTEXT], NODE),
-    RuntimeFn::new("h_hr", &[CONTEXT], NODE),
-    RuntimeFn::new("h_img", &[CONTEXT, Str], NODE),
-    RuntimeFn::new("h_void_element", &[CONTEXT, Str], NODE).rest(Str),
-    RuntimeFn::new("h_element", &[CONTEXT, Str], NODE).rest(NODE),
+    // Content (`context.ts`). What is drawn after a function `h_open_*` is in the element
+    // it draws, up to the `h_close` of it.
+    RuntimeFn::new("h_text", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_br", &[CONTEXT], Void),
     // The attributes are names, each followed by its value.
-    RuntimeFn::new("h_element_with_attributes", &[CONTEXT, Str, Strs], NODE).rest(NODE),
-    RuntimeFn::new("h_strong", &[CONTEXT], NODE).rest(NODE),
-    RuntimeFn::new("h_em", &[CONTEXT], NODE).rest(NODE),
-    RuntimeFn::new("h_del", &[CONTEXT], NODE).rest(NODE),
-    RuntimeFn::new("h_sup", &[CONTEXT], NODE).rest(NODE),
-    RuntimeFn::new("h_sub", &[CONTEXT], NODE).rest(NODE),
-    RuntimeFn::new("h_link", &[CONTEXT, Str, Str], NODE),
+    RuntimeFn::new("h_void_element", &[CONTEXT, Str], Void).rest(Str),
+    RuntimeFn::new("h_open_element", &[CONTEXT, Str], Void).rest(Str),
+    // `{` `}`, with whether the version is 3.0. The runtime needs the hooks, macros and
+    // variables in it that it does not draw as elements to be in an `h_open_wrapper`.
+    RuntimeFn::new("h_open_collapsed", &[CONTEXT, Bool], Void),
+    RuntimeFn::new("h_open_wrapper", &[CONTEXT, Str], Void),
+    // The passage, and whether being shown now makes it a visited one.
+    RuntimeFn::new("h_open_link", &[CONTEXT, Str, Bool], Void),
+    RuntimeFn::new("h_close", &[CONTEXT], Void),
     // Harlowe renders the text of a printed value as markup, which the text of a number
     // or a boolean has none of.
-    RuntimeFn::new("h_print", &[CONTEXT, Ty::OneOf(&[Num, Bool])], NODE),
-    RuntimeFn::new("h_print_markup", &[CONTEXT, Unknown], NODE),
+    RuntimeFn::new("h_print", &[CONTEXT, Ty::OneOf(&[Num, Bool])], Void),
+    RuntimeFn::new("h_print_markup", &[CONTEXT, Unknown], Void),
     RuntimeFn::new("h_display_passage", &[CONTEXT, Str], Void),
-    RuntimeFn::new("h_named_hook", &[CONTEXT, Str], NODE).rest(NODE),
-    // Changers
-    RuntimeFn::new("h_styled", &[CONTEXT, CHANGER], NODE).rest(NODE),
-    RuntimeFn::new("h_color", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_background", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_text_style", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_font", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_css", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_transition", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_transition_depart", &[CONTEXT, Str], NODE).rest(NODE),
-    RuntimeFn::new("h_opacity", &[CONTEXT, Num], NODE).rest(NODE),
-    RuntimeFn::new("h_hover_style", &[CONTEXT, CHANGER], NODE).rest(NODE),
+    // Hooks with a changer
+    RuntimeFn::new("h_open_styled", &[CONTEXT, CHANGER], Void),
+    RuntimeFn::new("h_open_color", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_background", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_text_style", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_font", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_css", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_transition", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_transition_depart", &[CONTEXT, Str], Void),
+    RuntimeFn::new("h_open_opacity", &[CONTEXT, Num], Void),
+    RuntimeFn::new("h_open_hover_style", &[CONTEXT, CHANGER], Void),
     RuntimeFn::new(
         "create_changer",
         &[RUNTIME, Str, Ty::OneOf(&[Str, Num])],

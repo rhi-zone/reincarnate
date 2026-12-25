@@ -1,88 +1,211 @@
-//! Recursive descent parser for SugarCube passage source text.
+//! Parser for SugarCube passage source text.
 //!
-//! Converts raw passage source into a `PassageAst` of `Node` items:
-//! macros (`<<...>>`), links (`[[...]]`), variable interpolation
-//! (`$var`, `_tmp`), inline HTML, and plain text.
+//! It finds markup where SugarCube's `Wikifier` finds it. The wikifier looks for the first
+//! match of an alternation of its parsers' patterns, shows the text before the match, and
+//! lets the parser that matched handle the rest: [`Parser::wikify_until`] is that loop, and
+//! [`Parser::markup_at`] tries the patterns in the order SugarCube has them. A parser of
+//! nested content runs the same loop with a terminator, which wins over markup that starts
+//! at the same place. Without its terminator, the content runs to the end of the text.
 //!
-//! Expressions are stored as raw source byte ranges (`Expr { start, end }`)
-//! — actual parsing happens at translation time via oxc.
+//! The content of a macro is a text of its own, so what starts a line starts there too.
 //!
-//! Error recovery: errors are accumulated in `PassageAst.errors` and
-//! parsing continues. A single broken passage must not prevent parsing
-//! the other 9,999.
+//! The patterns are those of 2.36.1 and 2.31.1, read from the format's code in stories
+//! ([`Dialect`] has the differences).
+//!
+//! Markup that has no translation becomes [`NodeKind::Unsupported`]. Errors in the source
+//! are accumulated in `PassageAst.errors` and parsing continues.
+
+use std::rc::Rc;
 
 use super::ast::*;
 use super::macros::{self, MacroKind};
 use crate::html_util;
 
+/// The elements in which SugarCube ignores line breaks (`htmlTag` parser, `nobrTags`).
+const NOBR_TAGS: &[&str] = &[
+    "audio", "colgroup", "datalist", "dl", "figure", "meter", "ol", "optgroup", "picture",
+    "progress", "ruby", "select", "table", "tbody", "tfoot", "thead", "tr", "ul", "video",
+];
+
+/// The elements without content (`htmlTag` parser, `voidTags`).
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "menuitem",
+    "meta", "param", "source", "track", "wbr",
+];
+
+/// The elements after which block markup may start (`Wikifier.helpers.hasBlockContext`).
+const BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "center",
+    "div",
+    "dl",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "ul",
+];
+
+/// How deep markup may nest. SugarCube has the limit of the JavaScript stack.
+const MAX_DEPTH: usize = 100;
+
+/// What differs between the versions of SugarCube whose parsers are known. `None` is a
+/// version that is not one of them, for which markup that they read differently is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dialect {
+    /// The version is 2.36.1, which skips JavaScript comments in the arguments of a macro
+    /// and has custom elements. 2.31.1 does neither.
+    is_2_36: Option<bool>,
+}
+
+impl Dialect {
+    pub fn of_version(version: &str) -> Self {
+        Self {
+            is_2_36: match version {
+                "2.36.1" => Some(true),
+                "2.31.1" => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Parse a SugarCube passage source string into an AST.
-pub fn parse(source: &str) -> PassageAst {
-    let mut parser = Parser::new(source);
-    let body = parser.parse_body(&[]);
+pub fn parse(source: &str, dialect: Dialect) -> PassageAst {
+    let mut parser = Parser {
+        src: source.into(),
+        dialect,
+        errors: Vec::new(),
+        depth: 0,
+    };
+    let mut body = Vec::new();
+    if source.contains(['\r', '\u{2028}', '\u{2029}']) {
+        // `^`, `$` and `.` stop at these, `\n` does not match them.
+        body.push(Node {
+            kind: NodeKind::Unsupported("a line terminator other than a line feed".to_string()),
+            span: Span::new(0, source.len()),
+        });
+    } else {
+        body = parser.wikify(Text::new(0, source.len()), &mut Output::fragment());
+    }
     PassageAst {
         body,
         errors: parser.errors,
-        source: source.to_string(),
+        source: parser.src.to_string(),
     }
 }
 
-struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    errors: Vec<ParseError>,
+/// A range of the source that SugarCube wikifies on its own.
+#[derive(Debug, Clone, Copy)]
+struct Text {
+    start: usize,
+    end: usize,
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
+impl Text {
+    fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
+/// Whether block markup may start after what is in an element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockContext {
+    Yes,
+    No,
+    /// It depends on what a macro shows.
+    Unknown,
+}
+
+/// The element that markup is put in.
+#[derive(Debug, Clone)]
+struct Output {
+    /// `None` in a document fragment.
+    tag: Option<String>,
+    block: BlockContext,
+    /// SugarCube ignores line breaks in the element.
+    nobr: bool,
+}
+
+impl Output {
+    fn fragment() -> Self {
         Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-            errors: Vec::new(),
+            tag: None,
+            block: BlockContext::Yes,
+            nobr: false,
         }
     }
 
-    fn at_end(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn ch(&self) -> u8 {
-        self.bytes[self.pos]
-    }
-
-    fn remaining(&self) -> &'a str {
-        // Safety: ensure we're on a char boundary
-        let pos = self.snap_to_char_boundary(self.pos);
-        &self.src[pos..]
-    }
-
-    /// Snap a byte position forward to the nearest UTF-8 char boundary.
-    fn snap_to_char_boundary(&self, pos: usize) -> usize {
-        let mut p = pos;
-        while p < self.bytes.len() && !self.src.is_char_boundary(p) {
-            p += 1;
-        }
-        p
-    }
-
-    /// Advance past the current UTF-8 character (1-4 bytes).
-    fn advance_char(&mut self) {
-        if self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            let width = if b < 0x80 {
-                1
-            } else if b < 0xE0 {
-                2
-            } else if b < 0xF0 {
-                3
-            } else {
-                4
-            };
-            self.pos = (self.pos + width).min(self.bytes.len());
+    /// A new element, in which line breaks are what they are here.
+    fn child(&self, tag: &str) -> Self {
+        Self {
+            tag: Some(tag.to_string()),
+            block: BlockContext::Yes,
+            nobr: self.nobr,
         }
     }
+}
 
+/// What ends nested content.
+#[derive(Debug, Clone)]
+enum Terminator {
+    Literal(&'static str),
+    /// `^<<<\n`
+    BlockQuote,
+    /// `\n?@@`
+    BlockStyle,
+    /// The closing tag of the element with this name, in any case.
+    ClosingTag(String),
+}
+
+/// The macro tag at a `<<`.
+#[derive(Debug, Clone)]
+struct Tag {
+    /// With the `/` of a closing tag.
+    name: String,
+    args: Text,
+    start: usize,
+    end: usize,
+}
+
+/// The components of `[[...]]` or `[img[...]]` markup.
+#[derive(Debug, Default)]
+struct SquareBracketed {
+    text: Option<Text>,
+    /// The passage of a link, or the link of an image.
+    link: Option<Text>,
+    source: Option<Text>,
+    setter: Option<Text>,
+    end: usize,
+}
+
+struct Parser {
+    /// The passage, followed by the texts that `<<nobr>>` makes of its contents.
+    src: Rc<str>,
+    dialect: Dialect,
+    errors: Vec<ParseError>,
+    depth: usize,
+}
+
+impl Parser {
     fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.errors.push(ParseError {
             span,
@@ -90,1162 +213,1716 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Parse passage body until we encounter a closing macro tag or clause tag
-    /// that matches one of the `stop_on` names, or end of input.
-    ///
-    /// `stop_on` contains the macro name(s) we're inside. When we see
-    /// `<</name>>` or a clause for that macro, we stop.
-    fn parse_body(&mut self, stop_on: &[&str]) -> Vec<Node> {
-        let mut nodes = Vec::new();
+    /// `new Wikifier(output, text)`
+    fn wikify(&mut self, text: Text, out: &mut Output) -> Vec<Node> {
+        self.wikify_until(text, text.start, None, out).0
+    }
 
-        while !self.at_end() {
-            // Check for closing or clause tags that should stop us
-            if !stop_on.is_empty() && self.remaining().starts_with("<</") {
-                break;
+    /// `Wikifier#subWikify`: the content from `pos` to `terminator`, and where what follows
+    /// it starts.
+    fn wikify_until(
+        &mut self,
+        text: Text,
+        mut pos: usize,
+        terminator: Option<&Terminator>,
+        out: &mut Output,
+    ) -> (Vec<Node>, usize) {
+        let mut nodes = Nodes::default();
+        if self.depth == MAX_DEPTH {
+            nodes.unsupported(pos, text.end, "markup that is nested this deep");
+            return (nodes.0, text.end);
+        }
+        self.depth += 1;
+        while pos < text.end {
+            if let Some(end) = terminator.and_then(|t| self.terminator_at(text, pos, t)) {
+                self.depth -= 1;
+                return (nodes.0, end);
             }
-            if !stop_on.is_empty() && self.remaining().starts_with("<<") {
-                if let Some(name) = self.peek_macro_name() {
-                    if macros::is_clause(&name) {
-                        // Check if this clause belongs to our parent
-                        if let Some(parent) = macros::clause_parent(&name) {
-                            if stop_on.contains(&parent) {
-                                break;
-                            }
-                        }
-                    }
+            pos = match self.markup_at(text, pos, out, &mut nodes) {
+                Some(end) => end,
+                None => {
+                    let len = self.char_at(pos).len_utf8();
+                    self.show(text, pos, pos + len, out, &mut nodes);
+                    pos + len
                 }
-            }
-
-            if let Some(node) = self.parse_node() {
-                nodes.push(node);
-            }
+            };
         }
-
-        nodes
+        self.depth -= 1;
+        (nodes.0, text.end)
     }
 
-    /// Parse a single node from the current position.
-    fn parse_node(&mut self) -> Option<Node> {
-        if self.at_end() {
-            return None;
-        }
-
-        let remaining = self.remaining();
-
-        // <<macro>> or <</macro>>
-        if remaining.starts_with("<<") {
-            return self.parse_macro_or_close();
-        }
-
-        // [img[src]] or [img[src][link]]
-        if remaining.starts_with("[img[") {
-            return Some(self.parse_image());
-        }
-
-        // [[link]]
-        if remaining.starts_with("[[") {
-            return Some(self.parse_link());
-        }
-
-        // /* block comment */
-        if remaining.starts_with("/*") {
-            return Some(self.parse_block_comment());
-        }
-
-        // <!-- HTML comment -->
-        if remaining.starts_with("<!--") {
-            return Some(self.parse_html_comment());
-        }
-
-        // Inline HTML tag
-        if remaining.starts_with('<')
-            && remaining.len() > 1
-            && (remaining.as_bytes()[1].is_ascii_alphabetic() || remaining.as_bytes()[1] == b'/')
-        {
-            return Some(self.parse_html_tag());
-        }
-
-        // Line break
-        if self.ch() == b'\n' {
-            let start = self.pos;
-            self.pos += 1;
-            return Some(Node {
-                kind: NodeKind::LineBreak,
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        // Variable interpolation: $name or _name (followed by ident char)
-        if (self.ch() == b'$' || self.ch() == b'_') && self.pos + 1 < self.bytes.len() {
-            let next = self.bytes[self.pos + 1];
-            if next.is_ascii_alphabetic() || next == b'_' {
-                return Some(self.parse_var_interp());
-            }
-        }
-
-        // Plain text (consume until next special character)
-        Some(self.parse_text())
+    fn char_at(&self, pos: usize) -> char {
+        self.src[pos..].chars().next().expect("in the source")
     }
 
-    /// Peek at the macro name after `<<` without consuming input.
-    fn peek_macro_name(&self) -> Option<String> {
-        let rest = &self.src[self.pos..];
-        if !rest.starts_with("<<") {
-            return None;
-        }
-        let after = &rest[2..];
-        // Skip closing slash for <</name>>
-        let after = after.strip_prefix('/').unwrap_or(after);
-        // Special macros: <<= expr>> and <<- expr>>
-        if after.starts_with('=') || after.starts_with('-') {
-            return Some(after[..1].to_string());
-        }
-        let end = after
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .unwrap_or(after.len());
-        if end == 0 {
-            return None;
-        }
-        Some(after[..end].to_string())
+    /// Show a part of the source as it is.
+    fn show(&self, _: Text, start: usize, end: usize, out: &mut Output, nodes: &mut Nodes) {
+        nodes.text(start, end, &self.src[start..end]);
+        out.block = BlockContext::No;
     }
 
-    fn parse_macro_or_close(&mut self) -> Option<Node> {
-        let start = self.pos;
+    fn at_line_start(&self, text: Text, pos: usize) -> bool {
+        pos == text.start || self.src.as_bytes()[pos - 1] == b'\n'
+    }
 
-        // Check for closing tag <</name>>
-        if self.remaining().starts_with("<</") {
-            // This is a closing tag — it should have been consumed by the
-            // block macro parser. If we see it here, it's an orphaned close.
-            let close_name = self.peek_macro_name().unwrap_or_default();
-            // Skip past >>
-            if let Some(end) = self.src[self.pos..].find(">>") {
-                self.pos += end + 2;
-            } else {
-                self.pos = self.bytes.len();
+    fn terminator_at(&self, text: Text, pos: usize, terminator: &Terminator) -> Option<usize> {
+        let rest = &self.src[pos..text.end];
+        let len = match terminator {
+            Terminator::Literal(s) => rest.starts_with(s).then_some(s.len()),
+            Terminator::BlockQuote => {
+                (self.at_line_start(text, pos) && rest.starts_with("<<<\n")).then_some(4)
             }
-            self.error(
-                Span::new(start, self.pos),
-                format!("orphaned closing tag: <</{close_name}>>"),
-            );
-            return Some(Node {
-                kind: NodeKind::Text(self.src[start..self.pos].to_string()),
-                span: Span::new(start, self.pos),
-            });
-        }
+            Terminator::BlockStyle => [("\n@@", 3), ("@@", 2)]
+                .into_iter()
+                .find_map(|(s, len)| rest.starts_with(s).then_some(len)),
+            Terminator::ClosingTag(name) => closing_tag_len(rest, name),
+        }?;
+        Some(pos + len)
+    }
 
-        // Opening macro tag: <<name args>>
-        self.pos += 2; // skip <<
-
-        // Special: <<= expr>> or <<- expr>>
-        let name = if !self.at_end() && (self.ch() == b'=' || self.ch() == b'-') {
-            let c = self.ch();
-            self.pos += 1;
-            String::from(c as char)
-        } else {
-            self.scan_macro_name()
-        };
-
-        if name.is_empty() {
-            // Not a valid macro (e.g. `<<<`), treat `<<` as literal text
-            return Some(Node {
-                kind: NodeKind::Text(self.src[start..self.pos].to_string()),
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        match macros::macro_kind(&name) {
-            Some(MacroKind::SelfClosing) => {
-                let args = self.parse_macro_args(&name);
-                let end = self.skip_to_close_tag();
-                Some(Node {
-                    kind: NodeKind::Macro(MacroNode {
-                        name,
-                        args,
-                        clauses: Vec::new(),
-                    }),
-                    span: Span::new(start, end),
+    /// Handle the markup that starts at `pos`, if any does, and return where what follows it
+    /// starts.
+    fn markup_at(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> Option<usize> {
+        let src = self.src.clone();
+        let rest = &src[pos..text.end];
+        let line_start = self.at_line_start(text, pos);
+        let first = rest.chars().next()?;
+        match first {
+            '<' => {
+                if line_start && rest.starts_with("<<<\n") {
+                    return Some(self.block_quote(text, pos, out, nodes));
+                }
+                if rest.starts_with("<<") {
+                    return Some(self.macro_at(text, pos, out, nodes));
+                }
+                self.angle_bracket(text, pos, out, nodes)
+            }
+            '>' if line_start => Some(self.quoted_lines(text, pos, out, nodes)),
+            '[' => {
+                let bytes = rest.as_bytes();
+                if bytes.get(1) == Some(&b'[') && bytes.get(2).is_some_and(|&b| b != b'[') {
+                    return Some(self.link(text, pos, out, nodes));
+                }
+                let len = image_prefix_len(rest)?;
+                Some(self.image(text, pos, len, out, nodes))
+            }
+            '{' if rest.starts_with("{{{") => {
+                if line_start && rest.starts_with("{{{\n") {
+                    return Some(self.code_block(text, pos, out, nodes));
+                }
+                let end = rest.find("}}}").filter(|&end| end >= 3);
+                Some(match end {
+                    Some(end) => {
+                        let code = text_node(pos + 3, pos + end, &rest[3..end]);
+                        nodes.element(pos, pos + end + 3, "code", &[], code);
+                        out.block = BlockContext::No;
+                        pos + end + 3
+                    }
+                    None => pos + 3,
                 })
             }
-            Some(MacroKind::Block) => self.parse_block_macro(start, &name),
-            Some(MacroKind::Raw) => self.parse_raw_macro(start, &name),
-            None => {
-                // Unknown macro: could be a widget or user-defined macro.
-                // Check if it's a clause (should have been caught by parse_body).
-                if macros::is_clause(&name) {
-                    // Orphaned clause — skip past >>
-                    let end = self.skip_to_close_tag();
-                    self.error(
-                        Span::new(start, end),
-                        format!("orphaned clause: <<{name}>>"),
-                    );
-                    return Some(Node {
-                        kind: NodeKind::Text(self.src[start..end].to_string()),
-                        span: Span::new(start, end),
-                    });
+            '\'' | '/' | '_' | '^' | '~' | '=' => {
+                const FORMATS: [(&str, &str); 6] = [
+                    ("''", "strong"),
+                    ("//", "em"),
+                    ("__", "u"),
+                    ("^^", "sup"),
+                    ("~~", "sub"),
+                    ("==", "s"),
+                ];
+                for (mark, tag) in FORMATS {
+                    if rest.starts_with(mark) {
+                        let end = Terminator::Literal(mark);
+                        let mut inner = out.child(tag);
+                        let (content, end) =
+                            self.wikify_until(text, pos + 2, Some(&end), &mut inner);
+                        nodes.element(pos, end, tag, &[], content);
+                        out.block = BlockContext::No;
+                        return Some(end);
+                    }
                 }
-                // Unknown macro: a self-closing call. Whether it is defined (a
-                // `<<widget>>`) is decided at translation; a closing tag it would need
-                // is reported as an orphaned closing tag.
-                let args = self.parse_macro_args(&name);
-                let end = self.skip_to_close_tag();
-                Some(Node {
-                    kind: NodeKind::Macro(MacroNode {
-                        name,
-                        args,
-                        clauses: Vec::new(),
+                match first {
+                    '/' => comment_len(rest).map(|len| pos + len),
+                    '_' => self.variable(pos, rest, out, nodes),
+                    _ => None,
+                }
+            }
+            '@' if rest.starts_with("@@") => Some(self.custom_style(text, pos, out, nodes)),
+            '"' if rest.starts_with("\"\"\"") => {
+                Some(self.verbatim(pos, rest, 3, "\"\"\"", out, nodes))
+            }
+            '-' if rest.starts_with("--") => {
+                let dashes = rest.bytes().take_while(|&b| b == b'-').count();
+                let after = &rest[dashes..];
+                if line_start && dashes >= 4 && (after.is_empty() || after.starts_with('\n')) {
+                    let end = pos + dashes + after.starts_with('\n') as usize;
+                    nodes.void(pos, end, "hr");
+                    out.block = BlockContext::Yes;
+                    return Some(end);
+                }
+                nodes.text(pos, pos + 2, "\u{2014}");
+                out.block = BlockContext::No;
+                Some(pos + 2)
+            }
+            '$' if rest.starts_with("$$") => {
+                nodes.text(pos, pos + 2, "$");
+                out.block = BlockContext::No;
+                Some(pos + 2)
+            }
+            '$' => self.variable(pos, rest, out, nodes),
+            // Only story JavaScript, which is refused, defines templates. The name of one
+            // that is not defined is shown as it is, and other markup does not start in it.
+            '?' => {
+                let len = template_name_len(&rest[1..])?;
+                self.show(text, pos, pos + 1 + len, out, nodes);
+                Some(pos + 1 + len)
+            }
+            '!' if line_start => {
+                let level = rest.bytes().take(6).take_while(|&b| b == b'!').count();
+                let tag = ["h1", "h2", "h3", "h4", "h5", "h6"][level - 1];
+                let mut heading = out.child(tag);
+                Some(
+                    self.block_markup(text, pos, level, "a heading", out, nodes, |p, nodes| {
+                        let (content, end) = p.wikify_until(
+                            text,
+                            pos + level,
+                            Some(&Terminator::Literal("\n")),
+                            &mut heading,
+                        );
+                        nodes.element(pos, end, tag, &[], content);
+                        end
                     }),
-                    span: Span::new(start, end),
-                })
+                )
             }
-        }
-    }
-
-    /// Parse arguments for a macro (text between name and `>>`).
-    fn parse_macro_args(&mut self, name: &str) -> MacroArgs {
-        self.skip_whitespace();
-
-        // Check if we're already at >>
-        if self.remaining().starts_with(">>") {
-            return MacroArgs::None;
-        }
-
-        match name {
-            "set" | "unset" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
+            '|' if line_start => {
+                let line = rest.split('\n').next().unwrap_or_default();
+                let row = line.strip_suffix(['f', 'h', 'c', 'k']).unwrap_or(line);
+                if row.len() < 2 || !row.ends_with('|') {
+                    return None;
                 }
-                let base = self.pos - args_src.len();
-                let exprs = split_assignment_list(args_src, base);
-                MacroArgs::AssignList(exprs)
+                Some(
+                    self.block_markup(text, pos, line.len(), "a table", out, nodes, |_, nodes| {
+                        nodes.unsupported(pos, pos + line.len(), "table markup (`|...|`)");
+                        pos + line.len()
+                    }),
+                )
             }
-            "run" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                MacroArgs::Expr(make_trimmed_expr(args_src, base))
+            '*' | '#' if line_start => {
+                let len = rest.chars().take_while(|&c| c == first).count();
+                let item = out.child("li");
+                Some(
+                    self.block_markup(text, pos, len, "a list", out, nodes, |p, nodes| {
+                        p.list(text, pos, &item, nodes)
+                    }),
+                )
             }
-            "if" | "elseif" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                MacroArgs::Expr(make_trimmed_expr(args_src, base))
-            }
-            "print" | "=" | "-" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                MacroArgs::Expr(make_trimmed_expr(args_src, base))
-            }
-            "switch" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                MacroArgs::Switch(make_trimmed_expr(args_src, base))
-            }
-            "case" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                let values = split_case_values(args_src, base);
-                MacroArgs::CaseValues(values)
-            }
-            "for" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                self.parse_for_args(args_src)
-            }
-            "widget" => {
-                let args_src = self.capture_args_src();
-                let trimmed = args_src.trim();
-                // Widget name may be quoted or bare
-                let widget_name = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-                    || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-                {
-                    trimmed[1..trimmed.len() - 1].to_string()
+            '\\' => {
+                let space = rest[1..].len() - trim_line_space(&rest[1..]).len();
+                let after = &rest[1 + space..];
+                if after.starts_with('\n') {
+                    Some(pos + 1 + space + 1)
+                } else if after.is_empty() {
+                    Some(text.end)
                 } else {
-                    trimmed.to_string()
-                };
-                MacroArgs::WidgetDef { name: widget_name }
-            }
-            "link" | "linkappend" | "linkprepend" | "linkreplace" | "button" => {
-                self.parse_link_macro_args()
-            }
-            "capture" => {
-                // <<capture $var1, _var2, ...>>
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    return MacroArgs::None;
-                }
-                let base = self.pos - args_src.len();
-                let exprs = split_assignment_list(args_src, base);
-                MacroArgs::AssignList(exprs)
-            }
-            "back" | "return" | "goto" | "include" => {
-                // Navigation macros: detect [[...]] link syntax before
-                // falling through to expression parsing.
-                if self.remaining().starts_with("[[") {
-                    let args_src = self.capture_args_src();
-                    let trimmed = args_src.trim();
-                    if let Some(inner) = trimmed.strip_prefix("[[") {
-                        if let Some(inner) = inner.strip_suffix("]]") {
-                            // Extract passage target
-                            let passage_str = if let Some(pipe) = inner.rfind('|') {
-                                inner[pipe + 1..].trim()
-                            } else if let Some(arrow) = inner.find("->") {
-                                inner[arrow + 2..].trim()
-                            } else if let Some(arrow) = inner.find("<-") {
-                                inner[..arrow].trim()
-                            } else {
-                                inner.trim()
-                            };
-                            let base = self.pos - args_src.len();
-                            if passage_str.starts_with('$') || passage_str.starts_with('_') {
-                                // Variable reference — store as expression
-                                let offset = base
-                                    + (passage_str.as_ptr() as usize - args_src.as_ptr() as usize);
-                                return MacroArgs::Expr(Expr::new(
-                                    offset,
-                                    offset + passage_str.len(),
-                                ));
-                            } else {
-                                // Literal passage name — store as Raw
-                                return MacroArgs::Raw(passage_str.to_string());
-                            }
-                        }
-                    }
-                    MacroArgs::Raw(args_src.to_string())
-                } else {
-                    let args_src = self.capture_args_src();
-                    let trimmed = args_src.trim();
-                    if trimmed.is_empty() {
-                        MacroArgs::None
-                    } else {
-                        let base = self.pos - args_src.len();
-                        MacroArgs::Expr(make_trimmed_expr(args_src, base))
-                    }
+                    line_start.then_some(pos + 1)
                 }
             }
-            // Interactive input macros: use parseArgs() tokenizer semantics so that
-            // each argument (varName, value, flags) becomes a separate typed token.
-            "textbox" | "textarea" | "numberbox" | "checkbox" | "radiobutton" => {
-                let args_src = self.capture_args_src();
-                if args_src.trim().is_empty() {
-                    MacroArgs::None
-                } else {
-                    let base = self.pos - args_src.len();
-                    let values = split_case_values(args_src, base);
-                    MacroArgs::CaseValues(values)
+            '\n' => {
+                let after = trim_line_space(&rest[1..]);
+                if after.starts_with('\\') {
+                    return Some(text.end - after.len() + 1);
                 }
+                if !out.nobr {
+                    nodes.line_break(pos, pos + 1);
+                    out.block = BlockContext::Yes;
+                }
+                Some(pos + 1)
             }
-            // Macros whose arguments are CSS selectors, durations, or other
-            // non-expression tokens — store as Raw.
-            "replace" | "append" | "prepend" | "timed" | "repeat" | "type" | "addclass"
-            | "removeclass" | "toggleclass" | "copy" | "remove" | "done" | "listbox" | "cycle" => {
-                let args_src = self.capture_args_src();
-                let trimmed = args_src.trim();
-                if trimmed.is_empty() {
-                    MacroArgs::None
-                } else {
-                    MacroArgs::Raw(trimmed.to_string())
-                }
+            '&' => self.character_reference(text, pos, out, nodes),
+            c if line_start && is_line_space(c) => {
+                let after = trim_line_space(rest).strip_prefix('\\')?;
+                let after = after.strip_prefix('\n').unwrap_or(after);
+                Some(text.end - after.len())
             }
             _ => {
-                // Unknown macro: store as Raw (unknown arg semantics)
-                let args_src = self.capture_args_src();
-                let trimmed = args_src.trim();
-                if trimmed.is_empty() {
-                    MacroArgs::None
-                } else {
-                    MacroArgs::Raw(trimmed.to_string())
-                }
+                let len = url_len(rest)?;
+                let url = &rest[..len];
+                let attrs = [
+                    ("target", "_blank"),
+                    ("class", "link-external"),
+                    ("href", url),
+                    ("tabindex", "0"),
+                ];
+                nodes.element(pos, pos + len, "a", &attrs, text_node(pos, pos + len, url));
+                out.block = BlockContext::No;
+                Some(pos + len)
             }
         }
     }
 
-    /// Capture the raw argument source text between current pos and `>>`.
-    /// Advances pos past the args but NOT past `>>`.
-    fn capture_args_src(&mut self) -> &'a str {
-        let start = self.pos;
-        let mut depth = 0i32;
+    /// Markup that starts with `<` and is not a macro.
+    fn angle_bracket(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> Option<usize> {
+        let src = self.src.clone();
+        let rest = &src[pos..text.end];
+        if starts_with_ignoring_case(rest, "<nowiki>") {
+            return Some(self.verbatim(pos, rest, "<nowiki>".len(), "</nowiki>", out, nodes));
+        }
+        if let Some(len) = simple_tag_len(rest, "hr") {
+            let end = pos + len + rest[len..].starts_with('\n') as usize;
+            nodes.void(pos, end, "hr");
+            out.block = BlockContext::Yes;
+            return Some(end);
+        }
+        if let Some(len) = comment_len(rest) {
+            return Some(pos + len);
+        }
+        if let Some(len) = simple_tag_len(rest, "br") {
+            if !out.nobr {
+                nodes.line_break(pos, pos + len);
+                out.block = BlockContext::Yes;
+            }
+            return Some(pos + len);
+        }
+        for (start, end) in [
+            ("<?xml", "?>"),
+            ("<html>", ""),
+            ("<script", ">"),
+            ("<style", ">"),
+        ]
+        .into_iter()
+        .chain([("<svg", ">")])
+        {
+            let close = rest.find('>').map_or("", |close| &rest[..=close]);
+            if starts_with_ignoring_case(rest, start) && close.ends_with(end) && !close.is_empty() {
+                let what = format!(
+                    "`{start}` markup (SugarCube does not wikify what is in it, and how much that \
+                     is depends on its closing tag)"
+                );
+                nodes.unsupported(pos, pos + close.len(), what);
+                out.block = BlockContext::Unknown;
+                return Some(pos + close.len());
+            }
+        }
+        self.html_tag(text, pos, out, nodes)
+    }
 
-        while !self.at_end() {
-            let ch = self.ch();
-            match ch {
-                b'[' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'[' => {
-                    // [[...]] link — scan to ]] without interpreting quotes
-                    // (passage names like "Valentine's Day" contain apostrophes)
-                    self.pos += 2;
-                    while !self.at_end() {
-                        if self.pos + 1 < self.bytes.len()
-                            && self.bytes[self.pos] == b']'
-                            && self.bytes[self.pos + 1] == b']'
-                        {
-                            self.pos += 2;
-                            break;
-                        }
-                        self.advance_char();
-                    }
-                }
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                b')' | b']' | b'}' => {
-                    depth -= 1;
-                    self.pos += 1;
-                }
-                b'>' if depth <= 0
-                    && self.pos + 1 < self.bytes.len()
-                    && self.bytes[self.pos + 1] == b'>' =>
-                {
+    /// Block markup, whose pattern matched `len` bytes: `handle` handles it where it may
+    /// start, and elsewhere those bytes are shown as they are.
+    #[allow(clippy::too_many_arguments)]
+    fn block_markup(
+        &mut self,
+        text: Text,
+        pos: usize,
+        len: usize,
+        what: &str,
+        out: &mut Output,
+        nodes: &mut Nodes,
+        handle: impl FnOnce(&mut Self, &mut Nodes) -> usize,
+    ) -> usize {
+        match out.block {
+            BlockContext::Yes => {
+                let end = handle(self, nodes);
+                out.block = BlockContext::Yes;
+                end
+            }
+            BlockContext::No => {
+                self.show(text, pos, pos + len, out, nodes);
+                pos + len
+            }
+            BlockContext::Unknown => {
+                let what = format!(
+                    "{what}, which is only markup if what a macro shows before it \
+                                    ends in a line break or a block"
+                );
+                nodes.unsupported(pos, pos + len, what);
+                pos + len
+            }
+        }
+    }
+
+    /// `<<<`, content and `<<<`, on lines of their own.
+    fn block_quote(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> usize {
+        let mut quote = out.child("blockquote");
+        self.block_markup(text, pos, 4, "a block quote", out, nodes, |p, nodes| {
+            let (content, end) =
+                p.wikify_until(text, pos + 4, Some(&Terminator::BlockQuote), &mut quote);
+            nodes.element(pos, end, "blockquote", &[], content);
+            end
+        })
+    }
+
+    /// Lines that start with `>`.
+    fn quoted_lines(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> usize {
+        let level_at = |p: &Self, pos: usize| {
+            let rest = &p.src.as_bytes()[pos..text.end];
+            rest.iter().take_while(|&&b| b == b'>').count()
+        };
+        let line = out.child("blockquote");
+        let level = level_at(self, pos);
+        self.block_markup(text, pos, level, "a quote", out, nodes, |p, nodes| {
+            let mut tree = Nested::default();
+            let mut next = pos;
+            loop {
+                let level = level_at(p, next);
+                if level == 0 || !p.at_line_start(text, next) {
                     break;
                 }
-                b'"' | b'\'' => {
-                    self.skip_string(ch);
-                }
-                b'`' => {
-                    self.skip_template();
-                }
-                b'/' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'/' => {
-                    // Line comment — skip to end of line
-                    while !self.at_end() && self.ch() != b'\n' {
-                        self.advance_char();
-                    }
-                }
-                b'/' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'*' => {
-                    // Block comment — skip to */
-                    self.pos += 2;
-                    while !self.at_end() {
-                        if self.ch() == b'*'
-                            && self.pos + 1 < self.bytes.len()
-                            && self.bytes[self.pos + 1] == b'/'
-                        {
-                            self.pos += 2;
-                            break;
-                        }
-                        self.advance_char();
-                    }
-                }
-                _ => self.advance_char(),
-            }
-        }
-        let end = self.snap_to_char_boundary(self.pos);
-        &self.src[start..end]
-    }
-
-    fn skip_string(&mut self, quote: u8) {
-        self.pos += 1; // skip opening quote
-        while !self.at_end() {
-            let c = self.ch();
-            if c == quote {
-                self.pos += 1;
-                return;
-            }
-            if c == b'\\' {
-                self.pos += 1; // skip escape char
-            }
-            self.advance_char();
-        }
-    }
-
-    fn skip_template(&mut self) {
-        self.pos += 1; // skip `
-        while !self.at_end() {
-            if self.ch() == b'`' {
-                self.pos += 1;
-                return;
-            }
-            if self.ch() == b'\\' {
-                self.pos += 1;
-            }
-            self.advance_char();
-        }
-    }
-
-    /// Skip past `>>` (the macro close delimiter), returning the end position.
-    fn skip_to_close_tag(&mut self) -> usize {
-        if self.remaining().starts_with(">>") {
-            self.pos += 2;
-        }
-        self.pos
-    }
-
-    fn skip_whitespace(&mut self) {
-        while !self.at_end() && matches!(self.ch(), b' ' | b'\t') {
-            self.pos += 1;
-        }
-    }
-
-    fn scan_macro_name(&mut self) -> String {
-        let start = self.pos;
-        while !self.at_end() {
-            let c = self.ch();
-            if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        self.src[start..self.pos].to_string()
-    }
-
-    /// Parse a block macro: <<name args>>...body...<</name>>
-    fn parse_block_macro(&mut self, start: usize, name: &str) -> Option<Node> {
-        let args = self.parse_macro_args(name);
-        self.skip_to_close_tag();
-
-        let mut clauses = Vec::new();
-
-        // Parse main clause body
-        let body = self.parse_body(&[name]);
-
-        clauses.push(MacroClause {
-            kind: name.to_string(),
-            args,
-            body,
-        });
-
-        // Parse intermediate clauses (elseif, else, case, default)
-        loop {
-            if self.at_end() {
-                self.error(
-                    Span::new(start, self.pos),
-                    format!("unclosed block macro: <<{name}>>"),
+                tree.set_level(level, "blockquote");
+                // The lines before this one end in a line break or a block.
+                let (mut content, end) = p.wikify_until(
+                    text,
+                    next + level,
+                    Some(&Terminator::Literal("\n")),
+                    &mut line.clone(),
                 );
+                content.push(Node {
+                    kind: NodeKind::LineBreak,
+                    span: Span::new(end, end),
+                });
+                tree.push(content);
+                next = end;
+            }
+            nodes.0.extend(tree.finish());
+            next
+        })
+    }
+
+    /// Lines that start with `*` or `#`. Each run of lines is one list markup, whatever the
+    /// marks are.
+    fn list(&mut self, text: Text, pos: usize, item: &Output, nodes: &mut Nodes) -> usize {
+        let mut tree = Nested::default();
+        let mut next = pos;
+        while next < text.end && self.at_line_start(text, next) {
+            let rest = &self.src.as_bytes()[next..text.end];
+            let mark = rest[0];
+            if !matches!(mark, b'*' | b'#') {
                 break;
             }
+            let level = rest.iter().take_while(|&&b| b == mark).count();
+            tree.set_level(level, if mark == b'#' { "ol" } else { "ul" });
+            let (content, end) = self.wikify_until(
+                text,
+                next + level,
+                Some(&Terminator::Literal("\n")),
+                &mut item.clone(),
+            );
+            tree.push(vec![Node {
+                kind: NodeKind::Element {
+                    tag: "li".to_string(),
+                    attrs: Vec::new(),
+                    dynamic_attrs: Vec::new(),
+                    children: Some(content),
+                },
+                span: Span::new(next, end),
+            }]);
+            next = end;
+        }
+        nodes.0.extend(tree.finish());
+        next
+    }
 
-            if self.remaining().starts_with("<</") {
-                // Extract closing tag name and verify it matches
-                let close_name = self.peek_macro_name().unwrap_or_default();
-                if close_name == name {
-                    // Correct close — consume it
-                    if let Some(end) = self.src[self.pos..].find(">>") {
-                        self.pos += end + 2;
+    /// `{{{`, lines and `}}}`, on lines of their own. Without the last, `{{{` and its line
+    /// break are dropped.
+    fn code_block(&mut self, text: Text, pos: usize, out: &mut Output, nodes: &mut Nodes) -> usize {
+        let content = pos + 4;
+        let mut line = content;
+        while let Some(len) = self.src[line..text.end].find('\n') {
+            line += len + 1;
+            let rest = &self.src[line..text.end];
+            if let Some(after) = rest.strip_prefix("}}}") {
+                if after.is_empty() || after.starts_with('\n') {
+                    let end = text.end - after.len() + after.starts_with('\n') as usize;
+                    let mut code = Nodes::default();
+                    let lines = text_node(content, line, &self.src[content..line]);
+                    code.element(pos, end, "code", &[], lines);
+                    nodes.element(pos, end, "pre", &[], code.0);
+                    out.block = BlockContext::Yes;
+                    return end;
+                }
+            }
+        }
+        content
+    }
+
+    /// Text that is shown as it is. Without its end, `open` bytes are dropped.
+    fn verbatim(
+        &mut self,
+        pos: usize,
+        rest: &str,
+        open: usize,
+        close: &str,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> usize {
+        let Some(len) = find_ignoring_case(&rest[open..], close) else {
+            return pos + open;
+        };
+        let content = &rest[open..open + len];
+        let end = pos + open + len + close.len();
+        let children = text_node(pos + open, pos + open + len, content);
+        nodes.element(pos, end, "span", &[("class", "verbatim")], children);
+        out.block = BlockContext::No;
+        end
+    }
+
+    /// `@@`, `name:value;` and `.class#id;` items, content and `@@`.
+    fn custom_style(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> usize {
+        let src = self.src.clone();
+        let mut content = pos + 2;
+        let mut classes: Vec<&str> = Vec::new();
+        let mut id = None;
+        while let Some((len, item)) = inline_css_item(&src[content..text.end]) {
+            content += len;
+            let Some(names) = item else {
+                nodes.unsupported(
+                    pos,
+                    content,
+                    "`@@` markup with a CSS property (what the browser makes of the value is \
+                     not known here)",
+                );
+                continue;
+            };
+            for name in names {
+                match name.split_at(1) {
+                    (".", class) if classes.contains(&class) => {}
+                    (".", class) => classes.push(class),
+                    (_, name) => id = Some(name),
+                }
+            }
+        }
+        if classes.is_empty() && id.is_none() {
+            classes.push("marked");
+        }
+        let rest = &src[content..text.end];
+        let blank = &rest[..rest.len() - rest.trim_start_matches(is_space).len()];
+        let (tag, terminator) = match blank.rfind('\n') {
+            Some(last) => {
+                content += last + 1;
+                ("div", Terminator::BlockStyle)
+            }
+            None => ("span", Terminator::Literal("@@")),
+        };
+        let class = classes.join(" ");
+        let mut attrs = Vec::new();
+        if !classes.is_empty() {
+            attrs.push(("class", class.as_str()));
+        }
+        attrs.extend(id.map(|id| ("id", id)));
+        let mut inner = out.child(tag);
+        let (children, end) = self.wikify_until(text, content, Some(&terminator), &mut inner);
+        nodes.element(pos, end, tag, &attrs, children);
+        out.block = block_context_after(tag);
+        end
+    }
+
+    /// `&name;` or `&#number;`
+    fn character_reference(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> Option<usize> {
+        let rest = &self.src[pos + 1..text.end];
+        let rest = rest.strip_prefix('#').unwrap_or(rest);
+        let name = rest.find(|c: char| !c.is_ascii_alphanumeric())?;
+        if rest.as_bytes()[name] != b';' || name < 2 {
+            return None;
+        }
+        let end = text.end - rest.len() + name + 1;
+        if name > 8 {
+            // 2.36 also takes a reference to a combining mark with any number of zeros
+            // before it.
+            let digits = rest.strip_prefix('x').unwrap_or(rest);
+            if !digits.starts_with('0') {
+                return None;
+            }
+            nodes.unsupported(pos, end, "a character reference with leading zeros");
+            return Some(end);
+        }
+        nodes.text(pos, end, &html_util::decode_text(&self.src[pos..end]));
+        out.block = BlockContext::No;
+        Some(end)
+    }
+
+    /// `$name` or `_name` and the properties of it that the pattern takes. A variable
+    /// without a value is shown as it is written.
+    fn variable(
+        &mut self,
+        pos: usize,
+        rest: &str,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> Option<usize> {
+        let len = variable_len(rest)?;
+        nodes.push(
+            pos,
+            pos + len,
+            NodeKind::VarInterp(Expr::new(pos, pos + len)),
+        );
+        out.block = BlockContext::Unknown;
+        Some(pos + len)
+    }
+
+    // ── Links and images ───────────────────────────────────────────────
+
+    /// `Wikifier.helpers.parseSquareBracketedMarkup` after its first two brackets, or
+    /// `None` if the markup is malformed.
+    fn square_bracketed(
+        &self,
+        text: Text,
+        mut pos: usize,
+        is_link: bool,
+    ) -> Option<SquareBracketed> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Part {
+            Core,
+            ImageLink,
+            Setter,
+        }
+        let bytes = &self.src.as_bytes()[..text.end];
+        let mut found = SquareBracketed::default();
+        let mut part = Part::Core;
+        let mut start = pos;
+        // Whether the core has a `|`, `->` or `<-` yet, and whether it is the last.
+        let mut delimited = None;
+        let mut depth = 2;
+        loop {
+            let at = pos;
+            pos += 1;
+            match *bytes.get(at)? {
+                b'\n' => return None,
+                quote @ b'"' => pos = skip_quoted(bytes, pos, quote)?,
+                quote @ b'\'' if part == Part::Setter => pos = skip_quoted(bytes, pos, quote)?,
+                b'|' if part == Part::Core && delimited.is_none() => {
+                    found.text = Some(Text::new(start, at));
+                    delimited = Some(false);
+                    start = pos;
+                }
+                b'-' if part == Part::Core
+                    && delimited.is_none()
+                    && bytes.get(pos) == Some(&b'>') =>
+                {
+                    found.text = Some(Text::new(start, at));
+                    delimited = Some(false);
+                    pos += 1;
+                    start = pos;
+                }
+                b'<' if part == Part::Core
+                    && delimited.is_none()
+                    && bytes.get(pos) == Some(&b'-') =>
+                {
+                    let target = Some(Text::new(start, at));
+                    if is_link {
+                        found.link = target;
                     } else {
-                        self.pos = self.bytes.len();
+                        found.source = target;
                     }
-                } else {
-                    // Mismatched close tag — emit error for current macro
-                    // but do NOT consume the tag so the parent can match it
-                    self.error(
-                        Span::new(start, self.pos),
-                        format!("unclosed block macro: <<{name}>>"),
-                    );
+                    delimited = Some(true);
+                    pos += 1;
+                    start = pos;
                 }
-                break;
-            }
-
-            // Must be a clause (<<elseif>>, <<else>>, <<case>>, <<default>>)
-            if self.remaining().starts_with("<<") {
-                let clause_name = self.peek_macro_name().unwrap_or_default();
-                if macros::is_clause(&clause_name) {
-                    self.pos += 2; // skip <<
-                    self.scan_macro_name(); // consume clause name
-                    let clause_args = self.parse_macro_args(&clause_name);
-                    self.skip_to_close_tag();
-                    let clause_body = self.parse_body(&[name]);
-                    clauses.push(MacroClause {
-                        kind: clause_name,
-                        args: clause_args,
-                        body: clause_body,
-                    });
-                    continue;
-                }
-            }
-
-            // Unexpected content — error recovery
-            self.error(
-                Span::new(self.pos, self.pos + 1),
-                format!("unexpected content inside <<{name}>> macro"),
-            );
-            break;
-        }
-
-        let end = self.pos;
-        Some(Node {
-            kind: NodeKind::Macro(MacroNode {
-                name: name.to_string(),
-                args: MacroArgs::None, // args are in the first clause
-                clauses,
-            }),
-            span: Span::new(start, end),
-        })
-    }
-
-    /// Parse a raw macro: <<script>>...raw content...<</script>>
-    fn parse_raw_macro(&mut self, start: usize, name: &str) -> Option<Node> {
-        // Skip args (if any) and close >>
-        let _ = self.capture_args_src();
-        self.skip_to_close_tag();
-
-        // Find closing tag <</name>>
-        let close_pattern = format!("<</{name}>>");
-        let body_start = self.pos;
-        let body_end = if let Some(offset) = self.src[self.pos..].find(&close_pattern) {
-            let end = self.pos + offset;
-            self.pos = end + close_pattern.len();
-            end
-        } else {
-            self.error(
-                Span::new(start, self.pos),
-                format!("unclosed raw macro: <<{name}>>"),
-            );
-            let end = self.bytes.len();
-            self.pos = end;
-            end
-        };
-
-        let raw_body = self.src[body_start..body_end].to_string();
-        Some(Node {
-            kind: NodeKind::Macro(MacroNode {
-                name: name.to_string(),
-                args: MacroArgs::Raw(raw_body.clone()),
-                clauses: vec![MacroClause {
-                    kind: name.to_string(),
-                    args: MacroArgs::Raw(raw_body),
-                    body: Vec::new(),
-                }],
-            }),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    /// Parse `<<for>>` arguments into the appropriate variant.
-    fn parse_for_args(&mut self, args_src: &'a str) -> MacroArgs {
-        let trimmed = args_src.trim();
-
-        // Check for C-style: contains `;`
-        if trimmed.contains(';') {
-            let parts: Vec<&str> = args_src.splitn(3, ';').collect();
-            let base = self.pos - args_src.len();
-
-            let init = {
-                let s = parts[0].trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    let offset = base + (s.as_ptr() as usize - args_src.as_ptr() as usize);
-                    Some(Box::new(Expr::new(offset, offset + s.len())))
-                }
-            };
-
-            let cond = if parts.len() > 1 {
-                let s = parts[1].trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    let offset = base + (s.as_ptr() as usize - args_src.as_ptr() as usize);
-                    Some(Box::new(Expr::new(offset, offset + s.len())))
-                }
-            } else {
-                None
-            };
-
-            let update = if parts.len() > 2 {
-                let s = parts[2].trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    let offset = base + (s.as_ptr() as usize - args_src.as_ptr() as usize);
-                    Some(Box::new(Expr::new(offset, offset + s.len())))
-                }
-            } else {
-                None
-            };
-
-            MacroArgs::ForCStyle { init, cond, update }
-        } else if trimmed.contains(" range ") {
-            // Range for: _var range start end
-            // or: _val, _key range collection
-            let range_idx = trimmed.find(" range ").unwrap();
-            let before = trimmed[..range_idx].trim();
-            let after = trimmed[range_idx + 7..].trim();
-            let base = self.pos - args_src.len();
-            let trimmed_offset = base + (trimmed.as_ptr() as usize - args_src.as_ptr() as usize);
-
-            if before.contains(',') {
-                // For-in: _val, _key range collection
-                let parts: Vec<&str> = before.splitn(2, ',').collect();
-                let value_var = parts[0].trim().to_string();
-                let key_var = Some(parts[1].trim().to_string());
-                let after_offset = trimmed_offset
-                    + range_idx
-                    + 7
-                    + (after.as_ptr() as usize - trimmed[range_idx + 7..].as_ptr() as usize);
-                let collection = Box::new(Expr::new(after_offset, after_offset + after.len()));
-                MacroArgs::ForIn {
-                    value_var,
-                    key_var,
-                    collection,
-                }
-            } else {
-                // Range for: _var range expr
-                let var = before.to_string();
-                let after_offset = trimmed_offset
-                    + range_idx
-                    + 7
-                    + (after.as_ptr() as usize - trimmed[range_idx + 7..].as_ptr() as usize);
-                let collection = Box::new(Expr::new(after_offset, after_offset + after.len()));
-                MacroArgs::ForIn {
-                    value_var: var,
-                    key_var: None,
-                    collection,
-                }
-            }
-        } else {
-            // Simple condition: <<for expr>>
-            let base = self.pos - args_src.len();
-            MacroArgs::Expr(make_trimmed_expr(args_src, base))
-        }
-    }
-
-    /// Parse link macro args: <<link "text" "passage">> or <<link [[text|passage]]>>
-    fn parse_link_macro_args(&mut self) -> MacroArgs {
-        self.skip_whitespace();
-        let remaining = self.remaining();
-
-        // Check for [[...]] link syntax inside macro args
-        if remaining.starts_with("[[") {
-            let args_src = self.capture_args_src();
-            let trimmed = args_src.trim();
-            // Parse as link target
-            if let Some(inner) = trimmed.strip_prefix("[[") {
-                if let Some(inner) = inner.strip_suffix("]]") {
-                    let (text, passage) = if let Some(pipe) = inner.find('|') {
-                        (&inner[..pipe], Some(&inner[pipe + 1..]))
-                    } else {
-                        (inner, None)
-                    };
-                    return MacroArgs::LinkArgs {
-                        text: LinkText::Plain(text.to_string()),
-                        passage: passage.map(|p| {
-                            if p.starts_with('$') || p.starts_with('_') {
-                                let base = self.pos - args_src.len();
-                                let offset =
-                                    base + (p.as_ptr() as usize - args_src.as_ptr() as usize);
-                                LinkTarget::Expr(Box::new(Expr::new(offset, offset + p.len())))
-                            } else {
-                                LinkTarget::Name(p.to_string())
-                            }
-                        }),
-                    };
-                }
-            }
-            return MacroArgs::Raw(args_src.to_string());
-        }
-
-        // Parse as expression(s): <<link "text">> or <<link "text" "passage">>
-        let args_src = self.capture_args_src();
-        if args_src.trim().is_empty() {
-            return MacroArgs::None;
-        }
-
-        let base = self.pos - args_src.len();
-        let values = split_link_args(args_src, base);
-
-        if values.is_empty() {
-            return MacroArgs::None;
-        }
-
-        // First value is the text expression
-        let text_expr = values[0].clone();
-        let text_str = text_expr.text(self.src);
-
-        // Check for optional passage arg
-        let passage = if values.len() > 1 {
-            Some(LinkTarget::Expr(Box::new(values[1].clone())))
-        } else {
-            None
-        };
-
-        // Determine if text is a plain string literal
-        let text = if (text_str.starts_with('"') && text_str.ends_with('"'))
-            || (text_str.starts_with('\'') && text_str.ends_with('\''))
-        {
-            LinkText::Plain(text_str[1..text_str.len() - 1].to_string())
-        } else {
-            LinkText::Expr(Box::new(text_expr))
-        };
-
-        MacroArgs::LinkArgs { text, passage }
-    }
-
-    /// Parse an `[img[src]]` or `[img[src][link]]` inline image.
-    fn parse_image(&mut self) -> Node {
-        let start = self.pos;
-        self.pos += 5; // skip [img[
-
-        // Scan src up to `]`
-        let src_start = self.pos;
-        while !self.at_end() && self.ch() != b']' {
-            self.advance_char();
-        }
-        let src_end = self.snap_to_char_boundary(self.pos);
-        let src = self.src[src_start..src_end].to_string();
-
-        // Consume `]`
-        if !self.at_end() && self.ch() == b']' {
-            self.pos += 1;
-        }
-
-        // Optional link target: `[link]`
-        let link = if !self.at_end() && self.ch() == b'[' {
-            self.pos += 1; // skip [
-            let link_start = self.pos;
-            while !self.at_end() && self.ch() != b']' {
-                self.advance_char();
-            }
-            let link_end = self.snap_to_char_boundary(self.pos);
-            let link_text = self.src[link_start..link_end].to_string();
-            if !self.at_end() && self.ch() == b']' {
-                self.pos += 1; // skip ]
-            }
-            Some(link_text)
-        } else {
-            None
-        };
-
-        // Consume final `]`
-        if !self.at_end() && self.ch() == b']' {
-            self.pos += 1;
-        }
-
-        Node {
-            kind: NodeKind::Image { src, link },
-            span: Span::new(start, self.pos),
-        }
-    }
-
-    /// Parse a `[[link]]` or `[[text|passage]]` navigation link.
-    ///
-    /// Syntax: `[[content][$setter1][$setter2]...]`
-    /// where content is `text|passage`, `text->passage`, `passage<-text`, or `passage`.
-    /// The outer delimiters are `[[` ... `]]`, but setters `[$...]` sit between the
-    /// inner `]` (closing the content) and the outer `]` (closing the link).
-    fn parse_link(&mut self) -> Node {
-        let start = self.pos;
-        self.pos += 2; // skip [[
-
-        // Scan link content up to the first `]` at bracket depth 0.
-        // This stops before any `][$setter]` blocks.
-        let content_start = self.pos;
-        let mut depth = 0i32;
-        while !self.at_end() {
-            match self.ch() {
-                b'[' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
+                b'[' => depth += 1,
                 b']' => {
-                    if depth == 0 {
-                        break;
-                    }
                     depth -= 1;
-                    self.pos += 1;
+                    if depth != 1 {
+                        continue;
+                    }
+                    let component = Some(Text::new(start, at));
+                    let field = match part {
+                        Part::Core if delimited == Some(true) => &mut found.text,
+                        Part::Core if is_link => &mut found.link,
+                        Part::Core => &mut found.source,
+                        Part::ImageLink => &mut found.link,
+                        Part::Setter => &mut found.setter,
+                    };
+                    *field = component;
+                    match bytes.get(pos)? {
+                        b']' => {
+                            found.end = pos + 1;
+                            return Some(found);
+                        }
+                        b'[' if part != Part::Setter => {
+                            part = if part == Part::Core && !is_link {
+                                Part::ImageLink
+                            } else {
+                                Part::Setter
+                            };
+                            depth = 2;
+                            pos += 1;
+                            start = pos;
+                        }
+                        _ => return None,
+                    }
                 }
-                _ => self.advance_char(),
+                _ => {}
             }
         }
-        let content_end = self.snap_to_char_boundary(self.pos);
-        let content = &self.src[content_start..content_end];
+    }
 
-        // Consume the `]` that closes the content portion
-        if !self.at_end() && self.ch() == b']' {
-            self.pos += 1;
-        }
+    fn trimmed(&self, text: Text) -> Expr {
+        trimmed_range(&self.src, text)
+    }
 
-        // Parse link content: text|passage or just passage
-        let (text, target) = if let Some(pipe) = content.rfind('|') {
-            let left = &content[..pipe];
-            let right = &content[pipe + 1..];
-            (left.to_string(), right.to_string())
-        } else if let Some(arrow_right) = content.find("->") {
-            let left = &content[..arrow_right];
-            let right = &content[arrow_right + 2..];
-            (left.to_string(), right.to_string())
-        } else if let Some(arrow_left) = content.find("<-") {
-            let left = &content[..arrow_left];
-            let right = &content[arrow_left + 2..];
-            (right.to_string(), left.to_string())
-        } else {
-            (content.to_string(), content.to_string())
+    /// `[[passage]]`, `[[text|passage]]`, `[[text->passage]]` or `[[passage<-text]]`, each
+    /// with or without `[setter]` before the last bracket.
+    fn link(&mut self, text: Text, pos: usize, out: &mut Output, nodes: &mut Nodes) -> usize {
+        let Some(markup) = self.square_bracketed(text, pos + 2, true) else {
+            let end = pos + 2 + self.char_at(pos + 2).len_utf8();
+            self.show(text, pos, end, out, nodes);
+            return end;
         };
+        let end = markup.end;
+        let target = self.trimmed(markup.link.expect("a link has a passage"));
+        let target_text = target.text(&self.src);
+        out.block = BlockContext::No;
+        if target_text.starts_with('~') {
+            let what = "`[[~passage]]` (a link that is not external whatever its name is)";
+            nodes.unsupported(pos, end, what);
+            return end;
+        }
+        let shown = markup.text.map(|text| self.trimmed(text));
+        let shown = shown.map_or(target_text, |shown| shown.text(&self.src));
+        let link = LinkNode {
+            text: LinkText::Plain(shown.to_string()),
+            target: if target_text.starts_with(['$', '_']) {
+                LinkTarget::Expr(Box::new(target.clone()))
+            } else {
+                LinkTarget::Name(target_text.to_string())
+            },
+            setter: markup.setter.map(|setter| self.trimmed(setter)),
+        };
+        nodes.push(pos, end, NodeKind::Link(link));
+        end
+    }
 
-        // Parse setter blocks: [$code] between the content `]` and the closing `]`
-        let mut setters = Vec::new();
-        while !self.at_end() && self.remaining().starts_with("[$") {
-            self.pos += 1; // skip [
-            let setter_start = self.pos;
-            let mut sdepth = 1i32;
-            while !self.at_end() && sdepth > 0 {
-                match self.ch() {
-                    b'[' => sdepth += 1,
-                    b']' => sdepth -= 1,
+    /// `[img[source]]` or `[img[source][link]]`; `prefix` is the length of `[img[`.
+    fn image(
+        &mut self,
+        text: Text,
+        pos: usize,
+        prefix: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> usize {
+        let Some(markup) = self.square_bracketed(text, pos + prefix, false) else {
+            self.show(text, pos, pos + prefix, out, nodes);
+            return pos + prefix;
+        };
+        out.block = BlockContext::No;
+        let text_of = |text: Text| self.trimmed(text).text(&self.src).to_string();
+        let source = text_of(markup.source.expect("an image has a source"));
+        let refused = if prefix > "[img[".len() {
+            Some("`[<img[...]]` or `[>img[...]]` (an aligned image)")
+        } else if markup.text.is_some() {
+            Some("`[img[title|source]]` (an image with a title)")
+        } else if markup.setter.is_some() {
+            Some("`[img[source][link][setter]]` (an image with a link and a setter)")
+        } else {
+            None
+        };
+        match refused {
+            Some(what) => nodes.unsupported(pos, markup.end, what),
+            None => {
+                let link = markup.link.map(text_of);
+                nodes.push(pos, markup.end, NodeKind::Image { src: source, link });
+            }
+        }
+        markup.end
+    }
+
+    // ── HTML ───────────────────────────────────────────────────────────
+
+    fn html_tag(
+        &mut self,
+        text: Text,
+        pos: usize,
+        out: &mut Output,
+        nodes: &mut Nodes,
+    ) -> Option<usize> {
+        let src = self.src.clone();
+        let rest = &src[pos..text.end];
+        let len = match self.dialect.is_2_36 {
+            Some(custom_elements) => html_tag_len(rest, custom_elements)?,
+            None => {
+                let len = html_tag_len(rest, true);
+                if len != html_tag_len(rest, false) {
+                    let what = "an HTML tag that 2.31.1 and 2.36.1 of SugarCube read differently";
+                    nodes.unsupported(pos, pos + 1, what);
+                    return Some(pos + 1);
+                }
+                len?
+            }
+        };
+        let raw = &rest[..len];
+        let after = pos + len;
+        // A browser takes only a letter for the start of a tag name.
+        let info = html_util::tokenize_html_tag(raw)
+            .filter(|_| raw[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
+        let Some(info) = info else {
+            nodes.unsupported(
+                pos,
+                after,
+                format!("`{raw}`, which is not a tag to a browser"),
+            );
+            return Some(after);
+        };
+        let tag = info.name;
+        out.block = block_context_after(&tag);
+        if let Some(reason) = html_util::tag_refusal(&tag, out.tag.as_deref()) {
+            nodes.unsupported(pos, after, format!("`<{tag}>`: {reason}"));
+        }
+        let (dynamic_attrs, attrs): (Vec<_>, Vec<_>) = info
+            .attrs
+            .into_iter()
+            .partition(|(name, _)| name.starts_with('@'));
+        for (name, _) in &attrs {
+            if name == "data-passage" || name.starts_with("sc-eval:") {
+                let what = format!(
+                    "`{name}` attribute of `<{tag}>` (SugarCube makes the element a link, or \
+                     evaluates the value)"
+                );
+                nodes.unsupported(pos, after, what);
+            } else if !html_util::is_attribute_name(name) {
+                nodes.unsupported(pos, after, format!("`{name}` attribute of `<{tag}>`"));
+            }
+        }
+        let dynamic_attrs = dynamic_attrs
+            .into_iter()
+            .map(|(name, value)| (name[1..].to_string(), value))
+            .collect();
+        let is_void = VOID_TAGS.contains(&tag.as_str()) || raw.ends_with("/>");
+        let (children, end) = if is_void {
+            (None, after)
+        } else {
+            let mut inner = out.child(&tag);
+            inner.nobr = NOBR_TAGS.contains(&tag.as_str());
+            let has_end = rest
+                .match_indices("</")
+                .any(|(at, _)| closing_tag_len(&rest[at..], &tag).is_some());
+            if !has_end {
+                let what = format!(
+                    "`<{tag}>` without a closing tag, for which SugarCube shows an \
+                                    error"
+                );
+                nodes.unsupported(pos, after, what);
+                return Some(after);
+            }
+            let terminator = Terminator::ClosingTag(tag.clone());
+            let (children, end) = self.wikify_until(text, after, Some(&terminator), &mut inner);
+            (Some(children), end)
+        };
+        let element = NodeKind::Element {
+            tag,
+            attrs,
+            dynamic_attrs,
+            children,
+        };
+        nodes.push(pos, end, element);
+        Some(end)
+    }
+
+    // ── Macros ─────────────────────────────────────────────────────────
+
+    /// The macro tag at `pos`, which has a `<<`.
+    fn macro_tag(&self, text: Text, pos: usize) -> Option<Tag> {
+        let rest = &self.src[pos + 2..text.end];
+        let name_len = if rest.starts_with(['=', '-']) {
+            1
+        } else {
+            let slash = rest.starts_with('/') as usize;
+            slash + template_name_len(&rest[slash..])?
+        };
+        let after = rest[name_len..].trim_start_matches(is_space);
+        let args = text.end - after.len();
+        let bytes = &self.src.as_bytes()[..text.end];
+        let end = macro_args_end(bytes, args, self.dialect.is_2_36.unwrap_or(true))?;
+        Some(Tag {
+            name: rest[..name_len].to_string(),
+            args: Text::new(args, end),
+            start: pos,
+            end: end + 2,
+        })
+    }
+
+    /// `macro` parser, `parseBody`: the arguments and contents of a macro and of its child
+    /// tags, and the end of its closing tag, or what is wrong with it.
+    #[allow(clippy::type_complexity)]
+    fn macro_payload(
+        &self,
+        text: Text,
+        open: &Tag,
+    ) -> Result<(Vec<(Tag, Text)>, usize), &'static str> {
+        let children = macros::child_tags(&open.name);
+        let closing = [format!("/{}", open.name), format!("end{}", open.name)];
+        let mut payload = Vec::new();
+        let mut current = open.clone();
+        let mut depth = 1;
+        let mut pos = open.end;
+        while let Some(at) = self.src[pos..text.end].find("<<") {
+            let Some(tag) = self.macro_tag(text, pos + at) else {
+                pos += at + 2;
+                continue;
+            };
+            pos = tag.end;
+            let args = &self.src[tag.args.start..tag.args.end];
+            if tag.name != open.name
+                && tag.name.starts_with(['/', 'e'])
+                && !args.trim_matches(is_space).is_empty()
+            {
+                // 2.36.1 does not take a closing tag with arguments for one.
+                let is_closing = closing.contains(&tag.name);
+                match self.dialect.is_2_36 {
+                    Some(true) if is_closing => return Err("malformed closing tag"),
+                    Some(true) if tag.name.starts_with("end") || tag.name.starts_with('/') => {
+                        pos = tag.start + 2 + tag.name.len();
+                        continue;
+                    }
+                    None if is_closing || tag.name.starts_with('/') => {
+                        return Err("closing tag with arguments");
+                    }
                     _ => {}
                 }
-                if sdepth > 0 {
-                    self.advance_char();
+            }
+            if tag.name == open.name {
+                depth += 1;
+            } else if closing.contains(&tag.name) {
+                depth -= 1;
+                if depth == 0 {
+                    let content = Text::new(current.end, tag.start);
+                    payload.push((current, content));
+                    return Ok((payload, tag.end));
+                }
+            } else if depth == 1 && children.contains(&tag.name.as_str()) {
+                let content = Text::new(current.end, tag.start);
+                payload.push((std::mem::replace(&mut current, tag), content));
+            }
+        }
+        Err("unclosed block macro")
+    }
+
+    /// The markup at a `<<`.
+    fn macro_at(&mut self, text: Text, pos: usize, out: &mut Output, nodes: &mut Nodes) -> usize {
+        let Some(tag) = self.macro_tag(text, pos) else {
+            self.show(text, pos, pos + 2, out, nodes);
+            return pos + 2;
+        };
+        let args = &self.src[tag.args.start..tag.args.end];
+        if self.dialect.is_2_36.is_none() && (args.contains("/*") || args.contains("//")) {
+            let what = "arguments of a macro with a comment in them, which 2.31.1 and 2.36.1 of \
+                        SugarCube read differently";
+            nodes.unsupported(pos, tag.end, what);
+        }
+        if tag.name.starts_with('/') || macros::is_clause(&tag.name) {
+            let what = if tag.name.starts_with('/') {
+                "closing tag"
+            } else {
+                "clause"
+            };
+            self.error(
+                Span::new(pos, tag.end),
+                format!("orphaned {what}: <<{}>>", tag.name),
+            );
+            return tag.end;
+        }
+        let Some(kind @ (MacroKind::Block | MacroKind::Raw)) = macros::macro_kind(&tag.name) else {
+            // A macro that is not built in is a call without content. Whether it is defined (a
+            // `<<widget>>`) is decided at translation; a closing tag it would need is reported
+            // as an orphaned closing tag.
+            let args = self.macro_args(&tag);
+            if !macros::shows_nothing(&tag.name) {
+                out.block = BlockContext::Unknown;
+            }
+            let node = MacroNode {
+                name: tag.name,
+                args,
+                clauses: Vec::new(),
+            };
+            nodes.push(pos, tag.end, NodeKind::Macro(node));
+            return tag.end;
+        };
+        let (payload, end) = match self.macro_payload(text, &tag) {
+            Ok(payload) => payload,
+            Err(what) => {
+                let what = format!("{what}: <<{}>>", tag.name);
+                self.error(Span::new(pos, tag.end), what);
+                return tag.end;
+            }
+        };
+        let clauses = payload
+            .into_iter()
+            .map(|(clause, content)| {
+                if kind == MacroKind::Raw {
+                    let raw = self.src[content.start..content.end].to_string();
+                    return MacroClause {
+                        kind: clause.name,
+                        args: MacroArgs::Raw(raw),
+                        body: Vec::new(),
+                        repeats_after_break: false,
+                    };
+                }
+                let args = self.macro_args(&clause);
+                let (body, repeats_after_break) = self.macro_content(&tag.name, content, out);
+                MacroClause {
+                    kind: clause.name,
+                    args,
+                    body,
+                    repeats_after_break,
+                }
+            })
+            .collect();
+        // `<<nobr>>` always shows its content where it is.
+        if tag.name != "nobr" && !macros::shows_nothing(&tag.name) {
+            out.block = BlockContext::Unknown;
+        }
+        let node = MacroNode {
+            name: tag.name,
+            args: MacroArgs::None, // args are in the first clause
+            clauses,
+        };
+        nodes.push(pos, end, NodeKind::Macro(node));
+        end
+    }
+
+    /// The content of the macro `name` as its handler wikifies it, and whether `<<for>>`
+    /// shows a line break before it in every iteration but the first.
+    fn macro_content(&mut self, name: &str, content: Text, out: &mut Output) -> (Vec<Node>, bool) {
+        match name {
+            "if" => (self.wikify(content, &mut out.clone()), false),
+            "for" => {
+                let mut inner = out.clone();
+                inner.block = BlockContext::Unknown;
+                let src = &self.src[content.start..content.end];
+                let src = src.strip_suffix('\n').unwrap_or(src);
+                let end = content.start + src.len();
+                let Some(first) = src.strip_prefix('\n') else {
+                    return (
+                        self.wikify(Text::new(content.start, end), &mut inner),
+                        false,
+                    );
+                };
+                let mut nodes = Nodes::default();
+                if trim_line_space(first).starts_with('\\') {
+                    nodes.unsupported(
+                        content.start,
+                        end,
+                        "a line continuation at the start of `<<for>>`, which its first \
+                         iteration reads differently from the others",
+                    );
+                }
+                let break_shows = !inner.nobr;
+                nodes
+                    .0
+                    .extend(self.wikify(Text::new(content.start + 1, end), &mut inner));
+                (nodes.0, break_shows)
+            }
+            "nobr" => {
+                let lines: Vec<&str> = self.src[content.start..content.end]
+                    .split('\n')
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                let joined = lines.join(" ");
+                let start = self.src.len();
+                self.src = format!("{}{joined}", self.src).into();
+                (self.wikify(Text::new(start, self.src.len()), out), false)
+            }
+            "silently" => {
+                let trimmed = self.trimmed(content);
+                let text = Text::new(trimmed.start, trimmed.end);
+                (self.wikify(text, &mut self.inner_fragment(out)), false)
+            }
+            _ => (self.wikify(content, &mut self.inner_fragment(out)), false),
+        }
+    }
+
+    /// The document fragment that a macro in `out` makes for its content.
+    fn inner_fragment(&self, out: &Output) -> Output {
+        Output {
+            nobr: out.nobr,
+            ..Output::fragment()
+        }
+    }
+
+    /// Parse the arguments of a macro tag.
+    fn macro_args(&self, tag: &Tag) -> MacroArgs {
+        let base = tag.args.start;
+        let args = &self.src[base..tag.args.end];
+        if args.trim().is_empty() {
+            return match tag.name.as_str() {
+                "widget" => MacroArgs::WidgetDef {
+                    name: String::new(),
+                },
+                _ => MacroArgs::None,
+            };
+        }
+        match tag.name.as_str() {
+            "set" | "unset" | "capture" => MacroArgs::AssignList(split_assignment_list(args, base)),
+            "run" | "if" | "elseif" | "print" | "=" | "-" => {
+                MacroArgs::Expr(make_trimmed_expr(args, base))
+            }
+            "switch" => MacroArgs::Switch(make_trimmed_expr(args, base)),
+            // `textbox` and the like take the same tokens (`parseArgs`).
+            "case" | "textbox" | "textarea" | "numberbox" | "checkbox" | "radiobutton" => {
+                MacroArgs::CaseValues(split_case_values(args, base))
+            }
+            "for" => parse_for_args(args, base),
+            "widget" => {
+                let trimmed = args.trim();
+                let quoted = ['"', '\'']
+                    .into_iter()
+                    .find_map(|quote| trimmed.strip_prefix(quote)?.strip_suffix(quote));
+                MacroArgs::WidgetDef {
+                    name: quoted.unwrap_or(trimmed).to_string(),
                 }
             }
-            let setter_end = self.snap_to_char_boundary(self.pos);
-            if !self.at_end() {
-                self.pos += 1; // skip closing ]
+            "link" | "linkappend" | "linkprepend" | "linkreplace" | "button" => {
+                parse_link_macro_args(args, base)
             }
-            setters.push(Expr::new(setter_start, setter_end));
+            "back" | "return" | "goto" | "include" => parse_navigation_args(args, base),
+            // Unknown macros, and those whose arguments are CSS selectors, durations or other
+            // tokens that are not expressions.
+            _ => MacroArgs::Raw(args.trim().to_string()),
         }
+    }
+}
 
-        // Consume the final `]` (closing bracket of the link)
-        if !self.at_end() && self.ch() == b']' {
-            self.pos += 1;
-        }
+/// The nodes of an element or a text.
+#[derive(Default)]
+struct Nodes(Vec<Node>);
 
-        // Determine target kind: if it starts with $ or _, it's an expression
-        let link_target = if target.starts_with('$') || target.starts_with('_') {
-            let target_offset =
-                content_start + (target.as_ptr() as usize - content.as_ptr() as usize);
-            LinkTarget::Expr(Box::new(Expr::new(
-                target_offset,
-                target_offset + target.len(),
-            )))
+impl Nodes {
+    fn push(&mut self, start: usize, end: usize, kind: NodeKind) {
+        self.0.push(Node {
+            kind,
+            span: Span::new(start, end),
+        });
+    }
+
+    /// Add text to the text before it.
+    fn text(&mut self, start: usize, end: usize, text: &str) {
+        if let Some(Node {
+            kind: NodeKind::Text(before),
+            span,
+        }) = self.0.last_mut()
+        {
+            before.push_str(text);
+            span.end = end;
         } else {
-            LinkTarget::Name(target)
-        };
+            self.push(start, end, NodeKind::Text(text.to_string()));
+        }
+    }
 
-        Node {
-            kind: NodeKind::Link(LinkNode {
-                text: LinkText::Plain(text),
-                target: link_target,
-                setters,
+    fn line_break(&mut self, start: usize, end: usize) {
+        self.push(start, end, NodeKind::LineBreak);
+    }
+
+    fn unsupported(&mut self, start: usize, end: usize, what: impl Into<String>) {
+        self.push(start, end, NodeKind::Unsupported(what.into()));
+    }
+
+    fn element(
+        &mut self,
+        start: usize,
+        end: usize,
+        tag: &str,
+        attrs: &[(&str, &str)],
+        children: Vec<Node>,
+    ) {
+        self.push(start, end, element(tag, attrs, Some(children)));
+    }
+
+    fn void(&mut self, start: usize, end: usize, tag: &str) {
+        self.push(start, end, element(tag, &[], None));
+    }
+}
+
+fn element(tag: &str, attrs: &[(&str, &str)], children: Option<Vec<Node>>) -> NodeKind {
+    NodeKind::Element {
+        tag: tag.to_string(),
+        attrs: attrs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+        dynamic_attrs: Vec::new(),
+        children,
+    }
+}
+
+fn text_node(start: usize, end: usize, text: &str) -> Vec<Node> {
+    let mut nodes = Nodes::default();
+    if !text.is_empty() {
+        nodes.text(start, end, text);
+    }
+    nodes.0
+}
+
+/// Lists or quotes in one another, as the `list` and `quoteByLine` parsers build them from
+/// the levels of the lines.
+#[derive(Default)]
+struct Nested {
+    /// The nodes outside of the outermost element.
+    root: Vec<Node>,
+    /// The open elements, from the outermost.
+    open: Vec<(&'static str, Vec<Node>)>,
+    last_tag: &'static str,
+}
+
+impl Nested {
+    fn set_level(&mut self, level: usize, tag: &'static str) {
+        if level == self.open.len() && tag != self.last_tag {
+            self.close();
+        }
+        while self.open.len() > level {
+            self.close();
+        }
+        while self.open.len() < level {
+            self.open.push((tag, Vec::new()));
+        }
+        self.last_tag = tag;
+    }
+
+    fn close(&mut self) {
+        let (tag, children) = self.open.pop().expect("an element is open");
+        let start = children.first().map_or(0, |node| node.span.start);
+        let end = children.last().map_or(0, |node| node.span.end);
+        let parent = self
+            .open
+            .last_mut()
+            .map_or(&mut self.root, |(_, nodes)| nodes);
+        parent.push(Node {
+            kind: element(tag, &[], Some(children)),
+            span: Span::new(start, end),
+        });
+    }
+
+    fn push(&mut self, nodes: Vec<Node>) {
+        let (_, children) = self.open.last_mut().expect("a line has a level");
+        children.extend(nodes);
+    }
+
+    fn finish(mut self) -> Vec<Node> {
+        while !self.open.is_empty() {
+            self.close();
+        }
+        self.root
+    }
+}
+
+// ── Patterns ───────────────────────────────────────────────────────────────
+
+/// `\s` of JavaScript.
+fn is_space(c: char) -> bool {
+    c == '\n' || is_line_space(c) && c != '\u{180e}'
+}
+
+/// `Patterns.spaceNoTerminator`
+fn is_line_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\u{b}' | '\u{c}' | '\u{a0}' | '\u{1680}' | '\u{180e}' | '\u{2000}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+    )
+}
+
+fn trim_line_space(s: &str) -> &str {
+    s.trim_start_matches(is_line_space)
+}
+
+fn trimmed_range(src: &str, text: Text) -> Expr {
+    let content = &src[text.start..text.end];
+    let start = text.end - content.trim_start_matches(is_space).len();
+    let end = text.start + content.trim_end_matches(is_space).len();
+    Expr::new(start, end.max(start))
+}
+
+fn starts_with_ignoring_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn find_ignoring_case(s: &str, what: &str) -> Option<usize> {
+    s.as_bytes()
+        .windows(what.len())
+        .position(|bytes| bytes.eq_ignore_ascii_case(what.as_bytes()))
+}
+
+/// `[A-Za-z][\w-]*`, the name of a macro or a template.
+fn template_name_len(s: &str) -> Option<usize> {
+    s.starts_with(|c: char| c.is_ascii_alphabetic()).then(|| {
+        s.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .unwrap_or(s.len())
+    })
+}
+
+/// `Patterns.url`
+fn url_len(s: &str) -> Option<usize> {
+    const SCHEMES: &[&str] = &[
+        "file:",
+        "http:",
+        "https:",
+        "mailto:",
+        "ftp:",
+        "javascript:",
+        "irc:",
+        "news:",
+        "data:",
+    ];
+    let scheme = SCHEMES.iter().find(|scheme| s.starts_with(*scheme))?;
+    let len = s
+        .find(|c: char| is_space(c) || matches!(c, '\'' | '"'))
+        .unwrap_or(s.len());
+    (len > scheme.len()).then_some(len)
+}
+
+/// `/*...*/`, `/%...%/` or `<!--...-->`. A comment that is not closed is as long as its
+/// opening mark.
+fn comment_len(s: &str) -> Option<usize> {
+    let (open, close) = [("/*", "*/"), ("/%", "%/"), ("<!--", "-->")]
+        .into_iter()
+        .find(|(open, _)| s.starts_with(open))?;
+    let content = &s[open.len()..];
+    let len = content.find(close).map_or(0, |len| len + close.len());
+    Some(open.len() + len)
+}
+
+/// `\[[<>]?[Ii][Mm][Gg]\[`
+fn image_prefix_len(s: &str) -> Option<usize> {
+    ["[img[", "[<img[", "[>img["]
+        .into_iter()
+        .find_map(|prefix| starts_with_ignoring_case(s, prefix).then_some(prefix.len()))
+}
+
+/// `<name\s*/?>`, in any case.
+fn simple_tag_len(s: &str, name: &str) -> Option<usize> {
+    if !starts_with_ignoring_case(s.strip_prefix('<')?, name) {
+        return None;
+    }
+    let rest = s[1 + name.len()..].trim_start_matches(is_space);
+    let rest = rest.strip_prefix('/').unwrap_or(rest).strip_prefix('>')?;
+    Some(s.len() - rest.len())
+}
+
+/// `</name\s*>`, in any case.
+fn closing_tag_len(s: &str, name: &str) -> Option<usize> {
+    let rest = s.strip_prefix("</")?;
+    let found = rest.get(..name.len())?;
+    if found.to_lowercase() != name {
+        return None;
+    }
+    let rest = rest[name.len()..]
+        .trim_start_matches(is_space)
+        .strip_prefix('>')?;
+    Some(s.len() - rest.len())
+}
+
+/// The start tag that the `htmlTag` parser matches. `custom_elements` is whether its name
+/// is `Patterns.htmlTagName`, which has them, or `\w+`.
+fn html_tag_len(s: &str, custom_elements: bool) -> Option<usize> {
+    // `PCENChar` of the HTML standard, without `_`, `-`, `.` and what is alphanumeric.
+    let is_element_char = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '.' | '_' | '\u{b7}' | '\u{200c}' | '\u{200d}' | '\u{203f}'
+                | '\u{2040}' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{37d}'
+                | '\u{37f}'..='\u{1fff}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
+                | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+                | '\u{10000}'..='\u{effff}')
+    };
+    let after = s.strip_prefix('<')?;
+    let name = if custom_elements {
+        after
+            .starts_with(|c: char| c.is_ascii_alphabetic())
+            .then_some(())?;
+        let name = &after[..after.find(|c| !is_element_char(c)).unwrap_or(after.len())];
+        if !name.contains('-') && !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        name
+    } else {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        &after[..after.find(|c| !is_word(c)).unwrap_or(after.len())]
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let mut rest = &after[name.len()..];
+    loop {
+        let unspaced = rest.trim_start_matches(is_space);
+        let close = unspaced.strip_prefix('/').unwrap_or(unspaced);
+        if let Some(rest) = close.strip_prefix('>') {
+            return Some(s.len() - rest.len());
+        }
+        if unspaced.len() == rest.len() {
+            return None;
+        }
+        // The attribute name, and `= value` if there is one.
+        let name = unspaced.find(|c: char| {
+            matches!(c, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '"' | '\'' | '>' | '/' | '=')
+                || is_space(c)
+        })?;
+        if name == 0 {
+            return None;
+        }
+        rest = &unspaced[name..];
+        let Some(value) = rest.trim_start_matches(is_space).strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start_matches(is_space);
+        let len = match value.chars().next()? {
+            quote @ ('"' | '\'') => value[1..].find(quote)? + 2,
+            _ => value
+                .find(|c: char| matches!(c, '"' | '\'' | '=' | '<' | '>' | '`') || is_space(c))
+                .unwrap_or(value.len()),
+        };
+        if len == 0 {
+            return None;
+        }
+        rest = &value[len..];
+    }
+}
+
+/// `Patterns.variable` and `.name`, `[number]`, `["name"]`, `['name']` or `[$name]` after it.
+fn variable_len(s: &str) -> Option<usize> {
+    fn identifier_len(s: &str) -> Option<usize> {
+        let is_first = |c: char| c.is_ascii_alphabetic() || matches!(c, '$' | '_');
+        s.starts_with(is_first).then(|| {
+            s.find(|c: char| !is_first(c) && !c.is_ascii_digit())
+                .unwrap_or(s.len())
+        })
+    }
+    fn name_len(s: &str) -> Option<usize> {
+        Some(1 + identifier_len(s.strip_prefix(['$', '_'])?)?)
+    }
+    fn index_len(s: &str) -> Option<usize> {
+        let digits = s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0 {
+            return Some(digits);
+        }
+        if let Some(len) = name_len(s) {
+            return Some(len);
+        }
+        let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let mut chars = s[1..].char_indices();
+        while let Some((at, c)) = chars.next() {
+            if c == '\\' {
+                chars.next().filter(|&(_, c)| c != '\n')?;
+            } else if c == quote {
+                return (at > 0).then_some(at + 2);
+            }
+        }
+        None
+    }
+    let mut len = name_len(s)?;
+    loop {
+        let rest = &s[len..];
+        let property = rest
+            .strip_prefix('.')
+            .and_then(identifier_len)
+            .map(|n| n + 1);
+        let index = || {
+            let index = rest.strip_prefix('[')?;
+            let len = index_len(index)?;
+            index[len..].starts_with(']').then_some(len + 2)
+        };
+        let Some(more) = property.or_else(index) else {
+            return Some(len);
+        };
+        len += more;
+    }
+}
+
+/// An item of `Patterns.inlineCss` and its length: the classes and ids of a `.a#b;` item,
+/// each with its mark, and nothing for `name(value):` and `name:value;`.
+fn inline_css_item(s: &str) -> Option<(usize, Option<Vec<&str>>)> {
+    /// `Patterns.anyLetter`
+    fn is_letter(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}'
+                | '\u{f8}'..='\u{ff}' | '\u{150}' | '\u{151}' | '\u{170}' | '\u{171}')
+    }
+    let name = s.trim_start_matches(is_letter);
+    if name.len() < s.len() {
+        if let Some(value) = name.strip_prefix('(') {
+            let end = value.find([')', '|', '\n']);
+            if let Some(rest) = end
+                .filter(|&end| end > 0)
+                .and_then(|end| value[end..].strip_prefix("):"))
+            {
+                return Some((s.len() - rest.len(), None));
+            }
+        }
+    }
+    let unspaced = trim_line_space(s);
+    let name = unspaced.trim_start_matches(is_letter);
+    if name.len() < unspaced.len() {
+        let value = trim_line_space(name).strip_prefix(':')?;
+        let end = value.find([';', '|', '\n']).filter(|&end| end > 0)?;
+        let rest = value[end..].strip_prefix(';')?;
+        return Some((s.len() - rest.len(), None));
+    }
+    let mut names = Vec::new();
+    let mut rest = unspaced;
+    while let Some(name) = rest.strip_prefix(['.', '#']) {
+        let after = name.trim_start_matches(is_letter);
+        if after.len() == name.len() {
+            return None;
+        }
+        names.push(&rest[..rest.len() - after.len()]);
+        rest = trim_line_space(after);
+    }
+    let rest = rest.strip_prefix(';').filter(|_| !names.is_empty())?;
+    Some((s.len() - rest.len(), Some(names)))
+}
+
+fn block_context_after(tag: &str) -> BlockContext {
+    if BLOCK_TAGS.contains(&tag) {
+        BlockContext::Yes
+    } else {
+        BlockContext::No
+    }
+}
+
+/// `slurpQuote`: the end of the string that `quote` opened before `pos`.
+fn skip_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> {
+    loop {
+        match *bytes.get(pos)? {
+            b'\n' => return None,
+            b'\\' => {
+                pos += 1;
+                if *bytes.get(pos)? == b'\n' {
+                    return None;
+                }
+            }
+            b if b == quote => return Some(pos + 1),
+            _ => {}
+        }
+        pos += 1;
+    }
+}
+
+/// Where the arguments of a macro that start at `start` end, which is at its `>>`.
+///
+/// The pattern takes, as often as it can, a comment (if `comments`), a string, `[[...]]`,
+/// `[img[...]]` or one character that does not start a `>>`, and then needs a `>>`. When it
+/// comes to the end without one, it goes back to the last part it can read another way: a
+/// string as its characters, for example. What follows a position does not depend on how it
+/// was reached, so a position is not tried twice.
+fn macro_args_end(bytes: &[u8], start: usize, comments: bool) -> Option<usize> {
+    let mut tried = vec![false; bytes.len() - start + 1];
+    let mut untried = vec![start];
+    let mut ways = Vec::new();
+    while let Some(mut pos) = untried.pop() {
+        while !std::mem::replace(&mut tried[pos - start], true) {
+            if bytes[pos..].starts_with(b">>") {
+                return Some(pos);
+            }
+            if pos == bytes.len() {
+                break;
+            }
+            macro_arg_ends(bytes, pos, comments, &mut ways);
+            ways.push(pos + 1);
+            let first = ways.remove(0);
+            untried.extend(ways.drain(..).rev());
+            pos = first;
+        }
+    }
+    None
+}
+
+/// Where the comment, string, link or image that starts at `pos` ends, in the order the
+/// pattern tries them.
+fn macro_arg_ends(bytes: &[u8], pos: usize, comments: bool, ends: &mut Vec<usize>) {
+    let rest = &bytes[pos..];
+    let find = |from: usize, what: &[u8]| {
+        rest[from..]
+            .windows(what.len())
+            .position(|bytes| bytes == what)
+            .map(|at| from + at)
+    };
+    match rest[0] {
+        b'/' if comments && rest.starts_with(b"/*") => {
+            ends.extend(find(2, b"*/").map(|at| pos + at + 2));
+        }
+        b'/' if comments && rest.starts_with(b"//") => {
+            ends.extend(find(2, b"\n").map(|at| pos + at + 1));
+        }
+        quote @ (b'`' | b'"' | b'\'') => {
+            let mut at = 1;
+            while at < rest.len() {
+                if rest[at] == quote {
+                    ends.push(pos + at + 1);
+                    return;
+                }
+                if rest[at] == b'\\' {
+                    at += 1;
+                    if rest.get(at) == Some(&b'\n') {
+                        return;
+                    }
+                }
+                at += 1;
+            }
+        }
+        b'[' => {
+            let open = if rest.starts_with(b"[[") {
+                2
+            } else {
+                let prefix = std::str::from_utf8(&rest[..rest.len().min(6)]);
+                let prefix = prefix.unwrap_or_else(|e| {
+                    std::str::from_utf8(&rest[..e.valid_up_to()]).expect("valid up to there")
+                });
+                match image_prefix_len(prefix) {
+                    Some(len) => len,
+                    None => return,
+                }
+            };
+            for at in open..rest.len() {
+                if rest[at] == b'\n' {
+                    return;
+                }
+                if rest[at..].starts_with(b"]]") {
+                    let run = rest[at..].iter().take_while(|&&b| b == b']').count();
+                    ends.extend((2..=run).rev().map(|n| pos + at + n));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ── Macro arguments ────────────────────────────────────────────────────────
+
+/// The part of `args`, which starts at `base` in the source, that `part` is.
+fn expr_of(args: &str, base: usize, part: &str) -> Expr {
+    let start = base + (part.as_ptr() as usize - args.as_ptr() as usize);
+    Expr::new(start, start + part.len())
+}
+
+/// Parse `<<for>>` arguments into the appropriate variant.
+fn parse_for_args(args: &str, base: usize) -> MacroArgs {
+    let trimmed = args.trim();
+    // Check for C-style: contains `;`
+    if trimmed.contains(';') {
+        let mut parts = args.splitn(3, ';').map(|part| {
+            let part = part.trim();
+            (!part.is_empty()).then(|| Box::new(expr_of(args, base, part)))
+        });
+        return MacroArgs::ForCStyle {
+            init: parts.next().flatten(),
+            cond: parts.next().flatten(),
+            update: parts.next().flatten(),
+        };
+    }
+    // `_value range collection` or `_key, _value range collection`
+    let Some((before, collection)) = trimmed.split_once(" range ") else {
+        return MacroArgs::Expr(make_trimmed_expr(args, base));
+    };
+    let mut vars = before.splitn(2, ',').map(|var| var.trim().to_string());
+    MacroArgs::ForIn {
+        value_var: vars.next().unwrap_or_default(),
+        key_var: vars.next(),
+        collection: Box::new(expr_of(args, base, collection.trim())),
+    }
+}
+
+/// Parse link macro args: `<<link "text" "passage">>` or `<<link [[text|passage]]>>`.
+fn parse_link_macro_args(args: &str, base: usize) -> MacroArgs {
+    if args.starts_with("[[") {
+        let trimmed = args.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        else {
+            return MacroArgs::Raw(args.to_string());
+        };
+        let (text, passage) = match inner.split_once('|') {
+            Some((text, passage)) => (text, Some(passage)),
+            None => (inner, None),
+        };
+        return MacroArgs::LinkArgs {
+            text: LinkText::Plain(text.to_string()),
+            passage: passage.map(|passage| {
+                if passage.starts_with(['$', '_']) {
+                    LinkTarget::Expr(Box::new(expr_of(args, base, passage)))
+                } else {
+                    LinkTarget::Name(passage.to_string())
+                }
             }),
-            span: Span::new(start, self.pos),
-        }
-    }
-
-    /// Parse variable interpolation: `$name.prop[idx]` or `_temp.prop`.
-    fn parse_var_interp(&mut self) -> Node {
-        let start = self.pos;
-        // Find the extent of the variable reference — scan until we hit
-        // something that can't be part of a member/index chain.
-        let var_end = self.scan_var_extent();
-        self.pos = var_end;
-
-        Node {
-            kind: NodeKind::VarInterp(Expr::new(start, var_end)),
-            span: Span::new(start, self.pos),
-        }
-    }
-
-    /// Scan the extent of a variable interpolation reference.
-    /// Handles: $name, $name.prop, $name[idx], $name.method(args)
-    fn scan_var_extent(&self) -> usize {
-        let mut pos = self.pos;
-        let bytes = self.bytes;
-
-        // Skip $ or _ prefix
-        if pos < bytes.len() && (bytes[pos] == b'$' || bytes[pos] == b'_') {
-            pos += 1;
-        }
-
-        // Scan identifier
-        while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-            pos += 1;
-        }
-
-        // Continue with .prop, [idx], (args) chains
-        loop {
-            if pos >= bytes.len() {
-                break;
-            }
-            if bytes[pos] == b'.' && pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_alphabetic() {
-                pos += 1;
-                while pos < bytes.len()
-                    && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-                {
-                    pos += 1;
-                }
-            } else if bytes[pos] == b'[' {
-                let mut depth = 1;
-                pos += 1;
-                while pos < bytes.len() && depth > 0 {
-                    match bytes[pos] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
-                    }
-                    pos += 1;
-                }
-            } else if bytes[pos] == b'(' {
-                let mut depth = 1;
-                pos += 1;
-                while pos < bytes.len() && depth > 0 {
-                    match bytes[pos] {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    pos += 1;
-                }
-            } else {
-                break;
-            }
-        }
-
-        pos
-    }
-
-    fn parse_block_comment(&mut self) -> Node {
-        let start = self.pos;
-        self.pos += 2; // skip /*
-        let end = if let Some(offset) = self.src[self.pos..].find("*/") {
-            let end = self.pos + offset + 2;
-            self.pos = end;
-            end
-        } else {
-            self.pos = self.bytes.len();
-            self.bytes.len()
         };
-        let content = self.src[start + 2..end.saturating_sub(2)].to_string();
-        Node {
-            kind: NodeKind::Comment(content),
-            span: Span::new(start, end),
-        }
     }
-
-    fn parse_html_comment(&mut self) -> Node {
-        let start = self.pos;
-        self.pos += 4; // skip <!--
-        let end = if let Some(offset) = self.src[self.pos..].find("-->") {
-            let end = self.pos + offset + 3;
-            self.pos = end;
-            end
-        } else {
-            self.pos = self.bytes.len();
-            self.bytes.len()
-        };
-        let content = self.src[start + 4..end.saturating_sub(3)].to_string();
-        Node {
-            kind: NodeKind::Comment(content),
-            span: Span::new(start, end),
-        }
+    let mut values = split_link_args(args, base).into_iter();
+    let Some(text_expr) = values.next() else {
+        return MacroArgs::None;
+    };
+    let text = &args[text_expr.start - base..text_expr.end - base];
+    let quoted = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
+    MacroArgs::LinkArgs {
+        text: match quoted {
+            Some(text) => LinkText::Plain(text.to_string()),
+            None => LinkText::Expr(Box::new(text_expr)),
+        },
+        passage: values
+            .next()
+            .map(|passage| LinkTarget::Expr(Box::new(passage))),
     }
+}
 
-    fn parse_html_tag(&mut self) -> Node {
-        let start = self.pos;
-        // Scan forward to find the matching >
-        // Handle self-closing tags and quoted attributes
-        self.pos += 1; // skip <
-        while !self.at_end() {
-            match self.ch() {
-                b'>' => {
-                    self.pos += 1;
-                    break;
-                }
-                b'"' | b'\'' => {
-                    let q = self.ch();
-                    self.pos += 1;
-                    while !self.at_end() && self.ch() != q {
-                        self.advance_char();
-                    }
-                    if !self.at_end() {
-                        self.pos += 1;
-                    }
-                }
-                _ => self.advance_char(),
-            }
-        }
-        let end = self.snap_to_char_boundary(self.pos);
-        let raw = &self.src[start..end];
-        let span = Span::new(start, end);
-
-        // Extract @attr="expr" dynamic attributes from raw string before html5ever
-        let (clean_html, dynamic_attrs) = extract_dynamic_attrs(raw);
-
-        // Tokenize with html5ever for spec-compliant parsing
-        let kind = if let Some(info) = html_util::tokenize_html_tag(&clean_html) {
-            if info.is_end {
-                NodeKind::HtmlClose(info.name)
-            } else if info.is_void {
-                NodeKind::HtmlVoid {
-                    tag: info.name,
-                    attrs: info.attrs,
-                    dynamic_attrs,
-                }
-            } else {
-                NodeKind::HtmlOpen {
-                    tag: info.name,
-                    attrs: info.attrs,
-                    dynamic_attrs,
-                }
-            }
-        } else {
-            // Fallback: emit as text
-            NodeKind::Text(raw.to_string())
-        };
-
-        Node { kind, span }
+/// Parse the arguments of a macro that takes a passage: `[[...]]` link markup or an
+/// expression.
+fn parse_navigation_args(args: &str, base: usize) -> MacroArgs {
+    if !args.starts_with("[[") {
+        return MacroArgs::Expr(make_trimmed_expr(args, base));
     }
-
-    /// Parse plain text until we hit a special character sequence.
-    fn parse_text(&mut self) -> Node {
-        let start = self.pos;
-        while !self.at_end() {
-            let ch = self.ch();
-            // Only ASCII bytes can start special sequences
-            if ch >= 0x80 {
-                self.advance_char();
-                continue;
-            }
-            match ch {
-                // Stop at special sequences
-                b'<' if self.remaining().starts_with("<<")
-                    || self.remaining().starts_with("<!--")
-                    || (self.pos + 1 < self.bytes.len()
-                        && (self.bytes[self.pos + 1].is_ascii_alphabetic()
-                            || self.bytes[self.pos + 1] == b'/')) =>
-                {
-                    break;
-                }
-                b'[' if self.remaining().starts_with("[img[")
-                    || self.remaining().starts_with("[[") =>
-                {
-                    break;
-                }
-                b'\n' => break,
-                b'/' if self.remaining().starts_with("/*") => break,
-                b'$' if self.pos + 1 < self.bytes.len()
-                    && (self.bytes[self.pos + 1].is_ascii_alphabetic()
-                        || self.bytes[self.pos + 1] == b'_') =>
-                {
-                    break;
-                }
-                b'_' if self.pos + 1 < self.bytes.len()
-                    && self.bytes[self.pos + 1].is_ascii_alphabetic() =>
-                {
-                    break;
-                }
-                _ => self.pos += 1,
-            }
-        }
-        let end = self.snap_to_char_boundary(self.pos);
-        let text = self.src[start..end].to_string();
-        Node {
-            kind: NodeKind::Text(text),
-            span: Span::new(start, end),
-        }
+    let trimmed = args.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    else {
+        return MacroArgs::Raw(args.to_string());
+    };
+    let passage = if let Some((_, passage)) = inner.rsplit_once('|') {
+        passage
+    } else if let Some((_, passage)) = inner.split_once("->") {
+        passage
+    } else if let Some((passage, _)) = inner.split_once("<-") {
+        passage
+    } else {
+        inner
+    }
+    .trim();
+    if passage.starts_with(['$', '_']) {
+        MacroArgs::Expr(expr_of(args, base, passage))
+    } else {
+        MacroArgs::Raw(passage.to_string())
     }
 }
 
@@ -1489,104 +2166,12 @@ fn skip_template_in(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-/// Extract `@attr="expr"` dynamic attributes from an HTML tag string.
-/// Returns the cleaned tag string (with @attrs removed) and the dynamic attrs.
-fn extract_dynamic_attrs(raw: &str) -> (String, Vec<(String, String)>) {
-    if !raw.contains('@') {
-        return (raw.to_string(), Vec::new());
-    }
-
-    let mut clean = String::new();
-    let mut dynamic_attrs = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        // Look for @ preceded by whitespace (start of dynamic attr)
-        if bytes[i] == b'@'
-            && i > 0
-            && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' || bytes[i - 1] == b'\n')
-        {
-            let attr_start = i;
-            i += 1; // skip @
-            let name_start = i;
-            while i < bytes.len()
-                && bytes[i] != b'='
-                && bytes[i] != b' '
-                && bytes[i] != b'>'
-                && bytes[i] != b'/'
-            {
-                i += 1;
-            }
-            let attr_name = &raw[name_start..i];
-
-            // Skip whitespace around =
-            while i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-            }
-
-            if i < bytes.len() && bytes[i] == b'=' {
-                i += 1; // skip =
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
-                }
-
-                // Extract expression value
-                let expr_str;
-                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let quote = bytes[i];
-                    i += 1;
-                    let expr_start = i;
-                    while i < bytes.len() && bytes[i] != quote {
-                        i += 1;
-                    }
-                    expr_str = &raw[expr_start..i];
-                    if i < bytes.len() {
-                        i += 1; // skip closing quote
-                    }
-                } else {
-                    let expr_start = i;
-                    while i < bytes.len()
-                        && bytes[i] != b' '
-                        && bytes[i] != b'\t'
-                        && bytes[i] != b'>'
-                        && bytes[i] != b'/'
-                    {
-                        i += 1;
-                    }
-                    expr_str = &raw[expr_start..i];
-                }
-
-                if !expr_str.is_empty() {
-                    dynamic_attrs.push((attr_name.to_string(), expr_str.to_string()));
-                    // Trim trailing whitespace from clean
-                    let trimmed = clean.trim_end().len();
-                    clean.truncate(trimmed);
-                    if !clean.ends_with('<') && !clean.is_empty() {
-                        clean.push(' ');
-                    }
-                    continue;
-                }
-            }
-
-            // Not a valid @attr pattern — copy literally
-            clean.push_str(&raw[attr_start..i]);
-            continue;
-        }
-
-        clean.push(bytes[i] as char);
-        i += 1;
-    }
-
-    (clean, dynamic_attrs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse_str(src: &str) -> PassageAst {
-        parse(src)
+        parse(src, Dialect::of_version("2.36.1"))
     }
 
     fn first_node(src: &str) -> Node {
@@ -1720,36 +2305,24 @@ mod tests {
 
     #[test]
     fn link_with_setter() {
-        let node = first_node("[[text|passage][$x to 5]]");
-        if let NodeKind::Link(link) = &node.kind {
-            assert!(matches!(&link.text, LinkText::Plain(s) if s == "text"));
-            assert!(matches!(&link.target, LinkTarget::Name(s) if s == "passage"));
-            assert_eq!(
-                link.setters.len(),
-                1,
-                "expected 1 setter, got {:?}",
-                link.setters
-            );
-        } else {
+        let ast = parse_str("[[text|passage][$x to 5]]");
+        let NodeKind::Link(link) = &ast.body[0].kind else {
             panic!("expected Link");
-        }
+        };
+        assert!(matches!(&link.text, LinkText::Plain(s) if s == "text"));
+        assert!(matches!(&link.target, LinkTarget::Name(s) if s == "passage"));
+        let setter = link.setter.as_ref().unwrap();
+        assert_eq!(setter.text(&ast.source), "$x to 5");
     }
 
+    /// SugarCube shows malformed markup as text.
     #[test]
-    fn link_with_multiple_setters() {
-        let node = first_node("[[Go|Room][$x to 1][$y to 2]]");
-        if let NodeKind::Link(link) = &node.kind {
-            assert!(matches!(&link.text, LinkText::Plain(s) if s == "Go"));
-            assert!(matches!(&link.target, LinkTarget::Name(s) if s == "Room"));
-            assert_eq!(
-                link.setters.len(),
-                2,
-                "expected 2 setters, got {:?}",
-                link.setters
-            );
-        } else {
-            panic!("expected Link");
-        }
+    fn link_with_multiple_setters_is_text() {
+        let ast = parse_str("[[Go|Room][1][2]]");
+        assert!(
+            matches!(&ast.body[..], [Node { kind: NodeKind::Text(s), .. }]
+            if s == "[[Go|Room][1][2]]")
+        );
     }
 
     // ── Self-closing macros ─────────────────────────────────────────
@@ -1936,7 +2509,7 @@ mod tests {
         if let NodeKind::Macro(m) = &node.kind {
             assert_eq!(m.name, "script");
             // Raw body should be preserved
-            if let MacroArgs::Raw(body) = &m.args {
+            if let MacroArgs::Raw(body) = &m.clauses[0].args {
                 assert_eq!(body, "var x = 1 + 2;");
             } else {
                 panic!("expected Raw args");
@@ -1961,7 +2534,7 @@ mod tests {
 
     #[test]
     fn unknown_block_macro_is_an_orphaned_close() {
-        let ast = parse("<<myWidget>>content<</myWidget>>");
+        let ast = parse_str("<<myWidget>>content<</myWidget>>");
         assert!(
             ast.errors
                 .iter()
@@ -1982,36 +2555,28 @@ mod tests {
         }
     }
 
-    // ── Comments ────────────────────────────────────────────────────
-
-    #[test]
-    fn block_comment() {
-        let node = first_node("/* this is a comment */");
-        assert!(matches!(&node.kind, NodeKind::Comment(s) if s.contains("comment")));
-    }
-
-    #[test]
-    fn html_comment() {
-        let node = first_node("<!-- effects -->");
-        assert!(matches!(&node.kind, NodeKind::Comment(s) if s.contains("effects")));
-    }
-
     // ── HTML ────────────────────────────────────────────────────────
 
     #[test]
     fn inline_html() {
         let node = first_node("<span class=\"red\">text</span>");
-        // First node should be the opening tag
-        assert!(matches!(
-            &node.kind,
-            NodeKind::HtmlOpen { tag, attrs, .. } if tag == "span" && attrs.iter().any(|(k, _)| k == "class")
-        ));
+        let NodeKind::Element {
+            tag,
+            attrs,
+            children: Some(children),
+            ..
+        } = &node.kind
+        else {
+            panic!("expected Element, got {:?}", node.kind);
+        };
+        assert_eq!(tag, "span");
+        assert_eq!(attrs[..], [("class".to_string(), "red".to_string())]);
+        assert!(matches!(&children[..], [Node { kind: NodeKind::Text(s), .. }] if s == "text"));
     }
 
     #[test]
     fn br_tag() {
-        let node = first_node("<br>");
-        assert!(matches!(&node.kind, NodeKind::HtmlVoid { tag, .. } if tag == "br"));
+        assert!(matches!(first_node("<br>").kind, NodeKind::LineBreak));
     }
 
     // ── Nested structures ───────────────────────────────────────────
