@@ -8,7 +8,7 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 ### Backends beyond TypeScript
 
-User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started; the build order is undecided.
+User's rationale: "the typescript backend is an excuse for claude to be sloppy". Several backends are planned, not one (user: "why pick one"). None is started. `docs/design/shared-backend.md` designs what they share and the build steps; it is not implemented.
 - Strictly validated: C# (NativeAOT), Kotlin/Native, Rust with a garbage-collected heap (the user pointed to Ruffle as evidence that Rust can hold these object graphs).
 - LuaJIT on LÖVE: an idea from the user, not evaluated. LÖVE brings its own graphics, audio, input and file layer; Lua checks no types, so the IR type checker would be the only check.
 - Host layer: emitted code and runtimes depend on interfaces for graphics, audio, input and files, never on a library directly (the user suggested dependency inversion). SDL is one candidate implementation for the native backends; which parts it should cover is open.
@@ -91,6 +91,14 @@ Found during that survey (2026-10-18, read from the code, not run):
 Not implemented; until it is, these refuse: SugarCube `throw` and `try`; GameMaker runtime faults (refusals in `crates/frontends/reincarnate-frontend-gamemaker/src/translate/ops.rs` that cite a GML runner error the IR cannot express: `divisor_refusal` for `Rem`/`Mod`, `bool_arith_refusal`, `string_arith_refusal`, `string_number_cmp`, `string_conversion`, `variable_operand_error`, `cmp_refusal`) and GMS 2.3+ `try` (no refusal site located; SPECULATION: `lib.rs:314-319`); Flash exception handlers.
 
 `docs/design/exceptions.md` lists open questions: reference runtime, stack traces, resource exhaustion, caught-value typing in the TypeScript and Kotlin backends.
+
+### `rewrite_minmax` changes results
+
+`rewrite_minmax` (`crates/reincarnate-core/src/ir/ast_passes/control_flow.rs:252`) turns `a >= b ? a : b` into `Math.max(a, b)`, and is on in the optimized preset (`pipeline/config.rs`). With `a` NaN the ternary gives `b` and `Math.max` gives NaN (run with bun: `NaN >= 1 ? NaN : 1` is 1, `Math.max(NaN, 1)` is NaN). They also differ for `-0` against `0`. It puts a JavaScript name into core as well.
+
+### `hoist_allocs` gives every loop iteration the same variable
+
+`hoist_allocs` (`crates/reincarnate-core/src/ir/func.rs:179`, called at `crates/backends/reincarnate-backend-typescript/src/emit/class.rs:145` and `:513`) moves every `Op::Alloc` to the entry block. A variable that a closure made in a loop captures by reference must be new in each iteration; hoisted, all the closures share one. Found by reading; it has no effect until `CaptureMode::ByRef` passes the checker.
 
 ## Core IR, type system and type inference
 
@@ -390,6 +398,14 @@ SugarCube 2.36.1 `clone(orig)` (format.js, `Util.clone`): returns non-objects an
 - The body needs host operations the IR has no primitive for (own-key enumeration, `Object.create`/`getPrototypeOf`, `Map`/`Set`/`Date`/`RegExp` construction, DOM `cloneNode`, dynamic `typeof`/method probing). Each would be a new backend primitive; which ones and their signatures is a design decision that has not been made.
 
 Neither is decided: whether `FunctionSig` gets type parameters, and which host primitives are added and with what signatures.
+
+### SugarCube method calls drop the receiver
+
+`obj.method(args)` is translated as a read of the property followed by a plain `call_indirect` (`crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs:569-570`, `lower_oxc_callee` about `:335`), so the function runs without `this`. Found by reading.
+
+### Harlowe: a write past the end of an array raises, Harlowe grows the array
+
+`set_property` in `runtime/twine/ts/harlowe/engine.ts:366` resolves the position with `resolve_index`, which throws outside the array. Harlowe 3.3.5 and 3.3.8 assign `obj[prop] = value` after checking only that the position is a whole number (`js/internaltypes/varref.js:476`, `:502-520`): `(set: $a's 5th to 1)` on an array of 2 makes it 5 long with absent elements between, which then give an error when read. A position further from the end than the array is long silently sets a named property. Also, a Harlowe error is a value: the operation evaluates its other operands first and the passage goes on after the error is printed (`js/twinescript/operations.js:43-49`, `js/section.js:405-415`), where the runtime throws. See `docs/design/shared-backend.md` §2.
 
 ### `instanceof_val` takes `Value` for the constructor
 
