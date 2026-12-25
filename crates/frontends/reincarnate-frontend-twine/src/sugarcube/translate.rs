@@ -391,7 +391,7 @@ impl TranslateCtx {
     }
 
     /// ECMA-262 `ToNumeric`: a Number, or the value itself if it is a BigInt.
-    fn to_numeric(&mut self, value: ValueId) -> ValueId {
+    fn numeric(&mut self, value: ValueId) -> ValueId {
         match types::to_numeric(&self.operand(value)) {
             types::Numeric::Number => value,
             types::Numeric::Converted => self.fb.coerce(value, Type::Float(64)),
@@ -993,7 +993,7 @@ impl TranslateCtx {
             return self.fb.const_null();
         };
         let val = self.read_place(&place);
-        let val = self.to_numeric(val);
+        let val = self.numeric(val);
         let one = self.fb.const_float(1.0);
         // A BigInt is added a BigInt, so the result is what an unknown operand is.
         let ty = match self.fb.value_type(val) {
