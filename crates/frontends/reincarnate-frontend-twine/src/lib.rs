@@ -334,6 +334,7 @@ impl TwineFrontend {
         };
 
         let mut mb = ModuleBuilder::new(&story.name);
+        let types = harlowe::translate::RuntimeTypes::declare(&mut mb);
         let mut start_func_id = None;
         let mut assets = AssetCatalog::new();
         let mut parse_errors: Vec<String> = Vec::new();
@@ -387,6 +388,7 @@ impl TwineFrontend {
                 &passage.name,
                 &ast,
                 &passage.source,
+                &types,
                 mb.type_vars(),
             )?;
             let func_id = mb.add_function(result.func)?;
