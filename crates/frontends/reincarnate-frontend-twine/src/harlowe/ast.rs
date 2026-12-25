@@ -106,6 +106,9 @@ pub struct MacroNode {
 /// An else-if or else clause in a Harlowe `(if:)` chain.
 #[derive(Debug, Clone)]
 pub struct IfClause {
+    /// What separates the clause from the hook before it: whitespace and line
+    /// breaks, which are shown whichever clause is taken.
+    pub gap: Vec<Node>,
     /// `"else-if"` or `"else"`.
     pub kind: String,
     /// The condition expression (None for `(else:)`).

@@ -125,8 +125,10 @@ pub fn expects_hook(name: &str) -> bool {
     matches!(kind, MacroKind::Changer | MacroKind::ControlFlow)
         || matches!(
             name,
-            "link"
-                | "linkgoto"
+            "replace"
+                | "append"
+                | "prepend"
+                | "link"
                 | "linkreveal"
                 | "linkrevealgoto"
                 | "linkrepeat"

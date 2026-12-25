@@ -377,18 +377,18 @@ impl<'a> Parser<'a> {
         expr::parse_args(&mut lexer)
     }
 
-    /// Try to parse a hook `[...]` immediately after a macro.
-    /// When `macro_expects_hook` is true, a leading `[[` inside the hook is
-    /// parsed as a link rather than rejecting the entire bracket as a non-hook.
+    /// Try to parse the hook `[...]` of a macro. A macro that takes none leaves the
+    /// hook as content of its own.
     fn try_parse_hook(&mut self, macro_expects_hook: bool) -> Option<Vec<Node>> {
-        // Skip spaces/tabs between macro close `)` and opening `[`.
-        // Harlowe allows `(if: $x) [hook]` as well as `(if: $x)[hook]`.
-        self.skip_whitespace();
-        if self.peek() != Some(b'[') {
+        if !macro_expects_hook {
             return None;
         }
-        // Don't confuse `[[link]]` with hook — unless a macro that expects a hook precedes us
-        if !macro_expects_hook && self.peek_at(1) == Some(b'[') {
+        // Harlowe removes whitespace and line breaks between a changer and its hook
+        // (`section`, `runExpression`), and shows them after any other macro.
+        let gap_start = self.pos;
+        self.skip_gap();
+        if self.peek() != Some(b'[') {
+            self.pos = gap_start;
             return None;
         }
         self.pos += 1; // skip `[`
@@ -409,10 +409,12 @@ impl<'a> Parser<'a> {
         loop {
             // Skip whitespace, newlines, and `\` erasure markers — Harlowe
             // allows (else:) on a new line or after a `\` whitespace-erasure.
-            self.skip_if_clause_gap();
+            let gap_start = self.pos;
+            self.skip_gap();
 
             // Check for `(else-if:` or `(else:` or `(elseif:`
             if self.peek() != Some(b'(') {
+                self.pos = gap_start;
                 break;
             }
 
@@ -431,9 +433,10 @@ impl<'a> Parser<'a> {
             let name = macros::normalize_macro_name(&self.source[name_start..self.pos]);
 
             if !macros::is_if_clause(&name) {
-                self.pos = saved;
+                self.pos = gap_start;
                 break;
             }
+            let gap = self.parse_gap(gap_start, saved);
 
             self.skip_whitespace();
 
@@ -479,6 +482,7 @@ impl<'a> Parser<'a> {
             };
 
             clauses.push(IfClause {
+                gap,
                 kind: name,
                 cond,
                 body,
@@ -893,16 +897,57 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Skip spaces, tabs, newlines, and Harlowe `\` whitespace-erasure markers.
-    /// Used in `parse_if_clauses` so that `(else:)` / `(else-if:)` separated
-    /// from the preceding `(if:)` hook by only whitespace or `\` are still
-    /// recognised as clauses.
-    fn skip_if_clause_gap(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r' | b'\\')
-        {
-            self.pos += 1;
+    /// The length of the line break that a `\` on either side of it erases, if one
+    /// starts here (`patterns`, `escapedLine`).
+    fn erased_line_break(&self) -> Option<usize> {
+        let rest = self.remaining();
+        if rest.starts_with("\\\n\\") {
+            Some(3)
+        } else if rest.starts_with("\\\n") || rest.starts_with("\n\\") {
+            Some(2)
+        } else {
+            None
         }
+    }
+
+    /// Skip whitespace, line breaks and erased line breaks.
+    fn skip_gap(&mut self) {
+        while let Some(c) = self.peek() {
+            if let Some(len) = self.erased_line_break() {
+                self.pos += len;
+            } else if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The content of what `skip_gap` skipped from `start` to `end`.
+    fn parse_gap(&mut self, start: usize, end: usize) -> Vec<Node> {
+        let resume = std::mem::replace(&mut self.pos, start);
+        let mut nodes = Vec::new();
+        while self.pos < end {
+            let from = self.pos;
+            let kind = if let Some(len) = self.erased_line_break() {
+                self.pos += len;
+                continue;
+            } else if self.peek() == Some(b'\n') {
+                self.pos += 1;
+                NodeKind::LineBreak
+            } else {
+                while self.pos < end && !matches!(self.bytes[self.pos], b'\n' | b'\\') {
+                    self.pos += 1;
+                }
+                NodeKind::Text(self.source[from..self.pos].to_string())
+            };
+            nodes.push(Node {
+                kind,
+                span: Span::new(from, self.pos),
+            });
+        }
+        self.pos = resume;
+        nodes
     }
 
     /// Returns `true` if the current position starts a named hook `|name>[...]`.
@@ -1223,17 +1268,72 @@ mod tests {
 
     #[test]
     fn test_else_after_backslash() {
-        // `]\` (whitespace-erasure) between hook and (else:) must still be a clause
-        let ast = parse("(if: $x is 1)[yes]\\ \n(else:)[no]");
+        // `\` before a line break erases the break, so nothing separates the hooks.
+        let ast = parse("(if: $x is 1)[yes]\\\n(else:)[no]");
         assert_eq!(ast.errors.len(), 0);
         assert_eq!(ast.body.len(), 1, "else after backslash should be a clause");
         if let NodeKind::Macro(m) = &ast.body[0].kind {
             assert_eq!(m.name, "if");
             assert_eq!(m.clauses.len(), 1);
             assert_eq!(m.clauses[0].kind, "else");
+            assert!(m.clauses[0].gap.is_empty());
         } else {
             panic!("expected if macro");
         }
+    }
+
+    /// What Harlowe 3.0.2, 3.2.1, 3.3.5 and 3.3.9 render: whitespace is content except
+    /// between a changer and its hook, and only a changer takes the hook after it.
+    #[test]
+    fn whitespace_is_content_except_before_the_hook_of_a_changer() {
+        let shape = |src: &str| -> Vec<String> {
+            parse(src)
+                .body
+                .iter()
+                .map(|n| match &n.kind {
+                    NodeKind::Text(t) => format!("text {t:?}"),
+                    NodeKind::LineBreak => "br".into(),
+                    NodeKind::Macro(m) if m.hook.is_some() => format!("{} [hook]", m.name),
+                    NodeKind::Macro(m) => m.name.clone(),
+                    NodeKind::NamedHook { .. } => "hook".into(),
+                    NodeKind::Link(_) => "link".into(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        for (src, expected) in [
+            (
+                "(print: 1) (print: 2)",
+                &["print", "text \" \"", "print"][..],
+            ),
+            ("(print: 1)\n(print: 2)", &["print", "br", "print"]),
+            (
+                "(if: true)[A] (print: 2)",
+                &["if [hook]", "text \" \"", "print"],
+            ),
+            (
+                "(if: true)[A]\n\nB",
+                &["if [hook]", "br", "br", "text \"B\""],
+            ),
+            ("(if: true) \n[A]", &["if [hook]"]),
+            ("(if: true)\\\n[A]", &["if [hook]"]),
+            ("(set: $x to 1)[text]", &["set", "hook"]),
+            ("(set: $x to 1) [text]", &["set", "text \" \"", "hook"]),
+            ("(print: 1)[[Start]]", &["print", "link"]),
+            ("(link-goto: \"a\",\"b\")[x]", &["linkgoto", "hook"]),
+            ("(color: red) [x] y", &["color [hook]", "text \" y\""]),
+        ] {
+            assert_eq!(shape(src), expected, "{src:?}");
+        }
+        let ast = parse("(if: $x)[A] \n(else:)[B]");
+        let NodeKind::Macro(m) = &ast.body[0].kind else {
+            panic!("expected if macro");
+        };
+        assert!(matches!(
+            &m.clauses[0].gap[..],
+            [Node { kind: NodeKind::Text(t), .. }, Node { kind: NodeKind::LineBreak, .. }]
+                if t == " "
+        ));
     }
 
     #[test]

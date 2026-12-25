@@ -1036,6 +1036,7 @@ impl TranslateCtx<'_> {
         if let Some(ref hook) = mac.hook {
             self.emit_content(hook);
         }
+        self.emit_gaps(&mac.clauses);
         if let Err(e) = self.fb.br(merge_block, &[]) {
             self.record_core_error(e);
         }
@@ -1045,6 +1046,13 @@ impl TranslateCtx<'_> {
         self.emit_if_clauses(&mac.clauses, 0, merge_block);
 
         self.fb.switch_to_block(merge_block);
+    }
+
+    /// Emit what separates clauses that are not taken.
+    fn emit_gaps(&mut self, clauses: &[IfClause]) {
+        for clause in clauses {
+            self.emit_content(&clause.gap);
+        }
     }
 
     fn emit_if_clauses(&mut self, clauses: &[IfClause], index: usize, merge_block: BlockId) {
@@ -1057,6 +1065,7 @@ impl TranslateCtx<'_> {
         }
 
         let clause = &clauses[index];
+        self.emit_content(&clause.gap);
 
         if clause.kind == "else" {
             self.emit_content(&clause.body);
@@ -1082,6 +1091,7 @@ impl TranslateCtx<'_> {
 
         self.fb.switch_to_block(then_block);
         self.emit_content(&clause.body);
+        self.emit_gaps(&clauses[index + 1..]);
         if let Err(e) = self.fb.br(merge_block, &[]) {
             self.record_core_error(e);
         }
