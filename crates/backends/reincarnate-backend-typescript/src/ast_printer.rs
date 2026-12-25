@@ -150,6 +150,15 @@ fn is_bigint(ty: &Type) -> bool {
     matches!(ty, Type::Int(64))
 }
 
+/// Whether some value of this type is represented as a `bigint`.
+fn may_be_bigint(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().any(may_be_bigint),
+        Type::Option(inner) => may_be_bigint(inner),
+        _ => is_bigint(ty),
+    }
+}
+
 /// Print `Coerce` of `inner` (of type `from`) to an integer type.
 ///
 /// A 64-bit integer is a `bigint` and every other integer a `number`, and
@@ -159,7 +168,9 @@ fn is_bigint(ty: &Type) -> bool {
 /// - to `Int(64)` from anything but an integer of at most 32 bits or a `Bool`
 ///   (a `Float` has no defined rounding and overflow for 64 bits, a dynamic
 ///   value has no known representation);
-/// - from `Int(64)` to an integer type other than `Int(32)` and `UInt(32)`.
+/// - from `Int(64)` to an integer type other than `Int(32)` and `UInt(32)`;
+/// - from a type that may or may not be `Int(64)`, since the conversion of a
+///   `bigint` is not the conversion of a `number`.
 fn print_int_coerce(cx: &Printer<'_>, inner: &JsExpr, from: &Type, ty: &Type) -> String {
     let (inner, from) = peel_coerce(inner, from, ty);
     let unsupported = || {
@@ -183,6 +194,7 @@ fn print_int_coerce(cx: &Printer<'_>, inner: &JsExpr, from: &Type, ty: &Type) ->
             format!("Number(BigInt.asUintN(32, {}))", print_expr(cx, inner))
         }
         (Type::Int(64), _) => unsupported(),
+        (Type::Union(_) | Type::Option(_), _) if may_be_bigint(from) => unsupported(),
         (_, Type::Int(32)) => format!("({}) | 0", print_expr(cx, inner)),
         (_, Type::UInt(32)) => format!("({}) >>> 0", print_expr(cx, inner)),
         _ => print_expr(cx, inner),

@@ -27,6 +27,7 @@ use datawin::bytecode::encode::encode;
 use reincarnate_backend_typescript::emit::emit_module_to_string;
 use reincarnate_core::ir::builder::ModuleBuilder;
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
+use reincarnate_core::typecheck::check_module;
 
 /// A literal operand of a probe case.
 #[derive(Debug, Clone, PartialEq)]
@@ -553,11 +554,12 @@ fn check_file(file: &str) -> Outcome {
         &reincarnate_core::pipeline::PassConfig::default(),
     )
     .unwrap();
-    let mut module = pipeline
+    let module = pipeline
         .run(module)
         .unwrap_or_else(|e| panic!("{file}: transforms: {e}"));
+    let module = check_module(module).unwrap_or_else(|e| panic!("{file}: {e}"));
     let source = emit_module_to_string(
-        &mut module,
+        module,
         &LoweringConfig::default(),
         None,
         &DebugConfig::none(),

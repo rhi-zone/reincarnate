@@ -10,9 +10,51 @@ Entries recorded on 2026-10-18 come from a read-only audit of the sources at HEA
 
 Add a non-JavaScript backend (LLVM IR, WebAssembly, or similar) that rejects ill-typed or incomplete code. User's rationale: "the typescript backend is an excuse for claude to be sloppy". Variant, representation of `Type::Value`, memory management and which runtime bodies must exist in IR first are undecided.
 
-### Ill-typed IR is emitted, not refused
+### The IR type checker refuses what has no established typing rule
 
-No pass checks that operand types match what an op accepts. An agent fed 20 ill-typed or unsound cases through the default pipeline (2026-12-25, throwaway harness, not in the repo): 19 were emitted, and `tsgo` with the project's settings accepted 12 of those. Reported causes, not rechecked: the builder takes result types from the caller (`reincarnate-core/src/ir/builder.rs:814`), `check_edge` compares argument counts but not types (`:691`), and `validate_no_escaped_type_vars` looks only for type variables and lets `Value` through. `cmd_emit` (`reincarnate-cli/src/main.rs:641`) reports success without running the target's type checker; only `check` does.
+`check_module` (`crates/reincarnate-core/src/typecheck/`) runs after the last pass, and a backend accepts only the `CheckedModule` it returns. An operation whose typing rule nothing in the code base settles is refused as `Rule::Unestablished`. Each of these needs a decision about what the IR means before code that uses it can be emitted:
+
+- `Op::GetIndex` / `Op::SetIndex`: what an index outside an array, or a key that is not in a map, gives or does. No indexing passes the checker until this is settled.
+- `Op::MethodCall` and `Op::SystemCall`: both name their target by string and carry no signature.
+- `CastKind::NullableCoerce` that can fail: its comment (`ir/inst.rs`) gives null, `FunctionBuilder::cast` records the target type without null, and the TypeScript backend prints `asType(..)!`.
+- `Constant::Null`: its type is `Option(Value)`, and there is no type for null alone, so every null constant is refused.
+- `Op::Alloc` / `Op::Load` / `Op::Store` left after `mem2reg`, and `CaptureMode::ByRef`: no type for a reference to a cell.
+- `Op::ArrayInit` of no elements or of elements of different types (see "`Op::ArrayInit` element type has no inference rule").
+- `Op::Spread`, `Op::Yield`, `Op::CoroutineCreate`, `Op::CoroutineResume`, and functions with `coroutine` set.
+- `cmp_*` of operands that are not scalars or may be null, `array_contains_arr` of elements that are not scalars, and `Terminator::Switch` on a value that is not of one scalar type.
+- `Op::TypeCheck` that must tell one numeric type from another, or arrays by element type, or that checks for null, an enum, a map, a tuple, a function, a class reference or a coroutine.
+- A rest parameter whose type is not `Array(T)`. The checker reads `Array(T)` as the list the function receives, so each argument is a `T`. The generated signature of the GameMaker `array_concat` (`builtins_generated.rs:412`) instead gives its rest parameter the type of one argument, which is an array; nothing states which reading is the rule.
+- `Type::Instance` with type arguments (see the next section on declared arity).
+- `CastKind::Coerce` between the types that `scalar_coercion_defined` (`typecheck/types.rs`) leaves out, listed next.
+
+### Constant folding and the TypeScript backend convert differently
+
+`fold_cast` (`crates/reincarnate-core/src/transforms/const_fold.rs`) and `ast_printer.rs` do not give the same result for these `Coerce` casts, so the same source expression has two values depending on whether its operand is constant. The type checker refuses such a cast, but does not see one that was folded:
+
+- To `UInt(32)` from a float: `-1` folds to 0; emission (`>>> 0`) gives 2^32 - 1. From a signed integer, `fold_cast` gives 2^64 - 1, which `fold_function` rejects because it is no `UInt(32)`, so that cast stays and is refused.
+- From `UInt(64)` to another integer type: folding takes the low bits, emission holds the operand as a double.
+- To an 8 or 16 bit integer: folding wraps, emission does nothing.
+- To or from `Float(32)`: folding does not round to 32 bits, nor does emission.
+
+Two more differences in folding, not casts:
+- String ordering: folding compares UTF-8 bytes, emission UTF-16 code units. They differ for a character above U+FFFF against one in U+E000 to U+FFFF.
+- `not_bool` and the condition of a `BrIf` fold for constants that are not `Bool`, by JavaScript truthiness (`is_constant_truthy`). This is a language's rule in core, and it hides an ill-typed operand from the type checker by folding it away.
+
+### `emit` does not run the target's type checker
+
+`cmd_emit` (`crates/reincarnate-cli/src/main.rs`) reports success once the files are written; only `check` runs `tsgo` on them.
+
+### The IR type checker does not check dominance
+
+`check_module` checks that an operand is defined somewhere in the function, not that its definition dominates the use. IR that breaks this is emitted.
+
+### Field accesses use qualified names that no type declares
+
+A Flash field access names the field with its namespace (`classes:BaseContent::flags`), and the TypeScript backend drops everything up to the last `::` (`lower.rs:357`, `emit/imports.rs:524`). The type checker looks the name up as written, so an access whose class declares the short name is refused as an unknown field. Which form the IR holds must be settled in the frontend; two fields that differ only in namespace print alike today.
+
+### Flat output emits a runtime function without a body as an empty function
+
+In flat mode `emit_functions` (`crates/backends/reincarnate-backend-typescript/src/emit/class.rs`) prints every function of the module, including the bodiless declarations of the runtime registry, as functions that do nothing.
 
 ### Engine names in `reincarnate-core` (CLAUDE.md Law 2)
 
@@ -57,7 +99,7 @@ The design is not implemented. The old inference engine is being deleted from `c
 
 ### `Type::Instance` type arguments have no declared arity
 
-`Type::Instance(TypeId, Vec<Type>)` carries the type arguments of a generic class (`docs/design/type-inference.md` §3, written `Instance(TypeId, [args])`). No `TypeDecl`, `StructDef` or `ClassDef` declares type parameters, so nothing checks an argument list against an arity, and the TypeScript class emitter prints `class Box` without `<T>` while a use site prints `Box<number>` (a TypeScript error). No frontend produces arguments, so no emitted output is affected today. Where a class declares its parameters, how a method refers to them, and how a generic `parent` is written are undecided (see the type-parameter entry below).
+`Type::Instance(TypeId, Vec<Type>)` carries the type arguments of a generic class (`docs/design/type-inference.md` §3, written `Instance(TypeId, [args])`). No `TypeDecl`, `StructDef` or `ClassDef` declares type parameters, so the type checker refuses every argument list, and the TypeScript class emitter prints `class Box` without `<T>` while a use site prints `Box<number>` (a TypeScript error). No frontend produces arguments, so no emitted output is affected today. Where a class declares its parameters, how a method refers to them, and how a generic `parent` is written are undecided (see the type-parameter entry below).
 
 ### Runtime checks against a generic `Instance`
 
@@ -92,10 +134,6 @@ An agent is deleting them and replacing unhandled cases with hard errors. `cargo
 
 `FunctionBuilder::ushr` coerces each non-`Int(32)` operand with `Cast(Coerce)` to `Int(32)` (ToInt32; same bits as ToUint32). Whether the TypeScript emission of that cast from a `Value`/`InferVar` operand performs ToInt32 has not been checked end to end.
 
-### Block-param `ty` is not walked by `ValidateNoEscapedTypeVars`
-
-`validate_no_escaped_type_vars.rs:7-9` does not walk block-param `ty` fields. The code comment at `validate_no_escaped_type_vars.rs:12` adds that non-entry block-param `ty` is never synced from `value_types`; that was not re-checked.
-
 ### The `literal` preset's pipeline is refused
 
 `pipeline/config.rs:288-295` and `transforms/mod.rs:189-199`: the `literal` preset disables dead-code elimination, which `validate-no-escaped-type-vars` requires, so the preset's pipeline is refused (`TransformPipeline::validate_ordering` returns the `requires` error). The code comment at `pipeline/config.rs:290` calls this a "Known defect".
@@ -114,7 +152,7 @@ Each is the claim of a comment that cites TODO.md; none was re-checked against t
 Deleted by `6ace1554` and neighbors; nothing replaces the responsibility and nothing refuses its absence:
 - Narrowing `Value` to concrete types: no pass does it (`reincarnate-core/src/ir/ty.rs:59-62`).
 - Declaring struct fields seen only through constructor and method `SetField` (`ConstructorStructInfer`, `TypeDecl::inferred`). What declares GameMaker instance fields now is UNVERIFIED.
-- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`). No core check of call-argument types against signatures was found (UNVERIFIED; found by grep only).
+- Promoting Int 0/1 to Bool where a Bool is demanded (`IntToBoolPromotion`).
 - `Module::external_function_sigs` and `external_type_defs` are still populated by the CLI (`reincarnate-cli/src/main.rs:723-724`, `:2202-2203`) and read by nothing.
 - `transforms/mem2reg.rs:405-411` leaves an alloc unpromoted without an error; the null-sentinel initial value for a load with no reaching store is gone.
 - The emit-time TypeScript-compile casts (`wrap_class_refs_as_any`, `cast_narrowed_syscall_results_for` and others) are gone; whether the output still typechecks is UNVERIFIED.

@@ -16,6 +16,7 @@ use reincarnate_core::pipeline::{
 };
 use reincarnate_core::project::{AssetMapping, EngineOrigin, ProjectManifest, TargetBackend};
 use reincarnate_core::transforms::build_pipeline;
+use reincarnate_core::typecheck::check_module;
 use std::collections::HashMap;
 
 mod cache;
@@ -747,7 +748,14 @@ fn cmd_emit(
         let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         anyhow::anyhow!("linking failed:\n  {}", msgs.join("\n  "))
     })?;
-    eprintln!("[emit] linking done, emitting...");
+    eprintln!("[emit] linking done, type checking...");
+
+    // The last pass has run: nothing changes the IR after this.
+    let modules = modules
+        .into_iter()
+        .map(check_module)
+        .collect::<Result<Vec<_>, _>>()?;
+    eprintln!("[emit] type checking done, emitting...");
 
     let mut output_dirs = Vec::new();
     let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
@@ -756,7 +764,7 @@ fn cmd_emit(
         eprintln!("[emit] --no-emit: skipping file output");
         // Collect module-level diagnostics (the backend normally collects these).
         for m in &modules {
-            all_diagnostics.extend(m.diagnostics.iter().cloned());
+            all_diagnostics.extend(m.module().diagnostics.iter().cloned());
         }
         return Ok((Vec::new(), all_diagnostics));
     }

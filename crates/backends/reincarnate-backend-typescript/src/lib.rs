@@ -11,6 +11,7 @@ pub mod types;
 use std::fs;
 
 use reincarnate_core::error::CoreError;
+use reincarnate_core::ir::Module;
 use reincarnate_core::pipeline::{Backend, BackendInput, BackendOutput, Diagnostic};
 
 /// TypeScript codegen backend.
@@ -21,7 +22,7 @@ impl Backend for TypeScriptBackend {
         "typescript"
     }
 
-    fn emit(&self, mut input: BackendInput) -> Result<BackendOutput, CoreError> {
+    fn emit(&self, input: BackendInput) -> Result<BackendOutput, CoreError> {
         fs::create_dir_all(&input.output_dir)?;
 
         // The engine being emitted is detected from the runtime config; without
@@ -39,21 +40,23 @@ impl Backend for TypeScriptBackend {
 
         // Collect any IR-level diagnostics from transforms.
         for module in &input.modules {
-            diagnostics.extend(module.diagnostics.iter().cloned());
+            diagnostics.extend(module.module().diagnostics.iter().cloned());
         }
 
-        for module in &mut input.modules {
-            emit::emit_module(
+        // Emission renames functions and locals; the scaffold uses the new names.
+        let mut modules: Vec<Module> = Vec::with_capacity(input.modules.len());
+        for module in input.modules {
+            modules.push(emit::emit_module(
                 module,
                 &input.output_dir,
                 &input.lowering_config,
                 runtime_config,
                 &input.debug,
-            )?;
+            )?);
         }
 
         scaffold::emit_scaffold(
-            &input.modules,
+            &modules,
             &input.output_dir,
             runtime_config,
             &input.assets,

@@ -17,6 +17,7 @@ use reincarnate_core::ir::module::TypeDecl;
 use reincarnate_core::ir::{ClassDef, FieldDef, FuncId, MethodKind, Module, TypeId, Visibility};
 use reincarnate_core::pipeline::{DebugConfig, LoweringConfig};
 use reincarnate_core::project::RuntimeConfig;
+use reincarnate_core::typecheck::CheckedModule;
 
 use crate::ast_printer::escape_js_string;
 use crate::types::ts_type_with_module;
@@ -163,25 +164,48 @@ fn refuse_closure_functions(module: &Module) -> Result<(), CoreError> {
 ///
 /// If the module has classes, emits a directory with one file per class plus
 /// a barrel `index.ts`. Otherwise emits a flat `.ts` file.
+///
+/// Returns the module with the names it was emitted under.
 pub fn emit_module(
-    module: &mut Module,
+    module: CheckedModule,
     output_dir: &Path,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
     debug: &DebugConfig,
-) -> Result<(), CoreError> {
+) -> Result<Module, CoreError> {
+    let mut module = module.into_module();
     if module.classes.is_empty() {
-        let out = emit_module_to_string(module, lowering_config, runtime_config, debug)?;
+        let out = write_flat(&mut module, lowering_config, runtime_config, debug)?;
         let path = output_dir.join(format!("{}.ts", module.name));
         fs::write(&path, &out).map_err(CoreError::Io)?;
     } else {
-        emit_module_to_dir(module, output_dir, lowering_config, runtime_config, debug)?;
+        write_dir(
+            &mut module,
+            output_dir,
+            lowering_config,
+            runtime_config,
+            debug,
+        )?;
     }
-    Ok(())
+    Ok(module)
 }
 
 /// Emit a module to a string (flat output — for testing or class-free modules).
 pub fn emit_module_to_string(
+    module: CheckedModule,
+    lowering_config: &LoweringConfig,
+    runtime_config: Option<&RuntimeConfig>,
+    debug: &DebugConfig,
+) -> Result<String, CoreError> {
+    write_flat(
+        &mut module.into_module(),
+        lowering_config,
+        runtime_config,
+        debug,
+    )
+}
+
+fn write_flat(
     module: &mut Module,
     lowering_config: &LoweringConfig,
     runtime_config: Option<&RuntimeConfig>,
@@ -1238,7 +1262,7 @@ fn write_barrel_file(module_dir: &Path, barrel_exports: &[String]) -> Result<(),
 }
 
 /// Emit a module as a directory with one `.ts` file per class in nested dirs.
-pub fn emit_module_to_dir(
+fn write_dir(
     module: &mut Module,
     output_dir: &Path,
     lowering_config: &LoweringConfig,
