@@ -8,7 +8,7 @@ runs the instructions under test and prints what they leave on the stack with
 directories into a work directory.
 
 Everything below was observed on 2026-10-18 (the `nonascii` section on 2026-10-23/24, the `mixed`, `div`,
-`handle` and `instance` cases and the functions on 2026-12-25). Statements marked *inferred* are readings of the
+`handle`, `instance` and `array` cases and the functions on 2026-12-25). Statements marked *inferred* are readings of the
 observations, not observations. Full per-case output: `docs/gamemaker-runner-probes/results/`
 (tab separated: runner, case id, description, output; `| ` separates the printed value from the
 printed kind).
@@ -243,6 +243,31 @@ null pointer fault when it creates an instance.
 | `with (inst) show_debug_message(x)` with a second instance in the room, compiled as `inst; conv.v.i; pushenv` (15, 16) or `inst; pushi.e -9; pushenv` (17) | the `x` of `inst` only: `-9` before `pushenv` means that the target is the Variable below it |
 | `inst.x += 5` for `x` 37, compiled with the new value on top of the instance and written by `pop.i.v` | `42` |
 | `visible`, `solid`, `persistent`, `depth`, `sprite_index`, `mask_index`, `image_blend`, `object_index`, `id`, `path_index`, `path_endaction`, `timeline_index`, `timeline_running`, `timeline_loop`, `bbox_left`, `image_alpha` of a new instance | a number each. What `visible` or `sprite_index` holds after a Boolean or an asset reference is stored was not probed |
+
+### Elements outside an array (`array` rows)
+
+`runner_array_cases`, run on 2026-12-25; results in `<runner>.arrays.tsv`. `a` is a global holding `[10, 20, 30]` unless stated. The
+runners of a column agree in every case; the Windows bytecode 15 dialog cuts the message off after `out of`.
+
+| case | bytecode 15, 16 | bytecode 17 |
+|---|---|---|
+| `a[3]`, `a[100]` | error `Push :: Execution Error - Variable Index [0,3] out of range [1,3] - -5.a(100000,3)` | error `Push :: Execution Error - Variable Index [3] out of range [3] - -5.a(100000,3)` |
+| `a[-1]` | the same error, `[0,-1]` | the same error, `[-1]` |
+| `a[32000]` | the same error, `[1,0] out of range [1,-1]`: the first element of the second row | the same error, `[32000]` |
+| `a[2.9]`, `a[-0.5]` | `30`, `10`: the index truncates toward zero | the same |
+| `a = 5; a[0]` | error `trying to index a variable which is not an array` | the same |
+| `a[3] = 7`, `a[5] = 7` | the length becomes 4, 6; the skipped elements are the number 0 | the same |
+| `a[32000] = 7` | the length (`array_length_1d`) stays 3, and `a[32000]` is 7: it is `a[1, 0]` | the length becomes 32001 |
+| `a[-1] = 7` | error `Pop :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000,-1)` | the same error, `[-1] out of range [3]` |
+| `a = 5; a[2] = 7` | `a` becomes an array of length 3, `[0, 0, 7]` | the same |
+| `array_get(a, 3)`, `array_get(a, -1)` | not probed | error `array_get :: Index [3] out of range [3]` |
+| `array_set(a, 3, 7)` | not probed | the length becomes 4 |
+| `array_set(a, -1, 7)` | not probed | error `array_set :: variable Index [-1] out of range [3]` |
+| `array_resize(a, 5)`, `array_create(3)` | not probed | the new elements are the number 0 |
+| `a = [[10, 20, 30]]`: `a[0][3]`, `a[0][-1]`, `a[0][-1] = 7` | not applicable | error `Variable Index [3] out of range [3]`, with no `Push ::` or `Pop ::` and no variable |
+| `a[0][5] = 7` | not applicable | grows, the skipped elements are 0 |
+
+What the number `100000` in the message is was not determined.
 
 ### `Conv` from String (the `v` rows are `conv.s.v` then `conv.v.<to>`; they agree with the typed rows in every case)
 
@@ -710,6 +735,6 @@ GM_PROBE_DISPLAY=:77 GM_PROBE_WORK=/tmp/gm-probes GM_PROBE_LINUX_RUNNER_DIR=/tmp
 ```
 
 Without `GM_PROBE_DISPLAY` the ignored tests print `SKIPPED` and pass. The disputed cases take
-about 20 minutes per Windows runner (`runner_value_cases` about 2, `runner_instance_cases` a few seconds) and about an hour for the Linux runner (each runtime error
-costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run. The runners of installed games that are not corpora are found in
+about 20 minutes per Windows runner (`runner_value_cases` about 2, `runner_instance_cases` a few seconds, `runner_array_cases` 95 for all eight with `GM_PROBE_PATIENCE=3` on a loaded machine) and about an hour for the Linux runner (each runtime error
+costs a restart and a trace run); `GM_PROBE_RUNNERS` and `GM_PROBE_CASES` narrow a run, and `GM_PROBE_PATIENCE=3` triples every time limit for a loaded machine. The runners of installed games that are not corpora are found in
 `GM_PROBE_GAMES_DIR` (Steam's `steamapps/common`). `runner_function_cases` takes 4 to 6 minutes per runner. `runner_non_ascii_cases` also takes `GM_PROBE_PART=k/n` (every n-th case; give each part its own `GM_PROBE_WORK`, a wine prefix cannot be shared by two runs), `GM_PROBE_PREFIXES_ONLY` and `GM_PROBE_BOOLS_ONLY`; a bytecode 17 runner restarts for every error (about 7 seconds each, the 3327-string sweep took under an hour in four parts per runner), the others run it in about 10 seconds.

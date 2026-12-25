@@ -1,0 +1,31 @@
+bc15-linux-1.0.0.1763	hello	push.d 42.0, printed	42 | 1
+bc15-linux-1.0.0.1763	array.read 0	an element of [10, 20, 30]	10 | 1
+bc15-linux-1.0.0.1763	array.read 2	an element of [10, 20, 30]	30 | 1
+bc15-linux-1.0.0.1763	array.read 3	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [0,3] out of range [1,3] - -5.a(100000,3)J / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read 100	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [0,100] out of range [1,3] - -5.a(100000,J / 100) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read 31999	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [0,31999] out of range [1,3] - -5.a(100000, / 31999)J / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read 32000	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [1,0] out of range [1,-1] - -5.a(100000, / 32000)J / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read -1	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000, / -1) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read -32000	an element of [10, 20, 30]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [-1,0] out of range [1,-1] - -5.a(100000,J / -32000) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read 2.9	an element of [10, 20, 30], the index a real	30 | 1
+bc15-linux-1.0.0.1763	array.read -0.5	an element of [10, 20, 30], the index a real	10 | 1
+bc15-linux-1.0.0.1763	array.read -1.0	an element of [10, 20, 30], the index a real	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Push :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000, / -1) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read_real 0	a = 5; a[i]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / trying to index a variable which is not an array / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read_real 1	a = 5; a[i]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / trying to index a variable which is not an array / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.read_real -1	a = 5; a[i]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / trying to index a variable which is not an array / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.write 3.length	a = [10, 20, 30]; a[i] = 7; the length of a	4 | 1
+bc15-linux-1.0.0.1763	array.write 3.last	a = [10, 20, 30]; a[i] = 7; a[i]	7 | 1
+bc15-linux-1.0.0.1763	array.write 5.length	a = [10, 20, 30]; a[i] = 7; the length of a	6 | 1
+bc15-linux-1.0.0.1763	array.write 5.last	a = [10, 20, 30]; a[i] = 7; a[i]	7 | 1
+bc15-linux-1.0.0.1763	array.write 32000.length	a = [10, 20, 30]; a[i] = 7; the length of a	3 | 1
+bc15-linux-1.0.0.1763	array.write 32000.last	a = [10, 20, 30]; a[i] = 7; a[i]	7 | 1
+bc15-linux-1.0.0.1763	array.write 5.skipped 3	a = [10, 20, 30]; a[5] = 7; an element between	0 | 1
+bc15-linux-1.0.0.1763	array.write 5.skipped 3.is_undefined	is_undefined of the element between	0 | 1
+bc15-linux-1.0.0.1763	array.write 5.skipped 4	a = [10, 20, 30]; a[5] = 7; an element between	0 | 1
+bc15-linux-1.0.0.1763	array.write 5.skipped 4.is_undefined	is_undefined of the element between	0 | 1
+bc15-linux-1.0.0.1763	array.write -1.length	a = [10, 20, 30]; a[-1] = 7; the length of a	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Pop :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000,-1) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.write -1.first	a = [10, 20, 30]; a[-1] = 7; a[0]	STOPPED: killed: no further output after the first marker; dialog: ERROR in / action number 1 / of Create Event / for object <undefined>: / Pop :: Execution Error - Variable Index [0,-1] out of range [1,3] - -5.a(100000,-1) / at gml_RoomCC_room0_0 / Abort
+bc15-linux-1.0.0.1763	array.write_real 2.length	a = 5; a[2] = 7; the length of a	3 | 1
+bc15-linux-1.0.0.1763	array.write_real 2.read 0	a = 5; a[2] = 7; a[i]	0 | 1
+bc15-linux-1.0.0.1763	array.write_real 2.read 1	a = 5; a[2] = 7; a[i]	0 | 1
+bc15-linux-1.0.0.1763	array.write_real 2.read 2	a = 5; a[2] = 7; a[i]	7 | 1

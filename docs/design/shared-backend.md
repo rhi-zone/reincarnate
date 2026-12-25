@@ -73,7 +73,7 @@ A write that does anything else is not this operation; see [§2.2](#_2-2-arrays-
 
 | Array | Read outside | Write outside |
 |---|---|---|
-| GameMaker | An error [unverified: `yyVariable.js:472-512` of GameMaker-HTML5] | A negative index: an error. Past the end: grows. The value of the skipped elements is not known. [unverified, same source] |
+| GameMaker | An error [measured: all eight runners] | A negative index: an error. Past the end: grows, and the skipped elements are the number 0. In bytecode 15 and 16 an index of 32000 or more is another row (`a[32000]` is `a[1, 0]`). [measured: all eight runners] |
 | AS3 `Vector` | RangeError #1125, "The index %1 is out of range %2." [source: `VectorClass-inlines.h:264-315`, `ErrorConstants.cpp`] | At the length of a vector that is not fixed: appends. Otherwise #1125. [source: `checkWriteIndex_*`, same file] |
 | AS3 `Array` | `undefined` [source: `ArrayObject-inlines.h:31-48`] | Grows. The skipped elements are absent, not `undefined`. A negative or fractional index becomes a named property and the length stays. [source: `ArrayObject.cpp:444-540`, `:634-655`] |
 | JavaScript (SugarCube) | `undefined` [source: OrdinaryGet, 10.1.8.1] | As AS3 `Array`. [source: array `[[DefineOwnProperty]]`, 10.4.2.1; only an array index changes the length] |
@@ -81,6 +81,13 @@ A write that does anything else is not this operation; see [§2.2](#_2-2-arrays-
 
 Details that a frontend has to carry:
 
+- **GameMaker error texts** name the access and the variable: `Push :: Execution Error - Variable Index [3] out of range [3] -
+  -5.a(100000,3)` in bytecode 17, `[0,3] out of range [1,3]` in 15 and 16, and other texts for `array_get`, `array_set` and nested arrays
+  [measured]. So the function that builds the error receives more than the index and the length.
+- **GameMaker, a variable that holds no array.** Reading an element is an error; writing one replaces the value with a new array
+  [measured]. The write therefore changes the variable, not only an array.
+- **GameMaker, bytecode 15 and 16.** Every array has rows of up to 32000 elements. A plain array is right only where the row is proven to be 0;
+  elsewhere the engine's array class is used (§2.2).
 - **AS3 `Vector`, fractional or negative `Number` index.** #1125 in a SWF of version 11 or later. Before that, a
   ReferenceError (#1069 on a read, #1056 on a write) unless the number is a whole one in range of an unsigned
   32-bit integer [source: `VectorClass.cpp:114-150`]. The write path passes the length plus one (or the length, if
@@ -104,7 +111,8 @@ as `undefined` [source: `ArrayClass.cpp:1432-1457`, `ArrayObject.cpp:746-783`, `
 array of another target can hold.
 
 **Decided:** a plain array is used where every index that reaches it is provably valid, and an array class of the engine's
-own runtime elsewhere. For a write in AS3, JavaScript and Harlowe, "valid" means from 0 up to and including the length. The
+own runtime elsewhere. For a write in AS3, JavaScript and Harlowe, "valid" means from 0 up to and including the length; in GameMaker a
+plain array also takes a write further out, since the skipped elements are ordinary zeros, but in bytecode 15 and 16 only below 32000. The
 alternative, plain arrays everywhere and a stop when it happens, breaks equivalence with the source.
 
 - The choice is part of the array's type, not of one access: an array that can reach an access that is not proven has
@@ -252,7 +260,3 @@ Step 6 deletes the TypeScript backend's `lower.rs`, `rewrites/` and `emit/rewrit
 - **Coroutines.** No frontend emits them, so §3.4 rests on the one generator in `tests/lowering/`.
 - **Proving an index valid** ([§2.2](#_2-2-arrays-that-hold-more-than-elements)) has no design, so how often a plain array remains is unknown.
 - **AS3 behavior is read from avmplus**, not measured in a Flash Player.
-- **GameMaker arrays.** The row in §2.1 comes from GameMaker's HTML5 runtime, which is known to differ from the real runner elsewhere. The probe
-  cases are written (`runner_array_cases` in `crates/formats/datawin/tests/gm_runner_probes.rs`) and have not been run on any runner. They ask
-  what a read and a write at -1, at the length and beyond it do for bytecode 15, 16 and 17, the error texts, the value of skipped elements, and
-  the same for nested arrays and the `array_*` functions.
