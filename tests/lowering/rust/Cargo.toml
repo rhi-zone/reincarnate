@@ -1,0 +1,15 @@
+[package]
+name = "lowering"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gc-arena = "0.7.0"
+
+# Not a member of the repository's workspace.
+[workspace]
+
+# Int32 arithmetic of the sources wraps.
+[profile.dev]
+overflow-checks = false
