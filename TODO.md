@@ -222,7 +222,7 @@ The frontend gives a value the type its declaration or its operands establish; t
 - Functions defined inside an object event (bytecode 17) get the class of the object as the type of self, though they can be bound to a struct.
 - The object index in an own-variable reference (`self_object_index`, `ancestor_indices`) is taken as self. No source or probe was found for this.
 - An extension function with the same name as a script of the game is shadowed by the script; which one the runner calls is not known.
-- The Chronicon corpus tests of `datawin` fail with the installed game: `chronicon_values` finds 7 rooms instead of 6, and `push_high_nibble_counts` and `reference_chains_resolve_on_corpora` find no CODE chunk. The local `data.win` is dated 2026-11-23, after the tests were written (2026-10-18), so the game was updated; no CODE chunk suggests it is now compiled to native code (not checked).
+- Seven corpus tests of `datawin` fail on the installed Chronicon only: `chronicon_values`, `push_high_nibble_counts`, `reference_chains_resolve_on_corpora`, `code_ids_name_code_entries_on_corpora`, `version_probes_of_this_group`, `agrp_tags_feat_values`, `uilr_values_on_corpora`. The local `data.win` is dated 2026-11-23, after the tests were written (2026-10-18), and is now version 2024.14.1 without a CODE chunk (compiled to native code, probably; not checked). The "no 2024.14 data" corpus gap below may be coverable with it.
 - `crates/frontends/reincarnate-frontend-twine/src/sugarcube/translate.rs` is not formatted as `cargo fmt` formats it.
 
 ### GameMaker closures, function references and method values
