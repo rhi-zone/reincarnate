@@ -74,6 +74,113 @@ pub struct TranslateCtx {
     core_error: Option<CoreError>,
 }
 
+/// What an assignment assigns to, with the values its evaluation gave.
+enum Place {
+    /// `$name`
+    StoryVar(String),
+    /// `setup.name`
+    Setup(String),
+    Field(ValueId, String),
+    Index(ValueId, ValueId),
+}
+
+/// What evaluating an expression does besides giving its value.
+#[derive(Default)]
+struct Effects {
+    /// It may have side effects: it calls, constructs, assigns or deletes.
+    any: bool,
+    /// It may print as statements: it assigns, or evaluates a part conditionally.
+    statements: bool,
+}
+
+impl Effects {
+    fn of_arguments(arguments: &[js::Argument<'_>]) -> Self {
+        let mut effects = Self::default();
+        for argument in arguments {
+            match argument {
+                js::Argument::SpreadElement(spread) => {
+                    // Iterating calls the iterator.
+                    effects.any = true;
+                    effects.add(&spread.argument);
+                }
+                _ => effects.add(argument.to_expression()),
+            }
+        }
+        effects
+    }
+
+    fn add(&mut self, expr: &js::Expression<'_>) {
+        match expr {
+            js::Expression::BooleanLiteral(_)
+            | js::Expression::NullLiteral(_)
+            | js::Expression::NumericLiteral(_)
+            | js::Expression::StringLiteral(_)
+            | js::Expression::RegExpLiteral(_)
+            | js::Expression::Identifier(_) => {}
+            js::Expression::ParenthesizedExpression(e) => self.add(&e.expression),
+            js::Expression::StaticMemberExpression(e) => self.add(&e.object),
+            js::Expression::ComputedMemberExpression(e) => {
+                self.add(&e.object);
+                self.add(&e.expression);
+            }
+            js::Expression::UnaryExpression(e) => {
+                self.any |= e.operator == js::UnaryOperator::Delete;
+                self.add(&e.argument);
+            }
+            js::Expression::BinaryExpression(e) => {
+                self.add(&e.left);
+                self.add(&e.right);
+            }
+            js::Expression::LogicalExpression(e) => {
+                self.statements = true;
+                self.add(&e.left);
+                self.add(&e.right);
+            }
+            js::Expression::ConditionalExpression(e) => {
+                self.statements = true;
+                self.add(&e.test);
+                self.add(&e.consequent);
+                self.add(&e.alternate);
+            }
+            js::Expression::TemplateLiteral(e) => {
+                e.expressions.iter().for_each(|e| self.add(e));
+            }
+            js::Expression::CallExpression(e) => {
+                self.any = true;
+                self.add(&e.callee);
+                self.add_arguments(&e.arguments);
+            }
+            js::Expression::NewExpression(e) => {
+                self.any = true;
+                self.add(&e.callee);
+                self.add_arguments(&e.arguments);
+            }
+            js::Expression::ArrayExpression(e) => {
+                for element in &e.elements {
+                    match element {
+                        js::ArrayExpressionElement::SpreadElement(spread) => {
+                            self.any = true;
+                            self.add(&spread.argument);
+                        }
+                        js::ArrayExpressionElement::Elision(_) => {}
+                        _ => self.add(element.to_expression()),
+                    }
+                }
+            }
+            _ => {
+                self.any = true;
+                self.statements = true;
+            }
+        }
+    }
+
+    fn add_arguments(&mut self, arguments: &[js::Argument<'_>]) {
+        let of = Self::of_arguments(arguments);
+        self.any |= of.any;
+        self.statements |= of.statements;
+    }
+}
+
 impl TranslateCtx {
     pub fn new(
         name: &str,
@@ -329,12 +436,13 @@ impl TranslateCtx {
         self.fb.get_field(obj, name, ty)
     }
 
-    /// Lower the callee of a call, and find the type of the call's result.
-    fn lower_oxc_callee(
-        &mut self,
-        callee: &js::Expression<'_>,
-        pp: &Preprocessed,
-    ) -> (ValueId, Type) {
+    /// Lower a call as JavaScript evaluates it: the object of the callee, then the
+    /// arguments, then the call with the object as `this`.
+    fn lower_oxc_call(&mut self, call: &js::CallExpression<'_>, pp: &Preprocessed) -> ValueId {
+        let mut callee = &call.callee;
+        while let js::Expression::ParenthesizedExpression(paren) = callee {
+            callee = &paren.expression;
+        }
         // The name of a global, if that is what the expression reads.
         let global = |ctx: &Self, expr: &js::Expression<'_>| match expr {
             js::Expression::Identifier(ident)
@@ -345,7 +453,7 @@ impl TranslateCtx {
             }
             _ => None,
         };
-        let (value, ty) = match callee {
+        match callee {
             js::Expression::StaticMemberExpression(mem)
                 if !mem.optional && !is_setup_ident(&mem.object) =>
             {
@@ -355,15 +463,55 @@ impl TranslateCtx {
                     Some(global) => types::global_method_call(&global, name),
                     None => types::method_call(&self.fb.value_type(obj), name),
                 };
-                (self.read_property(obj, name), ty)
+                let ty = self.type_or_var(ty);
+                // The emitted call reads the method where it is printed, which is after
+                // any argument that takes statements of its own.
+                let arguments = Effects::of_arguments(&call.arguments);
+                if arguments.any && arguments.statements {
+                    return self.unhandled(format!(
+                        "call of the method `{name}` with arguments that have side effects and \
+                         do not print as expressions: the method is read before the arguments, \
+                         and the IR has no call of a function value with a `this`"
+                    ));
+                }
+                let args = self.lower_oxc_arguments(&call.arguments, pp);
+                self.fb.call_method(obj, name, &args, ty)
+            }
+            js::Expression::ComputedMemberExpression(mem) if !mem.optional => {
+                let obj = self.lower_oxc_expr(&mem.object, pp);
+                let idx = self.lower_oxc_expr(&mem.expression, pp);
+                if Effects::of_arguments(&call.arguments).any {
+                    return self.unhandled(
+                        "call of a computed method with arguments that have side effects: the \
+                         method is read before the arguments, and the IR has no call of a \
+                         function value with a `this`",
+                    );
+                }
+                let args = self.lower_oxc_arguments(&call.arguments, pp);
+                let ty = self.fb.fresh_var();
+                let method = self.fb.get_index(obj, idx, ty);
+                let ty = self.fb.fresh_var();
+                self.fb.call_indirect(method, &args, ty)
             }
             _ => {
                 let ty = global(self, callee).and_then(|name| types::global_call(&name));
-                (self.lower_oxc_expr(callee, pp), ty)
+                let ty = self.type_or_var(ty);
+                let function = self.lower_oxc_expr(callee, pp);
+                let args = self.lower_oxc_arguments(&call.arguments, pp);
+                self.fb.call_indirect(function, &args, ty)
             }
-        };
-        let ty = self.type_or_var(ty);
-        (value, ty)
+        }
+    }
+
+    fn lower_oxc_arguments(
+        &mut self,
+        arguments: &[js::Argument<'_>],
+        pp: &Preprocessed,
+    ) -> Vec<ValueId> {
+        arguments
+            .iter()
+            .map(|a| self.lower_oxc_argument(a, pp))
+            .collect()
     }
 
     // ── Temp variables ─────────────────────────────────────────────────
@@ -561,13 +709,7 @@ impl TranslateCtx {
                          (short-circuit of the rest of the chain is not lowered)",
                     );
                 }
-                let args: Vec<ValueId> = call
-                    .arguments
-                    .iter()
-                    .map(|a| self.lower_oxc_argument(a, pp))
-                    .collect();
-                let (callee, ty) = self.lower_oxc_callee(&call.callee, pp);
-                self.fb.call_indirect(callee, &args, ty)
+                self.lower_oxc_call(call, pp)
             }
             js::Expression::NewExpression(new) => {
                 let callee = self.lower_oxc_expr(&new.callee, pp);
@@ -730,54 +872,73 @@ impl TranslateCtx {
         }
     }
 
-    /// Read the current value from a SimpleAssignmentTarget (used by update expressions).
-    fn lower_simple_assignment_target_read(
+    /// Evaluate what an assignment assigns to, once and before its right side
+    /// (ECMA-262, "Assignment Operators").
+    fn lower_oxc_place(
         &mut self,
         target: &js::SimpleAssignmentTarget<'_>,
         pp: &Preprocessed,
-    ) -> ValueId {
+    ) -> Option<Place> {
         match target {
             js::SimpleAssignmentTarget::AssignmentTargetIdentifier(ident) => {
                 let name = ident.name.as_str();
                 if let Some(var_name) = name.strip_prefix('$') {
-                    let n = self.fb.const_string(var_name);
-                    let ty = self.fb.fresh_var();
-                    self.fb.system_call("SugarCube.State", "get", &[n], ty)
-                } else if let Some(stripped) = name.strip_prefix('_') {
-                    if !stripped.is_empty() {
-                        self.refuse_temp(stripped)
-                    } else {
-                        self.unhandled("update expression on the bare identifier `_`")
-                    }
-                } else if let Some(&param_val) = self.local_params.get(name) {
-                    param_val
-                } else {
-                    self.resolve_global(name)
+                    return Some(Place::StoryVar(var_name.to_string()));
                 }
+                match name.strip_prefix('_') {
+                    Some(temp) if !temp.is_empty() => self.refuse_temp(temp),
+                    _ => self.unhandled(format!(
+                        "assignment to the bare identifier `{name}` (not a `$story` or `_temp` variable)"
+                    )),
+                };
+                None
+            }
+            js::SimpleAssignmentTarget::StaticMemberExpression(mem) => {
+                let name = mem.property.name.to_string();
+                if is_setup_ident(&mem.object) {
+                    return Some(Place::Setup(name));
+                }
+                let object = self.lower_oxc_expr(&mem.object, pp);
+                Some(Place::Field(object, name))
+            }
+            js::SimpleAssignmentTarget::ComputedMemberExpression(mem) => {
+                let object = self.lower_oxc_expr(&mem.object, pp);
+                let index = self.lower_oxc_expr(&mem.expression, pp);
+                Some(Place::Index(object, index))
             }
             _ => {
-                if let Some(member) = target.as_member_expression() {
-                    match member {
-                        js::MemberExpression::StaticMemberExpression(mem) => {
-                            if is_setup_ident(&mem.object) {
-                                return self.setup_get(mem.property.name.as_str());
-                            }
-                            let obj = self.lower_oxc_expr(&mem.object, pp);
-                            let ty = self.fb.fresh_var();
-                            self.fb.get_field(obj, mem.property.name.as_str(), ty)
-                        }
-                        js::MemberExpression::ComputedMemberExpression(mem) => {
-                            let obj = self.lower_oxc_expr(&mem.object, pp);
-                            let idx = self.lower_oxc_expr(&mem.expression, pp);
-                            let ty = self.fb.fresh_var();
-                            self.fb.get_index(obj, idx, ty)
-                        }
-                        _ => self.unhandled("update expression on a private field"),
-                    }
-                } else {
-                    self.unhandled("update expression on an unsupported assignment target")
-                }
+                self.unhandled("assignment to a private field or a TypeScript expression");
+                None
             }
+        }
+    }
+
+    fn read_place(&mut self, place: &Place) -> ValueId {
+        match place {
+            Place::StoryVar(name) => {
+                let n = self.fb.const_string(name.as_str());
+                let ty = self.fb.fresh_var();
+                self.fb.system_call("SugarCube.State", "get", &[n], ty)
+            }
+            Place::Setup(name) => self.setup_get(name),
+            Place::Field(object, name) => self.read_property(*object, name),
+            Place::Index(object, index) => {
+                let ty = self.fb.fresh_var();
+                self.fb.get_index(*object, *index, ty)
+            }
+        }
+    }
+
+    fn write_place(&mut self, place: &Place, value: ValueId) {
+        match place {
+            Place::StoryVar(name) => {
+                let n = self.fb.const_string(name.as_str());
+                self.fb
+                    .system_call("SugarCube.State", "set", &[n, value], Type::Void);
+            }
+            Place::Setup(name) => self.setup_set(name, value),
+            Place::Field(object, name) => self.fb.set_field(*object, name.as_str(), value),
+            Place::Index(object, index) => self.fb.set_index(*object, *index, value),
         }
     }
 
@@ -786,13 +947,16 @@ impl TranslateCtx {
         update: &js::UpdateExpression<'_>,
         pp: &Preprocessed,
     ) -> ValueId {
-        let val = self.lower_simple_assignment_target_read(&update.argument, pp);
+        let Some(place) = self.lower_oxc_place(&update.argument, pp) else {
+            return self.fb.const_null();
+        };
+        let val = self.read_place(&place);
         let one = self.fb.const_float(1.0);
         let new_val = match update.operator {
             js::UpdateOperator::Increment => self.addition(val, one),
             js::UpdateOperator::Decrement => self.arithmetic("sub", val, one),
         };
-        self.store_to_oxc_target(&update.argument, new_val, pp);
+        self.write_place(&place, new_val);
         if update.prefix {
             new_val
         } else {
@@ -923,18 +1087,24 @@ impl TranslateCtx {
         assign: &js::AssignmentExpression<'_>,
         pp: &Preprocessed,
     ) -> ValueId {
-        let rhs = self.lower_oxc_expr(&assign.right, pp);
-
-        let final_val = if assign.operator != js::AssignmentOperator::Assign {
-            // Compound assignment — load current, apply op
-            let current = self.lower_oxc_assignment_target_val(&assign.left, pp);
-            self.apply_oxc_compound_op(assign.operator, current, rhs)
-        } else {
-            rhs
+        let Some(target) = assign.left.as_simple_assignment_target() else {
+            return self.unhandled("assignment to a destructuring pattern");
         };
-
-        self.store_to_oxc_assignment_target(&assign.left, final_val, pp);
-        final_val
+        let place = self.lower_oxc_place(target, pp);
+        let current = match &place {
+            Some(place) if assign.operator != js::AssignmentOperator::Assign => {
+                Some(self.read_place(place))
+            }
+            _ => None,
+        };
+        let mut value = self.lower_oxc_expr(&assign.right, pp);
+        if let Some(current) = current {
+            value = self.apply_oxc_compound_op(assign.operator, current, value);
+        }
+        if let Some(place) = place {
+            self.write_place(&place, value);
+        }
+        value
     }
 
     fn apply_oxc_compound_op(
@@ -964,135 +1134,6 @@ impl TranslateCtx {
             }
             js::AssignmentOperator::Assign => {
                 unreachable!("plain assignment is not a compound operator")
-            }
-        }
-    }
-
-    fn lower_oxc_assignment_target_val(
-        &mut self,
-        target: &js::AssignmentTarget<'_>,
-        pp: &Preprocessed,
-    ) -> ValueId {
-        match target {
-            js::AssignmentTarget::AssignmentTargetIdentifier(ident) => {
-                let name = ident.name.as_str();
-                if let Some(var_name) = name.strip_prefix('$') {
-                    let n = self.fb.const_string(var_name);
-                    let ty = self.fb.fresh_var();
-                    self.fb.system_call("SugarCube.State", "get", &[n], ty)
-                } else if let Some(stripped) = name.strip_prefix('_') {
-                    if !stripped.is_empty() {
-                        self.refuse_temp(stripped)
-                    } else {
-                        self.unhandled("compound assignment to the bare identifier `_`")
-                    }
-                } else {
-                    self.resolve_global(name)
-                }
-            }
-            js::AssignmentTarget::StaticMemberExpression(mem) => {
-                if is_setup_ident(&mem.object) {
-                    return self.setup_get(mem.property.name.as_str());
-                }
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let ty = self.fb.fresh_var();
-                self.fb.get_field(obj, mem.property.name.as_str(), ty)
-            }
-            js::AssignmentTarget::ComputedMemberExpression(mem) => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let idx = self.lower_oxc_expr(&mem.expression, pp);
-                let ty = self.fb.fresh_var();
-                self.fb.get_index(obj, idx, ty)
-            }
-            _ => self.unhandled("compound assignment to a destructuring or private-field target"),
-        }
-    }
-
-    fn store_to_oxc_assignment_target(
-        &mut self,
-        target: &js::AssignmentTarget<'_>,
-        value: ValueId,
-        pp: &Preprocessed,
-    ) {
-        match target {
-            js::AssignmentTarget::AssignmentTargetIdentifier(ident) => {
-                let name = ident.name.as_str();
-                if let Some(var_name) = name.strip_prefix('$') {
-                    let n = self.fb.const_string(var_name);
-                    self.fb
-                        .system_call("SugarCube.State", "set", &[n, value], Type::Void);
-                } else if let Some(stripped) = name.strip_prefix('_') {
-                    if !stripped.is_empty() {
-                        self.refuse_temp(stripped);
-                    } else {
-                        self.unhandled("assignment to the bare identifier `_`");
-                    }
-                } else {
-                    self.unhandled(format!(
-                        "assignment to the bare identifier `{name}` (not a `$story` or `_temp` variable)"
-                    ));
-                }
-            }
-            js::AssignmentTarget::StaticMemberExpression(mem) => {
-                if is_setup_ident(&mem.object) {
-                    self.setup_set(mem.property.name.as_str(), value);
-                    return;
-                }
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                self.fb.set_field(obj, mem.property.name.as_str(), value);
-            }
-            js::AssignmentTarget::ComputedMemberExpression(mem) => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let idx = self.lower_oxc_expr(&mem.expression, pp);
-                self.fb.set_index(obj, idx, value);
-            }
-            _ => {
-                self.unhandled("assignment to a destructuring or private-field target");
-            }
-        }
-    }
-
-    /// Store to an update expression target (SimpleAssignmentTarget).
-    fn store_to_oxc_target(
-        &mut self,
-        target: &js::SimpleAssignmentTarget<'_>,
-        value: ValueId,
-        pp: &Preprocessed,
-    ) {
-        match target {
-            js::SimpleAssignmentTarget::AssignmentTargetIdentifier(ident) => {
-                let name = ident.name.as_str();
-                if let Some(var_name) = name.strip_prefix('$') {
-                    let n = self.fb.const_string(var_name);
-                    self.fb
-                        .system_call("SugarCube.State", "set", &[n, value], Type::Void);
-                } else if let Some(stripped) = name.strip_prefix('_') {
-                    if !stripped.is_empty() {
-                        self.refuse_temp(stripped);
-                    } else {
-                        self.unhandled("update expression on the bare identifier `_`");
-                    }
-                } else {
-                    self.unhandled(format!(
-                        "update expression on the bare identifier `{name}` (not a `$story` or `_temp` variable)"
-                    ));
-                }
-            }
-            js::SimpleAssignmentTarget::StaticMemberExpression(mem) => {
-                if is_setup_ident(&mem.object) {
-                    self.setup_set(mem.property.name.as_str(), value);
-                    return;
-                }
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                self.fb.set_field(obj, mem.property.name.as_str(), value);
-            }
-            js::SimpleAssignmentTarget::ComputedMemberExpression(mem) => {
-                let obj = self.lower_oxc_expr(&mem.object, pp);
-                let idx = self.lower_oxc_expr(&mem.expression, pp);
-                self.fb.set_index(obj, idx, value);
-            }
-            _ => {
-                self.unhandled("update expression on a private-field target");
             }
         }
     }
@@ -2385,7 +2426,6 @@ mod tests {
             .collect()
     }
 
-    /// `>>>` and `>>>=` call `lshr_i32` and produce a `UInt(32)`.
     /// The result types of the calls to `system.method`, in order.
     fn syscall_types(func: &Function, method: &str) -> Vec<Type> {
         use reincarnate_core::ir::Op;
@@ -2394,6 +2434,97 @@ mod tests {
             .filter(|i| matches!(&i.op, Op::SystemCall { method: m, .. } if m == method))
             .map(|i| func.value_types[i.result.unwrap()].clone())
             .collect()
+    }
+
+    /// What the entry block reads, writes and calls, in order.
+    fn evaluation(func: &Function) -> Vec<String> {
+        use reincarnate_core::ir::Op;
+        let name = |v: &ValueId| {
+            func.insts
+                .values()
+                .find(|i| i.result == Some(*v))
+                .and_then(|i| match &i.op {
+                    Op::Const(Constant::String(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        func.blocks[func.entry]
+            .insts
+            .iter()
+            .filter_map(|&i| match &func.insts[i].op {
+                Op::SystemCall {
+                    system,
+                    method,
+                    args,
+                } if system == "SugarCube.State" => Some(format!("{method} ${}", name(&args[0]))),
+                Op::GetField { field, .. } => Some(format!("get .{field}")),
+                Op::SetField { field, .. } => Some(format!("set .{field}")),
+                Op::GetIndex { .. } => Some("get []".into()),
+                Op::SetIndex { .. } => Some("set []".into()),
+                Op::MethodCall { method, .. } => Some(format!("call .{method}")),
+                Op::CallIndirect { .. } => Some("call".into()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn refusal(source: &str) -> String {
+        match translate_passage(
+            "test",
+            &parser::parse(source),
+            &HashSet::new(),
+            &test_registry(),
+            &TypeVarAllocator::new(),
+        ) {
+            Ok(_) => panic!("expected a refusal of {source}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// ECMA-262 `EvaluateCall` and `AssignmentExpression`; the values agree with
+    /// SugarCube 2.31.1 and 2.36.1.
+    #[test]
+    fn operands_are_evaluated_from_left_to_right() {
+        for (source, order) in [
+            ("<<run $f($x)>>", &["get $f", "get $x", "call"] as &[&str]),
+            ("<<run $o.m($x)>>", &["get $o", "get $x", "call .m"]),
+            ("<<run ($o.m)($x)>>", &["get $o", "get $x", "call .m"]),
+            (
+                "<<run $n += $f()>>",
+                &["get $n", "get $f", "call", "set $n"],
+            ),
+            (
+                "<<run $o.n += $f()>>",
+                &["get $o", "get .n", "get $f", "call", "set .n"],
+            ),
+            (
+                "<<run $o.n = $f()>>",
+                &["get $o", "get $f", "call", "set .n"],
+            ),
+        ] {
+            assert_eq!(evaluation(&translate(source)), order, "{source}");
+        }
+    }
+
+    /// The emitted call would read `m` after the statements of its arguments.
+    #[test]
+    fn a_method_read_before_statements_is_refused() {
+        let error = refusal("<<run $o.m($n gt 3 ? $f() : 2)>>");
+        assert!(error.contains("side effects"), "{error}");
+        translate("<<run $o.m($n gt 3 ? 1 : 2)>>");
+    }
+
+    /// The object and the index of the target are evaluated once.
+    #[test]
+    fn an_assignment_target_is_evaluated_once() {
+        for source in ["<<run $a[$f()] += 1>>", "<<run $a[$f()]++>>"] {
+            assert_eq!(
+                evaluation(&translate(source)),
+                ["get $a", "get $f", "call", "get []", "set []"],
+                "{source}"
+            );
+        }
     }
 
     /// The type of the value a passage that prints one expression prints.
