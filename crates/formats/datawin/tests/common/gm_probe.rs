@@ -146,7 +146,7 @@ impl V {
     }
 
     /// The instructions that push it.
-    fn push(&self, variable: bool) -> Vec<I> {
+    pub fn push(&self, variable: bool) -> Vec<I> {
         let mut out = match self {
             V::D(d) => vec![I::PushD(*d)],
             V::DBits(b) => vec![I::PushD(f64::from_bits(*b))],
@@ -627,11 +627,11 @@ pub fn build_program(version: FormatVersion, instructions: &[I]) -> Vec<u8> {
     build_omitting(version, instructions, version_omits(version))
 }
 
-/// Chunks a runner of this version cannot take. The 1.0.0.1757 Linux runner (VA-11 Hall-A,
-/// whose own data file has no LANG) prints `unknown Chunk LANG` and then `Failed to load the
-/// game`.
+/// Chunks a runner of this version cannot take. The 1.0.0.466 Windows runner (Bounty) and the
+/// 1.0.0.1757 Linux runner (VA-11 Hall-A), whose own data files have no LANG, print `unknown Chunk
+/// LANG` and then `Failed to load the game`.
 fn version_omits(version: FormatVersion) -> &'static [[u8; 4]] {
-    if version.bytecode.0 == 15 && version.runtime.build == 1757 {
+    if version.bytecode.0 == 15 && matches!(version.runtime.build, 466 | 1757) {
         const LANG: [[u8; 4]; 1] = [*b"LANG"];
         &LANG
     } else {

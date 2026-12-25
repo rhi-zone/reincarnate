@@ -155,6 +155,25 @@ pub fn cases() -> Vec<Case> {
     units(&mut out);
     filenames(&mut out);
     base64(&mut out);
+    reals(&mut out);
+    planes(&mut out);
+    colors_by_channel(&mut out);
+    folds(&mut out);
+    matrices(&mut out);
+    tolerances(&mut out);
+    for t in [
+        "",
+        "a",
+        "#",
+        "a#b",
+        "##",
+        "a\\#b",
+        "\\\\#",
+        "#a#",
+        "a\u{e9}#\u{65e5}",
+    ] {
+        out.push(text("string_hash_to_newline", &[s(t)]));
+    }
     out
 }
 
@@ -823,5 +842,404 @@ fn base64(out: &mut Vec<Case>) {
         "5pel5pys", "8J+YgA==",
     ] {
         out.push(text("base64_decode", &[s(t)]));
+    }
+}
+
+/// Numbers for a function of one: angles in degrees, the borders of domains and integers, and not
+/// finite ones.
+const REALS: [f64; 46] = [
+    0.0,
+    -0.0,
+    5e-324,
+    1e-300,
+    1e-20,
+    1e-6,
+    0.1,
+    0.5,
+    -0.5,
+    0.9999999,
+    1.0,
+    -1.0,
+    1.5,
+    2.0,
+    2.5,
+    -2.5,
+    3.7,
+    -3.7,
+    10.0,
+    30.0,
+    -30.0,
+    45.0,
+    60.0,
+    89.9,
+    90.0,
+    -90.0,
+    120.0,
+    180.0,
+    -180.0,
+    270.0,
+    359.9,
+    360.0,
+    450.0,
+    -720.0,
+    100000.3,
+    16777217.0,
+    2147483647.5,
+    -2147483649.5,
+    1e10,
+    9007199254740993.0,
+    1e19,
+    1e200,
+    1e300,
+    f64::NAN,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+];
+
+/// Functions of one number that take any.
+const UNARY: [&str; 18] = [
+    "abs", "floor", "ceil", "sign", "frac", "sqr", "exp", "sin", "cos", "tan", "arctan", "dsin",
+    "dcos", "dtan", "darctan", "degtorad", "radtodeg", "is_nan",
+];
+
+fn reals(out: &mut Vec<Case>) {
+    let mut random = Random(10);
+    for name in UNARY.into_iter().chain(["is_infinity"]) {
+        for x in REALS {
+            out.push(num(name, &[V::D(x)]));
+        }
+        for i in 0..80 {
+            let size = [2.0, 20.0, 1000.0, 1e6][i % 4];
+            out.push(num(name, &[V::D((random.unit() - 0.5) * size)]));
+        }
+    }
+    // Functions with a domain: a number outside it may stop the runner, so there are few.
+    for name in ["sqrt", "ln", "log2", "log10"] {
+        for x in REALS.into_iter().filter(|x| *x >= 0.0 || x.is_nan()) {
+            out.push(num(name, &[V::D(x)]));
+        }
+        for i in 0..80 {
+            let size = [2.0, 20.0, 1000.0, 1e6][i % 4];
+            out.push(num(name, &[V::D(random.unit() * size)]));
+        }
+        for x in [-1e-20, -1e-6, -1.0, f64::NEG_INFINITY] {
+            out.push(num(name, &[V::D(x)]));
+        }
+    }
+    for name in ["arcsin", "arccos", "darcsin", "darccos"] {
+        for x in [
+            0.0,
+            -0.0,
+            1e-20,
+            0.1,
+            0.5,
+            -0.5,
+            0.9999999,
+            1.0,
+            -1.0,
+            f64::NAN,
+        ] {
+            out.push(num(name, &[V::D(x)]));
+        }
+        for _ in 0..80 {
+            out.push(num(name, &[V::D((random.unit() - 0.5) * 2.0)]));
+        }
+        for x in [1.0000001, -1.5, f64::INFINITY] {
+            out.push(num(name, &[V::D(x)]));
+        }
+    }
+    let few = [
+        0.0,
+        -0.0,
+        0.5,
+        1.0,
+        -1.0,
+        2.0,
+        -2.5,
+        3.0,
+        90.0,
+        190.0,
+        360.0,
+        -540.0,
+        1e10,
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for name in [
+        "power",
+        "arctan2",
+        "darctan2",
+        "angle_difference",
+        "lengthdir_x",
+        "lengthdir_y",
+    ] {
+        for a in few {
+            for b in few {
+                // A power that is not real may stop the runner.
+                if name == "power" && a < 0.0 && b.fract() != 0.0 && b != 0.5 {
+                    continue;
+                }
+                out.push(num(name, &[V::D(a), V::D(b)]));
+            }
+        }
+        for i in 0..120 {
+            let size = [2.0, 20.0, 1000.0][i % 3];
+            let a = random.unit() * size;
+            let a = if name == "power" || i % 2 == 0 { a } else { -a };
+            let b = (random.unit() - 0.5) * if name == "power" { 20.0 } else { 1000.0 };
+            out.push(num(name, &[V::D(a), V::D(b)]));
+        }
+    }
+    for n in [0.0, 0.5, 1.0, 2.0, 10.0, f64::NAN, f64::INFINITY] {
+        for x in [0.0, 0.5, 1.0, 8.0, 1000.0, f64::NAN, f64::INFINITY] {
+            out.push(num("logn", &[V::D(n), V::D(x)]));
+        }
+    }
+    for _ in 0..120 {
+        let (n, x) = (random.unit() * 20.0, random.unit() * 1000.0);
+        out.push(num("logn", &[V::D(n), V::D(x)]));
+    }
+    out.push(num("logn", &[V::D(-2.0), V::D(8.0)]));
+    out.push(num("logn", &[V::D(2.0), V::D(-8.0)]));
+    let ends = [-1.0, -0.0, 0.0, 0.5, 2.0, f64::NAN, f64::INFINITY];
+    for a in ends {
+        for b in ends {
+            for c in ends {
+                out.push(num("clamp", &[V::D(a), V::D(b), V::D(c)]));
+                out.push(num("lerp", &[V::D(a), V::D(b), V::D(c)]));
+            }
+        }
+    }
+    for _ in 0..150 {
+        let v = [(); 3].map(|()| V::D((random.unit() - 0.5) * 100.0));
+        out.push(num("clamp", &v));
+        out.push(num("lerp", &v));
+    }
+}
+
+/// Points, vectors and rectangles.
+fn planes(out: &mut Vec<Case>) {
+    let mut random = Random(11);
+    let odd = [
+        0.0,
+        -0.0,
+        1.0,
+        -3.0,
+        0.1,
+        16777217.0,
+        1e30,
+        1e200,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    for (name, count) in [
+        ("point_distance", 4),
+        ("point_distance_3d", 6),
+        ("point_direction", 4),
+        ("dot_product", 4),
+        ("dot_product_3d", 6),
+        ("point_in_rectangle", 6),
+        ("point_in_circle", 5),
+        ("point_in_triangle", 8),
+        ("rectangle_in_rectangle", 8),
+    ] {
+        // One argument at a time takes the odd values, the others are small.
+        let base = [3.0, 4.0, 0.0, 0.0, 6.0, 8.0, 2.0, 9.0];
+        for at in 0..count {
+            for x in odd {
+                let mut v = base[..count].to_vec();
+                v[at] = x;
+                out.push(num(name, &v.into_iter().map(V::D).collect::<Vec<_>>()));
+            }
+        }
+        // Whole numbers, so that many lie on a border, then any.
+        for i in 0..400 {
+            let v: Vec<V> = (0..count)
+                .map(|_| {
+                    let x = random.unit() * 8.0;
+                    V::D(if i % 4 == 3 {
+                        x * 12.5 - 40.0
+                    } else {
+                        x.floor()
+                    })
+                })
+                .collect();
+            out.push(num(name, &v));
+        }
+    }
+    // Every direction between whole points, and equal points.
+    for dx in -3..=3 {
+        for dy in -3..=3 {
+            let v = [10.0, 10.0, 10.0 + f64::from(dx), 10.0 + f64::from(dy)];
+            out.push(num("point_direction", &v.map(V::D)));
+            out.push(num("point_distance", &v.map(V::D)));
+        }
+    }
+}
+
+/// Where a function rounds or accepts a number that is a little off, and whether a comparison is of
+/// doubles or singles.
+fn tolerances(out: &mut Vec<Case>) {
+    for off in [
+        1e-6, 1e-5, 3e-5, 5e-5, 1e-4, 2e-4, 3e-4, 5e-4, 6e-4, 1e-3, 2e-3, 5e-3, 0.01, 0.02, 0.05,
+        0.1, 0.2, 0.3,
+    ] {
+        for direction in [off, 90.0 - off, 90.0 + off, 180.0 + off] {
+            for length in [1.0, 1000.0] {
+                for name in ["lengthdir_x", "lengthdir_y"] {
+                    out.push(num(name, &[V::D(length), V::D(direction)]));
+                }
+            }
+        }
+    }
+    for off in [1e-7, 9e-6, 1.1e-5, 1e-3] {
+        out.push(num("sqrt", &[V::D(-off)]));
+        for name in ["arcsin", "arccos", "darcsin", "darccos"] {
+            out.push(num(name, &[V::D(1.0 + off)]));
+            out.push(num(name, &[V::D(-1.0 - off)]));
+        }
+    }
+    let d = |v: &[f64]| -> Vec<V> { v.iter().map(|x| V::D(*x)).collect() };
+    for i in 1..=30 {
+        let x = f64::from(i) / 10.0;
+        out.push(num("point_in_circle", &d(&[x + 0.7, 5.0, 0.7, 5.0, x])));
+        out.push(num("point_in_circle", &d(&[x * 0.6, 0.0, 0.0, x * 0.8, x])));
+    }
+    for off in [-1e-7, -1e-9, -1e-12, 1e-12, 1e-9, 1e-7] {
+        let edge = 7.3 + off;
+        out.push(num(
+            "point_in_rectangle",
+            &d(&[edge, 5.0, 7.3, 0.0, 9.0, 9.0]),
+        ));
+        out.push(num(
+            "point_in_rectangle",
+            &d(&[edge, 5.0, 0.0, 0.0, 7.3, 9.0]),
+        ));
+        out.push(num(
+            "rectangle_in_rectangle",
+            &d(&[edge, 5.0, 8.0, 6.0, 7.3, 0.0, 9.0, 9.0]),
+        ));
+        out.push(num("max", &d(&[7.3, edge])));
+        out.push(num("min", &d(&[7.3, edge])));
+        out.push(num("clamp", &d(&[edge, 7.3, 9.0])));
+        out.push(num("sign", &d(&[off])));
+    }
+}
+
+fn colors_by_channel(out: &mut Vec<Case>) {
+    let mut random = Random(12);
+    let mut colors: Vec<f64> = vec![
+        0.0,
+        255.0,
+        65280.0,
+        16711680.0,
+        16777215.0,
+        16777216.0,
+        2147483648.0,
+        4278255360.0,
+        4294967295.0,
+        4294967296.0,
+        -1.0,
+        -256.0,
+        255.4,
+        255.6,
+        1e19,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    colors.extend((0..60).map(|_| random.color()));
+    colors.extend((0..60).map(|_| (random.unit() - 0.5) * 8589934592.0));
+    for c in colors {
+        for name in ["color_get_red", "color_get_green", "color_get_blue"] {
+            out.push(num(name, &[V::D(c)]));
+        }
+    }
+    let channels = [
+        -1.0,
+        -0.5,
+        0.0,
+        0.5,
+        1.6,
+        127.0,
+        254.5,
+        255.0,
+        255.9,
+        256.0,
+        300.0,
+        1000.0,
+        2147483648.0,
+        4294967297.0,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    for x in channels {
+        for (r, g, b) in [(x, 10.0, 20.0), (10.0, x, 20.0), (10.0, 20.0, x), (x, x, x)] {
+            out.push(num("make_color_rgb", &[V::D(r), V::D(g), V::D(b)]));
+        }
+    }
+    for _ in 0..100 {
+        let v = [(); 3].map(|()| V::D(random.unit() * 300.0 - 20.0));
+        out.push(num("make_color_rgb", &v));
+    }
+}
+
+/// `max`, `min` and `mean` of one to five numbers.
+fn folds(out: &mut Vec<Case>) {
+    let mut random = Random(13);
+    let odd = [
+        0.0,
+        -0.0,
+        1.0,
+        1.000001,
+        -2.5,
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for name in ["max", "min", "mean"] {
+        for a in odd {
+            out.push(num(name, &[V::D(a)]));
+            for b in odd {
+                out.push(num(name, &[V::D(a), V::D(b)]));
+                out.push(num(name, &[V::D(1.0), V::D(a), V::D(b)]));
+            }
+        }
+        for i in 0..150 {
+            let v: Vec<V> = (0..2 + i % 4)
+                .map(|_| V::D((random.unit() - 0.5) * 100.0))
+                .collect();
+            out.push(num(name, &v));
+        }
+    }
+}
+
+/// `array_get(matrix_build(...), i)` for each of the 16 elements.
+fn matrices(out: &mut Vec<Case>) {
+    let mut random = Random(14);
+    let mut all = vec![
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        [1.0, 2.0, 3.0, 90.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        [1.0, 2.0, 3.0, 0.0, 90.0, 0.0, 2.0, 3.0, 4.0],
+        [0.1, 1e30, 16777217.0, 0.0, 0.0, 90.0, 1.0, 0.1, -1.0],
+    ];
+    for _ in 0..12 {
+        all.push([(); 9].map(|()| (random.unit() - 0.5) * 400.0));
+    }
+    for v in all {
+        for i in 0..16 {
+            let args: Vec<V> = v.iter().map(|x| V::D(*x)).collect();
+            let matrix = num("matrix_build", &args);
+            let mut code = V::D(f64::from(i)).push(true);
+            code.extend(matrix.code);
+            code.push(I::Call("array_get", 2));
+            out.push(Case {
+                id: format!("{} [{i}]", matrix.id),
+                code,
+                ..matrix
+            });
+        }
     }
 }

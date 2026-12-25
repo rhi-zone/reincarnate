@@ -25,6 +25,8 @@
 //! - `GM_PROBE_WORK`: a work directory (default: `gm-probes` under the system temp directory).
 //! - `GM_PROBE_LINUX_RUNNERS_DIR`: a directory with one subdirectory per Linux runner id, each
 //!   made by `scripts/prepare-gm-linux-runner.sh`.
+//! - `GM_PROBE_GAMES_DIR`: a directory of installed games (Steam's `steamapps/common`), for the
+//!   runners of games that are not corpora.
 //! - `GM_PROBE_NO_TRACE`: do not repeat a case that stopped the runner under a trace to read its
 //!   dialog (the text is then not recorded).
 //! - `GM_PROBE_RUNNERS`: a comma-separated list of runner ids to use (default: all present).
@@ -58,10 +60,20 @@ enum Host {
     Linux,
 }
 
+/// Where a Windows runner's executable is.
+enum Game {
+    /// Beside the data file of this corpus (manifest directory name).
+    Corpus(&'static str),
+    /// In this directory of `GM_PROBE_GAMES_DIR`: an installed game that is not a corpus.
+    Installed(&'static str),
+    /// Nowhere: a Linux runner is taken from `GM_PROBE_LINUX_RUNNERS_DIR`.
+    Prepared,
+}
+
 struct Runner {
     id: &'static str,
-    /// The corpus (manifest directory name) whose game directory holds the executable.
-    corpus: &'static str,
+    /// The game directory that holds the executable.
+    game: Game,
     exe: &'static str,
     /// Files beside the executable that it needs.
     extra: &'static [&'static str],
@@ -69,10 +81,14 @@ struct Runner {
     version: fn() -> FormatVersion,
 }
 
+/// The runners, one for each runtime an installed game with VM code ships. The executable of a
+/// bytecode 17 game does not print its version, but the link time in its PE header is that of one
+/// release: `docs/gamemaker-runner-probes.md` has the table. Games with the same link time have the
+/// same code sections, so one of them stands for all.
 const RUNNERS: &[Runner] = &[
     Runner {
         id: "bc15-1.0.0.1255",
-        corpus: "10secninjax",
+        game: Game::Corpus("10secninjax"),
         exe: "10SNX.exe",
         extra: &["D3DX9_43.dll"],
         host: Host::Wine,
@@ -80,7 +96,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc16-1.0.0.1539",
-        corpus: "undertale",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -88,7 +104,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc15-linux-1.0.0.1757",
-        corpus: "va11halla",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -96,7 +112,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc15-linux-1.0.0.1763",
-        corpus: "",
+        game: Game::Prepared,
         exe: "runner",
         extra: &[],
         host: Host::Linux,
@@ -104,7 +120,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2023.8",
-        corpus: "schism",
+        game: Game::Corpus("schism"),
         exe: "Schism Experimental.exe",
         extra: &[],
         host: Host::Wine,
@@ -112,7 +128,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.4",
-        corpus: "justhitthebutton",
+        game: Game::Corpus("justhitthebutton"),
         exe: "Just Hit The Button.exe",
         extra: &[],
         host: Host::Wine,
@@ -120,7 +136,7 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.11",
-        corpus: "maxmanos",
+        game: Game::Corpus("maxmanos"),
         exe: "Max Manos.exe",
         extra: &[],
         host: Host::Wine,
@@ -128,11 +144,51 @@ const RUNNERS: &[Runner] = &[
     },
     Runner {
         id: "bc17-2024.13",
-        corpus: "maxmanos2",
+        game: Game::Corpus("maxmanos2"),
         exe: "Max Manos 2.exe",
         extra: &[],
         host: Host::Wine,
         version: || version(17, 2024, 13, 0, 0),
+    },
+    Runner {
+        id: "bc15-1.0.0.466",
+        game: Game::Corpus("bounty"),
+        exe: "Bounty.exe",
+        extra: &["D3DX9_43.dll"],
+        host: Host::Wine,
+        version: || version(15, 1, 0, 0, 466),
+    },
+    Runner {
+        id: "bc17-2022.1",
+        game: Game::Installed("Underworld Idle"),
+        exe: "imp_inf.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2022, 1, 0, 0),
+    },
+    Runner {
+        id: "bc17-2022.11",
+        game: Game::Installed("Will You Snail"),
+        exe: "Will You Snail.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2022, 11, 0, 0),
+    },
+    Runner {
+        id: "bc17-2024.4.0",
+        game: Game::Installed("Finn Dorsets Institute For Livestock Replication"),
+        exe: "finndorsets.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2024, 4, 0, 0),
+    },
+    Runner {
+        id: "bc17-2024.14",
+        game: Game::Installed("Pachinko Farm"),
+        exe: "Pachinko Farm.exe",
+        extra: &[],
+        host: Host::Wine,
+        version: || version(17, 2024, 14, 0, 0),
     },
 ];
 
@@ -287,11 +343,19 @@ fn stage_runners(test: &str) -> Vec<Staged> {
                 out.push(Staged { runner: r, dir });
             }
             Host::Wine => {
-                let Some(c) = corpora.iter().find(|c| c.name == r.corpus) else {
-                    eprintln!("SKIPPED {test}: runner {} (no corpus {})", r.id, r.corpus);
+                let game_dir = match r.game {
+                    Game::Corpus(name) => corpora
+                        .iter()
+                        .find(|c| c.name == name)
+                        .and_then(|c| c.path.parent().map(Path::to_path_buf)),
+                    Game::Installed(name) => std::env::var_os("GM_PROBE_GAMES_DIR")
+                        .map(|games| PathBuf::from(games).join(name)),
+                    Game::Prepared => None,
+                };
+                let Some(game_dir) = game_dir else {
+                    eprintln!("SKIPPED {test}: runner {} (no game directory)", r.id);
                     continue;
                 };
-                let game_dir = c.path.parent().expect("a data file has a directory");
                 let exe = game_dir.join(r.exe);
                 if !exe.exists() {
                     eprintln!(
