@@ -172,17 +172,31 @@ pub fn parse_expr(lexer: &mut ExprLexer) -> Expr {
     parse_prec(lexer, Prec::None)
 }
 
+/// Parse an expression that the end of the input, a `,` or a `)` must follow. Tokens
+/// left over are an operator this parser does not know, such as `matches`.
+pub fn parse_argument(lexer: &mut ExprLexer) -> Expr {
+    let expr = parse_expr(lexer);
+    let next = lexer.peek_token();
+    match next.kind {
+        TokenKind::Eof | TokenKind::Comma | TokenKind::RParen => expr,
+        kind => Expr {
+            kind: ExprKind::Error(format!("unexpected token after an expression: {kind:?}")),
+            span: next.span,
+        },
+    }
+}
+
 /// Parse a comma-separated argument list (for macro args).
 pub fn parse_args(lexer: &mut ExprLexer) -> Vec<Expr> {
     let mut args = Vec::new();
     if lexer.peek_token().kind == TokenKind::Eof {
         return args;
     }
-    args.push(parse_expr(lexer));
+    args.push(parse_argument(lexer));
 
     while lexer.peek_token().kind == TokenKind::Comma {
         lexer.next_token(); // consume comma
-        args.push(parse_expr(lexer));
+        args.push(parse_argument(lexer));
     }
     args
 }
@@ -394,7 +408,7 @@ fn parse_prefix(lexer: &mut ExprLexer) -> Expr {
             }
 
             // Otherwise, grouped expression
-            let inner = parse_expr(lexer);
+            let inner = parse_argument(lexer);
             let end_tok = lexer.peek_token();
             if matches!(end_tok.kind, TokenKind::RParen) {
                 lexer.next_token();

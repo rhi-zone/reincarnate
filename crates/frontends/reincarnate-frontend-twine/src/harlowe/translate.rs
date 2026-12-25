@@ -2553,6 +2553,23 @@ You are at the plaza
         }
     }
 
+    /// Operators the expression parser does not know, instead of the part before them.
+    #[test]
+    fn unknown_operators_are_refused() {
+        for src in [
+            "(if: $a matches 5)[x]",
+            "(if: true)[y](else-if: $a matches 5)[x]",
+            "(if: $a does not contain 5)[x]",
+            "(if: (5 matches number) and true)[x]",
+            "(print: (a: 1 matches 2, 3))",
+        ] {
+            match translate("t", &parser::parse(src), src) {
+                Ok(_) => panic!("expected a hard error for {src}"),
+                Err(e) => assert!(e.to_string().contains("unexpected token"), "{src}: {e}"),
+            }
+        }
+    }
+
     /// Macros whose runtime behaviour is not Harlowe's are refused at translate time, in
     /// statement position, value position and as expression calls, under every alias spelling.
     #[test]

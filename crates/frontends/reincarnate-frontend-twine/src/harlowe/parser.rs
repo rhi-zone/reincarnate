@@ -452,7 +452,7 @@ impl<'a> Parser<'a> {
                         None
                     } else {
                         let mut lexer = ExprLexer::new(&args_text, saved);
-                        Some(expr::parse_expr(&mut lexer))
+                        Some(expr::parse_argument(&mut lexer))
                     }
                 }
             } else {
